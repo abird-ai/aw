@@ -211,6 +211,40 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         )
         .await;
 
+        for (turn_id, observation) in [
+            (
+                LARGE,
+                Some(TurnObservation {
+                    status: TurnStatus::Completed,
+                    attachment: TurnAttachment::Conflict,
+                    provider_dispatch_unknown: true,
+                    result: Some(TurnResult {
+                        answer: "Preserved paid result.".into(),
+                        answer_truncated: false,
+                        needs_reconciliation: true,
+                    }),
+                }),
+            ),
+            (LARGE + 1, None),
+        ] {
+            let job = next_request(&mut reader).await;
+            let execution_ref = TurnRef::new(format!("{ORIGIN}/t:{turn_id}")).unwrap();
+            assert!(job.operation_key.is_none());
+            assert!(matches!(&job.call, Call::JobsGet(value)
+                if value.execution_ref == execution_ref));
+            write_json(
+                reader.get_mut(),
+                &Response::success(
+                    job.id,
+                    ResultValue::JobsGet(JobLookup {
+                        execution_ref,
+                        observation,
+                    }),
+                ),
+            )
+            .await;
+        }
+
         let describe = next_request(&mut reader).await;
         write_json(
             reader.get_mut(),
@@ -281,6 +315,22 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
     };
     assert_eq!(original.execution_ref.turn_id(), LARGE);
     assert_eq!(original.receipt.state, ControlState::Inspected);
+    let job = client.job(&original.execution_ref).await.unwrap();
+    assert_eq!(job.execution_ref, original.execution_ref);
+    let observation = job.observation.unwrap();
+    assert_eq!(observation.status, TurnStatus::Completed);
+    assert_eq!(observation.attachment, TurnAttachment::Conflict);
+    assert!(observation.provider_dispatch_unknown);
+    let result = observation.result.unwrap();
+    assert_eq!(result.answer, "Preserved paid result.");
+    assert!(!result.answer_truncated);
+    assert!(result.needs_reconciliation);
+    assert!(client
+        .job(&TurnRef::new(format!("{ORIGIN}/t:{}", LARGE + 1)).unwrap())
+        .await
+        .unwrap()
+        .observation
+        .is_none());
     assert!(matches!(client.describe().await, Err(Error::Protocol(_))));
     assert!(!client.is_connected());
     peer.await.unwrap();

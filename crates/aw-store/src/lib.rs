@@ -89,6 +89,7 @@ mod store_scope;
 mod subagents;
 #[cfg(feature = "pipelines")]
 mod teams;
+mod turn_observation;
 mod types;
 mod vault_grants;
 mod vault_signing;
@@ -254,6 +255,9 @@ use std::{
 pub use subagents::*;
 #[cfg(feature = "pipelines")]
 pub use teams::*;
+pub use turn_observation::{
+    AgentTurnResult, AgentTurnView, TurnAttachment, TurnStatus, MAX_TURN_ANSWER_BYTES,
+};
 pub use types::*;
 pub use vault_grants::{
     VaultBindingSelection, VaultGrantAuthority, VaultGrantPolicy, VaultGrantStatus,

@@ -653,6 +653,8 @@ async fn broader_destination_audience_blocks_private_source() {
 }
 #[tokio::test]
 async fn revocation_gates_imports_answers_and_later_checkpoints() {
+    use aw_store_api::SessionBackend as _;
+
     let store = SessionStore::in_memory().unwrap();
     let (s, b, a) = seed(&store, "alice", &["private"]).await;
     let (t, tb, mut bob) = seed(&store, "bob", &[]).await;
@@ -679,6 +681,22 @@ async fn revocation_gates_imports_answers_and_later_checkpoints() {
     bob.prompt("derive an answer", pending::<()>(), |_| Ok(()))
         .await
         .unwrap();
+    let binding = store.agent_binding(bob.actor(), &t.id, &tb.id).unwrap();
+    let agent_ref = format!(
+        "/d:{}/i:{}/p:{}/a:{}",
+        binding.domain_handle,
+        binding.identity_handle,
+        binding.project_handle,
+        binding.agent_handle
+    );
+    let turn_ref = format!("{agent_ref}/t:1");
+    let answer = store
+        .agent_turn_get(bob.actor(), &agent_ref, &turn_ref)
+        .unwrap()
+        .unwrap()
+        .result
+        .unwrap();
+    assert!(!answer.answer_truncated);
     let latest = store.context_target(bob.actor(), &t.id, &tb.id).unwrap();
     store
         .checkpoint(
@@ -696,6 +714,9 @@ async fn revocation_gates_imports_answers_and_later_checkpoints() {
     assert!(store.tree(bob.actor(), &t.id).is_err());
     assert!(store.context_artifact(bob.actor(), &ar.id).is_err());
     assert!(store.context_application(bob.actor(), "apply").is_err());
+    assert!(store
+        .agent_turn_get(bob.actor(), &agent_ref, &turn_ref)
+        .is_err());
     assert!(applied.node_id.is_some());
 }
 #[tokio::test]

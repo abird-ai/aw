@@ -1,4 +1,4 @@
-//! Bounded control and original-operation observation. No transport or authority owner.
+//! Bounded control and original-operation/Turn observation. No transport or authority owner.
 mod values;
 pub use values::{AgentRef, DecimalU64, OperationKey, RequestId, TurnRef, ValidationError};
 
@@ -9,6 +9,8 @@ pub const VERSION: u16 = 2;
 pub const MAX_REQUEST_BYTES: usize = 192 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 640 * 1024;
 pub const MAX_TEXT_BYTES: usize = 65536;
+/// Maximum UTF-8 bytes retained in one public Turn answer projection.
+pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 pub const MAX_OPERATION_KEY_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -19,6 +21,8 @@ pub enum Method {
     AgentsGet,
     #[serde(rename = "agents.send")]
     AgentsSend,
+    #[serde(rename = "jobs.get")]
+    JobsGet,
     #[serde(rename = "jobs.cancel")]
     JobsCancel,
     #[serde(rename = "operations.get")]
@@ -30,6 +34,7 @@ impl Method {
             Self::SystemDescribe => "system.describe",
             Self::AgentsGet => "agents.get",
             Self::AgentsSend => "agents.send",
+            Self::JobsGet => "jobs.get",
             Self::JobsCancel => "jobs.cancel",
             Self::OperationsGet => "operations.get",
         }
@@ -63,6 +68,14 @@ pub struct SendTextRequest {
     pub expected_revision: Option<DecimalU64>,
 }
 
+/// Observe exactly one retained Turn. Finite Jobs are not supported by this
+/// contract, and observation never starts, resumes, or retries execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetJobRequest {
+    pub execution_ref: TurnRef,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancelTurnRequest {
@@ -84,6 +97,7 @@ pub enum Call {
     SystemDescribe(DescribeRequest),
     AgentsGet(GetAgentRequest),
     AgentsSend(SendTextRequest),
+    JobsGet(GetJobRequest),
     JobsCancel(CancelTurnRequest),
     OperationsGet(GetOperationRequest),
 }
@@ -93,6 +107,7 @@ impl Call {
             Self::SystemDescribe(_) => Method::SystemDescribe,
             Self::AgentsGet(_) => Method::AgentsGet,
             Self::AgentsSend(_) => Method::AgentsSend,
+            Self::JobsGet(_) => Method::JobsGet,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
         }
@@ -168,6 +183,7 @@ impl Serialize for Request {
             Call::SystemDescribe(params) => output.serialize_field("params", params)?,
             Call::AgentsGet(params) => output.serialize_field("params", params)?,
             Call::AgentsSend(params) => output.serialize_field("params", params)?,
+            Call::JobsGet(params) => output.serialize_field("params", params)?,
             Call::JobsCancel(params) => output.serialize_field("params", params)?,
             Call::OperationsGet(params) => output.serialize_field("params", params)?,
         }
@@ -202,6 +218,9 @@ impl<'de> Deserialize<'de> for Request {
             }
             Method::AgentsSend => {
                 Call::AgentsSend(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
+            }
+            Method::JobsGet => {
+                Call::JobsGet(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
             }
             Method::JobsCancel => {
                 Call::JobsCancel(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
@@ -262,6 +281,7 @@ impl Capabilities {
                 Method::SystemDescribe,
                 Method::AgentsGet,
                 Method::AgentsSend,
+                Method::JobsGet,
                 Method::JobsCancel,
                 Method::OperationsGet,
             ]
@@ -445,6 +465,95 @@ impl CancelReceipt {
     }
 }
 
+/// The original execution owner's status, independent of history attachment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Incomplete,
+    Interrupted,
+}
+
+/// Whether the retained result entered its intended history. A conflict or a
+/// pending attachment does not erase a paid result or request another execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnAttachment {
+    Pending,
+    Attached,
+    Conflict,
+    Unattached,
+}
+
+/// Public result only; private provider reasoning and context are never exposed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnResult {
+    pub answer: String,
+    pub answer_truncated: bool,
+    /// The retained final Turn's tool-effect reconciliation flag. It does not
+    /// track later reconciliation work or promise that external effects settled.
+    pub needs_reconciliation: bool,
+}
+impl TurnResult {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.answer.len() > MAX_ANSWER_BYTES {
+            return Err(ValidationError(
+                "public Turn answer exceeds 65536 UTF-8 bytes",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot from the original Turn owner. Execution, history attachment, and
+/// unresolved effects remain separate facts. No field is inferred from Queue or
+/// Control acknowledgements or the absence of a current runtime route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnObservation {
+    pub status: TurnStatus,
+    pub attachment: TurnAttachment,
+    /// True only for an original provider attempt's recorded unknown dispatch.
+    /// False includes known in-flight attempts; it does not establish settlement.
+    pub provider_dispatch_unknown: bool,
+    // None means no retained final result, not a known empty result.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub result: Option<TurnResult>,
+}
+impl TurnObservation {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.result
+            .as_ref()
+            .map(TurnResult::validate)
+            .transpose()
+            .map(|_| ())
+    }
+}
+
+/// One currently authorized observation of an exact Turn. An explicit null
+/// observation means the Turn was absent at this read instant; it never means a
+/// previous request had no effects or that the caller should replay it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobLookup {
+    pub execution_ref: TurnRef,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub observation: Option<TurnObservation>,
+}
+impl JobLookup {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.observation
+            .as_ref()
+            .map(TurnObservation::validate)
+            .transpose()
+            .map(|_| ())
+    }
+}
+
 /// Read projection of an original direct-submission receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -588,6 +697,8 @@ pub enum ResultValue {
     AgentsGet(AgentView),
     #[serde(rename = "agents.send")]
     AgentsSend(InputSubmission),
+    #[serde(rename = "jobs.get")]
+    JobsGet(JobLookup),
     #[serde(rename = "jobs.cancel")]
     JobsCancel(CancelReceipt),
     #[serde(rename = "operations.get")]
@@ -599,6 +710,7 @@ impl ResultValue {
             Self::SystemDescribe(_) => Method::SystemDescribe,
             Self::AgentsGet(_) => Method::AgentsGet,
             Self::AgentsSend(_) => Method::AgentsSend,
+            Self::JobsGet(_) => Method::JobsGet,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
         }
@@ -608,6 +720,7 @@ impl ResultValue {
             Self::SystemDescribe(value) => value.validate(),
             Self::AgentsGet(value) => value.validate(),
             Self::AgentsSend(value) => value.validate(),
+            Self::JobsGet(value) => value.validate(),
             Self::JobsCancel(value) => value.validate(),
             Self::OperationsGet(value) => value.validate(),
         }
@@ -666,6 +779,13 @@ impl Response {
                 {
                     return Err(ValidationError(
                         "control Agent result differs from requested target",
+                    ));
+                }
+                (Call::JobsGet(request), ResultValue::JobsGet(value))
+                    if value.execution_ref != request.execution_ref =>
+                {
+                    return Err(ValidationError(
+                        "control job result differs from requested Turn",
                     ));
                 }
                 (Call::JobsCancel(request), ResultValue::JobsCancel(value))
@@ -890,6 +1010,82 @@ mod tests {
             br#"{"v":2,"id":"lookup","method":"operations.get","params":{"operation_key":"one","operation_key":"two"}}"#.as_slice(),
             br#"{"v":2,"id":"lookup","method":"operations.get","params":{"operation_key":"one","caller":"owner"}}"#.as_slice(),
             br#"{"v":2,"id":"lookup","operation_key":"mutation","method":"operations.get","params":{"operation_key":"one"}}"#.as_slice(),
+        ] {
+            assert!(decode_request(malformed).is_err());
+        }
+
+        let execution_ref =
+            TurnRef::new(format!("/d:local/i:alice/p:repo/a:root/t:{}", u64::MAX)).unwrap();
+        let job = Request::new(
+            RequestId::new("job").unwrap(),
+            Call::JobsGet(GetJobRequest {
+                execution_ref: execution_ref.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_request(&serde_json::to_vec(&job).unwrap()).unwrap(),
+            job
+        );
+        assert!(Request::new(
+            job.id.clone(),
+            job.call.clone(),
+            Some(OperationKey::new("not-a-mutation").unwrap())
+        )
+        .is_err());
+        let completed = Response::success(
+            job.id.clone(),
+            ResultValue::JobsGet(JobLookup {
+                execution_ref: execution_ref.clone(),
+                observation: Some(TurnObservation {
+                    status: TurnStatus::Completed,
+                    attachment: TurnAttachment::Conflict,
+                    provider_dispatch_unknown: true,
+                    result: Some(TurnResult {
+                        answer: "Paid result survives an attachment conflict.".into(),
+                        answer_truncated: false,
+                        needs_reconciliation: true,
+                    }),
+                }),
+            }),
+        );
+        let decoded = decode_response(&serde_json::to_vec(&completed).unwrap()).unwrap();
+        decoded.validate_for(&job).unwrap();
+        assert_eq!(decoded, completed);
+        let mut wrong_job = completed;
+        if let Outcome::Result(ResultValue::JobsGet(value)) = &mut wrong_job.outcome {
+            // Correlate the entire reference, including the owning Agent.
+            value.execution_ref =
+                TurnRef::new(format!("/d:local/i:alice/p:repo/a:other/t:{}", u64::MAX)).unwrap();
+        }
+        assert!(wrong_job.validate_for(&job).is_err());
+        let absent_job = Response::success(
+            job.id.clone(),
+            ResultValue::JobsGet(JobLookup {
+                execution_ref,
+                observation: None,
+            }),
+        );
+        let bytes = serde_json::to_vec(&absent_job).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("\"observation\":null"));
+        decode_response(&bytes).unwrap().validate_for(&job).unwrap();
+        assert!(TurnResult {
+            answer: "x".repeat(MAX_ANSWER_BYTES + 1),
+            answer_truncated: true,
+            needs_reconciliation: false,
+        }
+        .validate()
+        .is_err());
+        for malformed in [
+            br#"{"v":2,"id":"job","result":{"method":"jobs.get","value":{"execution_ref":"/d:local/i:alice/p:repo/a:root/t:1"}}}"#.as_slice(),
+            br#"{"v":2,"id":"job","result":{"method":"jobs.get","value":{"execution_ref":"/d:local/i:alice/p:repo/a:root/t:1","observation":{"status":"running","attachment":"pending","provider_dispatch_unknown":false}}}}"#.as_slice(),
+        ] {
+            assert!(decode_response(malformed).is_err());
+        }
+        for malformed in [
+            br#"{"v":2,"id":"job","method":"jobs.get","params":{"execution_ref":"/d:local/i:alice/p:repo/a:root/t:1","caller":"owner"}}"#.as_slice(),
+            br#"{"v":2,"id":"job","method":"jobs.get","params":{"execution_ref":"/d:local/i:alice/p:repo/a:root/j:1"}}"#.as_slice(),
         ] {
             assert!(decode_request(malformed).is_err());
         }

@@ -23,7 +23,10 @@ pub use aw_store::{
     AgentInputSendControl, AgentLifecycle, AgentPermissions, AgentSandboxSelection, AgentSnapshot,
     PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget, SessionBinding,
 };
-pub use aw_store::{HostOperationOutcome, HostOperationReceipt};
+pub use aw_store::{
+    AgentTurnResult, AgentTurnView, HostOperationOutcome, HostOperationReceipt, TurnAttachment,
+    TurnStatus, MAX_TURN_ANSWER_BYTES,
+};
 pub use control::Control;
 pub use execution::{AgentExecutionOwner, Jobs};
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};

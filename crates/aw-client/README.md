@@ -10,7 +10,7 @@ See [owner contract](../../.agents/docs/LOCAL-OWNER.md) and [protocol](../../.ag
 
 ## Typed control over existing stdio pipes
 
-`StdioClient` supports `describe`, `get`, direct `send`, exact-Turn `cancel`, and read-only `operation` lookup. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
+`StdioClient` supports `describe`, `get`, direct `send`, exact-Turn `job` observation and `cancel`, and read-only `operation` lookup. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
 
 ```rust
 use aw_client::{
@@ -52,3 +52,37 @@ the read, not the original mutation. Lookup exposes no input text, journal
 content, authority metadata, or hidden storage locator.
 
 Acceptance records work in the original Queue. The current root Agent still needs its original host drive path to run queued work; existing child workers use their original wake and execution path. A pending submission does not imply a started Turn, and an applied cancellation receipt does not imply terminal completion.
+
+### Observe execution and its public result
+
+Once a submission has an allocated Turn, `client.job(&turn_ref).await?` reads
+that exact Turn from its original owner. The result echoes the complete Turn
+reference and returns `observation: None` when the authorized lookup finds no
+retained Turn at that instant. It does not select the current Turn or infer an
+outcome from Queue or Control receipts. The call performs one read; the SDK
+never polls, resumes execution, or retries on the caller's behalf.
+
+```rust
+use aw_client::{contracts::{JobLookup, TurnRef}, StdioClient};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+async fn observe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    client: &mut StdioClient<R, W>,
+    execution_ref: &TurnRef,
+) -> aw_client::Result<JobLookup> {
+    client.job(execution_ref).await
+}
+```
+
+The observation keeps three facts separate: the original execution status,
+whether its result attached to history, and any unknown provider dispatch.
+A retained result includes its public answer and tool-effect reconciliation
+flag. A missing result leaves reconciliation unknown; it is not an empty
+answer or a promise that effects settled. Paid results remain visible when
+history attachment is pending or conflicted, subject to current source
+visibility. Provider-private reasoning and context are excluded.
+
+Public answers contain at most 64 KiB of UTF-8 and carry an explicit
+`answer_truncated` flag. The complete answer stays with its original owner.
+This bounded `jobs.get` contract accepts canonical Turn references only;
+finite Job references and streaming observations are not supported yet.

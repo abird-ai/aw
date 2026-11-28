@@ -1,0 +1,228 @@
+//! Exact, read-only Turn observations over the original run and result owners.
+//!
+//! A settled run and attachment to an Agent's current history are independent.
+//! This projection never retries, attaches, recovers or wakes an execution.
+
+use crate::{agent_owner, context, db, host_operation, AgentPermission, SessionStore};
+use aw_agent_core::{Error, PrincipalId, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+/// Maximum UTF-8 bytes of public answer returned by one Turn observation.
+pub const MAX_TURN_ANSWER_BYTES: usize = 64 * 1024;
+
+/// Original durable run status, independent of attachment or provider uncertainty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Incomplete,
+    Interrupted,
+}
+
+impl TurnStatus {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            "incomplete" => Ok(Self::Incomplete),
+            "interrupted" => Ok(Self::Interrupted),
+            _ => Err(Error::Storage("invalid original Turn status")),
+        }
+    }
+}
+
+/// Original result attachment fact. A conflict does not discard the paid result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnAttachment {
+    Pending,
+    Attached,
+    Conflict,
+    /// Legacy run retained without an attached final result.
+    Unattached,
+}
+
+impl TurnAttachment {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "attached" => Ok(Self::Attached),
+            "conflict" => Ok(Self::Conflict),
+            "unattached" => Ok(Self::Unattached),
+            _ => Err(Error::Storage("invalid original Turn attachment")),
+        }
+    }
+}
+
+/// Bounded public presentation of an immutable final Turn, with no prompt,
+/// provider error, invocation identity, private context or tool receipt payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentTurnResult {
+    pub answer: String,
+    pub answer_truncated: bool,
+    /// The original final Turn's retained fact, not a live reconciliation action.
+    pub needs_reconciliation: bool,
+}
+
+/// One exact original Turn; retries allocate distinct Turns rather than replacing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentTurnView {
+    pub execution_ref: String,
+    pub status: TurnStatus,
+    pub attachment: TurnAttachment,
+    /// True only when the original attempt's dispatch state is explicitly unknown.
+    pub provider_dispatch_unknown: bool,
+    /// Present whenever the original run retains a final result, even when its
+    /// attachment is pending or conflicted.
+    pub result: Option<AgentTurnResult>,
+}
+
+fn result_in(
+    connection: &Connection,
+    session: &str,
+    node: &str,
+    turn_id: u64,
+) -> Result<AgentTurnResult> {
+    // Extract only the public fields. BLOB slicing bounds allocation by bytes
+    // without loading/deserializing the private Turn payload into this API.
+    // SQLite may return NULL when slicing an empty BLOB. Normalize that slice;
+    // the independent JSON type and byte length still reject absent/non-text answers.
+    let (id, answer_type, bytes, answer_bytes, needs_reconciliation): (
+        u64,
+        String,
+        Vec<u8>,
+        usize,
+        bool,
+    ) = db(connection.query_row(
+        "SELECT json_extract(payload,'$.id'),json_type(payload,'$.answer'),
+                COALESCE(substr(CAST(json_extract(payload,'$.answer') AS BLOB),1,?3),X''),
+                length(CAST(json_extract(payload,'$.answer') AS BLOB)),
+                COALESCE(json_extract(payload,'$.needs_reconciliation'),0)
+         FROM nodes WHERE session_id=?1 AND id=?2 AND kind='turn'",
+        params![session, node, MAX_TURN_ANSWER_BYTES],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    ))?;
+    if id != turn_id || answer_type != "text" {
+        return Err(Error::Storage(
+            "final result differs from its original Turn",
+        ));
+    }
+    let answer = match String::from_utf8(bytes) {
+        Ok(answer) => answer,
+        Err(error) if error.utf8_error().error_len().is_none() => {
+            // A byte limit may split the final UTF-8 character. Remove only that
+            // incomplete suffix; malformed stored UTF-8 remains an error.
+            let boundary = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(boundary);
+            String::from_utf8(bytes)
+                .map_err(|_| Error::Storage("invalid UTF-8 in final Turn answer"))?
+        }
+        Err(_) => return Err(Error::Storage("invalid UTF-8 in final Turn answer")),
+    };
+    Ok(AgentTurnResult {
+        answer_truncated: answer_bytes > answer.len(),
+        answer,
+        needs_reconciliation,
+    })
+}
+
+impl SessionStore {
+    /// Observe an exact canonical Turn using fresh origin, target and original
+    /// context disclosure authority in one read transaction.
+    ///
+    /// None means this owner retains no run for that exact Agent and Turn.
+    /// Inherited history, queue settlement and active-run absence do not supply
+    /// an execution outcome. Reads never acquire execution custody.
+    pub fn agent_turn_get(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        canonical_turn_ref: &str,
+    ) -> Result<Option<AgentTurnView>> {
+        host_operation::canonical_target(origin_ref, false)?;
+        let (agent_ref, turn_id) = host_operation::canonical_target(canonical_turn_ref, true)?;
+        let turn_id = turn_id.ok_or(Error::Protocol("Turn reference is required"))?;
+        let mut connection = self.connection()?;
+        let transaction = db(connection.transaction())?;
+        let (origin_session, origin_branch) = agent_owner::key_for_ref(&transaction, origin_ref)?;
+        agent_owner::authorize_permission(
+            &transaction,
+            caller,
+            agent_owner::AgentKey::new(&origin_session, &origin_branch),
+            AgentPermission::View,
+        )?;
+        let (session, branch) = agent_owner::key_for_ref(&transaction, &agent_ref)?;
+        agent_owner::authorize_permission(
+            &transaction,
+            caller,
+            agent_owner::AgentKey::new(&session, &branch),
+            AgentPermission::View,
+        )?;
+        // SQLite owns positive signed integer Turn IDs. Larger canonical u64
+        // handles cannot name a retained run, but still require both view gates.
+        let Ok(stored_turn_id) = i64::try_from(turn_id) else {
+            db(transaction.commit())?;
+            return Ok(None);
+        };
+        let row: Option<(String, String, String, Option<String>, String)> = db(transaction
+            .query_row(
+                "SELECT r.status,r.attach_status,r.prompt_node,r.final_node,a.dispatch_state
+                 FROM runs r LEFT JOIN llm_attempts a ON a.run_id=r.id
+                 WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3",
+                params![session, branch, stored_turn_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional())?;
+        let Some((status, attachment, prompt_node, final_node, dispatch_state)) = row else {
+            db(transaction.commit())?;
+            return Ok(None);
+        };
+        // Exact local runs are unique by (session_id, turn_id). Disclosure must
+        // retain original imported/derived source gates even after a checkpoint.
+        context::authorize_node(
+            &transaction,
+            &session,
+            final_node.as_deref().unwrap_or(&prompt_node),
+            caller,
+        )?;
+        let provider_dispatch_unknown = match dispatch_state.as_str() {
+            "unknown" => true,
+            "admitted" | "provider_started" | "provider_settled" => false,
+            _ => return Err(Error::Storage("invalid original Turn dispatch state")),
+        };
+        let observation = AgentTurnView {
+            execution_ref: canonical_turn_ref.to_owned(),
+            status: TurnStatus::parse(&status)?,
+            attachment: TurnAttachment::parse(&attachment)?,
+            provider_dispatch_unknown,
+            result: final_node
+                .map(|node| result_in(&transaction, &session, &node, turn_id))
+                .transpose()?,
+        };
+        db(transaction.commit())?;
+        Ok(Some(observation))
+    }
+}

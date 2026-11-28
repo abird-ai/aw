@@ -1,4 +1,4 @@
-//! Direct host Input submission and exact-Turn cancellation.
+//! Direct host Input submission and exact-Turn observation and cancellation.
 //!
 //! Authorization, operation identity and replay remain in the original Store
 //! custody. A fresh operation then reaches the same live owner used by staged
@@ -8,8 +8,8 @@
 use super::{Agents, CallContext, InputOwner, InputRuntime, Service};
 use aw_agent_core::Result;
 use aw_store::{
-    ActorQueueView, AgentCancelReceipt, AgentCancelStart, AgentSendStart, PreparedAgentCancel,
-    PreparedAgentSend, SessionStore,
+    ActorQueueView, AgentCancelReceipt, AgentCancelStart, AgentSendStart, AgentTurnView,
+    PreparedAgentCancel, PreparedAgentSend, SessionStore,
 };
 
 /// Direct host operations supported by the original live Input/Control owner.
@@ -69,10 +69,11 @@ impl Agents<'_> {
     }
 }
 
-/// Borrowed exact-Turn cancellation through the original Control owner.
+/// Borrowed exact-Turn observation and cancellation through original owners.
 ///
-/// The currently available operation cancels an exact Agent Turn through its
-/// existing Control owner. This facet has no scheduler or retained runtime.
+/// Reads use the original Store journal without requiring a live owner.
+/// Cancellation reaches the existing Control owner. This facet has no scheduler
+/// or retained runtime.
 #[derive(Clone, Copy)]
 pub struct Jobs<'a> {
     store: &'a SessionStore,
@@ -87,6 +88,25 @@ impl Service {
 }
 
 impl Jobs<'_> {
+    /// Observe one fully canonical, exact Agent Turn in the original journal.
+    ///
+    /// The Store rechecks origin, target and source access in one read snapshot.
+    /// A visible Agent with no matching Turn returns `None`; this is not evidence
+    /// that an earlier submission had no effect. Status, history attachment,
+    /// provider uncertainty and any retained public answer are independent facts.
+    /// No live runtime, operation key or polling task is required.
+    pub fn get(
+        &self,
+        context: &CallContext<'_>,
+        canonical_turn_ref: &str,
+    ) -> Result<Option<AgentTurnView>> {
+        self.store.agent_turn_get(
+            context.caller,
+            context.current_agent_ref,
+            canonical_turn_ref,
+        )
+    }
+
     /// Request cancellation of one fully canonical, exact Agent Turn.
     ///
     /// The target must contain exactly one positive canonical-decimal Turn

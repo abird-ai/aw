@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native Agent operations, typed control-v2 stdio and read-only original-operation lookup implemented.
+Status: HP-1 in progress; native Agent operations, typed control-v2 stdio, original-operation lookup and exact Turn/result observation implemented.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -45,9 +45,13 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 - [x] Extract pure shared identities and bounded four-method control-v2 contracts; bind typed dispatch to existing native owners and expose it through durable stdio and the attached Rust client.
 
-### This commit — original-operation lookup
+### `7c0db3c` — original-operation lookup
 
 - [x] Add authorized read-only lookup of original send/cancel custody through native, shared v2 and attached Rust, retaining uncertainty and recovery without a live runtime route.
+
+### This commit — exact Turn/result observation
+
+- [x] Read authoritative exact Turn status, attachment, provider uncertainty and bounded retained result through native Jobs, shared jobs.get and attached Rust, preserving original source-access gates without a live runtime route.
 
 ## Uncommitted
 
@@ -135,8 +139,8 @@ See [LEARNING_AND_DELIVERY](LEARNING_AND_DELIVERY.md).
 
 ## Tests and verification
 
-The HP-1 native operations, attached stdio and original-operation lookup have
-focused runtime coverage below. Full foundation runtime gates remain open; these checks
+The HP-1 native operations, attached stdio, original-operation lookup and exact
+Turn/result observation have focused runtime coverage below. Full foundation runtime gates remain open; these checks
 do not establish complete SDK/MCP parity or live revision activation.
 The foundation reuses V1/V2/V7 plus the existing native composition scenario in V3.
 V4–V6 qualify later implementations when present; no separate evidence framework.
@@ -408,7 +412,7 @@ HP-1–3 and V1–V7 remain open.
 
 ### Original-operation lookup checkpoint — 2026-11-28
 
-Baseline: `d161f14b2cf9d719c88d25999e6ab90c35e5cb3a`. This commit records original-operation lookup.
+Baseline: `d161f14b2cf9d719c88d25999e6ab90c35e5cb3a`. Commit `7c0db3c` records original-operation lookup.
 
 Owned source: `crates/aw-store/src/{host_operation.rs,lib.rs}`;
 `crates/aw-host/src/{lib.rs,service.rs,service/control.rs,service/operations.rs}`;
@@ -451,7 +455,66 @@ scoped whitespace and edited documentation checks passed. Existing feature-cut
 dead-code warnings remain. Pinned Rust **1.98.1** is unavailable and unqualified;
 dependency manifests and feature boundaries are unchanged by this slice.
 
-Next: authoritative Turn/result observation with honest attachment/uncertainty,
-then the remaining shared creation/state contracts and minimal MCP adapter.
+The following checkpoint adds authoritative Turn/result observation with honest
+attachment/uncertainty. Remaining shared creation/state contracts and the minimal
+MCP adapter follow.
 Full read/watch cursors, generic operation references/receipts and live harness
 composition/activation remain open. HP-1–3 and V1–V7 are not complete.
+
+
+### Exact Turn/result observation checkpoint — 2026-11-28
+
+Baseline: `7c0db3c78385a449d9dd33d9775f2bf6a887eedd`. This commit records exact Turn/result observation.
+
+Owned source: `crates/aw-store/src/{turn_observation.rs,lib.rs,host_operation.rs}`
+and existing Store/context regression tests; `crates/aw-host/src/service.rs`
+and `service/{execution.rs,control.rs}`; `crates/aw-control/src/wire.rs`;
+`crates/aw-client/{src/control.rs,tests/control.rs,README.md}`;
+`tests/host_control.rs`; this plan.
+
+- Native `Service::jobs().get(&context, exact_turn_ref)`, shared `jobs.get` and
+  attached `StdioClient::job(&turn_ref)` observe the same original journal.
+  Reads require no runtime route, mutation key or execution handoff.
+- Current origin/target View and original context disclosure gates run in one
+  read transaction. Exact local run uniqueness selects the Turn; retries and
+  inherited history cannot silently substitute another execution.
+- Original run status, attachment and recorded unknown provider dispatch remain
+  separate. Pending or conflicting attachment does not discard a retained paid
+  result. Known in-flight provider work is not reported as settled.
+- Only the public answer and immutable final reconciliation fact are projected.
+  SQL limits answer allocation to 64 KiB, preserving UTF-8 boundaries with an
+  explicit truncation flag. The original complete answer is unchanged.
+- Wire observations echo the complete Turn ref and require explicit null when
+  the observation or final result is absent. Empty retained answers remain
+  present results. Neither absence nor a read error proves no prior effect.
+- No migration, dependency, feature, scheduler, ledger or automatic polling was
+  added. Original reference validation and source-access machinery are reused.
+
+Passed with installed Rust/Cargo **1.95.0**:
+
+| Check | Result |
+|---|---|
+| `cargo test -p aw-control --features wire --locked --offline` | 10 passed; existing wire scenario covers exact Turn correlation, explicit null, authority-field refusal and bounded result |
+| `cargo test -p aw-client --test control --locked --offline` | 3 passed; existing typed scenario now includes retained and absent Turn observations |
+| `cargo test -p aw-store --test store --locked --offline paid_result_crossing_workspace_writer_epoch_is_preserved_unattached -- --exact` | 1 passed; original completed result remains readable despite attachment conflict, including a split multibyte truncation boundary |
+| `cargo test -p aw-store --test context_flow --locked --offline revocation_gates_imports_answers_and_later_checkpoints -- --exact` | 1 passed; derived answer is visible before source revocation and denied afterward, despite a later checkpoint |
+| `cargo test -p aw-cli --test host_control --no-default-features --features durable --locked --offline` | 1 passed; pending submission, running Turn, actual cancellation, retained empty result, provider uncertainty and route-independent native/stdio observation |
+| `cargo clippy -p aw-control -p aw-client -p aw-host -p aw-store --lib --features aw-host/service,aw-control/wire --locked --offline --no-deps -- -D warnings` | Passed |
+| `cargo check -p aw-cli --bin aw --no-default-features --features durable --locked --offline` | Passed |
+
+Sixteen distinct tests passed. All added coverage extends existing coherent
+scenarios. The actual cancellation test exposed SQLite's null slice for an empty
+BLOB; the bounded query now preserves a valid empty answer while retaining
+independent JSON type, byte-length and original Turn identity checks. The final
+cancellation, attachment-conflict and source-revocation rerun passed.
+
+Owned Rust formatting, scoped whitespace checks and documentation checks passed:
+10 JSON examples parse and 42 relative links resolve. Source and contract review
+found no remaining blocker. Existing durable feature-cut dead-code warnings
+remain. Pinned Rust **1.98.1** is unavailable and unqualified. Dependency manifests
+and feature wiring are unchanged; no new throughput or latency claim is made.
+
+Next: shared creation/state contracts over the existing native owners, then the
+minimal MCP adapter over that same dispatcher. Read/watch cursors, finite-Job
+observation, generic operation references/receipts and live composition/activation
+remain open. HP-1–3 and V1–V7 are not complete.

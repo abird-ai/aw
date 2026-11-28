@@ -5,7 +5,7 @@ Co-authors: ChatGPT GPT-6 Astra Pro
 Owner: @chatgpt-aw-harness-design (plan coordination)
 Date: 2026-11-28 (Asia/Singapore)
 Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: **HP-1 in progress: native Agent operations use their original owners; shared control-v2 contracts and typed attached stdio now cover describe/get/send/exact-Turn cancel and read-only operation lookup. HP-1–3 foundation exit remains open; see [TODO](TODO.md) for delivered scope and checks.**
+Status: **HP-1 in progress: native Agent operations use their original owners; shared control-v2 contracts and typed attached stdio now cover describe/get/send, exact-Turn observation/cancel and original-operation lookup. HP-1–3 foundation exit remains open; see [TODO](TODO.md) for delivered scope and checks.**
 
 ## Goal
 
@@ -112,6 +112,8 @@ reports schema v62. Some overview prose still says v33; allocate the next schema
 number only after checking source at implementation time. Canonical Agent-facing
 adaptation of existing Session-oriented routing/pipeline internals is explicit.
 
-This turn changes planning documents only. No runtime/schema change, implementation
-commit, push, release, deployment or physical-containment qualification is claimed.
-Documentation checks are recorded in TODO.md; product tests remain unexecuted.
+Implementation now advances through the native and attached checkpoints recorded
+in [TODO](TODO.md), including focused runtime checks. This plan's original Base
+remains the design baseline; each checkpoint records its implementation baseline.
+The complete foundation, MCP, live revision activation and physical-containment
+qualification remain open.

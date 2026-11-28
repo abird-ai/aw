@@ -17,9 +17,9 @@
 use crate::{Error, Result};
 use aw_control::{
     AgentRef, AgentView, Call, CancelReceipt, CancelTurnRequest, DescribeRequest, GetAgentRequest,
-    GetOperationRequest, InputSubmission, OperationKey, OperationLookup, Outcome, Request,
-    RequestId, Response, ResultValue, SendTextRequest, SystemDescription, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES,
+    GetJobRequest, GetOperationRequest, InputSubmission, JobLookup, OperationKey, OperationLookup,
+    Outcome, Request, RequestId, Response, ResultValue, SendTextRequest, SystemDescription,
+    TurnRef, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -148,6 +148,28 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             .await?
         {
             ResultValue::AgentsSend(submission) => Ok(submission),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Observe an exact Turn through its original owner and current authority.
+    ///
+    /// Execution outcome, history attachment, and unresolved effects are separate
+    /// facts. A retained public result survives pending or conflicted attachment.
+    /// A null observation is absence at this read instant, not permission to retry.
+    /// This method performs one bounded read; it never polls or resumes execution.
+    /// Finite Job references are not supported by this contract.
+    pub async fn job(&mut self, execution_ref: &TurnRef) -> Result<JobLookup> {
+        match self
+            .call(
+                Call::JobsGet(GetJobRequest {
+                    execution_ref: execution_ref.clone(),
+                }),
+                None,
+            )
+            .await?
+        {
+            ResultValue::JobsGet(job) => Ok(job),
             _ => self.unexpected_result(),
         }
     }

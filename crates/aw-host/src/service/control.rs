@@ -157,6 +157,15 @@ where
                     .map(ResultValue::AgentsGet)
                     .map_err(|error| host_error(error, EffectState::NotStarted))
             }
+            Call::JobsGet(params) => {
+                let observation = self
+                    .service
+                    .jobs()
+                    .get(&context, params.execution_ref.as_str())
+                    .and_then(|view| job_lookup(&params.execution_ref, view))
+                    .map_err(|error| host_error(error, EffectState::NotStarted))?;
+                Ok(ResultValue::JobsGet(observation))
+            }
             Call::OperationsGet(params) => {
                 // A read error makes no claim about the original mutation's effects.
                 let operation = self
@@ -232,6 +241,47 @@ fn agent_view(snapshot: aw_store::AgentSnapshot) -> Result<AgentView> {
             share: permissions.share,
             manage: permissions.manage,
         },
+    })
+}
+
+fn job_lookup(
+    execution_ref: &aw_control::TurnRef,
+    view: Option<aw_store::AgentTurnView>,
+) -> Result<aw_control::JobLookup> {
+    let observation = view
+        .map(|view| {
+            if view.execution_ref != execution_ref.as_str() {
+                return Err(Error::Storage(
+                    "original Turn observation has a different ref",
+                ));
+            }
+            Ok(aw_control::TurnObservation {
+                status: match view.status {
+                    aw_store::TurnStatus::Running => aw_control::TurnStatus::Running,
+                    aw_store::TurnStatus::Completed => aw_control::TurnStatus::Completed,
+                    aw_store::TurnStatus::Failed => aw_control::TurnStatus::Failed,
+                    aw_store::TurnStatus::Cancelled => aw_control::TurnStatus::Cancelled,
+                    aw_store::TurnStatus::Incomplete => aw_control::TurnStatus::Incomplete,
+                    aw_store::TurnStatus::Interrupted => aw_control::TurnStatus::Interrupted,
+                },
+                attachment: match view.attachment {
+                    aw_store::TurnAttachment::Pending => aw_control::TurnAttachment::Pending,
+                    aw_store::TurnAttachment::Attached => aw_control::TurnAttachment::Attached,
+                    aw_store::TurnAttachment::Conflict => aw_control::TurnAttachment::Conflict,
+                    aw_store::TurnAttachment::Unattached => aw_control::TurnAttachment::Unattached,
+                },
+                provider_dispatch_unknown: view.provider_dispatch_unknown,
+                result: view.result.map(|result| aw_control::TurnResult {
+                    answer: result.answer,
+                    answer_truncated: result.answer_truncated,
+                    needs_reconciliation: result.needs_reconciliation,
+                }),
+            })
+        })
+        .transpose()?;
+    Ok(aw_control::JobLookup {
+        execution_ref: execution_ref.clone(),
+        observation,
     })
 }
 

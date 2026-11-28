@@ -150,7 +150,7 @@ pub enum HostControlStart {
     Replay(AgentCancelReceipt),
 }
 
-fn canonical_target(reference: &str, turn: bool) -> Result<(String, Option<u64>)> {
+pub(crate) fn canonical_target(reference: &str, turn: bool) -> Result<(String, Option<u64>)> {
     let parsed = ExecutionRef::parse(reference)
         .map_err(|_| Error::Protocol("invalid canonical Agent execution ref"))?;
     if !parsed.is_canonical() {

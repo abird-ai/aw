@@ -277,8 +277,36 @@ Baseline: `d161f14b2cf9d719c88d25999e6ab90c35e5cb3a`.
 
 The existing real reply-loss and exact-cancellation scenarios also exercise
 observation with the live Router route removed and unresolved controls retained.
-Full Turn output/settlement observation, read/watch cursors and generic operation
-references are still open; this slice establishes read-only original custody.
+The exact Turn/result slice below adds original journal observation. Read/watch
+cursors and generic operation references remain open.
+
+### Exact Turn/result observation — original journal facts
+
+Baseline: `7c0db3c78385a449d9dd33d9775f2bf6a887eedd`.
+
+- Native `Service::jobs().get(context, canonical_turn_ref)` borrows the original
+  Store. Shared `jobs.get` and attached `StdioClient::job(&turn_ref)` use that
+  same observation without a live runtime route or operation key.
+- One read transaction checks current origin and target View plus the original
+  context disclosure gates. It selects the exact local run, never a latest run,
+  inherited history entry or inferred result from a Queue/Control receipt.
+- Original run status, attachment and recorded unknown provider dispatch remain
+  independent. A completed result can survive an attachment conflict; cancelled
+  or attached does not imply that provider effects are known.
+- A retained final result exposes its public answer and original reconciliation
+  flag. The answer is at most 64 KiB of UTF-8, with explicit truncation. SQL
+  extracts the bounded fields without deserializing the private Turn context,
+  prompt, provider error or tool receipts into the public observation.
+- An explicit null observation means no exact run at this authorized read
+  snapshot. A null result means no retained final result. Neither establishes
+  that an earlier request had no effect or permits automatic resubmission.
+- The read uses existing run/attempt uniqueness, nodes and source authorization;
+  it adds no schema, dependency, executor, recovery ledger, watcher or polling.
+
+Existing real provider cancellation, paid-result attachment-conflict and source
+revocation scenarios cover native and attached projections. Full event/watch
+cursors, finite-Job observation, create/state control contracts, MCP and live
+composition/activation remain open.
 
 ### Entry and exit
 

@@ -8,8 +8,9 @@ use aw_agent_core::{
 };
 use aw_control::{
     AgentRef, Call, CancelTurnRequest, ControlState, DescribeRequest, EffectState, ErrorCode,
-    GetAgentRequest, GetOperationRequest, OperationKey, OperationView, Outcome, Request, RequestId,
-    Response, ResultValue, SendTextRequest, TurnRef,
+    GetAgentRequest, GetJobRequest, GetOperationRequest, OperationKey, OperationView, Outcome,
+    Request, RequestId, Response, ResultValue, SendTextRequest, TurnAttachment, TurnRef,
+    TurnStatus,
 };
 use aw_host::{CallContext, Control, Service};
 use aw_store::{HostOperationOutcome, QueueState, SessionBinding, SessionStore};
@@ -164,6 +165,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     );
     let canonical = format!("{project}/a:{}", binding.agent_handle);
     let agent_ref = AgentRef::new(canonical.clone()).unwrap();
+    let turn_ref = TurnRef::new(format!("{canonical}/t:1")).unwrap();
     let entered = Arc::new(Notify::new());
     let mut agent = Agent::builder(
         Arc::new(WaitingProvider(entered.clone())),
@@ -285,6 +287,29 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert_eq!(owner.queue_list().unwrap().len(), 1);
     assert!(owner.controls().unwrap().is_empty());
 
+    // A pending send is not an admitted Turn. Observation reads the original
+    // run journal without allocating a Turn or needing its live runtime route.
+    assert!(service
+        .jobs()
+        .get(&context, turn_ref.as_str())
+        .unwrap()
+        .is_none());
+    let unallocated_request = request(
+        "observe-unallocated-turn",
+        Call::JobsGet(GetJobRequest {
+            execution_ref: turn_ref.clone(),
+        }),
+        None,
+    );
+    let unallocated = serve(&mut driver, std::slice::from_ref(&unallocated_request));
+    unallocated[0].validate_for(&unallocated_request).unwrap();
+    let ResultValue::JobsGet(unallocated) = result(&unallocated[0]) else {
+        panic!()
+    };
+    assert_eq!(unallocated.execution_ref, turn_ref);
+    assert!(unallocated.observation.is_none());
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
+
     // Reconnect changes the transport ID, never the durable operation key.
     // The root queue is driven by its original owner, not a transport executor.
     router
@@ -300,6 +325,44 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
         .await
         .unwrap();
+
+    let native_running = service
+        .jobs()
+        .get(&context, turn_ref.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(native_running.execution_ref, turn_ref.as_str());
+    assert_eq!(native_running.status, aw_store::TurnStatus::Running);
+    assert_eq!(native_running.attachment, aw_store::TurnAttachment::Pending);
+    // The original journal says provider_started, not terminal unknown. A
+    // Running status still makes clear that the provider has not settled.
+    assert!(!native_running.provider_dispatch_unknown);
+    assert!(native_running.result.is_none());
+    let running_request = request(
+        "observe-running-turn",
+        Call::JobsGet(GetJobRequest {
+            execution_ref: turn_ref.clone(),
+        }),
+        None,
+    );
+    let running_observation = serve(&mut driver, std::slice::from_ref(&running_request));
+    running_observation[0]
+        .validate_for(&running_request)
+        .unwrap();
+    let ResultValue::JobsGet(running_observation) = result(&running_observation[0]) else {
+        panic!()
+    };
+    assert_eq!(running_observation.execution_ref, turn_ref);
+    let running_observation = running_observation.observation.as_ref().unwrap();
+    assert_eq!(running_observation.status, TurnStatus::Running);
+    assert_eq!(running_observation.attachment, TurnAttachment::Pending);
+    assert_eq!(
+        running_observation.provider_dispatch_unknown,
+        native_running.provider_dispatch_unknown
+    );
+    assert!(running_observation.result.is_none());
+    assert!(owner.controls().unwrap().is_empty());
+
     let second = [
         request(
             "transport-2",
@@ -315,7 +378,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         request(
             "cancel",
             Call::JobsCancel(CancelTurnRequest {
-                execution_ref: TurnRef::new(format!("{canonical}/t:1")).unwrap(),
+                execution_ref: turn_ref.clone(),
                 expected_revision: None,
             }),
             Some("durable-cancel"),
@@ -429,6 +492,79 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert!(service
         .operations()
         .get(&context, "never-dispatched")
+        .unwrap()
+        .is_none());
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(owner.controls().unwrap().len(), 1);
+
+    // Cancellation, attachment and unknown provider effects are independent
+    // original facts. The retained Turn stays observable after routing is gone.
+    let native_cancelled = service
+        .jobs()
+        .get(&context, turn_ref.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(native_cancelled.execution_ref, turn_ref.as_str());
+    assert_eq!(native_cancelled.status, aw_store::TurnStatus::Cancelled);
+    assert_eq!(
+        native_cancelled.attachment,
+        aw_store::TurnAttachment::Attached
+    );
+    assert!(native_cancelled.provider_dispatch_unknown);
+    let native_result = native_cancelled.result.as_ref().unwrap();
+    assert_eq!(native_result.answer, turn.answer);
+    assert!(!native_result.answer_truncated);
+    assert_eq!(
+        native_result.needs_reconciliation,
+        turn.needs_reconciliation
+    );
+    let missing_turn = TurnRef::new(format!("{canonical}/t:2")).unwrap();
+    let turn_requests = [
+        request(
+            "observe-cancelled-turn",
+            Call::JobsGet(GetJobRequest {
+                execution_ref: turn_ref.clone(),
+            }),
+            None,
+        ),
+        request(
+            "observe-missing-turn",
+            Call::JobsGet(GetJobRequest {
+                execution_ref: missing_turn.clone(),
+            }),
+            None,
+        ),
+    ];
+    let turn_replies = serve(&mut driver, &turn_requests);
+    for (reply, request) in turn_replies.iter().zip(&turn_requests) {
+        reply.validate_for(request).unwrap();
+    }
+    let ResultValue::JobsGet(cancelled_turn) = result(&turn_replies[0]) else {
+        panic!()
+    };
+    assert_eq!(cancelled_turn.execution_ref, turn_ref);
+    let cancelled_turn = cancelled_turn.observation.as_ref().unwrap();
+    assert_eq!(cancelled_turn.status, TurnStatus::Cancelled);
+    assert_eq!(cancelled_turn.attachment, TurnAttachment::Attached);
+    assert!(cancelled_turn.provider_dispatch_unknown);
+    let cancelled_result = cancelled_turn.result.as_ref().unwrap();
+    assert_eq!(cancelled_result.answer, native_result.answer);
+    assert_eq!(
+        cancelled_result.answer_truncated,
+        native_result.answer_truncated
+    );
+    assert_eq!(
+        cancelled_result.needs_reconciliation,
+        native_result.needs_reconciliation
+    );
+    let ResultValue::JobsGet(missing) = result(&turn_replies[1]) else {
+        panic!()
+    };
+    assert_eq!(missing.execution_ref, missing_turn);
+    assert!(missing.observation.is_none());
+    assert!(service
+        .jobs()
+        .get(&context, missing_turn.as_str())
         .unwrap()
         .is_none());
     assert_eq!(owner.queue_list().unwrap().len(), 1);

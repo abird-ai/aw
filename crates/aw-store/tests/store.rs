@@ -5370,8 +5370,19 @@ fn semantic_commit_log_is_cursor_based_and_authorized() {
 
 #[tokio::test]
 async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
+    use aw_store_api::SessionBackend as _;
+
     let (store, s, b, a, _) = setup();
     let actor = a.actor().clone();
+    let binding = store.agent_binding(&actor, &s.id, &b.id).unwrap();
+    let agent_ref = format!(
+        "/d:{}/i:{}/p:{}/a:{}",
+        binding.domain_handle,
+        binding.identity_handle,
+        binding.project_handle,
+        binding.agent_handle
+    );
+    let turn_ref = format!("{agent_ref}/t:1");
     let local_seed = [71u8; 32];
     let local_public = ed25519_dalek::SigningKey::from_bytes(&local_seed)
         .verifying_key()
@@ -5526,7 +5537,10 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
     // 10J: a late original Assistant is also factual evidence even after
     // writer failback. A synthetic System message in the final provider-bound
     // context MUST NOT be silently attached with that already-paid result.
-    let original_assistant = Message::text(1025, Role::Assistant, "completed after failover");
+    // The public observation ends just before a multi-byte character; the full
+    // paid answer remains in original custody even though attachment conflicts.
+    let public_answer = format!("{}🌈tail", "x".repeat(MAX_TURN_ANSWER_BYTES - 1));
+    let original_assistant = Message::text(1025, Role::Assistant, &public_answer);
     handle
         .append(
             1,
@@ -5539,7 +5553,7 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
     let final_turn = Turn {
         id: 1,
         prompt: "paid result".into(),
-        answer: "completed after failover".into(),
+        answer: public_answer.clone(),
         model: identity.model.clone(),
         profile: identity.account_id.clone(),
         outcome: Outcome::Completed,
@@ -5568,6 +5582,19 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
         "a stale original WriterEpoch cannot attach fabricated System instructions"
     );
     handle.finish(final_turn).await.unwrap();
+
+    let observation = store
+        .agent_turn_get(&actor, &agent_ref, &turn_ref)
+        .unwrap()
+        .unwrap();
+    assert_eq!(observation.execution_ref, turn_ref);
+    assert_eq!(observation.status, TurnStatus::Completed);
+    assert_eq!(observation.attachment, TurnAttachment::Conflict);
+    assert!(!observation.provider_dispatch_unknown);
+    let result = observation.result.unwrap();
+    assert_eq!(result.answer, &public_answer[..MAX_TURN_ANSWER_BYTES - 1]);
+    assert!(result.answer_truncated);
+    assert!(!result.needs_reconciliation);
 
     let after = store.branches(&actor, &s.id).unwrap()[0].clone();
     assert_eq!(after.head, admitted.head);

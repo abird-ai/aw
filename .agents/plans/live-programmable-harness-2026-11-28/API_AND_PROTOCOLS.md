@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations and implemented five-method control-v2 stdio subset recorded below.
+Status: target implementation specification; native Agent operations and implemented six-method control-v2 stdio subset recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -18,14 +18,14 @@ foundation. HP-4 onward expand independent component implementations over it.
 |---|---|---|
 | Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs, exact-Turn Jobs and original Operations facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
-| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 describe/get/send/cancel/operation lookup | Expand the same shared domain contract over existing owners |
+| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 describe/get/send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
 | MCP server | No general AW control server | Feature-gated adapter over Service |
 | Process Extension | aw-extensions ABI 2 tools/hooks/prompts | Separate successor ABI for scoped full-duplex callbacks |
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
-AW control v2 has the five-method stdio implementation described below; the
+AW control v2 has the six-method stdio implementation described below; the
 remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
 retain their actual validation and replay behavior.
 
@@ -86,7 +86,7 @@ return `Closing` after admission. Closing includes lifecycle retirement and
 settlement; ordinary exact-Turn cancellation remains a separate operation.
 The legacy creator/close adapters delegate to these same native operations.
 
-Direct submission and exact-Turn cancellation are also implemented:
+Direct submission and exact-Turn observation/cancellation are also implemented:
 
 ```rust
 impl Agents<'_> {
@@ -104,6 +104,12 @@ impl Agents<'_> {
 }
 
 impl Jobs<'_> {
+    pub fn get(
+        &self,
+        context: &CallContext<'_>,
+        canonical_turn_ref: &str,
+    ) -> Result<Option<AgentTurnView>>;
+
     pub fn cancel<R: InputRuntime + ?Sized>(
         &self,
         context: &CallContext<'_>,
@@ -160,6 +166,7 @@ runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
 | `system.describe` | Empty object | Version, immutable origin Agent ref, supported methods and bounded limits |
 | `agents.get` | Canonical `agent_ref` | Reduced Agent state, decimal revision/active Turn and effective permissions |
 | `agents.send` | Canonical `agent_ref`, text, optional decimal `expected_revision` | Original queue request ID/state/revision and optional allocated Turn |
+| `jobs.get` | Exact canonical `execution_ref` | Echoed exact Turn plus an explicit observation or null; independent run, attachment, provider and retained-result facts |
 | `jobs.cancel` | Exact canonical `execution_ref`, optional decimal `expected_revision` | Original Control request ID, exact Turn and Control state |
 | `operations.get` | Original `operation_key` inside params | Echoed key plus an explicitly present original operation or null |
 
@@ -182,7 +189,7 @@ uncorrelated invalid-frame event; the typed client closes that connection.
 
 `aw_client::StdioClient<R, W>` takes caller-established trusted AsyncRead/AsyncWrite
 pipes. It offers `attach`, `attach_to`, `description`, `describe`, `get`, `send`
-and `cancel`, plus read-only `operation(&key)`; `aw_client::contracts` re-exports
+and `cancel`, plus read-only `operation(&key)` and `job(&turn_ref)`; `aw_client::contracts` re-exports
 the shared types. It performs no
 process spawn, host discovery, automatic reconnect or mutation retry. One call is
 in flight. Taking both pipes before awaiting ensures cancellation, timeout,
@@ -258,9 +265,84 @@ request; it says nothing about the original mutation's effects.
 `StdioClient::operation(&key)` performs this read without implicit replay.
 It remains available when the original runtime route is gone. Queue Settled and
 Control Applied retain their original meanings; they are not terminal Turn
-outcomes. Full journal/result observation and read/watch cursors remain pending.
+outcomes. Exact Turn/result observation is implemented below; read/watch cursors
+remain pending.
 Lookup reuses the bounded original audit reads and Session index; it does not
 introduce an O(1) operation index or automatic polling.
+
+### Implemented exact Turn/result observation
+
+Native `Service::jobs().get(&context, canonical_turn_ref)` returns
+`Result<Option<AgentTurnView>>`. Attached `StdioClient::job(&TurnRef)` returns
+`JobLookup` through the shared `jobs.get` method. Both require an exact canonical
+Agent Turn; Agent roots, relative refs and finite Job/Node suffixes are refused.
+The native view and enums are re-exported from `aw_host::service`.
+
+One read transaction checks origin and target View, then the original context
+source authorization before disclosing a retained run or answer. Revocation of
+imported or derived source access still applies after later checkpoints. The
+query uses the original run's exact Session/branch/Turn identity; retries have
+separate Turn identities. A live route is unnecessary.
+
+| Field | Meaning |
+|---|---|
+| `status` | Original run status: `running`, `completed`, `failed`, `cancelled`, `incomplete` or recovered `interrupted` |
+| `attachment` | Original history attachment: `pending`, `attached`, `conflict` or legacy `unattached` |
+| `provider_dispatch_unknown` | Whether the original attempt currently records unknown dispatch; false also includes known in-flight work and does not promise settlement or zero charge |
+| `result` | Explicit null when no final result is retained; otherwise the bounded public final answer, even while attachment is pending or conflicted |
+| `result.answer_truncated` | Whether the retained answer was truncated for this response; the returned prefix is at most 65536 UTF-8 bytes and ends on a character boundary |
+| `result.needs_reconciliation` | The immutable final Turn's original tool-effect reconciliation flag; it does not track later reconciliation or replace provider uncertainty |
+
+The read has no outer operation key:
+
+```json
+{
+  "v": 2,
+  "id": "turn-17",
+  "method": "jobs.get",
+  "params": { "execution_ref": "/d:local/i:alice/p:repo/a:root/t:17" }
+}
+```
+
+A completed answer with a history attachment conflict is an ordinary factual
+result, not permission to invoke the provider again:
+
+```json
+{
+  "v": 2,
+  "id": "turn-17",
+  "result": {
+    "method": "jobs.get",
+    "value": {
+      "execution_ref": "/d:local/i:alice/p:repo/a:root/t:17",
+      "observation": {
+        "status": "completed",
+        "attachment": "conflict",
+        "provider_dispatch_unknown": false,
+        "result": {
+          "answer": "The retained public answer.",
+          "answer_truncated": false,
+          "needs_reconciliation": false
+        }
+      }
+    }
+  }
+}
+```
+
+The response must match the complete requested Turn ref, including its Agent.
+Both `observation` and nested `result` must be present; explicit null is valid,
+omission is malformed. A null observation means no exact run exists in this
+read snapshot of a visible target. It does not await acceptance or prove no
+prior effects. A read error's `not_started` state concerns only this read.
+
+Only the public answer and original reconciliation fact are selected from the
+final node; prompts, private model context, provider errors, tool receipts and
+internal run IDs are excluded. The original answer is not modified by truncation.
+A known final-node reference with missing, malformed or mismatched data errors
+rather than turning into an empty answer. This bounded snapshot introduces no
+runtime, polling, retry, attachment or recovery action. Event cursors and finite
+Job observation remain separate foundation work.
 
 See [FOUNDATIONS](FOUNDATIONS.md#initial-implementation--agent-state) for scope.
 The remaining contracts in this document are targets unless explicitly identified
