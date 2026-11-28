@@ -1,4 +1,4 @@
-//! Typed native access to the host's original Agent state and staged Inputs.
+//! Typed native access to the host's original Agent lifecycle, state and staged Inputs.
 //!
 //! This facade shares a `SessionStore`; it does not create another Agent,
 //! lifecycle owner, runtime or mutation ledger. The initial methods preserve
@@ -11,13 +11,16 @@ use aw_store::SessionStore;
 use aw_tools::execution_ref::ExecutionRef;
 
 pub mod inputs;
+pub mod lifecycle;
 
 pub use aw_store::{
-    AgentAccessEntry, AgentAccessSnapshot, AgentAdmission, AgentInputAdd, AgentInputEdit,
-    AgentInputIntent, AgentInputPlanItem, AgentInputPlanSnapshot, AgentInputSendControl,
-    AgentLifecycle, AgentPermissions, AgentSnapshot,
+    AgentAccessEntry, AgentAccessSnapshot, AgentAdmission, AgentCreateAccess,
+    AgentCreateAccessGrant, AgentCreateRequest, AgentInputAdd, AgentInputEdit, AgentInputIntent,
+    AgentInputPlanItem, AgentInputPlanSnapshot, AgentInputSendControl, AgentLifecycle,
+    AgentPermissions, AgentSandboxSelection, AgentSnapshot, SessionBinding,
 };
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
+pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig};
 
 /// Reusable native service over the host's existing durable Store.
 ///
@@ -33,7 +36,7 @@ impl Service {
         Self { store }
     }
 
-    /// Borrow the Agent-state facade without allocating or cloning the Store.
+    /// Borrow the Agent facade without allocating or cloning the Store.
     #[inline]
     pub fn agents(&self) -> Agents<'_> {
         Agents { store: &self.store }
@@ -105,7 +108,7 @@ impl<'a> CallContext<'a> {
     }
 }
 
-/// Cheap borrowed Agent-state operations using the original Store owner.
+/// Cheap borrowed Agent operations using the original Store and host owners.
 ///
 /// `"."` selects the context's current Agent; other targets must be complete
 /// canonical Agent roots. An explicit target may be in another Project when

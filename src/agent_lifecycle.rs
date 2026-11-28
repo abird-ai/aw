@@ -10,8 +10,7 @@ use aw_agent_core::{
     ProviderSelection, ToolEffect,
 };
 use aw_store::{
-    AgentCreateContext, AgentCreateRequest, AgentLifecycle, AgentSnapshot, QueueState,
-    SessionBinding, SessionStore,
+    AgentCreateRequest, AgentLifecycle, AgentSnapshot, QueueState, SessionBinding, SessionStore,
 };
 use aw_store_api::SessionBackend;
 use aw_tools::execution_ref::ExecutionRef;
@@ -140,7 +139,7 @@ impl RootAgentClose {
 
 #[derive(Clone)]
 pub struct HostAgentClose {
-    store: SessionStore,
+    service: aw_host::Service,
     actor: PrincipalId,
     root: Arc<RootAgentClose>,
     router: Arc<agent_jobs::Router>,
@@ -159,7 +158,7 @@ impl HostAgentClose {
             ));
         }
         Ok(Self {
-            store,
+            service: aw_host::Service::from_store(store),
             actor,
             root,
             router,
@@ -170,9 +169,9 @@ impl HostAgentClose {
         self.root.canonical_ref()
     }
 
-    fn canonical_ref(&self, reference: &str) -> Result<String> {
+    fn canonical_ref<'a>(&'a self, reference: &'a str) -> Result<&'a str> {
         if reference == "." {
-            return Ok(self.root.canonical_ref().to_owned());
+            return Ok(self.root.canonical_ref());
         }
         let parsed =
             ExecutionRef::parse(reference).map_err(|_| Error::Denied("invalid Agent close ref"))?;
@@ -187,46 +186,46 @@ impl HostAgentClose {
         if !resolved.suffix().is_empty() {
             return Err(Error::Denied("Agent close requires an Agent root ref"));
         }
-        Ok(resolved.agent_ref().canonical())
+        Ok(reference)
     }
 
     pub async fn close(&self, reference: &str, expected_rev: Option<u64>) -> Result<AgentSnapshot> {
         let canonical = self.canonical_ref(reference)?;
-        if canonical == self.root.canonical_ref() {
-            return self.root.close(expected_rev).await;
-        }
+        let project = self
+            .root_ref()
+            .rsplit_once("/a:")
+            .ok_or(Error::Denied(
+                "host Agent close requires a canonical current Agent",
+            ))?
+            .0;
+        let context =
+            aw_host::CallContext::from_trusted_host(&self.actor, self.root_ref(), project)?;
+        self.service
+            .agents()
+            .close(&context, canonical, expected_rev, self)
+            .await
+    }
+}
 
-        let current = self
-            .store
-            .agent_close_preflight(&self.actor, &canonical, expected_rev)?;
-        if current.lifecycle == AgentLifecycle::Closed {
-            return Ok(current);
-        }
-        if !self.router.has_live_close_controller(&canonical)? {
-            return Err(Error::Conflict(
-                "non-current Agent has no live close controller",
-            ));
-        }
+impl aw_host::service::AgentCloseRuntime for HostAgentClose {
+    fn caller(&self) -> &PrincipalId {
+        &self.actor
+    }
 
-        let closing = self
-            .store
-            .agent_request_close(&self.actor, &canonical, expected_rev)?;
-        match self.router.request_live_close(&canonical) {
-            Ok(()) => Ok(closing),
-            Err(error) => {
-                let observed = self.store.agent_get(&self.actor, &canonical)?;
-                if observed.lifecycle == AgentLifecycle::Closed {
-                    Ok(observed)
-                } else {
-                    Err(match error {
-                        Error::Conflict(_) | Error::Denied(_) => Error::Conflict(
-                            "Agent close was requested, but its live close controller became unavailable",
-                        ),
-                        error => error,
-                    })
-                }
-            }
-        }
+    fn current_agent_ref(&self) -> &str {
+        self.root_ref()
+    }
+
+    async fn close_current(&self, expected_rev: Option<u64>) -> Result<AgentSnapshot> {
+        self.root.close(expected_rev).await
+    }
+
+    fn has_close_controller(&self, canonical_ref: &str) -> Result<bool> {
+        self.router.has_live_close_controller(canonical_ref)
+    }
+
+    fn request_close(&self, canonical_ref: &str) -> Result<()> {
+        self.router.request_live_close(canonical_ref)
     }
 }
 
@@ -899,13 +898,22 @@ impl HostAgentActivation {
     }
 }
 
+impl aw_host::service::AgentActivator for HostAgentActivation {
+    fn actor(&self) -> &PrincipalId {
+        &self.actor
+    }
+
+    fn activate(&self, canonical_ref: &str) -> Result<()> {
+        HostAgentActivation::activate(self, canonical_ref).map(|_| ())
+    }
+}
+
 #[derive(Clone)]
 pub struct HostAgentCreator {
-    store: SessionStore,
+    service: aw_host::Service,
     caller: PrincipalId,
     current_agent_ref: String,
     current_project_ref: String,
-    auto_sandbox_ref: String,
     binding: SessionBinding,
     execution_site: String,
     activation: HostAgentActivation,
@@ -922,7 +930,7 @@ impl HostAgentCreator {
     ) -> Result<Self> {
         let current_agent_ref = current_agent_ref.into();
         let current = store.agent_get(&caller, &current_agent_ref)?;
-        let auto_sandbox_ref = current.sandbox_ref.clone().ok_or(Error::Storage(
+        current.sandbox_ref.as_ref().ok_or(Error::Storage(
             "current Agent is missing its authoritative Sandbox binding",
         ))?;
         let stable_user = store.current_user(&caller)?;
@@ -941,11 +949,10 @@ impl HostAgentCreator {
             return Err(Error::Denied("invalid trusted Agent execution site"));
         }
         Ok(Self {
-            store,
+            service: aw_host::Service::from_store(store),
             caller,
             current_agent_ref,
             current_project_ref: current.project_ref,
-            auto_sandbox_ref,
             binding,
             execution_site,
             activation,
@@ -953,20 +960,21 @@ impl HostAgentCreator {
     }
 
     pub fn create(&self, request_id: &str, request: AgentCreateRequest) -> Result<AgentSnapshot> {
-        let snapshot = self.store.agent_create(
+        let context = aw_host::CallContext::from_trusted_host(
             &self.caller,
-            &AgentCreateContext {
-                current_project_ref: self.current_project_ref.clone(),
-                current_agent_ref: Some(self.current_agent_ref.clone()),
-                binding: self.binding.clone(),
-                auto_sandbox_ref: Some(self.auto_sandbox_ref.clone()),
-                request_id: Some(request_id.to_owned()),
-                execution_site: self.execution_site.clone(),
-            },
-            request,
+            &self.current_agent_ref,
+            &self.current_project_ref,
         )?;
-        let _ = self.activation.activate(&snapshot.canonical_ref)?;
-        Ok(snapshot)
+        self.service.agents().create(
+            &context,
+            request_id,
+            request,
+            aw_host::service::AgentCreateConfig {
+                binding: &self.binding,
+                execution_site: &self.execution_site,
+            },
+            &self.activation,
+        )
     }
 }
 
@@ -3715,15 +3723,22 @@ mod tests {
         router
             .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
             .unwrap();
-        let close = RootAgentClose::new(
-            store.clone(),
-            actor.clone(),
-            canonical.clone(),
-            owner.clone(),
-            Some(jobs),
-            router,
-        )
-        .unwrap();
+        let root_close = Arc::new(
+            RootAgentClose::new(
+                store.clone(),
+                actor.clone(),
+                canonical.clone(),
+                owner.clone(),
+                Some(jobs),
+                router.clone(),
+            )
+            .unwrap(),
+        );
+        let close = HostAgentClose::new(store.clone(), actor.clone(), root_close, router).unwrap();
+        let service = aw_host::Service::from_store(store.clone());
+        let project = canonical.rsplit_once("/a:").unwrap().0;
+        let context = aw_host::CallContext::from_trusted_host(&actor, &canonical, project).unwrap();
+        let agents = service.agents();
 
         owner.submit_bound_text(&agent, "close me").unwrap();
         let run_owner = owner.clone();
@@ -3738,16 +3753,31 @@ mod tests {
             .await
             .expect("provider must enter before root close");
 
-        let closed = tokio::time::timeout(std::time::Duration::from_secs(3), close.close(None))
-            .await
-            .expect("root close must reach factual terminal state")
-            .unwrap();
+        let other = PrincipalId::new("internal:fixture:other-close-caller").unwrap();
+        let other_context =
+            aw_host::CallContext::from_trusted_host(&other, &canonical, project).unwrap();
+        assert!(matches!(
+            agents.close(&other_context, ".", None, &close).await,
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(
+            store.agent_get(&actor, &canonical).unwrap().lifecycle,
+            AgentLifecycle::Open,
+        );
+
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            agents.close(&context, ".", None, &close),
+        )
+        .await
+        .expect("root close must reach factual terminal state")
+        .unwrap();
         assert_eq!(closed.lifecycle, AgentLifecycle::Closed);
         assert_eq!(closed.admission, aw_store::AgentAdmission::Held);
         let turn = task.await.unwrap();
         assert_eq!(turn.outcome, aw_agent_core::Outcome::Cancelled);
 
-        let replay = close.close(None).await.unwrap();
+        let replay = close.close(".", None).await.unwrap();
         assert_eq!(replay.lifecycle, AgentLifecycle::Closed);
         assert_eq!(replay.rev, closed.rev);
     }
@@ -3826,13 +3856,20 @@ mod tests {
             child_router,
         )
         .unwrap();
+        let service = aw_host::Service::from_store(store.clone());
+        let root_project = format!(
+            "/d:{}/i:{}/p:{}",
+            root_binding.domain_handle, root_binding.identity_handle, root_binding.project_handle,
+        );
+        let context =
+            aw_host::CallContext::from_trusted_host(&actor, &root_ref, &root_project).unwrap();
         let creator = HostAgentCreator::new(
             store.clone(),
             actor.clone(),
             root_ref.clone(),
-            binding,
+            binding.clone(),
             "local",
-            activation,
+            activation.clone(),
         )
         .unwrap();
         let request = AgentCreateRequest {
@@ -3844,10 +3881,52 @@ mod tests {
             ),
             ..Default::default()
         };
-        let created = creator
-            .create("host-activation-task-1", request.clone())
+        struct UnavailableActivation<'a>(&'a HostAgentActivation);
+
+        impl aw_host::service::AgentActivator for UnavailableActivation<'_> {
+            fn actor(&self) -> &PrincipalId {
+                aw_host::service::AgentActivator::actor(self.0)
+            }
+
+            fn activate(&self, _: &str) -> Result<()> {
+                Err(Error::Conflict("fixture activation unavailable"))
+            }
+        }
+
+        let config = aw_host::service::AgentCreateConfig {
+            binding: &binding,
+            execution_site: "local",
+        };
+        assert!(matches!(
+            service.agents().create(
+                &context,
+                "host-activation-task-1",
+                request.clone(),
+                config,
+                &UnavailableActivation(&activation),
+            ),
+            Err(Error::Conflict("fixture activation unavailable"))
+        ));
+        let published = service
+            .agents()
+            .list(&context, Some(&redirected_project), None, 8)
+            .unwrap();
+        assert_eq!(published.len(), 1);
+        assert!(!router.has_live_owner(&published[0].canonical_ref).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let created = service
+            .agents()
+            .create(
+                &context,
+                "host-activation-task-1",
+                request.clone(),
+                config,
+                &activation,
+            )
             .unwrap();
 
+        assert_eq!(created.canonical_ref, published[0].canonical_ref);
         assert_eq!(created.project_ref, redirected_project);
         assert_eq!(
             created.sandbox_ref.as_deref(),
@@ -3873,13 +3952,6 @@ mod tests {
         assert_eq!(replay.canonical_ref, created.canonical_ref);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        let service = aw_host::Service::from_store(store.clone());
-        let root_project = format!(
-            "/d:{}/i:{}/p:{}",
-            root_binding.domain_handle, root_binding.identity_handle, root_binding.project_handle,
-        );
-        let context =
-            aw_host::CallContext::from_trusted_host(&actor, &root_ref, &root_project).unwrap();
         let inputs = service.inputs(router.as_ref());
         let empty = inputs.list(&context, &created.canonical_ref).unwrap();
         assert!(empty.items.is_empty());
@@ -3957,24 +4029,29 @@ mod tests {
         assert!(sent.items.is_empty());
         assert_eq!(sent.inputs_rev, staged.inputs_rev + 1);
 
-        let followup_settled = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                let snapshot = store.agent_get(&actor, &created.canonical_ref).unwrap();
-                if calls.load(Ordering::SeqCst) == 2 && snapshot.active_turn.is_none() {
-                    break snapshot;
+        let (followup_settled, followup) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let snapshot = store.agent_get(&actor, &created.canonical_ref).unwrap();
+                    let settled = original_owner
+                        .queue_list()
+                        .unwrap()
+                        .into_iter()
+                        .find(|fact| {
+                            fact.state == QueueState::Settled
+                                && fact.claim.as_ref().is_some_and(|claim| claim.turn_id == 2)
+                        });
+                    if calls.load(Ordering::SeqCst) == 2 && snapshot.active_turn.is_none() {
+                        if let Some(fact) = settled {
+                            break (snapshot, fact);
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("sent staged follow-up must enter the existing queue and execute once");
+            })
+            .await
+            .expect("sent staged follow-up must execute once and retain its settled queue receipt");
         assert!(followup_settled.rev > agent_rev_before_send);
-        let followup = original_owner
-            .queue_list()
-            .unwrap()
-            .into_iter()
-            .find(|fact| fact.claim.as_ref().is_some_and(|claim| claim.turn_id == 2))
-            .expect("the original owner must retain the settled follow-up");
         let (_, session, branch, site, epoch) = original_owner.bound_peer_scope();
         assert_eq!(followup.state, QueueState::Settled);
         assert!(followup.request.request_id.starts_with("hi_"));
@@ -4042,7 +4119,7 @@ mod tests {
             RootAgentClose::new(
                 store.clone(),
                 actor.clone(),
-                root_ref,
+                root_ref.clone(),
                 root_owner,
                 None,
                 router.clone(),
@@ -4051,8 +4128,14 @@ mod tests {
         );
         let host_close =
             HostAgentClose::new(store.clone(), actor.clone(), root_close, router.clone()).unwrap();
-        let closing = host_close
-            .close(&created.canonical_ref, Some(followup_settled.rev))
+        let closing = service
+            .agents()
+            .close(
+                &context,
+                &created.canonical_ref,
+                Some(followup_settled.rev),
+                &host_close,
+            )
             .await
             .unwrap();
         assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
@@ -4076,6 +4159,84 @@ mod tests {
             .unwrap();
         assert_eq!(close_replay.lifecycle, AgentLifecycle::Closed);
         assert_eq!(close_replay.rev, closed.rev);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // A retained creator cannot use a revoked current Agent as its
+        // implicit context for a fresh task-less creation elsewhere.
+        let parent_owner = PrincipalId::new("internal:fixture:shared-parent-owner").unwrap();
+        let (parent, parent_branch) = store
+            .create(&parent_owner, "shared parent", binding.clone())
+            .unwrap();
+        let parent_binding = store
+            .agent_binding(&parent_owner, &parent.id, &parent_branch.id)
+            .unwrap();
+        let parent_ref = format!(
+            "/d:{}/i:{}/p:{}/a:{}",
+            parent_binding.domain_handle,
+            parent_binding.identity_handle,
+            parent_binding.project_handle,
+            parent_binding.agent_handle,
+        );
+        let group = store
+            .create_principal_group(
+                &parent_owner,
+                None,
+                "creation callers",
+                std::slice::from_ref(&actor),
+            )
+            .unwrap();
+        let parent_snapshot = store.agent_get(&parent_owner, &parent_ref).unwrap();
+        let granted = store
+            .agent_access_set_ref(
+                &parent_owner,
+                &parent_ref,
+                &group.reference,
+                Some(aw_store::AgentPermissions {
+                    view: true,
+                    ..Default::default()
+                }),
+                parent_snapshot.rev,
+            )
+            .unwrap();
+        let retained = HostAgentCreator::new(
+            store.clone(),
+            actor.clone(),
+            parent_ref.clone(),
+            binding,
+            "local",
+            activation,
+        )
+        .unwrap();
+        store
+            .agent_access_set_ref(
+                &parent_owner,
+                &parent_ref,
+                &group.reference,
+                None,
+                granted.rev,
+            )
+            .unwrap();
+        let before = service.agents().list(&context, None, None, 64).unwrap();
+        let root_sandbox = store
+            .agent_get(&actor, &root_ref)
+            .unwrap()
+            .sandbox_ref
+            .unwrap();
+        assert!(matches!(
+            retained.create(
+                "revoked-parent-create",
+                AgentCreateRequest {
+                    project: Some(root_project.clone()),
+                    sandbox: aw_store::AgentSandboxSelection::Existing(root_sandbox),
+                    ..Default::default()
+                }
+            ),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(
+            service.agents().list(&context, None, None, 64).unwrap(),
+            before
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(state_dir);
     }

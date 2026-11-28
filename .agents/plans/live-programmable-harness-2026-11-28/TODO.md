@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; Agent-state and staged Inputs service extractions implemented.
+Status: HP-1 in progress; Agent state, creation, close and staged Inputs service extractions implemented.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -28,10 +28,14 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Extract the real Agent-state subset into opt-in `aw-host/service`: borrowed trusted CallContext, shared Store-backed list/get/edit/admission/access operations, and existing stdio delegation with public projections.
 - [x] Revalidate the source baseline and qualify the native consumer, real stdio adapter, existing shared-owner regressions and default/minimal feature cuts.
 
-### This commit — native staged Inputs
+### `8c198be` — native staged Inputs
 
 - [x] Extract staged Inputs list/add/edit/delete/send with concrete original-owner ports, legacy delegation and original Store receipt/uncertainty semantics; qualify real native/legacy replay and retained-owner rollback.
 - [x] Qualify original-owner uncertainty and replay with an external native consumer; compile the durable adapter and pass strict host Clippy.
+
+### This commit — native Agent creation and close
+
+- [x] Extract native Agent creation and close through the original activation/lifecycle owners, adapt legacy wrappers and qualify failure/replay, current revocation and actual Turn cancellation.
 
 ## Uncommitted
 
@@ -119,7 +123,7 @@ See [LEARNING_AND_DELIVERY](LEARNING_AND_DELIVERY.md).
 
 ## Tests and verification
 
-The HP-1 Agent-state and staged Inputs slices have focused runtime coverage below. Full
+The HP-1 Agent-state, lifecycle and staged Inputs slices have focused runtime coverage below. Full
 foundation runtime gates remain open; these checks do not establish SDK/MCP parity
 or live revision activation.
 The foundation reuses V1/V2/V7 plus the existing native composition scenario in V3.
@@ -191,7 +195,7 @@ contracts and runtime gates remain open.
 
 ### Staged Inputs checkpoint — 2026-11-28
 
-Baseline: `22bdf9d05df480a1c9fdc9562d5f3890ce18e9ad`. This commit records the staged Inputs extraction.
+Baseline: `22bdf9d05df480a1c9fdc9562d5f3890ce18e9ad`. Commit `8c198be` records the staged Inputs extraction.
 
 - Native `Service::inputs(&runtime)` with typed `list/add/edit/delete/send`.
 - Concrete associated `InputOwner` retained across prepare/bind/stage/publication
@@ -220,7 +224,56 @@ This adds one focused external failure scenario and extends the existing real
 lifecycle scenario; it creates no fixture matrix. Pinned Rust **1.98.1** remains
 unqualified. Full/minimal/stateless feature wiring is unchanged by this slice.
 
-Next: complete shared contract coverage and extract direct `agents.send(text)`,
-create/activation and cancel/close through their original owners. Direct send is
+The next lifecycle extraction below now shares create/activation and close.
+Direct `agents.send(text)` and exact Turn cancellation remain open; direct send is
 not hidden `inputs.add` + `inputs.send`. Canonical control-v2 receipts, attached
 SDK/MCP, composition and live activation remain open; HP-1 and V1–V7 are not closed.
+
+### Agent creation and close checkpoint — 2026-11-28
+
+Baseline: `8c198bebff543394724c4098c9330af506de7505`. This commit records native Agent creation and close.
+
+Owned source: `crates/aw-host/src/{service.rs,service/lifecycle.rs}` and
+`src/agent_lifecycle.rs`. The original Store, HostAgentActivation, RootAgentClose,
+Router and Actor owners still execute the work. The shared coordinator queue and
+mature root README were not edited.
+
+- Native `Agents::create` takes the existing request, borrowed trusted execution
+  configuration and generic activation port. Store publication precedes original
+  host activation; task-bearing same-key replay recovers the published Agent.
+  Task-less creation has no new idempotency guarantee.
+- Native `Agents::close` composes the original current or routed close owner.
+  Exact caller/current-Agent binding is checked before effects. Current close
+  waits for settlement; routed close can return `Closing`, with factual
+  already-closed replay independent of a surviving routed controller.
+- Legacy HostAgentCreator/HostAgentClose delegate to those operations. Live
+  current-Agent View is deliberately checked on every create call: a retained
+  task-less creator cannot continue after parent-context access is revoked.
+- No added dependency, feature, schema, migration, registry, scheduler, boxed
+  future or service-owned receipt state machine. The service/config/ports borrow
+  handles and use generic dispatch.
+
+Passed with installed Rust/Cargo **1.95.0**:
+
+| Check | Result |
+|---|---|
+| `cargo test -p aw-cli --lib --no-default-features --features durable --locked --offline agent_lifecycle::tests:: -- --test-threads=1` | 2 passed: native task-bearing creation, post-publication activation failure and exact replay, original staged Inputs, routed close, parent revocation, wrong-caller close refusal and current close cancelling an actual running Turn |
+| `cargo check -p aw-cli --bin aw --no-default-features --features durable --locked --offline` | Production adapters compile |
+| `cargo clippy -p aw-host --lib --no-default-features --features service --locked --offline --no-deps -- -D warnings` | Passed |
+
+One intermediate run exposed an existing test observation race: an idle-looking
+Agent snapshot could precede the queue's terminal receipt. The existing scenario
+now waits for the actual `QueueState::Settled` fact; the focused rerun passed.
+No new fixture matrix was added. Two read-only reviews found no production
+blockers. The configured JobRuntime still participates in the original close path;
+active finite-Job cancellation was not separately exercised here.
+
+Existing feature-cut dead-code warnings remain. Pinned Rust **1.98.1** is not
+installed and remains unqualified. Feature wiring is unchanged.
+
+Next: direct host text submission and exact Turn cancellation through original
+ActorQueue/Control custody. The source audit in [FOUNDATIONS](FOUNDATIONS.md#next-extraction--direct-submission-and-exact-turn-cancellation)
+records the required host authorization at commit, caller/key fingerprint lookup,
+factual receipts after wake failure and lock-protected exact-Turn targeting.
+Canonical contracts, attached SDK/MCP, composition and live revision activation
+remain open; this checkpoint does not close HP-1 or V1–V7.

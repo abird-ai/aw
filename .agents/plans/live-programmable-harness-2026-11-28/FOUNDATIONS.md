@@ -1,7 +1,7 @@
 # Foundations — shared contracts, composition and integrated live runtime
 
 Date: 2026-11-28 · Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: **HP-1 in progress; Agent-state and staged Inputs extractions implemented, foundation exit open**
+Status: **HP-1 in progress; Agent state, creation, close and staged Inputs extracted, foundation exit open**
 Scope: HP-1–HP-3 are identifiers local to this plan, not new global AW/DL-200 phases.
 Parent: [README](README.md) · [Design](DESIGN.md) · [Queue](TODO.md)
 Contracts: [API and protocols](API_AND_PROTOCOLS.md) · Later work: [Authoring](AUTHORING.md)
@@ -105,10 +105,10 @@ This is a native state-service extraction, not delivery of the complete target
 control contract. It retains existing Store CAS and optional admission-revision
 semantics; operation-key receipts, budgets and owner-local observation remain open.
 At that checkpoint, creation, Input send/cancel and close remained in the original
-lifecycle/Input composition. The staged Inputs extraction below now shares its
-Send orchestration; create/activation and cancel/close still require intact
-extraction rather than replacement with bare Store mutations.
-Attached Rust, control v2 and the MCP server have not been added by this slice.
+lifecycle/Input composition. The extractions below now share staged Send,
+create/activation and close through those owners. Direct text submission and
+exact Turn cancellation remain open.
+Attached Rust, control v2 and the MCP server have not been added by these slices.
 
 The public-consumer scenario and real stdio integration check are recorded in
 [TODO](TODO.md). HP-1 and all foundation exit gates below remain open.
@@ -138,6 +138,63 @@ The latter must use direct original Input admission, not hidden draft mutations.
 The low-level native API takes its runtime route explicitly; the planned bound
 SDK uses the host's configured route. This keeps the Store service independent
 of the application-specific Router while allowing native static dispatch.
+
+### Agent creation and close — original lifecycle composition
+
+Baseline: `8c198bebff543394724c4098c9330af506de7505`.
+
+- `Agents::create(context, request_id, request, config, activation)` uses the
+  existing creation DTO and Store. Borrowed `AgentCreateConfig` carries trusted
+  execution binding/site; `AgentActivator` retains the original activation route.
+  The service checks the canonical stable-user principal before publication.
+- Current Agent View and the authoritative default Sandbox are resolved for each
+  create call. This deliberately tightens the old cached creator: retaining it
+  cannot permit fresh task-less creation after current-Agent access is revoked.
+  Destination, source/history, Sandbox and initial-task checks stay in Store.
+- Task-bearing creation retains the original prepared receipt. An activation
+  failure leaves its published Agent intact; same-key retry can activate that
+  Agent without dispatching a second initial task. A request ID does **not** make
+  task-less creation idempotent. Canonical control-v2 mutation identity is pending.
+- `Agents::close(context, reference, expected_rev, runtime)` uses
+  `AgentCloseRuntime`, bound to the exact caller and current Agent. Current close
+  awaits the original `RootAgentClose`; routed close preserves Store preflight,
+  close admission and the original controller signal. An already-closed Agent
+  needs no surviving routed controller; signal failure re-observes factual state.
+- Root `HostAgentCreator` and `HostAgentClose` delegate to the native facet.
+  Provider/worker activation, pending Input retirement, Turn cancellation,
+  finite-Job quiescence and terminal settlement remain in their existing owners.
+  Current close returns the settled result; routed close can return `Closing`.
+- These are generic borrowed integration ports, with no boxed future, new
+  manager, dependency, registry, scheduler or lifecycle receipt ledger.
+
+Verification extends the existing two real lifecycle scenarios. It covers
+post-publication activation failure and replay, authorized cross-Project creation,
+native/legacy interoperability, parent-access revocation, routed child close and
+current-Agent close cancelling a running Turn. Finite-Job close composition remains
+in its original implementation; this slice does not separately qualify cancellation
+of an actively running finite Job.
+
+### Next extraction — direct submission and exact Turn cancellation
+
+Direct `agents.send(text)` should reuse the original encrypted ActorQueue admission
+and host-minted message sequence. It must not mutate drafts or fabricate a model
+`ToolContext`. Separate authenticated host Submit authorization from the existing
+model/delegation checks, and recheck it inside the original acceptance transaction.
+
+Extend original Queue/Control custody only where needed for the authenticated
+caller/key namespace and immutable semantic fingerprint. That fingerprint includes
+method, target, payload and revision precondition; same-key retargeting must
+conflict. A session-local lookup or key hashed together with the target cannot
+enforce that rule. Preserve existing request namespaces and return storage errors
+instead of interpreting them as missing receipts.
+
+Reuse the original reduced queue projection where sufficient. Pending acceptance
+has no invented execution reference, and a failed worker wake does not erase
+acceptance. Exact Turn cancellation belongs to `jobs.cancel`: match the requested
+Turn while holding the original owner's state lock, then use its original Control
+receipt and controller. An unlocked check followed by cancellation could affect a
+later Turn. Prepared/unknown custody blocks blind replay; applied cancellation
+does not itself mean the Turn or external effects have settled.
 
 ### Entry and exit
 

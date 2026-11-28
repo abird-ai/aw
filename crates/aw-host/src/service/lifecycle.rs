@@ -1,0 +1,177 @@
+//! Agent publication and close composition using the original host owners.
+//!
+//! The Store remains the durable lifecycle and creation-custody owner. Hosts
+//! provide their existing activation route and close controller; the service
+//! does not construct a second Agent runtime or infer execution authority from
+//! a request.
+
+use super::{Agents, CallContext};
+use aw_agent_core::{Error, PrincipalId, Result};
+use aw_store::{
+    AgentCreateContext, AgentCreateRequest, AgentLifecycle, AgentSnapshot, SessionBinding,
+};
+use std::future::Future;
+
+/// Trusted execution configuration for creating an Agent.
+///
+/// This configuration comes from the embedding host, independently of request
+/// fields. It is deliberately not serializable. The current Agent, Project,
+/// caller and default Sandbox are resolved through the authenticated context
+/// and original Store.
+#[derive(Clone, Copy, Debug)]
+pub struct AgentCreateConfig<'a> {
+    pub binding: &'a SessionBinding,
+    pub execution_site: &'a str,
+}
+
+/// The host's existing post-publication activation route.
+///
+/// Implementations retain their original provider selection, source grants,
+/// tool configuration, live-owner registration and worker-readiness checks.
+/// Activating an already-live canonical Agent must reuse its original owner.
+pub trait AgentActivator {
+    /// Exact runtime principal selected by trusted host configuration.
+    fn actor(&self) -> &PrincipalId;
+
+    /// Activate an already-published canonical Agent through its original route.
+    fn activate(&self, canonical_ref: &str) -> Result<()>;
+}
+
+/// The original host lifecycle owners for a bound current Agent and its routes.
+///
+/// This port does not replace Turn cancellation, finite-Job quiescence, pending
+/// Input retirement or terminal Store settlement. `close_current` must compose
+/// those existing owners and return their factual terminal result.
+pub trait AgentCloseRuntime {
+    fn caller(&self) -> &PrincipalId;
+
+    fn current_agent_ref(&self) -> &str;
+
+    fn close_current(
+        &self,
+        expected_rev: Option<u64>,
+    ) -> impl Future<Output = Result<AgentSnapshot>> + Send;
+
+    fn has_close_controller(&self, canonical_ref: &str) -> Result<bool>;
+
+    /// Signal the original routed controller after durable close admission.
+    fn request_close(&self, canonical_ref: &str) -> Result<()>;
+}
+
+impl Agents<'_> {
+    /// Publish an Agent through the original Store, then activate its live owner.
+    ///
+    /// The current Agent's View access and authoritative Sandbox default are
+    /// resolved for this call. All destination, history, Sandbox and task
+    /// publication checks remain in the original Store.
+    ///
+    /// Task-bearing creation preserves the Store's existing prepared receipt
+    /// and replay semantics. Passing `request_id` does not make task-less
+    /// creation idempotent. If activation fails after publication, the durable
+    /// Agent remains published; this method does not invent a rollback or retry
+    /// ledger.
+    pub fn create<A: AgentActivator + ?Sized>(
+        &self,
+        context: &CallContext<'_>,
+        request_id: &str,
+        request: AgentCreateRequest,
+        config: AgentCreateConfig<'_>,
+        activation: &A,
+    ) -> Result<AgentSnapshot> {
+        let current = self
+            .store
+            .agent_get(context.caller, context.current_agent_ref)?;
+        let auto_sandbox_ref = current.sandbox_ref.ok_or(Error::Storage(
+            "current Agent is missing its authoritative Sandbox binding",
+        ))?;
+        let stable_user = self.store.current_user(context.caller)?;
+        let canonical_owner = aw_store::stable_user_principal(&stable_user.user_id)?;
+        if activation.actor() != &canonical_owner {
+            return Err(Error::Denied(
+                "host Agent activation principal is not the caller's canonical stable user",
+            ));
+        }
+        if config.execution_site.is_empty()
+            || config.execution_site.len() > 128
+            || !config.execution_site.is_ascii()
+            || config.execution_site.chars().any(char::is_control)
+        {
+            return Err(Error::Denied("invalid trusted Agent execution site"));
+        }
+
+        let snapshot = self.store.agent_create(
+            context.caller,
+            &AgentCreateContext {
+                current_project_ref: current.project_ref,
+                current_agent_ref: Some(context.current_agent_ref.to_owned()),
+                binding: config.binding.clone(),
+                auto_sandbox_ref: Some(auto_sandbox_ref),
+                request_id: Some(request_id.to_owned()),
+                execution_site: config.execution_site.to_owned(),
+            },
+            request,
+        )?;
+        activation.activate(&snapshot.canonical_ref)?;
+        Ok(snapshot)
+    }
+
+    /// Close through the original current or routed lifecycle controller.
+    ///
+    /// Current-Agent close waits for its original owner to settle. A routed
+    /// close may return `Closing` after acceptance; observe the original Store
+    /// for its eventual terminal result. Closing is not a synonym for merely
+    /// cancelling the active Turn.
+    pub async fn close<R: AgentCloseRuntime + ?Sized>(
+        &self,
+        context: &CallContext<'_>,
+        reference: &str,
+        expected_rev: Option<u64>,
+        runtime: &R,
+    ) -> Result<AgentSnapshot> {
+        if runtime.caller() != context.caller
+            || runtime.current_agent_ref() != context.current_agent_ref
+        {
+            return Err(Error::Denied(
+                "host Agent close binding differs from the call context",
+            ));
+        }
+        let canonical = context.resolve_agent(reference)?;
+        if canonical == runtime.current_agent_ref() {
+            return runtime.close_current(expected_rev).await;
+        }
+
+        // Durable authorization and revision checks precede live topology
+        // lookup. Already-closed Agents require no surviving controller.
+        let current = self
+            .store
+            .agent_close_preflight(context.caller, canonical, expected_rev)?;
+        if current.lifecycle == AgentLifecycle::Closed {
+            return Ok(current);
+        }
+        if !runtime.has_close_controller(canonical)? {
+            return Err(Error::Conflict(
+                "non-current Agent has no live close controller",
+            ));
+        }
+
+        let closing = self
+            .store
+            .agent_request_close(context.caller, canonical, expected_rev)?;
+        match runtime.request_close(canonical) {
+            Ok(()) => Ok(closing),
+            Err(error) => {
+                let observed = self.store.agent_get(context.caller, canonical)?;
+                if observed.lifecycle == AgentLifecycle::Closed {
+                    Ok(observed)
+                } else {
+                    Err(match error {
+                        Error::Conflict(_) | Error::Denied(_) => Error::Conflict(
+                            "Agent close was requested, but its live close controller became unavailable",
+                        ),
+                        error => error,
+                    })
+                }
+            }
+        }
+    }
+}

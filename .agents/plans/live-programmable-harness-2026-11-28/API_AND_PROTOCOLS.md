@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent-state and staged Inputs subsets recorded below.
+Status: target implementation specification; native Agent-state, creation/close and staged Inputs subsets recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -16,7 +16,7 @@ foundation. HP-4 onward expand independent component implementations over it.
 
 | Surface | Current source | Proposed transition |
 |---|---|---|
-| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent-state and Inputs facets | Extend Service through the same original owners |
+| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state and Inputs facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
 | Headless stdio | aw.rpc v1, underscore method names | Explicit aw.rpc v2 with dot-separated methods |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
@@ -41,6 +41,50 @@ using the existing Input DTOs and mutation receipts. Its narrow generic
 through staging and rollback. Root `HostAgentInputs` delegates to this facade.
 This low-level composition takes the trusted runtime route explicitly; the
 planned bound SDK uses the already-configured route.
+
+The same `Agents` facet also exposes creation and close through the original host
+owners. These are the current native signatures; trusted integration ports and
+configuration are re-exported from `aw_host::service`:
+
+```rust
+impl Agents<'_> {
+    pub fn create<A: AgentActivator + ?Sized>(
+        &self,
+        context: &CallContext<'_>,
+        request_id: &str,
+        request: AgentCreateRequest,
+        config: AgentCreateConfig<'_>,
+        activation: &A,
+    ) -> Result<AgentSnapshot>;
+
+    pub async fn close<R: AgentCloseRuntime + ?Sized>(
+        &self,
+        context: &CallContext<'_>,
+        reference: &str,
+        expected_rev: Option<u64>,
+        runtime: &R,
+    ) -> Result<AgentSnapshot>;
+}
+```
+
+| Integration type | Current contract |
+|---|---|
+| `AgentCreateConfig<'a>` | Borrowed `binding: &'a SessionBinding` and `execution_site: &'a str`; trusted host configuration, no Deserialize |
+| `AgentActivator` | `actor() -> &PrincipalId` and `activate(canonical_ref) -> Result<()>`; original post-publication activation, reusing an already-live owner |
+| `AgentCloseRuntime` | Borrowed `caller()` / `current_agent_ref()`; `close_current(expected_rev)` returns a Send future with `Result<AgentSnapshot>`; `has_close_controller(canonical_ref)` and `request_close(canonical_ref)` reach original routes |
+
+Create resolves current-Agent View and Sandbox per call, then uses the original
+Store publication and task-bearing replay. The live View check deliberately
+prevents a retained creator from creating a fresh task-less Agent after revocation.
+An activation failure preserves durable publication. A request ID alone does not
+make task-less creation idempotent; these legacy identities are not the future
+canonical `operation_key` contract.
+
+Close requires its runtime's exact caller/current-Agent binding to match the
+context. Current close waits for its original lifecycle owner; routed close may
+return `Closing` after admission. Closing includes lifecycle retirement and
+settlement; ordinary exact-Turn cancellation remains a separate operation.
+The legacy creator/close adapters delegate to these same native operations.
 
 See [FOUNDATIONS](FOUNDATIONS.md#initial-implementation--agent-state) for scope.
 The remaining contracts in this document are targets; these extractions do not
