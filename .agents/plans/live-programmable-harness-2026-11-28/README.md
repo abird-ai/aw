@@ -5,7 +5,7 @@ Co-authors: ChatGPT GPT-6 Astra Pro
 Owner: @chatgpt-aw-harness-design (plan coordination)
 Date: 2026-11-28 (Asia/Singapore)
 Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: **Foundation-first plan: HP-1–3 establish the shared contracts and working SDK/MCP substrate; runtime implementation pending.**
+Status: **HP-1 implementation started: typed Agent-state service and stdio integration. HP-1–3 foundation exit remains open; see [TODO](TODO.md) for delivered scope and checks.**
 
 ## Goal
 
@@ -26,7 +26,8 @@ UX plan and frozen physical Sandbox implementation remain outside this work.
 Read [IMPLEMENTATION.md](IMPLEMENTATION.md) for the phase map, dependencies,
 milestones, Rust engineering rules and focused verification strategy.
 Read [API_AND_PROTOCOLS.md](API_AND_PROTOCOLS.md) for canonical proposed public
-contracts. All new APIs are target design, not claims about the shipped version.
+contracts. Target APIs remain design unless explicitly recorded as implemented in
+[FOUNDATIONS](FOUNDATIONS.md) and [TODO](TODO.md).
 
 | File | Contents |
 |---|---|

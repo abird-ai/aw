@@ -9,6 +9,7 @@ description = "Thin reusable host composition: policy, Agent and original tool e
 
 [features]
 default = []
+service = ["dep:aw-store"]
 sessions = ["dep:aw-session"]
 source-effects = ["dep:aw-store", "dep:aw-platform", "dep:tokio", "dep:serde_json"]
 git-source-effects = ["source-effects", "dep:aw-git", "dep:getrandom", "dep:serde"]
@@ -29,6 +30,7 @@ aw-git = { path = "../aw-git", version = "=0.15.0", optional = true, features = 
 tokio = { version = "=1.48.0", default-features = false, features = ["time", "macros", "rt"], optional = true }
 
 [dev-dependencies]
+aw-store-api = { path = "../aw-store-api", version = "=0.15.0" }
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
 tokio = { version = "=1.48.0", default-features = false, features = ["rt", "macros"] }
 

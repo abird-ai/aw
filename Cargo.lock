@@ -408,6 +408,7 @@ dependencies = [
  "aw-policy",
  "aw-session",
  "aw-store",
+ "aw-store-api",
  "aw-tools",
  "aw-tools-adapter",
  "getrandom 0.3.4",

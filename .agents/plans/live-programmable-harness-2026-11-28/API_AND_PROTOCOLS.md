@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: implementation specification; these target APIs are not shipped.
+Status: target implementation specification; initial native Agent-state subset recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -16,7 +16,7 @@ foundation. HP-4 onward expand independent component implementations over it.
 
 | Surface | Current source | Proposed transition |
 |---|---|---|
-| Embedded Rust | AgentBuilder, aw-host LocalHost, individual host modules | Service with typed domain facets over the same owners |
+| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent-state facet | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
 | Headless stdio | aw.rpc v1, underscore method names | Explicit aw.rpc v2 with dot-separated methods |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
@@ -28,6 +28,16 @@ Process Extension ABI. A matching integer never implies compatibility.
 AW control v2 and successor Extension ABI 3 are adopted design values for this
 plan, not claims that those versions are implemented. Legacy decoders retain
 their actual validation and replay behavior.
+
+### Implemented native subset
+
+The initial `aw-host/service` feature exposes `Service`, borrowed `CallContext`
+and `Agents`. The facet supports `list/get/edit/admission/access_list/access_set`
+with existing Store DTOs, errors and revision rules. The current stdio state
+adapter delegates to it while retaining legacy method names and JSON projections.
+See [FOUNDATIONS](FOUNDATIONS.md#initial-implementation--agent-state) for scope.
+The remaining contracts in this document are targets; this extraction does not
+advertise control v2, operation-key receipts, attached parity or an MCP server.
 
 ### Foundation delivery contract
 

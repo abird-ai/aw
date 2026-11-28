@@ -4196,6 +4196,13 @@ impl StdioAgentStatePort {
 
 impl aw::headless::AgentStatePort for StdioAgentStatePort {
     fn apply(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        let service = aw_host::Service::from_store(self.store.clone());
+        let context = aw_host::CallContext::from_trusted_host(
+            &self.caller,
+            &self.current_agent_ref,
+            &self.current_project_ref,
+        )?;
+        let agents = service.agents();
         match method {
             "agent_list" => {
                 let project = params
@@ -4228,12 +4235,8 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
                     .unwrap_or(64);
                 let limit =
                     usize::try_from(limit).map_err(|_| Error::Limit("invalid Agent list limit"))?;
-                let cursor = agent_ref_text(&params, "cursor", false)?
-                    .map(|reference| canonical_agent_ref(None, reference))
-                    .transpose()?;
-                let items =
-                    self.store
-                        .agent_list(&self.caller, project, cursor.as_deref(), limit)?;
+                let cursor = agent_ref_text(&params, "cursor", false)?;
+                let items = agents.list(&context, Some(project), cursor, limit)?;
                 let next_cursor = (items.len() == limit)
                     .then(|| items.last().map(|item| item.canonical_ref.clone()))
                     .flatten();
@@ -4245,25 +4248,23 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
             }
             "agent_get" => {
                 let names = view_projection::include(&params, false)?;
-                let reference = self.current_or_canonical_ref(&params, false)?;
-                let snapshot = self.store.agent_get(&self.caller, &reference)?;
+                let reference = agent_ref_text(&params, "ref", false)?.unwrap_or(".");
+                let snapshot = agents.get(&context, reference)?;
                 view_projection::append(agent_snapshot_value(&snapshot), &names, &())
             }
             "agent_edit" => {
-                let reference = self.current_or_canonical_ref(&params, true)?;
+                let reference = agent_ref_text(&params, "ref", true)?.unwrap_or(".");
                 let expected_rev = agent_expected_rev(&params, true)?
                     .ok_or(Error::Protocol("agent_edit rev is required"))?;
                 let title = params
                     .get("title")
                     .and_then(serde_json::Value::as_str)
                     .ok_or(Error::Protocol("agent_edit title must be a string"))?;
-                let snapshot =
-                    self.store
-                        .agent_edit(&self.caller, &reference, expected_rev, title)?;
+                let snapshot = agents.edit(&context, reference, expected_rev, title)?;
                 Ok(agent_snapshot_value(&snapshot))
             }
             "agent_admission" => {
-                let reference = self.current_or_canonical_ref(&params, true)?;
+                let reference = agent_ref_text(&params, "ref", true)?.unwrap_or(".");
                 let state = match params.get("state").and_then(serde_json::Value::as_str) {
                     Some("open") => aw_store::AgentAdmission::Open,
                     Some("held") => aw_store::AgentAdmission::Held,
@@ -4274,18 +4275,16 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
                     }
                 };
                 let expected_rev = agent_expected_rev(&params, false)?;
-                let snapshot =
-                    self.store
-                        .agent_admission(&self.caller, &reference, state, expected_rev)?;
+                let snapshot = agents.admission(&context, reference, state, expected_rev)?;
                 Ok(agent_snapshot_value(&snapshot))
             }
             "agent_access_list" => {
-                let reference = self.current_or_canonical_ref(&params, false)?;
-                let snapshot = self.store.agent_access_list_ref(&self.caller, &reference)?;
+                let reference = agent_ref_text(&params, "ref", false)?.unwrap_or(".");
+                let snapshot = agents.access_list(&context, reference)?;
                 Ok(agent_access_snapshot_value(&snapshot))
             }
             "agent_access_set" => {
-                let reference = self.current_or_canonical_ref(&params, true)?;
+                let reference = agent_ref_text(&params, "ref", true)?.unwrap_or(".");
                 let principal = params
                     .get("principal")
                     .and_then(serde_json::Value::as_str)
@@ -4308,13 +4307,8 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
                 };
                 let expected_rev = agent_expected_rev(&params, true)?
                     .ok_or(Error::Protocol("agent_access_set rev is required"))?;
-                let snapshot = self.store.agent_access_set_ref(
-                    &self.caller,
-                    &reference,
-                    principal,
-                    permissions,
-                    expected_rev,
-                )?;
+                let snapshot =
+                    agents.access_set(&context, reference, principal, permissions, expected_rev)?;
                 Ok(agent_snapshot_value(&snapshot))
             }
             _ => Err(Error::Protocol("unknown Agent state RPC method")),
@@ -8543,6 +8537,104 @@ mod phase54_cli_tests {
             .unwrap()
             .join()
             .unwrap()
+    }
+
+    #[test]
+    fn stdio_agent_state_shares_native_service_and_public_projection() {
+        use aw::headless::AgentStatePort;
+        use serde_json::json;
+
+        let store = SessionStore::in_memory().unwrap();
+        let owner = aw::PrincipalId::new("internal:fixture:state-owner").unwrap();
+        let (session, branch) = store
+            .create(
+                &owner,
+                "original",
+                aw_store::SessionBinding {
+                    working_directory: PathBuf::from("/tmp"),
+                    tool_root: PathBuf::from("/tmp"),
+                    system_prompt: "fixture".into(),
+                    profile_hint: "fixture".into(),
+                    model_hint: "fixture".into(),
+                    destination_fingerprint: "0".repeat(64),
+                },
+            )
+            .unwrap();
+        let binding = store
+            .agent_binding(&owner, &session.id, &branch.id)
+            .unwrap();
+        let project = format!(
+            "/d:{}/i:{}/p:{}",
+            binding.domain_handle, binding.identity_handle, binding.project_handle,
+        );
+        let reference = format!("{project}/a:{}", binding.agent_handle);
+        let port = StdioAgentStatePort {
+            store: store.clone(),
+            caller: owner.clone(),
+            current_agent_ref: reference.clone(),
+            current_project_ref: project.clone(),
+            source_metadata: None,
+        };
+        let service = aw_host::Service::from_store(store);
+        let context =
+            aw_host::CallContext::from_trusted_host(&owner, &reference, &project).unwrap();
+        let agents = service.agents();
+        let original = agents.get(&context, ".").unwrap();
+        let value = port.apply("agent_get", json!({})).unwrap();
+        assert_eq!(value, agent_snapshot_value(&original));
+        assert_eq!(value["ref"], reference);
+        assert_eq!(value["project"], project);
+        assert!(value["caller_permissions"].is_array());
+        assert!(value.get("canonical_ref").is_none());
+
+        let edited = port
+            .apply(
+                "agent_edit",
+                json!({"ref":".", "rev":original.rev, "title":"edited over RPC"}),
+            )
+            .unwrap();
+        assert_eq!(edited["title"], "edited over RPC");
+        assert_eq!(
+            edited,
+            agent_snapshot_value(&agents.get(&context, ".").unwrap()),
+        );
+        assert!(matches!(
+            port.apply(
+                "agent_edit",
+                json!({"ref":".", "rev":original.rev, "title":"stale"}),
+            ),
+            Err(Error::Conflict(_))
+        ));
+
+        let listed = port.apply("agent_list", json!({})).unwrap();
+        assert_eq!(listed["project"], project);
+        assert_eq!(listed["items"], json!([edited]));
+        assert!(listed["next_cursor"].is_null());
+        assert_eq!(
+            port.apply("agent_list", json!({"project":project}))
+                .unwrap(),
+            listed,
+        );
+        let held = port
+            .apply(
+                "agent_admission",
+                json!({"ref":".", "state":"held", "rev":edited["rev"]}),
+            )
+            .unwrap();
+        assert_eq!(held["admission"], "held");
+        assert_eq!(
+            agents.get(&context, ".").unwrap().admission,
+            aw_store::AgentAdmission::Held,
+        );
+        let access = agents.access_list(&context, ".").unwrap();
+        assert_eq!(
+            port.apply("agent_access_list", json!({})).unwrap(),
+            agent_access_snapshot_value(&access),
+        );
+        assert!(matches!(
+            port.apply("agent_get", json!({"ref":format!("{reference}/t:1")})),
+            Err(Error::Protocol(_))
+        ));
     }
 
     #[test]

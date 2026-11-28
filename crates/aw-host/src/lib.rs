@@ -1,5 +1,7 @@
-//! One host composition boundary. Does not own another Agent, Actor, Job or
-//! Session engine. The initial path remains direct, local and userless.
+//! Reusable host composition over the original Agent, Actor, Job and Session owners.
+//!
+//! `LocalHost` provides direct local composition. The optional `service` feature
+//! adds typed access to the original durable Agent state.
 
 #![forbid(unsafe_code)]
 
@@ -25,6 +27,11 @@ pub use aw_policy::{
     PolicyDecision as ResolvedPolicyDecision, PolicyError, PolicyLayer, PolicyScope, Routes,
     SourceKind,
 };
+
+#[cfg(feature = "service")]
+pub mod service;
+#[cfg(feature = "service")]
+pub use service::{Agents, CallContext, Service};
 
 #[cfg(feature = "sessions")]
 pub use aw_session::{CoordinatorBinding, Sessions};

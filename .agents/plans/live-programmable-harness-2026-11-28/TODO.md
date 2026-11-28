@@ -1,7 +1,9 @@
 # AW live programmable harness — implementation queue
 
-Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: foundation-first planning complete; runtime implementation pending.
+Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
+Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
+Status: HP-1 in progress; initial Agent-state service and stdio extraction implemented.
+HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
 HP identifiers are local to this plan. Existing R6/DL-200 ownership and queue remain
@@ -11,7 +13,7 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 ## Committed
 
-### This commit — live programmable harness design and documentation
+### `746101e` — live programmable harness design and documentation
 
 - [x] Investigate current AW source and establish the complementary AW/ZeroGravity boundary.
 - [x] Define canonical API/protocol contracts with simple reusable Rust primitives and focused verification.
@@ -21,12 +23,16 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Specify the bound SDK facade, lightweight public imports and explicit MCP server command behind those examples; runtime delivery remains pending.
 - [x] Surface graph-native execution and AI-native tools in the mature README and architecture, with a source-audited compact batch example.
 
+### This commit — native Agent-state service
+
+- [x] Extract the real Agent-state subset into opt-in `aw-host/service`: borrowed trusted CallContext, shared Store-backed list/get/edit/admission/access operations, and existing stdio delegation with public projections.
+- [x] Revalidate the source baseline and qualify the native consumer, real stdio adapter, existing shared-owner regressions and default/minimal feature cuts.
+
 ## Uncommitted
 
 ### Plan and coordination
 
 - [ ] Reconcile implementation ownership and accepted work with the coordinator's DL-200 queue.
-- [ ] Revalidate affected source/HEAD and actual migration baseline before implementation.
 
 ### HP-1 — Host and public contracts
 
@@ -108,7 +114,9 @@ See [LEARNING_AND_DELIVERY](LEARNING_AND_DELIVERY.md).
 
 ## Tests and verification
 
-Documentation only: no product tests were run. Runtime gates below remain open.
+The initial HP-1 state-service slice has focused runtime coverage below. Full
+foundation runtime gates remain open; these checks do not establish SDK/MCP parity
+or live revision activation.
 The foundation reuses V1/V2/V7 plus the existing native composition scenario in V3.
 V4–V6 qualify later implementations when present; no separate evidence framework.
 
@@ -138,6 +146,44 @@ ZeroGravity/dotlink Related projects links. The first FAQ explains live authorin
 by people, SDK applications and MCP agents, including iteration between turns and
 retained in-flight revisions. The design link explains rationale; current schemas
 and the Graph parser remain the authority for exact API spelling.
-The original shell-containment note moved to the tools guide. This checkpoint
-contains design, documentation and SVG assets only; runtime implementation remains
-pending. The Base above records the source revision used for this design.
+The original shell-containment note moved to the tools guide. Commit `746101e`
+contains design, documentation and SVG assets only. The design base above records
+the source revision used for that work.
+
+### Initial HP-1 implementation checkpoint — 2026-11-28
+
+Implemented in `crates/aw-host/{Cargo.toml,src/lib.rs,src/service.rs,tests/service.rs}`,
+`src/main_full.rs`, root `Cargo.toml` and `Cargo.lock`. The new feature selects
+the existing optional Store dependency; the lockfile adds only the existing
+workspace `aw-store-api` development dependency needed by the external fixture.
+
+The native facade delegates all six state operations to the original Store.
+Canonical references use the shared ExecutionRef parser. Contexts borrow trusted
+identity and current Agent/Project scope; each operation checks live Store
+authority, so retained contexts do not preserve revoked access. Stdio keeps
+legacy JSON decoding/projections and passes borrowed selectors to the shared
+service instead of repeating canonical parsing and allocating target strings.
+Checkpoint, Source and Vault ownership stays in its existing composition.
+
+Passed with installed Rust/Cargo **1.95.0**:
+
+| Check | Result |
+|---|---|
+| `cargo test -p aw-host --no-default-features --features service --offline --test service` | 1 public-consumer test: all six operations, Store agreement, stale revisions, current revocation, scope/cursor and strict reference behavior |
+| `cargo test -p aw-cli --bin aw --no-default-features --features durable --locked --offline phase54_cli_tests::stdio_ -- --test-threads=1` | 3 tests: real native/stdio state agreement and public projection; existing configured Vault replay; existing source metadata/Checkpoint authorization |
+| `cargo test -p aw-cli --lib --no-default-features --features durable --locked --offline headless::aw_p6_9c_protocol_tests::aw_p6_9c_strict_frame_params_and_no_raw_actor_key_grants -- --exact` | 1 legacy framing/authority-field test |
+| `cargo check -p aw-host --no-default-features --locked --offline` | Passed; normal dependency tree also excludes aw-store |
+| `cargo check -p aw-cli --bin aw --no-default-features --features minimal --locked --offline` | Passed |
+
+Owned Rust formatting and scoped whitespace checks passed. Existing feature-cut
+dead-code warnings remain. The repository pins **1.98.1**; that toolchain was not
+available among the installed executables, so these are not pinned-toolchain
+results. No new test matrix or per-accessor checks were introduced.
+
+Still open: intact lifecycle/create/send/cancel extraction, full declared shared
+contracts, canonical operation-key receipts and control v2, attached SDK/MCP,
+composition and live activation. V1–V7 remain unchecked until their complete
+scenarios are implemented. The next extraction must retain existing create
+admission/activation and Input/Turn settlement rather than replacing them with
+bare Store mutations. This commit records the initial Agent-state implementation
+checkpoint.

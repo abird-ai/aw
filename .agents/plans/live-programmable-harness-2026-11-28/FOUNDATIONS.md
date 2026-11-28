@@ -1,7 +1,7 @@
 # Foundations — shared contracts, composition and integrated live runtime
 
 Date: 2026-11-28 · Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: **implementation plan; no product implementation claimed**
+Status: **HP-1 in progress; initial Agent-state extraction implemented, foundation exit open**
 Scope: HP-1–HP-3 are identifiers local to this plan, not new global AW/DL-200 phases.
 Parent: [README](README.md) · [Design](DESIGN.md) · [Queue](TODO.md)
 Contracts: [API and protocols](API_AND_PROTOCOLS.md) · Later work: [Authoring](AUTHORING.md)
@@ -82,6 +82,35 @@ component schemas remain independently evolvable under the compatibility rules.
   of end-to-end scenarios below; no fixture matrix for its own sake.
 
 ## HP-1 — Host and public contracts
+
+### Initial implementation — Agent state
+
+Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`.
+The first extraction is available under the opt-in `aw-host/service` feature:
+
+- `Service::from_store(SessionStore)` shares the original Store.
+- `CallContext::from_trusted_host(&caller, current_agent_ref, current_project_ref)`
+  borrows trusted host identity and scope, validates their structural agreement,
+  and cannot be deserialized from a request.
+- `Service::agents()` returns a borrowed facet with `list`, `get`, `edit`,
+  `admission`, `access_list` and `access_set`. Methods accept a context and
+  existing typed Store values; current authorization and revisions remain in Store.
+- The six existing `agent_*` stdio state methods now delegate to that same facet.
+  JSON decoding and explicit public projections remain in the adapter. Borrowed
+  reference selectors reach the shared validator without adapter canonicalization.
+- Root `durable` enables this feature. Default `aw-host` remains Store-free;
+  no new runtime dependency, listener, scheduler or lifecycle owner was introduced.
+
+This is a native state-service extraction, not delivery of the complete target
+control contract. It retains existing Store CAS and optional admission-revision
+semantics; operation-key receipts, budgets and owner-local observation remain open.
+Creation, Input send/cancel and close still belong to the existing lifecycle/Input
+composition. Their admission, activation and settlement must move intact in the
+next extraction; a bare Store create or close is not an equivalent replacement.
+Attached Rust, control v2 and the MCP server have not been added by this slice.
+
+The public-consumer scenario and real stdio integration check are recorded in
+[TODO](TODO.md). HP-1 and all foundation exit gates below remain open.
 
 ### Entry and exit
 
