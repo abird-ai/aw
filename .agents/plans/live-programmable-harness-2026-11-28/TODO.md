@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; typed control-v2 Agent creation/state/access operations, direct execution control, original-operation lookup and exact Turn/result observation implemented.
+Status: HP-1 in progress; typed control-v2 Agent creation/state/access operations, direct execution control, original-operation lookup and exact Turn/result observation now also have an optional real MCP tools adapter.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -58,10 +58,16 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Apply the user-authorized local Git correction to signed `aa5c4f8` with expected-old-ref verification and restore only the 17 owned index entries; working files and unrelated staging are intact.
 - [x] Add shared Agent enumeration, title/admission/access CAS operations and attached SDK methods, with current origin/target authority in the original Store transactions.
 
-### This commit — canonical Agent creation
+### `c5c0d8e` — canonical Agent creation
 
 - [x] Add keyed Agent creation through native, shared control-v2 and attached Rust using original construction/publication custody, current authority and trusted activation.
 - [x] Qualify focused creation/replay, original host execution and dependency-light builds; strict library Clippy and owned formatting/whitespace pass. Results below.
+
+### This commit — minimal MCP over the shared Control
+
+- [x] Add optional shared input schemas and an explicit MCP tools server over the existing bound Control, retaining original authority, operation custody and execution owners.
+- [x] Add `aw mcp serve --stdio --mcp-profile authoring` and exercise real modern/legacy MCP clients against original native Agent creation and task execution.
+- [x] Complete the final transport, CLI and dependency-cut checks recorded in the checkpoint below.
 
 ## Uncommitted
 
@@ -602,7 +608,7 @@ HP-1–3/V1–V7 completion remain open.
 ### Canonical Agent creation checkpoint — 2026-11-28
 
 Baseline: `38172bcd0be10b471041723331b77c30d2760cbc`.
-This commit records the verified canonical Agent-creation slice.
+Signed commit `c5c0d8e1dc6323d5ebf4f4111f86e556eaf4ac69` records the verified canonical Agent-creation slice.
 
 - Shared `agents.create`, typed attached `create(key, request)` and native
   `create_keyed` reuse original Store construction and host activation.
@@ -653,3 +659,78 @@ failure remains within this slice; the unavailable pinned toolchain is unqualifi
 Next: minimal MCP over these shared capabilities, then read/watch cursors and
 remaining foundation families. HP-1–3 and V1–V7 remain open; physical Sandbox
 implementation and release ownership are unchanged.
+
+
+### Minimal MCP checkpoint — 2026-11-28
+
+Baseline: signed `c5c0d8e1dc6323d5ebf4f4111f86e556eaf4ac69`.
+That commit contains exactly the prior 22 owned Agent-creation files, with verified
+parent and nonempty tree; working-file hashes were preserved. No push occurred.
+This commit records the verified minimal MCP slice below.
+
+- Optional `aw-control/schema` generates input schemas from the existing DTOs;
+  `Call::decode_params` shares the original strict typed decoder. Required-null
+  access revocation, checked refs, string revisions and closed fields stay intact.
+- Optional `aw-mcp/server` projects the bound Control through twelve fixed tools.
+  It reuses the official pinned SDK for both supported protocol lifecycles, the
+  original host for dispatch and the existing tool-result budget helpers.
+- Flat create/send/cancel arguments carry the original operation key; lookup
+  retains its own parameter key. No transport ID becomes mutation identity.
+  Complete results and factual effect states survive structured/text projection.
+- Explicit `aw mcp serve --stdio --mcp-profile authoring` reuses the current Host,
+  configured provider/target and durable SQLite state. Default full builds expose
+  it; minimal/stateless and MCP-client-only users keep their feature boundaries.
+- Frames, native calls, outstanding request IDs and full tool results are bounded.
+  A blocked stdout cannot accumulate unbounded SDK replies. Cancelled pre-write
+  IDs remain bounded tombstones until disconnect; they count against the 16-ID
+  window and cannot be reused. Reconnect after exhausting that window and retain
+  original operation keys. Accepted AW work is never implicitly cancelled.
+- One existing native fixture now also exercises real modern and legacy clients:
+  discovery, keyed child creation, original lookup, malformed key refusal,
+  response disconnect and exactly one initial-task dispatch through the original
+  worker. Compact catalog/boundary scenarios reuse existing schema admission.
+
+Validation uses installed Rust/Cargo **1.95.0**, locked/offline after one offline
+lockfile resolution for the new optional schema/server dependencies. The pinned
+**1.98.1** toolchain remains unavailable. No existing dependency version changed.
+
+| Check | Result |
+|---|---|
+| Shared control tests with `schema` | 10 passed |
+| Reduced `mcp-server` native lifecycle fixture | Passed; both protocol versions use one real Control and original worker |
+| Reduced CLI parser/schema test | Passed |
+| Actual CLI subprocess with private temporary XDG/SQLite state and unreachable fixture provider | Passed: legacy handshake, 12 tools, Control describe, JSON-only stdout and clean EOF; no model call |
+| `cargo check -p aw-control --no-default-features` and `--features wire` | Passed, locked/offline |
+| `cargo check -p aw-mcp --no-default-features` | Passed, locked/offline |
+| `cargo check -p aw-cli --no-default-features --features minimal` | Passed, locked/offline; existing feature-cut dead-code warnings remain |
+
+Final frozen-source verification also passed:
+
+| Command | Result |
+|---|---|
+| `cargo test -p aw-mcp --features server --locked --offline server::` | 3 passed: catalog/arguments, complete factual projections and bounded blocked/cancelled replies |
+| `cargo test -p aw-cli --bin aw --locked --offline r14_full_cli_parses_and_exports_from_small_outer_stack -- --exact` | Passed in the default full product build |
+| `cargo test -p aw-cli --lib --no-default-features --features mcp-server --locked --offline agent_lifecycle::tests::task_bearing_host_create_activates_and_dispatches_committed_initial_input_once -- --exact` | Passed again after final transport and text-error changes |
+| `cargo clippy -p aw-control -p aw-mcp --lib --features aw-control/schema,aw-mcp/server --locked --offline --no-deps -- -D warnings` | Passed |
+
+Owned Rust formatting and scoped whitespace checks pass. Thirteen JSON examples
+parse and 43 relative links resolve across the five changed documentation files.
+No outstanding validation failure remains in this slice. The initial full CLI
+snapshot expected 1762 flags and 252 command paths; execution reported 1749 and
+263. The MCP subtree preserves all eleven parent options, both watch options and
+all seven client verbs; Serve adds 43 options. The Linux snapshot was corrected
+to the observed totals, with existing platform deltas retained for the unexecuted
+non-Linux case. No preexisting inventory discrepancy is attributed to the new MCP
+subcommand.
+
+The transport review caught a late-response/reused-ID race in cancellation-based
+slot release. Bounded retained cancellation IDs close that race. Notification
+filtering forwards initialization and pending cancellation once, preventing an
+unbounded stream of ignored notifications from spawning SDK handlers.
+
+Next: original-owner root queue driving/lifecycle and read/watch cursors, then the
+remaining shared foundation families and live composition/activation. This adapter
+adds no root wake driver; root submissions can remain Pending. Task-bearing child
+Agents use their existing workers. EOF drains entered Control calls without
+closing Agents or cancelling Turns. No Tasks, HTTP server, resource subscriptions,
+complete SDK/MCP parity or HP-1–3/V1–V7 completion is claimed.

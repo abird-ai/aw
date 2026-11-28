@@ -4484,7 +4484,151 @@ mod tests {
         assert_eq!(task_owner.queue_list().unwrap().len(), 1);
         assert!(idle_owner.queue_list().unwrap().is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
-        for child in [idle.canonical_ref.as_str(), task_child.agent_ref.as_str()] {
+        #[allow(unused_mut)]
+        let mut children_to_close = vec![
+            idle.canonical_ref.clone(),
+            task_child.agent_ref.as_str().to_owned(),
+        ];
+        #[cfg(feature = "mcp-server")]
+        {
+            use rmcp::model::{
+                CallToolRequestParams, CallToolResponse, ClientConfig, Implementation,
+                ProtocolVersion,
+            };
+            use rmcp::{ClientLifecycleMode, ClientServiceExt};
+
+            async fn mcp_call(
+                client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+                name: &str,
+                arguments: serde_json::Value,
+            ) -> rmcp::model::CallToolResult {
+                let response = client
+                    .call_tool_once(
+                        CallToolRequestParams::new(name.to_owned())
+                            .with_arguments(arguments.as_object().unwrap().clone()),
+                    )
+                    .await
+                    .unwrap();
+                let CallToolResponse::Complete(result) = response else {
+                    panic!("AW submissions must return complete original receipts, not MCP tasks")
+                };
+                result
+            }
+
+            let mut mcp_agent = None;
+            for (version, lifecycle) in [
+                (
+                    ProtocolVersion::V_2026_07_28,
+                    ClientLifecycleMode::Discover {
+                        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                    },
+                ),
+                (
+                    ProtocolVersion::V_2025_11_25,
+                    ClientLifecycleMode::Initialize,
+                ),
+            ] {
+                let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+                let (reader, writer) = tokio::io::split(server_io);
+                let server = aw_mcp::server::ControlServer::new(Arc::new(control.clone())).unwrap();
+                let serving = tokio::spawn(server.serve(reader, writer));
+                let client = ClientConfig::new(
+                    Default::default(),
+                    Implementation::new("aw-host-fixture", "1"),
+                )
+                .with_protocol_version(version.clone())
+                .serve_with_lifecycle(client_io, lifecycle)
+                .await
+                .unwrap();
+                assert_eq!(client.peer_info().unwrap().protocol_version, version);
+                let tools = client.list_all_tools().await.unwrap();
+                assert_eq!(tools.len(), aw_control::Method::ALL.len());
+                let create_tool = tools
+                    .iter()
+                    .find(|tool| tool.name == "aw_agents_create")
+                    .unwrap();
+                assert!(create_tool.input_schema["properties"]
+                    .get("operation_key")
+                    .is_some());
+
+                let created = mcp_call(
+                    &client,
+                    "aw_agents_create",
+                    serde_json::json!({
+                        "operation_key": "mcp-child",
+                        "title": "MCP child",
+                        "task": "perform the initial task"
+                    }),
+                )
+                .await;
+                assert_ne!(created.is_error, Some(true));
+                let created: aw_control::AgentView =
+                    serde_json::from_value(created.structured_content.unwrap()).unwrap();
+                if let Some(previous) = &mcp_agent {
+                    assert_eq!(&created.agent_ref, previous);
+                } else {
+                    mcp_agent = Some(created.agent_ref.clone());
+                }
+                let lookup = mcp_call(
+                    &client,
+                    "aw_operations_get",
+                    serde_json::json!({
+                        "operation_key": "mcp-child"
+                    }),
+                )
+                .await;
+                assert_ne!(lookup.is_error, Some(true));
+                let lookup: aw_control::OperationLookup =
+                    serde_json::from_value(lookup.structured_content.unwrap()).unwrap();
+                let Some(aw_control::OperationView::AgentsCreate(receipt)) = lookup.operation
+                else {
+                    panic!()
+                };
+                assert_eq!(receipt.state, aw_control::AgentCreateState::Applied);
+                assert_eq!(receipt.agent_ref.as_ref(), Some(&created.agent_ref));
+
+                // Invalid mutation shape preserves explicit not-started semantics.
+                let invalid = mcp_call(
+                    &client,
+                    "aw_agents_create",
+                    serde_json::json!({"title":"missing key"}),
+                )
+                .await;
+                assert_eq!(invalid.is_error, Some(true));
+                let invalid: aw_control::ControlError =
+                    serde_json::from_value(invalid.structured_content.unwrap()).unwrap();
+                assert_eq!(invalid.effect_state, aw_control::EffectState::NotStarted);
+                client.cancel().await.unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(3), serving)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    store
+                        .agent_get(&actor, created.agent_ref.as_str())
+                        .unwrap()
+                        .lifecycle,
+                    AgentLifecycle::Open
+                );
+            }
+            let mcp_agent = mcp_agent.unwrap();
+            let mcp_owner = router.host_live_owner(mcp_agent.as_str()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let queue = mcp_owner.queue_list().unwrap();
+                    if queue.len() == 1 && queue[0].state == QueueState::Settled {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("MCP creation must execute its original initial task once");
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+            children_to_close.push(mcp_agent.as_str().to_owned());
+        }
+        for child in &children_to_close {
             service
                 .agents()
                 .close(&context, child, None, &host_close)

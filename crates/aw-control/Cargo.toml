@@ -10,10 +10,12 @@ description = "Pure execution identities and bounded AW control contracts"
 [features]
 default = []
 wire = ["dep:serde", "dep:serde_json"]
+schema = ["wire", "dep:schemars"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true, features = ["raw_value"] }
+schemars = { version = "=1.2.2", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

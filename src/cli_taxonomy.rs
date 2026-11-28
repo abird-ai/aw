@@ -149,6 +149,7 @@ fn heading(long: &str) -> Option<&'static str> {
 fn explicit(old: &str, command: &str) -> Option<&'static str> {
     let top = command.split_whitespace().nth(1).unwrap_or("");
     Some(match old {
+        "stdio" if command == "aw mcp serve" => "stdio",
         "profile" => "provider-profile",
         "model" => "model-id",
         "provider" => "provider-kind",
@@ -209,11 +210,18 @@ fn explicit(old: &str, command: &str) -> Option<&'static str> {
                 || top.is_empty()
                 || top == "agent"
                 || top == "web"
-                || top == "rpc" =>
+                || top == "rpc"
+                || command == "aw mcp serve" =>
         {
             "session-title"
         }
-        "timeout" if top.is_empty() || matches!(top, "agent" | "web" | "rpc") => "provider-timeout",
+        "timeout"
+            if top.is_empty()
+                || matches!(top, "agent" | "web" | "rpc")
+                || command == "aw mcp serve" =>
+        {
+            "provider-timeout"
+        }
         "listen" if matches!(top, "web" | "agent") || top.is_empty() => "web-listen",
         "refresh" if top == "model" => "model-refresh",
         "seconds" if top == "schedule" => "schedule-seconds",
@@ -577,6 +585,9 @@ mod tests {
     #[test]
     fn contextual_canonical_names_do_not_affect_effect_scope() {
         assert_eq!(canonical("timeout", "aw"), "provider-timeout");
+        assert_eq!(canonical("stdio", "aw mcp serve"), "stdio");
+        assert_eq!(canonical("timeout", "aw mcp serve"), "provider-timeout");
+        assert_eq!(canonical("title", "aw mcp serve"), "session-title");
         assert_eq!(canonical("timeout", "aw net pair"), "net-timeout");
         assert_eq!(canonical("output", "aw session export"), "output-file");
         assert_eq!(canonical("format", "aw session export"), "output-format");

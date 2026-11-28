@@ -113,12 +113,12 @@ enum TopCommand {
         #[command(subcommand)]
         command: model_cli::Action,
     },
-    /// Inspect selected MCP servers without granting or calling any tool.
+    /// Inspect selected MCP servers or explicitly serve the local harness.
     Mcp {
         #[command(flatten)]
         options: aw_mcp::Options,
         #[command(subcommand)]
-        action: Option<aw_mcp::DataAction>,
+        action: Option<mcp_cli::Action>,
         #[arg(long)]
         json: bool,
     },
@@ -1121,6 +1121,7 @@ pub(crate) struct RunArgs {
     print: bool,
     output: aw::headless::Output,
     rpc_stdio: bool,
+    mcp_stdio: bool,
     rpc_actor_owner: bool,
     #[cfg(feature = "workspace")]
     rpc_native_source: Option<native_source_root::Selection>,
@@ -1268,6 +1269,7 @@ impl RunArgs {
             print,
             output: aw::headless::Output::Text,
             rpc_stdio: false,
+            mcp_stdio: false,
             rpc_actor_owner: false,
             #[cfg(feature = "workspace")]
             rpc_native_source: None,
@@ -1827,7 +1829,19 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
             options,
             action,
             json,
-        } => mcp_cli::inspect(options, action, json),
+        } => match action {
+            #[cfg(feature = "mcp-server")]
+            Some(mcp_cli::Action::Serve(args)) => {
+                if !options.is_empty() || json {
+                    return Err(Error::Denied(
+                        "MCP serving is separate from client inspection options",
+                    ));
+                }
+                run_agent(args.into_run()?)
+            }
+            Some(mcp_cli::Action::Inspect(action)) => mcp_cli::inspect(options, Some(action), json),
+            None => mcp_cli::inspect(options, None, json),
+        },
         TopCommand::Extension {
             options,
             action,
@@ -1924,7 +1938,7 @@ fn run_agent_with_shell_containment(
     args: RunArgs,
     local_shell_containment: aw_tools_adapter::process::ContainmentRequirement,
 ) -> Result<u8> {
-    if (args.rpc_stdio || args.output == aw::headless::Output::Jsonl)
+    if (args.rpc_stdio || args.mcp_stdio || args.output == aw::headless::Output::Jsonl)
         && (args.web
             || args.agent_mode
             || args.open_workspace_ui
@@ -2451,6 +2465,7 @@ fn run_agent_with_shell_containment(
 
     let should_onboard = profile.model.is_none()
         && !args.rpc_stdio
+        && !args.mcp_stdio
         && !wants_host
         && !args.print
         && args.prompt.is_empty()
@@ -3352,6 +3367,17 @@ fn run_agent_with_shell_containment(
         let served = crate::awnet::serve_actor_remote(store, &state_dir, opts, owner, agent)?;
         print_json(&served)?;
         return Ok(0);
+    }
+    #[cfg(feature = "mcp-server")]
+    if args.mcp_stdio {
+        host.ensure(false, "MCP harness")?;
+        let control = host
+            .control_port
+            .clone()
+            .ok_or(Error::Denied("MCP serving requires a bound local harness"))?;
+        return runtime()?
+            .block_on(aw_mcp::server::serve_stdio(control))
+            .map(|()| 0);
     }
     if args.rpc_stdio {
         #[cfg(feature = "workspace")]
@@ -9805,20 +9831,46 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             ]);
             assert!(cli.command.is_none());
             assert!(cli.run.print);
+            #[cfg(feature = "mcp-server")]
+            {
+                let cli = cli_taxonomy::parse::<Cli>([
+                    "aw",
+                    "mcp",
+                    "serve",
+                    "--stdio",
+                    "--mcp-profile",
+                    "authoring",
+                    "--session-id",
+                    "fixture-session",
+                ]);
+                let Some(TopCommand::Mcp {
+                    action: Some(mcp_cli::Action::Serve(args)),
+                    ..
+                }) = cli.command
+                else {
+                    panic!("MCP serving must use the explicit server command");
+                };
+                let run = args.into_run().unwrap();
+                assert!(run.mcp_stdio);
+                assert!(!run.rpc_stdio);
+                assert_eq!(run.tools, aw::ToolMode::Off);
+                assert_eq!(run.session.as_deref(), Some("fixture-session"));
+                assert_eq!(run.parallel_graph_limit, 1);
+            }
             let cmd = cli_taxonomy::command_tree::<Cli>();
             let schema = cli_taxonomy::schema(cmd);
             if cfg!(feature = "full") {
                 if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1719);
+                    assert_eq!(schema.counts.flags, 1749);
                     assert_eq!(
                         schema.counts.command_paths,
-                        244 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))
+                        256 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))
                     );
                 } else {
-                    assert_eq!(schema.counts.flags, 1670);
+                    assert_eq!(schema.counts.flags, 1700);
                     assert_eq!(
                         schema.counts.command_paths,
-                        235 + 5 * usize::from(cfg!(all(feature = "workspace", unix)))
+                        247 + 5 * usize::from(cfg!(all(feature = "workspace", unix)))
                     );
                 }
             }

@@ -1,0 +1,91 @@
+use super::*;
+use serde_json::json;
+
+#[test]
+fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
+    // Exercise the exported catalog through AW's existing MCP client schema
+    // admission, including nested definitions and the protocol's object shape.
+    let catalog = Method::ALL.map(|method| {
+        let tool = tool_definition(method).unwrap();
+        let (_, _, validator) = crate::offered(&tool, "aw").unwrap();
+        (method, validator)
+    });
+    let validator = |method| {
+        &catalog
+            .iter()
+            .find(|(candidate, _)| *candidate == method)
+            .unwrap()
+            .1
+    };
+    let decode =
+        |method, value: &Value| decode_arguments(method, value.as_object().unwrap().clone());
+
+    let mut revoke = json!({
+        "agent_ref": "/d:local/i:alice/p:repo/a:root",
+        "expected_revision": "18446744073709551615",
+        "principal_ref": "/d:local/i:bob",
+        "permissions": null
+    });
+    assert!(validator(Method::AgentsAccessSet).is_valid(&revoke));
+    let request = decode(Method::AgentsAccessSet, &revoke).unwrap();
+    assert!(request.operation_key.is_none());
+    assert!(matches!(
+        request.call,
+        Call::AgentsAccessSet(aw_control::SetAgentAccessRequest {
+            permissions: None,
+            ..
+        })
+    ));
+    revoke.as_object_mut().unwrap().remove("permissions");
+    assert!(!validator(Method::AgentsAccessSet).is_valid(&revoke));
+    assert!(decode(Method::AgentsAccessSet, &revoke).is_err());
+    revoke["permissions"] = Value::Null;
+    revoke["expected_revision"] = json!(1);
+    assert!(!validator(Method::AgentsAccessSet).is_valid(&revoke));
+    assert!(decode(Method::AgentsAccessSet, &revoke).is_err());
+    revoke["expected_revision"] = json!("1");
+    revoke["operation_key"] = json!("not-a-CAS-receipt");
+    assert!(!validator(Method::AgentsAccessSet).is_valid(&revoke));
+    assert!(decode(Method::AgentsAccessSet, &revoke).is_err());
+
+    let lookup = json!({"operation_key": "create-helper"});
+    assert!(validator(Method::OperationsGet).is_valid(&lookup));
+    let request = decode(Method::OperationsGet, &lookup).unwrap();
+    assert!(request.operation_key.is_none());
+    let Call::OperationsGet(params) = request.call else {
+        panic!("lookup key was mistaken for an envelope key");
+    };
+    assert_eq!(params.operation_key.as_str(), "create-helper");
+
+    let mut create = serde_json::to_value(aw_control::CreateAgentRequest {
+        from: Some(aw_control::AgentHistorySource::Turn(
+            aw_control::TurnRef::new("/d:local/i:alice/p:repo/a:root/t:7").unwrap(),
+        )),
+        title: Some("Helper".into()),
+        task: Some("Inspect the project.".into()),
+        access: aw_control::AgentCreateAccess::Custom(vec![aw_control::AgentCreateAccessGrant {
+            principal_ref: aw_control::PrincipalRef::new("/d:local/i:bob").unwrap(),
+            permissions: aw_control::AgentPermissions {
+                view: true,
+                ..Default::default()
+            },
+        }]),
+        sandbox: aw_control::AgentSandboxSelection::Existing(
+            aw_control::SandboxRef::new("/d:local/i:alice/p:repo/s:work").unwrap(),
+        ),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!validator(Method::AgentsCreate).is_valid(&create));
+    assert!(decode(Method::AgentsCreate, &create).is_err());
+    create["operation_key"] = json!("create-helper");
+    assert!(validator(Method::AgentsCreate).is_valid(&create));
+    let request = decode(Method::AgentsCreate, &create).unwrap();
+    assert_eq!(request.operation_key.unwrap().as_str(), "create-helper");
+    assert!(matches!(request.call, Call::AgentsCreate(_)));
+    create["caller"] = json!("owner");
+    assert!(!validator(Method::AgentsCreate).is_valid(&create));
+    let error = decode(Method::AgentsCreate, &create).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    assert_eq!(error.effect_state, EffectState::NotStarted);
+}

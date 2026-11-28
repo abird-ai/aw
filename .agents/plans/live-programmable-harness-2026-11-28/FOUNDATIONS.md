@@ -1,7 +1,7 @@
 # Foundations — shared contracts, composition and integrated live runtime
 
 Date: 2026-11-28 · Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: **HP-1 in progress; native Agent lifecycle/state, direct execution and staged Inputs implemented, foundation exit open**
+Status: **HP-1 in progress; native Agent lifecycle/state, direct execution and staged Inputs implemented; optional MCP tools share the Control boundary; foundation exit open**
 Scope: HP-1–HP-3 are identifiers local to this plan, not new global AW/DL-200 phases.
 Parent: [README](README.md) · [Design](DESIGN.md) · [Queue](TODO.md)
 Contracts: [API and protocols](API_AND_PROTOCOLS.md) · Later work: [Authoring](AUTHORING.md)
@@ -353,8 +353,38 @@ Baseline: `38172bcd0be10b471041723331b77c30d2760cbc`.
   dispatch is confined to the optional host capability boundary. Existing identity,
   capacity, constructor, receipt, reference and permission helpers are reused.
 
-Minimal MCP will consume this shared boundary next. Read/watch cursors, remaining
-public families and live composition/activation still belong to HP-1–3.
+The minimal MCP adapter below consumes this shared boundary. Read/watch cursors,
+remaining public families and live composition/activation still belong to HP-1–3.
+
+### Minimal MCP — one adapter over the original Control
+
+Baseline: signed `c5c0d8e1dc6323d5ebf4f4111f86e556eaf4ac69`.
+
+- `aw-control/schema` derives input schemas from the existing typed wire DTOs.
+  Pure identities and wire-only users retain their current dependency cuts.
+  Checked decoding remains authoritative for byte, numeric and cross-field rules.
+- Optional `aw-mcp/server` exposes `ControlServer::new`, generic async `serve`
+  and `serve_stdio`. The official pinned MCP SDK owns protocol lifecycle and
+  framing; the adapter owns only bounded transport and method projection.
+- Twelve fixed tool names map to existing methods. The trusted creator binding
+  controls creation discovery. Every invocation re-enters the original Control,
+  so catalog visibility cannot grant authority or bypass current access checks.
+- Caller-supplied keys retain original create/send/cancel custody. Transport IDs
+  correlate responses only; operation lookup keeps its key in the typed params.
+  Complete structured facts and original effect states survive MCP projection.
+- The explicit durable CLI subcommand reuses configured provider/target selection
+  and the existing Host. It starts no second Agent, scheduler or outcome ledger.
+  Native dispatch concurrency and outstanding transport requests are bounded.
+- A real client exercises discovery, keyed creation, recovery and original child
+  task execution under both supported protocol versions. Catalog validation uses
+  the existing AW MCP client's schema admission, not a second validator.
+
+This slice does not add a wake driver to the selected root Agent. A root Queue
+submission can remain Pending until its original driver runs; created task-bearing
+children use their existing worker. Normal transport EOF drains entered Control
+calls and leaves accepted work under its original owner. It does not close an
+Agent or cancel a Turn. Root-driver lifecycle, read/watch cursors, remaining
+contract families and live composition/activation remain foundation work.
 
 ### Entry and exit
 

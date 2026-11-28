@@ -1,4 +1,6 @@
 //! Bounded control and original-operation/Turn observation. No transport or authority owner.
+#[cfg(feature = "schema")]
+mod schema;
 mod values;
 pub use values::{
     AgentRef, DecimalU64, OperationKey, PrincipalRef, ProjectRef, RequestId, SandboxRef, TurnRef,
@@ -46,6 +48,22 @@ pub enum Method {
     OperationsGet,
 }
 impl Method {
+    /// All locally understood methods; host capabilities select which are available.
+    pub const ALL: [Self; 12] = [
+        Self::SystemDescribe,
+        Self::AgentsGet,
+        Self::AgentsList,
+        Self::AgentsCreate,
+        Self::AgentsEdit,
+        Self::AgentsAdmission,
+        Self::AgentsAccessList,
+        Self::AgentsAccessSet,
+        Self::AgentsSend,
+        Self::JobsGet,
+        Self::JobsCancel,
+        Self::OperationsGet,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SystemDescribe => "system.describe",
@@ -89,26 +107,31 @@ impl fmt::Display for Method {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DescribeRequest {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GetAgentRequest {
     pub agent_ref: AgentRef,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListAgentsRequest {
     pub project_ref: ProjectRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<AgentRef>,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = MAX_AGENT_LIST)))]
     pub limit: u16,
 }
 
 /// Canonical history ancestry. Serialization is a checked Agent or Turn string.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AgentHistorySource {
     Agent(AgentRef),
     Turn(TurnRef),
@@ -136,6 +159,7 @@ impl AgentHistorySource {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentCreateAccessGrant {
     pub principal_ref: PrincipalRef,
     pub permissions: AgentPermissions,
@@ -148,11 +172,15 @@ pub struct AgentCreateAccessGrant {
     content = "grants",
     deny_unknown_fields
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AgentCreateAccess {
     #[default]
     Private,
     Inherit,
-    Custom(Vec<AgentCreateAccessGrant>),
+    Custom(
+        #[cfg_attr(feature = "schema", schemars(length(max = MAX_AGENT_ACCESS)))]
+        Vec<AgentCreateAccessGrant>,
+    ),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +190,7 @@ pub enum AgentCreateAccess {
     content = "reference",
     deny_unknown_fields
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AgentSandboxSelection {
     #[default]
     Auto,
@@ -172,14 +201,19 @@ pub enum AgentSandboxSelection {
 /// and activation authority come only from the trusted host.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateAgentRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<AgentHistorySource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_ref: Option<ProjectRef>,
+    /// Nonblank title without control characters, at most 160 UTF-8 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 160)))]
     pub title: Option<String>,
+    /// Nonblank initial task without NUL, at most 65536 UTF-8 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = MAX_TEXT_BYTES)))]
     pub task: Option<String>,
     #[serde(default)]
     pub access: AgentCreateAccess,
@@ -237,14 +271,18 @@ impl CreateAgentRequest {
 /// CAS-only state edit; no keyed replay receipt is implied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EditAgentRequest {
     pub agent_ref: AgentRef,
     pub expected_revision: DecimalU64,
+    /// Nonblank title without control characters, at most 160 UTF-8 bytes.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 160)))]
     pub title: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SetAgentAdmissionRequest {
     pub agent_ref: AgentRef,
     pub expected_revision: DecimalU64,
@@ -253,25 +291,34 @@ pub struct SetAgentAdmissionRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListAgentAccessRequest {
     pub agent_ref: AgentRef,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SetAgentAccessRequest {
     pub agent_ref: AgentRef,
     pub expected_revision: DecimalU64,
     pub principal_ref: PrincipalRef,
     /// Explicit null revokes the grant; omission is malformed.
     #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "schema::RequiredNullable<AgentPermissions>")
+    )]
     pub permissions: Option<AgentPermissions>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SendTextRequest {
     pub agent_ref: AgentRef,
+    /// 1..65536 UTF-8 bytes; only tab and newline control characters are allowed.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = MAX_TEXT_BYTES)))]
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<DecimalU64>,
@@ -281,12 +328,14 @@ pub struct SendTextRequest {
 /// contract, and observation never starts, resumes, or retries execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GetJobRequest {
     pub execution_ref: TurnRef,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CancelTurnRequest {
     pub execution_ref: TurnRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +346,7 @@ pub struct CancelTurnRequest {
 /// It does not accept a target or grant and never repeats the original mutation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GetOperationRequest {
     pub operation_key: OperationKey,
 }
@@ -317,6 +367,30 @@ pub enum Call {
     OperationsGet(GetOperationRequest),
 }
 impl Call {
+    /// Decode the original typed parameters without normalizing duplicate fields.
+    /// This checks shape and checked values; use [`Request::new`] to validate
+    /// cross-field semantics and the method's operation-key requirement.
+    pub fn decode_params(
+        method: Method,
+        params: &serde_json::value::RawValue,
+    ) -> Result<Self, serde_json::Error> {
+        let params = params.get();
+        Ok(match method {
+            Method::SystemDescribe => Self::SystemDescribe(serde_json::from_str(params)?),
+            Method::AgentsGet => Self::AgentsGet(serde_json::from_str(params)?),
+            Method::AgentsList => Self::AgentsList(serde_json::from_str(params)?),
+            Method::AgentsCreate => Self::AgentsCreate(serde_json::from_str(params)?),
+            Method::AgentsEdit => Self::AgentsEdit(serde_json::from_str(params)?),
+            Method::AgentsAdmission => Self::AgentsAdmission(serde_json::from_str(params)?),
+            Method::AgentsAccessList => Self::AgentsAccessList(serde_json::from_str(params)?),
+            Method::AgentsAccessSet => Self::AgentsAccessSet(serde_json::from_str(params)?),
+            Method::AgentsSend => Self::AgentsSend(serde_json::from_str(params)?),
+            Method::JobsGet => Self::JobsGet(serde_json::from_str(params)?),
+            Method::JobsCancel => Self::JobsCancel(serde_json::from_str(params)?),
+            Method::OperationsGet => Self::OperationsGet(serde_json::from_str(params)?),
+        })
+    }
+
     pub fn method(&self) -> Method {
         match self {
             Self::SystemDescribe(_) => Method::SystemDescribe,
@@ -469,45 +543,8 @@ impl<'de> Deserialize<'de> for Request {
         if raw.v != VERSION {
             return Err(serde::de::Error::custom("unsupported control version"));
         }
-        let params = raw.params.get();
-        let call = match raw.method {
-            Method::SystemDescribe => Call::SystemDescribe(
-                serde_json::from_str(params).map_err(serde::de::Error::custom)?,
-            ),
-            Method::AgentsGet => {
-                Call::AgentsGet(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
-            }
-            Method::AgentsCreate => {
-                Call::AgentsCreate(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
-            }
-            Method::AgentsList => {
-                Call::AgentsList(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
-            }
-            Method::AgentsEdit => {
-                Call::AgentsEdit(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
-            }
-            Method::AgentsAdmission => Call::AgentsAdmission(
-                serde_json::from_str(params).map_err(serde::de::Error::custom)?,
-            ),
-            Method::AgentsAccessList => Call::AgentsAccessList(
-                serde_json::from_str(params).map_err(serde::de::Error::custom)?,
-            ),
-            Method::AgentsAccessSet => Call::AgentsAccessSet(
-                serde_json::from_str(params).map_err(serde::de::Error::custom)?,
-            ),
-            Method::AgentsSend => {
-                Call::AgentsSend(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
-            }
-            Method::JobsGet => {
-                Call::JobsGet(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
-            }
-            Method::JobsCancel => {
-                Call::JobsCancel(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
-            }
-            Method::OperationsGet => {
-                Call::OperationsGet(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
-            }
-        };
+        let call =
+            Call::decode_params(raw.method, &raw.params).map_err(serde::de::Error::custom)?;
         Self::new(raw.id, call, raw.operation_key).map_err(serde::de::Error::custom)
     }
 }
@@ -639,12 +676,14 @@ pub enum AgentLifecycle {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AgentAdmission {
     Open,
     Held,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentPermissions {
     pub view: bool,
     pub contribute: bool,
@@ -1771,6 +1810,25 @@ mod tests {
         );
         assert!(create.method().is_mutating());
         assert!(create.method().requires_operation_key());
+        #[cfg(feature = "schema")]
+        {
+            let access_schema = Method::AgentsAccessSet.params_schema();
+            assert_eq!(access_schema["additionalProperties"], false);
+            assert!(access_schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("permissions")));
+            assert!(access_schema["properties"]["permissions"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|branch| branch["type"] == "null"));
+            assert_eq!(
+                access_schema["properties"]["expected_revision"]["type"],
+                "string"
+            );
+            assert_eq!(OperationKey::schema()["maxLength"], MAX_OPERATION_KEY_BYTES);
+        }
         assert!(Request::new(create.id.clone(), create.call.clone(), None).is_err());
         assert!(!Capabilities::baseline().supports(Method::AgentsCreate));
         let mut configured = Capabilities::baseline();

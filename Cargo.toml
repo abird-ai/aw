@@ -56,6 +56,7 @@ jsonl = ["dep:aw-store-jsonl", "dep:aw-store-api", "session-interop"]
 session-interop = ["dep:aw-session-format"]
 
 # Product surfaces.
+mcp-server = ["durable", "aw-mcp/server"]
 web = ["durable", "dep:aw-client", "dep:axum", "dep:futures-util", "dep:getrandom", "dep:sha2", "dep:subtle"]
 surfaces = ["dep:aw-surfaces"]
 web-workspace = ["web", "surfaces"]
@@ -76,7 +77,7 @@ oidc = ["durable", "dep:reqwest", "dep:ring", "dep:url", "dep:base64", "dep:getr
 # Compatibility/release aggregate. Normal/default builds use the complete product;
 # --no-default-features remains the intentionally tiny stateless agent.
 full = [
-  "web-workspace", "workspace", "client", "device", "team", "net", "oidc",
+  "web-workspace", "workspace", "client", "device", "team", "net", "oidc", "mcp-server",
   "jsonl", "session-interop", "coordination", "multiuser", "multiplayer", "pipelines", "routing"
 ]
 
@@ -141,6 +142,7 @@ aw-terminal = { path = "crates/aw-terminal", version = "=0.15.0", optional = tru
 signal-hook = "=0.3.18"
 
 [dev-dependencies]
+rmcp = { version = "=3.5.0", default-features = false, features = ["client", "transport-async-rw"] }
 tower = { version = "=0.5.2", features = ["util"] }
 
 # Local dev/test builds keep incremental compilation enabled for a fast

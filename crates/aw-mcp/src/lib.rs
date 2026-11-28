@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 mod legacy_sse;
 mod resources;
+#[cfg(feature = "server")]
+pub mod server;
 pub use resources::{inspect_data, DataAction, DataRow};
 
 use aw_agent_core::{

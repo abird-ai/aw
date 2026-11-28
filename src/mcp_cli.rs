@@ -1,6 +1,87 @@
-//! Explicit MCP discovery and data access; never auto-admit remote content.
+//! Explicit MCP client inspection and opt-in local control serving.
 use aw::{terminal, Error, Result};
 use std::time::Duration;
+
+#[cfg(feature = "durable")]
+#[derive(clap::Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)] // Typed CLI variants own their complete argument groups.
+pub(crate) enum Action {
+    #[command(flatten)]
+    Inspect(aw_mcp::DataAction),
+    /// Serve this local harness to an MCP client.
+    #[cfg(feature = "mcp-server")]
+    Serve(ServeArgs),
+}
+
+#[cfg(feature = "mcp-server")]
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub(crate) enum Profile {
+    Authoring,
+}
+
+#[cfg(feature = "mcp-server")]
+#[derive(clap::Args, Debug)]
+#[command(
+    after_help = "Submissions execute when the selected Agent has an active driver. Closing stdin ends the connection; it does not cancel accepted work."
+)]
+pub(crate) struct ServeArgs {
+    /// Serve MCP over stdin/stdout; diagnostics use stderr.
+    #[arg(long, required = true)]
+    stdio: bool,
+    /// Advertise the supported harness authoring operations.
+    #[arg(long = "mcp-profile", value_enum, default_value = "authoring")]
+    mcp_profile: Profile,
+    #[command(flatten)]
+    provider: crate::ProviderCliArgs,
+    #[command(flatten)]
+    target: crate::TargetCliArgs,
+}
+
+#[cfg(feature = "mcp-server")]
+impl ServeArgs {
+    pub(crate) fn into_run(self) -> Result<crate::RunArgs> {
+        if !self.stdio {
+            return Err(Error::Denied("MCP serving requires explicit --stdio"));
+        }
+        if self.provider.list_profiles
+            || self.provider.resources.trust_project.is_some()
+            || self.provider.resources.revoke_project.is_some()
+            || self.target.context_compact_now
+        {
+            return Err(Error::Denied(
+                "perform profile listing, resource trust changes, and compaction separately from MCP serving",
+            ));
+        }
+        if self.target.no_state
+            || self.target.store_backend != crate::resources_cli::SessionStoreBackendArg::Sqlite
+        {
+            return Err(Error::Denied("MCP serving requires durable SQLite state"));
+        }
+        let tools = crate::ToolCliArgs {
+            tools_parallel: "off".into(),
+            tools_parallel_limit: 1,
+            ..Default::default()
+        };
+        let mut run = crate::RunArgs::compose(
+            Vec::new(),
+            false,
+            false,
+            self.provider,
+            tools,
+            self.target,
+            crate::WebCliArgs::default(),
+            crate::OwnerCliArgs::default(),
+            crate::ManagementCliArgs::default(),
+            None,
+            false,
+            false,
+        );
+        match self.mcp_profile {
+            Profile::Authoring => run.mcp_stdio = true,
+        }
+        Ok(run)
+    }
+}
 
 pub(crate) fn inspect(
     options: aw_mcp::Options,

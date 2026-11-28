@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations and implemented control-v2 stdio subset (eleven baseline methods plus optional creation) recorded below.
+Status: target implementation specification; native Agent operations, control-v2 stdio and the optional MCP tools adapter (eleven baseline methods plus optional creation) are implemented as recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -20,7 +20,7 @@ foundation. HP-4 onward expand independent component implementations over it.
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
 | Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 discovery, Agent creation/state/access management, direct send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
-| MCP server | No general AW control server | Feature-gated adapter over Service |
+| MCP server | Optional `aw-mcp/server` tools adapter over the bound `aw-host::Control`; explicit local stdio CLI | Extend the same shared methods; remote transports, Tasks and live programming remain targets |
 | Process Extension | aw-extensions ABI 2 tools/hooks/prompts | Separate successor ABI for scoped full-duplex callbacks |
 
 The three version spaces are independent: AW control API, MCP protocol, and
@@ -232,13 +232,14 @@ conservatively report `effect_state: unknown`; a local schema/transport refusal
 before dispatch reports `not_started`. The adapter does not infer absence of
 effects from a generic Conflict/Storage error.
 
-This is an implemented subset, not complete SDK/MCP parity. The generic receipt,
-lookup by operation reference, remaining method families, minimal MCP and
-live harness revision activation remain open. `timeout_ms` in the future envelope
-below is deliberately rejected by this initial schema; the SDK has a local
-response-wait timeout that neither cancels nor re-admits accepted work. Existing
-same-UID Unix IPC v1 remains unchanged: its web runner does not yet own this native
-queue route. No general AW MCP server is advertised.
+This is an implemented subset, not complete SDK/MCP parity across the target
+surface. The generic receipt, lookup by operation reference, remaining method
+families and live harness revision activation remain open. The optional MCP
+adapter now projects these same implemented methods; see §9. `timeout_ms` in the
+future envelope below is deliberately rejected by this initial schema; the SDK
+has a local response-wait timeout that neither cancels nor re-admits accepted
+work. Existing same-UID Unix IPC v1 remains unchanged: its web runner does not yet
+own this native queue route.
 
 ### Implemented Agent state and access control
 
@@ -1221,9 +1222,96 @@ owner. A transport disconnect cannot silently delete durable subscriptions.
 
 ## 9. MCP adapter and version matrix
 
+### Implemented local tools adapter
+
+The optional `aw-mcp/server` feature exposes
+`ControlServer::new(Arc<aw_host::Control<R>>) -> Result<ControlServer<R>>`,
+`ControlServer::serve(reader, writer).await`, and
+`aw_mcp::server::serve_stdio(control).await`. It uses the existing trusted
+caller/origin binding and rechecks current Store authority through Control on
+every call. Construction verifies discovery and starts no Agent or transport.
+The root `mcp-server` feature is included in the full product build; the crate's
+server feature remains opt-in.
+
+The actual CLI is:
+
+```sh
+aw mcp serve --stdio --mcp-profile authoring
+```
+
+It accepts the existing provider and local target options, requires durable
+SQLite state, reserves stdout for MCP and leaves diagnostics on stderr. It is
+separate from MCP-client inspection and `aw.rpc`; ordinary startup opens no
+MCP server. The authoring profile currently exposes only the implemented
+control subset.
+
+The fixed catalog is selected from `Method::ALL` and discovery capabilities:
+`aw_system_describe`, `aw_agents_get`, `aw_agents_list`,
+`aw_agents_create`, `aw_agents_edit`, `aw_agents_admission`,
+`aw_agents_access_list`, `aw_agents_access_set`, `aw_agents_send`,
+`aw_jobs_get`, `aw_jobs_cancel`, and `aw_operations_get`.
+Creation is advertised only when the bound Control has its trusted creator.
+
+MCP owns the JSON-RPC envelope. Tool arguments are the original flat typed
+parameters, with a required `operation_key` added for create/send/cancel.
+Only those three methods extract the key into AW's operation envelope;
+`operations.get` retains its lookup key inside its parameters. Reads and CAS
+writes reject unsupported fields; state writes require `expected_revision`.
+Explicit `permissions: null` revokes access; omission is malformed.
+
+`aw-control/schema` adds optional schemars-based JSON Schema 2020-12 generation
+to the existing request DTOs. `Method::params_schema()` and
+`OperationKey::schema()` supply discovery; `Call::decode_params()` and
+`Request::new()` supply the original decoding and semantic validation.
+Default aw-control stays dependency-free and wire-only retains serde/serde_json.
+Schemas describe closed objects, string counters, references, nullable fields
+and portable bounds. Typed validation owns exact UTF-8 byte limits, u64 overflow
+and cross-field rules. MCP defines no duplicate request model.
+
+Success returns the complete original method value in `structuredContent`,
+without an extra AW response envelope. Text-capable clients also receive a
+complete JSON copy when it fits. If that copy would exceed the result budget,
+a short text notice replaces the copy while preserving complete structured
+facts. If the structured result itself cannot fit, return a bounded
+`LimitExceeded` error with the factual effect state; never truncate a receipt
+or answer into a false complete result. Application errors are typed tool
+results with `isError`, stable AW error codes and effect state.
+
+| Boundary | Implemented limit or behavior |
+|---|---|
+| Protocols | Official rmcp 3.5.0, MCP 2026-07-28 and 2025-11-25; tools capability only |
+| Input frame | 200 KiB: 192 KiB control budget plus 8 KiB MCP routing allowance |
+| Original control request | 192 KiB, with existing method-specific bounds |
+| Tool result | 128 KiB serialized complete result; catalog also bounded |
+| Native dispatches | At most 16 concurrent entered Control calls |
+| Transport request IDs | At most 16 outstanding, including abandoned IDs; retain normal replies until flush and pre-write cancellations as tombstones until disconnect |
+
+Cancellation before response writing suppresses the unstarted reply and retains
+a bounded ID tombstone for the connection, preventing a late response from
+colliding with a reused ID. A response already being written retains its ID
+until flush. Duplicate live IDs or a full 16-ID window close the connection;
+reconnect and retain original operation keys when inspecting accepted work.
+Cancellation does not release tombstone capacity or cancel native work.
+
+EOF ends response delivery and drains entered Control calls. It does not close
+Agents, cancel Turns, or retry accepted work. MCP request cancellation does not
+mean AW execution cancellation; explicit `aw_jobs_cancel` reaches the original
+owner. A lost reply requires original operation lookup for keyed mutations, or
+current-state inspection before deliberately choosing a new CAS write.
+
+This slice adds no root wake driver: input accepted for the root can remain
+Pending until that Agent has an active driver. Created task-bearing children
+continue through their original workers. No HTTP server, Tasks, resources,
+prompts or live harness programming are advertised. Real MCP SDK integration
+has exercised both supported protocol versions through the original Control
+fixture. See [aw-mcp usage](../../../crates/aw-mcp/README.md).
+
+### Target evolution beyond the implemented subset
+
 MCP uses its own JSON-RPC envelope. Map a selected tool's typed arguments to
 the same service method; do not nest an aw.rpc envelope inside every tool.
-Resource reads and task/control requests get fresh authenticated CallContext.
+Future resource reads and task/control requests get fresh authenticated
+CallContext.
 
 | Wire profile | Adapter obligation |
 |---|---|
@@ -1249,21 +1337,11 @@ and current object authorization apply on every get/update/cancel. Task result
 retention may expire independently of original replay tombstones; expiry does
 not make an earlier effect executable again.
 
-HP-3 includes the minimal working stdio/local owner adapter for the common
-foundation operations. Its mature CLI entry point is:
-
-```sh
-aw mcp serve --stdio --mcp-profile authoring
-```
-
-This explicit server subcommand is additive to existing MCP-client inspection
-commands and distinct from aw.rpc. It attaches to the configured original owner
-through the supported owner path; ordinary aw startup does not start the server.
-The authoring profile selects the supported programming tools while current
-object authority still determines which calls can execute.
-
-Shared schema/result/error/authorization mapping is complete in the foundation. HP-4 adds optional profiles, richer client ergonomics, negotiated
-Tasks support and remote adapters without reopening that domain contract.
+HP-3's implemented stdio/local adapter above provides the shared control subset.
+The full programming surface and remaining foundation contracts are still
+targets. Shared schema/result/error/authorization mapping must remain aligned
+as each family becomes executable. HP-4 adds optional profiles, richer client
+ergonomics, negotiated Tasks support and remote adapters over those contracts.
 Remote HTTP export requires verified principal mapping; same-UID socket trust
 is not Internet authentication. Ordinary aw startup opens no server.
 
