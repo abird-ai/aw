@@ -116,6 +116,43 @@ where
         }
 
         let result = self.execute(&request);
+        self.finish(request, result)
+    }
+
+    /// Dispatch through the same owners, including bounded observation waits.
+    ///
+    /// Dropping a watch future detaches observation only. Other calls retain
+    /// their synchronous admission semantics; transports should keep mutations
+    /// on their existing blocking lane through settlement of the dispatch.
+    pub async fn dispatch_async(&self, request: Request) -> Response {
+        let Call::ObservationsWatch(params) = &request.call else {
+            return self.dispatch(request);
+        };
+        if request.validate().is_err() {
+            return Response::error(request.id, invalid_request());
+        }
+        let context = self.context();
+        let result = self
+            .service
+            .observations()
+            .watch(
+                &context,
+                params.target.as_str(),
+                params.after.as_str(),
+                u64::from(params.wait_ms),
+            )
+            .await
+            .and_then(observation_outcome)
+            .map(ResultValue::ObservationsWatch)
+            .map_err(|error| host_error(error, EffectState::NotStarted));
+        self.finish(request, result)
+    }
+
+    fn finish(
+        &self,
+        request: Request,
+        result: std::result::Result<ResultValue, ControlError>,
+    ) -> Response {
         let effect_state = match &result {
             Ok(_) if request.method().is_mutating() => EffectState::Accepted,
             Ok(_) => EffectState::NotStarted,
@@ -272,6 +309,25 @@ where
                     .map_err(|error| host_error(error, EffectState::NotStarted))?;
                 Ok(ResultValue::JobsGet(observation))
             }
+            Call::ObservationsRead(params) => self
+                .service
+                .observations()
+                .read(
+                    &context,
+                    params.target.as_str(),
+                    params
+                        .after
+                        .as_ref()
+                        .map(aw_control::ObservationCursor::as_str),
+                )
+                .and_then(observation_outcome)
+                .map(ResultValue::ObservationsRead)
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::ObservationsWatch(_) => Err(control_error(
+                ErrorCode::Unsupported,
+                "Bounded observation waits require asynchronous dispatch.",
+                EffectState::NotStarted,
+            )),
             Call::OperationsGet(params) => {
                 // A read error makes no claim about the original mutation's effects.
                 let operation = self
@@ -440,6 +496,46 @@ fn job_lookup(
     Ok(aw_control::JobLookup {
         execution_ref: execution_ref.clone(),
         observation,
+    })
+}
+
+fn observation_outcome(
+    outcome: aw_store::ObservationOutcome,
+) -> Result<aw_control::ObservationOutcome> {
+    let cursor = |value| {
+        aw_control::ObservationCursor::new(value)
+            .map_err(|_| Error::Storage("original observation has an invalid cursor"))
+    };
+    Ok(match outcome {
+        aw_store::ObservationOutcome::Snapshot {
+            cursor: token,
+            value,
+        } => {
+            let value = match value {
+                aw_store::ObservationValue::Agent(snapshot) => {
+                    aw_control::ObservationValue::Agent(agent_view(snapshot)?)
+                }
+                aw_store::ObservationValue::Turn {
+                    execution_ref,
+                    observation,
+                } => {
+                    let reference = aw_control::TurnRef::new(execution_ref).map_err(|_| {
+                        Error::Storage("original observation has an invalid Turn ref")
+                    })?;
+                    aw_control::ObservationValue::Turn(job_lookup(&reference, observation)?)
+                }
+            };
+            aw_control::ObservationOutcome::Snapshot {
+                cursor: cursor(token)?,
+                value,
+            }
+        }
+        aw_store::ObservationOutcome::Unchanged { cursor: token } => {
+            aw_control::ObservationOutcome::Unchanged {
+                cursor: cursor(token)?,
+            }
+        }
+        aw_store::ObservationOutcome::Stale => aw_control::ObservationOutcome::Stale,
     })
 }
 

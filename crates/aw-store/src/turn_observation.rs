@@ -62,7 +62,7 @@ impl TurnAttachment {
 
 /// Bounded public presentation of an immutable final Turn, with no prompt,
 /// provider error, invocation identity, private context or tool receipt payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AgentTurnResult {
     pub answer: String,
     pub answer_truncated: bool,
@@ -71,7 +71,7 @@ pub struct AgentTurnResult {
 }
 
 /// One exact original Turn; retries allocate distinct Turns rather than replacing it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AgentTurnView {
     pub execution_ref: String,
     pub status: TurnStatus,
@@ -141,6 +141,99 @@ fn result_in(
     })
 }
 
+/// Original origin and target View gates, shared by get and conditional reads.
+pub(crate) struct ReadAuthority {
+    pub origin_session: String,
+    pub origin: crate::AgentAccessEvidence,
+    pub session: String,
+    pub branch: String,
+    pub target: crate::AgentAccessEvidence,
+}
+
+pub(crate) fn authorize_read_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    agent_ref: &str,
+) -> Result<ReadAuthority> {
+    host_operation::canonical_target(origin_ref, false)?;
+    let (origin_session, origin_branch) = agent_owner::key_for_ref(connection, origin_ref)?;
+    let origin = agent_owner::authorize_permission(
+        connection,
+        caller,
+        agent_owner::AgentKey::new(&origin_session, &origin_branch),
+        AgentPermission::View,
+    )?;
+    let (session, branch) = agent_owner::key_for_ref(connection, agent_ref)?;
+    let target = agent_owner::authorize_permission(
+        connection,
+        caller,
+        agent_owner::AgentKey::new(&session, &branch),
+        AgentPermission::View,
+    )?;
+    Ok(ReadAuthority {
+        origin_session,
+        origin,
+        session,
+        branch,
+        target,
+    })
+}
+
+/// Original Turn projection and the node whose disclosure was checked.
+pub(crate) fn turn_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    authority: &ReadAuthority,
+    canonical_turn_ref: &str,
+    turn_id: u64,
+) -> Result<(Option<AgentTurnView>, Option<String>)> {
+    let session = &authority.session;
+    // SQLite owns positive signed integer IDs; both View gates already ran.
+    let Ok(stored_turn_id) = i64::try_from(turn_id) else {
+        return Ok((None, None));
+    };
+    let row: Option<(String, String, String, Option<String>, String)> = db(connection
+        .query_row(
+            "SELECT r.status,r.attach_status,r.prompt_node,r.final_node,a.dispatch_state
+             FROM runs r LEFT JOIN llm_attempts a ON a.run_id=r.id
+             WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3",
+            params![session, authority.branch, stored_turn_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional())?;
+    let Some((status, attachment, prompt_node, final_node, dispatch_state)) = row else {
+        return Ok((None, None));
+    };
+    let disclosure_node = final_node.as_deref().unwrap_or(&prompt_node);
+    // Retain imported/derived source gates even after a checkpoint.
+    context::authorize_node(connection, session, disclosure_node, caller)?;
+    let provider_dispatch_unknown = match dispatch_state.as_str() {
+        "unknown" => true,
+        "admitted" | "provider_started" | "provider_settled" => false,
+        _ => return Err(Error::Storage("invalid original Turn dispatch state")),
+    };
+    let observation = AgentTurnView {
+        execution_ref: canonical_turn_ref.to_owned(),
+        status: TurnStatus::parse(&status)?,
+        attachment: TurnAttachment::parse(&attachment)?,
+        provider_dispatch_unknown,
+        result: final_node
+            .as_deref()
+            .map(|node| result_in(connection, session, node, turn_id))
+            .transpose()?,
+    };
+    Ok((Some(observation), Some(disclosure_node.to_owned())))
+}
+
 impl SessionStore {
     /// Observe an exact canonical Turn using fresh origin, target and original
     /// context disclosure authority in one read transaction.
@@ -154,75 +247,19 @@ impl SessionStore {
         origin_ref: &str,
         canonical_turn_ref: &str,
     ) -> Result<Option<AgentTurnView>> {
-        host_operation::canonical_target(origin_ref, false)?;
         let (agent_ref, turn_id) = host_operation::canonical_target(canonical_turn_ref, true)?;
         let turn_id = turn_id.ok_or(Error::Protocol("Turn reference is required"))?;
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction())?;
-        let (origin_session, origin_branch) = agent_owner::key_for_ref(&transaction, origin_ref)?;
-        agent_owner::authorize_permission(
+        let authority = authorize_read_in(&transaction, caller, origin_ref, &agent_ref)?;
+        let (observation, _) = turn_in(
             &transaction,
             caller,
-            agent_owner::AgentKey::new(&origin_session, &origin_branch),
-            AgentPermission::View,
+            &authority,
+            canonical_turn_ref,
+            turn_id,
         )?;
-        let (session, branch) = agent_owner::key_for_ref(&transaction, &agent_ref)?;
-        agent_owner::authorize_permission(
-            &transaction,
-            caller,
-            agent_owner::AgentKey::new(&session, &branch),
-            AgentPermission::View,
-        )?;
-        // SQLite owns positive signed integer Turn IDs. Larger canonical u64
-        // handles cannot name a retained run, but still require both view gates.
-        let Ok(stored_turn_id) = i64::try_from(turn_id) else {
-            db(transaction.commit())?;
-            return Ok(None);
-        };
-        let row: Option<(String, String, String, Option<String>, String)> = db(transaction
-            .query_row(
-                "SELECT r.status,r.attach_status,r.prompt_node,r.final_node,a.dispatch_state
-                 FROM runs r LEFT JOIN llm_attempts a ON a.run_id=r.id
-                 WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3",
-                params![session, branch, stored_turn_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .optional())?;
-        let Some((status, attachment, prompt_node, final_node, dispatch_state)) = row else {
-            db(transaction.commit())?;
-            return Ok(None);
-        };
-        // Exact local runs are unique by (session_id, turn_id). Disclosure must
-        // retain original imported/derived source gates even after a checkpoint.
-        context::authorize_node(
-            &transaction,
-            &session,
-            final_node.as_deref().unwrap_or(&prompt_node),
-            caller,
-        )?;
-        let provider_dispatch_unknown = match dispatch_state.as_str() {
-            "unknown" => true,
-            "admitted" | "provider_started" | "provider_settled" => false,
-            _ => return Err(Error::Storage("invalid original Turn dispatch state")),
-        };
-        let observation = AgentTurnView {
-            execution_ref: canonical_turn_ref.to_owned(),
-            status: TurnStatus::parse(&status)?,
-            attachment: TurnAttachment::parse(&attachment)?,
-            provider_dispatch_unknown,
-            result: final_node
-                .map(|node| result_in(&transaction, &session, &node, turn_id))
-                .transpose()?,
-        };
         db(transaction.commit())?;
-        Ok(Some(observation))
+        Ok(observation)
     }
 }

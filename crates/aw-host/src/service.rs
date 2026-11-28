@@ -14,6 +14,7 @@ pub mod control;
 pub mod execution;
 pub mod inputs;
 pub mod lifecycle;
+pub mod observations;
 pub mod operations;
 
 pub use aw_store::{
@@ -27,10 +28,12 @@ pub use aw_store::{
     AgentCreateReceipt, AgentCreateState, AgentTurnResult, AgentTurnView, HostOperationReceipt,
     TurnAttachment, TurnStatus, MAX_TURN_ANSWER_BYTES,
 };
+pub use aw_store::{ObservationOutcome, ObservationValue};
 pub use control::Control;
 pub use execution::{AgentExecutionOwner, Jobs};
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
 pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig, AgentCreator};
+pub use observations::Observations;
 pub use operations::Operations;
 
 /// Reusable native service over the host's existing durable Store.

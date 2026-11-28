@@ -87,6 +87,96 @@ pub(crate) fn authorize_node(
     }
     Ok(())
 }
+/// Fingerprint original disclosure generations after authorize_node succeeds.
+/// Node identity is excluded so ordinary prompt -> result progression stays live.
+pub(crate) fn observation_generation(
+    c: &Connection,
+    observer: &PrincipalId,
+    session: &str,
+    node: Option<&str>,
+) -> Result<[u8; 32]> {
+    let mut sessions = BTreeSet::from([session.to_owned()]);
+    let mut requesters = BTreeMap::new();
+    let mut nonowner_derivations = BTreeSet::new();
+    if let Some(node) = node {
+        for (source, _) in dependencies(c, node)? {
+            sessions.insert(source);
+        }
+        // Original derivation gates may authorize a requester other than the
+        // observer. Reusing a cursor must not cross that user's security epoch.
+        for derivation in derivations(c, node)? {
+            if !principal_is_session_owner(c, &derivation.session, &derivation.requester)? {
+                nonowner_derivations.insert(derivation.session.clone());
+            }
+            sessions.insert(derivation.session);
+            let user = user_for_principal(c, &derivation.requester)?;
+            let generation = user
+                .map(|user| -> Result<_> {
+                    let epoch: u64 = db(c.query_row(
+                        "SELECT security_epoch FROM users WHERE user_id=?1",
+                        [&user],
+                        |row| row.get(0),
+                    ))?;
+                    Ok((user, epoch))
+                })
+                .transpose()?;
+            requesters.insert(derivation.requester.as_str().to_owned(), generation);
+        }
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"aw-observation-disclosure-v1\0");
+    let requesters = json(&requesters)?;
+    hash.update((requesters.len() as u64).to_be_bytes());
+    hash.update(requesters.as_bytes());
+    for source in sessions {
+        // Legacy source membership has no generation column. Its original
+        // immutable audit supplies one; ordinary Turn audits do not invalidate it.
+        // Owners do not depend on these grants. Avoid scanning ordinary
+        // owner-only Turn history for irrelevant legacy authority changes.
+        let release: u64 = if nonowner_derivations.contains(&source)
+            || !principal_is_session_owner(c, &source, observer)?
+        {
+            db(c.query_row(
+                "SELECT COALESCE(MAX(seq),0) FROM audit
+                 WHERE session_id=?1 AND action IN (
+                    'membership.changed','context.source_release',
+                    'draft.audience.changed','draft.mode.changed'
+                 )",
+                [&source],
+                |row| row.get(0),
+            ))?
+        } else {
+            0
+        };
+        let audience: Option<u64> = db(c
+            .query_row(
+                "SELECT audience_epoch FROM session_participation_state WHERE session_id=?1",
+                [&source],
+                |row| row.get(0),
+            )
+            .optional())?;
+        let private: bool = db(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM context_private_sessions WHERE session_id=?1)",
+            [&source],
+            |row| row.get(0),
+        ))?;
+        let ceiling = crate::history_owner::source::session_ceiling(c, &source)?;
+        hash.update((source.len() as u64).to_be_bytes());
+        hash.update(source.as_bytes());
+        hash.update(release.to_be_bytes());
+        hash.update(audience.unwrap_or(0).to_be_bytes());
+        hash.update([u8::from(private)]);
+        if let Some(ceiling) = ceiling {
+            hash.update([1]);
+            hash.update((ceiling.len() as u64).to_be_bytes());
+            hash.update(ceiling.as_bytes());
+        } else {
+            hash.update([0]);
+        }
+    }
+    Ok(hash.finalize().into())
+}
+
 pub(crate) fn authorize_tree(c: &Connection, session: &str, actor: &PrincipalId) -> Result<()> {
     authorize(c, session, actor, false)?;
     let mut q=db(c.prepare("SELECT id FROM nodes WHERE session_id=?1 AND id IN (SELECT node_id FROM node_dependencies) LIMIT 10001"))?;
@@ -948,7 +1038,13 @@ pub(crate) fn source_use(
     }
     Ok(())
 }
-fn check_derivations(c: &Connection, node: &str) -> Result<()> {
+struct DerivationAuthority {
+    session: String,
+    requester: PrincipalId,
+    grant: String,
+}
+
+fn derivations(c: &Connection, node: &str) -> Result<Vec<DerivationAuthority>> {
     let mut q=db(c.prepare("SELECT source_session,requester,grant_id,requester_user_id FROM context_derivations WHERE node_id=?1 LIMIT 513"))?;
     let rows = db(db(q.query_map([node], |r| {
         Ok((
@@ -962,16 +1058,32 @@ fn check_derivations(c: &Connection, node: &str) -> Result<()> {
     if rows.len() > MAX_DEPENDENCIES {
         return Err(Error::Limit("derivation authority bound"));
     }
-    for (session, requester, grant, requester_user_id) in rows {
-        let actor = requester_user_id
-            .as_deref()
-            .map(stable_user_principal)
-            .transpose()?
-            .unwrap_or(PrincipalId::new(requester)?);
-        authorize(c, &session, &actor, false)?;
-        if !principal_is_session_owner(c, &session, &actor)? {
-            let actor_user = user_for_principal(c, &actor)?;
-            let active:bool=db(c.query_row("SELECT EXISTS(SELECT 1 FROM context_source_grants WHERE session_id=?1 AND ((principal_user_id IS NULL AND principal=?2) OR (?4 IS NOT NULL AND principal_user_id=?4)) AND grant_id=?3 AND json_array_length(accounts_json)>0)",params![session,actor.as_str(),grant,actor_user],|r|r.get(0)))?;
+    rows.into_iter()
+        .map(|(session, requester, grant, requester_user_id)| {
+            Ok(DerivationAuthority {
+                session,
+                requester: requester_user_id
+                    .as_deref()
+                    .map(stable_user_principal)
+                    .transpose()?
+                    .unwrap_or(PrincipalId::new(requester)?),
+                grant,
+            })
+        })
+        .collect()
+}
+
+fn check_derivations(c: &Connection, node: &str) -> Result<()> {
+    for DerivationAuthority {
+        session,
+        requester,
+        grant,
+    } in derivations(c, node)?
+    {
+        authorize(c, &session, &requester, false)?;
+        if !principal_is_session_owner(c, &session, &requester)? {
+            let actor_user = user_for_principal(c, &requester)?;
+            let active:bool=db(c.query_row("SELECT EXISTS(SELECT 1 FROM context_source_grants WHERE session_id=?1 AND ((principal_user_id IS NULL AND principal=?2) OR (?4 IS NOT NULL AND principal_user_id=?4)) AND grant_id=?3 AND json_array_length(accounts_json)>0)",params![session,requester.as_str(),grant,actor_user],|r|r.get(0)))?;
             if !active {
                 return Err(Error::Denied("derived content release was revoked"));
             }

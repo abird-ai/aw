@@ -1,10 +1,15 @@
 //! Bounded control and original-operation/Turn observation. No transport or authority owner.
+mod observation;
 #[cfg(feature = "schema")]
 mod schema;
 mod values;
+pub use observation::{
+    ObservationOutcome, ObservationTarget, ObservationValue, ReadObservationRequest,
+    WatchObservationRequest, MAX_OBSERVATION_CURSOR_BYTES, MAX_OBSERVATION_WAIT_MS,
+};
 pub use values::{
-    AgentRef, DecimalU64, OperationKey, PrincipalRef, ProjectRef, RequestId, SandboxRef, TurnRef,
-    ValidationError,
+    AgentRef, DecimalU64, ObservationCursor, OperationKey, PrincipalRef, ProjectRef, RequestId,
+    SandboxRef, TurnRef, ValidationError,
 };
 
 use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
@@ -46,10 +51,14 @@ pub enum Method {
     JobsCancel,
     #[serde(rename = "operations.get")]
     OperationsGet,
+    #[serde(rename = "observations.read")]
+    ObservationsRead,
+    #[serde(rename = "observations.watch")]
+    ObservationsWatch,
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::SystemDescribe,
         Self::AgentsGet,
         Self::AgentsList,
@@ -62,6 +71,8 @@ impl Method {
         Self::JobsGet,
         Self::JobsCancel,
         Self::OperationsGet,
+        Self::ObservationsRead,
+        Self::ObservationsWatch,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -78,6 +89,8 @@ impl Method {
             Self::JobsGet => "jobs.get",
             Self::JobsCancel => "jobs.cancel",
             Self::OperationsGet => "operations.get",
+            Self::ObservationsRead => "observations.read",
+            Self::ObservationsWatch => "observations.watch",
         }
     }
     pub const fn is_mutating(self) -> bool {
@@ -365,6 +378,8 @@ pub enum Call {
     JobsGet(GetJobRequest),
     JobsCancel(CancelTurnRequest),
     OperationsGet(GetOperationRequest),
+    ObservationsRead(ReadObservationRequest),
+    ObservationsWatch(WatchObservationRequest),
 }
 impl Call {
     /// Decode the original typed parameters without normalizing duplicate fields.
@@ -388,6 +403,8 @@ impl Call {
             Method::JobsGet => Self::JobsGet(serde_json::from_str(params)?),
             Method::JobsCancel => Self::JobsCancel(serde_json::from_str(params)?),
             Method::OperationsGet => Self::OperationsGet(serde_json::from_str(params)?),
+            Method::ObservationsRead => Self::ObservationsRead(serde_json::from_str(params)?),
+            Method::ObservationsWatch => Self::ObservationsWatch(serde_json::from_str(params)?),
         })
     }
 
@@ -405,6 +422,8 @@ impl Call {
             Self::JobsGet(_) => Method::JobsGet,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
+            Self::ObservationsRead(_) => Method::ObservationsRead,
+            Self::ObservationsWatch(_) => Method::ObservationsWatch,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -458,6 +477,7 @@ impl Call {
                 positive_optional(request.expected_revision)
             }
             Self::JobsCancel(request) => positive_optional(request.expected_revision),
+            Self::ObservationsWatch(request) => request.validate(),
             _ => Ok(()),
         }
     }
@@ -521,6 +541,8 @@ impl Serialize for Request {
             Call::JobsGet(params) => output.serialize_field("params", params)?,
             Call::JobsCancel(params) => output.serialize_field("params", params)?,
             Call::OperationsGet(params) => output.serialize_field("params", params)?,
+            Call::ObservationsRead(params) => output.serialize_field("params", params)?,
+            Call::ObservationsWatch(params) => output.serialize_field("params", params)?,
         }
         output.end()
     }
@@ -605,6 +627,8 @@ impl Capabilities {
                 Method::JobsGet,
                 Method::JobsCancel,
                 Method::OperationsGet,
+                Method::ObservationsRead,
+                Method::ObservationsWatch,
             ]
             .into_iter()
             .map(|method| method.as_str().to_owned())
@@ -1174,6 +1198,10 @@ pub enum ResultValue {
     JobsCancel(CancelReceipt),
     #[serde(rename = "operations.get")]
     OperationsGet(OperationLookup),
+    #[serde(rename = "observations.read")]
+    ObservationsRead(ObservationOutcome),
+    #[serde(rename = "observations.watch")]
+    ObservationsWatch(ObservationOutcome),
 }
 impl ResultValue {
     pub fn method(&self) -> Method {
@@ -1190,6 +1218,8 @@ impl ResultValue {
             Self::JobsGet(_) => Method::JobsGet,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
+            Self::ObservationsRead(_) => Method::ObservationsRead,
+            Self::ObservationsWatch(_) => Method::ObservationsWatch,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -1206,6 +1236,7 @@ impl ResultValue {
             Self::JobsGet(value) => value.validate(),
             Self::JobsCancel(value) => value.validate(),
             Self::OperationsGet(value) => value.validate(),
+            Self::ObservationsRead(value) | Self::ObservationsWatch(value) => value.validate(),
         }
     }
 }
@@ -1250,6 +1281,12 @@ impl Response {
                 ));
             }
             match (&request.call, result) {
+                (Call::ObservationsRead(request), ResultValue::ObservationsRead(value)) => {
+                    value.validate_for(&request.target, request.after.as_ref())?;
+                }
+                (Call::ObservationsWatch(request), ResultValue::ObservationsWatch(value)) => {
+                    value.validate_for(&request.target, Some(&request.after))?;
+                }
                 (Call::OperationsGet(request), ResultValue::OperationsGet(value))
                     if value.operation_key != request.operation_key =>
                 {

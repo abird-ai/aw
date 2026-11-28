@@ -413,6 +413,32 @@ joins its root driver; host-created children retain their existing detached work
 ownership. Unified child supervision, read/watch cursors, remaining contract
 families and live composition/activation remain foundation work.
 
+### Repeatable observations — original Store snapshots and bounded waits
+
+Baseline: signed `b26a96c99b0c958c01e6a4228fe7f97d6ed44a42`.
+
+- `Service::observations()` borrows the original Store. Canonical Agent roots
+  and exact Turns reuse their existing projection and authorization owners.
+- Immutable equality cursors bind Store identity/restore generation, trusted
+  caller/origin, target, access generations and context source disclosure. They
+  retain no server-side progress. Current authorization precedes comparison.
+- `read` establishes a baseline or returns the current difference;
+  `watch` waits up to 30 seconds and performs a final durable read. Results
+  distinguish snapshot, unchanged and stale scope. Intermediate states can
+  coalesce; no ordered stream or Event subscription is synthesized.
+- The existing Store wake channel is an accelerator only. Registration precedes
+  the first read, and no transaction survives an await. A dropped wait changes
+  no execution, queue, cursor position or durable subscription.
+- Shared request/result types, schemas and target/cursor correlation serve native
+  Control, attached Rust and MCP. Native async dispatch is additive; synchronous
+  reads and mutations keep their existing path.
+- MCP bounds concurrent waits separately, leaving room for control requests.
+  Ordered stdio uses a lazily reused reader runtime for waits; cancellation on a
+  separate connection remains available. SDK deadlines include the requested wait.
+- The existing Event reader retains its consuming cursor semantics. It is not
+  relabeled as this repeatable observation contract. Finite Jobs, Event pages,
+  broad selectors and the other public families remain foundation work.
+
 ### Entry and exit
 
 Entry: owner map and source baseline revalidated; extraction paths claimed.

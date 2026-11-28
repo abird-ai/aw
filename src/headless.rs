@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
+    future::Future,
     io::{self, BufRead, BufReader, Read, Write},
+    pin::Pin,
     sync::{mpsc, Arc, Mutex},
     thread,
 };
@@ -40,8 +42,17 @@ pub struct State {
 
 /// Typed control bound to the caller and original Agent at host attachment.
 /// The reader can submit or cancel while the main thread awaits a provider.
+/// Each stdio connection is ordered: use an independent control connection if
+/// cancellation must not wait for a bounded observation watch to complete.
 pub trait ControlPort: Send + Sync {
     fn dispatch(&self, request: aw_control::Request) -> aw_control::Response;
+
+    fn dispatch_async(
+        &self,
+        request: aw_control::Request,
+    ) -> Pin<Box<dyn Future<Output = aw_control::Response> + Send + '_>> {
+        Box::pin(async move { self.dispatch(request) })
+    }
 }
 
 #[cfg(feature = "durable")]
@@ -52,6 +63,13 @@ where
 {
     fn dispatch(&self, request: aw_control::Request) -> aw_control::Response {
         aw_host::Control::dispatch(self, request)
+    }
+
+    fn dispatch_async(
+        &self,
+        request: aw_control::Request,
+    ) -> Pin<Box<dyn Future<Output = aw_control::Response> + Send + '_>> {
+        Box::pin(aw_host::Control::dispatch_async(self, request))
     }
 }
 
@@ -645,6 +663,39 @@ struct ReaderPorts {
     checkpoint_read: Option<Arc<dyn CheckpointReadPort>>,
 }
 
+fn dispatch_control(
+    port: &dyn ControlPort,
+    runtime: &mut Option<tokio::runtime::Runtime>,
+    request: aw_control::Request,
+) -> aw_control::Response {
+    if request.method() != aw_control::Method::ObservationsWatch {
+        return port.dispatch(request);
+    }
+    if runtime.is_none() {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(created) => *runtime = Some(created),
+            Err(_) => {
+                return aw_control::Response::error(
+                    request.id,
+                    aw_control::ControlError::new(
+                        aw_control::ErrorCode::Unavailable,
+                        "observation watch runtime is unavailable",
+                        aw_control::EffectState::NotStarted,
+                    )
+                    .expect("bounded static control error"),
+                );
+            }
+        }
+    }
+    runtime
+        .as_ref()
+        .expect("watch runtime was initialized")
+        .block_on(port.dispatch_async(request))
+}
+
 fn stdin_reader<R: Read + Send + 'static>(
     input: R,
     tx: mpsc::SyncSender<Inbound>,
@@ -652,6 +703,8 @@ fn stdin_reader<R: Read + Send + 'static>(
     ports: ReaderPorts,
 ) {
     let mut reader = BufReader::new(input);
+    // Ordinary calls need no runtime; bounded watches reuse this reader's one.
+    let mut control_runtime = None;
     // The original connection-local identity budget must precede every
     // reader-side effect (including cooperative abort), not just output.
     let mut seen = BTreeSet::<String>::new();
@@ -688,7 +741,7 @@ fn stdin_reader<R: Read + Send + 'static>(
                             .expect("bounded static control error"),
                     )
                 } else if let Some(port) = &ports.control {
-                    port.dispatch(request)
+                    dispatch_control(port.as_ref(), &mut control_runtime, request)
                 } else {
                     Response::error(
                         request.id,

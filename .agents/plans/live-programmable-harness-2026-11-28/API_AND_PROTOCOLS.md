@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, control-v2 stdio and the optional MCP tools adapter (eleven baseline methods plus optional creation) are implemented as recorded below.
+Status: target implementation specification; native Agent operations, control-v2 stdio and the optional MCP tools adapter (thirteen baseline methods plus optional creation) are implemented as recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -16,7 +16,7 @@ foundation. HP-4 onward expand independent component implementations over it.
 
 | Surface | Current source | Proposed transition |
 |---|---|---|
-| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs, exact-Turn Jobs and original Operations facets | Extend Service through the same original owners |
+| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs, exact-Turn Jobs, Observations and original Operations facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
 | Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 discovery, Agent creation/state/access management, direct send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
@@ -25,7 +25,7 @@ foundation. HP-4 onward expand independent component implementations over it.
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
-AW control v2 has eleven baseline methods plus trusted optional creation; the
+AW control v2 has thirteen baseline methods plus trusted optional creation; the
 remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
 retain their actual validation and replay behavior.
 
@@ -186,11 +186,14 @@ runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
 | `jobs.get` | Exact canonical `execution_ref` | Echoed exact Turn plus an explicit observation or null; independent run, attachment, provider and retained-result facts |
 | `jobs.cancel` | Exact canonical `execution_ref`, optional decimal `expected_revision` | Original Control request ID, exact Turn and Control state |
 | `operations.get` | Original `operation_key` inside params | Echoed key plus an explicitly present original operation or null |
+| `observations.read` | Canonical Agent/Turn `target`, optional opaque `after` | Current snapshot with cursor, unchanged or stale |
+| `observations.watch` | Same `target`, required `after`, bounded `wait_ms` | Same comparison after a bounded async wait |
 
 `aw_host::Control<R>` owns a Service handle, immutable trusted caller/origin and
 an Arc to the existing `InputRuntime`, and an optional trusted `AgentCreator`.
-`dispatch(Request) -> Response` delegates
-to those same native facets; it creates no executor, scheduler or receipt owner.
+`dispatch(Request) -> Response` delegates to those same native facets;
+`dispatch_async(Request).await` additionally supports bounded observation waits.
+Neither creates an executor, scheduler or receipt owner.
 The production durable non-web Host binds the port to its existing Agent Router.
 The existing input reader dispatches it before the main provider wait completes,
 then sends replies through the existing serialized output lane. Queued work
@@ -209,7 +212,8 @@ uncorrelated invalid-frame event; the typed client closes that connection.
 `aw_client::StdioClient<R, W>` takes caller-established trusted AsyncRead/AsyncWrite
 pipes. It offers `attach`, `attach_to`, `description`, `describe`, Agent
 `list/get/create/edit/admission/access_list/access_set`, direct `send`, exact `cancel`,
-and read-only `operation(&key)` / `job(&turn_ref)`. `aw_client::contracts`
+read-only `operation(&key)` / `job(&turn_ref)`, and
+`observations_read(request)` / `observations_watch(request)`. `aw_client::contracts`
 re-exports the shared types. It performs no process spawn, host discovery,
 automatic reconnect or mutation retry. One call is
 in flight. Taking both pipes before awaiting ensures cancellation, timeout,
@@ -420,8 +424,8 @@ request; it says nothing about the original mutation's effects.
 `StdioClient::operation(&key)` performs this read without implicit replay.
 It remains available when the original runtime route is gone. Queue Settled and
 Control Applied retain their original meanings; they are not terminal Turn
-outcomes. Exact Turn/result observation is implemented below; read/watch cursors
-remain pending.
+outcomes. Exact Turn/result observation is implemented below; repeatable
+snapshot cursors and bounded watching are specified in §8.
 Lookup reuses the bounded original audit reads and Session index; it does not
 introduce an O(1) operation index or automatic polling.
 
@@ -1199,9 +1203,71 @@ promotion scheduler or mutable success ledger.
 
 ## 8. Observation and cancellation
 
-observations.read returns a bounded page and opaque continuation cursor.
-observations.watch is a bounded wait for changes after a cursor and returns a
-page, timeout, stale, lagged or unavailable result. It is not a new Event bus.
+### Implemented current-state observation
+
+`observations.read` and `observations.watch` observe a fully canonical Agent
+root or exact Turn. They share the existing Agent and Turn projections with
+`agents.get` and `jobs.get`; a missing exact Turn remains an explicit null
+observation. Finite Jobs, Event streams and broad selectors remain separate
+owner-specific work.
+
+| Surface | API |
+|---|---|
+| Native | `Service::observations().read(context, canonical_ref, after)` |
+| Native wait | `Service::observations().watch(context, canonical_ref, after, wait_ms).await` |
+| Shared control | `Call::ObservationsRead(ReadObservationRequest)`; `Call::ObservationsWatch(WatchObservationRequest)` |
+| Async dispatch | `Control::dispatch_async(request).await`; synchronous dispatch supports reads and explicitly rejects waits |
+| Attached Rust | `StdioClient::observations_read(request).await`; `observations_watch(request).await` |
+| MCP | `aw_observations_read`; `aw_observations_watch` |
+
+Read arguments:
+
+```json
+{
+  "target": "/d:local/i:alice/p:repo/a:root/t:1"
+}
+```
+
+Omit `after` to establish a baseline. Later reads add the exact opaque `after`
+cursor returned by that baseline. Watch requires `target`, `after` and
+`wait_ms` in 0..30000; it uses the same result:
+
+- `{"status":"snapshot","cursor":"...","value":{"kind":"turn","value":{...}}}`:
+  the current public projection, with `kind` equal to `agent` or `turn`.
+- `{"status":"unchanged","cursor":"..."}`: the same observed state; after a
+  wait, no difference was visible at its final read.
+- `{"status":"stale"}`: the cursor belongs to a different authorization,
+  Store/restore, target or disclosure scope. Request a fresh baseline deliberately.
+
+These are repeatable snapshot validators, not consuming Event positions. Reusing
+an older cursor returns the current difference again; a lost reply cannot advance
+server-side progress. Multiple intermediate changes may coalesce, and no ordered
+change history or gap-free stream is claimed.
+
+The original Store reads the projection and its scope in one transaction.
+Each read reauthorizes the bound origin, target and original context sources
+before comparing the cursor. A cursor grants no authority. Scope binds Store
+identity/restore generation, caller, target, origin, access generations and source
+disclosure. Revoke/regrant may stale a cursor even when visible state is unchanged.
+
+Watching subscribes to the existing Store wake hint before its first read,
+releases the transaction before waiting, and performs a final durable read at
+the deadline. Missing/external-process hints can delay a change until that read.
+There is no polling loop, cursor ledger, event bus or new execution owner.
+
+Dropping a native wait, cancelling an MCP request or disconnecting MCP detaches
+observation only. MCP admits at most eight concurrent watches while preserving
+the existing 16-request transport bound. Attached stdio stays ordered with one
+call in flight; use a separate control connection for cancellation during a
+watch. The SDK adds the requested wait to its normal transport timeout.
+
+### Owner-specific event and page contracts
+
+Future owner-specific page selectors require explicit typed variants and
+capabilities; they must preserve the Agent/Turn snapshot semantics above.
+A page returns an opaque continuation cursor, with explicit timeout, stale,
+lagged and unavailable outcomes where those concepts apply to that owner.
+Adding a page projection does not create another Event bus.
 
 Cursors bind caller authorization generation, Store identity/restore generation,
 selector, placement/projection generation and progress as required by their
@@ -1250,7 +1316,8 @@ The fixed catalog is selected from `Method::ALL` and discovery capabilities:
 `aw_system_describe`, `aw_agents_get`, `aw_agents_list`,
 `aw_agents_create`, `aw_agents_edit`, `aw_agents_admission`,
 `aw_agents_access_list`, `aw_agents_access_set`, `aw_agents_send`,
-`aw_jobs_get`, `aw_jobs_cancel`, and `aw_operations_get`.
+`aw_jobs_get`, `aw_jobs_cancel`, `aw_operations_get`,
+`aw_observations_read`, and `aw_observations_watch`.
 Creation is advertised only when the bound Control has its trusted creator.
 
 MCP owns the JSON-RPC envelope. Tool arguments are the original flat typed

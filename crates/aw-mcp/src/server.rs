@@ -33,6 +33,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::Semaphore,
 };
+use tokio_util::sync::CancellationToken;
 
 mod framing;
 
@@ -42,6 +43,8 @@ mod bounds_tests;
 mod tests;
 
 const MAX_CONCURRENT_CALLS: u32 = 16;
+// Leave connection capacity for reads and explicit work control during watches.
+const MAX_CONCURRENT_WATCHES: u32 = 8;
 /// Allow MCP routing metadata around the existing bounded AW arguments.
 const MAX_MCP_REQUEST_BYTES: usize = aw_control::MAX_REQUEST_BYTES + 8 * 1024;
 const PROTOCOLS: [ProtocolVersion; 2] =
@@ -57,6 +60,8 @@ pub struct ControlServer<R: ?Sized> {
     control: Arc<Control<R>>,
     tools: Vec<Tool>,
     permits: Arc<Semaphore>,
+    watches: Arc<Semaphore>,
+    watch_closing: CancellationToken,
     closing: AtomicBool,
 }
 
@@ -92,6 +97,8 @@ where
             control,
             tools,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS as usize)),
+            watches: Arc::new(Semaphore::new(MAX_CONCURRENT_WATCHES as usize)),
+            watch_closing: CancellationToken::new(),
             closing: AtomicBool::new(false),
         })
     }
@@ -111,6 +118,7 @@ where
     {
         let (transport, invalid_frame) = framing::bounded(reader, writer);
         let server = Arc::new(self);
+        let _watch_cancellation = server.watch_closing.clone().drop_guard();
         let result = match ServiceExt::serve(server.clone(), transport).await {
             Ok(running) => match running.waiting().await {
                 Ok(QuitReason::Closed | QuitReason::Cancelled) => Ok(()),
@@ -121,6 +129,13 @@ where
         // Late SDK handler futures cannot enter after the drain starts. Permits
         // stay in blocking closures, including when their async waiter is lost.
         server.closing.store(true, Ordering::Release);
+        server.watch_closing.cancel();
+        let _watches_drained = server
+            .watches
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_WATCHES)
+            .await
+            .map_err(|_| Error::Transport("MCP observation drain failed"))?;
         let _drained = server
             .permits
             .clone()
@@ -214,6 +229,30 @@ where
                 "The MCP request ended before AW dispatch.",
                 EffectState::NotStarted,
             )));
+        }
+        if method == Method::ObservationsWatch {
+            let Ok(_permit) = self.watches.clone().try_acquire_owned() else {
+                return Ok(tool_error(control_error(
+                    ErrorCode::Unavailable,
+                    "AW MCP observation capacity is full.",
+                    EffectState::NotStarted,
+                )));
+            };
+            // Dropping this read future releases only observation capacity.
+            // It never signals the original Agent or changes accepted work.
+            let cancelled = || {
+                tool_error(control_error(
+                    ErrorCode::Unavailable,
+                    "The MCP observation ended without a snapshot.",
+                    EffectState::NotStarted,
+                ))
+            };
+            return Ok(tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => cancelled(),
+                _ = self.watch_closing.cancelled() => cancelled(),
+                response = self.control.dispatch_async(request) => project_response(method, response),
+            });
         }
         let Ok(permit) = self.permits.clone().try_acquire_owned() else {
             return Ok(tool_error(control_error(
@@ -357,6 +396,9 @@ fn result_value(value: ResultValue) -> serde_json::Result<Value> {
         ResultValue::JobsGet(value) => serde_json::to_value(value),
         ResultValue::JobsCancel(value) => serde_json::to_value(value),
         ResultValue::OperationsGet(value) => serde_json::to_value(value),
+        ResultValue::ObservationsRead(value) | ResultValue::ObservationsWatch(value) => {
+            serde_json::to_value(value)
+        }
     }
 }
 
@@ -402,6 +444,8 @@ fn tool_name(method: Method) -> &'static str {
         Method::JobsGet => "aw_jobs_get",
         Method::JobsCancel => "aw_jobs_cancel",
         Method::OperationsGet => "aw_operations_get",
+        Method::ObservationsRead => "aw_observations_read",
+        Method::ObservationsWatch => "aw_observations_watch",
     }
 }
 
@@ -437,6 +481,8 @@ fn tool_definition(method: Method) -> Result<Tool> {
         Method::JobsGet => "Observe one exact Turn and its original result, including unresolved or unattached outcomes.",
         Method::JobsCancel => "Request cancellation through the original owner. Keep operation_key; applied delivery is not settled completion.",
         Method::OperationsGet => "Look up original creation, Queue or Control custody using the operation_key of an earlier intent.",
+        Method::ObservationsRead => "Read a repeatable, currently authorized Agent or Turn snapshot. Reuse its cursor to detect changes; this is not event history.",
+        Method::ObservationsWatch => "Wait a bounded time for an Agent or Turn snapshot to change. Cancelling this observation never cancels accepted AW work.",
     };
     Ok(Tool::new(tool_name(method), description, schema.clone())
         .with_annotations(ToolAnnotations::new().read_only(!method.is_mutating())))

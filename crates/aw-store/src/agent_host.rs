@@ -1538,6 +1538,7 @@ impl SessionStore {
             title,
         )?;
         db(tx.commit())?;
+        self.signal_event_wake();
         snapshot_in(&connection, actor, canonical_ref)
     }
 
@@ -1609,6 +1610,7 @@ impl SessionStore {
             )?;
         }
         db(tx.commit())?;
+        self.signal_event_wake();
         snapshot_in(&connection, actor, canonical_ref)
     }
 
@@ -1796,6 +1798,7 @@ impl SessionStore {
             expected_rev,
         )?;
         db(tx.commit())?;
+        self.signal_event_wake();
         snapshot_in(&connection, actor, canonical_ref)
     }
 }

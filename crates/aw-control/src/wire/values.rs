@@ -85,6 +85,12 @@ string_value!(OperationKey, |value: &str| identifier(
     super::MAX_OPERATION_KEY_BYTES
 ));
 
+// Portable opaque owner-issued comparison token. Contents never grant authority.
+string_value!(ObservationCursor, |value: &str| identifier(
+    value,
+    super::MAX_OBSERVATION_CURSOR_BYTES
+));
+
 fn canonical_agent(value: &str) -> Result<(), ValidationError> {
     let parsed =
         ExecutionRef::parse(value).map_err(|_| ValidationError("invalid canonical Agent ref"))?;

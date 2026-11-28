@@ -70,8 +70,28 @@ async fn send(
     serde_json::from_value(result.structured_content.unwrap()).unwrap()
 }
 
+async fn control_result(
+    client: &rmcp::Peer<rmcp::RoleClient>,
+    method: &'static str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let response = client
+        .call_tool_once(
+            CallToolRequestParams::new(method)
+                .with_arguments(arguments.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    let CallToolResponse::Complete(result) = response else {
+        panic!("control observations return complete snapshots");
+    };
+    assert_eq!(result.is_error, Some(false), "{method}: {result:?}");
+    result.structured_content.unwrap()
+}
+
 #[tokio::test]
 async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_work() {
+    use aw_control::{ObservationOutcome, ObservationValue};
     let actor = PrincipalId::new("internal:fixture:root-driver").unwrap();
     let directory = crate::test_support::temp_dir("root-driver");
     aw_platform::ensure_private_dir(&directory).unwrap();
@@ -204,8 +224,81 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     )
     .await
     .unwrap();
-    // Starting a transport does not replay retained Queue work.
+    // Starting a transport or observing its Agent does not replay retained work.
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let tools = client.list_all_tools().await.unwrap();
+    for name in ["aw_observations_read", "aw_observations_watch"] {
+        assert!(tools.iter().any(|tool| tool.name == name));
+    }
+    {
+        let initial: ObservationOutcome = serde_json::from_value(
+            control_result(
+                client.peer(),
+                "aw_observations_read",
+                serde_json::json!({"target": canonical, "after": null}),
+            )
+            .await,
+        )
+        .unwrap();
+        let ObservationOutcome::Snapshot {
+            cursor,
+            value: ObservationValue::Agent(initial),
+        } = initial
+        else {
+            panic!("the first Agent observation must be a snapshot");
+        };
+        assert_eq!(initial.agent_ref.as_str(), canonical);
+        for method in ["aw_observations_read", "aw_observations_watch"] {
+            let mut arguments = serde_json::json!({"target": canonical, "after": cursor.as_str()});
+            if method == "aw_observations_watch" {
+                arguments["wait_ms"] = serde_json::json!(1);
+            }
+            let unchanged: ObservationOutcome =
+                serde_json::from_value(control_result(client.peer(), method, arguments).await)
+                    .unwrap();
+            assert_eq!(
+                unchanged,
+                ObservationOutcome::Unchanged {
+                    cursor: cursor.clone()
+                }
+            );
+        }
+        let watch = control_result(
+            client.peer(),
+            "aw_observations_watch",
+            serde_json::json!({"target": canonical, "after": cursor.as_str(), "wait_ms": 100}),
+        );
+        tokio::pin!(watch);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut watch)
+            .await
+            .is_err());
+        let edited = control_result(
+            client.peer(),
+            "aw_agents_edit",
+            serde_json::json!({
+                "agent_ref": canonical,
+                "expected_revision": initial.revision,
+                "title": "observed root",
+            }),
+        )
+        .await;
+        let changed: ObservationOutcome = serde_json::from_value(
+            tokio::time::timeout(Duration::from_secs(3), &mut watch)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let ObservationOutcome::Snapshot {
+            cursor: changed_cursor,
+            value: ObservationValue::Agent(changed),
+        } = changed
+        else {
+            panic!("the final durable read must observe an edit even without a wake hint");
+        };
+        assert_ne!(changed_cursor, cursor);
+        assert_eq!(serde_json::to_value(changed).unwrap(), edited);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
     let first = send(&client, &canonical, "root-one", "first").await;
     assert_eq!(first.request_id, original.request_id);
     assert_eq!(
@@ -218,6 +311,44 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .await
         .unwrap();
     send(&client, &canonical, "root-three", "third").await;
+    let first_turn_ref = format!("{canonical}/t:1");
+    let first_running: ObservationOutcome = serde_json::from_value(
+        control_result(
+            client.peer(),
+            "aw_observations_read",
+            serde_json::json!({"target": first_turn_ref}),
+        )
+        .await,
+    )
+    .unwrap();
+    let ObservationOutcome::Snapshot {
+        cursor: first_running_cursor,
+        value: ObservationValue::Turn(first_running),
+    } = first_running
+    else {
+        panic!("expected original running Turn");
+    };
+    assert_eq!(
+        first_running.observation.unwrap().status,
+        aw_control::TurnStatus::Running
+    );
+    let first_peer = client.peer().clone();
+    let first_watch_ref = first_turn_ref.clone();
+    let mut completed_watch = tokio::spawn(async move {
+        control_result(
+            &first_peer,
+            "aw_observations_watch",
+            serde_json::json!({
+                "target": first_watch_ref, "after": first_running_cursor, "wait_ms": 3000,
+            }),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut completed_watch)
+            .await
+            .is_err()
+    );
     for _ in 0..128 {
         router.wake_live_if_supported(&canonical).unwrap();
     }
@@ -234,6 +365,47 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     .await
     .expect("one coalesced hint must drain every eligible original Queue item");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let completed_change: ObservationOutcome = serde_json::from_value(
+        tokio::time::timeout(Duration::from_secs(3), completed_watch)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let ObservationOutcome::Snapshot {
+        value: ObservationValue::Turn(completed_change),
+        ..
+    } = completed_change
+    else {
+        panic!("original Turn completion must change its snapshot, not stale its scope");
+    };
+    assert_eq!(completed_change.execution_ref.as_str(), first_turn_ref);
+    assert_eq!(
+        completed_change.observation.unwrap().status,
+        aw_control::TurnStatus::Completed
+    );
+    let completed_ref = format!("{canonical}/t:1");
+    let completed: ObservationOutcome = serde_json::from_value(
+        control_result(
+            client.peer(),
+            "aw_observations_read",
+            serde_json::json!({"target": completed_ref, "after": null}),
+        )
+        .await,
+    )
+    .unwrap();
+    let ObservationOutcome::Snapshot {
+        value: ObservationValue::Turn(completed),
+        ..
+    } = completed
+    else {
+        panic!("exact Turn observation must retain the original result");
+    };
+    assert_eq!(completed.execution_ref.as_str(), completed_ref);
+    assert_eq!(
+        completed.observation.unwrap().status,
+        aw_control::TurnStatus::Completed
+    );
     let replay = send(&client, &canonical, "root-one", "first").await;
     assert_eq!(replay.request_id, first.request_id);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -243,7 +415,42 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .await
         .unwrap();
     let pending = send(&client, &canonical, "root-five", "fifth").await;
+    let active_ref = format!("{canonical}/t:4");
+    let active: ObservationOutcome = serde_json::from_value(
+        control_result(
+            client.peer(),
+            "aw_observations_read",
+            serde_json::json!({"target": active_ref, "after": null}),
+        )
+        .await,
+    )
+    .unwrap();
+    let ObservationOutcome::Snapshot { cursor, .. } = active else {
+        panic!("active Turn must be observable");
+    };
+    let peer = client.peer().clone();
+    let mut disconnected_watch = tokio::spawn(async move {
+        peer.call_tool_once(
+            CallToolRequestParams::new("aw_observations_watch").with_arguments(
+                serde_json::json!({"target": active_ref, "after": cursor.as_str(), "wait_ms": 3000})
+                    .as_object().unwrap().clone(),
+            ),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut disconnected_watch)
+            .await
+            .is_err()
+    );
     client.cancel().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), disconnected_watch)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
     tokio::time::timeout(Duration::from_secs(3), serving)
         .await
         .unwrap()

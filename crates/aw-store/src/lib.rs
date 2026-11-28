@@ -61,6 +61,7 @@ mod model_process;
 #[cfg(feature = "multiplayer")]
 mod multiplayer;
 mod oauth_connector;
+mod observation;
 mod oidc_login;
 #[cfg(feature = "pipelines")]
 mod pipelines;
@@ -192,6 +193,9 @@ pub use model_process::{
 #[cfg(feature = "multiplayer")]
 pub use multiplayer::*;
 pub use oauth_connector::*;
+pub use observation::{
+    ObservationOutcome, ObservationValue, MAX_OBSERVATION_WAIT_MS, OBSERVATION_CURSOR_BYTES,
+};
 pub use oidc_login::*;
 #[cfg(feature = "pipelines")]
 pub use pipelines::*;

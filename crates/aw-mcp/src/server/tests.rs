@@ -57,6 +57,30 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     };
     assert_eq!(params.operation_key.as_str(), "create-helper");
 
+    let read = json!({"target": "/d:local/i:alice/p:repo/a:root", "after": null});
+    assert!(validator(Method::ObservationsRead).is_valid(&read));
+    assert!(matches!(
+        decode(Method::ObservationsRead, &read).unwrap().call,
+        Call::ObservationsRead(_)
+    ));
+    let mut watch = json!({
+        "target": "/d:local/i:alice/p:repo/a:root/t:7",
+        "after": "opaque-cursor",
+        "wait_ms": aw_control::MAX_OBSERVATION_WAIT_MS,
+    });
+    assert!(validator(Method::ObservationsWatch).is_valid(&watch));
+    assert!(decode(Method::ObservationsWatch, &watch)
+        .unwrap()
+        .operation_key
+        .is_none());
+    watch["wait_ms"] = json!(aw_control::MAX_OBSERVATION_WAIT_MS + 1);
+    assert!(!validator(Method::ObservationsWatch).is_valid(&watch));
+    assert!(decode(Method::ObservationsWatch, &watch).is_err());
+    watch["wait_ms"] = json!(0);
+    watch["after"] = Value::Null;
+    assert!(!validator(Method::ObservationsWatch).is_valid(&watch));
+    assert!(decode(Method::ObservationsWatch, &watch).is_err());
+
     let mut create = serde_json::to_value(aw_control::CreateAgentRequest {
         from: Some(aw_control::AgentHistorySource::Turn(
             aw_control::TurnRef::new("/d:local/i:alice/p:repo/a:root/t:7").unwrap(),

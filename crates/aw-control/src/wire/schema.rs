@@ -37,6 +37,8 @@ impl Method {
             Self::JobsGet => input_schema::<GetJobRequest>(),
             Self::JobsCancel => input_schema::<CancelTurnRequest>(),
             Self::OperationsGet => input_schema::<GetOperationRequest>(),
+            Self::ObservationsRead => input_schema::<ReadObservationRequest>(),
+            Self::ObservationsWatch => input_schema::<WatchObservationRequest>(),
         }
     }
 }
@@ -95,6 +97,10 @@ fn scope_schema(prefixes: &[&str], suffix: &str) -> Schema {
 
 string_schema!(RequestId, identifier_schema(64));
 string_schema!(OperationKey, identifier_schema(MAX_OPERATION_KEY_BYTES));
+string_schema!(
+    ObservationCursor,
+    identifier_schema(MAX_OBSERVATION_CURSOR_BYTES)
+);
 string_schema!(AgentRef, scope_schema(&["d:", "i:", "p:", "a:"], ""));
 string_schema!(ProjectRef, scope_schema(&["d:", "i:", "p:"], ""));
 string_schema!(PrincipalRef, scope_schema(&["d:", "i:"], ""));

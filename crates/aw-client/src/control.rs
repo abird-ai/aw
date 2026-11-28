@@ -21,8 +21,9 @@ use aw_control::{
     AgentAccessView, AgentPage, AgentRef, AgentView, Call, CancelReceipt, CancelTurnRequest,
     CreateAgentRequest, DescribeRequest, EditAgentRequest, GetAgentRequest, GetJobRequest,
     GetOperationRequest, InputSubmission, JobLookup, ListAgentAccessRequest, ListAgentsRequest,
-    OperationKey, OperationLookup, Outcome, Request, RequestId, Response, ResultValue,
-    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnRef,
+    ObservationOutcome, OperationKey, OperationLookup, Outcome, ReadObservationRequest, Request,
+    RequestId, Response, ResultValue, SendTextRequest, SetAgentAccessRequest,
+    SetAgentAdmissionRequest, SystemDescription, TurnRef, WatchObservationRequest,
     MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
@@ -295,6 +296,36 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
+    /// Read a bounded public Agent or Turn snapshot, optionally comparing an
+    /// opaque owner cursor. Reads never consume cursors or replay work.
+    ///
+    /// A stale cursor requires a fresh read without `after`. It says nothing
+    /// about whether prior execution had effects.
+    pub async fn observations_read(
+        &mut self,
+        request: ReadObservationRequest,
+    ) -> Result<ObservationOutcome> {
+        match self.call(Call::ObservationsRead(request), None).await? {
+            ResultValue::ObservationsRead(observation) => Ok(observation),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Wait up to `wait_ms` for a current snapshot to differ from `after`.
+    /// Intermediate changes may coalesce. This does not consume the cursor.
+    ///
+    /// The transport allows the requested server wait plus its ordinary timeout.
+    /// Cancelling the future closes the connection; no observation is retried.
+    pub async fn observations_watch(
+        &mut self,
+        request: WatchObservationRequest,
+    ) -> Result<ObservationOutcome> {
+        match self.call(Call::ObservationsWatch(request), None).await? {
+            ResultValue::ObservationsWatch(observation) => Ok(observation),
+            _ => self.unexpected_result(),
+        }
+    }
+
     async fn call(
         &mut self,
         call: Call,
@@ -321,6 +352,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             .checked_add(1)
             .ok_or(Error::Protocol("control request sequence exhausted"))?;
         let request = request(id, call, operation_key)?;
+        let timeout = match &request.call {
+            Call::ObservationsWatch(watch) => {
+                REQUEST_TIMEOUT + Duration::from_millis(u64::from(watch.wait_ms))
+            }
+            _ => REQUEST_TIMEOUT,
+        };
         // Validate and bound local input before changing connection state.
         let encoded = encode_request(&request)?;
         if encoded.len() > self.description.limits.request_bytes as usize {
@@ -333,7 +370,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         // Taking both pipes before awaiting makes cancellation close the stream,
         // including a partially written request or a partly consumed response.
         let response = tokio::time::timeout(
-            REQUEST_TIMEOUT,
+            timeout,
             exchange(
                 &mut transport,
                 &request,

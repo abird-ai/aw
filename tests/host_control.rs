@@ -880,6 +880,142 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert_eq!(owner.queue_list().unwrap().len(), 1);
     assert_eq!(owner.controls().unwrap().len(), 1);
 
+    // Snapshot observation is repeatable and needs no live owner. The same
+    // cursor sees the same change after a lost reply, and a watch only waits.
+    let observation_read = aw_control::ReadObservationRequest {
+        target: aw_control::ObservationTarget::Turn(turn_ref.clone()),
+        after: None,
+    };
+    let baseline = exchange(
+        &mut driver,
+        "observation-baseline",
+        Call::ObservationsRead(observation_read.clone()),
+    );
+    let ResultValue::ObservationsRead(aw_control::ObservationOutcome::Snapshot { cursor, value }) =
+        result(&baseline)
+    else {
+        panic!("expected exact Turn snapshot")
+    };
+    let aw_control::ObservationValue::Turn(value) = value else {
+        panic!("expected Turn projection")
+    };
+    assert_eq!(
+        value.observation.as_ref().unwrap().status,
+        TurnStatus::Cancelled
+    );
+    let cursor = cursor.clone();
+    let watched = exchange(
+        &mut driver,
+        "observation-watch",
+        Call::ObservationsWatch(aw_control::WatchObservationRequest {
+            target: observation_read.target.clone(),
+            after: cursor.clone(),
+            wait_ms: 1,
+        }),
+    );
+    assert!(matches!(
+        result(&watched),
+        ResultValue::ObservationsWatch(aw_control::ObservationOutcome::Unchanged { cursor: same })
+            if same == &cursor
+    ));
+    let native_observation = service
+        .observations()
+        .read(&context, turn_ref.as_str(), Some(cursor.as_str()))
+        .unwrap();
+    assert!(matches!(native_observation,
+        aw_host::service::ObservationOutcome::Unchanged { cursor: same }
+            if same == cursor.as_str()
+    ));
+
+    let agent_baseline = exchange(
+        &mut driver,
+        "agent-observation-baseline",
+        Call::ObservationsRead(aw_control::ReadObservationRequest {
+            target: aw_control::ObservationTarget::Agent(agent_ref.clone()),
+            after: None,
+        }),
+    );
+    let ResultValue::ObservationsRead(aw_control::ObservationOutcome::Snapshot {
+        cursor: before,
+        ..
+    }) = result(&agent_baseline)
+    else {
+        panic!("expected Agent snapshot")
+    };
+    let current = service.agents().get(&context, &canonical).unwrap();
+    service
+        .agents()
+        .edit(&context, &canonical, current.rev, "observed edit")
+        .unwrap();
+    let changed_read = aw_control::ReadObservationRequest {
+        target: aw_control::ObservationTarget::Agent(agent_ref.clone()),
+        after: Some(before.clone()),
+    };
+    let changed_once = exchange(
+        &mut driver,
+        "changed-once",
+        Call::ObservationsRead(changed_read.clone()),
+    );
+    let changed_again = exchange(
+        &mut driver,
+        "changed-again",
+        Call::ObservationsRead(changed_read),
+    );
+    assert_eq!(result(&changed_once), result(&changed_again));
+    assert!(matches!(result(&changed_once),
+        ResultValue::ObservationsRead(aw_control::ObservationOutcome::Snapshot {
+            value: aw_control::ObservationValue::Agent(value), ..
+        }) if value.title == "observed edit"
+    ));
+
+    #[cfg(feature = "client")]
+    {
+        // Real attached SDK over the existing stdio adapter, no fake owner.
+        let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let attached_control = control.clone();
+        let server = std::thread::spawn(move || {
+            let input = peer.try_clone().unwrap();
+            let mut output = peer;
+            headless::serve_stdio(&mut Driver(attached_control), input, &mut output, false)
+                .unwrap();
+        });
+        let transport = tokio::net::UnixStream::from_std(socket).unwrap();
+        let (reader, writer) = tokio::io::split(transport);
+        let mut client = aw_client::StdioClient::attach_to(reader, writer, &agent_ref)
+            .await
+            .unwrap();
+        let observed = client
+            .observations_read(observation_read.clone())
+            .await
+            .unwrap();
+        let aw_control::ObservationOutcome::Snapshot {
+            cursor: attached_cursor,
+            value,
+        } = observed
+        else {
+            panic!("expected attached snapshot")
+        };
+        assert_eq!(attached_cursor, cursor);
+        assert!(matches!(value, aw_control::ObservationValue::Turn(_)));
+        let unchanged = client
+            .observations_watch(aw_control::WatchObservationRequest {
+                target: observation_read.target,
+                after: attached_cursor,
+                wait_ms: 1,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            unchanged,
+            aw_control::ObservationOutcome::Unchanged { .. }
+        ));
+        drop(client);
+        server.join().unwrap();
+    }
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(owner.controls().unwrap().len(), 1);
+
     // A changed request under the same durable key stays uncertain to the
     // remote caller; it cannot silently create another original queue entry.
     let mut changed = send;

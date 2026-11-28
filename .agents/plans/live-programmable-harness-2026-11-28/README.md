@@ -5,7 +5,7 @@ Co-authors: ChatGPT GPT-6 Astra Pro
 Owner: @chatgpt-aw-harness-design (plan coordination)
 Date: 2026-11-28 (Asia/Singapore)
 Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: **HP-1 in progress: native Agent operations use their original owners; shared control-v2, attached Rust and an optional MCP tools adapter cover keyed Agent creation, state/access management, direct send, exact-Turn observation/cancel and original-operation lookup. The MCP CLI drives its existing root Agent with bounded wake hints and joined shutdown. HP-1–3 foundation exit remains open; see [TODO](TODO.md) for delivered scope and checks.**
+Status: **HP-1 in progress: native Agent operations use their original owners; shared control-v2, attached Rust and an optional MCP tools adapter cover keyed Agent creation, state/access management, direct send, exact-Turn observation/cancel and original-operation lookup. The MCP CLI drives its existing root Agent with bounded wake hints and joined shutdown. Repeatable Agent/Turn snapshots and bounded watches share the original Store across native, attached and MCP surfaces. HP-1–3 foundation exit remains open; see [TODO](TODO.md) for delivered scope and checks.**
 
 ## Goal
 

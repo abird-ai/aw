@@ -605,6 +605,49 @@ async fn cancelling_an_inflight_mutation_closes_both_pipes_without_replay() {
 }
 
 #[tokio::test]
+async fn observation_watch_checks_bounds_before_io_and_cancellation_closes_the_stream() {
+    let (client, server) = duplex(4096);
+    let (accepted, observed) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut reader = handshake(server).await;
+        let request = next_request(&mut reader).await;
+        assert!(request.operation_key.is_none());
+        assert!(matches!(&request.call, Call::ObservationsWatch(watch)
+            if watch.target.as_str() == ORIGIN
+                && watch.after.as_str() == "obs1.original"
+                && watch.wait_ms == MAX_OBSERVATION_WAIT_MS));
+        accepted.send(()).unwrap();
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).await.unwrap();
+        assert!(remaining.is_empty());
+    });
+    let (read, write) = split(client);
+    let mut client = StdioClient::attach(read, write).await.unwrap();
+    let mut request = WatchObservationRequest {
+        target: origin().into(),
+        after: ObservationCursor::new("obs1.original").unwrap(),
+        wait_ms: MAX_OBSERVATION_WAIT_MS + 1,
+    };
+    assert!(matches!(
+        client.observations_watch(request.clone()).await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(client.is_connected());
+    request.wait_ms = MAX_OBSERVATION_WAIT_MS;
+    {
+        let watch = client.observations_watch(request);
+        tokio::pin!(watch);
+        tokio::select! {
+            result = &mut watch => panic!("unexpected completed watch: {result:?}"),
+            result = observed => result.unwrap(),
+        }
+    }
+    assert!(!client.is_connected());
+    assert!(matches!(client.get(&origin()).await, Err(Error::Closed)));
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn invalid_or_oversized_replies_and_wrong_attachment_origin_fail_closed() {
     for case in 0..4 {
         let (client, server) = duplex(4096);

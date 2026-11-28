@@ -89,6 +89,8 @@ appears only when the host has supplied its trusted creator.
 | `aw_jobs_get` | `jobs.get` | Read |
 | `aw_jobs_cancel` | `jobs.cancel` | Required operation key |
 | `aw_operations_get` | `operations.get` | Lookup by original operation key |
+| `aw_observations_read` | `observations.read` | Repeatable snapshot |
+| `aw_observations_watch` | `observations.watch` | Bounded observation wait |
 
 Tool arguments are flat original method parameters. For example, the arguments
 to `aw_agents_send` are:
@@ -119,6 +121,27 @@ There is one request model shared by native control, the attached SDK and MCP.
 Typed validation remains authoritative for UTF-8 byte limits, integer overflow
 and relationships between fields.
 
+## Read and watch current state
+
+`aw_observations_read` accepts a canonical Agent or exact Turn as `target`.
+Omit `after` for the current snapshot and an opaque cursor. To observe a
+difference, pass that cursor as `after`; `aw_observations_watch` additionally
+requires `wait_ms` in 0..30000.
+
+Both tools return `snapshot`, `unchanged` or `stale`. A snapshot's value is
+the same public Agent or exact-Turn projection used by the existing get tools.
+A stale cursor requires a deliberate fresh read without `after`.
+
+Cursors validate previously observed state and never consume events. Retrying
+the same read after a lost reply does not skip the change. Each call rechecks
+current origin, target and source authority; the cursor grants none. Intermediate
+states may coalesce. Existing Store wake hints accelerate waiting, with a final
+durable read covering missed hints at the deadline.
+
+At most eight watches run concurrently. They use async waiting and release their
+slots on cancellation or disconnect. Detaching a watch does not cancel a Turn,
+advance a durable subscription or acquire execution custody.
+
 ## Results and uncertain replies
 
 A successful tool call returns the complete original method value in
@@ -147,7 +170,8 @@ The server uses the official rmcp 3.5.0 SDK and supports MCP **2026-07-28** and
 | Incoming MCP frame | 200 KiB |
 | Original AW control request | 192 KiB |
 | Serialized complete tool result | 128 KiB |
-| Concurrent native Control calls | 16 |
+| Concurrent synchronous native Control calls | 16 |
+| Concurrent observation watches | 8 |
 | Outstanding transport request IDs | 16 |
 
 Normal responses retain their IDs until flush. Cancellation before response
@@ -160,7 +184,7 @@ Duplicate live IDs or a full window close the connection. Reconnect and keep
 original operation keys when inspecting previously accepted work. The separate
 native-call bound continues to hold after an MCP waiter is cancelled.
 
-EOF ends the connection and drains entered Control calls. The CLI then stops
+EOF detaches observation watches and drains entered Control calls. The CLI then stops
 new root Queue claims, lets the already-admitted Turn finish through its original
 owner, joins the root driver and withdraws only that owner's live route. Driver
 stop is not Agent close: remaining Pending input stays durable and an open Agent

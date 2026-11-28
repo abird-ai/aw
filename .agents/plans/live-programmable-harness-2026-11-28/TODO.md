@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; typed control-v2 Agent creation/state/access operations, direct execution control, original-operation lookup and exact Turn/result observation now also have an optional real MCP tools adapter.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations plus repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -69,11 +69,17 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Add `aw mcp serve --stdio --mcp-profile authoring` and exercise real modern/legacy MCP clients against original native Agent creation and task execution.
 - [x] Complete the final transport, CLI and dependency-cut checks recorded in the checkpoint below.
 
-### This commit — original root Agent driver
+### `b26a96c` — original root Agent driver
 
 - [x] Move the existing root Agent into its original owner's shared Queue driver, with bounded wake hints, exact-owner attachment/withdrawal and joined shutdown without implicit Agent close.
 - [x] Reuse the existing host Tokio runtime through MCP serving and shutdown, preserving attached tool task lifetimes.
 - [x] Finish the real MCP/driver lifecycle scenario, original child/close regressions, CLI execution and strict validation recorded below.
+
+### This commit — repeatable owner-backed observations
+
+- [x] Add original Store Agent/Turn snapshots with immutable equality cursors, current authorization and bounded async watching.
+- [x] Expose the same read/watch contract through native Service, shared Control, attached Rust and MCP without execution side effects.
+- [x] Qualify repeatability, authority changes, bounded cancellation and transport behavior through focused existing scenarios.
 
 ## Uncommitted
 
@@ -746,8 +752,8 @@ complete SDK/MCP parity or HP-1–3/V1–V7 completion is claimed.
 
 Baseline: signed `403e477cc432d29ba18506658165f8dfc7bbfcb5`.
 That commit records the previous MCP slice's exact 20 owned paths with verified
-parent/tree and unchanged working-file hashes. No push occurred. This commit
-records the driver slice below.
+parent/tree and unchanged working-file hashes. No push occurred. Signed commit
+`b26a96c99b0c958c01e6a4228fe7f97d6ed44a42` records the driver slice below.
 
 - `HostAgentClose::start_driver(Agent, ProviderSelection)` moves the existing
   root Agent into `BoundAgentDriver`; its original Actor owner, Runtime, journal,
@@ -800,3 +806,68 @@ closed. Physical Sandbox implementation and release ownership are unchanged.
 
 Next: owner-backed read/watch cursors and the remaining foundation contracts,
 followed by composition and next-admission activation.
+
+
+### Repeatable observation checkpoint — 2026-11-28
+
+Baseline: signed `b26a96c99b0c958c01e6a4228fe7f97d6ed44a42`.
+That commit records the previous root-driver slice's exact 12 owned paths with
+verified parent/tree and unchanged working-file hashes. No push occurred.
+This commit records the observation slice below.
+
+- Original Store `observation_read/watch` observes canonical Agent roots or
+  exact Turns. Shared projection helpers retain current origin, target and
+  context-source authorization in one transaction.
+- Stateless equality cursors bind Store/restore, caller, origin, target and
+  original access/disclosure generations. Reads consume no progress; repeated
+  reads after a lost reply return the current difference again. Outcomes are
+  snapshot, unchanged and stale; intermediate states may coalesce.
+- Source fences include legacy membership/release, optional draft sharing,
+  protected ceilings and distinct derivation requesters' security epochs.
+  Incidental prompt/final node IDs are excluded from scope.
+- Agent metadata and owner-only Turn reads avoid historical security-audit
+  scans. Legacy non-owner source paths retain the existing Session audit query;
+  its cost can grow with history until an explicitly versioned owner revision
+  or supporting index is added. No cache, cursor table or schema change.
+- Native `Service::observations()` is borrowed. Shared Control/schema types,
+  attached SDK methods and MCP tools reuse that facet. Async dispatch handles
+  waits; existing synchronous mutation admission remains unchanged.
+- Watch registers the existing Store hint before reading and releases its
+  transaction before awaiting. Title/admission/access commits signal that
+  channel. The deadline reread covers missed and external-process hints.
+- MCP admits eight asynchronous waits alongside the existing bounded dispatch;
+  request cancellation, disconnect and serving-future disposal detach only
+  observation. Ordered headless stdio lazily reuses one reader runtime; SDK
+  deadlines add the requested wait to the normal transport allowance.
+
+Validation uses installed Rust/Cargo **1.95.0**, locked/offline; pinned **1.98.1**
+remains unavailable. All checks below passed on the final source.
+
+| Check | Result |
+|---|---|
+| `cargo test -p aw-control --features schema --locked --offline` | 11 passed: existing identities, strict shared contract, observation correlation and generated schemas |
+| `cargo test -p aw-client --test control --locked --offline` | 4 passed: existing recovery/framing, local wait-bound rejection and cancellation without replay |
+| `cargo test -p aw-mcp --features server --locked --offline server::` | 3 passed: real catalog/schema admission and existing bounded framing/result behavior |
+| `cargo test -p aw-store --features multiplayer --lib --locked --offline observation::tests:: -- --test-threads=1` | 1 integrated scenario passed: state/Turn progression, replay, timeout, current authority, source and requester revoke/regrant, optional draft sharing and restore |
+| `cargo test -p aw-cli --no-default-features --features mcp-server,client --locked --offline --test host_control -- --test-threads=1` | Passed: original Store/owner, real headless and attached SDK read/watch, repeatable lost-reply comparison, unchanged execution custody |
+| `cargo clippy -p aw-cli -p aw-store -p aw-host -p aw-control -p aw-client -p aw-mcp --lib --locked --offline --no-deps -- -D warnings` | Passed across all six affected crates |
+| `cargo test -p aw-cli --lib --no-default-features --features mcp-server --locked --offline agent_lifecycle::driver_tests:: -- --test-threads=1` | Passed: real MCP snapshot/wait, concurrent edit, original running-to-completed Turn, watch detachment on disconnect and retained Pending work |
+| `cargo check -p aw-control --no-default-features --locked --offline`; same for `aw-host` | Both passed; dependency-light defaults retained |
+
+The initial strict-decoding scenario caught Serde accepting extra fields on an
+internally tagged unit variant. The private decoder now uses a closed empty
+struct for stale while preserving the public unit variant and wire shape; the
+same regression passes. The native bounded snapshot stays inline to avoid a
+per-result heap allocation. Reduced-feature builds retain existing dead-code
+warnings; no new dependency or feature was needed. Owned Rust formatting and
+scoped whitespace pass; 14 JSON examples parse and 43 relative links resolve
+across the five updated documents.
+
+Scope: this is current-state observation, not a lossless Event stream. Finite
+Jobs, broader selectors and original Event-page compatibility remain open, as
+do shared lifecycle/Input coverage, other declared families, unified child
+supervision and composition/activation. HP-1–3 and V1–V7 remain open.
+Physical Sandbox and release ownership are unchanged.
+
+Next: complete the remaining shared lifecycle/Input and foundation contracts,
+then normalized composition and next-admission activation.
