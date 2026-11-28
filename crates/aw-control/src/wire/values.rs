@@ -1,0 +1,237 @@
+use crate::execution_ref::{ExecutionRef, ExecutionSegment};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::{fmt, str::FromStr};
+
+/// A bounded contract violation. It contains no request body or authority data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidationError(pub(crate) &'static str);
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+impl std::error::Error for ValidationError {}
+
+pub(crate) fn identifier(value: &str, max: usize) -> Result<(), ValidationError> {
+    if value.is_empty()
+        || value.len() > max
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
+    {
+        return Err(ValidationError(
+            "identifier is empty, oversized, or contains unsupported bytes",
+        ));
+    }
+    Ok(())
+}
+
+macro_rules! string_value {
+    ($name:ident, $validate:expr) => {
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Result<Self, ValidationError> {
+                let value = value.into();
+                ($validate)(&value)?;
+                Ok(Self(value))
+            }
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+            pub fn into_string(self) -> String {
+                self.0
+            }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(&self.0)
+            }
+        }
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+        impl FromStr for $name {
+            type Err = ValidationError;
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::new(value)
+            }
+        }
+        impl TryFrom<String> for $name {
+            type Error = ValidationError;
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                Self::new(value)
+            }
+        }
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+string_value!(RequestId, |value: &str| identifier(value, 64));
+string_value!(OperationKey, |value: &str| identifier(
+    value,
+    super::MAX_OPERATION_KEY_BYTES
+));
+
+fn canonical_agent(value: &str) -> Result<(), ValidationError> {
+    let parsed =
+        ExecutionRef::parse(value).map_err(|_| ValidationError("invalid canonical Agent ref"))?;
+    if !parsed.is_canonical() {
+        return Err(ValidationError("Agent ref must be fully canonical"));
+    }
+    let resolved = parsed
+        .resolve(None, None)
+        .map_err(|_| ValidationError("invalid canonical Agent ref"))?;
+    if !resolved.suffix().is_empty() {
+        return Err(ValidationError("Agent ref must identify an Agent root"));
+    }
+    Ok(())
+}
+
+string_value!(AgentRef, canonical_agent);
+
+/// Exact canonical Turn target; no relative reference or Job suffix is accepted.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TurnRef {
+    value: String,
+    agent_len: usize,
+    turn_id: u64,
+}
+impl TurnRef {
+    pub fn new(value: impl Into<String>) -> Result<Self, ValidationError> {
+        let value = value.into();
+        let parsed = ExecutionRef::parse(&value)
+            .map_err(|_| ValidationError("invalid canonical Turn ref"))?;
+        if !parsed.is_canonical() {
+            return Err(ValidationError("Turn ref must be fully canonical"));
+        }
+        let resolved = parsed
+            .resolve(None, None)
+            .map_err(|_| ValidationError("invalid canonical Turn ref"))?;
+        let [ExecutionSegment::Turn(turn)] = resolved.suffix() else {
+            return Err(ValidationError("Turn ref requires exactly one Turn suffix"));
+        };
+        let turn_id = turn
+            .as_str()
+            .parse::<u64>()
+            .ok()
+            .filter(|number| *number != 0 && number.to_string() == turn.as_str())
+            .ok_or(ValidationError(
+                "Turn ID must be a positive canonical decimal",
+            ))?;
+        let agent_len = value
+            .rfind("/t:")
+            .ok_or(ValidationError("Turn suffix is missing"))?;
+        Ok(Self {
+            value,
+            agent_len,
+            turn_id,
+        })
+    }
+    pub fn as_str(&self) -> &str {
+        &self.value
+    }
+    pub fn agent_ref(&self) -> &str {
+        &self.value[..self.agent_len]
+    }
+    pub fn turn_id(&self) -> u64 {
+        self.turn_id
+    }
+    pub fn into_string(self) -> String {
+        self.value
+    }
+}
+impl fmt::Display for TurnRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.value)
+    }
+}
+impl AsRef<str> for TurnRef {
+    fn as_ref(&self) -> &str {
+        &self.value
+    }
+}
+impl FromStr for TurnRef {
+    type Err = ValidationError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+impl TryFrom<String> for TurnRef {
+    type Error = ValidationError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+impl Serialize for TurnRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.value)
+    }
+}
+impl<'de> Deserialize<'de> for TurnRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Native u64 whose JSON representation is always a canonical decimal string.
+/// Numeric JSON, signs, leading zeroes and overflow are rejected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DecimalU64(u64);
+impl DecimalU64 {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+impl From<u64> for DecimalU64 {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+impl fmt::Display for DecimalU64 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+impl Serialize for DecimalU64 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+impl<'de> Deserialize<'de> for DecimalU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = DecimalU64;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a canonical decimal u64 string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value.is_empty()
+                    || value.len() > 20
+                    || (value.len() > 1 && value.starts_with('0'))
+                    || !value.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return Err(E::custom("invalid canonical decimal u64"));
+                }
+                value.parse::<u64>().map(DecimalU64).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}

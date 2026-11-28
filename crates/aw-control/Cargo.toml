@@ -1,0 +1,19 @@
+[package]
+name = "aw-control"
+version = "0.15.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+license = "MIT"
+description = "Pure execution identities and bounded AW control contracts"
+
+[features]
+default = []
+wire = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["raw_value"] }
+
+[lints.rust]
+unsafe_code = "forbid"

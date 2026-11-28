@@ -9,12 +9,13 @@ description = "Thin reusable host composition: policy, Agent and original tool e
 
 [features]
 default = []
-service = ["dep:aw-store"]
+service = ["dep:aw-store", "dep:aw-control"]
 sessions = ["dep:aw-session"]
 source-effects = ["dep:aw-store", "dep:aw-platform", "dep:tokio", "dep:serde_json"]
 git-source-effects = ["source-effects", "dep:aw-git", "dep:getrandom", "dep:serde"]
 
 [dependencies]
+aw-control = { path = "../aw-control", version = "=0.15.0", features = ["wire"], optional = true }
 aw-agent-core = { path = "../aw-agent-core", version = "=0.15.0" }
 aw-tools-adapter = { path = "../aw-tools-adapter", version = "=0.15.0" }
 aw-policy = { path = "../aw-policy", version = "=0.15.0" }

@@ -13,9 +13,9 @@ use std::{
 };
 
 pub const VERSION: u8 = 1;
-pub const MAX_REQUEST_BYTES: usize = 192 * 1024;
+pub const MAX_REQUEST_BYTES: usize = aw_control::MAX_REQUEST_BYTES;
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
-pub const MAX_FRAME_BYTES: usize = 640 * 1024;
+pub const MAX_FRAME_BYTES: usize = aw_control::MAX_RESPONSE_BYTES;
 const MAX_IDS: usize = 1024;
 const MAX_INPUT_QUEUE: usize = 32;
 const MAX_HISTORY: usize = 12;
@@ -36,6 +36,23 @@ pub struct State {
     pub turn_count: usize,
     pub needs_reconciliation: bool,
     pub tool_names: Vec<String>,
+}
+
+/// Typed control bound to the caller and original Agent at host attachment.
+/// The reader can submit or cancel while the main thread awaits a provider.
+pub trait ControlPort: Send + Sync {
+    fn dispatch(&self, request: aw_control::Request) -> aw_control::Response;
+}
+
+#[cfg(feature = "durable")]
+impl<R> ControlPort for aw_host::Control<R>
+where
+    R: aw_host::service::InputRuntime + Send + Sync + ?Sized,
+    R::Owner: aw_host::service::AgentExecutionOwner,
+{
+    fn dispatch(&self, request: aw_control::Request) -> aw_control::Response {
+        aw_host::Control::dispatch(self, request)
+    }
 }
 
 /// A transport-independent authenticated current-Turn signaling port.
@@ -183,6 +200,9 @@ pub trait Driver {
     fn actor_available(&self) -> bool {
         false
     }
+    fn control_port(&self) -> Option<Arc<dyn ControlPort>> {
+        None
+    }
     fn live_control_port(&self) -> Option<Arc<dyn LiveControlPort>> {
         None
     }
@@ -326,6 +346,23 @@ impl<W: Write> Emitter<W> {
         if self.diagnostics {
             eprintln!(
                 "aw protocol v1: type={kind} frame_bytes={} data=redacted",
+                encoded.len()
+            );
+        }
+        Ok(())
+    }
+    fn control_response(&mut self, response: &aw_control::Response) -> Result<()> {
+        let encoded = serde_json::to_vec(response)
+            .map_err(|_| Error::Protocol("control response encoding failed"))?;
+        if encoded.len().saturating_add(1) > MAX_FRAME_BYTES {
+            return Err(Error::Limit("control response exceeds frame bound"));
+        }
+        self.writer.write_all(&encoded)?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()?;
+        if self.diagnostics {
+            eprintln!(
+                "aw control v2: response_bytes={} data=redacted",
                 encoded.len()
             );
         }
@@ -559,6 +596,7 @@ fn bounded_history(turns: &[Turn], limit: usize) -> Value {
 }
 
 enum Inbound {
+    ControlResult(aw_control::Response),
     Request(Request, bool),
     LiveResult(Request, std::result::Result<Value, &'static str>),
     Rejected { id: String, code: &'static str },
@@ -596,6 +634,7 @@ fn read_bounded_line<R: BufRead>(input: &mut R) -> io::Result<Option<(Vec<u8>, b
 }
 #[derive(Default)]
 struct ReaderPorts {
+    control: Option<Arc<dyn ControlPort>>,
     live_control: Option<Arc<dyn LiveControlPort>>,
     source_withdrawal: Option<Arc<dyn LiveSourceWithdrawalPort>>,
     agent_create: Option<Arc<dyn AgentCreatePort>>,
@@ -622,6 +661,51 @@ fn stdin_reader<R: Read + Send + 'static>(
             Ok(None) => break,
             Err(_) => break,
         };
+        // Control v2 shares the original connection ID budget with v1. Decode
+        // original bytes so duplicate/unknown fields cannot disappear through
+        // an intermediate JSON Value before a mutation reaches its owner.
+        if !line.1 {
+            if let Ok(request) = aw_control::decode_request(&line.0) {
+                use aw_control::{ControlError, EffectState, ErrorCode, Response};
+                let (rejection, exhausted) = if seen.contains(request.id.as_str()) {
+                    (
+                        Some((ErrorCode::InvalidArgument, "duplicate request ID")),
+                        false,
+                    )
+                } else if seen.len() >= MAX_IDS {
+                    (
+                        Some((ErrorCode::LimitExceeded, "request ID budget exhausted")),
+                        true,
+                    )
+                } else {
+                    seen.insert(request.id.as_str().to_owned());
+                    (None, false)
+                };
+                let response = if let Some((code, message)) = rejection {
+                    Response::error(
+                        request.id,
+                        ControlError::new(code, message, EffectState::NotStarted)
+                            .expect("bounded static control error"),
+                    )
+                } else if let Some(port) = &ports.control {
+                    port.dispatch(request)
+                } else {
+                    Response::error(
+                        request.id,
+                        ControlError::new(
+                            ErrorCode::Unsupported,
+                            "control v2 unavailable on this host",
+                            EffectState::NotStarted,
+                        )
+                        .expect("bounded static control error"),
+                    )
+                };
+                if tx.send(Inbound::ControlResult(response)).is_err() || exhausted {
+                    break;
+                }
+                continue;
+            }
+        }
         let mut parsed = if line.1 {
             Inbound::Invalid
         } else {
@@ -844,7 +928,9 @@ pub fn serve_stdio<D: Driver, R: Read + Send + 'static, W: Write + Send>(
 ) -> Result<()> {
     let mut out = Emitter::new(writer).diagnostics(diagnostics);
     let initial = driver.state();
+    let control = driver.control_port();
     let mut capabilities = json!({
+            "control_v2":control.is_some(),
             "prompt":!driver.actor_available(),"abort":true,"get_state":true,
             "get_messages":true,"available_models":true,
             "prompt_template":!driver.actor_available() && driver.can_template(),"compact":driver.can_compact(),
@@ -904,6 +990,7 @@ pub fn serve_stdio<D: Driver, R: Read + Send + 'static, W: Write + Send>(
     let (tx, rx) = mpsc::sync_channel(MAX_INPUT_QUEUE);
     let guard = active.clone();
     let ports = ReaderPorts {
+        control,
         live_control: driver.live_control_port(),
         source_withdrawal: driver.live_source_withdrawal_port(),
         agent_create: driver.agent_create_port(),
@@ -916,6 +1003,10 @@ pub fn serve_stdio<D: Driver, R: Read + Send + 'static, W: Write + Send>(
     let read = thread::spawn(move || stdin_reader(reader, tx, guard, ports));
     while let Ok(message) = rx.recv() {
         let (request, abort_requested, live_result) = match message {
+            Inbound::ControlResult(response) => {
+                out.control_response(&response)?;
+                continue;
+            }
             Inbound::Invalid => {
                 out.emit(
                     "error",

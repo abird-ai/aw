@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native Agent lifecycle/state, direct execution and staged Inputs implemented.
+Status: HP-1 in progress; native Agent operations and typed control-v2 stdio subset implemented.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -37,9 +37,13 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 - [x] Extract native Agent creation and close through the original activation/lifecycle owners, adapt legacy wrappers and qualify failure/replay, current revocation and actual Turn cancellation.
 
-### This commit — native direct submission and exact-Turn cancellation
+### `d3bad0f` — native direct submission and exact-Turn cancellation
 
 - [x] Implement native direct text submission and exact-Turn cancellation with shared original custody, transactional authority and replay; qualify real execution, stale targets and unresolved controls.
+
+### This commit — shared control and attached stdio
+
+- [x] Extract pure shared identities and bounded four-method control-v2 contracts; bind typed dispatch to existing native owners and expose it through durable stdio and the attached Rust client.
 
 ## Uncommitted
 
@@ -127,9 +131,9 @@ See [LEARNING_AND_DELIVERY](LEARNING_AND_DELIVERY.md).
 
 ## Tests and verification
 
-The HP-1 Agent-state, lifecycle and staged Inputs slices have focused runtime coverage below. Full
-foundation runtime gates remain open; these checks do not establish SDK/MCP parity
-or live revision activation.
+The HP-1 native operations and four-method attached stdio subset have focused
+runtime coverage below. Full foundation runtime gates remain open; these checks
+do not establish complete SDK/MCP parity or live revision activation.
 The foundation reuses V1/V2/V7 plus the existing native composition scenario in V3.
 V4–V6 qualify later implementations when present; no separate evidence framework.
 
@@ -283,7 +287,7 @@ close HP-1 or V1–V7.
 
 ### Direct submission and exact-Turn cancellation checkpoint — 2026-11-28
 
-Baseline: `1d43b82fa9c7bba54600600cc46dc973ff45fed4`. This commit records native direct submission and exact-Turn cancellation.
+Baseline: `1d43b82fa9c7bba54600600cc46dc973ff45fed4`. Commit `d3bad0f` records native direct submission and exact-Turn cancellation.
 
 Owned source: `crates/aw-host/src/{service.rs,service/execution.rs}`,
 `crates/aw-store/src/{lib.rs,host_operation.rs,actor_queue.rs,actor_control.rs}`,
@@ -337,3 +341,63 @@ attached transport to these working owner operations. Complete canonical receipt
 error/capability and observation contracts, then the foundation's minimal MCP and
 live harness composition paths. The native create/send/inspect/cancel path now works;
 HP-1 and V1–V7 remain open.
+
+### Shared control and attached stdio checkpoint — 2026-11-28
+
+Baseline: `d3bad0f1b3b3a2fcca03b30e64f52f3f43842767`. This commit records shared control and attached stdio.
+
+Owned source: new `crates/aw-control`; `crates/aw-tools` parser re-export;
+`crates/aw-host/src/service/control.rs`; `crates/aw-client` typed stdio adapter,
+tests and README; production `src/{headless.rs,main_full.rs}`;
+`tests/host_control.rs`; the relevant manifests/lockfile and this plan.
+
+- Shared canonical identities and strict four-method v2 DTOs are now consumed by
+  host and client. The parser move preserves the former public import and its
+  unchanged implementation. The default contracts crate has no dependencies;
+  optional wire encoding adds serde/serde_json only.
+- Checked canonical refs, decimal-string u64 fields, explicit operation keys,
+  method/target response correlation, bounded redacted errors and capability
+  discovery form one reusable boundary. Future capability names can be advertised
+  without breaking an older client; unknown request methods remain rejected.
+- The original durable stdio Host captures `aw_host::Control<R>` over its actual
+  Router and trusted origin. Its existing reader/output lanes handle raw v2
+  requests after the v1 capability greeting, sharing the original ID budget.
+  No extra execution owner, scheduler, listener, registry or receipt state.
+- The attached `StdioClient` owns caller-supplied trusted pipes, pins the origin,
+  and exposes describe/get/send/exact cancel. It never spawns, reconnects or
+  retries automatically. Interrupted calls drop both pipes; validated remote
+  errors preserve the connection. Origin comparison alone is not authentication.
+- The runtime scenario loses a send reply through an actual BrokenPipe after
+  original queue acceptance. A new connection reuses the same durable key,
+  recovers that entry, refuses a duplicate transport ID before a fresh mutation,
+  and cancels the exact provider-blocked Turn through its original controller.
+  No new queue entry or executor is created during recovery.
+
+Passed with installed Rust/Cargo **1.95.0**, using the final source:
+
+| Check | Result |
+|---|---|
+| `cargo test -p aw-control --features wire --locked --offline` | 10 passed: nine relocated parser scenarios and one strict wire/precision/correlation/capability scenario |
+| `cargo test -p aw-client --test control --locked --offline` | 3 passed: typed exchange and uncertainty; dropped mutation future; bad correlation/method/bounds/origin |
+| `cargo test -p aw-cli --test host_control --no-default-features --features durable --locked --offline` | 1 passed: original Store/Router/Queue/active Turn, real reply loss, reconnect replay and exact cancellation |
+| `cargo test -p aw-cli --lib --no-default-features --features durable --locked --offline headless:: -- --test-threads=1` | 8 existing compatibility/bounds/authority/projection tests passed |
+| `cargo clippy -p aw-control -p aw-client -p aw-host --lib --features aw-host/service,aw-control/wire --locked --offline --no-deps -- -D warnings` | Passed |
+| Durable CLI and minimal CLI checks; default `aw-host` check | Passed |
+| Normal dependency trees | Default `aw-control` has no dependencies; default `aw-host` excludes Store; `aw-client` excludes host/core/Store; kernel excludes control/serde/Tokio/Store |
+
+Twenty-two distinct tests passed; five are new coherent scenarios. Existing
+feature-cut dead-code warnings remain. Rust **1.98.1** is still unavailable and
+unqualified. Owned formatting and scoped whitespace checks passed. No throughput
+or latency benchmark was added, and no complete MCP or foundation parity is claimed.
+
+Current limits are explicit: the stdio connection retains its 1024-ID budget;
+root Queue work follows its existing original drive policy; child workers retain
+their existing wake path. Same-UID Unix IPC v1 still uses its prior web runner
+and is not upgraded by this slice. The initial v2 schema rejects unimplemented
+deadlines and extra authority fields.
+
+Next: complete shared operation receipt/lookup and owner-local observation,
+extend the typed path to native creation/state operations, and expose that same
+dispatcher through the foundation's minimal MCP adapter. Then complete the
+composition/activation substrate and remaining declared component contracts.
+HP-1–3 and V1–V7 remain open.

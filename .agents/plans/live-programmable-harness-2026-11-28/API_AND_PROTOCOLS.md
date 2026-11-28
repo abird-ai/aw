@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent lifecycle/state, direct execution and staged Inputs subsets recorded below.
+Status: target implementation specification; native Agent operations and implemented four-method control-v2 stdio subset recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -18,16 +18,16 @@ foundation. HP-4 onward expand independent component implementations over it.
 |---|---|---|
 | Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs and exact-Turn Jobs facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
-| Headless stdio | aw.rpc v1, underscore method names | Explicit aw.rpc v2 with dot-separated methods |
+| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 describe/get/send/cancel | Expand the same shared domain contract over existing owners |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
 | MCP server | No general AW control server | Feature-gated adapter over Service |
 | Process Extension | aw-extensions ABI 2 tools/hooks/prompts | Separate successor ABI for scoped full-duplex callbacks |
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
-AW control v2 and successor Extension ABI 3 are adopted design values for this
-plan, not claims that those versions are implemented. Legacy decoders retain
-their actual validation and replay behavior.
+AW control v2 has the four-method stdio implementation described below; the
+remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
+retain their actual validation and replay behavior.
 
 ### Implemented native subset
 
@@ -144,11 +144,75 @@ another outcome state machine or schema migration. New locators are capped at
 8192 per origin Session; existing replay remains available. Lookup reuses the
 Session audit index and is a scan within that Session, not a constant-time key
 index. These are current native results; the generic `OperationReceipt<T>`,
-operation lookup facade, complete control-v2 envelope and schema remain targets.
+operation lookup facade and the remaining domain schemas remain targets.
+
+### Implemented shared control and attached stdio subset
+
+`aw-control` now owns the existing pure ExecutionRef parser and the opt-in
+`wire` contracts. The former `aw_tools::execution_ref` import re-exports that
+single implementation. Its default dependency set has no serde, Agent, Store,
+runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
+`aw-client` consume the same checked request, response, reference and integer types.
+
+| Method | Request | Result |
+|---|---|---|
+| `system.describe` | Empty object | Version, immutable origin Agent ref, supported methods and bounded limits |
+| `agents.get` | Canonical `agent_ref` | Reduced Agent state, decimal revision/active Turn and effective permissions |
+| `agents.send` | Canonical `agent_ref`, text, optional decimal `expected_revision` | Original queue request ID/state/revision and optional allocated Turn |
+| `jobs.cancel` | Exact canonical `execution_ref`, optional decimal `expected_revision` | Original Control request ID, exact Turn and Control state |
+
+`aw_host::Control<R>` owns a Service handle, immutable trusted caller/origin and
+an Arc to the existing `InputRuntime`. `dispatch(Request) -> Response` delegates
+to those same native facets; it creates no executor, scheduler or receipt owner.
+The production durable non-web Host binds the port to its existing Agent Router.
+The existing input reader dispatches it before the main provider wait completes,
+then sends replies through the existing serialized output lane. Root queued work
+still needs its original owner to drive it; child workers retain their existing
+wake path. Neither a Pending result nor an Applied cancel result means a Turn
+has completed.
+
+The existing v1 hello advertises `capabilities.control_v2: true` only when this
+port exists. Thereafter typed callers send raw JSONL v2 requests and receive raw
+v2 responses, without a v1 response wrapper. The v1 methods remain available.
+Both versions share the original 1024-request-ID connection budget; duplicate IDs
+are rejected before effects. Malformed undecodable input uses the existing
+uncorrelated invalid-frame event; the typed client closes that connection.
+
+`aw_client::StdioClient<R, W>` takes caller-established trusted AsyncRead/AsyncWrite
+pipes. It offers `attach`, `attach_to`, `description`, `describe`, `get`, `send`
+and `cancel`; `aw_client::contracts` re-exports the shared types. It performs no
+process spawn, host discovery, automatic reconnect or mutation retry. One call is
+in flight. Taking both pipes before awaiting ensures cancellation, timeout,
+malformed replies or connection loss closes the transport. A validated application
+error preserves the connection. `attach_to` checks the expected origin but does
+not authenticate the same host/Store or stable caller; the embedding owns that.
+
+Requests are closed `{v:2,id,operation_key?,method,params}` objects. Reads reject
+operation keys; send/cancel require one. Unknown or duplicate fields are rejected
+from original JSON bytes. Results use `{v:2,id,result:{method,value}}`; errors use
+`{v:2,id,error:{code,message,effect_state}}`, never both. ID, method and target
+correlation are checked where represented. Revisions and Turn IDs are canonical
+decimal strings throughout. Capability names are extensible bounded strings,
+while requests remain a closed implemented method enum.
+
+JSONL bounds, including LF, are 192 KiB/request and 640 KiB/response; text is
+65536 bytes and keys are 64 bytes. Native errors are reduced to stable categories
+and bounded static messages. After entering a mutating native facade, errors
+conservatively report `effect_state: unknown`; a local schema/transport refusal
+before dispatch reports `not_started`. The adapter does not infer absence of
+effects from a generic Conflict/Storage error.
+
+This is an implemented subset, not complete SDK/MCP parity. The generic receipt,
+operations lookup, creation over v2, remaining method families, minimal MCP and
+live harness revision activation remain open. `timeout_ms` in the future envelope
+below is deliberately rejected by this initial schema; the SDK has a local
+response-wait timeout that neither cancels nor re-admits accepted work. Existing
+same-UID Unix IPC v1 remains unchanged: its web runner does not yet own this native
+queue route. No general AW MCP server is advertised.
 
 See [FOUNDATIONS](FOUNDATIONS.md#initial-implementation--agent-state) for scope.
-The remaining contracts in this document are targets; these extractions do not
-advertise control v2, attached parity or an MCP server.
+The remaining contracts in this document are targets unless explicitly identified
+as implemented above.
 
 ### Foundation delivery contract
 
@@ -196,10 +260,10 @@ during the foundation, not discovered when those engines are implemented.
 
 ## 2. Native contract and authority
 
-Proposed shared value types belong in a dependency-light aw-control crate when
-HP-1 needs both aw-client and aw-host to consume them. It has bounded DTOs,
-schema/validation and serde support, not an Agent, Store, transport or scheduler.
-Pure local embedding remains possible without that transport-facing dependency.
+Shared identity and control-v2 value types now live in dependency-light
+`aw-control`. Its optional `wire` feature provides bounded DTOs and strict
+serde validation. It owns no Agent, Store, transport or scheduler. The following
+broader native contract remains a target; existing native facets are documented above.
 
 ```rust
 // Proposed API shape; not compilable against the current repository.
@@ -496,8 +560,9 @@ promise an eternal Rust source ABI or hot-loadable native binary ABI.
 
 ## 4. AW control envelope
 
-The proposed aw.rpc v2 envelope is bounded JSONL. It is not JSON-RPC and is not
-the Process Extension wire. IPC v2 can reuse its domain request/result types
+The target aw.rpc v2 envelope extends the implemented bounded JSONL subset
+above. The following activation/deadline fields remain unimplemented. It is not
+JSON-RPC or the Process Extension wire. IPC v2 can reuse its domain request/result types
 while retaining authenticated framing appropriate to the socket.
 
 ```json
@@ -587,27 +652,33 @@ payload is no longer available.
   "v": 2,
   "id": "request-17",
   "result": {
-    "operation_ref": "operation:harness-activation:71",
-    "disposition": "applied",
+    "method": "harnesses.activate",
     "value": {
-      "binding": {
-        "agent_ref": "/d:personal/i:alice/p:repo/a:helper",
-        "desired_revision": "hr:repo-helper:9",
-        "binding_revision": "13"
-      },
-      "readiness": "prepared"
+      "operation_ref": "operation:harness-activation:71",
+      "disposition": "applied",
+      "value": {
+        "binding": {
+          "agent_ref": "/d:personal/i:alice/p:repo/a:helper",
+          "desired_revision": "hr:repo-helper:9",
+          "binding_revision": "13"
+        },
+        "readiness": "prepared"
+      }
     }
   }
 }
 ```
 
-Mutation result is the serialized OperationReceipt<T>; optional absent fields
-are omitted. Read-only results return their domain value without a new receipt.
+The result envelope always carries its method discriminator and typed value.
+For this target mutation, that value is the serialized OperationReceipt<T>;
+optional absent fields are omitted. Read-only results carry their domain value
+without a new receipt. The initial send/cancel subset currently projects its
+original Queue/Control receipts directly, as documented above.
 Readiness is a reconstructible observation, not an additional durable owner.
 The currently active Turn still reports the revision captured at its admission.
 The response must not call a desired future binding the effective active Turn.
 
-Error response shape:
+Target error response shape (`details` is not accepted by the initial subset):
 
 ```json
 {

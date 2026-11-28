@@ -108,7 +108,8 @@ At that checkpoint, creation, Input send/cancel and close remained in the origin
 lifecycle/Input composition. The extractions below now share staged Send,
 create/activation, close, direct text submission and exact Turn cancellation
 through those owners.
-Attached Rust, control v2 and the MCP server have not been added by these slices.
+The later control-v2 slice below adds attached Rust for describe/get/send/cancel.
+These initial native extractions did not add an MCP server.
 
 The public-consumer scenario and real stdio integration check are recorded in
 [TODO](TODO.md). HP-1 and all foundation exit gates below remain open.
@@ -218,9 +219,41 @@ there is no constant-time operation-key index. New origin records are capped at
 replay remains available at capacity. No key eviction or automatic receipt
 compaction is introduced. Queue/Control keep their existing independent limits.
 
-The native create/send/inspect/cancel path is available. Canonical transport
-envelopes, shared bounded schemas, attached Rust/MCP, owner-local observation and
-live harness composition/activation still need implementation; HP-1 remains open.
+The native create/send/inspect/cancel path is available. The following transport
+slice adds shared bounded contracts and attached Rust for four operations;
+owner-local observation, remaining contract families, MCP and live harness
+composition/activation still need implementation. HP-1 remains open.
+
+### Shared control contracts and attached stdio — one original owner
+
+Baseline: `d3bad0f1b3b3a2fcca03b30e64f52f3f43842767`.
+
+- `aw-control` owns the unchanged ExecutionRef parser and optional `wire` DTOs.
+  `aw-tools` preserves its existing parser import through a re-export. Pure
+  identities acquire no serde/runtime/Store dependency.
+- Four typed calls establish strict v2 framing: describe/get/direct send/exact-Turn
+  cancel. Checked references and decimal u64 values are shared by host and client.
+  Request IDs correlate transport replies; explicit operation keys retain the
+  original caller + origin Session/branch namespace across connections.
+- `aw_host::Control<R>` retains trusted caller/origin and the actual existing
+  runtime route. It projects native results and redacted errors; it never owns
+  queue, execution, cancellation or replay state.
+- The production durable stdio Host binds that port to its original Router.
+  The existing reader/ordered output lane supports live control with no listener
+  or worker added. Its v1 hello advertises the actual capability; raw v2 frames
+  share the original connection ID budget. Stateless/JSONL hosts expose no port.
+- `aw_client::StdioClient` consumes trusted supplied pipes, negotiates describe,
+  pins the origin and exposes typed operations. It permits one in-flight call
+  and drops both pipes on interruption, timeout or invalid replies. It does not
+  restart work, mint retry keys or auto-reconnect.
+- The existing Unix IPC v1/web runner is a separate compatibility route and is
+  not migrated here. The root queue still uses its original driving policy;
+  child workers retain their existing wake route. A response describes original
+  acceptance/control custody, never an invented completion state.
+
+See [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md#implemented-shared-control-and-attached-stdio-subset)
+for exact schema and API details. Full operation receipts/lookup, create over v2,
+MCP and composition/activation remain part of the open foundation gate.
 
 ### Entry and exit
 
@@ -256,7 +289,7 @@ delegates the implemented slice to Service without a second compatibility path.
    semantics now. Later components reuse these contracts instead of adding another
    envelope, error model, retry namespace or execution owner.
 6. Share pure contract types only when two real consumers require them.
-   A small `aw-control` crate is justified if needed to keep `aw-client`
+   The shared `aw-control` crate now keeps `aw-client`
    independent of `aw-host` and the Agent/Store implementation. It contains
    data/validation/schema types, never authentication, executor or storage code.
 

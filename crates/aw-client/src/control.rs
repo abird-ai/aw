@@ -1,0 +1,345 @@
+//! Typed control v2 over the existing durable host's stdio JSONL connection.
+//!
+//! The embedding application supplies pipes to an explicitly selected, trusted
+//! host. This module neither starts an owner nor authenticates arbitrary streams.
+//! The server binds caller and current Agent; requests contain no authority fields.
+//! Unix-socket v1 and its framing remain a separate, unchanged transport.
+//!
+//! One call may be in flight. Cancelling a call, a timeout, malformed output, or
+//! transport loss closes both pipes without retrying. A lost mutation response
+//! may have been accepted: inspect original custody and explicitly reuse its
+//! operation key only against the same host-bound origin. Use
+//! [`StdioClient::attach_to`] to check that origin when attaching again. The
+//! embedding application must still authenticate the same host and stable
+//! principal; matching an Agent reference alone does not prove Store identity
+//! or caller authority.
+
+use crate::{Error, Result};
+use aw_control::{
+    AgentRef, AgentView, Call, CancelReceipt, CancelTurnRequest, DescribeRequest, GetAgentRequest,
+    InputSubmission, OperationKey, Outcome, Request, RequestId, Response, ResultValue,
+    SendTextRequest, SystemDescription, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+};
+use serde::Deserialize;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+type Transport<R, W> = (BufReader<R>, W);
+
+/// A typed, ordered connection to an already selected durable stdio host.
+///
+/// This owns the supplied pipes, not the host process or its runtime. Dropping
+/// the client detaches; it does not cancel accepted work. For process pipes,
+/// continue to drain the process's stderr independently.
+pub struct StdioClient<R, W> {
+    transport: Option<Transport<R, W>>,
+    description: SystemDescription,
+    next_id: u64,
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
+    /// Consume the existing v1 hello and negotiate the advertised control v2
+    /// subset through a read-only `system.describe` call.
+    ///
+    /// The caller must establish trusted pipes to the intended host. No process
+    /// is spawned, endpoint selected, or authority inferred by this constructor.
+    pub async fn attach(reader: R, writer: W) -> Result<Self> {
+        let mut transport = (BufReader::new(reader), writer);
+        let description = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let bytes = read_line(&mut transport.0, MAX_RESPONSE_BYTES).await?;
+            let greeting: Greeting = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::Protocol("invalid stdio owner greeting"))?;
+            greeting.validate()?;
+            let request = request(1, Call::SystemDescribe(DescribeRequest {}), None)?;
+            let encoded = encode_request(&request)?;
+            let response = exchange(&mut transport, &request, &encoded, MAX_RESPONSE_BYTES).await?;
+            match decode(response)? {
+                ResultValue::SystemDescribe(description) => {
+                    description
+                        .validate()
+                        .map_err(|_| Error::Protocol("invalid control description"))?;
+                    Ok(description)
+                }
+                _ => Err(Error::Protocol("unexpected control description result")),
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        Ok(Self {
+            transport: Some(transport),
+            description,
+            next_id: 2,
+        })
+    }
+
+    /// Attach and compare the server-bound origin before exposing the client.
+    ///
+    /// This is a local comparison guard, never a caller-selected authority field.
+    /// It is useful when explicitly recovering an operation on a new connection.
+    /// The embedding application must independently authenticate the same host
+    /// and stable principal. This guard alone proves neither caller authority
+    /// nor that the connection reaches the same Store.
+    pub async fn attach_to(reader: R, writer: W, expected_origin: &AgentRef) -> Result<Self> {
+        let client = Self::attach(reader, writer).await?;
+        if &client.description.origin_agent_ref != expected_origin {
+            return Err(Error::Protocol("control owner origin changed"));
+        }
+        Ok(client)
+    }
+
+    /// The last validated description, retaining the initially bound origin.
+    pub fn description(&self) -> &SystemDescription {
+        &self.description
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.transport.is_some()
+    }
+
+    /// Refresh capabilities without permitting the connection to change origin.
+    pub async fn describe(&mut self) -> Result<SystemDescription> {
+        match self
+            .call(Call::SystemDescribe(DescribeRequest {}), None)
+            .await?
+        {
+            ResultValue::SystemDescribe(description) => {
+                if description.origin_agent_ref != self.description.origin_agent_ref {
+                    self.transport = None;
+                    return Err(Error::Protocol("control owner origin changed"));
+                }
+                self.description = description.clone();
+                Ok(description)
+            }
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Read an Agent using the original host's current authorization.
+    pub async fn get(&mut self, agent_ref: &AgentRef) -> Result<AgentView> {
+        match self
+            .call(
+                Call::AgentsGet(GetAgentRequest {
+                    agent_ref: agent_ref.clone(),
+                }),
+                None,
+            )
+            .await?
+        {
+            ResultValue::AgentsGet(agent) => Ok(agent),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Submit text through the original live owner and durable Queue.
+    ///
+    /// `operation_key` identifies semantic intent independently of connection
+    /// request IDs. Pending acceptance does not promise that a Turn has started.
+    pub async fn send(
+        &mut self,
+        operation_key: OperationKey,
+        request: SendTextRequest,
+    ) -> Result<InputSubmission> {
+        match self
+            .call(Call::AgentsSend(request), Some(operation_key))
+            .await?
+        {
+            ResultValue::AgentsSend(submission) => Ok(submission),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Request cancellation of exactly the canonical Turn in `request`.
+    ///
+    /// Applied acknowledges a control request; it is not proof of terminal work.
+    pub async fn cancel(
+        &mut self,
+        operation_key: OperationKey,
+        request: CancelTurnRequest,
+    ) -> Result<CancelReceipt> {
+        match self
+            .call(Call::JobsCancel(request), Some(operation_key))
+            .await?
+        {
+            ResultValue::JobsCancel(receipt) => Ok(receipt),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    async fn call(
+        &mut self,
+        call: Call,
+        operation_key: Option<OperationKey>,
+    ) -> Result<ResultValue> {
+        if !self.description.capabilities.supports(call.method()) {
+            return Err(Error::Protocol(
+                "owner does not advertise this control method",
+            ));
+        }
+        if operation_key.as_ref().is_some_and(|key| {
+            key.as_str().len() > self.description.limits.operation_key_bytes as usize
+        }) || matches!(&call, Call::AgentsSend(request)
+            if request.text.len() > self.description.limits.text_bytes as usize)
+        {
+            return Err(Error::Protocol("control request exceeds advertised limit"));
+        }
+        let id = self.next_id;
+        let next_id = id
+            .checked_add(1)
+            .ok_or(Error::Protocol("control request sequence exhausted"))?;
+        let request = request(id, call, operation_key)?;
+        // Validate and bound local input before changing connection state.
+        let encoded = encode_request(&request)?;
+        if encoded.len() > self.description.limits.request_bytes as usize {
+            return Err(Error::Protocol(
+                "control request exceeds advertised frame limit",
+            ));
+        }
+        let mut transport = self.transport.take().ok_or(Error::Closed)?;
+        self.next_id = next_id;
+        // Taking both pipes before awaiting makes cancellation close the stream,
+        // including a partially written request or a partly consumed response.
+        let response = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            exchange(
+                &mut transport,
+                &request,
+                &encoded,
+                self.description.limits.response_bytes as usize,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        // A validated application error is a complete response and does not
+        // poison the connection. No automatic replay follows any error.
+        self.transport = Some(transport);
+        decode(response)
+    }
+
+    fn unexpected_result<T>(&mut self) -> Result<T> {
+        self.transport = None;
+        Err(Error::Protocol("unexpected control result type"))
+    }
+}
+
+fn request(id: u64, call: Call, operation_key: Option<OperationKey>) -> Result<Request> {
+    let id = RequestId::new(format!("control-{id}"))
+        .map_err(|_| Error::Protocol("invalid control request ID"))?;
+    Request::new(id, call, operation_key).map_err(|_| Error::Protocol("invalid control request"))
+}
+
+fn encode_request(request: &Request) -> Result<Vec<u8>> {
+    request
+        .validate()
+        .map_err(|_| Error::Protocol("invalid control request"))?;
+    let mut bytes = serde_json::to_vec(request)
+        .map_err(|_| Error::Protocol("control request encoding failed"))?;
+    // The stdio line ceiling includes its required newline delimiter.
+    if bytes.len() >= MAX_REQUEST_BYTES {
+        return Err(Error::Protocol("control request exceeds frame limit"));
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+async fn exchange<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    transport: &mut Transport<R, W>,
+    request: &Request,
+    encoded: &[u8],
+    response_limit: usize,
+) -> Result<Response> {
+    transport.1.write_all(encoded).await?;
+    transport.1.flush().await?;
+    let bytes = read_line(&mut transport.0, response_limit).await?;
+    let response = aw_control::decode_response(&bytes)
+        .map_err(|_| Error::Protocol("invalid control response"))?;
+    response
+        .validate_for(request)
+        .map_err(|_| Error::Protocol("unexpected control response"))?;
+    Ok(response)
+}
+
+fn decode(response: Response) -> Result<ResultValue> {
+    match response.outcome {
+        Outcome::Result(value) => Ok(value),
+        Outcome::Error(error) => Err(Error::Control(error)),
+    }
+}
+
+/// Read one bounded line without allocating an oversized frame. Bytes after its
+/// newline stay in the buffered reader for the next response.
+async fn read_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    loop {
+        let bytes = reader.fill_buf().await?;
+        if bytes.is_empty() {
+            return if line.is_empty() {
+                Err(Error::Closed)
+            } else {
+                Err(Error::Protocol("truncated control frame"))
+            };
+        }
+        let end = bytes.iter().position(|byte| *byte == b'\n');
+        let count = end.unwrap_or(bytes.len());
+        // Keep one byte for this line's required newline, even when it has
+        // not arrived in the current buffered chunk yet.
+        if count >= limit.saturating_sub(line.len()) {
+            return Err(Error::Protocol("control response exceeds frame limit"));
+        }
+        line.extend_from_slice(&bytes[..count]);
+        reader.consume(count + usize::from(end.is_some()));
+        if end.is_some() {
+            return Ok(line);
+        }
+    }
+}
+
+// The legacy greeting remains extensible; only the fields necessary to identify
+// this existing framing and opt-in control capability are consumed here.
+#[derive(Deserialize)]
+struct Greeting {
+    v: u8,
+    seq: u64,
+    #[serde(rename = "type")]
+    kind: String,
+    id: Option<String>,
+    data: GreetingData,
+}
+
+#[derive(Deserialize)]
+struct GreetingData {
+    protocol: String,
+    version: u8,
+    transport: String,
+    capabilities: GreetingCapabilities,
+}
+
+#[derive(Deserialize)]
+struct GreetingCapabilities {
+    #[serde(default)]
+    control_v2: bool,
+}
+
+impl Greeting {
+    fn validate(&self) -> Result<()> {
+        if self.v != 1
+            || self.seq != 1
+            || self.kind != "hello"
+            || self.id.is_some()
+            || self.data.protocol != "aw.rpc"
+            || self.data.version != 1
+            || self.data.transport != "stdio"
+        {
+            return Err(Error::Protocol("unexpected stdio owner greeting"));
+        }
+        if !self.data.capabilities.control_v2 {
+            return Err(Error::Protocol("owner does not advertise control v2"));
+        }
+        Ok(())
+    }
+}

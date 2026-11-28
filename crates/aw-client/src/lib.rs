@@ -1,5 +1,9 @@
-//! Local owner-client SDK. No provider, agent engine, SQLite or HTTP dependency.
-//! This is same-UID Linux IPC, not Internet auth or device inference delegation.
+//! Owner-client SDK. No provider, agent engine, SQLite or HTTP dependency.
+//! Unix attachment uses same-UID Linux IPC. Typed control v2 uses trusted host
+//! stdio pipes supplied by the embedding application.
+pub mod control;
+pub use aw_control as contracts;
+pub use control::StdioClient;
 pub mod framing;
 pub mod local;
 pub mod protocol;
@@ -19,6 +23,8 @@ pub enum Error {
     Local(&'static str),
     #[error("owner rejected request ({code}): {message}")]
     Rejected { code: u16, message: String },
+    #[error(transparent)]
+    Control(aw_control::ControlError),
     #[error("owner connection timed out; outcome may be unknown, do not automatically replay")]
     Timeout,
     #[error("owner connection closed; outcome may be unknown, do not automatically replay")]

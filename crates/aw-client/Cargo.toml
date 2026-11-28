@@ -5,9 +5,10 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 publish = false
-description = "Typed same-user Unix-socket client for an explicitly running aw owner"
+description = "Typed Unix-socket and stdio clients for an explicitly running aw owner"
 
 [dependencies]
+aw-control = { version = "=0.15.0", path = "../aw-control", features = ["wire"] }
 aw-platform = { version = "=0.15.0", path = "../aw-platform", features = ["local-ipc"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

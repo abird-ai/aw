@@ -1,0 +1,798 @@
+//! The implemented four-method control contract. No transport or authority owner.
+mod values;
+pub use values::{AgentRef, DecimalU64, OperationKey, RequestId, TurnRef, ValidationError};
+
+use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+
+pub const VERSION: u16 = 2;
+pub const MAX_REQUEST_BYTES: usize = 192 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 640 * 1024;
+pub const MAX_TEXT_BYTES: usize = 65536;
+pub const MAX_OPERATION_KEY_BYTES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Method {
+    #[serde(rename = "system.describe")]
+    SystemDescribe,
+    #[serde(rename = "agents.get")]
+    AgentsGet,
+    #[serde(rename = "agents.send")]
+    AgentsSend,
+    #[serde(rename = "jobs.cancel")]
+    JobsCancel,
+}
+impl Method {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemDescribe => "system.describe",
+            Self::AgentsGet => "agents.get",
+            Self::AgentsSend => "agents.send",
+            Self::JobsCancel => "jobs.cancel",
+        }
+    }
+    pub const fn is_mutating(self) -> bool {
+        matches!(self, Self::AgentsSend | Self::JobsCancel)
+    }
+}
+impl fmt::Display for Method {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescribeRequest {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetAgentRequest {
+    pub agent_ref: AgentRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendTextRequest {
+    pub agent_ref: AgentRef,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<DecimalU64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelTurnRequest {
+    pub execution_ref: TurnRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<DecimalU64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Call {
+    SystemDescribe(DescribeRequest),
+    AgentsGet(GetAgentRequest),
+    AgentsSend(SendTextRequest),
+    JobsCancel(CancelTurnRequest),
+}
+impl Call {
+    pub fn method(&self) -> Method {
+        match self {
+            Self::SystemDescribe(_) => Method::SystemDescribe,
+            Self::AgentsGet(_) => Method::AgentsGet,
+            Self::AgentsSend(_) => Method::AgentsSend,
+            Self::JobsCancel(_) => Method::JobsCancel,
+        }
+    }
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::AgentsSend(request) => {
+                if request.text.is_empty()
+                    || request.text.len() > MAX_TEXT_BYTES
+                    || request
+                        .text
+                        .chars()
+                        .any(|value| value.is_control() && value != '\n' && value != '\t')
+                {
+                    return Err(ValidationError(
+                        "text must contain 1..65536 safe UTF-8 bytes",
+                    ));
+                }
+                positive_optional(request.expected_revision)
+            }
+            Self::JobsCancel(request) => positive_optional(request.expected_revision),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Version is fixed by this type. Caller identity/origin and deadlines are never
+/// accepted as request fields. Mutation keys are independent of transport IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub id: RequestId,
+    pub operation_key: Option<OperationKey>,
+    pub call: Call,
+}
+impl Request {
+    pub fn new(
+        id: RequestId,
+        call: Call,
+        operation_key: Option<OperationKey>,
+    ) -> Result<Self, ValidationError> {
+        let request = Self {
+            id,
+            operation_key,
+            call,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+    pub fn method(&self) -> Method {
+        self.call.method()
+    }
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.method().is_mutating() != self.operation_key.is_some() {
+            return Err(ValidationError(
+                "mutations require an operation key; reads do not accept one",
+            ));
+        }
+        self.call.validate()
+    }
+}
+impl Serialize for Request {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate().map_err(serde::ser::Error::custom)?;
+        let mut output = serializer
+            .serialize_struct("Request", if self.operation_key.is_some() { 5 } else { 4 })?;
+        output.serialize_field("v", &VERSION)?;
+        output.serialize_field("id", &self.id)?;
+        if let Some(key) = &self.operation_key {
+            output.serialize_field("operation_key", key)?;
+        }
+        output.serialize_field("method", &self.method())?;
+        match &self.call {
+            Call::SystemDescribe(params) => output.serialize_field("params", params)?,
+            Call::AgentsGet(params) => output.serialize_field("params", params)?,
+            Call::AgentsSend(params) => output.serialize_field("params", params)?,
+            Call::JobsCancel(params) => output.serialize_field("params", params)?,
+        }
+        output.end()
+    }
+}
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            v: u16,
+            id: RequestId,
+            #[serde(default)]
+            operation_key: Option<OperationKey>,
+            method: Method,
+            // Retain the original JSON, including duplicate parameter fields;
+            // routing through Value first would silently discard duplicates.
+            params: Box<serde_json::value::RawValue>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if raw.v != VERSION {
+            return Err(serde::de::Error::custom("unsupported control version"));
+        }
+        let params = raw.params.get();
+        let call = match raw.method {
+            Method::SystemDescribe => Call::SystemDescribe(
+                serde_json::from_str(params).map_err(serde::de::Error::custom)?,
+            ),
+            Method::AgentsGet => {
+                Call::AgentsGet(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
+            }
+            Method::AgentsSend => {
+                Call::AgentsSend(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
+            }
+            Method::JobsCancel => {
+                Call::JobsCancel(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
+            }
+        };
+        Self::new(raw.id, call, raw.operation_key).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub request_bytes: u32,
+    pub response_bytes: u32,
+    pub text_bytes: u32,
+    pub operation_key_bytes: u32,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            request_bytes: MAX_REQUEST_BYTES as u32,
+            response_bytes: MAX_RESPONSE_BYTES as u32,
+            text_bytes: MAX_TEXT_BYTES as u32,
+            operation_key_bytes: MAX_OPERATION_KEY_BYTES as u32,
+        }
+    }
+}
+impl Limits {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        for (value, ceiling) in [
+            (self.request_bytes, MAX_REQUEST_BYTES),
+            (self.response_bytes, MAX_RESPONSE_BYTES),
+            (self.text_bytes, MAX_TEXT_BYTES),
+            (self.operation_key_bytes, MAX_OPERATION_KEY_BYTES),
+        ] {
+            if value == 0 || value as usize > ceiling {
+                return Err(ValidationError("advertised control limit is invalid"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capabilities {
+    /// Additive discovery metadata; unknown methods confer no client behavior.
+    pub methods: Vec<String>,
+}
+impl Capabilities {
+    /// Only the four operations implemented by this initial contract.
+    pub fn baseline() -> Self {
+        Self {
+            methods: [
+                Method::SystemDescribe,
+                Method::AgentsGet,
+                Method::AgentsSend,
+                Method::JobsCancel,
+            ]
+            .into_iter()
+            .map(|method| method.as_str().to_owned())
+            .collect(),
+        }
+    }
+    pub fn supports(&self, method: Method) -> bool {
+        self.methods.iter().any(|name| name == method.as_str())
+    }
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.methods.is_empty()
+            || self.methods.len() > 64
+            || self.methods.iter().any(|name| {
+                name.len() > 128
+                    || !name.contains('.')
+                    || name.split('.').any(|part| {
+                        part.is_empty()
+                            || !part.as_bytes()[0].is_ascii_lowercase()
+                            || !part.bytes().all(|byte| {
+                                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                            })
+                    })
+            })
+            || self
+                .methods
+                .iter()
+                .enumerate()
+                .any(|(index, value)| self.methods[..index].contains(value))
+            || !self.supports(Method::SystemDescribe)
+        {
+            return Err(ValidationError("invalid or duplicate control capabilities"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemDescription {
+    pub api_version: u16,
+    pub origin_agent_ref: AgentRef,
+    pub capabilities: Capabilities,
+    pub limits: Limits,
+}
+impl SystemDescription {
+    pub fn baseline(origin_agent_ref: AgentRef) -> Self {
+        Self {
+            api_version: VERSION,
+            origin_agent_ref,
+            capabilities: Capabilities::baseline(),
+            limits: Limits::default(),
+        }
+    }
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.api_version != VERSION {
+            return Err(ValidationError("unsupported control API version"));
+        }
+        self.capabilities.validate()?;
+        self.limits.validate()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLifecycle {
+    Open,
+    Closing,
+    Closed,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAdmission {
+    Open,
+    Held,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPermissions {
+    pub view: bool,
+    pub contribute: bool,
+    pub submit: bool,
+    pub control: bool,
+    pub derive: bool,
+    pub share: bool,
+    pub manage: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentView {
+    pub agent_ref: AgentRef,
+    pub title: String,
+    pub revision: DecimalU64,
+    pub lifecycle: AgentLifecycle,
+    pub admission: AgentAdmission,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn: Option<DecimalU64>,
+    pub permissions: AgentPermissions,
+}
+impl AgentView {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.title.trim().is_empty()
+            || self.title.len() > 160
+            || self.title.chars().any(char::is_control)
+        {
+            return Err(ValidationError("invalid Agent title"));
+        }
+        positive(self.revision)?;
+        positive_optional(self.active_turn)?;
+        if !self.permissions.view
+            && (self.permissions.contribute
+                || self.permissions.submit
+                || self.permissions.control
+                || self.permissions.derive
+                || self.permissions.share
+                || self.permissions.manage)
+        {
+            return Err(ValidationError("Agent permissions require View"));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueState {
+    Pending,
+    Claimed,
+    Accepted,
+    Settled,
+    Deleted,
+    Inspected,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputSubmission {
+    pub request_id: String,
+    pub state: QueueState,
+    pub revision: DecimalU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<DecimalU64>,
+}
+impl InputSubmission {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        values::identifier(&self.request_id, 128)?;
+        positive(self.revision)?;
+        positive_optional(self.turn_id)?;
+        if (self.state == QueueState::Pending && self.turn_id.is_some())
+            || (matches!(
+                self.state,
+                QueueState::Claimed | QueueState::Accepted | QueueState::Settled
+            ) && self.turn_id.is_none())
+        {
+            return Err(ValidationError(
+                "queue state and original Turn allocation disagree",
+            ));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlState {
+    Prepared,
+    Applied,
+    Rejected,
+    Unknown,
+    Inspected,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelReceipt {
+    pub request_id: String,
+    pub turn_id: DecimalU64,
+    pub state: ControlState,
+}
+impl CancelReceipt {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        values::identifier(&self.request_id, 128)?;
+        positive(self.turn_id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidArgument,
+    Conflict,
+    PermissionDenied,
+    NotFoundOrInaccessible,
+    Unsupported,
+    Unavailable,
+    LimitExceeded,
+    UnknownOutcome,
+    OutcomeCompacted,
+    Internal,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectState {
+    NotStarted,
+    Accepted,
+    Unknown,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub effect_state: EffectState,
+}
+impl ControlError {
+    pub fn new(
+        code: ErrorCode,
+        message: impl Into<String>,
+        effect_state: EffectState,
+    ) -> Result<Self, ValidationError> {
+        let error = Self {
+            code,
+            message: message.into(),
+            effect_state,
+        };
+        error.validate()?;
+        Ok(error)
+    }
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.message.is_empty()
+            || self.message.len() > 2048
+            || self
+                .message
+                .chars()
+                .any(|value| value.is_control() && value != '\n' && value != '\t')
+        {
+            return Err(ValidationError("invalid bounded control error message"));
+        }
+        if self.code == ErrorCode::UnknownOutcome && self.effect_state != EffectState::Unknown {
+            return Err(ValidationError(
+                "unknown outcome cannot assert a known effect state",
+            ));
+        }
+        Ok(())
+    }
+}
+impl fmt::Display for ControlError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:?}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for ControlError {}
+
+/// The method discriminator prevents a well-formed reply for another operation
+/// from being consumed as this call's result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "value", deny_unknown_fields)]
+pub enum ResultValue {
+    #[serde(rename = "system.describe")]
+    SystemDescribe(SystemDescription),
+    #[serde(rename = "agents.get")]
+    AgentsGet(AgentView),
+    #[serde(rename = "agents.send")]
+    AgentsSend(InputSubmission),
+    #[serde(rename = "jobs.cancel")]
+    JobsCancel(CancelReceipt),
+}
+impl ResultValue {
+    pub fn method(&self) -> Method {
+        match self {
+            Self::SystemDescribe(_) => Method::SystemDescribe,
+            Self::AgentsGet(_) => Method::AgentsGet,
+            Self::AgentsSend(_) => Method::AgentsSend,
+            Self::JobsCancel(_) => Method::JobsCancel,
+        }
+    }
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::SystemDescribe(value) => value.validate(),
+            Self::AgentsGet(value) => value.validate(),
+            Self::AgentsSend(value) => value.validate(),
+            Self::JobsCancel(value) => value.validate(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Result(ResultValue),
+    Error(ControlError),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Response {
+    pub id: RequestId,
+    pub outcome: Outcome,
+}
+impl Response {
+    pub fn success(id: RequestId, result: ResultValue) -> Self {
+        Self {
+            id,
+            outcome: Outcome::Result(result),
+        }
+    }
+    pub fn error(id: RequestId, error: ControlError) -> Self {
+        Self {
+            id,
+            outcome: Outcome::Error(error),
+        }
+    }
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match &self.outcome {
+            Outcome::Result(value) => value.validate(),
+            Outcome::Error(error) => error.validate(),
+        }
+    }
+    pub fn validate_for(&self, request: &Request) -> Result<(), ValidationError> {
+        self.validate()?;
+        if self.id != request.id {
+            return Err(ValidationError("control response ID differs from request"));
+        }
+        if let Outcome::Result(result) = &self.outcome {
+            if result.method() != request.method() {
+                return Err(ValidationError(
+                    "control response method differs from request",
+                ));
+            }
+            match (&request.call, result) {
+                (Call::AgentsGet(request), ResultValue::AgentsGet(value))
+                    if value.agent_ref != request.agent_ref =>
+                {
+                    return Err(ValidationError(
+                        "control Agent result differs from requested target",
+                    ));
+                }
+                (Call::JobsCancel(request), ResultValue::JobsCancel(value))
+                    if value.turn_id.get() != request.execution_ref.turn_id() =>
+                {
+                    return Err(ValidationError(
+                        "control cancellation result differs from requested Turn",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+impl Serialize for Response {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate().map_err(serde::ser::Error::custom)?;
+        let mut output = serializer.serialize_struct("Response", 3)?;
+        output.serialize_field("v", &VERSION)?;
+        output.serialize_field("id", &self.id)?;
+        match &self.outcome {
+            Outcome::Result(result) => output.serialize_field("result", result)?,
+            Outcome::Error(error) => output.serialize_field("error", error)?,
+        }
+        output.end()
+    }
+}
+impl<'de> Deserialize<'de> for Response {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Success {
+            v: u16,
+            id: RequestId,
+            result: ResultValue,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Failure {
+            v: u16,
+            id: RequestId,
+            error: ControlError,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Success(Success),
+            Failure(Failure),
+        }
+        let (version, response) = match Raw::deserialize(deserializer)? {
+            Raw::Success(value) => (value.v, Self::success(value.id, value.result)),
+            Raw::Failure(value) => (value.v, Self::error(value.id, value.error)),
+        };
+        if version != VERSION {
+            return Err(serde::de::Error::custom("unsupported control version"));
+        }
+        response.validate().map_err(serde::de::Error::custom)?;
+        Ok(response)
+    }
+}
+
+pub fn decode_request(bytes: &[u8]) -> Result<Request, ValidationError> {
+    if bytes.is_empty() || bytes.len() > MAX_REQUEST_BYTES {
+        return Err(ValidationError("control request frame outside bounds"));
+    }
+    serde_json::from_slice(bytes).map_err(|_| ValidationError("invalid closed control request"))
+}
+pub fn decode_response(bytes: &[u8]) -> Result<Response, ValidationError> {
+    if bytes.is_empty() || bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(ValidationError("control response frame outside bounds"));
+    }
+    serde_json::from_slice(bytes).map_err(|_| ValidationError("invalid closed control response"))
+}
+fn positive(value: DecimalU64) -> Result<(), ValidationError> {
+    if value.get() == 0 {
+        Err(ValidationError("revision or Turn ID must be positive"))
+    } else {
+        Ok(())
+    }
+}
+fn positive_optional(value: Option<DecimalU64>) -> Result<(), ValidationError> {
+    value.map(positive).transpose().map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_contract_preserves_counters_and_rejects_ambiguous_frames() {
+        let agent = AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap();
+        let request = Request::new(
+            RequestId::new("transport-1").unwrap(),
+            Call::AgentsSend(SendTextRequest {
+                agent_ref: agent.clone(),
+                text: "hello\nworld".into(),
+                expected_revision: Some(DecimalU64::new(u64::MAX)),
+            }),
+            Some(OperationKey::new("retained-intent").unwrap()),
+        )
+        .unwrap();
+        let encoded = serde_json::to_vec(&request).unwrap();
+        assert_eq!(decode_request(&encoded).unwrap(), request);
+        assert!(String::from_utf8(encoded)
+            .unwrap()
+            .contains("\"18446744073709551615\""));
+        let response = Response::success(
+            request.id.clone(),
+            ResultValue::AgentsSend(InputSubmission {
+                request_id: "ho_original".into(),
+                state: QueueState::Pending,
+                revision: DecimalU64::new(u64::MAX),
+                turn_id: None,
+            }),
+        );
+        let bytes = serde_json::to_vec(&response).unwrap();
+        let decoded = decode_response(&bytes).unwrap();
+        decoded.validate_for(&request).unwrap();
+        assert_eq!(decoded, response);
+        let wrong = Response::success(
+            request.id.clone(),
+            ResultValue::SystemDescribe(SystemDescription::baseline(agent)),
+        );
+        assert!(wrong.validate_for(&request).is_err());
+        let target = AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap();
+        let get = Request::new(
+            RequestId::new("get").unwrap(),
+            Call::AgentsGet(GetAgentRequest { agent_ref: target }),
+            None,
+        )
+        .unwrap();
+        let wrong_agent = Response::success(
+            get.id.clone(),
+            ResultValue::AgentsGet(AgentView {
+                agent_ref: AgentRef::new("/d:local/i:alice/p:repo/a:other").unwrap(),
+                title: "Other".into(),
+                revision: DecimalU64::new(1),
+                lifecycle: AgentLifecycle::Open,
+                admission: AgentAdmission::Open,
+                active_turn: None,
+                permissions: AgentPermissions::default(),
+            }),
+        );
+        assert!(wrong_agent.validate_for(&get).is_err());
+        let cancel = Request::new(
+            RequestId::new("cancel").unwrap(),
+            Call::JobsCancel(CancelTurnRequest {
+                execution_ref: TurnRef::new("/d:local/i:alice/p:repo/a:root/t:7").unwrap(),
+                expected_revision: None,
+            }),
+            Some(OperationKey::new("cancel-7").unwrap()),
+        )
+        .unwrap();
+        let wrong_turn = Response::success(
+            cancel.id.clone(),
+            ResultValue::JobsCancel(CancelReceipt {
+                request_id: "ho_cancel".into(),
+                turn_id: DecimalU64::new(8),
+                state: ControlState::Applied,
+            }),
+        );
+        assert!(wrong_turn.validate_for(&cancel).is_err());
+        let mut future =
+            SystemDescription::baseline(AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap());
+        future.capabilities.methods.push("harnesses.prepare".into());
+        let advertised = Response::success(
+            RequestId::new("describe").unwrap(),
+            ResultValue::SystemDescribe(future.clone()),
+        );
+        let decoded = decode_response(&serde_json::to_vec(&advertised).unwrap()).unwrap();
+        let Outcome::Result(ResultValue::SystemDescribe(description)) = decoded.outcome else {
+            panic!("discovery result changed");
+        };
+        assert_eq!(description, future);
+        assert!(description.capabilities.supports(Method::AgentsSend));
+        assert!(description
+            .capabilities
+            .methods
+            .iter()
+            .any(|name| name == "harnesses.prepare"));
+        assert!(
+            decode_request(br#"{"v":2,"id":"r","method":"harnesses.prepare","params":{}}"#)
+                .is_err()
+        );
+
+        // Decode raw bytes: neither duplicate members nor unsupported authority
+        // fields may be normalized away through a generic JSON Value.
+        let prefix = r#"{"v":2,"id":"transport-1","operation_key":"retained-intent","method":"agents.send","params":"#;
+        let target = r#""agent_ref":"/d:local/i:alice/p:repo/a:root""#;
+        for params in [
+            format!("{{{target},\"text\":\"first\",\"text\":\"second\"}}"),
+            format!("{{{target},\"text\":\"hello\",\"actor\":\"owner\"}}"),
+            format!("{{{target},\"text\":\"hello\",\"expected_revision\":9007199254740993}}"),
+            format!("{{{target},\"text\":\"hello\",\"expected_revision\":\"01\"}}"),
+        ] {
+            assert!(decode_request(format!("{prefix}{params}}}").as_bytes()).is_err());
+        }
+        let no_deadline =
+            r#"{"v":2,"id":"r","method":"system.describe","params":{},"timeout_ms":100}"#;
+        assert!(decode_request(no_deadline.as_bytes()).is_err());
+        assert!(TurnRef::new("/d:local/i:alice/p:repo/a:root/t:01").is_err());
+        assert!(AgentRef::new(".").is_err());
+
+        let result = r#"{"method":"agents.send","value":{"request_id":"ho_original","state":"pending","revision":"1"}}"#;
+        let error = r#"{"code":"conflict","message":"inspect","effect_state":"unknown"}"#;
+        for raw in [
+            format!("{{\"v\":2,\"id\":\"a\",\"id\":\"b\",\"result\":{result}}}"),
+            format!("{{\"v\":2,\"id\":\"a\",\"result\":{result},\"result\":{result}}}"),
+            format!("{{\"v\":2,\"id\":\"a\",\"result\":{result},\"error\":{error}}}"),
+            format!("{{\"v\":2,\"id\":\"a\",\"result\":{result},\"error\":null}}"),
+            r#"{"v":2,"id":"a","result":{"method":"agents.send","value":{"request_id":"ho_original","state":"pending","revision":"1","revision":"2"}}}"#.into(),
+        ] {
+            assert!(decode_response(raw.as_bytes()).is_err(), "accepted ambiguous response");
+        }
+        assert_eq!(
+            serde_json::from_str::<DecimalU64>("\"18446744073709551615\"")
+                .unwrap()
+                .get(),
+            u64::MAX
+        );
+        assert!(serde_json::from_str::<DecimalU64>("\"18446744073709551616\"").is_err());
+    }
+}

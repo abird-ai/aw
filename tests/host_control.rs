@@ -1,0 +1,330 @@
+//! Typed stdio reaches the original Store, queue and active Turn controller.
+#![cfg(all(feature = "durable", unix))]
+
+use aw::{actor_owner, agent_jobs, headless};
+use aw_agent_core::{
+    provider::{CompletionFuture, DeltaSink, Provider},
+    Agent, AgentEvent, AgentOptions, CancellationToken, Error, Message, PrincipalId, Result, Turn,
+};
+use aw_control::{
+    AgentRef, Call, CancelTurnRequest, ControlState, DescribeRequest, EffectState, ErrorCode,
+    GetAgentRequest, OperationKey, Outcome, Request, RequestId, Response, ResultValue,
+    SendTextRequest, TurnRef,
+};
+use aw_host::{CallContext, Control, Service};
+use aw_store::{QueueState, SessionBinding, SessionStore};
+use aw_store_api::SessionBackend as _;
+use std::{
+    io::{self, Cursor, Write},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Notify;
+
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The greeting reaches the client, but the first control reply is lost.
+#[derive(Default)]
+struct LostReply {
+    hello_complete: bool,
+    reply_attempted: bool,
+}
+impl Write for LostReply {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.hello_complete {
+            self.reply_attempted = true;
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "fixture reply lost",
+            ));
+        }
+        self.hello_complete = bytes.contains(&b'\n');
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct WaitingProvider(Arc<Notify>);
+impl Provider for WaitingProvider {
+    fn stream<'a>(
+        &'a self,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a mut DeltaSink<'_>,
+    ) -> CompletionFuture<'a> {
+        Box::pin(async move {
+            self.0.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+struct Driver(Arc<Control<agent_jobs::Router>>);
+impl headless::Driver for Driver {
+    fn prompt(
+        &mut self,
+        _: String,
+        _: CancellationToken,
+        _: &mut (dyn FnMut(&AgentEvent) -> Result<()> + Send),
+    ) -> Result<Turn> {
+        Err(Error::Denied("fixture exposes typed control only"))
+    }
+    fn state(&self) -> headless::State {
+        headless::State {
+            profile: "fixture".into(),
+            model: None,
+            session: None,
+            next_turn: 1,
+            turn_count: 0,
+            needs_reconciliation: false,
+            tool_names: vec![],
+        }
+    }
+    fn turns(&self) -> &[Turn] {
+        &[]
+    }
+    fn control_port(&self) -> Option<Arc<dyn headless::ControlPort>> {
+        Some(self.0.clone())
+    }
+}
+
+fn request(id: &str, call: Call, key: Option<&str>) -> Request {
+    Request::new(
+        RequestId::new(id).unwrap(),
+        call,
+        key.map(|value| OperationKey::new(value).unwrap()),
+    )
+    .unwrap()
+}
+
+fn serve(driver: &mut Driver, requests: &[Request]) -> Vec<Response> {
+    let mut input = Vec::new();
+    for request in requests {
+        serde_json::to_writer(&mut input, request).unwrap();
+        input.push(b'\n');
+    }
+    let mut output = Vec::new();
+    headless::serve_stdio(driver, Cursor::new(input), &mut output, false).unwrap();
+    let mut lines = output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty());
+    let hello: serde_json::Value = serde_json::from_slice(lines.next().unwrap()).unwrap();
+    assert_eq!(hello["v"], 1);
+    assert_eq!(hello["data"]["capabilities"]["control_v2"], true);
+    lines
+        .map(|line| aw_control::decode_response(line).unwrap())
+        .collect()
+}
+
+fn result(response: &Response) -> &ResultValue {
+    match &response.outcome {
+        Outcome::Result(value) => value,
+        Outcome::Error(error) => panic!("unexpected control error: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn() {
+    let temp = Temp(std::env::temp_dir().join(format!(
+        "aw-host-control-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    aw_platform::ensure_private_dir(&temp.0).unwrap();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let caller = PrincipalId::new("local").unwrap();
+    let (session, branch) = store
+        .create(
+            &caller,
+            "typed control",
+            SessionBinding {
+                working_directory: temp.0.clone(),
+                tool_root: temp.0.clone(),
+                system_prompt: "system".into(),
+                profile_hint: "fixture".into(),
+                model_hint: "model".into(),
+                destination_fingerprint: "0".repeat(64),
+            },
+        )
+        .unwrap();
+    let binding = store
+        .agent_binding(&caller, &session.id, &branch.id)
+        .unwrap();
+    let project = format!(
+        "/d:{}/i:{}/p:{}",
+        binding.domain_handle, binding.identity_handle, binding.project_handle
+    );
+    let canonical = format!("{project}/a:{}", binding.agent_handle);
+    let agent_ref = AgentRef::new(canonical.clone()).unwrap();
+    let entered = Arc::new(Notify::new());
+    let mut agent = Agent::builder(
+        Arc::new(WaitingProvider(entered.clone())),
+        AgentOptions::new("fixture", "model"),
+    )
+    .build()
+    .unwrap();
+    let (view, journal) = store.activate(&caller, &session.id, &branch.id).unwrap();
+    agent
+        .load_history(view.history, Some(Arc::new(journal)))
+        .unwrap();
+    agent
+        .bind_execution_owner(store.agent_execution_binding(&caller, &canonical).unwrap())
+        .unwrap();
+    let owner =
+        actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
+            .unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), caller.clone(), 8).unwrap());
+    router
+        .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
+        .unwrap();
+    let service = Service::from_store(store.clone());
+    let context = CallContext::from_trusted_host(&caller, &canonical, &project).unwrap();
+    let native = service.agents().get(&context, &canonical).unwrap();
+    let control = Arc::new(
+        Control::new(
+            Service::from_store(store.clone()),
+            caller.clone(),
+            canonical.clone(),
+            project.clone(),
+            router.clone(),
+        )
+        .unwrap(),
+    );
+    let mut driver = Driver(control.clone());
+    let send = SendTextRequest {
+        agent_ref: agent_ref.clone(),
+        text: "one original queue entry".into(),
+        expected_revision: Some(native.rev.into()),
+    };
+    let first = [
+        request("describe", Call::SystemDescribe(DescribeRequest {}), None),
+        request(
+            "get",
+            Call::AgentsGet(GetAgentRequest {
+                agent_ref: agent_ref.clone(),
+            }),
+            None,
+        ),
+    ];
+    let replies = serve(&mut driver, &first);
+    assert_eq!(replies.len(), first.len());
+    for (reply, request) in replies.iter().zip(&first) {
+        reply.validate_for(request).unwrap();
+    }
+    let ResultValue::SystemDescribe(description) = result(&replies[0]) else {
+        panic!()
+    };
+    assert_eq!(description.origin_agent_ref, agent_ref);
+    let ResultValue::AgentsGet(snapshot) = result(&replies[1]) else {
+        panic!()
+    };
+    assert_eq!(snapshot.revision.get(), native.rev);
+    assert_eq!(snapshot.title, native.title);
+    assert!(owner.queue_list().unwrap().is_empty());
+
+    // The actual adapter fails to write its reply after the original owner has
+    // durably accepted the send. No successful wire receipt reaches this client.
+    let first_send = request(
+        "transport-1",
+        Call::AgentsSend(send.clone()),
+        Some("durable-send"),
+    );
+    let mut input = serde_json::to_vec(&first_send).unwrap();
+    input.push(b'\n');
+    let mut lost_reply = LostReply::default();
+    let failed = headless::serve_stdio(&mut driver, Cursor::new(input), &mut lost_reply, false);
+    assert!(matches!(failed, Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe));
+    assert!(lost_reply.hello_complete && lost_reply.reply_attempted);
+    let queued = owner.queue_list().unwrap();
+    assert_eq!(queued.len(), 1);
+    let accepted = aw_store::ActorQueueView::from(&queued[0]);
+    assert_eq!(accepted.state, QueueState::Pending);
+    assert_eq!(accepted.turn_id, None);
+
+    // Reconnect changes the transport ID, never the durable operation key.
+    // The root queue is driven by its original owner, not a transport executor.
+    owner.admit_next_queued(&agent).unwrap().unwrap();
+    let running_owner = owner.clone();
+    let running = tokio::spawn(async move {
+        running_owner
+            .run_once_with_cancel(&mut agent, CancellationToken::new(), |_| Ok(()))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    let second = [
+        request(
+            "transport-2",
+            Call::AgentsSend(send.clone()),
+            Some("durable-send"),
+        ),
+        // A connection duplicate must not reach a fresh durable mutation.
+        request(
+            "transport-2",
+            Call::AgentsSend(send.clone()),
+            Some("never-dispatched"),
+        ),
+        request(
+            "cancel",
+            Call::JobsCancel(CancelTurnRequest {
+                execution_ref: TurnRef::new(format!("{canonical}/t:1")).unwrap(),
+                expected_revision: None,
+            }),
+            Some("durable-cancel"),
+        ),
+    ];
+    let replies = serve(&mut driver, &second);
+    let ResultValue::AgentsSend(replayed) = result(&replies[0]) else {
+        panic!()
+    };
+    assert_eq!(replayed.request_id, accepted.request_id);
+    assert_eq!(replayed.turn_id.unwrap().get(), 1);
+    let Outcome::Error(duplicate) = &replies[1].outcome else {
+        panic!()
+    };
+    assert_eq!(duplicate.code, ErrorCode::InvalidArgument);
+    assert_eq!(duplicate.effect_state, EffectState::NotStarted);
+    let ResultValue::JobsCancel(cancelled) = result(&replies[2]) else {
+        panic!()
+    };
+    assert_eq!(cancelled.state, ControlState::Applied);
+    assert_eq!(cancelled.turn_id.get(), 1);
+    let turn = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.outcome, aw_agent_core::Outcome::Cancelled);
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(
+        owner.queue_fact(&accepted.request_id).unwrap().state,
+        QueueState::Settled
+    );
+    assert_eq!(owner.controls().unwrap().len(), 1);
+
+    // A changed request under the same durable key stays uncertain to the
+    // remote caller; it cannot silently create another original queue entry.
+    let mut changed = send;
+    changed.text = "different payload".into();
+    let conflict = control.dispatch(request(
+        "changed",
+        Call::AgentsSend(changed),
+        Some("durable-send"),
+    ));
+    let Outcome::Error(error) = conflict.outcome else {
+        panic!()
+    };
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.effect_state, EffectState::Unknown);
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
+}

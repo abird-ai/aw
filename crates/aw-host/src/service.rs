@@ -3,13 +3,14 @@
 //! This facade shares a `SessionStore`; it does not create another Agent,
 //! lifecycle owner, runtime or mutation ledger. Direct send and cancel use
 //! operation identity in the original Queue and Control custody. Other methods
-//! retain their existing native mutation semantics; this module does not
-//! introduce an attached control-protocol transport.
+//! retain their existing native mutation semantics. `Control` projects the same
+//! APIs into the bounded v2 contract without owning an attached transport.
 
 use aw_agent_core::{Error, PrincipalId, Result};
 use aw_store::SessionStore;
 use aw_tools::execution_ref::ExecutionRef;
 
+pub mod control;
 pub mod execution;
 pub mod inputs;
 pub mod lifecycle;
@@ -21,6 +22,7 @@ pub use aw_store::{
     AgentInputSendControl, AgentLifecycle, AgentPermissions, AgentSandboxSelection, AgentSnapshot,
     PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget, SessionBinding,
 };
+pub use control::Control;
 pub use execution::{AgentExecutionOwner, Jobs};
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
 pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig};

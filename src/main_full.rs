@@ -3760,6 +3760,7 @@ struct Host {
     checkpoint_delete_enabled: bool,
     agent_vault_port: Option<std::sync::Arc<StdioVaultPort>>,
     agent_inputs_owner: Option<std::sync::Arc<aw::agent_lifecycle::HostAgentInputs>>,
+    control_port: Option<Arc<aw_host::Control<aw::agent_jobs::Router>>>,
     sandbox_owner: Option<std::sync::Arc<StdioSandboxPort>>,
     #[cfg(feature = "workspace")]
     sandbox_source_approval: Option<sandbox_source_rpc::ApprovalFile>,
@@ -5401,6 +5402,7 @@ impl Host {
         self.agent_create_owner = None;
         self.agent_state_port = None;
         self.agent_inputs_owner = None;
+        self.control_port = None;
         self.sandbox_owner = None;
         self.persistent = None;
         #[cfg(feature = "jsonl")]
@@ -5498,6 +5500,7 @@ impl Host {
             checkpoint_delete_enabled: false,
             agent_vault_port: None,
             agent_inputs_owner: None,
+            control_port: None,
             sandbox_owner: None,
             #[cfg(feature = "workspace")]
             sandbox_source_approval: None,
@@ -5960,6 +5963,7 @@ impl Host {
             self.agent_create_owner = None;
             self.agent_state_port = None;
             self.agent_inputs_owner = None;
+            self.control_port = None;
             self.sandbox_owner = None;
             if let Some(service) = stable_agent_service.as_ref() {
                 service.bind_agent_jobs_router(router.clone())?;
@@ -6039,6 +6043,13 @@ impl Host {
                     .ok_or(Error::Storage(
                         "canonical Agent ref is missing its Agent segment",
                     ))?;
+                self.control_port = Some(Arc::new(aw_host::Control::new(
+                    aw_host::Service::from_store(persistent.store.clone()),
+                    persistent.actor.clone(),
+                    canonical.clone(),
+                    current_project_ref.clone(),
+                    router.clone(),
+                )?));
                 self.agent_state_port = Some(Arc::new(StdioAgentStatePort {
                     store: persistent.store.clone(),
                     caller: persistent.actor.clone(),
@@ -6110,6 +6121,7 @@ impl Host {
             self.agent_create_owner = None;
             self.agent_state_port = None;
             self.agent_inputs_owner = None;
+            self.control_port = None;
             self.sandbox_owner = None;
             self.tools.agent_jobs.clear()?;
             self.tools.events.clear()?;
@@ -7109,6 +7121,11 @@ async fn interrupt() {
     }
 }
 impl aw::headless::Driver for Host {
+    fn control_port(&self) -> Option<Arc<dyn aw::headless::ControlPort>> {
+        self.control_port
+            .as_ref()
+            .map(|port| port.clone() as Arc<dyn aw::headless::ControlPort>)
+    }
     fn actor_available(&self) -> bool {
         self.actor_owner.is_some()
     }
