@@ -1093,7 +1093,7 @@ fn receipt_row(
 mod tests {
     use super::*;
     use crate::SessionBinding;
-    use aw_agent_core::EventHandlerRegistry;
+    use aw_agent_core::{ExtensionRegistry, View, ViewFailure};
     use aw_store_api::SessionBackend as _;
     use std::path::PathBuf;
 
@@ -1110,6 +1110,30 @@ mod tests {
 
     #[test]
     fn handler_receipt_replays_until_ack_and_suspend_preserves_backlog() {
+        #[derive(Serialize, Deserialize)]
+        struct Ready {
+            n: u64,
+        }
+        #[derive(Default)]
+        struct Indexer(std::sync::Mutex<Vec<u64>>);
+        impl Indexer {
+            fn apply(&self, event: Ready) {
+                self.0.lock().unwrap().push(event.n);
+            }
+        }
+        struct Indexed;
+        impl View for Indexed {
+            type Resource = Vec<u64>;
+            type Query = ();
+            type Output = Vec<u64>;
+            fn read(
+                &self,
+                resource: &Vec<u64>,
+                (): (),
+            ) -> std::result::Result<Vec<u64>, ViewFailure> {
+                Ok(resource.clone())
+            }
+        }
         let store = SessionStore::in_memory().unwrap();
         let actor = PrincipalId::new("internal:fixture:event-handler").unwrap();
         let (session, branch) = store.create(&actor, "handler source", binding()).unwrap();
@@ -1123,25 +1147,34 @@ mod tests {
             binding.project_handle,
             binding.agent_handle
         );
-        let subject =
-            aw_tools::event_subject::EventSubject::from_resource_ref(&agent_ref, "#ready").unwrap();
-
-        let registry = EventHandlerRegistry::new();
-        let key = registry
-            .register("fixture", "indexer", subject.as_str(), 1, ())
+        let registry = ExtensionRegistry::new();
+        let (event, key, view, subject) = registry
+            .register("fixture", Some(0), |registration| {
+                let event = registration.event_type::<Ready>("ready", 1)?;
+                let subject = aw_tools::event_subject::EventSubject::from_resource_ref(
+                    &agent_ref,
+                    event.event(),
+                )
+                .unwrap();
+                let key = registration.event_handler(
+                    "indexer",
+                    subject.as_str(),
+                    1,
+                    Indexer::default(),
+                )?;
+                let view = registration.wire_view("indexed", 1, Indexed)?;
+                Ok((event, key, view, subject))
+            })
             .unwrap();
-        let reader = registry.reader().unwrap();
+        let event_reader = registry.event_types().reader().unwrap();
+        let reader = registry.event_handlers().reader().unwrap();
+        let view_reader = registry.views().reader().unwrap();
         let definition = reader.descriptor(&key).unwrap();
         let authority =
             EventHandlerAuthority::new(actor.clone(), "svc:fixture:indexer", 1).unwrap();
 
         store
-            .events_publish(
-                &actor,
-                &agent_ref,
-                "#ready",
-                Some(&serde_json::json!({"n":1})),
-            )
+            .events_publish_typed(&event_reader, &event, &actor, &agent_ref, &Ready { n: 1 })
             .unwrap();
 
         let active = store
@@ -1167,6 +1200,18 @@ mod tests {
         };
         assert_eq!(replay.receipt, first.receipt);
         assert_eq!(replay.event.id, first.event.id);
+        // Delivery/replay remains with the original Store. The native handler
+        // runs once under the host's existing receipt/ACK discipline.
+        let indexer = reader.get(&key).unwrap();
+        indexer.apply(
+            event_reader
+                .decode(
+                    &event,
+                    first.event.schema.as_ref(),
+                    first.event.data.as_ref(),
+                )
+                .unwrap(),
+        );
 
         let ack = store
             .events_handler_ack(&definition, &authority, &first.receipt)
@@ -1182,12 +1227,7 @@ mod tests {
         );
 
         store
-            .events_publish(
-                &actor,
-                &agent_ref,
-                "#ready",
-                Some(&serde_json::json!({"n":2})),
-            )
+            .events_publish_typed(&event_reader, &event, &actor, &agent_ref, &Ready { n: 2 })
             .unwrap();
         let second = match store.events_handler_poll(&definition, &authority).unwrap() {
             EventHandlerPoll::Delivery(delivery) => delivery,
@@ -1218,6 +1258,30 @@ mod tests {
         assert_eq!(
             replay_after_resume.event.data,
             Some(serde_json::json!({"n":2}))
+        );
+        indexer.apply(
+            event_reader
+                .decode(
+                    &event,
+                    replay_after_resume.event.schema.as_ref(),
+                    replay_after_resume.event.data.as_ref(),
+                )
+                .unwrap(),
+        );
+        let projection = indexer.0.lock().unwrap().clone();
+        assert_eq!(
+            view_reader
+                .get(&view)
+                .unwrap()
+                .read(&projection, ())
+                .unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            view_reader.read_wire("fixture.indexed", &projection, serde_json::Value::Null, 64),
+            aw_agent_core::ViewOutcome::Ok {
+                value: serde_json::json!([1, 2])
+            },
         );
         store
             .events_handler_ack(&definition, &authority, &second.receipt)

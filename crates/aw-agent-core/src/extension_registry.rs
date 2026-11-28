@@ -1,0 +1,447 @@
+//! Atomic native definition composition over the original typed leaf owners.
+//!
+//! Registration publishes definitions, never grants or runtime activation. This
+//! first root composes EventTypes, EventHandlers and Views; source, sandbox and
+//! vault maintenance retain their separate original owners.
+
+use crate::{
+    event_handler::{self, EventHandlerSnapshot},
+    event_type::{self, EventTypeSnapshot},
+    publication,
+    registry::{self, StagedRegistry},
+    view::{self, ViewSnapshot},
+    Error, EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistry, EventKey, EventPayload,
+    EventTypeDescriptor, EventTypeRegistry, Result, View, ViewHandle, ViewRegistry,
+};
+use serde::{de::DeserializeOwned, Serialize};
+use std::sync::{Arc, Weak};
+
+#[derive(Clone, Default)]
+pub(crate) struct DefinitionSnapshot {
+    pub(crate) event_types: EventTypeSnapshot,
+    pub(crate) event_handlers: EventHandlerSnapshot,
+    pub(crate) views: ViewSnapshot,
+}
+
+fn validate_snapshot(snapshot: &DefinitionSnapshot) -> Result<()> {
+    event_type::validate_snapshot(&snapshot.event_types)?;
+    event_handler::validate_snapshot(&snapshot.event_handlers)?;
+    view::validate_snapshot(&snapshot.views)
+}
+
+/// One publication root for existing typed native definition registries.
+///
+/// Root generations fence complete publication. Each leaf retains its own
+/// revision, and unrelated publication does not invalidate exact typed handles.
+/// Root transactions are additive; View withdrawal retains its conservative
+/// exclusive-owner requirement, including all root facades and snapshots.
+#[derive(Clone)]
+pub struct ExtensionRegistry {
+    owner: Arc<StagedRegistry<DefinitionSnapshot>>,
+    identity: Arc<()>,
+}
+
+impl Default for ExtensionRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExtensionRegistry {
+    pub fn new() -> Self {
+        Self {
+            owner: Arc::new(StagedRegistry::new(DefinitionSnapshot::default())),
+            identity: Arc::new(()),
+        }
+    }
+
+    pub fn revision(&self) -> Result<u64> {
+        Ok(self.owner.current()?.generation)
+    }
+
+    pub fn event_types(&self) -> EventTypeRegistry {
+        EventTypeRegistry::from_owner(self.owner.clone())
+    }
+
+    pub fn event_handlers(&self) -> EventHandlerRegistry {
+        EventHandlerRegistry::from_owner(self.owner.clone())
+    }
+
+    pub fn views(&self) -> ViewRegistry {
+        ViewRegistry::from_owner(self.owner.clone(), self.identity.clone())
+    }
+
+    /// Stage one namespace's contributions, validate all leaves, then publish once.
+    ///
+    /// Any rejected contribution aborts the whole transaction, even when the
+    /// callback catches its error. Empty registrations are rejected. Results
+    /// become usable only after publication; retained tentative handles from an
+    /// aborted stage cannot alias a later registration with the same name.
+    pub fn register<R>(
+        &self,
+        extension: &str,
+        expected_revision: Option<u64>,
+        register: impl FnOnce(&mut ExtensionRegistration<'_>) -> Result<R>,
+    ) -> Result<R> {
+        registry::validate_extension_id(extension)?;
+        let stage = self.owner.stage(
+            expected_revision,
+            |current, _| {
+                let mut next = current.clone();
+                let mut registration = ExtensionRegistration {
+                    extension,
+                    snapshot: &mut next,
+                    identity: &self.identity,
+                    changed: false,
+                    failed: false,
+                };
+                let result = register(&mut registration)?;
+                if registration.failed {
+                    return Err(Error::Conflict(
+                        "extension registration contains a rejected contribution",
+                    ));
+                }
+                if !registration.changed {
+                    return Err(Error::Config(
+                        "extension registration requires a contribution".into(),
+                    ));
+                }
+                Ok((next, result))
+            },
+            validate_snapshot,
+        )?;
+        self.owner.publish(stage).map(|(_, result)| result)
+    }
+
+    /// Own one coherent version for all typed lookups in a composition.
+    /// This pins definitions only; current execution/disclosure owners still
+    /// authorize their use. The snapshot remains usable after registry owners
+    /// drop; it does not report current availability or native runtime readiness.
+    pub fn snapshot(&self) -> Result<ExtensionRegistrySnapshot> {
+        Ok(ExtensionRegistrySnapshot {
+            version: self.owner.current()?,
+            identity: self.identity.clone(),
+            _owner: Arc::downgrade(&self.owner),
+        })
+    }
+}
+
+/// Namespace-scoped staging access. No contribution is published by these methods.
+pub struct ExtensionRegistration<'a> {
+    extension: &'a str,
+    snapshot: &'a mut DefinitionSnapshot,
+    identity: &'a Arc<()>,
+    changed: bool,
+    failed: bool,
+}
+
+impl ExtensionRegistration<'_> {
+    fn contribution<T>(&mut self, result: Result<T>) -> Result<T> {
+        self.changed |= result.is_ok();
+        self.failed |= result.is_err();
+        result
+    }
+
+    pub fn event_type<T: EventPayload>(
+        &mut self,
+        id: &str,
+        schema_version: u32,
+    ) -> Result<EventKey<T>> {
+        let result = event_type::register_in(
+            &mut self.snapshot.event_types,
+            self.extension,
+            id,
+            schema_version,
+        );
+        self.contribution(result)
+    }
+
+    pub fn event_handler<H: Send + Sync + 'static>(
+        &mut self,
+        id: &str,
+        pattern: &str,
+        schema_version: u32,
+        handler: H,
+    ) -> Result<EventHandlerKey<H>> {
+        let result = event_handler::register_in(
+            &mut self.snapshot.event_handlers,
+            self.extension,
+            id,
+            pattern,
+            schema_version,
+            handler,
+        );
+        self.contribution(result)
+    }
+
+    pub fn view<V: View>(
+        &mut self,
+        id: &str,
+        schema_version: u32,
+        view: V,
+    ) -> Result<ViewHandle<V>> {
+        let result = view::register_native_in(
+            &mut self.snapshot.views,
+            self.extension,
+            id,
+            schema_version,
+            view,
+            self.identity,
+        );
+        self.contribution(result)
+    }
+
+    pub fn wire_view<V: View>(
+        &mut self,
+        id: &str,
+        schema_version: u32,
+        view: V,
+    ) -> Result<ViewHandle<V>>
+    where
+        V::Query: DeserializeOwned,
+        V::Output: Serialize,
+    {
+        let result = view::register_wire_in(
+            &mut self.snapshot.views,
+            self.extension,
+            id,
+            schema_version,
+            view,
+            self.identity,
+        );
+        self.contribution(result)
+    }
+}
+
+/// An owned, coherent definition version with exact typed native lookups.
+/// Existing snapshots retain their definitions across later root publication.
+/// Unlike a live leaf reader, an owned snapshot also retains exact definitions
+/// after the publisher drops. This custody grants no execution or disclosure
+/// authority; their original owners must still authorize each use.
+#[derive(Clone)]
+pub struct ExtensionRegistrySnapshot {
+    version: Arc<publication::Version<DefinitionSnapshot>>,
+    identity: Arc<()>,
+    // An owned snapshot can resolve a View later, so it must participate in
+    // the original conservative View withdrawal fence just like a leaf reader.
+    _owner: Weak<StagedRegistry<DefinitionSnapshot>>,
+}
+
+impl ExtensionRegistrySnapshot {
+    pub fn revision(&self) -> u64 {
+        self.version.generation
+    }
+
+    pub fn event_type<T: EventPayload>(&self, key: &EventKey<T>) -> Result<EventTypeDescriptor> {
+        event_type::revalidate_snapshot(&self.version.value.event_types, key)
+    }
+
+    pub fn event_handler<H: Send + Sync + 'static>(
+        &self,
+        key: &EventHandlerKey<H>,
+    ) -> Result<Arc<H>> {
+        event_handler::get_in(&self.version.value.event_handlers, key)
+    }
+
+    pub fn event_handler_descriptor<H: Send + Sync + 'static>(
+        &self,
+        key: &EventHandlerKey<H>,
+    ) -> Result<EventHandlerDescriptor> {
+        event_handler::descriptor_in(&self.version.value.event_handlers, key)
+    }
+
+    pub fn view<V: View>(&self, handle: &ViewHandle<V>) -> Result<Arc<V>> {
+        view::get_in(&self.version.value.views, &self.identity, handle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Score(u64);
+    impl View for Score {
+        type Resource = u64;
+        type Query = u64;
+        type Output = u64;
+
+        fn read(&self, resource: &u64, query: u64) -> std::result::Result<u64, crate::ViewFailure> {
+            Ok(resource + query + self.0)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Handler(u64);
+
+    #[test]
+    fn composition_publishes_typed_definitions_once_and_preserves_exact_custody() {
+        let root = ExtensionRegistry::new();
+        let (event, handler, view) = root
+            .register("fixture", Some(0), |registration| {
+                Ok((
+                    registration.event_type::<u64>("accepted", 1)?,
+                    registration.event_handler("handler", "#fixture_accepted", 1, Handler(3))?,
+                    registration.view("score", 1, Score(5))?,
+                ))
+            })
+            .unwrap();
+        let snapshot = root.snapshot().unwrap();
+        assert_eq!(snapshot.revision(), 1);
+        assert_eq!(
+            snapshot.event_type(&event).unwrap().event,
+            "#fixture_accepted"
+        );
+        assert_eq!(snapshot.event_handler(&handler).unwrap().0, 3);
+        assert_eq!(snapshot.view(&view).unwrap().read(&7, 2).unwrap(), 14);
+        assert_eq!(root.event_types().revision().unwrap(), 1);
+        assert_eq!(root.event_handlers().revision().unwrap(), 1);
+        assert_eq!(root.views().revision().unwrap(), 1);
+
+        let later = root
+            .views()
+            .register("other", "score", 1, Score(9), Some(1))
+            .unwrap();
+        assert_eq!(root.revision().unwrap(), 2);
+        assert_eq!(root.views().revision().unwrap(), 2);
+        assert_eq!(root.event_types().revision().unwrap(), 1);
+        assert_eq!(root.event_handlers().revision().unwrap(), 1);
+        assert!(snapshot.view(&later).is_err());
+        assert_eq!(snapshot.view(&view).unwrap().read(&7, 2).unwrap(), 14);
+        root.event_types().revalidate(&event).unwrap();
+        root.event_handlers()
+            .reader()
+            .unwrap()
+            .get(&handler)
+            .unwrap();
+
+        // Swallowing a rejected contribution cannot publish the preceding
+        // contributions. Its tentative handle cannot alias a later retry.
+        let mut abandoned = None;
+        assert!(root
+            .register("retry", Some(2), |registration| {
+                abandoned = Some((
+                    registration.event_type::<u64>("accepted", 1)?,
+                    registration.event_handler("handler", "#retry_accepted", 1, Handler(4))?,
+                    registration.view("score", 1, Score(6))?,
+                ));
+                let _ = registration.view("invalid space", 1, Score(0));
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(root.revision().unwrap(), 2);
+        assert_eq!(root.event_types().revision().unwrap(), 1);
+        assert_eq!(root.event_handlers().revision().unwrap(), 1);
+        assert_eq!(root.views().revision().unwrap(), 2);
+        let (accepted_event, accepted_handler, accepted_view) = root
+            .register("retry", Some(2), |registration| {
+                Ok((
+                    registration.event_type::<u64>("accepted", 1)?,
+                    registration.event_handler("handler", "#retry_accepted", 1, Handler(4))?,
+                    registration.view("score", 1, Score(6))?,
+                ))
+            })
+            .unwrap();
+        let (abandoned_event, abandoned_handler, abandoned_view) = abandoned.unwrap();
+        assert_eq!(
+            abandoned_event.registration_revision(),
+            accepted_event.registration_revision()
+        );
+        assert_eq!(
+            abandoned_handler.descriptor(),
+            accepted_handler.descriptor()
+        );
+        assert_eq!(abandoned_view.descriptor(), accepted_view.descriptor());
+        assert_ne!(abandoned_event, accepted_event);
+        assert!(root
+            .snapshot()
+            .unwrap()
+            .event_type(&abandoned_event)
+            .is_err());
+        assert!(root
+            .snapshot()
+            .unwrap()
+            .event_handler(&abandoned_handler)
+            .is_err());
+        assert!(root.snapshot().unwrap().view(&abandoned_view).is_err());
+        root.snapshot()
+            .unwrap()
+            .event_type(&accepted_event)
+            .unwrap();
+        assert_eq!(
+            root.snapshot()
+                .unwrap()
+                .event_handler(&accepted_handler)
+                .unwrap()
+                .0,
+            4
+        );
+        assert_eq!(
+            root.snapshot()
+                .unwrap()
+                .view(&accepted_view)
+                .unwrap()
+                .read(&7, 2)
+                .unwrap(),
+            15
+        );
+
+        let mut called = false;
+        assert!(root
+            .register("stale", Some(2), |_| {
+                called = true;
+                Ok(())
+            })
+            .is_err());
+        assert!(!called);
+
+        // An independent leaf mutation while the successor is being built
+        // wins its own publication; final root CAS refuses the stale successor.
+        let concurrent = root.clone();
+        let before = root.revision().unwrap();
+        assert!(root
+            .register("racing", Some(before), |registration| {
+                registration.event_type::<u64>("candidate", 1)?;
+                concurrent.event_handlers().register(
+                    "other",
+                    "handler",
+                    "#fixture_accepted",
+                    1,
+                    Handler(8),
+                )?;
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(root.revision().unwrap(), before + 1);
+        assert_eq!(root.event_types().revision().unwrap(), 2);
+
+        let foreign = ExtensionRegistry::new();
+        let (foreign_event, foreign_handler, foreign_view) = foreign
+            .register("fixture", Some(0), |registration| {
+                Ok((
+                    registration.event_type::<u64>("accepted", 1)?,
+                    registration.event_handler("handler", "#fixture_accepted", 1, Handler(3))?,
+                    registration.view("score", 1, Score(5))?,
+                ))
+            })
+            .unwrap();
+        assert!(snapshot.event_type(&foreign_event).is_err());
+        assert!(snapshot.event_handler(&foreign_handler).is_err());
+        assert!(snapshot.view(&foreign_view).is_err());
+        let retained = foreign.snapshot().unwrap();
+        drop(foreign);
+        assert_eq!(
+            retained.view(&foreign_view).unwrap().read(&7, 2).unwrap(),
+            14
+        );
+
+        let mut views = root.views();
+        drop(concurrent);
+        drop(root);
+        assert!(
+            views.remove(&view, None).is_err(),
+            "coherent snapshots retain the original View retirement fence"
+        );
+        drop(snapshot);
+        views.remove(&view, None).unwrap();
+    }
+}

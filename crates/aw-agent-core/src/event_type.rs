@@ -4,6 +4,7 @@
 //! instances, history, grants, subscriptions or delivery authority.
 
 use crate::{
+    extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     registry::{self, StagedRegistry},
     Error, Result,
 };
@@ -38,13 +39,14 @@ pub struct EventTypeDescriptor {
     pub registration_revision: u64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct EventKey<T> {
     extension: String,
     id: String,
     event: String,
     schema_version: u32,
     registration_revision: u64,
+    registration: Arc<()>,
     value: PhantomData<fn() -> T>,
 }
 
@@ -56,10 +58,18 @@ impl<T> Clone for EventKey<T> {
             event: self.event.clone(),
             schema_version: self.schema_version,
             registration_revision: self.registration_revision,
+            registration: self.registration.clone(),
             value: PhantomData,
         }
     }
 }
+
+impl<T> PartialEq for EventKey<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.registration, &other.registration)
+    }
+}
+impl<T> Eq for EventKey<T> {}
 
 impl<T> EventKey<T> {
     pub fn extension(&self) -> &str {
@@ -112,10 +122,12 @@ impl<T: EventPayload> EventKey<T> {
 struct EventTypeEntry {
     descriptor: EventTypeDescriptor,
     type_id: TypeId,
+    registration: Arc<()>,
 }
 
 #[derive(Clone, Default)]
-struct EventTypeSnapshot {
+pub(crate) struct EventTypeSnapshot {
+    pub(crate) revision: u64,
     entries: BTreeMap<(String, String), EventTypeEntry>,
 }
 
@@ -144,7 +156,7 @@ fn wire_event(extension: &str, id: &str) -> Result<String> {
     Ok(event)
 }
 
-fn validate_snapshot(snapshot: &EventTypeSnapshot) -> Result<()> {
+pub(crate) fn validate_snapshot(snapshot: &EventTypeSnapshot) -> Result<()> {
     if snapshot.entries.len() > MAX_EVENT_TYPES {
         return Err(Error::Limit("too many registered EventTypes"));
     }
@@ -154,6 +166,7 @@ fn validate_snapshot(snapshot: &EventTypeSnapshot) -> Result<()> {
             || &entry.descriptor.id != id
             || entry.descriptor.schema_version == 0
             || entry.descriptor.registration_revision == 0
+            || entry.descriptor.registration_revision > snapshot.revision
             || entry.descriptor.event != wire_event(extension, id)?
             || !events.insert(entry.descriptor.event.as_str())
         {
@@ -165,11 +178,11 @@ fn validate_snapshot(snapshot: &EventTypeSnapshot) -> Result<()> {
 
 #[derive(Clone)]
 pub struct EventTypeRegistry {
-    owner: Arc<StagedRegistry<EventTypeSnapshot>>,
+    owner: Arc<StagedRegistry<DefinitionSnapshot>>,
 }
 
 pub struct EventTypeRegistryReader {
-    reader: crate::publication::Reader<EventTypeSnapshot>,
+    reader: crate::publication::Reader<DefinitionSnapshot>,
 }
 
 impl Default for EventTypeRegistry {
@@ -178,15 +191,81 @@ impl Default for EventTypeRegistry {
     }
 }
 
+pub(crate) fn register_in<T: EventPayload>(
+    snapshot: &mut EventTypeSnapshot,
+    extension: &str,
+    id: &str,
+    schema_version: u32,
+) -> Result<EventKey<T>> {
+    if schema_version == 0 {
+        return Err(Error::Config(
+            "EventType schema version must be positive".into(),
+        ));
+    }
+    let event = wire_event(extension, id)?;
+    let extension = extension.to_owned();
+    let id = id.to_owned();
+    if snapshot
+        .entries
+        .contains_key(&(extension.clone(), id.clone()))
+    {
+        return Err(Error::Conflict("EventType is already registered"));
+    }
+    if snapshot
+        .entries
+        .values()
+        .any(|entry| entry.descriptor.event == event)
+    {
+        return Err(Error::Conflict(
+            "EventType wire event is already registered",
+        ));
+    }
+    if snapshot.entries.len() >= MAX_EVENT_TYPES {
+        return Err(Error::Limit("too many registered EventTypes"));
+    }
+    let revision = snapshot
+        .revision
+        .checked_add(1)
+        .ok_or(Error::Limit("EventType registry revision exhausted"))?;
+    let registration = Arc::new(());
+    let descriptor = EventTypeDescriptor {
+        extension: extension.clone(),
+        id: id.clone(),
+        event: event.clone(),
+        schema_version,
+        registration_revision: revision,
+    };
+    snapshot.entries.insert(
+        (extension.clone(), id.clone()),
+        EventTypeEntry {
+            descriptor,
+            type_id: TypeId::of::<T>(),
+            registration: registration.clone(),
+        },
+    );
+    snapshot.revision = revision;
+    Ok(EventKey {
+        extension,
+        id,
+        event,
+        schema_version,
+        registration_revision: revision,
+        registration,
+        value: PhantomData,
+    })
+}
+
 impl EventTypeRegistry {
     pub fn new() -> Self {
-        Self {
-            owner: Arc::new(StagedRegistry::new(EventTypeSnapshot::default())),
-        }
+        ExtensionRegistry::new().event_types()
+    }
+
+    pub(crate) fn from_owner(owner: Arc<StagedRegistry<DefinitionSnapshot>>) -> Self {
+        Self { owner }
     }
 
     pub fn revision(&self) -> Result<u64> {
-        Ok(self.owner.current()?.generation)
+        Ok(self.owner.current()?.value.event_types.revision)
     }
 
     pub fn reader(&self) -> Result<EventTypeRegistryReader> {
@@ -211,60 +290,19 @@ impl EventTypeRegistry {
         schema_version: u32,
         expected_revision: Option<u64>,
     ) -> Result<EventKey<T>> {
-        if schema_version == 0 {
-            return Err(Error::Config(
-                "EventType schema version must be positive".into(),
-            ));
-        }
-        let event = wire_event(extension, id)?;
-        let extension = extension.to_owned();
-        let id = id.to_owned();
         let stage = self.owner.stage(
-            expected_revision,
-            |current, next_revision| {
-                if current
-                    .entries
-                    .contains_key(&(extension.clone(), id.clone()))
+            None,
+            |current, _| {
+                if expected_revision
+                    .is_some_and(|expected| expected != current.event_types.revision)
                 {
-                    return Err(Error::Conflict("EventType is already registered"));
+                    return Err(Error::Conflict("stale EventType registry revision"));
                 }
-                if current
-                    .entries
-                    .values()
-                    .any(|entry| entry.descriptor.event == event)
-                {
-                    return Err(Error::Conflict(
-                        "EventType wire event is already registered",
-                    ));
-                }
-                let descriptor = EventTypeDescriptor {
-                    extension: extension.clone(),
-                    id: id.clone(),
-                    event: event.clone(),
-                    schema_version,
-                    registration_revision: next_revision,
-                };
                 let mut next = current.clone();
-                next.entries.insert(
-                    (extension.clone(), id.clone()),
-                    EventTypeEntry {
-                        descriptor,
-                        type_id: TypeId::of::<T>(),
-                    },
-                );
-                Ok((
-                    next,
-                    EventKey {
-                        extension,
-                        id,
-                        event,
-                        schema_version,
-                        registration_revision: next_revision,
-                        value: PhantomData,
-                    },
-                ))
+                let key = register_in(&mut next.event_types, extension, id, schema_version)?;
+                Ok((next, key))
             },
-            validate_snapshot,
+            |next| validate_snapshot(&next.event_types),
         )?;
         self.owner.publish(stage).map(|(_, key)| key)
     }
@@ -274,56 +312,51 @@ impl EventTypeRegistry {
         key: &EventKey<T>,
         expected_registry_revision: Option<u64>,
     ) -> Result<u64> {
-        let extension = key.extension.clone();
-        let id = key.id.clone();
-        let schema_version = key.schema_version;
-        let registration_revision = key.registration_revision;
         let stage = self.owner.stage(
-            expected_registry_revision,
-            |current, _next_revision| {
-                let current_entry = current
-                    .entries
-                    .get(&(extension.clone(), id.clone()))
-                    .ok_or(Error::Denied("EventType handle is stale"))?;
-                if current_entry.type_id != TypeId::of::<T>()
-                    || current_entry.descriptor.schema_version != schema_version
-                    || current_entry.descriptor.registration_revision != registration_revision
+            None,
+            |current, _| {
+                if expected_registry_revision
+                    .is_some_and(|expected| expected != current.event_types.revision)
                 {
-                    return Err(Error::Denied("EventType handle is stale"));
+                    return Err(Error::Conflict("stale EventType registry revision"));
                 }
+                revalidate_snapshot(&current.event_types, key)?;
+                let revision = current
+                    .event_types
+                    .revision
+                    .checked_add(1)
+                    .ok_or(Error::Limit("EventType registry revision exhausted"))?;
                 let mut next = current.clone();
-                next.entries.remove(&(extension.clone(), id.clone()));
-                Ok((next, ()))
+                next.event_types
+                    .entries
+                    .remove(&(key.extension.clone(), key.id.clone()));
+                next.event_types.revision = revision;
+                Ok((next, revision))
             },
-            validate_snapshot,
+            |next| validate_snapshot(&next.event_types),
         )?;
-        self.owner.publish(stage).map(|(revision, ())| revision)
+        self.owner.publish(stage).map(|(_, revision)| revision)
     }
 
     pub fn revalidate<T: EventPayload>(&self, key: &EventKey<T>) -> Result<EventTypeDescriptor> {
         let current = self.owner.current()?;
-        revalidate_snapshot(&current.value, key)
+        revalidate_snapshot(&current.value.event_types, key)
     }
 
     pub fn list(&self) -> Result<Vec<EventTypeDescriptor>> {
         let current = self.owner.current()?;
-        Ok(current
-            .value
-            .entries
-            .values()
-            .map(|entry| entry.descriptor.clone())
-            .collect())
+        Ok(list_in(&current.value.event_types))
     }
 }
 
 impl EventTypeRegistryReader {
     pub fn revision(&self) -> Result<u64> {
-        Ok(self.reader.snapshot()?.generation)
+        Ok(self.reader.snapshot()?.value.event_types.revision)
     }
 
     pub fn revalidate<T: EventPayload>(&self, key: &EventKey<T>) -> Result<EventTypeDescriptor> {
         let snapshot = self.reader.snapshot()?;
-        revalidate_snapshot(&snapshot.value, key)
+        revalidate_snapshot(&snapshot.value.event_types, key)
     }
 
     pub fn decode<T: EventPayload>(
@@ -333,22 +366,25 @@ impl EventTypeRegistryReader {
         data: Option<&serde_json::Value>,
     ) -> Result<T> {
         let snapshot = self.reader.snapshot()?;
-        revalidate_snapshot(&snapshot.value, key)?;
+        revalidate_snapshot(&snapshot.value.event_types, key)?;
         key.decode(schema, data)
     }
 
     pub fn list(&self) -> Result<Vec<EventTypeDescriptor>> {
         let snapshot = self.reader.snapshot()?;
-        Ok(snapshot
-            .value
-            .entries
-            .values()
-            .map(|entry| entry.descriptor.clone())
-            .collect())
+        Ok(list_in(&snapshot.value.event_types))
     }
 }
 
-fn revalidate_snapshot<T: EventPayload>(
+fn list_in(snapshot: &EventTypeSnapshot) -> Vec<EventTypeDescriptor> {
+    snapshot
+        .entries
+        .values()
+        .map(|entry| entry.descriptor.clone())
+        .collect()
+}
+
+pub(crate) fn revalidate_snapshot<T: EventPayload>(
     snapshot: &EventTypeSnapshot,
     key: &EventKey<T>,
 ) -> Result<EventTypeDescriptor> {
@@ -360,6 +396,7 @@ fn revalidate_snapshot<T: EventPayload>(
         || entry.descriptor.event != key.event
         || entry.descriptor.schema_version != key.schema_version
         || entry.descriptor.registration_revision != key.registration_revision
+        || !Arc::ptr_eq(&entry.registration, &key.registration)
     {
         return Err(Error::Denied("EventType handle is stale"));
     }

@@ -950,6 +950,54 @@ The foundation makes these seams usable and compile-checked. Concrete algorithms
 and additional dynamic role adapters can then evolve without changing the service
 context, receipt semantics, registry ownership or transport envelope.
 
+### Implemented atomic native extension registration
+
+`aw_agent_core::ExtensionRegistry` publishes EventTypes, EventHandlers and Views
+as one typed definition snapshot. The existing leaf facades remain usable:
+`event_types()`, `event_handlers()` and `views()`. Their standalone constructors
+create a private root; there is no second copy of definition state.
+
+```rust
+let registry = aw_agent_core::ExtensionRegistry::new();
+let (event, handler, view) = registry.register("example", Some(0), |registration| {
+    let event = registration.event_type::<Ready>("ready", 1)?;
+    let handler = registration.event_handler("index", &event_pattern, 1, Indexer::new())?;
+    let view = registration.wire_view("summary", 1, SummaryView)?;
+    Ok((event, handler, view))
+})?;
+```
+
+`event_pattern` is the original canonical Event pattern chosen by the handler's
+host; registration does not authorize subscriptions to it. The closure receives
+an extension-scoped registration builder; its result is returned only after complete validation and one successful publication. A
+failed closure, rejected contribution (even when caught by the callback), or stale
+expected root revision publishes no staged member. Empty registrations are rejected.
+The builder's `event_type`, `event_handler`, `view` and `wire_view` methods reuse
+the same typed insertion and validation as their public leaf APIs. Native
+implementations stay native; wire codecs are opt-in where already supported.
+
+Root `revision()` is the aggregate CAS version. Each leaf's `revision()` and
+expected-revision argument remain local; each typed handle keeps its own
+registration identity. An unrelated publication does not stale that handle.
+Private per-registration identity also prevents a tentative handle retained
+from an abandoned transaction from matching a later equal-looking registration.
+
+`registry.snapshot()` captures one owned immutable generation for coherent
+cross-leaf lookup. Its typed `event_type`, `event_handler` and `view` accessors
+return the original descriptor or concrete native handle. Separate ordinary
+leaf reads can observe different successive generations; callers requiring one
+composition use the root snapshot. An owned snapshot retains its exact definitions
+even after live registry owners are dropped; it is not a readiness check.
+A snapshot or native handle is not authority
+to invoke effects, publish Events, read a resource or activate a durable handler.
+
+This first root supports additive publication of those three families. Existing
+View removal retains owner/reader and native implementation quiescence checks;
+a shared root also requires its sibling facades and snapshots to release custody.
+SourceDriver, SandboxDriver, VaultProvider and other planned families are not
+implicitly included. No MCP request installs native code through this API, and
+atomic definition publication does not itself change an Agent's harness binding.
+
 ## 3. Capabilities and versions
 
 CapabilitySet describes supported operations, bounded modes and schema versions.

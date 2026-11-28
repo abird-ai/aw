@@ -2,6 +2,7 @@
 //! host projection, never a resource locator with implicit read authority.
 //! Native callers retain typed queries/results; codecs are opt-in at the wire.
 use crate::{
+    extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
     registry::{self, NativeDefinition, StagedRegistry},
     Error, Result,
@@ -63,6 +64,7 @@ pub struct ViewDescriptor {
 pub struct ViewHandle<V> {
     descriptor: ViewDescriptor,
     identity: Arc<()>,
+    registration: Arc<()>,
     view: PhantomData<fn() -> V>,
 }
 
@@ -71,6 +73,7 @@ impl<V> Clone for ViewHandle<V> {
         Self {
             descriptor: self.descriptor.clone(),
             identity: self.identity.clone(),
+            registration: self.registration.clone(),
             view: PhantomData,
         }
     }
@@ -86,23 +89,29 @@ type WireRead =
     fn(&NativeDefinition, &dyn Any, Value, usize) -> std::result::Result<Value, ViewFailure>;
 
 #[derive(Clone)]
-struct Entry {
+pub(crate) struct Entry {
     descriptor: ViewDescriptor,
+    registration: Arc<()>,
     implementation: NativeDefinition,
     wire: Option<WireRead>,
 }
-type Snapshot = BTreeMap<String, Entry>;
+
+#[derive(Clone, Default)]
+pub(crate) struct ViewSnapshot {
+    pub(crate) revision: u64,
+    pub(crate) entries: BTreeMap<String, Entry>,
+}
 
 #[derive(Clone)]
 pub struct ViewRegistry {
-    owner: Arc<StagedRegistry<Snapshot>>,
+    owner: Arc<StagedRegistry<DefinitionSnapshot>>,
     identity: Arc<()>,
 }
 
 pub struct ViewRegistryReader {
-    reader: publication::Reader<Snapshot>,
+    reader: publication::Reader<DefinitionSnapshot>,
     identity: Arc<()>,
-    _owner: std::sync::Weak<StagedRegistry<Snapshot>>,
+    _owner: std::sync::Weak<StagedRegistry<DefinitionSnapshot>>,
 }
 
 impl Default for ViewRegistry {
@@ -113,14 +122,18 @@ impl Default for ViewRegistry {
 
 impl ViewRegistry {
     pub fn new() -> Self {
-        Self {
-            owner: Arc::new(StagedRegistry::new(Snapshot::new())),
-            identity: Arc::new(()),
-        }
+        ExtensionRegistry::new().views()
+    }
+
+    pub(crate) fn from_owner(
+        owner: Arc<StagedRegistry<DefinitionSnapshot>>,
+        identity: Arc<()>,
+    ) -> Self {
+        Self { owner, identity }
     }
 
     pub fn revision(&self) -> Result<u64> {
-        Ok(self.owner.current()?.generation)
+        Ok(self.owner.current()?.value.views.revision)
     }
 
     pub fn reader(&self) -> Result<ViewRegistryReader> {
@@ -173,63 +186,33 @@ impl ViewRegistry {
         wire: Option<WireRead>,
         expected_revision: Option<u64>,
     ) -> Result<ViewHandle<V>> {
-        registry::validate_extension_id(extension)?;
-        registry::validate_local_id(id)?;
-        if schema_version == 0 {
-            return Err(Error::Config("View schema version must be positive".into()));
-        }
-        let name = format!("{extension}.{id}");
         let stage = self.owner.stage(
-            expected_revision,
-            |current, revision| {
-                if current.contains_key(&name) {
-                    return Err(Error::Conflict("View is already registered"));
-                }
-                let descriptor = ViewDescriptor {
-                    name: name.clone(),
-                    schema_version,
-                    registration_revision: revision,
-                    wire: wire.is_some(),
-                };
+            None,
+            |current, _| {
+                require_revision(&current.views, expected_revision)?;
                 let mut next = current.clone();
-                next.insert(
-                    name,
-                    Entry {
-                        descriptor: descriptor.clone(),
-                        implementation: NativeDefinition::new(view),
-                        wire,
-                    },
-                );
-                Ok((
-                    next,
-                    ViewHandle {
-                        descriptor,
-                        identity: self.identity.clone(),
-                        view: PhantomData,
-                    },
-                ))
+                let handle = insert_in(
+                    &mut next.views,
+                    extension,
+                    id,
+                    schema_version,
+                    view,
+                    wire,
+                    &self.identity,
+                )?;
+                Ok((next, handle))
             },
-            |next| {
-                if next.len() > 1024 {
-                    return Err(Error::Limit("too many registered Views"));
-                }
-                Ok(())
-            },
+            |next| validate_snapshot(&next.views),
         )?;
         self.owner.publish(stage).map(|(_, handle)| handle)
     }
 
     pub fn list(&self) -> Result<Vec<ViewDescriptor>> {
-        Ok(self
-            .owner
-            .current()?
-            .value
-            .values()
-            .map(|entry| entry.descriptor.clone())
-            .collect())
+        Ok(list_in(&self.owner.current()?.value.views))
     }
 
-    /// Quiescent definition withdrawal. No resource/authority changes.
+    /// Quiescent definition withdrawal. A shared root also requires its sibling
+    /// facades and coherent snapshots to release custody. No authority changes.
     pub fn remove<V: View>(
         &mut self,
         handle: &ViewHandle<V>,
@@ -242,37 +225,205 @@ impl ViewRegistry {
             return Err(Error::Conflict("View registry has live owners or readers"));
         }
         let stage = self.owner.stage(
-            expected_revision,
+            None,
             |current, _| {
-                let entry = current
-                    .get(&handle.descriptor.name)
-                    .filter(|entry| entry.descriptor == handle.descriptor)
-                    .ok_or(Error::Denied("View registration unavailable"))?;
+                require_revision(&current.views, expected_revision)?;
+                let entry = entry_in(&current.views, &self.identity, handle)?;
                 drop(entry.implementation.get::<V>()?);
                 entry.implementation.require_idle()?;
+                let revision = next_revision(&current.views)?;
                 let mut next = current.clone();
-                next.remove(&handle.descriptor.name);
-                Ok((next, ()))
+                next.views.entries.remove(&handle.descriptor.name);
+                next.views.revision = revision;
+                Ok((next, revision))
             },
-            |_| Ok(()),
+            |next| validate_snapshot(&next.views),
         )?;
-        self.owner.publish(stage).map(|(revision, ())| revision)
+        self.owner.publish(stage).map(|(_, revision)| revision)
+    }
+}
+
+fn require_revision(snapshot: &ViewSnapshot, expected: Option<u64>) -> Result<()> {
+    if expected.is_some_and(|value| value != snapshot.revision) {
+        return Err(Error::Conflict("stale View registry revision"));
+    }
+    Ok(())
+}
+
+fn next_revision(snapshot: &ViewSnapshot) -> Result<u64> {
+    snapshot
+        .revision
+        .checked_add(1)
+        .ok_or(Error::Limit("View registry revision exhausted"))
+}
+
+pub(crate) fn validate_snapshot(snapshot: &ViewSnapshot) -> Result<()> {
+    if snapshot.entries.len() > 1024 {
+        return Err(Error::Limit("too many registered Views"));
+    }
+    for (name, entry) in &snapshot.entries {
+        if name != &entry.descriptor.name
+            || entry.descriptor.schema_version == 0
+            || entry.descriptor.registration_revision == 0
+            || entry.descriptor.registration_revision > snapshot.revision
+            || entry.descriptor.wire != entry.wire.is_some()
+        {
+            return Err(Error::Config("invalid View registry snapshot".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn register_native_in<V: View>(
+    snapshot: &mut ViewSnapshot,
+    extension: &str,
+    id: &str,
+    schema_version: u32,
+    view: V,
+    identity: &Arc<()>,
+) -> Result<ViewHandle<V>> {
+    insert_in(
+        snapshot,
+        extension,
+        id,
+        schema_version,
+        view,
+        None,
+        identity,
+    )
+}
+
+pub(crate) fn register_wire_in<V: View>(
+    snapshot: &mut ViewSnapshot,
+    extension: &str,
+    id: &str,
+    schema_version: u32,
+    view: V,
+    identity: &Arc<()>,
+) -> Result<ViewHandle<V>>
+where
+    V::Query: DeserializeOwned,
+    V::Output: Serialize,
+{
+    insert_in(
+        snapshot,
+        extension,
+        id,
+        schema_version,
+        view,
+        Some(wire_read::<V>),
+        identity,
+    )
+}
+
+fn insert_in<V: View>(
+    snapshot: &mut ViewSnapshot,
+    extension: &str,
+    id: &str,
+    schema_version: u32,
+    view: V,
+    wire: Option<WireRead>,
+    identity: &Arc<()>,
+) -> Result<ViewHandle<V>> {
+    registry::validate_extension_id(extension)?;
+    registry::validate_local_id(id)?;
+    if schema_version == 0 {
+        return Err(Error::Config("View schema version must be positive".into()));
+    }
+    let name = format!("{extension}.{id}");
+    if snapshot.entries.contains_key(&name) {
+        return Err(Error::Conflict("View is already registered"));
+    }
+    if snapshot.entries.len() >= 1024 {
+        return Err(Error::Limit("too many registered Views"));
+    }
+    let revision = next_revision(snapshot)?;
+    let descriptor = ViewDescriptor {
+        name: name.clone(),
+        schema_version,
+        registration_revision: revision,
+        wire: wire.is_some(),
+    };
+    let registration = Arc::new(());
+    snapshot.entries.insert(
+        name,
+        Entry {
+            descriptor: descriptor.clone(),
+            registration: registration.clone(),
+            implementation: NativeDefinition::new(view),
+            wire,
+        },
+    );
+    snapshot.revision = revision;
+    Ok(ViewHandle {
+        descriptor,
+        identity: identity.clone(),
+        registration,
+        view: PhantomData,
+    })
+}
+
+fn entry_in<'a, V: View>(
+    snapshot: &'a ViewSnapshot,
+    identity: &Arc<()>,
+    handle: &ViewHandle<V>,
+) -> Result<&'a Entry> {
+    if !Arc::ptr_eq(identity, &handle.identity) {
+        return Err(Error::Denied("View belongs to another registry"));
+    }
+    snapshot
+        .entries
+        .get(&handle.descriptor.name)
+        .filter(|entry| {
+            entry.descriptor == handle.descriptor
+                && Arc::ptr_eq(&entry.registration, &handle.registration)
+        })
+        .ok_or(Error::Denied("View registration unavailable"))
+}
+
+pub(crate) fn get_in<V: View>(
+    snapshot: &ViewSnapshot,
+    identity: &Arc<()>,
+    handle: &ViewHandle<V>,
+) -> Result<Arc<V>> {
+    entry_in(snapshot, identity, handle)?.implementation.get()
+}
+
+pub(crate) fn list_in(snapshot: &ViewSnapshot) -> Vec<ViewDescriptor> {
+    snapshot
+        .entries
+        .values()
+        .map(|entry| entry.descriptor.clone())
+        .collect()
+}
+
+pub(crate) fn read_wire_in<R: Send + Sync + 'static>(
+    snapshot: &ViewSnapshot,
+    name: &str,
+    resource: &R,
+    query: Value,
+    max_bytes: usize,
+) -> ViewOutcome {
+    let result = (|| {
+        let entry = snapshot.entries.get(name).ok_or(ViewFailure::Unknown)?;
+        let read = entry.wire.ok_or(ViewFailure::Unavailable)?;
+        read(
+            &entry.implementation,
+            resource,
+            query,
+            max_bytes.min(MAX_VIEW_RESULT_BYTES),
+        )
+    })();
+    match result {
+        Ok(value) => ViewOutcome::Ok { value },
+        Err(code) => code.into(),
     }
 }
 
 impl ViewRegistryReader {
     pub fn get<V: View>(&self, handle: &ViewHandle<V>) -> Result<Arc<V>> {
-        if !Arc::ptr_eq(&self.identity, &handle.identity) {
-            return Err(Error::Denied("View belongs to another registry"));
-        }
         let snapshot = self.reader.snapshot()?;
-        snapshot
-            .value
-            .get(&handle.descriptor.name)
-            .filter(|entry| entry.descriptor == handle.descriptor)
-            .ok_or(Error::Denied("View registration unavailable"))?
-            .implementation
-            .get()
+        get_in(&snapshot.value.views, &self.identity, handle)
     }
 
     /// One wire facet over a trusted, already-authorized typed projection.
@@ -285,23 +436,9 @@ impl ViewRegistryReader {
         query: Value,
         max_bytes: usize,
     ) -> ViewOutcome {
-        let result = (|| {
-            let snapshot = self
-                .reader
-                .snapshot()
-                .map_err(|_| ViewFailure::Unavailable)?;
-            let entry = snapshot.value.get(name).ok_or(ViewFailure::Unknown)?;
-            let read = entry.wire.ok_or(ViewFailure::Unavailable)?;
-            read(
-                &entry.implementation,
-                resource,
-                query,
-                max_bytes.min(MAX_VIEW_RESULT_BYTES),
-            )
-        })();
-        match result {
-            Ok(value) => ViewOutcome::Ok { value },
-            Err(code) => code.into(),
+        match self.reader.snapshot() {
+            Ok(snapshot) => read_wire_in(&snapshot.value.views, name, resource, query, max_bytes),
+            Err(_) => ViewFailure::Unavailable.into(),
         }
     }
 }
@@ -407,12 +544,20 @@ mod tests {
             reader.read_wire("fixture.echo", &(), 2.into(), 64),
             ViewFailure::Unknown.into()
         );
-        assert!(ViewRegistry::new().reader().unwrap().get(&key).is_err());
+        let foreign = ViewRegistry::new();
+        let foreign_key = foreign
+            .register_wire("fixture", "echo", 1, Echo, Some(0))
+            .unwrap();
+        assert_eq!(foreign_key.descriptor(), key.descriptor());
+        assert!(foreign.reader().unwrap().get(&key).is_err());
         let live = reader.get(&key).unwrap();
         assert!(registry.remove(&key, None).is_err());
         drop(reader);
         assert!(registry.remove(&key, None).is_err());
+        let weak = Arc::downgrade(&live);
         drop(live);
+        assert!(registry.remove(&key, None).is_err());
+        drop(weak);
         assert_eq!(registry.remove(&key, Some(2)).unwrap(), 3);
         let replacement = registry
             .register_wire("fixture", "echo", 2, Echo, Some(3))

@@ -964,7 +964,28 @@ wins; restart retains exact intent and unavailable implementations are explicit.
 The shared contracts and integration points for later components are usable from
 public libraries without root-private access or changes to core ownership.
 
-### HP-3A — One ExtensionRegistry root
+### Implemented atomic native extension publication
+
+- `ExtensionRegistry` composes the existing EventType, EventHandler and View
+  leaves over one concrete immutable snapshot and the original
+  `StagedRegistry`/`Publisher`. No descriptor-only shadow registry.
+- Extension-scoped typed registration stages every contribution privately and
+  CAS-publishes one complete successor. Failure or a competing publication
+  exposes none of the tentative entries.
+- Existing leaf APIs share that owner; standalone constructors create a private
+  root. Leaf revisions remain independent of aggregate publication generation.
+  Exact registration tokens reject foreign and abandoned-stage handles.
+- An owned root snapshot resolves all three native families from one generation.
+  Ordinary leaf readers remain registered readers over the same publication;
+  independent calls may straddle a publication and are not a transaction.
+- Original native invocation and Store activation/delivery/ACK remain separate.
+  Views still consume an already-authorized host projection, with opt-in codecs.
+- This root is additive. View withdrawal keeps original owner/reader and native
+  Arc/Weak quiescence guards; a shared root additionally requires sibling
+  facades and coherent snapshots to release custody. SourceDriver, SandboxDriver
+  and VaultProvider remain with their existing maintenance owners.
+
+### HP-3A — Complete the ExtensionRegistry root
 
 - Complete the planned extension-scoped staging over existing typed leaves.
   Build/validate a full successor before publishing any member.

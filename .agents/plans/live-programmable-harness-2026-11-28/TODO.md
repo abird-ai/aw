@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Keyed native activation changes instructions/limits over the same installed components with exact restart restoration. Configured shared Control, attached Rust and MCP now activate compatible candidates through the original adopted Agent driver. Component replacement and overlapping older native closures remain pending.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Keyed native activation changes instructions/limits over the same installed components with exact restart restoration. Configured shared Control, attached Rust and MCP now activate compatible candidates through the original adopted Agent driver. EventType, EventHandler and View definitions now share atomic native extension publication with coherent snapshots and exact local handles. Harness component replacement and overlapping older native closures remain pending.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -135,14 +135,21 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Replace instructions/limits over the same installed composition, preserving original custody and exact restart restoration.
 - [x] Qualify real native execution, stale/replayed requests, rollback, original-work quiescence and affected dependency cuts; results below.
 
-## Uncommitted
-
-### Original-driver activation across shared APIs
+### `3bbf770` — original-driver activation across shared APIs
 
 - [x] Bind optional executable activation to the original already-adopted Agent driver, without a second Agent or resolver.
 - [x] Reuse installed native custody through a shared service helper and the original admission fence.
 - [x] Expose the canonical keyed request/receipt through configured Control, attached Rust and MCP.
 - [x] Qualify real driver execution, active-work refusal, replay/response loss, shutdown and affected feature cuts; results below.
+
+## Uncommitted
+
+### Atomic native extension publication
+
+- [x] Compose EventType, EventHandler and View definitions under one typed publication root using the existing staging/CAS owner.
+- [x] Preserve existing leaf APIs, independent leaf revisions and exact registration identity across unrelated publication.
+- [x] Provide extension-scoped typed registration and one coherent owned snapshot, with conservative original View retirement guards.
+- [x] Qualify actual typed Event delivery/handler/View execution, failed and competing publication, aborted handles and affected dependency cuts; results below.
 
 ### Plan and coordination
 
@@ -1532,7 +1539,7 @@ remain open.
 ### Shared original-driver activation checkpoint — 2026-11-29
 
 Baseline: signed `3df3c2bd587f9914e65d98972e7ef1a55287d1ce`.
-This slice is uncommitted; no push.
+Committed as signed `3bbf77029fe6c257769e71ac54270caff8171e7e`; no push.
 
 - Added canonical keyed `harnesses.activate` Call/Method/result/schema, attached
   `StdioClient::harnesses_activate` and MCP `aw_harnesses_activate`. Successful
@@ -1591,3 +1598,67 @@ exact component resolution and atomic composition publication, overlapping old
 closures, continuation/state retirement, remaining public facets and HP-1–3
 exit qualification. This slice does not make arbitrary component replacement
 or in-Turn activation executable.
+
+### Atomic native extension publication checkpoint — 2026-11-29
+
+Baseline: signed `3bbf77029fe6c257769e71ac54270caff8171e7e`.
+This slice is uncommitted; no push.
+
+- Added `ExtensionRegistry`, namespace-scoped `ExtensionRegistration` and owned,
+  cheaply cloneable `ExtensionRegistrySnapshot`. One actual typed snapshot holds
+  EventType, EventHandler and View definitions, published through the existing
+  `StagedRegistry`/`Publisher`; no second inventory or effect owner.
+- Atomic registration reuses leaf insertion/validation. A rejected contribution
+  aborts the whole candidate even when its callback catches the error. Empty or
+  stale registrations publish nothing; a concurrent original leaf mutation wins
+  its own publication and makes the staged successor conflict.
+- Existing leaf APIs and standalone constructors remain usable. Their revision
+  and expected-revision arguments stay leaf-local. Private per-registration
+  identities prevent foreign or abandoned-stage handles from matching later
+  registrations with identical metadata; unrelated publication preserves handles.
+- Root snapshots give coherent typed lookups and deliberately retain exact
+  definitions after publisher handles drop. They provide no grants/readiness.
+  View removal preserves original owner/reader and implementation Arc/Weak
+  quiescence; shared roots also require sibling facades/snapshots to release.
+- The existing Store scenario now atomically registers a typed Event, actual
+  Indexer and View, publishes through the original authorized Store, decodes
+  original delivery, invokes the handler and projects its result through native
+  and wire Views before original ACK. Replay/suspend/backlog behavior is preserved.
+
+Validation passed:
+
+```sh
+cargo test -p aw-agent-core --lib --locked --offline event_type::tests:: -- --test-threads=1
+cargo test -p aw-agent-core --lib --locked --offline event_handler::tests:: -- --test-threads=1
+cargo test -p aw-agent-core --lib --locked --offline view::tests:: -- --test-threads=1
+cargo test -p aw-agent-core --lib --locked --offline extension_registry::tests:: -- --test-threads=1
+cargo test -p aw-store --lib --locked --offline event_handler::tests::handler_receipt_replays_until_ack_and_suspend_preserves_backlog -- --exact --test-threads=1
+cargo test -p aw-store --lib --locked --offline agent_job_events::tests::attached_turn_commits_root_and_exact_turn_events_until_exact_ack -- --exact --test-threads=1
+cargo test -p aw-host --features harness --test harness --locked --offline
+cargo test -p aw-cli --bin aw --locked --offline view_projection::tests::include_errors_and_output_budget_preserve_authoritative_core -- --exact --test-threads=1
+cargo check -p aw-agent-core --locked --offline
+cargo check -p aw-cli --locked --offline
+cargo check -p aw-host --no-default-features --features harness --locked --offline
+cargo check -p aw-cli --no-default-features --locked --offline
+cargo clippy -p aw-agent-core --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-store --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-cli -p aw-host -p aw-agent-core --features aw-host/harness --lib --locked --offline --no-deps -- -D warnings
+```
+
+Results: eight distinct focused scenarios passed, with no failed runtime test.
+The complete root scenario was rerun after strengthening failed-stage checks
+for all three families and adding snapshot cloning. Full CLI and strict library
+checks passed. The minimal CLI check reports two dead-code warnings in unchanged
+`configured_agent_options` and `local_provider_account`; the Store-free host
+harness cut passes. Six Rust roots, owned whitespace, 15 JSON examples and
+41 relative links pass. Ten owned paths include one new core module; the scoped
+index is clean. No dependency, lockfile or schema change. Installed Rust/Cargo
+1.95.0 is qualified; pinned 1.98.1 remains unqualified here.
+
+Independent review found no outstanding must-fix. This root publishes definitions
+for its three supported families; it does not resolve the complete harness
+dependency graph, install code through MCP or replace a running Agent's components.
+SourceDriver/SandboxDriver/VaultProvider retain their original maintenance owners.
+Next foundation work connects exact harness resolution to coherent native
+snapshots and adds remaining typed component families with their original
+activation/retirement boundaries. HP-1–3 exits remain open.
