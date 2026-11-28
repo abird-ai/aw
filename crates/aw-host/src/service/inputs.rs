@@ -1,0 +1,226 @@
+//! Staged Input composition over the original durable and live owners.
+//!
+//! The Store owns the Input plan, authorization, revisions, payload custody and
+//! existing mutation receipts. A host supplies its original live Input owner
+//! and wake route. This module coordinates those owners without creating a
+//! controller, queue, runtime registry or retry ledger.
+
+use super::{CallContext, Service};
+use aw_agent_core::{AuthoritySegment, Error, PrincipalId, Result};
+use aw_store::{
+    AgentInputAdd, AgentInputEdit, AgentInputPlanSnapshot, AgentInputSendControl,
+    AgentInputSendStart, SessionStore,
+};
+
+/// Structural identity borrowed from the original live Input owner.
+///
+/// These fields are trusted host metadata, not an authorization grant. The
+/// Store validates the runtime principal and writer epoch when binding Send.
+#[derive(Clone, Copy, Debug)]
+pub struct InputOwnerBinding<'a> {
+    pub owner: &'a PrincipalId,
+    pub execution_site: &'a str,
+    pub writer_epoch: u64,
+}
+
+/// The existing live authority owner used throughout one staged Input Send.
+///
+/// Implementations must retain the original controller and its current
+/// authority checks. Staging and withdrawal act on the same owner returned
+/// by `InputRuntime::owner`, even if the host's routing changes meanwhile.
+pub trait InputOwner {
+    fn binding(&self) -> InputOwnerBinding<'_>;
+
+    fn stage(&self, control: &AgentInputSendControl) -> Result<AuthoritySegment>;
+
+    fn withdraw(&self, control: &AgentInputSendControl, segment: &AuthoritySegment) -> Result<()>;
+}
+
+/// Narrow host routing for the original live Input owner.
+///
+/// `Owner` is a concrete handle; the facade introduces no dynamic dispatch or
+/// additional registry. Implementations must resolve the original owner of
+/// the exact canonical Agent and retain it for the duration of Send.
+pub trait InputRuntime {
+    type Owner: InputOwner;
+
+    /// Resolve after the Store has authorized and prepared the selected Input.
+    fn owner(&self, canonical_ref: &str) -> Result<Self::Owner>;
+
+    /// Signal the existing worker after durable publication.
+    ///
+    /// A wake failure cannot roll back an accepted Send. Pending work remains
+    /// in the original durable queue for the host's existing recovery path.
+    fn wake(&self, canonical_ref: &str) -> Result<()>;
+}
+
+/// Borrowed staged Input operations over one Store and its live host route.
+///
+/// Mutations preserve the existing Input request identities, revision checks,
+/// replay and uncertain-outcome behavior. They do not introduce the future
+/// canonical control-protocol operation-key contract.
+pub struct Inputs<'a, R: InputRuntime + ?Sized> {
+    store: &'a SessionStore,
+    runtime: &'a R,
+}
+
+impl Service {
+    /// Compose staged Inputs with the host's existing live runtime route.
+    ///
+    /// This borrows both owners without allocating, cloning the runtime, or
+    /// installing a fallback owner. No runtime work starts during construction.
+    #[inline]
+    pub fn inputs<'a, R: InputRuntime + ?Sized>(&'a self, runtime: &'a R) -> Inputs<'a, R> {
+        Inputs {
+            store: &self.store,
+            runtime,
+        }
+    }
+}
+
+impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
+    pub fn list(
+        &self,
+        context: &CallContext<'_>,
+        reference: &str,
+    ) -> Result<AgentInputPlanSnapshot> {
+        self.store
+            .agent_inputs_list(context.caller, context.resolve_agent(reference)?)
+    }
+
+    pub fn add(
+        &self,
+        context: &CallContext<'_>,
+        request_id: &str,
+        reference: &str,
+        items: &[AgentInputAdd],
+        expected_rev: Option<u64>,
+    ) -> Result<AgentInputPlanSnapshot> {
+        self.store.agent_inputs_add_host(
+            context.caller,
+            context.resolve_agent(reference)?,
+            request_id,
+            items,
+            expected_rev,
+        )
+    }
+
+    pub fn edit(
+        &self,
+        context: &CallContext<'_>,
+        request_id: &str,
+        reference: &str,
+        id: &str,
+        edit: AgentInputEdit,
+        expected_rev: u64,
+    ) -> Result<AgentInputPlanSnapshot> {
+        self.store.agent_inputs_edit_host(
+            context.caller,
+            context.resolve_agent(reference)?,
+            request_id,
+            id,
+            edit,
+            expected_rev,
+        )
+    }
+
+    pub fn delete(
+        &self,
+        context: &CallContext<'_>,
+        request_id: &str,
+        reference: &str,
+        ids: &[String],
+        expected_rev: u64,
+    ) -> Result<AgentInputPlanSnapshot> {
+        self.store.agent_inputs_delete_host(
+            context.caller,
+            context.resolve_agent(reference)?,
+            request_id,
+            ids,
+            expected_rev,
+        )
+    }
+
+    /// Publish staged Inputs through their existing live and durable owners.
+    ///
+    /// A successful return means the Inputs were accepted, not that a Turn
+    /// completed. Exact replay returns through the Store before live lookup.
+    pub fn send(
+        &self,
+        context: &CallContext<'_>,
+        request_id: &str,
+        reference: &str,
+        ids: Option<&[String]>,
+        expected_rev: u64,
+    ) -> Result<AgentInputPlanSnapshot> {
+        let canonical = context.resolve_agent(reference)?;
+        let prepared = match self.store.agent_inputs_prepare_send(
+            context.caller,
+            canonical,
+            request_id,
+            ids,
+            expected_rev,
+        )? {
+            AgentInputSendStart::Replay(snapshot) => return Ok(snapshot),
+            AgentInputSendStart::Prepared(prepared) => *prepared,
+        };
+
+        // Authorization intentionally precedes topology lookup. Retain this
+        // same original owner for binding, staging and any later withdrawal.
+        let live = self.runtime.owner(canonical)?;
+        let binding = live.binding();
+        let bound = self.store.agent_inputs_bind_send_runtime(
+            context.caller,
+            prepared,
+            binding.owner.clone(),
+            binding.execution_site,
+            binding.writer_epoch,
+        )?;
+
+        let segment = if let Some(control) = bound.control() {
+            match live.stage(control) {
+                Ok(segment) => Some(segment),
+                Err(error) => {
+                    let _ = self.store.agent_inputs_abort_send(
+                        &bound,
+                        false,
+                        &format!("live Runtime rejected staged Send control: {error}"),
+                    );
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+
+        match self
+            .store
+            .agent_inputs_commit_send(context.caller, &bound, segment.as_ref())
+        {
+            Ok(snapshot) => {
+                let _ = self.runtime.wake(canonical);
+                Ok(snapshot)
+            }
+            Err(error) => {
+                if let (Some(control), Some(segment)) = (bound.control(), segment.as_ref()) {
+                    let uncertain = live.withdraw(control, segment).is_err();
+                    let _ = self.store.agent_inputs_abort_send(
+                        &bound,
+                        uncertain,
+                        if uncertain {
+                            "Send publication failed and live control withdrawal was uncertain"
+                        } else {
+                            "Send publication failed; live control was withdrawn"
+                        },
+                    );
+                    if uncertain {
+                        return Err(Error::Conflict(
+                            "Agent input Send outcome is unknown; inspect before retry",
+                        ));
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}

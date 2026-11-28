@@ -230,11 +230,56 @@ impl HostAgentClose {
     }
 }
 
+impl aw_host::service::InputOwner for actor_owner::Service {
+    fn binding(&self) -> aw_host::service::InputOwnerBinding<'_> {
+        let (owner, _, _, execution_site, writer_epoch) = self.bound_peer_scope();
+        aw_host::service::InputOwnerBinding {
+            owner,
+            execution_site,
+            writer_epoch,
+        }
+    }
+
+    fn stage(
+        &self,
+        control: &aw_store::AgentInputSendControl,
+    ) -> Result<aw_agent_core::AuthoritySegment> {
+        self.stage_host_authority_update(
+            control.turn,
+            &control.request_id,
+            control.boundary,
+            control.text(),
+        )
+    }
+
+    fn withdraw(
+        &self,
+        control: &aw_store::AgentInputSendControl,
+        segment: &aw_agent_core::AuthoritySegment,
+    ) -> Result<()> {
+        self.withdraw_host_authority_update(control.turn, &control.request_id, segment.fingerprint)
+    }
+}
+
+impl aw_host::service::InputRuntime for agent_jobs::Router {
+    type Owner = actor_owner::Service;
+
+    fn owner(&self, canonical_ref: &str) -> Result<Self::Owner> {
+        self.host_live_owner(canonical_ref)
+    }
+
+    fn wake(&self, canonical_ref: &str) -> Result<()> {
+        self.wake_live_if_supported(canonical_ref)
+    }
+}
+
+/// Legacy host binding over the reusable native Inputs service.
 #[derive(Clone)]
 pub struct HostAgentInputs {
-    store: SessionStore,
+    service: aw_host::Service,
     actor: PrincipalId,
     current_agent_ref: String,
+    current_project_ref: String,
     router: Arc<agent_jobs::Router>,
 }
 
@@ -253,16 +298,26 @@ impl HostAgentInputs {
             ));
         }
         Ok(Self {
-            store,
+            service: aw_host::Service::from_store(store),
             actor,
             current_agent_ref,
+            current_project_ref: current.project_ref,
             router,
         })
     }
 
-    fn canonical_ref(&self, reference: &str) -> Result<String> {
+    fn context(&self) -> Result<aw_host::CallContext<'_>> {
+        aw_host::CallContext::from_trusted_host(
+            &self.actor,
+            &self.current_agent_ref,
+            &self.current_project_ref,
+        )
+    }
+
+    // Preserve legacy denied-reference errors at the compatibility boundary.
+    fn canonical_ref<'a>(&'a self, reference: &'a str) -> Result<&'a str> {
         if reference == "." {
-            return Ok(self.current_agent_ref.clone());
+            return Ok(&self.current_agent_ref);
         }
         let parsed =
             ExecutionRef::parse(reference).map_err(|_| Error::Denied("invalid Agent input ref"))?;
@@ -279,12 +334,14 @@ impl HostAgentInputs {
                 "Agent input operations require an Agent root ref",
             ));
         }
-        Ok(resolved.agent_ref().canonical())
+        Ok(reference)
     }
 
     pub fn list(&self, reference: &str) -> Result<aw_store::AgentInputPlanSnapshot> {
         let canonical = self.canonical_ref(reference)?;
-        self.store.agent_inputs_list(&self.actor, &canonical)
+        self.service
+            .inputs(self.router.as_ref())
+            .list(&self.context()?, canonical)
     }
 
     pub fn add(
@@ -295,8 +352,13 @@ impl HostAgentInputs {
         expected_rev: Option<u64>,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
         let canonical = self.canonical_ref(reference)?;
-        self.store
-            .agent_inputs_add_host(&self.actor, &canonical, request_id, items, expected_rev)
+        self.service.inputs(self.router.as_ref()).add(
+            &self.context()?,
+            request_id,
+            canonical,
+            items,
+            expected_rev,
+        )
     }
 
     pub fn edit(
@@ -308,10 +370,10 @@ impl HostAgentInputs {
         expected_rev: u64,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
         let canonical = self.canonical_ref(reference)?;
-        self.store.agent_inputs_edit_host(
-            &self.actor,
-            &canonical,
+        self.service.inputs(self.router.as_ref()).edit(
+            &self.context()?,
             request_id,
+            canonical,
             id,
             edit,
             expected_rev,
@@ -326,8 +388,13 @@ impl HostAgentInputs {
         expected_rev: u64,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
         let canonical = self.canonical_ref(reference)?;
-        self.store
-            .agent_inputs_delete_host(&self.actor, &canonical, request_id, ids, expected_rev)
+        self.service.inputs(self.router.as_ref()).delete(
+            &self.context()?,
+            request_id,
+            canonical,
+            ids,
+            expected_rev,
+        )
     }
 
     pub fn send(
@@ -338,85 +405,13 @@ impl HostAgentInputs {
         expected_rev: u64,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
         let canonical = self.canonical_ref(reference)?;
-        let prepared = match self.store.agent_inputs_prepare_send(
-            &self.actor,
-            &canonical,
+        self.service.inputs(self.router.as_ref()).send(
+            &self.context()?,
             request_id,
+            canonical,
             ids,
             expected_rev,
-        )? {
-            aw_store::AgentInputSendStart::Replay(snapshot) => return Ok(snapshot),
-            aw_store::AgentInputSendStart::Prepared(prepared) => *prepared,
-        };
-
-        // Store authorization above intentionally precedes live-topology lookup.
-        let live = self.router.host_live_owner(&canonical)?;
-        let (owner, _session, _branch, site, epoch) = live.bound_peer_scope();
-        let owner = owner.clone();
-        let site = site.to_owned();
-        let bound = self.store.agent_inputs_bind_send_runtime(
-            &self.actor,
-            prepared,
-            owner,
-            &site,
-            epoch,
-        )?;
-
-        let segment = if let Some(control) = bound.control() {
-            match live.stage_host_authority_update(
-                control.turn,
-                &control.request_id,
-                control.boundary,
-                control.text(),
-            ) {
-                Ok(segment) => Some(segment),
-                Err(error) => {
-                    let _ = self.store.agent_inputs_abort_send(
-                        &bound,
-                        false,
-                        &format!("live Runtime rejected staged Send control: {error}"),
-                    );
-                    return Err(error);
-                }
-            }
-        } else {
-            None
-        };
-
-        match self
-            .store
-            .agent_inputs_commit_send(&self.actor, &bound, segment.as_ref())
-        {
-            Ok(snapshot) => {
-                let _ = self.router.wake_live_if_supported(&canonical);
-                Ok(snapshot)
-            }
-            Err(error) => {
-                if let (Some(control), Some(segment)) = (bound.control(), segment.as_ref()) {
-                    let withdrawn = live.withdraw_host_authority_update(
-                        control.turn,
-                        &control.request_id,
-                        segment.fingerprint,
-                    );
-                    let uncertain = withdrawn.is_err();
-                    let _ = self.store.agent_inputs_abort_send(
-                        &bound,
-                        uncertain,
-                        if uncertain {
-                            "Send publication failed and live control withdrawal was uncertain"
-                        } else {
-                            "Send publication failed; live control was withdrawn"
-                        },
-                    );
-                    if uncertain {
-                        return Err(Error::Conflict(
-                            "Agent input Send outcome is unknown; inspect before retry",
-                        ));
-                    }
-                }
-                Err(error)
-            }
-        }
+        )
     }
 }
 
@@ -3878,20 +3873,66 @@ mod tests {
         assert_eq!(replay.canonical_ref, created.canonical_ref);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        let staged = store
-            .agent_inputs_add(
-                &actor,
+        let service = aw_host::Service::from_store(store.clone());
+        let root_project = format!(
+            "/d:{}/i:{}/p:{}",
+            root_binding.domain_handle, root_binding.identity_handle, root_binding.project_handle,
+        );
+        let context =
+            aw_host::CallContext::from_trusted_host(&actor, &root_ref, &root_project).unwrap();
+        let inputs = service.inputs(router.as_ref());
+        let empty = inputs.list(&context, &created.canonical_ref).unwrap();
+        assert!(empty.items.is_empty());
+        let staged = inputs
+            .add(
+                &context,
+                "host-input-add-1",
                 &created.canonical_ref,
-                &[AgentInputAdd {
-                    text: "perform the follow-up".into(),
-                    intent: AgentInputIntent::Followup { after: Some(1) },
-                    before: None,
-                    after: None,
-                }],
-                None,
+                &[
+                    AgentInputAdd {
+                        text: "draft follow-up".into(),
+                        intent: AgentInputIntent::Followup { after: Some(1) },
+                        before: None,
+                        after: None,
+                    },
+                    AgentInputAdd {
+                        text: "discard this draft".into(),
+                        intent: AgentInputIntent::Followup { after: None },
+                        before: None,
+                        after: None,
+                    },
+                ],
+                Some(empty.inputs_rev),
             )
             .unwrap();
+        let edited = inputs
+            .edit(
+                &context,
+                "host-input-edit-1",
+                &created.canonical_ref,
+                &staged.items[0].id,
+                aw_store::AgentInputEdit {
+                    text: Some("perform the follow-up".into()),
+                    intent: None,
+                    before: None,
+                    after: None,
+                },
+                staged.inputs_rev,
+            )
+            .unwrap();
+        let staged = inputs
+            .delete(
+                &context,
+                "host-input-delete-1",
+                &created.canonical_ref,
+                &[staged.items[1].id.clone()],
+                edited.inputs_rev,
+            )
+            .unwrap();
+        assert_eq!(staged.items.len(), 1);
+        assert_eq!(staged.items[0].text, "perform the follow-up");
         let agent_rev_before_send = store.agent_get(&actor, &created.canonical_ref).unwrap().rev;
+        let original_owner = router.host_live_owner(&created.canonical_ref).unwrap();
         let host_inputs = HostAgentInputs::new(
             store.clone(),
             actor.clone(),
@@ -3899,8 +3940,14 @@ mod tests {
             router.clone(),
         )
         .unwrap();
-        let sent = host_inputs
+        assert_eq!(host_inputs.list(&created.canonical_ref).unwrap(), staged);
+        assert!(matches!(
+            host_inputs.list("a:relative"),
+            Err(Error::Denied(_))
+        ));
+        let sent = inputs
             .send(
+                &context,
                 "host-input-send-1",
                 &created.canonical_ref,
                 None,
@@ -3922,6 +3969,19 @@ mod tests {
         .await
         .expect("sent staged follow-up must enter the existing queue and execute once");
         assert!(followup_settled.rev > agent_rev_before_send);
+        let followup = original_owner
+            .queue_list()
+            .unwrap()
+            .into_iter()
+            .find(|fact| fact.claim.as_ref().is_some_and(|claim| claim.turn_id == 2))
+            .expect("the original owner must retain the settled follow-up");
+        let (_, session, branch, site, epoch) = original_owner.bound_peer_scope();
+        assert_eq!(followup.state, QueueState::Settled);
+        assert!(followup.request.request_id.starts_with("hi_"));
+        assert_eq!(followup.request.session_id, session);
+        assert_eq!(followup.request.branch_id, branch);
+        assert_eq!(followup.request.recipient_site, site);
+        assert_eq!(followup.request.writer_epoch, epoch);
         let send_replay = host_inputs
             .send(
                 "host-input-send-1",

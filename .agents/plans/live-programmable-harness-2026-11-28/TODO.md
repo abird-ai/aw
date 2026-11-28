@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; initial Agent-state service and stdio extraction implemented.
+Status: HP-1 in progress; Agent-state and staged Inputs service extractions implemented.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -23,10 +23,15 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Specify the bound SDK facade, lightweight public imports and explicit MCP server command behind those examples; runtime delivery remains pending.
 - [x] Surface graph-native execution and AI-native tools in the mature README and architecture, with a source-audited compact batch example.
 
-### This commit — native Agent-state service
+### `22bdf9d` — native Agent-state service
 
 - [x] Extract the real Agent-state subset into opt-in `aw-host/service`: borrowed trusted CallContext, shared Store-backed list/get/edit/admission/access operations, and existing stdio delegation with public projections.
 - [x] Revalidate the source baseline and qualify the native consumer, real stdio adapter, existing shared-owner regressions and default/minimal feature cuts.
+
+### This commit — native staged Inputs
+
+- [x] Extract staged Inputs list/add/edit/delete/send with concrete original-owner ports, legacy delegation and original Store receipt/uncertainty semantics; qualify real native/legacy replay and retained-owner rollback.
+- [x] Qualify original-owner uncertainty and replay with an external native consumer; compile the durable adapter and pass strict host Clippy.
 
 ## Uncommitted
 
@@ -114,7 +119,7 @@ See [LEARNING_AND_DELIVERY](LEARNING_AND_DELIVERY.md).
 
 ## Tests and verification
 
-The initial HP-1 state-service slice has focused runtime coverage below. Full
+The HP-1 Agent-state and staged Inputs slices have focused runtime coverage below. Full
 foundation runtime gates remain open; these checks do not establish SDK/MCP parity
 or live revision activation.
 The foundation reuses V1/V2/V7 plus the existing native composition scenario in V3.
@@ -180,10 +185,42 @@ dead-code warnings remain. The repository pins **1.98.1**; that toolchain was no
 available among the installed executables, so these are not pinned-toolchain
 results. No new test matrix or per-accessor checks were introduced.
 
-Still open: intact lifecycle/create/send/cancel extraction, full declared shared
-contracts, canonical operation-key receipts and control v2, attached SDK/MCP,
-composition and live activation. V1–V7 remain unchecked until their complete
-scenarios are implemented. The next extraction must retain existing create
-admission/activation and Input/Turn settlement rather than replacing them with
-bare Store mutations. This commit records the initial Agent-state implementation
-checkpoint.
+Commit `22bdf9d` records this initial Agent-state checkpoint. Its remaining staged
+Inputs work is now covered by the next extraction below; the broader foundation
+contracts and runtime gates remain open.
+
+### Staged Inputs checkpoint — 2026-11-28
+
+Baseline: `22bdf9d05df480a1c9fdc9562d5f3890ce18e9ad`. This commit records the staged Inputs extraction.
+
+- Native `Service::inputs(&runtime)` with typed `list/add/edit/delete/send`.
+- Concrete associated `InputOwner` retained across prepare/bind/stage/publication
+  and rollback; existing Router and Actor service supply the live operations.
+- Original Store request identities, authorization, CAS, custody and applied/
+  rejected/unknown receipts retained. Exact replay precedes live-owner lookup.
+- Legacy `HostAgentInputs` delegates to the facade and preserves denied-reference
+  wire errors. Existing stdio parsing/projection remains in its original adapter.
+- No new dependency, feature, storage migration, runtime registry or scheduler.
+  The native facet borrows its Store/runtime and avoids a temporary site clone.
+
+Owned source: `crates/aw-host/src/{lib.rs,service.rs,service/inputs.rs}`,
+`src/agent_lifecycle.rs`, `tests/host_inputs.rs`; this plan records the API and
+implementation status. The shared coordinator queue was not edited.
+
+Passed with installed Rust/Cargo **1.95.0**:
+
+| Check | Result |
+|---|---|
+| `cargo test -p aw-cli --lib --no-default-features --features durable --locked --offline agent_lifecycle::tests:: -- --test-threads=1` | 2 passed: native draft list/add/edit/delete/send, explicit authorized cross-Project target, original queue scope and exact legacy replay; root/child close through existing owners |
+| `cargo test -p aw-cli --test host_inputs --no-default-features --features durable --locked --offline uncertain_send_retains_original_owner_and_blocks_replay -- --exact` | 1 passed: actual Store/Agent/Router/controller, route removed after resolution, real staged segment rejected, uncertain withdrawal retained as Unknown, no repeated lookup/stage/wake, authentic cleanup and one provider invocation |
+| `cargo check -p aw-cli --bin aw --no-default-features --features durable --locked --offline` | Production adapter compiles |
+| `cargo clippy -p aw-host --lib --no-default-features --features service --locked --offline --no-deps -- -D warnings` | Passed |
+
+This adds one focused external failure scenario and extends the existing real
+lifecycle scenario; it creates no fixture matrix. Pinned Rust **1.98.1** remains
+unqualified. Full/minimal/stateless feature wiring is unchanged by this slice.
+
+Next: complete shared contract coverage and extract direct `agents.send(text)`,
+create/activation and cancel/close through their original owners. Direct send is
+not hidden `inputs.add` + `inputs.send`. Canonical control-v2 receipts, attached
+SDK/MCP, composition and live activation remain open; HP-1 and V1–V7 are not closed.

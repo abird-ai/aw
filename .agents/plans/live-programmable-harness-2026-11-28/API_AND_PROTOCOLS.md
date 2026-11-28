@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; initial native Agent-state subset recorded below.
+Status: target implementation specification; native Agent-state and staged Inputs subsets recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -16,7 +16,7 @@ foundation. HP-4 onward expand independent component implementations over it.
 
 | Surface | Current source | Proposed transition |
 |---|---|---|
-| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent-state facet | Extend Service through the same original owners |
+| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent-state and Inputs facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
 | Headless stdio | aw.rpc v1, underscore method names | Explicit aw.rpc v2 with dot-separated methods |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
@@ -35,9 +35,17 @@ The initial `aw-host/service` feature exposes `Service`, borrowed `CallContext`
 and `Agents`. The facet supports `list/get/edit/admission/access_list/access_set`
 with existing Store DTOs, errors and revision rules. The current stdio state
 adapter delegates to it while retaining legacy method names and JSON projections.
+`Service::inputs(&runtime)` also exposes staged `list/add/edit/delete/send`
+using the existing Input DTOs and mutation receipts. Its narrow generic
+`InputRuntime` / associated `InputOwner` contracts retain the original live owner
+through staging and rollback. Root `HostAgentInputs` delegates to this facade.
+This low-level composition takes the trusted runtime route explicitly; the
+planned bound SDK uses the already-configured route.
+
 See [FOUNDATIONS](FOUNDATIONS.md#initial-implementation--agent-state) for scope.
-The remaining contracts in this document are targets; this extraction does not
-advertise control v2, operation-key receipts, attached parity or an MCP server.
+The remaining contracts in this document are targets; these extractions do not
+advertise control v2, canonical operation-key receipts, attached parity or an MCP
+server. Staged `inputs.send` does not implement direct `agents.send(text)`.
 
 ### Foundation delivery contract
 
@@ -108,7 +116,7 @@ pub struct RequestMeta {
 impl Service {
     pub fn system(&self) -> System<'_>;
     pub fn agents(&self) -> Agents<'_>;
-    pub fn inputs(&self) -> Inputs<'_>;
+    pub fn inputs<'a, R: InputRuntime + ?Sized>(&'a self, runtime: &'a R) -> Inputs<'a, R>;
     pub fn jobs(&self) -> Jobs<'_>;
     pub fn harnesses(&self) -> Harnesses<'_>;
     pub fn extensions(&self) -> Extensions<'_>;

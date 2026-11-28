@@ -1,7 +1,7 @@
 # Foundations — shared contracts, composition and integrated live runtime
 
 Date: 2026-11-28 · Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: **HP-1 in progress; initial Agent-state extraction implemented, foundation exit open**
+Status: **HP-1 in progress; Agent-state and staged Inputs extractions implemented, foundation exit open**
 Scope: HP-1–HP-3 are identifiers local to this plan, not new global AW/DL-200 phases.
 Parent: [README](README.md) · [Design](DESIGN.md) · [Queue](TODO.md)
 Contracts: [API and protocols](API_AND_PROTOCOLS.md) · Later work: [Authoring](AUTHORING.md)
@@ -104,13 +104,40 @@ The first extraction is available under the opt-in `aw-host/service` feature:
 This is a native state-service extraction, not delivery of the complete target
 control contract. It retains existing Store CAS and optional admission-revision
 semantics; operation-key receipts, budgets and owner-local observation remain open.
-Creation, Input send/cancel and close still belong to the existing lifecycle/Input
-composition. Their admission, activation and settlement must move intact in the
-next extraction; a bare Store create or close is not an equivalent replacement.
+At that checkpoint, creation, Input send/cancel and close remained in the original
+lifecycle/Input composition. The staged Inputs extraction below now shares its
+Send orchestration; create/activation and cancel/close still require intact
+extraction rather than replacement with bare Store mutations.
 Attached Rust, control v2 and the MCP server have not been added by this slice.
 
 The public-consumer scenario and real stdio integration check are recorded in
 [TODO](TODO.md). HP-1 and all foundation exit gates below remain open.
+
+### Staged Inputs — original runtime composition
+
+Baseline: `22bdf9d05df480a1c9fdc9562d5f3890ce18e9ad`.
+
+- `Service::inputs(&runtime)` returns borrowed `Inputs<'_, R>` with the existing
+  typed `list/add/edit/delete/send` operations and original request identities.
+- `InputRuntime` resolves one concrete associated `InputOwner` and wakes the
+  existing worker. The owner exposes its borrowed principal/site/epoch binding,
+  stages a control and withdraws that exact segment. These are trusted host
+  integration contracts; no wire request can provide runtime authority.
+- The original Router and Actor service implement those contracts. The legacy
+  `HostAgentInputs` delegates through the native facade, preserving its denied
+  reference errors and the current stdio response projection.
+- Send preserves Store prepare/replay → authorized owner resolution → runtime
+  binding → live staging → durable publication → best-effort wake. Publication
+  failure withdraws through the same retained owner; uncertain withdrawal keeps
+  the original unknown receipt and refuses blind replay.
+- The facet and ports use concrete generic dispatch and borrowed handles. No new
+  runtime dependency, schema, registry, queue or scheduler is introduced.
+
+This is staged `inputs.send`, not the separate planned `agents.send(text)`.
+The latter must use direct original Input admission, not hidden draft mutations.
+The low-level native API takes its runtime route explicitly; the planned bound
+SDK uses the host's configured route. This keeps the Store service independent
+of the application-specific Router while allowing native static dispatch.
 
 ### Entry and exit
 

@@ -1,4 +1,4 @@
-//! Typed native access to the host's original durable Agent state.
+//! Typed native access to the host's original Agent state and staged Inputs.
 //!
 //! This facade shares a `SessionStore`; it does not create another Agent,
 //! lifecycle owner, runtime or mutation ledger. The initial methods preserve
@@ -10,10 +10,14 @@ use aw_agent_core::{Error, PrincipalId, Result};
 use aw_store::SessionStore;
 use aw_tools::execution_ref::ExecutionRef;
 
+pub mod inputs;
+
 pub use aw_store::{
-    AgentAccessEntry, AgentAccessSnapshot, AgentAdmission, AgentLifecycle, AgentPermissions,
-    AgentSnapshot,
+    AgentAccessEntry, AgentAccessSnapshot, AgentAdmission, AgentInputAdd, AgentInputEdit,
+    AgentInputIntent, AgentInputPlanItem, AgentInputPlanSnapshot, AgentInputSendControl,
+    AgentLifecycle, AgentPermissions, AgentSnapshot,
 };
+pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
 
 /// Reusable native service over the host's existing durable Store.
 ///

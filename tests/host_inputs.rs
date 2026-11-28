@@ -1,0 +1,253 @@
+//! Public host Inputs over the real Store, Router and original Actor owner.
+#![cfg(all(feature = "durable", unix))]
+
+use aw::{actor_owner, agent_jobs};
+use aw_agent_core::{
+    provider::{CompletionFuture, DeltaSink, Provider},
+    Agent, AgentOptions, AuthoritySegment, CancellationToken, Error, Message, PrincipalId, Result,
+};
+use aw_host::{
+    service::{
+        AgentInputAdd, AgentInputIntent, AgentInputSendControl, InputOwner, InputOwnerBinding,
+        InputRuntime,
+    },
+    CallContext, Service,
+};
+use aw_store::{AuthoritySteerState, SessionBinding, SessionStore};
+use aw_store_api::SessionBackend as _;
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Notify;
+
+struct Temp(PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct BlockingProvider {
+    entered: Arc<Notify>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Provider for BlockingProvider {
+    fn stream<'a>(
+        &'a self,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a mut DeltaSink<'_>,
+    ) -> CompletionFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+#[derive(Default)]
+struct Observed {
+    calls: Vec<&'static str>,
+    original_segment: Option<AuthoritySegment>,
+}
+
+struct FaultRuntime {
+    router: Arc<agent_jobs::Router>,
+    observed: Arc<Mutex<Observed>>,
+}
+
+struct FaultOwner {
+    original: actor_owner::Service,
+    observed: Arc<Mutex<Observed>>,
+}
+
+impl InputRuntime for FaultRuntime {
+    type Owner = FaultOwner;
+
+    fn owner(&self, canonical_ref: &str) -> Result<Self::Owner> {
+        self.observed.lock().unwrap().calls.push("resolve");
+        let original = InputRuntime::owner(self.router.as_ref(), canonical_ref)?;
+        // Routing may disappear after resolution. Rollback must use the
+        // retained original owner, not perform a second topology lookup.
+        self.router.clear_live_owner(canonical_ref)?;
+        Ok(FaultOwner {
+            original,
+            observed: self.observed.clone(),
+        })
+    }
+
+    fn wake(&self, canonical_ref: &str) -> Result<()> {
+        self.observed.lock().unwrap().calls.push("wake");
+        InputRuntime::wake(self.router.as_ref(), canonical_ref)
+    }
+}
+
+impl InputOwner for FaultOwner {
+    fn binding(&self) -> InputOwnerBinding<'_> {
+        InputOwner::binding(&self.original)
+    }
+
+    fn stage(&self, control: &AgentInputSendControl) -> Result<AuthoritySegment> {
+        let mut segment = InputOwner::stage(&self.original, control)?;
+        let mut observed = self.observed.lock().unwrap();
+        observed.calls.push("stage");
+        observed.original_segment = Some(segment.clone());
+        // Corrupt only the returned receipt. The real Runtime still holds its
+        // authentic segment; both durable accept and mismatched withdrawal
+        // must fail rather than fabricate a successful rollback.
+        segment.fingerprint = [0; 32];
+        Ok(segment)
+    }
+
+    fn withdraw(&self, control: &AgentInputSendControl, segment: &AuthoritySegment) -> Result<()> {
+        self.observed.lock().unwrap().calls.push("withdraw");
+        InputOwner::withdraw(&self.original, control, segment)
+    }
+}
+
+#[tokio::test]
+async fn uncertain_send_retains_original_owner_and_blocks_replay() {
+    let temp = Temp(std::env::temp_dir().join(format!(
+        "aw-host-inputs-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    aw_platform::ensure_private_dir(&temp.0).unwrap();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let (session, branch) = store
+        .create(
+            &actor,
+            "host input uncertainty",
+            SessionBinding {
+                working_directory: temp.0.clone(),
+                tool_root: temp.0.clone(),
+                system_prompt: "system".into(),
+                profile_hint: "fixture".into(),
+                model_hint: "model".into(),
+                destination_fingerprint: "0".repeat(64),
+            },
+        )
+        .unwrap();
+    let binding = store
+        .agent_binding(&actor, &session.id, &branch.id)
+        .unwrap();
+    let project = format!(
+        "/d:{}/i:{}/p:{}",
+        binding.domain_handle, binding.identity_handle, binding.project_handle
+    );
+    let canonical = format!("{project}/a:{}", binding.agent_handle);
+    let entered = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut agent = Agent::builder(
+        Arc::new(BlockingProvider {
+            entered: entered.clone(),
+            calls: calls.clone(),
+        }),
+        AgentOptions::new("fixture", "model"),
+    )
+    .build()
+    .unwrap();
+    let (view, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
+    agent
+        .load_history(view.history, Some(Arc::new(journal)))
+        .unwrap();
+    agent
+        .bind_execution_owner(store.agent_execution_binding(&actor, &canonical).unwrap())
+        .unwrap();
+    let owner =
+        actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
+            .unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    router
+        .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
+        .unwrap();
+    owner
+        .submit_bound_text(&agent, "keep this turn active")
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let running_owner = owner.clone();
+    let running_cancel = cancel.clone();
+    let running = tokio::spawn(async move {
+        running_owner
+            .run_once_with_cancel(&mut agent, running_cancel, |_| Ok(()))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("the original provider must be running before staging control");
+
+    let observed = Arc::new(Mutex::new(Observed::default()));
+    let runtime = FaultRuntime {
+        router: router.clone(),
+        observed: observed.clone(),
+    };
+    let service = Service::from_store(store.clone());
+    let context = CallContext::from_trusted_host(&actor, &canonical, &project).unwrap();
+    let inputs = service.inputs(&runtime);
+    let staged = inputs
+        .add(
+            &context,
+            "stage-control",
+            ".",
+            &[AgentInputAdd {
+                text: "a control whose acceptance cannot be confirmed".into(),
+                intent: AgentInputIntent::Steer { turn: 1 },
+                before: None,
+                after: None,
+            }],
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        inputs.send(&context, "send-control", ".", None, staged.inputs_rev),
+        Err(Error::Conflict(message)) if message.contains("outcome is unknown")
+    ));
+    assert!(!router.has_live_owner(&canonical).unwrap());
+    assert_eq!(inputs.list(&context, ".").unwrap(), staged);
+    assert!(owner.queue_list().unwrap().is_empty());
+    let segment = observed.lock().unwrap().original_segment.clone().unwrap();
+    let fact = store
+        .authority_steer_fact(&actor, &session.id, &segment.boundary_id)
+        .unwrap();
+    assert_eq!(fact.state, AuthoritySteerState::Unknown);
+    assert!(fact.segment_fingerprint.is_none());
+    assert!(matches!(
+        inputs.send(&context, "send-control", ".", None, staged.inputs_rev),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        observed.lock().unwrap().calls,
+        ["resolve", "stage", "withdraw"]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // The authentic receipt still withdraws from the originally retained
+    // controller, proving the failed rollback never discarded that segment.
+    owner
+        .withdraw_host_authority_update(1, &segment.boundary_id, segment.fingerprint)
+        .unwrap();
+    cancel.cancel();
+    let turn = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("cleanup must settle the original running turn")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.outcome, aw_agent_core::Outcome::Cancelled);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store
+            .authority_steer_fact(&actor, &session.id, &segment.boundary_id)
+            .unwrap(),
+        fact
+    );
+}

@@ -1,7 +1,7 @@
 //! Reusable host composition over the original Agent, Actor, Job and Session owners.
 //!
 //! `LocalHost` provides direct local composition. The optional `service` feature
-//! adds typed access to the original durable Agent state.
+//! adds typed access to the original durable Agent state and staged Inputs.
 
 #![forbid(unsafe_code)]
 

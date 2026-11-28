@@ -5,7 +5,7 @@ Co-authors: ChatGPT GPT-6 Astra Pro
 Owner: @chatgpt-aw-harness-design (plan coordination)
 Date: 2026-11-28 (Asia/Singapore)
 Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: **HP-1 implementation started: typed Agent-state service and stdio integration. HP-1–3 foundation exit remains open; see [TODO](TODO.md) for delivered scope and checks.**
+Status: **HP-1 in progress: native Agent state and staged Inputs share their original owners with the stdio adapters. HP-1–3 foundation exit remains open; see [TODO](TODO.md) for delivered scope and checks.**
 
 ## Goal
 
