@@ -1357,7 +1357,7 @@ actual invocation actor and exact binding. Final `begin_with_harness` rechecks
 inside the original admission transaction and records the association with the
 run. A bound Store with an unprepared Agent refuses; it never executes legacy
 handles under a new label. Same-context retries must retain their first admitted
-harness. Historical unbound runs remain absent. The unchanged `TurnStart` format
+harness. Historical runs without a capture remain absent. The unchanged `TurnStart` format
 keeps JSONL compatibility; journals without the new port refuse exact admission.
 
 Native `Service::harnesses().binding(context, agent_ref)` returns an optional
@@ -1367,6 +1367,66 @@ and MCP `aw_harnesses_binding` return
 `{ agent_ref, binding: null | { agent_ref, revision, digest, binding_revision } }`.
 The field is required even when null. Binding revisions are positive decimal
 strings on the wire. These reads assert durable selection, not live readiness.
+
+### Implemented operation constraints
+
+The original operation owner chooses the execution constraint. Applications bind
+an existing receipt identity; they cannot supply a pin to override an operation:
+
+```rust
+{
+    let _attempt = handle.bind_pipeline_attempt_scoped(&run.id, &attempt.id)?;
+    // Ordinary Agent execution; the journal resolves and checks this receipt.
+}
+
+{
+    let _retry = handle.bind_retry_operation_scoped(operation.id.clone())?;
+    // Retry execution; the first admitted run supplies the required harness.
+}
+```
+
+These native guards retain transient owner IDs only. Drop clears their own binding
+instance, including on early error or cancellation; it does not alter a durable
+receipt or authorize a retry. The pipeline adapter uses the existing feature.
+Routing receipts remain independently composable and keep their original checks.
+
+Schema 65 stores three provenance states on original runs:
+
+| Original run association | Meaning |
+|---|---|
+| Absent row | Historical capture unavailable |
+| Null revision and binding revision zero | Explicitly unbound admission |
+| Exact revision and positive binding revision | Exact admitted selection |
+
+The migration preserves existing exact rows and does not backfill historical
+absence. A retry inherits its first original run's state. New ordinary work uses
+the current Agent binding. Existing wire binding reads still return an optional
+exact binding; they do not claim that absence proves a captured unbound history.
+
+A new pipeline captures its original target and constraint during admission when
+the target is known, or once at first Agent-target intent when it is not. The
+original pipeline owns an immutable association. Later steps cannot retarget it
+or adopt a newer default. A version marker keeps pre-migration pipelines legacy.
+The original attempt owns its one-time target and native-run link; settlement
+verifies the actual linked run before advancing the pipeline. The CLI renders a
+pipeline template once and captures the effective prompt digest with the target;
+the raw pipeline input remains unchanged. A durable retry preserves its already
+rendered original prompt.
+
+`TurnJournal::validate_harness(identity, prompt, prepared_pin)` rechecks owner,
+input, exact target and native custody before context/Prompt hooks. Retry also
+checks original head, destination and persisted permission. Final admission
+rechecks in the existing transaction before recording the native run and its
+harness association. Current access to private candidates is required at both
+points and before every provider invocation. An active original run retains its
+own constraint when the future default or admission hold changes. Carried binding
+revisions describe the original selection; they do not advance a retry branch's
+current default. Admission takes its transient bindings before scheduling the
+blocking transaction worker, so cancellation cannot turn it into ordinary work.
+
+This establishes selection and admission semantics. Automatic reconstruction of
+missing native implementations, live expected-binding activation, and broader
+routing/planner controller integration remain foundation work.
 
 ### Resolved preparation and activation — target
 

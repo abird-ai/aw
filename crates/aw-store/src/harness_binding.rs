@@ -1,4 +1,4 @@
-//! Initial native adoption; exact execution identity stays with the original run.
+//! Native adoption and constraints retained by the original operation owners.
 use crate::{
     actor_queue, agent_owner, audit, db, harness, host_operation, turn_observation,
     workspace_writer, AgentPermission, SessionStore,
@@ -53,89 +53,225 @@ fn pin(binding: &HarnessBinding) -> HarnessExecutionPin {
     }
 }
 
-pub(crate) fn validate_admission_in(
+/// The original operation owner, rather than a caller-provided pin, selects this
+/// constraint. Historical absence must never become a reconstructed selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HarnessConstraint {
+    Legacy,
+    Unbound,
+    Exact(HarnessExecutionPin),
+}
+
+pub(crate) fn current_constraint_in(
     connection: &Connection,
     caller: &PrincipalId,
     session: &str,
     branch: &str,
-    prepared: Option<&HarnessExecutionPin>,
-) -> Result<Option<HarnessBinding>> {
-    // Preserve the legacy path without granting it a synthetic exact identity.
+) -> Result<HarnessConstraint> {
     let selected: Option<String> = db(connection.query_row(
         "SELECT desired_harness_revision FROM agent_state_current
          WHERE session_id=?1 AND branch_id=?2",
         params![session, branch],
         |row| row.get(0),
     ))?;
-    if selected.is_none() && prepared.is_none() {
-        return Ok(None);
+    if selected.is_none() {
+        return Ok(HarnessConstraint::Unbound);
     }
-    let agent = agent_owner::AgentKey::new(session, branch);
-    let reference = agent_owner::canonical_ref(connection, agent)?;
+    let reference =
+        agent_owner::canonical_ref(connection, agent_owner::AgentKey::new(session, branch))?;
     let scope = harness::authorize_origin(connection, caller, &reference, false)?;
-    let binding = binding_in(connection, caller, &scope)?.ok_or(Error::Denied(
-        "prepared harness has no selected Agent binding",
-    ))?;
+    let binding = binding_in(connection, caller, &scope)?
+        .ok_or(Error::Storage("selected harness binding disappeared"))?;
+    Ok(HarnessConstraint::Exact(pin(&binding)))
+}
+
+pub(crate) fn constraint_from_run_in(
+    connection: &Connection,
+    run: &str,
+) -> Result<HarnessConstraint> {
+    let row: Option<(Option<String>, Option<String>, Option<String>, Option<u64>)> =
+        db(connection
+            .query_row(
+                "SELECT h.run_id,h.revision,c.digest,h.binding_revision
+             FROM runs r LEFT JOIN run_harness h ON h.run_id=r.id
+             LEFT JOIN harness_candidates c ON c.revision=h.revision
+             WHERE r.id=?1",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional())?;
+    match row {
+        Some((None, None, None, None)) => Ok(HarnessConstraint::Legacy),
+        Some((Some(_), None, None, Some(0))) => Ok(HarnessConstraint::Unbound),
+        Some((Some(_), Some(revision), Some(digest), Some(binding_revision))) => {
+            let pin = HarnessExecutionPin {
+                revision,
+                digest,
+                binding_revision,
+            };
+            pin.validate()?;
+            Ok(HarnessConstraint::Exact(pin))
+        }
+        None => Err(Error::Denied("original admitted run is unavailable")),
+        _ => Err(Error::Storage("invalid admitted harness constraint")),
+    }
+}
+
+/// Check current access to the retained candidate without consulting a newer
+/// desired binding. Admission lifecycle is checked separately; holding future
+/// admission does not rewrite a running Turn's identity.
+pub(crate) fn validate_constraint_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    session: &str,
+    branch: &str,
+    constraint: &HarnessConstraint,
+    prepared: Option<&HarnessExecutionPin>,
+) -> Result<Option<HarnessBinding>> {
+    let expected = match constraint {
+        HarnessConstraint::Legacy | HarnessConstraint::Unbound => {
+            return if prepared.is_none() {
+                Ok(None)
+            } else {
+                Err(Error::Conflict("operation has no exact harness selection"))
+            };
+        }
+        HarnessConstraint::Exact(expected) => expected,
+    };
+    expected.validate()?;
+    let reference =
+        agent_owner::canonical_ref(connection, agent_owner::AgentKey::new(session, branch))?;
+    let scope = harness::authorize_origin(connection, caller, &reference, false)?;
+    let digest = harness::candidate_digest_in(connection, caller, &scope, &expected.revision)?;
+    if digest != expected.digest {
+        return Err(Error::Storage(
+            "admitted harness digest differs from candidate",
+        ));
+    }
     let prepared = prepared.ok_or(Error::Denied(
         "selected harness requires its exact native preparation",
     ))?;
     prepared.validate()?;
-    if prepared.revision != binding.revision
-        || prepared.digest != binding.digest
-        || prepared.binding_revision != binding.binding_revision
-    {
+    if prepared != expected {
         return Err(Error::Conflict(
-            "prepared harness differs from selected binding",
+            "prepared harness differs from operation constraint",
         ));
     }
-    let (lifecycle, admission) = agent_owner::lifecycle(connection, agent)?;
+    Ok(Some(HarnessBinding {
+        agent_ref: reference,
+        revision: expected.revision.clone(),
+        digest,
+        binding_revision: expected.binding_revision,
+    }))
+}
+
+pub(crate) fn require_open_admission_in(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+) -> Result<()> {
+    let (lifecycle, admission) =
+        agent_owner::lifecycle(connection, agent_owner::AgentKey::new(session, branch))?;
     if lifecycle != "open" || admission != "open" {
         return Err(Error::Denied("harness Agent is not open for admission"));
     }
-    Ok(Some(binding))
+    Ok(())
 }
 
-pub(crate) fn require_retry_in(
+pub(crate) fn retry_constraint_in(
     connection: &Connection,
+    caller: &PrincipalId,
     operation: &str,
-    current: Option<&HarnessBinding>,
-) -> Result<()> {
-    let previous: Option<(Option<String>, Option<String>, Option<u64>)> = db(connection
+) -> Result<HarnessConstraint> {
+    let row: Option<(String, String, String, String, String)> = db(connection
         .query_row(
-            "SELECT h.revision,c.digest,h.binding_revision
-             FROM runs r LEFT JOIN run_harness h ON h.run_id=r.id
-             LEFT JOIN harness_candidates c ON c.revision=h.revision
-             WHERE r.operation_id=?1 ORDER BY r.attempt_no LIMIT 1",
+            "SELECT session_id,origin_head,actor,state,retry_policy_json
+         FROM llm_operations WHERE id=?1",
             [operation],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional())?;
-    match (previous, current) {
-        (Some((None, None, None)), None) => Ok(()),
-        (Some((Some(revision), Some(digest), Some(binding_revision))), Some(current))
-            if revision == current.revision
-                && digest == current.digest
-                && binding_revision == current.binding_revision =>
-        {
-            Ok(())
-        }
-        (None, _) => Err(Error::Storage(
-            "retry operation has no original admitted run",
-        )),
-        _ => Err(Error::Conflict(
-            "retry must retain its original admitted harness",
-        )),
+    let (session, head, actor, state, policy) = row.ok_or(Error::Denied(
+        "retry operation is unavailable or not permitted",
+    ))?;
+    crate::authorize(connection, &session, caller, true)?;
+    if actor != caller.as_str() {
+        return Err(Error::Denied("retry must retain its original actor"));
     }
+    crate::context::authorize_node(connection, &session, &head, caller)?;
+    if !matches!(
+        state.as_str(),
+        "interrupted" | "failed" | "needs_attention" | "retry_scheduled"
+    ) {
+        return Err(Error::Conflict("operation is not awaiting retry"));
+    }
+    let policy: crate::RetryPolicy = crate::decode(&policy)?;
+    policy.validate()?;
+    let schedule: Option<String> = db(connection
+        .query_row(
+            "SELECT state FROM retry_schedules WHERE operation_id=?1",
+            [operation],
+            |row| row.get(0),
+        )
+        .optional())?;
+    match policy.mode {
+        crate::RetryMode::Interactive if schedule.as_deref() != Some("waiting_user") => {
+            return Err(Error::Denied(
+                "interactive retry requires its original authorization",
+            ));
+        }
+        crate::RetryMode::Autonomous if schedule.as_deref() != Some("claimed") => {
+            return Err(Error::Denied(
+                "autonomous retry requires its original due claim",
+            ));
+        }
+        _ => {}
+    }
+    let attempts: u32 = db(connection.query_row(
+        "SELECT count(*) FROM llm_attempts WHERE operation_id=?1",
+        [operation],
+        |row| row.get(0),
+    ))?;
+    if attempts >= policy.max_attempts.max(1) {
+        return Err(Error::Conflict("retry policy exhausted before dispatch"));
+    }
+    let run: String = db(connection
+        .query_row(
+            "SELECT id FROM runs WHERE operation_id=?1 ORDER BY attempt_no LIMIT 1",
+            [operation],
+            |row| row.get(0),
+        )
+        .optional())?
+    .ok_or(Error::Storage(
+        "retry operation has no original admitted run",
+    ))?;
+    constraint_from_run_in(connection, &run)
 }
 
-pub(crate) fn record_in(
+pub(crate) fn record_constraint_in(
     connection: &Connection,
     run: &str,
-    binding: &HarnessBinding,
+    constraint: &HarnessConstraint,
 ) -> Result<()> {
+    let (revision, binding_revision) = match constraint {
+        HarnessConstraint::Legacy => return Ok(()),
+        HarnessConstraint::Unbound => (None, 0),
+        HarnessConstraint::Exact(pin) => {
+            pin.validate()?;
+            (Some(pin.revision.as_str()), pin.binding_revision)
+        }
+    };
     db(connection.execute(
         "INSERT INTO run_harness(run_id,revision,binding_revision) VALUES(?1,?2,?3)",
-        params![run, binding.revision, binding.binding_revision],
+        params![run, revision, binding_revision],
     ))?;
     Ok(())
 }
@@ -329,7 +465,7 @@ impl SessionStore {
             .query_row(
                 "SELECT h.revision,h.binding_revision FROM runs r
                  JOIN run_harness h ON h.run_id=r.id
-                 WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3",
+                 WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3 AND h.revision IS NOT NULL",
                 params![authority.session, authority.branch, turn_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -497,7 +633,16 @@ mod tests {
         {
             let connection = store.connection().unwrap();
             connection.execute_batch(
-                "DROP TABLE run_harness;
+                "DROP TABLE pipeline_harness_constraints;
+                 DROP TRIGGER pipeline_step_agent_target_immutable;
+                 DROP TRIGGER pipeline_step_native_run_immutable;
+                 DROP INDEX pipeline_step_native_run;
+                 ALTER TABLE pipeline_step_attempts DROP COLUMN native_run_id;
+                 ALTER TABLE pipeline_step_attempts DROP COLUMN agent_prompt_sha256;
+                 ALTER TABLE pipeline_step_attempts DROP COLUMN agent_branch_id;
+                 ALTER TABLE pipeline_step_attempts DROP COLUMN agent_session_id;
+                 ALTER TABLE pipeline_runs DROP COLUMN harness_constraint_version;
+                 DROP TABLE run_harness;
                  ALTER TABLE agent_state_current DROP COLUMN harness_binding_rev;
                  ALTER TABLE agent_state_current DROP COLUMN desired_harness_revision;
                  UPDATE store_meta SET value='63' WHERE key='schema_epoch';
@@ -524,7 +669,7 @@ mod tests {
             binding_revision: 1,
         };
         assert!(handle
-            .validate_harness(&start.identity, Some(&pin))
+            .validate_harness(&start.identity, &start.prompt, Some(&pin))
             .await
             .is_err());
         assert!(handle
@@ -626,14 +771,14 @@ mod tests {
             )
             .is_err());
         assert!(handle
-            .validate_harness(&start.identity, None)
+            .validate_harness(&start.identity, &start.prompt, None)
             .await
             .is_err());
         assert!(handle.begin(start.clone()).await.is_err());
         let mut wrong = pin.clone();
         wrong.digest = "0".repeat(64);
         assert!(handle
-            .validate_harness(&start.identity, Some(&wrong))
+            .validate_harness(&start.identity, &start.prompt, Some(&wrong))
             .await
             .is_err());
         assert!(handle
@@ -665,7 +810,7 @@ mod tests {
             )
             .unwrap();
         assert!(handle
-            .validate_harness(&start.identity, Some(&pin))
+            .validate_harness(&start.identity, &start.prompt, Some(&pin))
             .await
             .is_err());
         assert!(handle
@@ -717,7 +862,11 @@ mod tests {
             .is_err());
         let collaborator_start = turn_start(&collaborator);
         assert!(handle
-            .validate_harness(&collaborator_start.identity, Some(&pin))
+            .validate_harness(
+                &collaborator_start.identity,
+                &collaborator_start.prompt,
+                Some(&pin)
+            )
             .await
             .is_err());
         assert!(handle
@@ -726,7 +875,7 @@ mod tests {
             .is_err());
 
         handle
-            .validate_harness(&start.identity, Some(&pin))
+            .validate_harness(&start.identity, &start.prompt, Some(&pin))
             .await
             .unwrap();
         // Current authority is checked again after successful preflight.
@@ -796,8 +945,17 @@ mod tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-            require_retry_in(&connection, &operation, Some(&binding)).unwrap();
-            assert!(require_retry_in(&connection, &operation, None).is_err());
+            let run: String = connection
+                .query_row(
+                    "SELECT id FROM runs WHERE operation_id=?1 ORDER BY attempt_no LIMIT 1",
+                    [&operation],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                constraint_from_run_in(&connection, &run).unwrap(),
+                HarnessConstraint::Exact(pin.clone()),
+            );
         }
 
         let (legacy_session, legacy_branch, legacy_ref) = create(&store, &owner, &temp.0);
@@ -806,7 +964,7 @@ mod tests {
             .unwrap();
         let legacy_start = turn_start(&owner);
         legacy
-            .validate_harness(&legacy_start.identity, None)
+            .validate_harness(&legacy_start.identity, &legacy_start.prompt, None)
             .await
             .unwrap();
         legacy.begin(legacy_start.clone()).await.unwrap();
@@ -849,12 +1007,208 @@ mod tests {
         );
         let (_, restored) = reopened.activate(&owner, &session.id, &branch.id).unwrap();
         assert!(restored
-            .validate_harness(&start.identity, None)
+            .validate_harness(&start.identity, &start.prompt, None)
             .await
             .is_err());
         restored
-            .validate_harness(&start.identity, Some(&pin))
+            .validate_harness(&start.identity, &start.prompt, Some(&pin))
             .await
             .unwrap();
+    }
+    #[tokio::test]
+    async fn retry_retains_original_harness_across_defaults_forks_and_current_revocation() {
+        let temp = PrivateTemp::new();
+        let owner = PrincipalId::new("internal:fixture:harness-retry-owner").unwrap();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let (session, branch, reference) = create(&store, &owner, &temp.0);
+        let candidate = store
+            .host_harness_prepare(&owner, &reference, "original", definition())
+            .unwrap();
+        let binding = store
+            .host_harness_bind_native(
+                &owner,
+                &reference,
+                &reference,
+                candidate.revision.as_str(),
+                &candidate.digest,
+            )
+            .unwrap();
+        let pin = pin(&binding);
+        let mut revised = definition();
+        revised.name = "future default".into();
+        let future = store
+            .host_harness_prepare(&owner, &reference, "future", revised)
+            .unwrap();
+        let future_pin = HarnessExecutionPin {
+            revision: future.revision.as_str().to_owned(),
+            digest: future.digest,
+            binding_revision: 2,
+        };
+        let (_, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        let start = turn_start(&owner);
+        handle
+            .begin_with_harness(start.clone(), pin.clone())
+            .await
+            .unwrap();
+        // Fixture-only mutation models a future activation. No public activation
+        // capability is introduced by the constraint implementation.
+        {
+            let connection = store.connection().unwrap();
+            connection.execute(
+                "UPDATE agent_state_current SET desired_harness_revision=?1,harness_binding_rev=2
+                 WHERE session_id=?2 AND branch_id=?3",
+                params![future_pin.revision,session.id,branch.id],
+            ).unwrap();
+            assert_eq!(
+                current_constraint_in(&connection, &owner, &session.id, &branch.id).unwrap(),
+                HarnessConstraint::Exact(future_pin.clone()),
+            );
+        }
+        handle
+            .validate_harness(&start.identity, &start.prompt, Some(&pin))
+            .await
+            .unwrap();
+        assert!(handle
+            .validate_harness(&start.identity, &start.prompt, Some(&future_pin),)
+            .await
+            .is_err());
+        let mut failed = completed(&start);
+        failed.outcome = Outcome::Failed;
+        failed.answer.clear();
+        failed.error = Some("fixture stopped before provider dispatch".into());
+        handle.finish(failed).await.unwrap();
+        let operation: String = store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT operation_id FROM runs WHERE session_id=?1 AND turn_id=1",
+                [&session.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let original = store.authorize_retry(&owner, &operation).unwrap();
+        let fork = store
+            .fork(
+                &owner,
+                &session.id,
+                "same-context-retry",
+                &original.origin_head,
+            )
+            .unwrap();
+        let (view, retry) = store.activate(&owner, &session.id, &fork.id).unwrap();
+        let mut retry_start = start.clone();
+        retry_start.turn_id = view.session.next_turn;
+        let guard = retry
+            .bind_retry_operation_scoped(operation.clone())
+            .unwrap();
+        assert!(retry
+            .validate_harness(&retry_start.identity, &retry_start.prompt, None)
+            .await
+            .is_err());
+        assert!(retry
+            .validate_harness(
+                &retry_start.identity,
+                &retry_start.prompt,
+                Some(&future_pin),
+            )
+            .await
+            .is_err());
+        assert!(retry
+            .validate_harness(&retry_start.identity, "different input", Some(&pin),)
+            .await
+            .is_err());
+        let mut wrong_destination = retry_start.identity.clone();
+        wrong_destination.model = "different-model".into();
+        assert!(retry
+            .validate_harness(&wrong_destination, &retry_start.prompt, Some(&pin),)
+            .await
+            .is_err());
+        retry
+            .validate_harness(&retry_start.identity, &retry_start.prompt, Some(&pin))
+            .await
+            .unwrap();
+        // Passing preflight does not cache permission for final admission.
+        let user = crate::user_for_principal(&store.connection().unwrap(), &owner)
+            .unwrap()
+            .unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE domain_memberships SET status='revoked' WHERE user_id=?1",
+                [&user],
+            )
+            .unwrap();
+        assert!(retry
+            .begin_with_harness(retry_start.clone(), pin.clone())
+            .await
+            .is_err());
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE domain_memberships SET status='active' WHERE user_id=?1",
+                [&user],
+            )
+            .unwrap();
+        drop(guard);
+        let guard = retry
+            .bind_retry_operation_scoped(operation.clone())
+            .unwrap();
+        retry
+            .begin_with_harness(retry_start.clone(), pin.clone())
+            .await
+            .unwrap();
+        retry.finish(completed(&retry_start)).await.unwrap();
+        drop(guard);
+        {
+            let connection = store.connection().unwrap();
+            let mut statement = connection
+                .prepare("SELECT id FROM runs WHERE operation_id=?1 ORDER BY attempt_no")
+                .unwrap();
+            let runs = statement
+                .query_map([&operation], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(runs.len(), 2);
+            for run in runs {
+                assert_eq!(
+                    constraint_from_run_in(&connection, &run).unwrap(),
+                    HarnessConstraint::Exact(pin.clone()),
+                );
+            }
+            assert_eq!(
+                current_constraint_in(&connection, &owner, &session.id, &fork.id).unwrap(),
+                HarnessConstraint::Unbound,
+            );
+        }
+        // An ordinary new operation remains governed by its Agent default.
+        assert!(retry
+            .validate_harness(&retry_start.identity, &retry_start.prompt, Some(&pin),)
+            .await
+            .is_err());
+        let (unbound_session, unbound_branch, _) = create(&store, &owner, &temp.0);
+        let (_, unbound) = store
+            .activate(&owner, &unbound_session.id, &unbound_branch.id)
+            .unwrap();
+        let unbound_start = turn_start(&owner);
+        unbound.begin(unbound_start.clone()).await.unwrap();
+        unbound.finish(completed(&unbound_start)).await.unwrap();
+        let connection = store.connection().unwrap();
+        let run: String = connection
+            .query_row(
+                "SELECT id FROM runs WHERE session_id=?1",
+                [&unbound_session.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            constraint_from_run_in(&connection, &run).unwrap(),
+            HarnessConstraint::Unbound
+        );
+        assert!(connection
+            .execute("DELETE FROM run_harness WHERE run_id=?1", [&run])
+            .is_err());
     }
 }

@@ -335,6 +335,7 @@ pub trait TurnJournal: Send + Sync {
     fn validate_harness<'a>(
         &'a self,
         _identity: &'a InvocationIdentity,
+        _prompt: &'a str,
         harness: Option<&'a crate::HarnessExecutionPin>,
     ) -> JournalFuture<'a, ()> {
         Box::pin(async move {

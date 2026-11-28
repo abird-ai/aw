@@ -8,6 +8,44 @@ use std::{
     time::Duration,
 };
 
+struct PendingOperation {
+    operation: String,
+    #[cfg(feature = "pipelines")]
+    step: Option<String>,
+}
+
+type PendingOperationSlot = Arc<Mutex<Option<Arc<PendingOperation>>>>;
+
+struct TurnAdmissionBindings {
+    receipt: Option<u64>,
+    event_input: Option<String>,
+    retry_binding: Option<Arc<PendingOperation>>,
+    pipeline_binding: Option<Arc<PendingOperation>>,
+    configured_policy: Option<crate::RetryPolicy>,
+    routing_operation: Option<String>,
+}
+
+/// A scoped hint to an original operation owner, never an execution grant.
+/// Dropping it clears only this exact pending binding, including early errors.
+#[must_use = "retain the operation binding until its original Turn admission completes"]
+pub struct SessionOperationGuard {
+    slot: PendingOperationSlot,
+    binding: Arc<PendingOperation>,
+}
+
+impl Drop for SessionOperationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.slot.lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.binding))
+            {
+                *slot = None;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionHandle {
     store: SessionStore,
@@ -16,7 +54,9 @@ pub struct SessionHandle {
     cursor: Arc<Mutex<BranchInfo>>,
     pending_web_receipt: Arc<Mutex<Option<u64>>>,
     pending_event_input: Arc<Mutex<Option<String>>>,
-    pending_retry_operation: Arc<Mutex<Option<String>>>,
+    pending_retry_operation: PendingOperationSlot,
+    #[cfg(feature = "pipelines")]
+    pending_pipeline_operation: PendingOperationSlot,
     pending_retry_policy: Arc<Mutex<Option<crate::RetryPolicy>>>,
     source_execution: Option<crate::SandboxExecution>,
     #[cfg(feature = "routing")]
@@ -192,6 +232,35 @@ fn same_retry_destination(
         && previous.model == current.model
 }
 
+fn require_retry_context_in(
+    connection: &Connection,
+    operation: &str,
+    session: &str,
+    branch: &BranchInfo,
+    identity: &aw_agent_core::InvocationIdentity,
+    prompt: &str,
+) -> Result<()> {
+    let (original_session, head, previous, payload): (String, String, String, String) =
+        db(connection.query_row(
+            "SELECT o.session_id,o.origin_head,o.identity_json,n.payload
+             FROM llm_operations o JOIN nodes n ON n.id=o.prompt_node WHERE o.id=?1",
+            [operation],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ))?;
+    let previous: aw_agent_core::InvocationIdentity = decode(&previous)?;
+    let payload: serde_json::Value = decode(&payload)?;
+    if original_session != session
+        || head != branch.head
+        || !same_retry_destination(&previous, identity)
+        || payload.get("prompt").and_then(serde_json::Value::as_str) != Some(prompt)
+    {
+        return Err(Error::Conflict(
+            "retry must retain its original Session, head, destination and prompt",
+        ));
+    }
+    Ok(())
+}
+
 impl SessionHandle {
     pub(crate) fn new(
         store: SessionStore,
@@ -207,6 +276,8 @@ impl SessionHandle {
             pending_web_receipt: Arc::new(Mutex::new(None)),
             pending_event_input: Arc::new(Mutex::new(None)),
             pending_retry_operation: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "pipelines")]
+            pending_pipeline_operation: Arc::new(Mutex::new(None)),
             pending_retry_policy: Arc::new(Mutex::new(None)),
             source_execution: None,
             #[cfg(feature = "routing")]
@@ -302,7 +373,22 @@ impl SessionHandle {
     /// Host-only interactive/autonomous retry lineage binding. It does not itself
     /// dispatch a provider and is consumed only by the next successful begin.
     pub fn bind_retry_operation(&self, operation: impl Into<String>) -> Result<()> {
-        let operation = operation.into();
+        self.bind_retry_pending(operation.into()).map(|_| ())
+    }
+
+    /// Bind retry lineage until this guard drops or the original journal consumes it.
+    pub fn bind_retry_operation_scoped(
+        &self,
+        operation: impl Into<String>,
+    ) -> Result<SessionOperationGuard> {
+        let binding = self.bind_retry_pending(operation.into())?;
+        Ok(SessionOperationGuard {
+            slot: self.pending_retry_operation.clone(),
+            binding,
+        })
+    }
+
+    fn bind_retry_pending(&self, operation: String) -> Result<Arc<PendingOperation>> {
         if operation.is_empty() || operation.len() > 160 {
             return Err(Error::Config("invalid retry operation ID".into()));
         }
@@ -315,8 +401,13 @@ impl SessionHandle {
                 "a retry operation is already awaiting admission",
             ));
         }
-        *slot = Some(operation);
-        Ok(())
+        let binding = Arc::new(PendingOperation {
+            operation,
+            #[cfg(feature = "pipelines")]
+            step: None,
+        });
+        *slot = Some(binding.clone());
+        Ok(binding)
     }
     pub fn clear_retry_operation(&self) -> Result<()> {
         let mut slot = self
@@ -325,6 +416,43 @@ impl SessionHandle {
             .map_err(|_| Error::Storage("retry binding poisoned"))?;
         *slot = None;
         Ok(())
+    }
+
+    /// Bind an already admitted pipeline Agent step; its owner rechecks the
+    /// receipt, target, input and harness before Prompt and final admission.
+    #[cfg(feature = "pipelines")]
+    pub fn bind_pipeline_attempt_scoped(
+        &self,
+        run: &str,
+        attempt: &str,
+    ) -> Result<SessionOperationGuard> {
+        if [run, attempt].iter().any(|value| {
+            value.is_empty()
+                || value.len() > 160
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
+        }) {
+            return Err(Error::Config("invalid pipeline attempt binding".into()));
+        }
+        let mut slot = self
+            .pending_pipeline_operation
+            .lock()
+            .map_err(|_| Error::Storage("pipeline binding poisoned"))?;
+        if slot.is_some() {
+            return Err(Error::Conflict(
+                "a pipeline step is already awaiting admission",
+            ));
+        }
+        let binding = Arc::new(PendingOperation {
+            operation: run.to_owned(),
+            step: Some(attempt.to_owned()),
+        });
+        *slot = Some(binding.clone());
+        Ok(SessionOperationGuard {
+            slot: self.pending_pipeline_operation.clone(),
+            binding,
+        })
     }
     /// Host-only one-shot binding from a durable Phase-40 route selection to
     /// the next working Chat admission. It never dispatches by itself.
@@ -388,13 +516,93 @@ impl SessionHandle {
         }
         Ok(())
     }
-    fn begin_sync(
+
+    fn harness_constraint_in(
         &self,
-        start: TurnStart,
-        harness: Option<aw_agent_core::HarnessExecutionPin>,
-    ) -> Result<()> {
-        let source =
-            crate::sandbox_owner::execution::read(self.source_execution.as_ref(), &self.store)?;
+        connection: &Connection,
+        identity: &aw_agent_core::InvocationIdentity,
+        prompt: &str,
+        branch: &BranchInfo,
+        retry: Option<&PendingOperation>,
+        pipeline: Option<&PendingOperation>,
+    ) -> Result<crate::harness_binding::HarnessConstraint> {
+        if let Some(run) = branch.active_run.as_deref() {
+            authorize_append_or_shared_run(connection, &identity.actor, run, &self.session)?;
+            let owned: bool = db(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running')",
+                params![run, self.session, branch.id],
+                |row| row.get(0),
+            ))?;
+            if !owned {
+                return Err(Error::Storage("active Turn does not belong to its Agent"));
+            }
+            return crate::harness_binding::constraint_from_run_in(connection, run);
+        }
+        let selected = if let Some(retry) = retry {
+            let constraint = crate::harness_binding::retry_constraint_in(
+                connection,
+                &identity.actor,
+                &retry.operation,
+            )?;
+            require_retry_context_in(
+                connection,
+                &retry.operation,
+                &self.session,
+                branch,
+                identity,
+                prompt,
+            )?;
+            Some(constraint)
+        } else {
+            None
+        };
+        let selected = if let Some(pipeline) = pipeline {
+            #[cfg(feature = "pipelines")]
+            {
+                let constraint = crate::pipelines::pipeline_harness_constraint_in(
+                    connection,
+                    &identity.actor,
+                    &pipeline.operation,
+                    pipeline
+                        .step
+                        .as_deref()
+                        .ok_or(Error::Storage("pipeline binding lost its original step"))?,
+                    &self.session,
+                    &branch.id,
+                    Some(prompt),
+                )?;
+                if selected
+                    .as_ref()
+                    .is_some_and(|existing| existing != &constraint)
+                {
+                    return Err(Error::Conflict(
+                        "original operation harness constraints disagree",
+                    ));
+                }
+                Some(constraint)
+            }
+            #[cfg(not(feature = "pipelines"))]
+            {
+                let _ = pipeline;
+                return Err(Error::Denied(
+                    "pipeline admission is unavailable in this build",
+                ));
+            }
+        } else {
+            selected
+        };
+        match selected {
+            Some(constraint) => Ok(constraint),
+            None => crate::harness_binding::current_constraint_in(
+                connection,
+                &identity.actor,
+                &self.session,
+                &branch.id,
+            ),
+        }
+    }
+
+    fn take_turn_bindings(&self) -> Result<TurnAdmissionBindings> {
         let receipt = self
             .pending_web_receipt
             .lock()
@@ -405,11 +613,19 @@ impl SessionHandle {
             .lock()
             .map_err(|_| Error::Storage("EventInput binding unavailable"))?
             .take();
-        let retry_of = self
+        let retry_binding = self
             .pending_retry_operation
             .lock()
             .map_err(|_| Error::Storage("retry binding unavailable"))?
             .take();
+        #[cfg(feature = "pipelines")]
+        let pipeline_binding = self
+            .pending_pipeline_operation
+            .lock()
+            .map_err(|_| Error::Storage("pipeline binding unavailable"))?
+            .take();
+        #[cfg(not(feature = "pipelines"))]
+        let pipeline_binding: Option<Arc<PendingOperation>> = None;
         let configured_policy = self
             .pending_retry_policy
             .lock()
@@ -423,9 +639,40 @@ impl SessionHandle {
             .take();
         #[cfg(not(feature = "routing"))]
         let routing_operation: Option<String> = None;
-        if event_input.is_some() && (receipt.is_some() || retry_of.is_some()) {
+        Ok(TurnAdmissionBindings {
+            receipt,
+            event_input,
+            retry_binding,
+            pipeline_binding,
+            configured_policy,
+            routing_operation,
+        })
+    }
+
+    fn begin_sync(
+        &self,
+        start: TurnStart,
+        harness: Option<aw_agent_core::HarnessExecutionPin>,
+        bindings: TurnAdmissionBindings,
+    ) -> Result<()> {
+        let source =
+            crate::sandbox_owner::execution::read(self.source_execution.as_ref(), &self.store)?;
+        let TurnAdmissionBindings {
+            receipt,
+            event_input,
+            retry_binding,
+            pipeline_binding,
+            configured_policy,
+            routing_operation,
+        } = bindings;
+        let retry_of = retry_binding
+            .as_ref()
+            .map(|binding| binding.operation.clone());
+        if event_input.is_some()
+            && (receipt.is_some() || retry_of.is_some() || pipeline_binding.is_some())
+        {
             return Err(Error::Denied(
-                "EventInput Turn admission cannot also claim a web receipt or retry lineage",
+                "EventInput Turn admission cannot also claim a web receipt or workflow lineage",
             ));
         }
         if start.prompt.trim().is_empty()
@@ -452,15 +699,27 @@ impl SessionHandle {
         let b = branch_in(&tx, &self.session, &cursor.id)?;
         let writer =
             crate::workspace_writer::require_workspace_writer_for_session(&tx, &self.session)?;
-        let admitted_harness = crate::harness_binding::validate_admission_in(
+        let harness_constraint = self.harness_constraint_in(
+            &tx,
+            &start.identity,
+            &start.prompt,
+            &b,
+            retry_binding.as_deref(),
+            pipeline_binding.as_deref(),
+        )?;
+        crate::harness_binding::validate_constraint_in(
             &tx,
             &start.identity.actor,
             &self.session,
             &b.id,
+            &harness_constraint,
             harness.as_ref(),
         )?;
-        if let Some(operation) = retry_of.as_deref() {
-            crate::harness_binding::require_retry_in(&tx, operation, admitted_harness.as_ref())?;
+        if matches!(
+            harness_constraint,
+            crate::harness_binding::HarnessConstraint::Exact(_)
+        ) {
+            crate::harness_binding::require_open_admission_in(&tx, &self.session, &b.id)?;
         }
         if start.identity.actor != self.actor && receipt.is_none() {
             crate::actor_admission::participant_dispatch_in(
@@ -490,6 +749,7 @@ impl SessionHandle {
         if let Some(source) = source.as_ref() {
             if receipt.is_some()
                 || retry_of.is_some()
+                || pipeline_binding.is_some()
                 || routing_operation.is_some()
                 || shared_submission.is_some()
             {
@@ -722,8 +982,22 @@ impl SessionHandle {
                 event_causal.as_ref().map(|scope| scope.parent_event_hop),
             ],
         ))?;
-        if let Some(binding) = admitted_harness.as_ref() {
-            crate::harness_binding::record_in(&tx, &run, binding)?;
+        crate::harness_binding::record_constraint_in(&tx, &run, &harness_constraint)?;
+        #[cfg(feature = "pipelines")]
+        if let Some(pipeline) = pipeline_binding.as_deref() {
+            crate::pipelines::record_pipeline_run_in(
+                &tx,
+                &start.identity.actor,
+                &pipeline.operation,
+                pipeline
+                    .step
+                    .as_deref()
+                    .ok_or(Error::Storage("pipeline binding lost its original step"))?,
+                &self.session,
+                &b.id,
+                &start.prompt,
+                &run,
+            )?;
         }
         db(tx.execute("INSERT INTO llm_attempts(id,operation_id,attempt_no,run_id,dispatch_state,started_at) VALUES(?1,?2,?3,?4,'admitted',?5)",params![id("att")?,operation,attempt_no,run,now()]))?;
         db(tx.execute(
@@ -1590,23 +1864,60 @@ impl TurnJournal for SessionHandle {
     fn validate_harness<'a>(
         &'a self,
         identity: &'a aw_agent_core::InvocationIdentity,
+        prompt: &'a str,
         harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
     ) -> JournalFuture<'a, ()> {
         let this = self.clone();
-        let actor = identity.actor.clone();
+        let identity = identity.clone();
+        let prompt = prompt.to_owned();
         let harness = harness.cloned();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let branch = this.branch()?;
+                let cursor = this.branch()?;
+                let retry = this
+                    .pending_retry_operation
+                    .lock()
+                    .map_err(|_| Error::Storage("retry binding unavailable"))?
+                    .clone();
+                #[cfg(feature = "pipelines")]
+                let pipeline = this
+                    .pending_pipeline_operation
+                    .lock()
+                    .map_err(|_| Error::Storage("pipeline binding unavailable"))?
+                    .clone();
+                #[cfg(not(feature = "pipelines"))]
+                let pipeline: Option<Arc<PendingOperation>> = None;
                 let mut connection = this.store.connection()?;
                 let transaction = db(connection.transaction())?;
-                crate::harness_binding::validate_admission_in(
+                let branch = branch_in(&transaction, &this.session, &cursor.id)?;
+                let constraint = this.harness_constraint_in(
                     &transaction,
-                    &actor,
+                    &identity,
+                    &prompt,
+                    &branch,
+                    retry.as_deref(),
+                    pipeline.as_deref(),
+                )?;
+                crate::harness_binding::validate_constraint_in(
+                    &transaction,
+                    &identity.actor,
                     &this.session,
                     &branch.id,
+                    &constraint,
                     harness.as_ref(),
                 )?;
+                if branch.active_run.is_none()
+                    && matches!(
+                        constraint,
+                        crate::harness_binding::HarnessConstraint::Exact(_)
+                    )
+                {
+                    crate::harness_binding::require_open_admission_in(
+                        &transaction,
+                        &this.session,
+                        &branch.id,
+                    )?;
+                }
                 db(transaction.commit())
             })
             .await
@@ -1621,7 +1932,8 @@ impl TurnJournal for SessionHandle {
     ) -> JournalFuture<'a, ()> {
         let this = self.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.begin_sync(start, Some(harness)))
+            let bindings = this.take_turn_bindings()?;
+            tokio::task::spawn_blocking(move || this.begin_sync(start, Some(harness), bindings))
                 .await
                 .map_err(|_| Error::Storage("journal worker failed"))?
         })
@@ -1872,7 +2184,8 @@ impl TurnJournal for SessionHandle {
     fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
         let this = self.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.begin_sync(start, None))
+            let bindings = this.take_turn_bindings()?;
+            tokio::task::spawn_blocking(move || this.begin_sync(start, None, bindings))
                 .await
                 .map_err(|_| Error::Storage("journal worker failed"))?
         })
@@ -2902,5 +3215,49 @@ mod phase40_retry_destination_tests {
             &original,
             &identity("fast", "deep-model", 99)
         ));
+    }
+
+    #[tokio::test]
+    async fn scoped_retry_binding_survives_claim_and_cleans_failed_preflight() {
+        let identity = identity("fast", "fast-model", 1);
+        let store = SessionStore::in_memory().unwrap();
+        let (session, branch) = store
+            .create(
+                &identity.actor,
+                "scoped retry",
+                SessionBinding {
+                    working_directory: "/fixture".into(),
+                    tool_root: "/fixture".into(),
+                    system_prompt: String::new(),
+                    profile_hint: "fast".into(),
+                    model_hint: "fast-model".into(),
+                    destination_fingerprint: "0".repeat(64),
+                },
+            )
+            .unwrap();
+        let handle = SessionHandle::new(store, identity.actor.clone(), session.id, branch);
+        let stale = handle.bind_retry_operation_scoped("op_same").unwrap();
+        let admitted = handle.take_turn_bindings().unwrap();
+        let current = handle.bind_retry_operation_scoped("op_same").unwrap();
+        drop(stale);
+        assert!(handle.bind_retry_operation_scoped("op_other").is_err());
+        assert_eq!(
+            admitted.retry_binding.as_ref().unwrap().operation,
+            "op_same"
+        );
+        drop(current);
+
+        let rejected: Result<()> = async {
+            let _binding = handle.bind_retry_operation_scoped("op_missing")?;
+            handle
+                .validate_harness(&identity, "next prompt", None)
+                .await
+        }
+        .await;
+        assert!(rejected.is_err());
+        handle
+            .validate_harness(&identity, "next prompt", None)
+            .await
+            .unwrap();
     }
 }

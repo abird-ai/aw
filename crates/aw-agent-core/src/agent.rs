@@ -1302,6 +1302,9 @@ impl Agent {
         };
         if let Some(journal) = &self.journal {
             journal
+                .validate_harness(identity, input, self.harness_execution_pin())
+                .await?;
+            journal
                 .validate_context_for_segment(identity, authority_segment.as_ref())
                 .await?;
         }
@@ -1421,14 +1424,6 @@ impl Agent {
         tokio::pin!(cancel);
         let id = self.conversation.next_turn_id();
         let harness_pin = self.harness_execution_pin().cloned();
-        if let Some(journal) = &self.journal {
-            controlled(
-                journal.validate_harness(&identity, harness_pin.as_ref()),
-                cancel.as_mut(),
-                deadline,
-            )
-            .await?;
-        }
         macro_rules! hook_context {
             () => {
                 HookContext {
@@ -1490,8 +1485,8 @@ impl Agent {
                 prompt: prompt.clone(),
                 identity: identity.clone(),
             };
-            let admission = match harness_pin {
-                Some(pin) => journal.begin_with_harness(start, pin),
+            let admission = match harness_pin.as_ref() {
+                Some(pin) => journal.begin_with_harness(start, pin.clone()),
                 None => journal.begin(start),
             };
             if let Err(e) = admission.await {
@@ -1757,6 +1752,8 @@ impl Agent {
                             async {
                                 selection_reader.revalidate()?;
                                 if let Some(j) = &self.journal {
+                                    j.validate_harness(&identity, &prompt, harness_pin.as_ref())
+                                        .await?;
                                     j.validate_context_for_segment(
                                         &identity,
                                         journaled_authority_segment.as_ref(),

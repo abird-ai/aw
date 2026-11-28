@@ -661,9 +661,9 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
 
 ### Implemented initial native adoption and admission
 
-- Signed `45920cc` records durable candidates. Schema 64 now adds initial
-  Agent binding and immutable association with each original admitted run;
-  existing historical runs remain explicitly unbound.
+- Signed `bc7a28a` records initial adoption. Schema 64 added initial Agent
+  binding and immutable exact associations with original admitted runs;
+  historical absence was not backfilled.
 - Native `Harnesses::bind_native` compares exact prepared/durable metadata and
   the Agent/caller/journal scope. A borrowed validated installation keeps the
   original Agent exclusive while Store publishes, then applies instructions and
@@ -681,8 +681,31 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   Same-binding restoration is idempotent; live replacement is refused. Native,
   SDK and MCP binding reads expose exact selection or explicit absence without
   claiming readiness.
-- Live activation, admitted pipeline/controller harness constraints, typed
-  component replacement and atomic root publication remain foundation work.
+- Live activation, other controller constraints, typed component replacement
+  and atomic root publication remain foundation work.
+
+### Implemented pipeline and retry constraints
+
+- Schema 65 preserves exact associations and distinguishes new explicitly
+  unbound runs from older runs without a capture. Historical absence remains
+  absent; neither state borrows a newer Agent default.
+- An original pipeline admission with a known target captures its harness in
+  the same transaction. A new untargeted pipeline captures at its first exact
+  Agent target. Later steps retain that target and selection. Legacy pipelines
+  remain legacy; request replay never recaptures a default.
+- Original Agent-step target and native-run associations are written once.
+  Dispatch binds only the original run/attempt IDs; the Store resolves current
+  owner authority, target, input and selection. Final admission associates the
+  native run transactionally, and settlement checks that original association.
+- Retry uses the first original run's constraint, including across a fork at
+  the original head. Preflight checks original input/destination and persisted
+  retry permission before Prompt hooks; final admission repeats the checks.
+  Missing exact native custody refuses rather than resolving a different default.
+- Scoped transient bindings clear on every return/drop and identify the actual
+  binding instance, so dropping an old guard cannot clear a later binding.
+  Active original-run validation retains its admitted selection while candidate
+  access and revocation stay current. No runtime, controller or effect owner is
+  replaced. Routing/planner integration and live activation remain pending.
 
 ### Entry and exit
 

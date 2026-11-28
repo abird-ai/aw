@@ -187,7 +187,7 @@ pub use host_operation::{
 };
 pub use identity_continuity::*;
 pub use job_exposure::{FiniteExposure, FiniteExposureState};
-pub use journal::SessionHandle;
+pub use journal::{SessionHandle, SessionOperationGuard};
 pub use model_agent_pause::{
     model_agent_pause_id, ModelAgentPauseFact, ModelAgentPauseRequest, ModelAgentPauseState,
 };
@@ -373,7 +373,9 @@ const HELD_SOURCE_BOUNDARY_SCHEMA: &str =
 const CONTEXT_DISCLOSURE_SCHEMA: &str = include_str!("../migrations/062_context_disclosure.sql");
 const HARNESS_CANDIDATE_SCHEMA: &str = include_str!("../migrations/063_harness_candidates.sql");
 const HARNESS_BINDING_SCHEMA: &str = include_str!("../migrations/064_harness_bindings.sql");
-const LATEST_SCHEMA_VERSION: i64 = 64;
+const PIPELINE_HARNESS_CONSTRAINT_SCHEMA: &str =
+    include_str!("../migrations/065_pipeline_harness_constraints.sql");
+const LATEST_SCHEMA_VERSION: i64 = 65;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -3234,6 +3236,15 @@ fn initialize(c: &mut Connection) -> Result<()> {
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     if current == 63 {
         migrate_source_schema(c, 64, "harness-bindings", HARNESS_BINDING_SCHEMA)?;
+    }
+    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
+    if current == 64 {
+        migrate_source_schema(
+            c,
+            65,
+            "pipeline-harness-constraints",
+            PIPELINE_HARNESS_CONSTRAINT_SCHEMA,
+        )?;
     }
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     if current >= 38 {

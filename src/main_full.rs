@@ -3676,19 +3676,49 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
                 } else {
                     host.ensure(false, &input)?;
                 }
-                let saved = host.persistent.as_ref().ok_or(Error::Storage(
-                    "durable pipeline agent is missing its Session",
-                ))?;
-                let execution_session = saved.handle.session_id().to_owned();
-                let execution_branch = saved.handle.branch()?.id;
-                store.pipeline_note_agent_target(
-                    &actor,
-                    &current.id,
-                    &attempt.id,
-                    &execution_session,
-                    &execution_branch,
-                )?;
-                let result = host.prompt_with(input, aw::CancellationToken::new(), |_| Ok(()));
+                let preflight = (|| -> Result<_> {
+                    let effective_prompt = host.prepare_prompt_text(&input)?;
+                    let saved = host.persistent.as_ref().ok_or(Error::Storage(
+                        "durable pipeline agent is missing its Session",
+                    ))?;
+                    let execution_session = saved.handle.session_id().to_owned();
+                    let execution_branch = saved.handle.branch()?.id;
+                    store.pipeline_note_agent_target(
+                        &actor,
+                        &current.id,
+                        &attempt.id,
+                        &execution_session,
+                        &execution_branch,
+                        &effective_prompt,
+                    )?;
+                    let binding = saved
+                        .handle
+                        .bind_pipeline_attempt_scoped(&current.id, &attempt.id)?;
+                    Ok((
+                        effective_prompt,
+                        execution_session,
+                        execution_branch,
+                        binding,
+                    ))
+                })();
+                let (effective_prompt, execution_session, execution_branch, _pipeline_binding) =
+                    match preflight {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            let _ = store.pipeline_fail_agent(
+                                &actor,
+                                &current.id,
+                                &attempt.id,
+                                "preflight_error",
+                            );
+                            return Err(error);
+                        }
+                    };
+                let result = host.prompt_prepared_with(
+                    effective_prompt,
+                    aw::CancellationToken::new(),
+                    |_| Ok(()),
+                );
                 match result {
                     Ok(turn) => {
                         let usage =
@@ -6230,10 +6260,29 @@ impl Host {
         &mut self,
         text: String,
         cancel: aw::CancellationToken,
+        sink: impl FnMut(&AgentEvent) -> Result<()> + Send,
+    ) -> Result<aw::conversation::Turn> {
+        let text = if self.next_retry_operation.is_some() {
+            // The durable operation already owns the rendered prompt.
+            self.verify_project()?;
+            text
+        } else {
+            self.prepare_prompt_text(&text)?
+        };
+        self.prompt_prepared_with(text, cancel, sink)
+    }
+
+    fn prepare_prompt_text(&self, text: &str) -> Result<String> {
+        self.verify_project()?;
+        self.resources.render_prompt(self.project.as_ref(), text)
+    }
+
+    fn prompt_prepared_with(
+        &mut self,
+        text: String,
+        cancel: aw::CancellationToken,
         mut sink: impl FnMut(&AgentEvent) -> Result<()> + Send,
     ) -> Result<aw::conversation::Turn> {
-        self.verify_project()?;
-        let text = self.resources.render_prompt(self.project.as_ref(), &text)?;
         #[cfg(feature = "jsonl")]
         self.maybe_compact_jsonl()?;
         self.last_performance = None;
@@ -6243,6 +6292,7 @@ impl Host {
         }
         let mut retry_identity: Option<aw_agent_core::InvocationIdentity> = None;
         let mut retry_routing_operation: Option<String> = None;
+        let mut _retry_binding = None;
         if let Some(operation) = self.next_retry_operation.take() {
             let p = self
                 .persistent
@@ -6256,7 +6306,7 @@ impl Host {
             }
             retry_identity = Some(op.identity.clone());
             retry_routing_operation = op.routing_operation_id.clone();
-            p.handle.bind_retry_operation(operation)?;
+            _retry_binding = Some(p.handle.bind_retry_operation_scoped(operation)?);
         }
         if self.runtime.is_none() {
             self.runtime = Some(runtime()?);
@@ -6421,9 +6471,8 @@ impl Host {
         if let Some(canonical) = event_owner.as_deref() {
             let _ = runtime.block_on(self.tools.agent_jobs.deliver_source_events(canonical));
         }
+        #[cfg(feature = "routing")]
         if let Some(p) = &self.persistent {
-            let _ = p.handle.clear_retry_operation();
-            #[cfg(feature = "routing")]
             if let Some(operation) = self.last_route_operation.as_deref() {
                 let _ = p.handle.clear_routing_operation(operation);
             }
