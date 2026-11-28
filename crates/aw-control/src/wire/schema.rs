@@ -40,6 +40,12 @@ impl Method {
             Self::OperationsGet => input_schema::<GetOperationRequest>(),
             Self::ObservationsRead => input_schema::<ReadObservationRequest>(),
             Self::ObservationsWatch => input_schema::<WatchObservationRequest>(),
+            Self::InputsList => input_schema::<ListInputsRequest>(),
+            Self::InputsRead => input_schema::<ReadInputRequest>(),
+            Self::InputsAdd => input_schema::<AddInputsRequest>(),
+            Self::InputsEdit => input_schema::<EditInputRequest>(),
+            Self::InputsDelete => input_schema::<DeleteInputsRequest>(),
+            Self::InputsSend => input_schema::<SendInputsRequest>(),
         }
     }
 }
@@ -97,6 +103,7 @@ fn scope_schema(prefixes: &[&str], suffix: &str) -> Schema {
 }
 
 string_schema!(RequestId, identifier_schema(64));
+string_schema!(InputId, identifier_schema(MAX_INPUT_ID_BYTES));
 string_schema!(OperationKey, identifier_schema(MAX_OPERATION_KEY_BYTES));
 string_schema!(
     ObservationCursor,

@@ -328,6 +328,98 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         )
         .await;
 
+        let plan = next_request(&mut reader).await;
+        assert!(matches!(&plan.call, Call::InputsList(request) if request.agent_ref == origin()));
+        assert!(plan.operation_key.is_none());
+        let staged_id = InputId::new("q:staged").unwrap();
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                plan.id,
+                ResultValue::InputsList(InputPlanView {
+                    agent_ref: origin(),
+                    revision: DecimalU64::new(LARGE),
+                    items: vec![InputSummary {
+                        id: staged_id.clone(),
+                        intent: InputIntent::Followup { after: None },
+                    }],
+                }),
+            ),
+        )
+        .await;
+        let read = next_request(&mut reader).await;
+        assert!(matches!(&read.call, Call::InputsRead(request)
+            if request.id == staged_id && request.expected_revision.get() == LARGE
+                && request.offset == 0 && request.limit == 4));
+        assert!(read.operation_key.is_none());
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                read.id,
+                ResultValue::InputsRead(InputText {
+                    agent_ref: origin(),
+                    id: staged_id.clone(),
+                    revision: DecimalU64::new(LARGE),
+                    offset: 0,
+                    total_bytes: 6,
+                    text: "α".into(),
+                    next_offset: Some(2),
+                }),
+            ),
+        )
+        .await;
+        let send = next_request(&mut reader).await;
+        assert_eq!(send.operation_key.as_ref().unwrap().as_str(), "staged:send");
+        assert!(matches!(&send.call, Call::InputsSend(request)
+            if request.expected_revision.get() == LARGE
+                && request.ids.as_deref() == Some(std::slice::from_ref(&staged_id))));
+        write_json(
+            reader.get_mut(),
+            &Response::error(
+                send.id.clone(),
+                ControlError::new(
+                    ErrorCode::UnknownOutcome,
+                    "Inspect original Input mutation custody.",
+                    EffectState::Unknown,
+                )
+                .unwrap(),
+            ),
+        )
+        .await;
+        // No automatic mutation retry: the next frame inspects original custody.
+        let lookup = next_request(&mut reader).await;
+        assert!(lookup.operation_key.is_none());
+        assert!(matches!(&lookup.call, Call::OperationsGet(request)
+            if request.operation_key.as_str() == "staged:send"));
+        let sent = InputMutationReceipt {
+            agent_ref: origin(),
+            request_id: format!("ho_{}", "a".repeat(64)),
+            operation: InputOperation::Send,
+            state: InputMutationState::Applied,
+            resulting_revision: Some(DecimalU64::new(LARGE + 1)),
+            input_ids: vec![staged_id],
+        };
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                lookup.id,
+                ResultValue::OperationsGet(OperationLookup {
+                    operation_key: OperationKey::new("staged:send").unwrap(),
+                    operation: Some(OperationView::InputsSend(sent.clone())),
+                }),
+            ),
+        )
+        .await;
+        let replay = next_request(&mut reader).await;
+        assert_eq!(replay.call, send.call);
+        assert_eq!(replay.operation_key, send.operation_key);
+        assert_ne!(replay.id, send.id);
+        write_json(
+            reader.get_mut(),
+            &Response::success(replay.id, ResultValue::InputsSend(sent)),
+        )
+        .await;
+
         let discover = next_request(&mut reader).await;
         assert_eq!(discover.method(), Method::SystemDescribe);
         let mut configured = SystemDescription::baseline(origin());
@@ -575,6 +667,41 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         .await
         .unwrap();
     assert_eq!(revoked.revision.get(), LARGE + 3);
+    let plan = client.inputs_list(&origin()).await.unwrap();
+    let chunk = client
+        .inputs_read(ReadInputRequest {
+            agent_ref: origin(),
+            id: plan.items[0].id.clone(),
+            expected_revision: plan.revision,
+            offset: 0,
+            limit: 4,
+        })
+        .await
+        .unwrap();
+    assert_eq!(chunk.text, "α");
+    assert_eq!(chunk.next_offset, Some(2));
+    let staged_key = OperationKey::new("staged:send").unwrap();
+    let staged_send = SendInputsRequest {
+        agent_ref: origin(),
+        expected_revision: plan.revision,
+        ids: Some(vec![plan.items[0].id.clone()]),
+    };
+    let Error::Control(error) = client
+        .inputs_send(staged_key.clone(), staged_send.clone())
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected uncertain staged Send")
+    };
+    assert_eq!(error.effect_state, EffectState::Unknown);
+    assert!(client.is_connected());
+    let original = client.operation(&staged_key).await.unwrap();
+    let Some(OperationView::InputsSend(original)) = original.operation else {
+        panic!("expected original Input mutation receipt");
+    };
+    assert_eq!(original.resulting_revision.unwrap().get(), LARGE + 1);
+    let replayed = client.inputs_send(staged_key, staged_send).await.unwrap();
+    assert_eq!(replayed, original);
     assert!(client
         .describe()
         .await

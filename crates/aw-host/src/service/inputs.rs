@@ -8,8 +8,9 @@
 use super::{CallContext, Service};
 use aw_agent_core::{AuthoritySegment, Error, PrincipalId, Result};
 use aw_store::{
-    AgentInputAdd, AgentInputEdit, AgentInputPlanSnapshot, AgentInputSendControl,
-    AgentInputSendStart, SessionStore,
+    AgentInputAdd, AgentInputEdit, AgentInputMutationReceipt, AgentInputPlanSnapshot,
+    AgentInputPlanView, AgentInputSendControl, AgentInputSendStart, AgentInputText,
+    HostAgentInputSendStart, PreparedAgentInputSend, SessionStore,
 };
 
 /// Structural identity borrowed from the original live Input owner.
@@ -57,8 +58,8 @@ pub trait InputRuntime {
 /// Borrowed staged Input operations over one Store and its live host route.
 ///
 /// Mutations preserve the existing Input request identities, revision checks,
-/// replay and uncertain-outcome behavior. They do not introduce the future
-/// canonical control-protocol operation-key contract.
+/// replay and uncertain-outcome behavior. The keyed methods use the shared
+/// caller/origin/key namespace and return compact original mutation receipts.
 pub struct Inputs<'a, R: InputRuntime + ?Sized> {
     store: &'a SessionStore,
     runtime: &'a R,
@@ -79,6 +80,123 @@ impl Service {
 }
 
 impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
+    /// Inspect the complete bounded plan metadata without loading payloads.
+    pub fn plan(&self, context: &CallContext<'_>, reference: &str) -> Result<AgentInputPlanView> {
+        self.store.host_inputs_list(
+            context.caller,
+            context.current_agent_ref,
+            context.resolve_agent(reference)?,
+        )
+    }
+
+    /// Read a UTF-8 byte window at an exact Input-plan revision.
+    pub fn read(
+        &self,
+        context: &CallContext<'_>,
+        reference: &str,
+        id: &str,
+        expected_rev: u64,
+        offset: u32,
+        limit: u32,
+    ) -> Result<AgentInputText> {
+        self.store.host_inputs_read(
+            context.caller,
+            context.current_agent_ref,
+            context.resolve_agent(reference)?,
+            id,
+            expected_rev,
+            offset,
+            limit,
+        )
+    }
+
+    pub fn add_keyed(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        reference: &str,
+        items: &[AgentInputAdd],
+        expected_rev: u64,
+    ) -> Result<AgentInputMutationReceipt> {
+        self.store.host_inputs_add(
+            context.caller,
+            context.current_agent_ref,
+            context.resolve_agent(reference)?,
+            operation_key,
+            items,
+            expected_rev,
+        )
+    }
+
+    pub fn edit_keyed(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        reference: &str,
+        id: &str,
+        edit: AgentInputEdit,
+        expected_rev: u64,
+    ) -> Result<AgentInputMutationReceipt> {
+        self.store.host_inputs_edit(
+            context.caller,
+            context.current_agent_ref,
+            context.resolve_agent(reference)?,
+            operation_key,
+            id,
+            edit,
+            expected_rev,
+        )
+    }
+
+    pub fn delete_keyed(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        reference: &str,
+        ids: &[String],
+        expected_rev: u64,
+    ) -> Result<AgentInputMutationReceipt> {
+        self.store.host_inputs_delete(
+            context.caller,
+            context.current_agent_ref,
+            context.resolve_agent(reference)?,
+            operation_key,
+            ids,
+            expected_rev,
+        )
+    }
+
+    /// Send once through original custody; replay never resolves or wakes a route.
+    pub fn send_keyed(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        reference: &str,
+        ids: Option<&[String]>,
+        expected_rev: u64,
+    ) -> Result<AgentInputMutationReceipt> {
+        let canonical = context.resolve_agent(reference)?;
+        let prepared = match self.store.host_inputs_prepare_send(
+            context.caller,
+            context.current_agent_ref,
+            canonical,
+            operation_key,
+            ids,
+            expected_rev,
+        )? {
+            HostAgentInputSendStart::Replay(receipt) => return Ok(receipt),
+            HostAgentInputSendStart::Prepared(prepared) => *prepared,
+        };
+        self.publish_send(
+            context,
+            canonical,
+            prepared,
+            |store, actor, prepared, segment| {
+                store.host_inputs_commit_send(actor, prepared, segment)
+            },
+        )
+    }
+
     pub fn list(
         &self,
         context: &CallContext<'_>,
@@ -165,6 +283,28 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
             AgentInputSendStart::Prepared(prepared) => *prepared,
         };
 
+        self.publish_send(
+            context,
+            canonical,
+            prepared,
+            |store, actor, prepared, segment| {
+                store.agent_inputs_commit_send(actor, prepared, segment)
+            },
+        )
+    }
+
+    fn publish_send<T>(
+        &self,
+        context: &CallContext<'_>,
+        canonical: &str,
+        prepared: PreparedAgentInputSend,
+        commit: impl FnOnce(
+            &SessionStore,
+            &PrincipalId,
+            &PreparedAgentInputSend,
+            Option<&AuthoritySegment>,
+        ) -> Result<T>,
+    ) -> Result<T> {
         // Authorization intentionally precedes topology lookup. Retain this
         // same original owner for binding, staging and any later withdrawal.
         let live = self.runtime.owner(canonical)?;
@@ -193,10 +333,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
             None
         };
 
-        match self
-            .store
-            .agent_inputs_commit_send(context.caller, &bound, segment.as_ref())
-        {
+        match commit(self.store, context.caller, &bound, segment.as_ref()) {
             Ok(snapshot) => {
                 let _ = self.runtime.wake(canonical);
                 Ok(snapshot)

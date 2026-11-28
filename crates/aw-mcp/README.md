@@ -87,6 +87,12 @@ and close appear only when the host supplies the corresponding trusted capabilit
 | `aw_agents_access_list` | `agents.access.list` | Read |
 | `aw_agents_access_set` | `agents.access.set` | Required expected revision |
 | `aw_agents_send` | `agents.send` | Required operation key |
+| `aw_inputs_list` | `inputs.list` | Bounded plan metadata |
+| `aw_inputs_read` | `inputs.read` | Text chunk at expected plan revision |
+| `aw_inputs_add` | `inputs.add` | Operation key and expected plan revision |
+| `aw_inputs_edit` | `inputs.edit` | Operation key and expected plan revision |
+| `aw_inputs_delete` | `inputs.delete` | Operation key and expected plan revision |
+| `aw_inputs_send` | `inputs.send` | Operation key and expected plan revision |
 | `aw_jobs_get` | `jobs.get` | Read |
 | `aw_jobs_cancel` | `jobs.cancel` | Required operation key |
 | `aw_operations_get` | `operations.get` | Lookup by original operation key |
@@ -104,14 +110,15 @@ to `aw_agents_send` are:
 }
 ```
 
-Only create/send/cancel extract `operation_key` into the AW mutation envelope.
+Create/direct send/cancel and all staged Input writes extract `operation_key`
+into the AW mutation envelope.
 The arguments to `aw_operations_get` are
 `{"operation_key":"review-change-1"}`; its key stays in the original lookup
 parameters. MCP JSON-RPC IDs correlate responses and are independent of these
 stable operation keys.
 
-CAS state writes require decimal-string `expected_revision` and reject an
-operation key. For access revocation, provide explicit `"permissions": null`;
+Agent CAS state writes require decimal-string `expected_revision` and reject
+an operation key. For access revocation, provide explicit `"permissions": null`;
 omitting permissions is malformed. References must be fully canonical.
 Unknown authority fields are rejected.
 
@@ -121,6 +128,27 @@ Input schemas come from the existing `aw-control` DTOs through its optional
 There is one request model shared by native control, the attached SDK and MCP.
 Typed validation remains authoritative for UTF-8 byte limits, integer overflow
 and relationships between fields.
+
+## Compose staged Inputs
+
+`aw_inputs_list` returns the complete bounded plan order and intent: at most
+256 Input IDs, with its own revision. Text bodies are omitted and no vault
+access is needed. `aw_inputs_read` takes Agent, Input ID, expected plan revision,
+byte offset and a 4–16384-byte limit. It returns a UTF-8 chunk and explicit
+`next_offset`, or null at EOF. A changed revision conflicts; missing encrypted
+custody fails without creating a replacement key.
+
+`aw_inputs_add/edit/delete/send` require an operation key and the observed
+**Input-plan revision**, independently of the Agent state revision. Add stages
+ordered text/intent items; edit changes one item; delete selects distinct IDs;
+Send selects IDs or all staged Inputs. Existing contribution/control, submit
+and cross-author management permissions still apply.
+
+Writes return compact original mutation receipts. Applied replay returns that
+same receipt even after the plan changes. `aw_operations_get` exposes Prepared,
+Applied, Rejected or Unknown original custody. An uncertain control is inspected
+before any further action. Same-key Send replay never resolves or wakes a live
+runtime; accepted publication does not establish Turn completion.
 
 ## Close through the original lifecycle owner
 
@@ -174,7 +202,7 @@ bounded `LimitExceeded` error with its factual effect state.
 Application errors set `isError` and retain the shared error code, message and
 `effect_state`. Native errors are not assigned MCP-reserved protocol codes.
 
-Keep an operation key for the same create/send/cancel intent. After a lost
+Keep an operation key for the same create/direct-send/cancel or staged Input intent. After a lost
 reply, inspect original custody with `aw_operations_get`. Queue acceptance does
 not establish Turn completion, cancellation delivery does not establish settled
 completion, and durable Agent publication does not establish worker readiness.

@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, control-v2 stdio and the optional MCP tools adapter (thirteen baseline methods plus optional creation and close) are implemented as recorded below.
+Status: target implementation specification; native Agent operations, control-v2 stdio and the optional MCP tools adapter (nineteen baseline methods plus optional creation and close) are implemented as recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -18,14 +18,14 @@ foundation. HP-4 onward expand independent component implementations over it.
 |---|---|---|
 | Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs, exact-Turn Jobs, Observations and original Operations facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
-| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 discovery, Agent creation/close/state/access management, direct send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
+| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 discovery, Agent lifecycle/state/access management, staged Inputs, direct send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
 | MCP server | Optional `aw-mcp/server` tools adapter over the bound `aw-host::Control`; explicit local stdio CLI | Extend the same shared methods; remote transports, Tasks and live programming remain targets |
 | Process Extension | aw-extensions ABI 2 tools/hooks/prompts | Separate successor ABI for scoped full-duplex callbacks |
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
-AW control v2 has thirteen baseline methods plus trusted optional creation and close; the
+AW control v2 has nineteen baseline methods plus trusted optional creation and close; the
 remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
 retain their actual validation and replay behavior.
 
@@ -184,6 +184,12 @@ runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
 | `agents.access.list` | Canonical `agent_ref` | Owner and grants, caller permissions, Agent and ACL revisions |
 | `agents.access.set` | Canonical `agent_ref` and `principal_ref`, required decimal `expected_revision`, permissions or explicit null | Current authorized Agent view after the original CAS grant/revocation |
 | `agents.send` | Canonical `agent_ref`, text, optional decimal `expected_revision` | Original queue request ID/state/revision and optional allocated Turn |
+| `inputs.list` | Canonical `agent_ref` | Complete ordered metadata: Input-plan revision, up to 256 IDs and intents; no text bodies |
+| `inputs.read` | Agent, Input ID, expected plan revision, byte offset and 4–16384-byte limit | UTF-8 text chunk, exact revision, total byte length and nullable next offset |
+| `inputs.add` | Required key and plan revision; ordered text/intent additions with optional before/after placement | Original compact Applied mutation receipt |
+| `inputs.edit` | Required key and plan revision; Input ID and nonempty edit | Original compact Applied mutation receipt |
+| `inputs.delete` | Required key and plan revision; distinct Input IDs | Original compact Applied mutation receipt |
+| `inputs.send` | Required key and plan revision; optional distinct IDs, otherwise all staged Inputs | Original compact Applied publication receipt |
 | `jobs.get` | Exact canonical `execution_ref` | Echoed exact Turn plus an explicit observation or null; independent run, attachment, provider and retained-result facts |
 | `jobs.cancel` | Exact canonical `execution_ref`, optional decimal `expected_revision` | Original Control request ID, exact Turn and Control state |
 | `operations.get` | Original `operation_key` inside params | Echoed key plus an explicitly present original operation or null |
@@ -215,7 +221,8 @@ uncorrelated invalid-frame event; the typed client closes that connection.
 pipes. It offers `attach`, `attach_to`, `description`, `describe`, Agent
 `list/get/create/edit/admission/access_list/access_set`, `agents_close(request)`,
 direct `send`, exact `cancel`, read-only `operation(&key)` / `job(&turn_ref)`, and
-`observations_read(request)` / `observations_watch(request)`. `aw_client::contracts`
+`observations_read(request)` / `observations_watch(request)`. Staged Input methods
+are `inputs_list/read/add/edit/delete/send`. `aw_client::contracts`
 re-exports the shared types. It performs no process spawn, host discovery,
 automatic reconnect or mutation retry. One call is
 in flight. Taking both pipes before awaiting ensures cancellation, timeout,
@@ -223,8 +230,9 @@ malformed replies or connection loss closes the transport. A validated applicati
 error preserves the connection. `attach_to` checks the expected origin but does
 not authenticate the same host/Store or stable caller; the embedding owns that.
 
-Requests are closed `{v:2,id,operation_key?,method,params}` objects. Send/cancel/create
-require operation keys. Reads and CAS-only state writes reject them; state writes
+Requests are closed `{v:2,id,operation_key?,method,params}` objects. Agent
+create/direct send, Turn cancellation and staged Input writes require operation
+keys. Reads and CAS-only state writes reject them; state writes
 require an explicit expected revision. Unknown or duplicate fields are rejected
 from original JSON bytes. Results use `{v:2,id,result:{method,value}}`; errors use
 `{v:2,id,error:{code,message,effect_state}}`, never both. ID, method and target
@@ -429,24 +437,100 @@ Example shared request:
 }
 ```
 
-### Next shared Input contract
+### Implemented staged Inputs
 
-The existing native staged Input family remains available. Its shared adapter
-must address these existing-owner constraints as one coherent family:
+The shared family reuses the original staged plan, encrypted payloads, mutation
+receipts, Queue and live authority controls. The existing native full-snapshot
+APIs retain their behavior. The additive native facade exposes:
 
-- Original mutation receipts use stable caller plus request ID across Agents.
-  Extend the existing canonical operation locator to derive caller/origin/key
-  identity; retain the original Input receipt as the only outcome owner.
-- Bind locator publication and origin/caller revalidation to each original
-  mutation transaction. Preserve Prepared/Unknown refusal, semantic
-  fingerprints, original live owner retention and replay before routing.
-- Separate bounded public plan inspection from mutation custody. A native plan
-  can contain 256 entries of up to 64 KiB each, exceeding wire/result budgets.
-  Specify usable bounded pages and explicit payload access before advertising
-  the family; do not silently truncate accepted input.
-- Applied native replay currently returns the current plan. Original-operation
-  lookup must describe original custody without presenting that changing
-  snapshot as an immutable receipt.
+| Native `Service::inputs(&runtime)` | Result |
+|---|---|
+| `plan(context, agent)` | `AgentInputPlanView` |
+| `read(context, agent, id, revision, offset, limit)` | `AgentInputText` |
+| `add_keyed(context, key, agent, items, revision)` | `AgentInputMutationReceipt` |
+| `edit_keyed(context, key, agent, id, edit, revision)` | Same original receipt |
+| `delete_keyed(context, key, agent, ids, revision)` | Same original receipt |
+| `send_keyed(context, key, agent, ids, revision)` | Same original receipt after publication |
+
+**Inspection.** `InputPlanView { agent_ref, revision, items }` contains the full
+bounded order of `InputSummary { id, intent }`, capped at 256 entries. Listing
+does not open the vault or decrypt draft text. `InputIntent` is
+`followup { after? }`, `steer { turn }` or `interrupt { turn }`; supplied
+Turn numbers are positive decimal strings.
+
+`inputs.read` requires the observed Input-plan revision. Its `offset` and
+`limit` count UTF-8 bytes, not characters. Offset must fall on a character
+boundary; the end rounds down to a complete character. Limits are 4–16384
+bytes. The result includes `agent_ref`, `id`, `revision`, `offset`,
+`total_bytes`, `text` and required nullable `next_offset`. EOF returns
+empty text and null continuation. A changed plan revision conflicts, so callers
+can restart deliberately instead of combining chunks from different revisions.
+
+Current origin View, target View, plan revision, selected payload and digest
+verification share one Store read transaction. Reads open only existing encrypted
+custody; missing keys never initialize a replacement vault. Each original text
+is at most 64 KiB. A metadata list, a text chunk and a mutation receipt all fit
+the shared response model without serializing a potentially 16 MiB full plan.
+
+**Mutation identity.** All four writes require `operation_key` and positive
+`expected_revision`. This revision belongs to the Input plan, independently of
+the Agent lifecycle/state revision. Keys share the existing stable caller,
+bound origin and key namespace across creation, direct execution and Inputs.
+Method, target and native semantic arguments are fingerprinted. Additions are
+ordered; deletion and explicit Send selections use set semantics.
+
+The existing host-operation locator is recorded in the same transaction as
+original Input custody: Applied add/edit/delete, Prepared live control, or
+Applied followup-only Send. It adds no outcome state machine. Original
+`agent_input_mutation_replay` remains authoritative. Origin and current caller
+binding are checked at preparation and original acceptance; target permission,
+plan revision and source/writer checks retain their existing owners.
+
+**Receipts.** `InputMutationReceipt` contains:
+
+- Canonical `agent_ref`, original `request_id`, and
+  `operation: add | edit | delete | send`.
+- Factual `state: prepared | applied | rejected | unknown`.
+- Required nullable `resulting_revision` and bounded original `input_ids`.
+  Only Applied carries a resulting revision; other states carry null.
+
+Direct mutation success requires Applied. `operations.get` exposes every
+retained factual state using the corresponding `inputs.*` operation variant.
+The original receipt is immutable after Applied and does not track later plan
+changes. Add preserves minted ID order; edit selects one ID; delete and Send
+retain original accepted order while replay selection comparison is set-based.
+
+Same-key Applied replay occurs before live lookup or wake. Prepared, Unknown
+and Rejected outcomes require inspection and never redeliver control. A
+concurrent prepared Send that loses the original revision/selection race
+conflicts. Successful Send means original Queue/control publication, not Turn
+completion; a failed wake leaves accepted work in original custody.
+
+Native and shared Send reuse one generic host publication/rollback path, retaining
+the same resolved live owner through staging and withdrawal. Prepared handoffs
+are tied to their Store and current stable caller. Uncertain withdrawal records
+Unknown in the original receipt and remains recoverable through operation lookup.
+
+Example keyed staging request:
+
+```json
+{
+  "v": 2,
+  "id": "stage-review",
+  "operation_key": "review-input-1",
+  "method": "inputs.add",
+  "params": {
+    "agent_ref": "/d:local/i:alice/p:repo/a:root",
+    "expected_revision": "1",
+    "items": [
+      {
+        "text": "Review the current changes.",
+        "intent": { "kind": "followup" }
+      }
+    ]
+  }
+}
+```
 
 ### Implemented original-operation lookup
 
@@ -1388,14 +1472,15 @@ The fixed catalog is selected from `Method::ALL` and discovery capabilities:
 `aw_system_describe`, `aw_agents_get`, `aw_agents_list`,
 `aw_agents_create`, `aw_agents_close`, `aw_agents_edit`, `aw_agents_admission`,
 `aw_agents_access_list`, `aw_agents_access_set`, `aw_agents_send`,
-`aw_jobs_get`, `aw_jobs_cancel`, `aw_operations_get`,
+`aw_inputs_list`, `aw_inputs_read`, `aw_inputs_add`, `aw_inputs_edit`,
+`aw_inputs_delete`, `aw_inputs_send`, `aw_jobs_get`, `aw_jobs_cancel`, `aw_operations_get`,
 `aw_observations_read`, and `aw_observations_watch`.
 Creation and close are advertised only when the bound Control has the
 corresponding trusted capability.
 
 MCP owns the JSON-RPC envelope. Tool arguments are the original flat typed
-parameters, with a required `operation_key` added for create/send/cancel.
-Only those three methods extract the key into AW's operation envelope;
+parameters, with a required `operation_key` for create/direct send/cancel and
+staged Input writes. These keyed methods extract the key into AW's operation envelope;
 `operations.get` retains its lookup key inside its parameters. Reads and CAS
 writes reject unsupported fields; state writes require `expected_revision`.
 Explicit `permissions: null` revokes access; omission is malformed.

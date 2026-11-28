@@ -1,0 +1,163 @@
+//! Shared operation identity; outcomes remain in the original Input receipts.
+
+use super::{canonical_target, operation_request_id, HostOperation, HostOperationKind, Locator};
+use crate::{
+    agent_input_plan, agent_owner, user_for_principal, AgentInputMutationOperation,
+    AgentInputMutationReceipt, AgentPermission, Error, PrincipalId, Result, SessionStore,
+};
+use rusqlite::Connection;
+
+fn kind(operation: AgentInputMutationOperation) -> HostOperationKind {
+    match operation {
+        AgentInputMutationOperation::Add => HostOperationKind::InputsAdd,
+        AgentInputMutationOperation::Edit => HostOperationKind::InputsEdit,
+        AgentInputMutationOperation::Delete => HostOperationKind::InputsDelete,
+        AgentInputMutationOperation::Send => HostOperationKind::InputsSend,
+    }
+}
+
+pub(super) fn receipt_in(
+    connection: &Connection,
+    agent_ref: &str,
+    locator: &Locator,
+) -> Result<AgentInputMutationReceipt> {
+    let operation = match locator.kind {
+        HostOperationKind::InputsAdd => AgentInputMutationOperation::Add,
+        HostOperationKind::InputsEdit => AgentInputMutationOperation::Edit,
+        HostOperationKind::InputsDelete => AgentInputMutationOperation::Delete,
+        HostOperationKind::InputsSend => AgentInputMutationOperation::Send,
+        _ => return Err(Error::Storage("host locator is not an Input mutation")),
+    };
+    agent_input_plan::host_mutation_receipt_in(
+        connection,
+        &locator.caller_user,
+        &locator.request_id,
+        agent_ref,
+        operation,
+        &locator.fingerprint,
+        &locator.target_session,
+        &locator.target_branch,
+    )
+}
+
+pub(crate) struct HostInputOperation(HostOperation);
+
+impl HostInputOperation {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare(
+        store: &SessionStore,
+        connection: &Connection,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        agent_ref: &str,
+        key: &str,
+        operation: AgentInputMutationOperation,
+        fingerprint: String,
+    ) -> Result<Self> {
+        canonical_target(origin_ref, false)?;
+        canonical_target(agent_ref, false)?;
+        let (origin_session, origin_branch) = agent_owner::key_for_ref(connection, origin_ref)?;
+        let (target_session, target_branch) = agent_owner::key_for_ref(connection, agent_ref)?;
+        let caller_user = user_for_principal(connection, caller)?
+            .ok_or(Error::Denied("host operation caller is unavailable"))?;
+        let request_id = operation_request_id(&caller_user, &origin_session, &origin_branch, key)?;
+        let value = Self(HostOperation {
+            store: store.clone(),
+            caller: caller.clone(),
+            origin_session,
+            agent_ref: agent_ref.to_owned(),
+            expected_rev: None,
+            locator: Locator {
+                version: 1,
+                caller_user,
+                origin_branch,
+                request_id,
+                fingerprint,
+                kind: kind(operation),
+                target_session,
+                target_branch,
+                creation: None,
+            },
+        });
+        value.authorize_in(store, caller, connection)?;
+        Ok(value)
+    }
+
+    pub(crate) fn request_id(&self) -> &str {
+        &self.0.locator.request_id
+    }
+
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.0.locator.fingerprint
+    }
+
+    pub(crate) fn authorize_in(
+        &self,
+        store: &SessionStore,
+        caller: &PrincipalId,
+        connection: &Connection,
+    ) -> Result<()> {
+        self.0.require_store(store)?;
+        if user_for_principal(connection, caller)?.as_deref()
+            != Some(self.0.locator.caller_user.as_str())
+        {
+            return Err(Error::Denied(
+                "Input mutation caller differs from its preparation",
+            ));
+        }
+        self.0.authorize_in(connection, AgentPermission::View)
+    }
+
+    /// Reuse the common cross-method locator; never adopt an unscoped receipt.
+    pub(crate) fn check_in(
+        &self,
+        store: &SessionStore,
+        caller: &PrincipalId,
+        connection: &Connection,
+    ) -> Result<()> {
+        self.authorize_in(store, caller, connection)?;
+        if self.0.exists_in(connection)? {
+            receipt_in(connection, &self.0.agent_ref, &self.0.locator)?;
+        } else if agent_input_plan::has_mutation_receipt_in(
+            connection,
+            &self.0.locator.caller_user,
+            self.request_id(),
+        )? {
+            return Err(Error::Conflict(
+                "Input request identity has unscoped original custody",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Commit alongside the original mutation's first durable custody.
+    pub(crate) fn record_in(
+        &self,
+        store: &SessionStore,
+        caller: &PrincipalId,
+        connection: &Connection,
+    ) -> Result<()> {
+        self.authorize_in(store, caller, connection)?;
+        if self.0.exists_in(connection)? {
+            return Err(Error::Conflict(
+                "host operation already has original custody",
+            ));
+        }
+        self.0.record_in(connection)
+    }
+
+    pub(crate) fn receipt_in(
+        &self,
+        store: &SessionStore,
+        caller: &PrincipalId,
+        connection: &Connection,
+    ) -> Result<AgentInputMutationReceipt> {
+        self.authorize_in(store, caller, connection)?;
+        if !self.0.exists_in(connection)? {
+            return Err(Error::Storage(
+                "Input mutation lost its original host locator",
+            ));
+        }
+        receipt_in(connection, &self.0.agent_ref, &self.0.locator)
+    }
+}

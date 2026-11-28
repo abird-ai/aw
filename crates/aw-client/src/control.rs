@@ -18,13 +18,15 @@
 
 use crate::{Error, Result};
 use aw_control::{
-    AgentAccessView, AgentPage, AgentRef, AgentView, Call, CancelReceipt, CancelTurnRequest,
-    CloseAgentRequest, CreateAgentRequest, DescribeRequest, EditAgentRequest, GetAgentRequest,
-    GetJobRequest, GetOperationRequest, InputSubmission, JobLookup, ListAgentAccessRequest,
-    ListAgentsRequest, ObservationOutcome, OperationKey, OperationLookup, Outcome,
-    ReadObservationRequest, Request, RequestId, Response, ResultValue, SendTextRequest,
-    SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnRef,
-    WatchObservationRequest, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    AddInputsRequest, AgentAccessView, AgentPage, AgentRef, AgentView, Call, CancelReceipt,
+    CancelTurnRequest, CloseAgentRequest, CreateAgentRequest, DeleteInputsRequest, DescribeRequest,
+    EditAgentRequest, EditInputRequest, GetAgentRequest, GetJobRequest, GetOperationRequest,
+    InputMutationReceipt, InputPlanView, InputSubmission, InputText, JobLookup,
+    ListAgentAccessRequest, ListAgentsRequest, ListInputsRequest, ObservationOutcome, OperationKey,
+    OperationLookup, Outcome, ReadInputRequest, ReadObservationRequest, Request, RequestId,
+    Response, ResultValue, SendInputsRequest, SendTextRequest, SetAgentAccessRequest,
+    SetAgentAdmissionRequest, SystemDescription, TurnRef, WatchObservationRequest,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -234,6 +236,91 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
+    /// List current ordered Input metadata without reading staged text bodies.
+    /// The returned revision belongs to this Input plan, independently of Agent state.
+    pub async fn inputs_list(&mut self, agent_ref: &AgentRef) -> Result<InputPlanView> {
+        match self
+            .call(
+                Call::InputsList(ListInputsRequest {
+                    agent_ref: agent_ref.clone(),
+                }),
+                None,
+            )
+            .await?
+        {
+            ResultValue::InputsList(plan) => Ok(plan),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Read one bounded UTF-8 text chunk at an exact Input-plan revision.
+    /// Continue with next_offset and the same revision; a conflict requires a
+    /// fresh plan inspection. The SDK neither assembles nor retries chunks.
+    pub async fn inputs_read(&mut self, request: ReadInputRequest) -> Result<InputText> {
+        match self.call(Call::InputsRead(request), None).await? {
+            ResultValue::InputsRead(text) => Ok(text),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Add staged Inputs using the original keyed mutation owner.
+    /// The receipt identifies the created items and original resulting revision.
+    pub async fn inputs_add(
+        &mut self,
+        operation_key: OperationKey,
+        request: AddInputsRequest,
+    ) -> Result<InputMutationReceipt> {
+        self.input_mutation(operation_key, Call::InputsAdd(request))
+            .await
+    }
+
+    /// Edit or reorder one staged Input at an exact Input-plan revision.
+    pub async fn inputs_edit(
+        &mut self,
+        operation_key: OperationKey,
+        request: EditInputRequest,
+    ) -> Result<InputMutationReceipt> {
+        self.input_mutation(operation_key, Call::InputsEdit(request))
+            .await
+    }
+
+    /// Delete the exact selected staged Inputs, retaining their mutation receipt.
+    pub async fn inputs_delete(
+        &mut self,
+        operation_key: OperationKey,
+        request: DeleteInputsRequest,
+    ) -> Result<InputMutationReceipt> {
+        self.input_mutation(operation_key, Call::InputsDelete(request))
+            .await
+    }
+
+    /// Publish selected staged Inputs through the original live and durable owners.
+    /// Omitted IDs select the whole plan at expected_revision. Applied acknowledges
+    /// publication, independently of Turn completion or control settlement.
+    pub async fn inputs_send(
+        &mut self,
+        operation_key: OperationKey,
+        request: SendInputsRequest,
+    ) -> Result<InputMutationReceipt> {
+        self.input_mutation(operation_key, Call::InputsSend(request))
+            .await
+    }
+
+    async fn input_mutation(
+        &mut self,
+        operation_key: OperationKey,
+        call: Call,
+    ) -> Result<InputMutationReceipt> {
+        // call() validates the exact method, Agent, revision and original IDs.
+        match self.call(call, Some(operation_key)).await? {
+            ResultValue::InputsAdd(receipt)
+            | ResultValue::InputsEdit(receipt)
+            | ResultValue::InputsDelete(receipt)
+            | ResultValue::InputsSend(receipt) => Ok(receipt),
+            _ => self.unexpected_result(),
+        }
+    }
+
     /// Submit text through the original live owner and durable Queue.
     ///
     /// `operation_key` identifies semantic intent independently of connection
@@ -291,7 +378,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
-    /// Observe original create/send/cancel custody without submitting or replaying it.
+    /// Observe original keyed mutation custody without submitting or replaying it.
     ///
     /// A missing locator is a snapshot at this owner, not proof that a lost
     /// request had no effects. No automatic retry follows either lookup result.
@@ -358,6 +445,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             if request.text.len() > self.description.limits.text_bytes as usize)
             || matches!(&call, Call::AgentsCreate(request)
             if request.task.as_ref().is_some_and(|task| task.len() > self.description.limits.text_bytes as usize))
+            || matches!(&call, Call::InputsAdd(request)
+            if request.items.iter().any(|item| item.text.len() > self.description.limits.text_bytes as usize))
+            || matches!(&call, Call::InputsEdit(request)
+            if request.edit.text.as_ref().is_some_and(|text| text.len() > self.description.limits.text_bytes as usize))
         {
             return Err(Error::Protocol("control request exceeds advertised limit"));
         }

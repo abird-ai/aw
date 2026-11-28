@@ -1,15 +1,22 @@
 //! Bounded control and original-operation/Turn observation. No transport or authority owner.
+mod inputs;
 mod observation;
 #[cfg(feature = "schema")]
 mod schema;
 mod values;
+pub use inputs::{
+    AddInputsRequest, DeleteInputsRequest, EditInputRequest, InputAdd, InputEdit, InputIntent,
+    InputMutationReceipt, InputMutationState, InputOperation, InputPlanView, InputSummary,
+    InputText, ListInputsRequest, ReadInputRequest, SendInputsRequest, MAX_INPUT_ID_BYTES,
+    MAX_INPUT_ITEMS, MAX_INPUT_READ_BYTES, MIN_INPUT_READ_BYTES,
+};
 pub use observation::{
     ObservationOutcome, ObservationTarget, ObservationValue, ReadObservationRequest,
     WatchObservationRequest, MAX_OBSERVATION_CURSOR_BYTES, MAX_OBSERVATION_WAIT_MS,
 };
 pub use values::{
-    AgentRef, DecimalU64, ObservationCursor, OperationKey, PrincipalRef, ProjectRef, RequestId,
-    SandboxRef, TurnRef, ValidationError,
+    AgentRef, DecimalU64, InputId, ObservationCursor, OperationKey, PrincipalRef, ProjectRef,
+    RequestId, SandboxRef, TurnRef, ValidationError,
 };
 
 use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
@@ -57,10 +64,22 @@ pub enum Method {
     ObservationsRead,
     #[serde(rename = "observations.watch")]
     ObservationsWatch,
+    #[serde(rename = "inputs.list")]
+    InputsList,
+    #[serde(rename = "inputs.read")]
+    InputsRead,
+    #[serde(rename = "inputs.add")]
+    InputsAdd,
+    #[serde(rename = "inputs.edit")]
+    InputsEdit,
+    #[serde(rename = "inputs.delete")]
+    InputsDelete,
+    #[serde(rename = "inputs.send")]
+    InputsSend,
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 21] = [
         Self::SystemDescribe,
         Self::AgentsGet,
         Self::AgentsList,
@@ -76,6 +95,12 @@ impl Method {
         Self::OperationsGet,
         Self::ObservationsRead,
         Self::ObservationsWatch,
+        Self::InputsList,
+        Self::InputsRead,
+        Self::InputsAdd,
+        Self::InputsEdit,
+        Self::InputsDelete,
+        Self::InputsSend,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -95,6 +120,12 @@ impl Method {
             Self::OperationsGet => "operations.get",
             Self::ObservationsRead => "observations.read",
             Self::ObservationsWatch => "observations.watch",
+            Self::InputsList => "inputs.list",
+            Self::InputsRead => "inputs.read",
+            Self::InputsAdd => "inputs.add",
+            Self::InputsEdit => "inputs.edit",
+            Self::InputsDelete => "inputs.delete",
+            Self::InputsSend => "inputs.send",
         }
     }
     pub const fn is_mutating(self) -> bool {
@@ -107,13 +138,23 @@ impl Method {
                 | Self::AgentsAdmission
                 | Self::AgentsClose
                 | Self::AgentsAccessSet
+                | Self::InputsAdd
+                | Self::InputsEdit
+                | Self::InputsDelete
+                | Self::InputsSend
         )
     }
     /// Only operations whose original owners retain keyed replay custody.
     pub const fn requires_operation_key(self) -> bool {
         matches!(
             self,
-            Self::AgentsSend | Self::AgentsCreate | Self::JobsCancel
+            Self::AgentsSend
+                | Self::AgentsCreate
+                | Self::JobsCancel
+                | Self::InputsAdd
+                | Self::InputsEdit
+                | Self::InputsDelete
+                | Self::InputsSend
         )
     }
 }
@@ -396,6 +437,12 @@ pub enum Call {
     OperationsGet(GetOperationRequest),
     ObservationsRead(ReadObservationRequest),
     ObservationsWatch(WatchObservationRequest),
+    InputsList(ListInputsRequest),
+    InputsRead(ReadInputRequest),
+    InputsAdd(AddInputsRequest),
+    InputsEdit(EditInputRequest),
+    InputsDelete(DeleteInputsRequest),
+    InputsSend(SendInputsRequest),
 }
 impl Call {
     /// Decode the original typed parameters without normalizing duplicate fields.
@@ -422,6 +469,12 @@ impl Call {
             Method::OperationsGet => Self::OperationsGet(serde_json::from_str(params)?),
             Method::ObservationsRead => Self::ObservationsRead(serde_json::from_str(params)?),
             Method::ObservationsWatch => Self::ObservationsWatch(serde_json::from_str(params)?),
+            Method::InputsList => Self::InputsList(serde_json::from_str(params)?),
+            Method::InputsRead => Self::InputsRead(serde_json::from_str(params)?),
+            Method::InputsAdd => Self::InputsAdd(serde_json::from_str(params)?),
+            Method::InputsEdit => Self::InputsEdit(serde_json::from_str(params)?),
+            Method::InputsDelete => Self::InputsDelete(serde_json::from_str(params)?),
+            Method::InputsSend => Self::InputsSend(serde_json::from_str(params)?),
         })
     }
 
@@ -442,6 +495,12 @@ impl Call {
             Self::OperationsGet(_) => Method::OperationsGet,
             Self::ObservationsRead(_) => Method::ObservationsRead,
             Self::ObservationsWatch(_) => Method::ObservationsWatch,
+            Self::InputsList(_) => Method::InputsList,
+            Self::InputsRead(_) => Method::InputsRead,
+            Self::InputsAdd(_) => Method::InputsAdd,
+            Self::InputsEdit(_) => Method::InputsEdit,
+            Self::InputsDelete(_) => Method::InputsDelete,
+            Self::InputsSend(_) => Method::InputsSend,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -482,21 +541,16 @@ impl Call {
                     .map(|_| ())
             }
             Self::AgentsSend(request) => {
-                if request.text.is_empty()
-                    || request.text.len() > MAX_TEXT_BYTES
-                    || request
-                        .text
-                        .chars()
-                        .any(|value| value.is_control() && value != '\n' && value != '\t')
-                {
-                    return Err(ValidationError(
-                        "text must contain 1..65536 safe UTF-8 bytes",
-                    ));
-                }
+                values::input_text(&request.text)?;
                 positive_optional(request.expected_revision)
             }
             Self::JobsCancel(request) => positive_optional(request.expected_revision),
             Self::ObservationsWatch(request) => request.validate(),
+            Self::InputsRead(request) => request.validate(),
+            Self::InputsAdd(request) => request.validate(),
+            Self::InputsEdit(request) => request.validate(),
+            Self::InputsDelete(request) => request.validate(),
+            Self::InputsSend(request) => request.validate(),
             _ => Ok(()),
         }
     }
@@ -530,7 +584,7 @@ impl Request {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.method().requires_operation_key() != self.operation_key.is_some() {
             return Err(ValidationError(
-                "create/send/cancel require an operation key; reads and CAS state writes forbid one",
+                "keyed mutations require an operation key; reads and CAS-only writes forbid one",
             ));
         }
         self.call.validate()
@@ -563,6 +617,12 @@ impl Serialize for Request {
             Call::OperationsGet(params) => output.serialize_field("params", params)?,
             Call::ObservationsRead(params) => output.serialize_field("params", params)?,
             Call::ObservationsWatch(params) => output.serialize_field("params", params)?,
+            Call::InputsList(params) => output.serialize_field("params", params)?,
+            Call::InputsRead(params) => output.serialize_field("params", params)?,
+            Call::InputsAdd(params) => output.serialize_field("params", params)?,
+            Call::InputsEdit(params) => output.serialize_field("params", params)?,
+            Call::InputsDelete(params) => output.serialize_field("params", params)?,
+            Call::InputsSend(params) => output.serialize_field("params", params)?,
         }
         output.end()
     }
@@ -649,6 +709,12 @@ impl Capabilities {
                 Method::OperationsGet,
                 Method::ObservationsRead,
                 Method::ObservationsWatch,
+                Method::InputsList,
+                Method::InputsRead,
+                Method::InputsAdd,
+                Method::InputsEdit,
+                Method::InputsDelete,
+                Method::InputsSend,
             ]
             .into_iter()
             .map(|method| method.as_str().to_owned())
@@ -1081,12 +1147,24 @@ pub enum OperationView {
     AgentsSend(SendOperation),
     #[serde(rename = "jobs.cancel")]
     JobsCancel(CancelOperation),
+    #[serde(rename = "inputs.add")]
+    InputsAdd(InputMutationReceipt),
+    #[serde(rename = "inputs.edit")]
+    InputsEdit(InputMutationReceipt),
+    #[serde(rename = "inputs.delete")]
+    InputsDelete(InputMutationReceipt),
+    #[serde(rename = "inputs.send")]
+    InputsSend(InputMutationReceipt),
 }
 impl OperationView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::AgentsCreate(value) => value.validate(),
             Self::AgentsSend(value) => value.receipt.validate(),
+            Self::InputsAdd(value) => value.validate_operation(InputOperation::Add),
+            Self::InputsEdit(value) => value.validate_operation(InputOperation::Edit),
+            Self::InputsDelete(value) => value.validate_operation(InputOperation::Delete),
+            Self::InputsSend(value) => value.validate_operation(InputOperation::Send),
             Self::JobsCancel(value) => {
                 value.receipt.validate()?;
                 if value.execution_ref.turn_id() != value.receipt.turn_id.get() {
@@ -1224,6 +1302,18 @@ pub enum ResultValue {
     ObservationsRead(ObservationOutcome),
     #[serde(rename = "observations.watch")]
     ObservationsWatch(ObservationOutcome),
+    #[serde(rename = "inputs.list")]
+    InputsList(InputPlanView),
+    #[serde(rename = "inputs.read")]
+    InputsRead(InputText),
+    #[serde(rename = "inputs.add")]
+    InputsAdd(InputMutationReceipt),
+    #[serde(rename = "inputs.edit")]
+    InputsEdit(InputMutationReceipt),
+    #[serde(rename = "inputs.delete")]
+    InputsDelete(InputMutationReceipt),
+    #[serde(rename = "inputs.send")]
+    InputsSend(InputMutationReceipt),
 }
 impl ResultValue {
     pub fn method(&self) -> Method {
@@ -1243,6 +1333,12 @@ impl ResultValue {
             Self::OperationsGet(_) => Method::OperationsGet,
             Self::ObservationsRead(_) => Method::ObservationsRead,
             Self::ObservationsWatch(_) => Method::ObservationsWatch,
+            Self::InputsList(_) => Method::InputsList,
+            Self::InputsRead(_) => Method::InputsRead,
+            Self::InputsAdd(_) => Method::InputsAdd,
+            Self::InputsEdit(_) => Method::InputsEdit,
+            Self::InputsDelete(_) => Method::InputsDelete,
+            Self::InputsSend(_) => Method::InputsSend,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -1272,6 +1368,12 @@ impl ResultValue {
             Self::JobsCancel(value) => value.validate(),
             Self::OperationsGet(value) => value.validate(),
             Self::ObservationsRead(value) | Self::ObservationsWatch(value) => value.validate(),
+            Self::InputsList(value) => value.validate(),
+            Self::InputsRead(value) => value.validate(),
+            Self::InputsAdd(value) => value.validate_applied(InputOperation::Add),
+            Self::InputsEdit(value) => value.validate_applied(InputOperation::Edit),
+            Self::InputsDelete(value) => value.validate_applied(InputOperation::Delete),
+            Self::InputsSend(value) => value.validate_applied(InputOperation::Send),
         }
     }
 }
@@ -1316,6 +1418,43 @@ impl Response {
                 ));
             }
             match (&request.call, result) {
+                (Call::InputsList(request), ResultValue::InputsList(value))
+                    if value.agent_ref != request.agent_ref =>
+                {
+                    return Err(ValidationError("Input plan differs from requested Agent"));
+                }
+                (Call::InputsRead(request), ResultValue::InputsRead(value)) => {
+                    value.validate_for(request)?;
+                }
+                (Call::InputsAdd(request), ResultValue::InputsAdd(value)) => {
+                    value.validate_for(&request.agent_ref, request.expected_revision, None)?;
+                    if value.input_ids.len() != request.items.len() {
+                        return Err(ValidationError(
+                            "Input add receipt count differs from request",
+                        ));
+                    }
+                }
+                (Call::InputsEdit(request), ResultValue::InputsEdit(value)) => {
+                    value.validate_for(
+                        &request.agent_ref,
+                        request.expected_revision,
+                        Some(std::slice::from_ref(&request.id)),
+                    )?;
+                }
+                (Call::InputsDelete(request), ResultValue::InputsDelete(value)) => {
+                    value.validate_for(
+                        &request.agent_ref,
+                        request.expected_revision,
+                        Some(&request.ids),
+                    )?;
+                }
+                (Call::InputsSend(request), ResultValue::InputsSend(value)) => {
+                    value.validate_for(
+                        &request.agent_ref,
+                        request.expected_revision,
+                        request.ids.as_deref(),
+                    )?;
+                }
                 (Call::ObservationsRead(request), ResultValue::ObservationsRead(value)) => {
                     value.validate_for(&request.target, request.after.as_ref())?;
                 }
@@ -1491,6 +1630,208 @@ fn positive_optional(value: Option<DecimalU64>) -> Result<(), ValidationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_inputs_preserve_original_receipts_and_bounded_text() {
+        let agent = AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap();
+        let id = InputId::new("q:first").unwrap();
+        let second = InputId::new("q:second").unwrap();
+        let revision = DecimalU64::new(9_007_199_254_740_993);
+        let key = OperationKey::new("staged:add").unwrap();
+        let add = Call::InputsAdd(AddInputsRequest {
+            agent_ref: agent.clone(),
+            expected_revision: revision,
+            items: vec![InputAdd {
+                text: "α🤖\n".into(),
+                intent: InputIntent::Followup {
+                    after: Some(revision),
+                },
+                before: None,
+                after: None,
+            }],
+        });
+        assert!(Request::new(RequestId::new("add").unwrap(), add.clone(), None).is_err());
+        let request = Request::new(RequestId::new("add").unwrap(), add, Some(key.clone())).unwrap();
+        let bytes = serde_json::to_vec(&request).unwrap();
+        assert_eq!(decode_request(&bytes).unwrap(), request);
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .contains("\"expected_revision\":\"9007199254740993\""));
+        let receipt = InputMutationReceipt {
+            agent_ref: agent.clone(),
+            request_id: format!("ho_{}", "a".repeat(64)),
+            operation: InputOperation::Add,
+            state: InputMutationState::Applied,
+            resulting_revision: Some(DecimalU64::new(revision.get() + 1)),
+            input_ids: vec![id.clone()],
+        };
+        let response =
+            Response::success(request.id.clone(), ResultValue::InputsAdd(receipt.clone()));
+        decode_response(&serde_json::to_vec(&response).unwrap())
+            .unwrap()
+            .validate_for(&request)
+            .unwrap();
+        let mut wrong = receipt.clone();
+        wrong.operation = InputOperation::Send;
+        assert!(ResultValue::InputsAdd(wrong).validate().is_err());
+        let mut wrong = receipt.clone();
+        wrong.resulting_revision = Some(revision);
+        assert!(
+            Response::success(request.id.clone(), ResultValue::InputsAdd(wrong))
+                .validate_for(&request)
+                .is_err()
+        );
+
+        let plan = InputPlanView {
+            agent_ref: agent.clone(),
+            revision: receipt.resulting_revision.unwrap(),
+            items: vec![InputSummary {
+                id: id.clone(),
+                intent: InputIntent::Followup { after: None },
+            }],
+        };
+        plan.validate().unwrap();
+        let mut repeated = plan.clone();
+        repeated.items.push(repeated.items[0].clone());
+        assert!(repeated.validate().is_err());
+        let read = ReadInputRequest {
+            agent_ref: agent.clone(),
+            id: id.clone(),
+            expected_revision: plan.revision,
+            offset: 0,
+            limit: 4,
+        };
+        let read_request = Request::new(
+            RequestId::new("read-input").unwrap(),
+            Call::InputsRead(read.clone()),
+            None,
+        )
+        .unwrap();
+        let text = InputText {
+            agent_ref: agent.clone(),
+            id: id.clone(),
+            revision: plan.revision,
+            offset: 0,
+            total_bytes: 7,
+            text: "α".into(),
+            next_offset: Some(2),
+        };
+        Response::success(
+            read_request.id.clone(),
+            ResultValue::InputsRead(text.clone()),
+        )
+        .validate_for(&read_request)
+        .unwrap();
+        let mut invalid = text.clone();
+        invalid.next_offset = Some(1);
+        assert!(invalid.validate().is_err());
+        let mut wrong = text.clone();
+        wrong.revision = revision;
+        assert!(
+            Response::success(read_request.id.clone(), ResultValue::InputsRead(wrong))
+                .validate_for(&read_request)
+                .is_err()
+        );
+        let mut end = text;
+        end.offset = 7;
+        end.text.clear();
+        end.next_offset = None;
+        end.validate().unwrap();
+        assert!(ReadInputRequest { limit: 3, ..read }.validate().is_err());
+
+        let send = Request::new(
+            RequestId::new("send-inputs").unwrap(),
+            Call::InputsSend(SendInputsRequest {
+                agent_ref: agent.clone(),
+                expected_revision: plan.revision,
+                ids: Some(vec![id.clone(), second.clone()]),
+            }),
+            Some(OperationKey::new("staged:send").unwrap()),
+        )
+        .unwrap();
+        let mut sent = receipt;
+        sent.operation = InputOperation::Send;
+        sent.request_id = format!("ho_{}", "b".repeat(64));
+        sent.resulting_revision = Some(DecimalU64::new(plan.revision.get() + 1));
+        sent.input_ids = vec![second, id.clone()];
+        Response::success(send.id.clone(), ResultValue::InputsSend(sent.clone()))
+            .validate_for(&send)
+            .unwrap(); // selection array order is not semantic
+        sent.state = InputMutationState::Unknown;
+        assert!(sent.validate().is_err());
+        sent.resulting_revision = None;
+        assert!(ResultValue::InputsSend(sent.clone()).validate().is_err());
+        let send_key = send.operation_key.clone().unwrap();
+        let lookup = Request::new(
+            RequestId::new("lookup").unwrap(),
+            Call::OperationsGet(GetOperationRequest {
+                operation_key: send_key.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        let retained = Response::success(
+            lookup.id.clone(),
+            ResultValue::OperationsGet(OperationLookup {
+                operation_key: send_key,
+                operation: Some(OperationView::InputsSend(sent)),
+            }),
+        );
+        decode_response(&serde_json::to_vec(&retained).unwrap())
+            .unwrap()
+            .validate_for(&lookup)
+            .unwrap();
+
+        assert!(EditInputRequest {
+            agent_ref: agent.clone(),
+            expected_revision: revision,
+            id: id.clone(),
+            edit: InputEdit {
+                after: Some(id.clone()),
+                ..Default::default()
+            },
+        }
+        .validate()
+        .is_err());
+        assert!(InputEdit::default().validate().is_err());
+        assert!(InputIntent::Followup {
+            after: Some(DecimalU64::new(0))
+        }
+        .validate()
+        .is_err());
+        assert!(DeleteInputsRequest {
+            agent_ref: agent,
+            expected_revision: revision,
+            ids: vec![id.clone(), id],
+        }
+        .validate()
+        .is_err());
+        assert!(InputId::new("x".repeat(MAX_INPUT_ID_BYTES + 1)).is_err());
+        assert!(serde_json::from_str::<InputText>(
+            r#"{"agent_ref":"/d:local/i:alice/p:repo/a:root","id":"q:first","revision":"1","offset":0,"total_bytes":1,"text":"x"}"#
+        ).is_err());
+        assert!(decode_request(
+            br#"{"v":2,"id":"i","method":"inputs.send","operation_key":"key","params":{"agent_ref":"/d:local/i:alice/p:repo/a:root","expected_revision":"1","ids":[],"caller":"alice"}}"#
+        ).is_err());
+        #[cfg(feature = "schema")]
+        {
+            let schema = Method::InputsRead.params_schema();
+            assert_eq!(
+                schema["properties"]["limit"]["minimum"],
+                MIN_INPUT_READ_BYTES
+            );
+            assert_eq!(
+                schema["properties"]["limit"]["maximum"],
+                MAX_INPUT_READ_BYTES
+            );
+            assert_eq!(schema["properties"]["id"]["maxLength"], MAX_INPUT_ID_BYTES);
+            assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(
+                Method::InputsAdd.params_schema()["properties"]["items"]["maxItems"],
+                MAX_INPUT_ITEMS
+            );
+        }
+    }
 
     #[test]
     fn closed_contract_preserves_counters_and_rejects_ambiguous_frames() {

@@ -172,7 +172,7 @@ where
             .with_server_info(Implementation::new("aw", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "AW tools use the configured caller and Agent origin. Reuse an operation_key \
-                 only for the same create/send/cancel intent. After a lost reply, inspect \
+                 only for the same keyed mutation intent. After a lost reply, inspect \
                  aw_operations_get with that key. CAS writes use expected_revision; inspect \
                  current state after an uncertain reply. MCP cancellation does not cancel an AW Turn.",
             )
@@ -405,6 +405,12 @@ fn result_value(value: ResultValue) -> serde_json::Result<Value> {
         ResultValue::AgentsList(value) => serde_json::to_value(value),
         ResultValue::AgentsAccessList(value) => serde_json::to_value(value),
         ResultValue::AgentsSend(value) => serde_json::to_value(value),
+        ResultValue::InputsList(value) => serde_json::to_value(value),
+        ResultValue::InputsRead(value) => serde_json::to_value(value),
+        ResultValue::InputsAdd(value)
+        | ResultValue::InputsEdit(value)
+        | ResultValue::InputsDelete(value)
+        | ResultValue::InputsSend(value) => serde_json::to_value(value),
         ResultValue::JobsGet(value) => serde_json::to_value(value),
         ResultValue::JobsCancel(value) => serde_json::to_value(value),
         ResultValue::OperationsGet(value) => serde_json::to_value(value),
@@ -454,6 +460,12 @@ fn tool_name(method: Method) -> &'static str {
         Method::AgentsAccessList => "aw_agents_access_list",
         Method::AgentsAccessSet => "aw_agents_access_set",
         Method::AgentsSend => "aw_agents_send",
+        Method::InputsList => "aw_inputs_list",
+        Method::InputsRead => "aw_inputs_read",
+        Method::InputsAdd => "aw_inputs_add",
+        Method::InputsEdit => "aw_inputs_edit",
+        Method::InputsDelete => "aw_inputs_delete",
+        Method::InputsSend => "aw_inputs_send",
         Method::JobsGet => "aw_jobs_get",
         Method::JobsCancel => "aw_jobs_cancel",
         Method::OperationsGet => "aw_operations_get",
@@ -492,9 +504,15 @@ fn tool_definition(method: Method) -> Result<Tool> {
         Method::AgentsAccessList => "Read the Agent owner, explicit access grants and current permissions.",
         Method::AgentsAccessSet => "Set an Agent access grant using expected_revision. Explicit permissions:null revokes the grant.",
         Method::AgentsSend => "Commit input through the original Agent Queue. Keep operation_key for this exact intent; acceptance is not Turn completion.",
+        Method::InputsList => "Read the complete bounded order and intent of staged inputs without loading their text.",
+        Method::InputsRead => "Read a bounded UTF-8 text chunk from one staged input at an exact plan revision. Offsets and limits count bytes.",
+        Method::InputsAdd => "Add staged input drafts using expected_revision and operation_key. Keep the key and exact arguments after response loss.",
+        Method::InputsEdit => "Edit or reorder one staged input using expected_revision and operation_key. Keep the key and exact arguments after response loss.",
+        Method::InputsDelete => "Delete selected staged input drafts using expected_revision and operation_key. Keep the key and exact arguments after response loss.",
+        Method::InputsSend => "Commit staged inputs through their original Queue or Control owners using expected_revision and operation_key. Acceptance is not Turn completion.",
         Method::JobsGet => "Observe one exact Turn and its original result, including unresolved or unattached outcomes.",
         Method::JobsCancel => "Request cancellation through the original owner. Keep operation_key; applied delivery is not settled completion.",
-        Method::OperationsGet => "Look up original creation, Queue or Control custody using the operation_key of an earlier intent.",
+        Method::OperationsGet => "Look up original operation custody using the operation_key of an earlier intent.",
         Method::ObservationsRead => "Read a repeatable, currently authorized Agent or Turn snapshot. Reuse its cursor to detect changes; this is not event history.",
         Method::ObservationsWatch => "Wait a bounded time for an Agent or Turn snapshot to change. Cancelling this observation never cancels accepted AW work.",
     };

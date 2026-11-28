@@ -28,6 +28,10 @@ pub use aw_store::{
     AgentCreateReceipt, AgentCreateState, AgentTurnResult, AgentTurnView, HostOperationReceipt,
     TurnAttachment, TurnStatus, MAX_TURN_ANSWER_BYTES,
 };
+pub use aw_store::{
+    AgentInputMutationOperation, AgentInputMutationReceipt, AgentInputMutationState,
+    AgentInputPlanView, AgentInputSummary, AgentInputText,
+};
 pub use aw_store::{ObservationOutcome, ObservationValue};
 pub use control::Control;
 pub use execution::{AgentExecutionOwner, Jobs};

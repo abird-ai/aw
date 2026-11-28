@@ -390,6 +390,114 @@ where
                 .and_then(agent_view)
                 .map(ResultValue::AgentsAccessSet)
                 .map_err(|error| host_error(error, EffectState::Unknown)),
+            Call::InputsList(params) => self
+                .service
+                .inputs(self.runtime.as_ref())
+                .plan(&context, params.agent_ref.as_str())
+                .and_then(input_plan_view)
+                .map(ResultValue::InputsList)
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::InputsRead(params) => self
+                .service
+                .inputs(self.runtime.as_ref())
+                .read(
+                    &context,
+                    params.agent_ref.as_str(),
+                    params.id.as_str(),
+                    params.expected_revision.get(),
+                    params.offset,
+                    params.limit,
+                )
+                .and_then(input_text)
+                .map(ResultValue::InputsRead)
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::InputsAdd(params) => {
+                let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                let items = params
+                    .items
+                    .iter()
+                    .map(|item| aw_store::AgentInputAdd {
+                        text: item.text.clone(),
+                        intent: store_input_intent(&item.intent),
+                        before: item.before.as_ref().map(|id| id.as_str().to_owned()),
+                        after: item.after.as_ref().map(|id| id.as_str().to_owned()),
+                    })
+                    .collect::<Vec<_>>();
+                self.service
+                    .inputs(self.runtime.as_ref())
+                    .add_keyed(
+                        &context,
+                        key.as_str(),
+                        params.agent_ref.as_str(),
+                        &items,
+                        params.expected_revision.get(),
+                    )
+                    .and_then(input_mutation_receipt)
+                    .map(ResultValue::InputsAdd)
+                    .map_err(|error| host_error(error, EffectState::Unknown))
+            }
+            Call::InputsEdit(params) => {
+                let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                let edit = aw_store::AgentInputEdit {
+                    text: params.edit.text.clone(),
+                    intent: params.edit.intent.as_ref().map(store_input_intent),
+                    before: params.edit.before.as_ref().map(|id| id.as_str().to_owned()),
+                    after: params.edit.after.as_ref().map(|id| id.as_str().to_owned()),
+                };
+                self.service
+                    .inputs(self.runtime.as_ref())
+                    .edit_keyed(
+                        &context,
+                        key.as_str(),
+                        params.agent_ref.as_str(),
+                        params.id.as_str(),
+                        edit,
+                        params.expected_revision.get(),
+                    )
+                    .and_then(input_mutation_receipt)
+                    .map(ResultValue::InputsEdit)
+                    .map_err(|error| host_error(error, EffectState::Unknown))
+            }
+            Call::InputsDelete(params) => {
+                let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                let ids = params
+                    .ids
+                    .iter()
+                    .map(|id| id.as_str().to_owned())
+                    .collect::<Vec<_>>();
+                self.service
+                    .inputs(self.runtime.as_ref())
+                    .delete_keyed(
+                        &context,
+                        key.as_str(),
+                        params.agent_ref.as_str(),
+                        &ids,
+                        params.expected_revision.get(),
+                    )
+                    .and_then(input_mutation_receipt)
+                    .map(ResultValue::InputsDelete)
+                    .map_err(|error| host_error(error, EffectState::Unknown))
+            }
+            Call::InputsSend(params) => {
+                let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                let ids = params.ids.as_ref().map(|ids| {
+                    ids.iter()
+                        .map(|id| id.as_str().to_owned())
+                        .collect::<Vec<_>>()
+                });
+                self.service
+                    .inputs(self.runtime.as_ref())
+                    .send_keyed(
+                        &context,
+                        key.as_str(),
+                        params.agent_ref.as_str(),
+                        ids.as_deref(),
+                        params.expected_revision.get(),
+                    )
+                    .and_then(input_mutation_receipt)
+                    .map(ResultValue::InputsSend)
+                    .map_err(|error| host_error(error, EffectState::Unknown))
+            }
             Call::JobsGet(params) => {
                 let observation = self
                     .service
@@ -629,6 +737,98 @@ fn observation_outcome(
     })
 }
 
+fn store_input_intent(intent: &aw_control::InputIntent) -> aw_store::AgentInputIntent {
+    match intent {
+        aw_control::InputIntent::Followup { after } => aw_store::AgentInputIntent::Followup {
+            after: after.map(DecimalU64::get),
+        },
+        aw_control::InputIntent::Steer { turn } => {
+            aw_store::AgentInputIntent::Steer { turn: turn.get() }
+        }
+        aw_control::InputIntent::Interrupt { turn } => {
+            aw_store::AgentInputIntent::Interrupt { turn: turn.get() }
+        }
+    }
+}
+
+fn public_input_intent(intent: aw_store::AgentInputIntent) -> aw_control::InputIntent {
+    match intent {
+        aw_store::AgentInputIntent::Followup { after } => aw_control::InputIntent::Followup {
+            after: after.map(Into::into),
+        },
+        aw_store::AgentInputIntent::Steer { turn } => {
+            aw_control::InputIntent::Steer { turn: turn.into() }
+        }
+        aw_store::AgentInputIntent::Interrupt { turn } => {
+            aw_control::InputIntent::Interrupt { turn: turn.into() }
+        }
+    }
+}
+
+fn input_id(value: String) -> Result<aw_control::InputId> {
+    aw_control::InputId::new(value)
+        .map_err(|_| Error::Storage("original Input has an invalid identifier"))
+}
+
+fn input_plan_view(plan: aw_store::AgentInputPlanView) -> Result<aw_control::InputPlanView> {
+    Ok(aw_control::InputPlanView {
+        agent_ref: AgentRef::new(plan.agent_ref)
+            .map_err(|_| Error::Storage("original Input plan has an invalid Agent ref"))?,
+        revision: plan.revision.into(),
+        items: plan
+            .items
+            .into_iter()
+            .map(|item| {
+                Ok(aw_control::InputSummary {
+                    id: input_id(item.id)?,
+                    intent: public_input_intent(item.intent),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+    })
+}
+
+fn input_text(value: aw_store::AgentInputText) -> Result<aw_control::InputText> {
+    Ok(aw_control::InputText {
+        agent_ref: AgentRef::new(value.agent_ref)
+            .map_err(|_| Error::Storage("original Input has an invalid Agent ref"))?,
+        id: input_id(value.id)?,
+        revision: value.revision.into(),
+        offset: value.offset,
+        total_bytes: value.total_bytes,
+        text: value.text,
+        next_offset: value.next_offset,
+    })
+}
+
+fn input_mutation_receipt(
+    value: aw_store::AgentInputMutationReceipt,
+) -> Result<aw_control::InputMutationReceipt> {
+    Ok(aw_control::InputMutationReceipt {
+        agent_ref: AgentRef::new(value.agent_ref)
+            .map_err(|_| Error::Storage("original Input receipt has an invalid Agent ref"))?,
+        request_id: value.request_id,
+        operation: match value.operation {
+            aw_store::AgentInputMutationOperation::Add => aw_control::InputOperation::Add,
+            aw_store::AgentInputMutationOperation::Edit => aw_control::InputOperation::Edit,
+            aw_store::AgentInputMutationOperation::Delete => aw_control::InputOperation::Delete,
+            aw_store::AgentInputMutationOperation::Send => aw_control::InputOperation::Send,
+        },
+        state: match value.state {
+            aw_store::AgentInputMutationState::Prepared => aw_control::InputMutationState::Prepared,
+            aw_store::AgentInputMutationState::Applied => aw_control::InputMutationState::Applied,
+            aw_store::AgentInputMutationState::Rejected => aw_control::InputMutationState::Rejected,
+            aw_store::AgentInputMutationState::Unknown => aw_control::InputMutationState::Unknown,
+        },
+        resulting_revision: value.resulting_revision.map(Into::into),
+        input_ids: value
+            .input_ids
+            .into_iter()
+            .map(input_id)
+            .collect::<Result<Vec<_>>>()?,
+    })
+}
+
 fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control::OperationView> {
     match receipt {
         aw_store::HostOperationReceipt::Send { agent_ref, receipt } => Ok(
@@ -648,6 +848,17 @@ fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control:
                     receipt: cancel_receipt(receipt),
                 },
             ))
+        }
+        aw_store::HostOperationReceipt::Inputs(receipt) => {
+            let receipt = input_mutation_receipt(receipt)?;
+            Ok(match receipt.operation {
+                aw_control::InputOperation::Add => aw_control::OperationView::InputsAdd(receipt),
+                aw_control::InputOperation::Edit => aw_control::OperationView::InputsEdit(receipt),
+                aw_control::InputOperation::Delete => {
+                    aw_control::OperationView::InputsDelete(receipt)
+                }
+                aw_control::InputOperation::Send => aw_control::OperationView::InputsSend(receipt),
+            })
         }
         aw_store::HostOperationReceipt::Create(receipt) => Ok(
             aw_control::OperationView::AgentsCreate(aw_control::CreateAgentReceipt {

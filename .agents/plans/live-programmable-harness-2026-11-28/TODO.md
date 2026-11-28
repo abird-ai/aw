@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -81,13 +81,19 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Expose the same read/watch contract through native Service, shared Control, attached Rust and MCP without execution side effects.
 - [x] Qualify repeatability, authority changes, bounded cancellation and transport behavior through focused existing scenarios.
 
-### This commit — shared Agent close
+### `c60ab27` — shared Agent close
 
 - [x] Expose revision-checked close through shared Control, attached Rust and MCP using the original bound lifecycle capability.
 - [x] Retain origin/target authorization, original close settlement and entered mutation lifetime through transport cancellation.
 - [x] Qualify original lifecycle, lost replies, shutdown drain, schemas and dependency cuts; results below.
 
 ## Uncommitted
+
+### Shared staged Inputs
+
+- [x] Expose bounded Input metadata/text inspection and keyed add/edit/delete/send through native, shared Control, attached Rust and MCP.
+- [x] Reuse original receipts and live publication/rollback, with scoped locators and prepared Store/caller authority.
+- [x] Qualify shared receipt recovery, bounded payloads, original uncertainty, adapters and dependency cuts; results below.
 
 ### Plan and coordination
 
@@ -883,7 +889,7 @@ then normalized composition and next-admission activation.
 Baseline: signed `36aba2cdcea41f7e456bb5dc930de7133871e67b`.
 That commit records the previous observation slice's exact 25 owned paths with
 verified parent/tree and unchanged working-file hashes. No push occurred.
-This commit records the close slice below.
+Signed `c60ab272b14cdb7d753d5cd39804c7cdb08306f4` records the close slice below.
 
 - Shared `CloseAgentRequest` requires canonical Agent plus positive expected
   revision; no key. Result validates target and Closing/Closed lifecycle.
@@ -936,3 +942,66 @@ and replay-before-routing. Add bound origin/caller admission checks. Specify
 bounded plan/payload inspection because native plans can exceed shared response
 limits. Then complete remaining shared foundation contracts and normalized
 composition/next-admission activation. HP-1–3 and V1–V7 remain open.
+
+### Shared staged Input checkpoint — 2026-11-28
+
+Baseline: signed `c60ab272b14cdb7d753d5cd39804c7cdb08306f4`.
+That commit records the previous close slice's exact 19 owned paths with verified
+parent/tree/signature and unchanged working-file hashes. No push occurred.
+This Input slice is uncommitted.
+
+- Six shared operations use original Store/Input/Queue/control owners. Metadata
+  avoids vault access; text reads are exact-revision UTF-8 chunks up to 16 KiB.
+- Canonical keyed writes record existing host-operation locators atomically
+  with original mutation custody. Original compact receipts survive later plan
+  edits/removal and support read-only operation recovery.
+- Shared Send reuses the native generic publication/withdrawal path, preserving
+  retained live owners, uncertainty and replay before routing/wake. Prepared
+  handoffs are Store/caller bound and reauthorize original admission.
+- Bounds run before fingerprint allocation; shared paths reuse their native
+  fingerprint. Reads use existing vault custody without master-key creation.
+
+Validation passed:
+
+```sh
+cargo check -p aw-host --features service --locked --offline
+cargo test -p aw-control --features schema --locked --offline
+cargo test -p aw-client --test control --locked --offline
+cargo test -p aw-store --lib --locked --offline agent_input_plan::tests:: -- --test-threads=1
+cargo test -p aw-mcp --features server --locked --offline server::
+cargo test -p aw-cli --no-default-features --features mcp-server,client --locked --offline --test host_control --test host_inputs -- --test-threads=1
+cargo test -p aw-cli --lib --no-default-features --features mcp-server --locked --offline agent_lifecycle:: -- --test-threads=1
+cargo clippy -p aw-cli -p aw-store -p aw-host -p aw-control -p aw-client -p aw-mcp --lib --locked --offline --no-deps -- -D warnings
+cargo check -p aw-control --no-default-features --locked --offline
+cargo check -p aw-host --no-default-features --locked --offline
+cargo clippy -p aw-control --features schema --lib --locked --offline --no-deps -- -D warnings
+```
+
+Results: 12 shared-contract tests, 4 attached-client tests, 1 integrated Store
+scenario, 3 MCP server tests, 2 host integration scenarios and 3 original
+lifecycle scenarios passed (25 distinct tests). Strict Clippy passed for all
+six affected crates and the schema-enabled contract crate; both dependency cuts
+passed. The integration build also compiled the durable CLI.
+
+Coverage includes metadata without vault access, bounded multi-byte UTF-8 reads,
+stale revisions, receipts after later edits/removal, normalized selection replay,
+cross-method keys, wrong Store/caller refusal, competing prepared publication,
+lost headless reply recovery and original Prepared/Unknown live-control custody.
+The shared host scenario exercises staged Input deletion through an actual MCP
+connection, attached SDK reads/replay and original Queue publication. Native lifecycle regressions remain
+green. No external model or new process-level CLI execution is claimed.
+
+The final revision/state invariant adjustment was requalified by all 12
+schema-enabled contract tests and strict schema-enabled Clippy. Earlier strict
+Clippy reported one collapsible-match style issue, fixed with a guarded match
+arm and rechecked successfully.
+
+Toolchain: installed Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified here.
+Reduced-feature builds retain existing dead-code warnings; strict full library
+Clippy passes. Sixteen JSON examples, 43 relative links, all 18 changed Rust
+files' formatting and owned whitespace checks passed. Exact 23 owned paths;
+no dependency, feature or storage schema changes.
+
+Next: remaining public foundation contracts, normalized immutable composition
+and shared component bindings, then next-admission activation. HP-1–3 and
+V1–V7 remain open. Physical Sandbox and separate release ownership are unchanged.

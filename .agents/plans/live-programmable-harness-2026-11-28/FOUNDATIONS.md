@@ -464,6 +464,33 @@ Baseline: signed `36aba2cdcea41f7e456bb5dc930de7133871e67b`.
   Native full plans can exceed transport budgets; direct serialization is not
   an adequate public contract.
 
+### Shared staged Inputs — bounded views and original mutation custody
+
+Baseline: signed `c60ab272b14cdb7d753d5cd39804c7cdb08306f4`.
+
+- Six shared methods and attached SDK/MCP adapters cover list/read/add/edit/
+  delete/send. The native facade retains full legacy snapshots and adds compact
+  `plan/read` plus keyed mutations.
+- Metadata lists contain at most 256 ordered IDs/intents and never decrypt
+  bodies. Exact-revision UTF-8 text reads return at most 16 KiB; the original
+  payload remains bounded at 64 KiB and verified against its digest.
+- All writes require an Input-plan revision and shared caller/origin/key
+  identity. The common host-operation locator commits alongside the original
+  mutation receipt. Operation lookup projects original custody, not current
+  plan contents.
+- Compact immutable receipts preserve Applied replay after later edits or
+  payload removal. Prepared/Unknown/Rejected remain inspectable and cannot
+  silently redeliver controls. Send replay bypasses live lookup/wake.
+- Native and shared Send use one generic publication/withdrawal path. Prepared
+  handoffs pin Store/current caller; origin, target, plan and runtime/writer
+  authority are rechecked at original acceptance.
+- Original mutation engines select legacy snapshots or compact receipts through
+  a private generic projection. Shared native wrappers validate bounds before
+  fingerprint allocation and reuse the computed fingerprint.
+- This completes the staged Input adapter family. Remaining public families,
+  normalized composition, component bindings and next-admission activation still
+  belong to the HP-1–3 foundation exit.
+
 ### Entry and exit
 
 Entry: owner map and source baseline revalidated; extraction paths claimed.

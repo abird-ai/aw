@@ -27,6 +27,21 @@ pub(crate) fn identifier(value: &str, max: usize) -> Result<(), ValidationError>
     Ok(())
 }
 
+/// Shared staged/direct Input text bound; byte semantics stay outside JSON Schema.
+pub(super) fn input_text(value: &str) -> Result<(), ValidationError> {
+    if value.is_empty()
+        || value.len() > super::MAX_TEXT_BYTES
+        || value
+            .chars()
+            .any(|value| value.is_control() && value != '\n' && value != '\t')
+    {
+        return Err(ValidationError(
+            "text must contain 1..65536 safe UTF-8 bytes",
+        ));
+    }
+    Ok(())
+}
+
 macro_rules! string_value {
     ($name:ident, $validate:expr) => {
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -80,6 +95,10 @@ macro_rules! string_value {
 }
 
 string_value!(RequestId, |value: &str| identifier(value, 64));
+string_value!(InputId, |value: &str| identifier(
+    value,
+    super::MAX_INPUT_ID_BYTES
+));
 string_value!(OperationKey, |value: &str| identifier(
     value,
     super::MAX_OPERATION_KEY_BYTES

@@ -3,9 +3,13 @@
 //! Staged drafts are host state with one owner-local revision. Runtime custody
 //! stays in ActorQueue/AuthoritySteer after the later Send boundary.
 
+mod inspection;
+pub use inspection::{AgentInputPlanView, AgentInputSummary, AgentInputText};
+
 use crate::{
-    actor_queue, agent_owner, db, durability, now, principal_is_session_owner, session_in,
-    workspace_writer, Error, PrincipalId, Result, SecretStore, SessionStore,
+    actor_queue, agent_owner, db, durability, host_operation::HostInputOperation, now,
+    principal_is_session_owner, session_in, workspace_writer, Error, PrincipalId, Result,
+    SecretStore, SessionStore,
 };
 use getrandom::fill;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -110,15 +114,16 @@ struct StoredItem {
     updated_at: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MutationState {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentInputMutationState {
     Prepared,
     Applied,
     Rejected,
     Unknown,
 }
 
-impl MutationState {
+impl AgentInputMutationState {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Prepared => "prepared",
@@ -139,6 +144,37 @@ impl MutationState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentInputMutationOperation {
+    Add,
+    Edit,
+    Delete,
+    Send,
+}
+
+impl AgentInputMutationOperation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Edit => "edit",
+            Self::Delete => "delete",
+            Self::Send => "send",
+        }
+    }
+}
+
+/// Original mutation custody, without plaintext or a mutable plan snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInputMutationReceipt {
+    pub agent_ref: String,
+    pub request_id: String,
+    pub operation: AgentInputMutationOperation,
+    pub state: AgentInputMutationState,
+    pub resulting_revision: Option<u64>,
+    pub input_ids: Vec<String>,
+}
+
 #[derive(Clone)]
 struct MutationReceipt {
     actor_user: String,
@@ -147,7 +183,7 @@ struct MutationReceipt {
     fingerprint: String,
     session: String,
     branch: String,
-    state: MutationState,
+    state: AgentInputMutationState,
     resulting_inputs_rev: Option<u64>,
     result_json: String,
 }
@@ -166,6 +202,9 @@ impl AgentInputSendControl {
 }
 
 pub struct PreparedAgentInputSend {
+    store: SessionStore,
+    caller: PrincipalId,
+    host: Option<HostInputOperation>,
     canonical_ref: String,
     session: String,
     branch: String,
@@ -182,6 +221,30 @@ pub struct PreparedAgentInputSend {
 }
 
 impl PreparedAgentInputSend {
+    fn require_scope(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        connection: &Connection,
+    ) -> Result<()> {
+        if !store.shares_owner(&self.store) {
+            return Err(Error::Denied(
+                "prepared Input Send belongs to another live Store owner",
+            ));
+        }
+        if crate::user_for_principal(connection, actor)?.as_deref()
+            != Some(self.actor_user.as_str())
+            || crate::user_for_principal(connection, &self.caller)?.as_deref()
+                != Some(self.actor_user.as_str())
+        {
+            return Err(Error::Denied("prepared Input Send caller identity changed"));
+        }
+        if let Some(host) = &self.host {
+            host.check_in(store, actor, connection)?;
+        }
+        Ok(())
+    }
+
     pub fn canonical_ref(&self) -> &str {
         &self.canonical_ref
     }
@@ -194,6 +257,80 @@ impl PreparedAgentInputSend {
 pub enum AgentInputSendStart {
     Replay(AgentInputPlanSnapshot),
     Prepared(Box<PreparedAgentInputSend>),
+}
+
+pub enum HostAgentInputSendStart {
+    Replay(AgentInputMutationReceipt),
+    Prepared(Box<PreparedAgentInputSend>),
+}
+
+enum InputSendPreparation<T> {
+    Replay(T),
+    Prepared(Box<PreparedAgentInputSend>),
+}
+
+trait MutationProjection {
+    type Output;
+    type Captured;
+    fn capture(
+        connection: &Connection,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        host: Option<&HostInputOperation>,
+    ) -> Result<Self::Captured>;
+    fn finish(
+        store: &SessionStore,
+        actor: &PrincipalId,
+        canonical_ref: &str,
+        captured: Self::Captured,
+    ) -> Result<Self::Output>;
+}
+
+struct PlanProjection;
+impl MutationProjection for PlanProjection {
+    type Output = AgentInputPlanSnapshot;
+    type Captured = ();
+    fn capture(
+        _: &Connection,
+        _: &SessionStore,
+        _: &PrincipalId,
+        _: Option<&HostInputOperation>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn finish(
+        store: &SessionStore,
+        actor: &PrincipalId,
+        canonical_ref: &str,
+        _: (),
+    ) -> Result<Self::Output> {
+        store.agent_inputs_list(actor, canonical_ref)
+    }
+}
+
+struct ReceiptProjection;
+impl MutationProjection for ReceiptProjection {
+    type Output = AgentInputMutationReceipt;
+    type Captured = AgentInputMutationReceipt;
+    fn capture(
+        connection: &Connection,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        host: Option<&HostInputOperation>,
+    ) -> Result<Self::Captured> {
+        host.ok_or(Error::Protocol(
+            "shared Input mutation lacks its origin binding",
+        ))?
+        .receipt_in(store, actor, connection)
+    }
+    fn finish(
+        _: &SessionStore,
+        _: &PrincipalId,
+        _: &str,
+        captured: Self::Captured,
+    ) -> Result<Self::Output> {
+        Ok(captured)
+    }
 }
 
 fn table_exists(connection: &Connection) -> Result<bool> {
@@ -304,13 +441,102 @@ fn receipt_in(
                 fingerprint,
                 session,
                 branch,
-                state: MutationState::parse(&state)?,
+                state: AgentInputMutationState::parse(&state)?,
                 resulting_inputs_rev: rev,
                 result_json,
             })
         },
     )
     .transpose()
+}
+
+pub(crate) fn has_mutation_receipt_in(
+    connection: &Connection,
+    actor_user: &str,
+    request_id: &str,
+) -> Result<bool> {
+    db(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_input_mutation_replay WHERE actor_user_id=?1 AND request_id=?2)",
+        params![actor_user, request_id], |row| row.get(0),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn host_mutation_receipt_in(
+    connection: &Connection,
+    actor_user: &str,
+    request_id: &str,
+    canonical_ref: &str,
+    operation: AgentInputMutationOperation,
+    fingerprint: &str,
+    session: &str,
+    branch: &str,
+) -> Result<AgentInputMutationReceipt> {
+    let receipt = receipt_in(connection, actor_user, request_id)?.ok_or(Error::Storage(
+        "host Input locator lost its original mutation receipt",
+    ))?;
+    validate_replay(&receipt, operation.as_str(), fingerprint, session, branch)?;
+    let valid_revision = match receipt.state {
+        AgentInputMutationState::Applied => receipt.resulting_inputs_rev.is_some_and(|rev| rev > 0),
+        _ => receipt.resulting_inputs_rev.is_none(),
+    };
+    if !valid_revision
+        || (operation != AgentInputMutationOperation::Send
+            && receipt.state != AgentInputMutationState::Applied)
+    {
+        return Err(Error::Storage("invalid original Input mutation state"));
+    }
+    let result: serde_json::Value = serde_json::from_str(&receipt.result_json)
+        .map_err(|_| Error::Storage("invalid original Input mutation result"))?;
+    let ids = match operation {
+        AgentInputMutationOperation::Add | AgentInputMutationOperation::Delete => result
+            .get("ids")
+            .and_then(serde_json::Value::as_array)
+            .ok_or(Error::Storage("Input mutation result lacks IDs"))?
+            .iter()
+            .map(|value| value.as_str())
+            .collect::<Vec<_>>(),
+        AgentInputMutationOperation::Edit => {
+            vec![result.get("id").and_then(serde_json::Value::as_str)]
+        }
+        AgentInputMutationOperation::Send => result
+            .get("sent")
+            .and_then(serde_json::Value::as_array)
+            .ok_or(Error::Storage("Input Send result lacks selected IDs"))?
+            .iter()
+            .map(|value| value.get("id").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>(),
+    };
+    if ids.is_empty() || ids.len() > MAX_ITEMS {
+        return Err(Error::Storage(
+            "original Input mutation ID count exceeds bound",
+        ));
+    }
+    let input_ids = ids
+        .into_iter()
+        .map(|id| {
+            id.filter(|id| {
+                id.len() == 66
+                    && id.starts_with("q:")
+                    && id[2..]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .map(str::to_owned)
+            .ok_or(Error::Storage("invalid original Input ID"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if input_ids.iter().collect::<BTreeSet<_>>().len() != input_ids.len() {
+        return Err(Error::Storage("duplicate original Input mutation ID"));
+    }
+    Ok(AgentInputMutationReceipt {
+        agent_ref: canonical_ref.to_owned(),
+        request_id: receipt.request_id,
+        operation,
+        state: receipt.state,
+        resulting_revision: receipt.resulting_inputs_rev,
+        input_ids,
+    })
 }
 
 fn validate_replay(
@@ -340,7 +566,7 @@ fn replay_state_in(
     fingerprint: &str,
     session: &str,
     branch: &str,
-) -> Result<Option<MutationState>> {
+) -> Result<Option<AgentInputMutationState>> {
     let Some(receipt) = receipt_in(connection, actor_user, request_id)? else {
         return Ok(None);
     };
@@ -376,7 +602,7 @@ fn insert_receipt_in(
 fn transition_receipt_in(
     connection: &Connection,
     expected: &MutationReceipt,
-    state: MutationState,
+    state: AgentInputMutationState,
     resulting_inputs_rev: Option<u64>,
     result_json: &str,
     note: Option<&str>,
@@ -829,6 +1055,149 @@ impl SessionStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_host_input_operation(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        operation_key: &str,
+        operation: AgentInputMutationOperation,
+        semantic: serde_json::Value,
+    ) -> Result<HostInputOperation> {
+        let mut connection = self.connection()?;
+        let transaction = db(connection.transaction())?;
+        let operation = HostInputOperation::prepare(
+            self,
+            &transaction,
+            actor,
+            origin_ref,
+            canonical_ref,
+            operation_key,
+            operation,
+            mutation_fingerprint(operation.as_str(), canonical_ref, semantic)?,
+        )?;
+        db(transaction.commit())?;
+        Ok(operation)
+    }
+
+    pub fn host_inputs_add(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        operation_key: &str,
+        additions: &[AgentInputAdd],
+        expected_rev: u64,
+    ) -> Result<AgentInputMutationReceipt> {
+        if additions.is_empty() || additions.len() > MAX_ITEMS {
+            return Err(Error::Limit("invalid staged Agent input add count"));
+        }
+        for addition in additions {
+            validate_text(&addition.text)?;
+            for id in [addition.before.as_deref(), addition.after.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                validate_request_id(id)?;
+            }
+        }
+        let host = self.prepare_host_input_operation(
+            actor,
+            origin_ref,
+            canonical_ref,
+            operation_key,
+            AgentInputMutationOperation::Add,
+            serde_json::json!({"items":additions,"rev":expected_rev}),
+        )?;
+        self.agent_inputs_add_inner::<ReceiptProjection>(
+            actor,
+            canonical_ref,
+            additions,
+            Some(expected_rev),
+            Some(host.request_id()),
+            Some(&host),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn host_inputs_edit(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        operation_key: &str,
+        id: &str,
+        edit: AgentInputEdit,
+        expected_rev: u64,
+    ) -> Result<AgentInputMutationReceipt> {
+        validate_request_id(id)?;
+        if let Some(text) = &edit.text {
+            validate_text(text)?;
+        }
+        for id in [edit.before.as_deref(), edit.after.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            validate_request_id(id)?;
+        }
+        let host = self.prepare_host_input_operation(
+            actor,
+            origin_ref,
+            canonical_ref,
+            operation_key,
+            AgentInputMutationOperation::Edit,
+            serde_json::json!({"id":id,"edit":edit,"rev":expected_rev}),
+        )?;
+        self.agent_inputs_edit_inner::<ReceiptProjection>(
+            actor,
+            canonical_ref,
+            id,
+            edit,
+            expected_rev,
+            Some(host.request_id()),
+            Some(&host),
+        )
+    }
+
+    pub fn host_inputs_delete(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        operation_key: &str,
+        ids: &[String],
+        expected_rev: u64,
+    ) -> Result<AgentInputMutationReceipt> {
+        if ids.is_empty() || ids.len() > MAX_ITEMS {
+            return Err(Error::Limit("invalid staged Agent input delete count"));
+        }
+        for id in ids {
+            validate_request_id(id)?;
+        }
+        if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+            return Err(Error::Denied("duplicate staged Agent input id"));
+        }
+        let mut normalized = ids.to_vec();
+        normalized.sort();
+        let host = self.prepare_host_input_operation(
+            actor,
+            origin_ref,
+            canonical_ref,
+            operation_key,
+            AgentInputMutationOperation::Delete,
+            serde_json::json!({"ids":normalized,"rev":expected_rev}),
+        )?;
+        self.agent_inputs_delete_inner::<ReceiptProjection>(
+            actor,
+            canonical_ref,
+            ids,
+            expected_rev,
+            Some(host.request_id()),
+            Some(&host),
+        )
+    }
+
     pub fn agent_inputs_add(
         &self,
         actor: &PrincipalId,
@@ -836,7 +1205,14 @@ impl SessionStore {
         additions: &[AgentInputAdd],
         expected_rev: Option<u64>,
     ) -> Result<AgentInputPlanSnapshot> {
-        self.agent_inputs_add_inner(actor, canonical_ref, additions, expected_rev, None)
+        self.agent_inputs_add_inner::<PlanProjection>(
+            actor,
+            canonical_ref,
+            additions,
+            expected_rev,
+            None,
+            None,
+        )
     }
 
     pub fn agent_inputs_add_host(
@@ -848,38 +1224,49 @@ impl SessionStore {
         expected_rev: Option<u64>,
     ) -> Result<AgentInputPlanSnapshot> {
         validate_request_id(request_id)?;
-        self.agent_inputs_add_inner(
+        self.agent_inputs_add_inner::<PlanProjection>(
             actor,
             canonical_ref,
             additions,
             expected_rev,
             Some(request_id),
+            None,
         )
     }
 
-    fn agent_inputs_add_inner(
+    #[allow(clippy::too_many_arguments)]
+    fn agent_inputs_add_inner<P: MutationProjection>(
         &self,
         actor: &PrincipalId,
         canonical_ref: &str,
         additions: &[AgentInputAdd],
         expected_rev: Option<u64>,
         request_id: Option<&str>,
-    ) -> Result<AgentInputPlanSnapshot> {
+        host: Option<&HostInputOperation>,
+    ) -> Result<P::Output> {
         if additions.is_empty() || additions.len() > MAX_ITEMS {
             return Err(Error::Limit("invalid staged Agent input add count"));
         }
         let actor_user = self.current_user(actor)?.user_id;
-        let fingerprint = request_id
-            .map(|_| {
-                mutation_fingerprint(
-                    "add",
-                    canonical_ref,
-                    serde_json::json!({"items":additions,"rev":expected_rev}),
-                )
-            })
-            .transpose()?;
+        let fingerprint = if let Some(host) = host {
+            Some(host.fingerprint().to_owned())
+        } else {
+            request_id
+                .map(|_| {
+                    mutation_fingerprint(
+                        "add",
+                        canonical_ref,
+                        serde_json::json!({"items":additions,"rev":expected_rev}),
+                    )
+                })
+                .transpose()?
+        };
         if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-            let connection = self.connection()?;
+            let mut guard = self.connection()?;
+            let connection = db(guard.transaction())?;
+            if let Some(host) = host {
+                host.check_in(self, actor, &connection)?;
+            }
             let (session, branch, _) = agent_key(
                 &connection,
                 actor,
@@ -896,11 +1283,13 @@ impl SessionStore {
                 &branch,
             )? {
                 return match state {
-                    MutationState::Applied => {
+                    AgentInputMutationState::Applied => {
+                        let captured = P::capture(&connection, self, actor, host)?;
                         drop(connection);
-                        self.agent_inputs_list(actor, canonical_ref)
+                        drop(guard);
+                        P::finish(self, actor, canonical_ref, captured)
                     }
-                    MutationState::Prepared | MutationState::Unknown | MutationState::Rejected => {
+                    AgentInputMutationState::Prepared | AgentInputMutationState::Unknown | AgentInputMutationState::Rejected => {
                         Err(Error::Conflict(
                             "staged Agent input add request is non-retryable; inspect its mutation receipt",
                         ))
@@ -923,6 +1312,9 @@ impl SessionStore {
         let result = (|| {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            if let Some(host) = host {
+                host.check_in(self, actor, &tx)?;
+            }
             let (session, branch, _) = agent_key(
                 &tx,
                 actor,
@@ -1000,6 +1392,9 @@ impl SessionStore {
                 let result_json =
                     serde_json::to_string(&serde_json::json!({"ids":ids,"inputs_rev":next}))
                         .map_err(|_| Error::Storage("cannot encode staged input add result"))?;
+                if let Some(host) = host {
+                    host.record_in(self, actor, &tx)?;
+                }
                 insert_receipt_in(
                     &tx,
                     &MutationReceipt {
@@ -1009,23 +1404,23 @@ impl SessionStore {
                         fingerprint: fingerprint.to_owned(),
                         session: session.clone(),
                         branch: branch.clone(),
-                        state: MutationState::Applied,
+                        state: AgentInputMutationState::Applied,
                         resulting_inputs_rev: Some(next),
                         result_json,
                     },
                     None,
                 )?;
             }
+            let captured = P::capture(&tx, self, actor, host)?;
             db(tx.commit())?;
-            Ok(())
+            Ok(captured)
         })();
         if result.is_err() {
             for prepared in &custody {
                 let _ = self.discard_prepared_queue_custody(prepared);
             }
         }
-        result?;
-        self.agent_inputs_list(actor, canonical_ref)
+        P::finish(self, actor, canonical_ref, result?)
     }
 
     pub fn agent_inputs_edit(
@@ -1036,7 +1431,15 @@ impl SessionStore {
         edit: AgentInputEdit,
         expected_rev: u64,
     ) -> Result<AgentInputPlanSnapshot> {
-        self.agent_inputs_edit_inner(actor, canonical_ref, id, edit, expected_rev, None)
+        self.agent_inputs_edit_inner::<PlanProjection>(
+            actor,
+            canonical_ref,
+            id,
+            edit,
+            expected_rev,
+            None,
+            None,
+        )
     }
 
     pub fn agent_inputs_edit_host(
@@ -1049,17 +1452,19 @@ impl SessionStore {
         expected_rev: u64,
     ) -> Result<AgentInputPlanSnapshot> {
         validate_request_id(request_id)?;
-        self.agent_inputs_edit_inner(
+        self.agent_inputs_edit_inner::<PlanProjection>(
             actor,
             canonical_ref,
             id,
             edit,
             expected_rev,
             Some(request_id),
+            None,
         )
     }
 
-    fn agent_inputs_edit_inner(
+    #[allow(clippy::too_many_arguments)]
+    fn agent_inputs_edit_inner<P: MutationProjection>(
         &self,
         actor: &PrincipalId,
         canonical_ref: &str,
@@ -1067,7 +1472,8 @@ impl SessionStore {
         edit: AgentInputEdit,
         expected_rev: u64,
         request_id: Option<&str>,
-    ) -> Result<AgentInputPlanSnapshot> {
+        host: Option<&HostInputOperation>,
+    ) -> Result<P::Output> {
         if edit.text.is_none()
             && edit.intent.is_none()
             && edit.before.is_none()
@@ -1084,17 +1490,25 @@ impl SessionStore {
             return Err(Error::Denied("staged input cannot move relative to itself"));
         }
         let actor_user = self.current_user(actor)?.user_id;
-        let fingerprint = request_id
-            .map(|_| {
-                mutation_fingerprint(
-                    "edit",
-                    canonical_ref,
-                    serde_json::json!({"id":id,"edit":edit,"rev":expected_rev}),
-                )
-            })
-            .transpose()?;
+        let fingerprint = if let Some(host) = host {
+            Some(host.fingerprint().to_owned())
+        } else {
+            request_id
+                .map(|_| {
+                    mutation_fingerprint(
+                        "edit",
+                        canonical_ref,
+                        serde_json::json!({"id":id,"edit":edit,"rev":expected_rev}),
+                    )
+                })
+                .transpose()?
+        };
         if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-            let connection = self.connection()?;
+            let mut guard = self.connection()?;
+            let connection = db(guard.transaction())?;
+            if let Some(host) = host {
+                host.check_in(self, actor, &connection)?;
+            }
             let (session, branch, _) = agent_key(
                 &connection,
                 actor,
@@ -1111,11 +1525,13 @@ impl SessionStore {
                 &branch,
             )? {
                 return match state {
-                    MutationState::Applied => {
+                    AgentInputMutationState::Applied => {
+                        let captured = P::capture(&connection, self, actor, host)?;
                         drop(connection);
-                        self.agent_inputs_list(actor, canonical_ref)
+                        drop(guard);
+                        P::finish(self, actor, canonical_ref, captured)
                     }
-                    MutationState::Prepared | MutationState::Unknown | MutationState::Rejected => {
+                    AgentInputMutationState::Prepared | AgentInputMutationState::Unknown | AgentInputMutationState::Rejected => {
                         Err(Error::Conflict(
                             "staged Agent input edit request is non-retryable; inspect its mutation receipt",
                         ))
@@ -1138,6 +1554,9 @@ impl SessionStore {
         let result = (|| {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            if let Some(host) = host {
+                host.check_in(self, actor, &tx)?;
+            }
             let (session, branch, _) = agent_key(
                 &tx,
                 actor,
@@ -1220,6 +1639,9 @@ impl SessionStore {
                 let result_json =
                     serde_json::to_string(&serde_json::json!({"id":id,"inputs_rev":next}))
                         .map_err(|_| Error::Storage("cannot encode staged input edit result"))?;
+                if let Some(host) = host {
+                    host.record_in(self, actor, &tx)?;
+                }
                 insert_receipt_in(
                     &tx,
                     &MutationReceipt {
@@ -1229,7 +1651,7 @@ impl SessionStore {
                         fingerprint: fingerprint.to_owned(),
                         session: session.clone(),
                         branch: branch.clone(),
-                        state: MutationState::Applied,
+                        state: AgentInputMutationState::Applied,
                         resulting_inputs_rev: Some(next),
                         result_json,
                     },
@@ -1242,15 +1664,16 @@ impl SessionStore {
                     payload_sha256: old.payload_sha256,
                 });
             }
+            let captured = P::capture(&tx, self, actor, host)?;
             db(tx.commit())?;
-            Ok(())
+            Ok(captured)
         })();
         match result {
-            Ok(()) => {
+            Ok(captured) => {
                 if let Some(old) = old_custody {
                     let _ = self.discard_prepared_queue_custody(&old);
                 }
-                self.agent_inputs_list(actor, canonical_ref)
+                P::finish(self, actor, canonical_ref, captured)
             }
             Err(error) => {
                 if let Some(prepared) = &prepared {
@@ -1268,7 +1691,14 @@ impl SessionStore {
         ids: &[String],
         expected_rev: u64,
     ) -> Result<AgentInputPlanSnapshot> {
-        self.agent_inputs_delete_inner(actor, canonical_ref, ids, expected_rev, None)
+        self.agent_inputs_delete_inner::<PlanProjection>(
+            actor,
+            canonical_ref,
+            ids,
+            expected_rev,
+            None,
+            None,
+        )
     }
 
     pub fn agent_inputs_delete_host(
@@ -1280,17 +1710,26 @@ impl SessionStore {
         expected_rev: u64,
     ) -> Result<AgentInputPlanSnapshot> {
         validate_request_id(request_id)?;
-        self.agent_inputs_delete_inner(actor, canonical_ref, ids, expected_rev, Some(request_id))
+        self.agent_inputs_delete_inner::<PlanProjection>(
+            actor,
+            canonical_ref,
+            ids,
+            expected_rev,
+            Some(request_id),
+            None,
+        )
     }
 
-    fn agent_inputs_delete_inner(
+    #[allow(clippy::too_many_arguments)]
+    fn agent_inputs_delete_inner<P: MutationProjection>(
         &self,
         actor: &PrincipalId,
         canonical_ref: &str,
         ids: &[String],
         expected_rev: u64,
         request_id: Option<&str>,
-    ) -> Result<AgentInputPlanSnapshot> {
+        host: Option<&HostInputOperation>,
+    ) -> Result<P::Output> {
         if ids.is_empty() || ids.len() > MAX_ITEMS {
             return Err(Error::Limit("invalid staged Agent input delete count"));
         }
@@ -1299,19 +1738,27 @@ impl SessionStore {
             return Err(Error::Denied("duplicate staged Agent input id"));
         }
         let actor_user = self.current_user(actor)?.user_id;
-        let fingerprint = request_id
-            .map(|_| {
-                let mut normalized = ids.to_vec();
-                normalized.sort();
-                mutation_fingerprint(
-                    "delete",
-                    canonical_ref,
-                    serde_json::json!({"ids":normalized,"rev":expected_rev}),
-                )
-            })
-            .transpose()?;
+        let fingerprint = if let Some(host) = host {
+            Some(host.fingerprint().to_owned())
+        } else {
+            request_id
+                .map(|_| {
+                    let mut normalized = ids.to_vec();
+                    normalized.sort();
+                    mutation_fingerprint(
+                        "delete",
+                        canonical_ref,
+                        serde_json::json!({"ids":normalized,"rev":expected_rev}),
+                    )
+                })
+                .transpose()?
+        };
         if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-            let connection = self.connection()?;
+            let mut guard = self.connection()?;
+            let connection = db(guard.transaction())?;
+            if let Some(host) = host {
+                host.check_in(self, actor, &connection)?;
+            }
             let (session, branch, _) = agent_key(
                 &connection,
                 actor,
@@ -1328,11 +1775,13 @@ impl SessionStore {
                 &branch,
             )? {
                 return match state {
-                    MutationState::Applied => {
+                    AgentInputMutationState::Applied => {
+                        let captured = P::capture(&connection, self, actor, host)?;
                         drop(connection);
-                        self.agent_inputs_list(actor, canonical_ref)
+                        drop(guard);
+                        P::finish(self, actor, canonical_ref, captured)
                     }
-                    MutationState::Prepared | MutationState::Unknown | MutationState::Rejected => {
+                    AgentInputMutationState::Prepared | AgentInputMutationState::Unknown | AgentInputMutationState::Rejected => {
                         Err(Error::Conflict(
                             "staged Agent input delete request is non-retryable; inspect its mutation receipt",
                         ))
@@ -1342,9 +1791,12 @@ impl SessionStore {
         }
 
         let mut removed = Vec::new();
-        {
+        let captured = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            if let Some(host) = host {
+                host.check_in(self, actor, &tx)?;
+            }
             let (session, branch, _) = agent_key(
                 &tx,
                 actor,
@@ -1408,6 +1860,9 @@ impl SessionStore {
                 let result_json =
                     serde_json::to_string(&serde_json::json!({"ids":ids,"inputs_rev":next}))
                         .map_err(|_| Error::Storage("cannot encode staged input delete result"))?;
+                if let Some(host) = host {
+                    host.record_in(self, actor, &tx)?;
+                }
                 insert_receipt_in(
                     &tx,
                     &MutationReceipt {
@@ -1417,19 +1872,21 @@ impl SessionStore {
                         fingerprint: fingerprint.to_owned(),
                         session: session.clone(),
                         branch: branch.clone(),
-                        state: MutationState::Applied,
+                        state: AgentInputMutationState::Applied,
                         resulting_inputs_rev: Some(next),
                         result_json,
                     },
                     None,
                 )?;
             }
+            let captured = P::capture(&tx, self, actor, host)?;
             db(tx.commit())?;
-        }
+            captured
+        };
         for prepared in &removed {
             let _ = self.discard_prepared_queue_custody(prepared);
         }
-        self.agent_inputs_list(actor, canonical_ref)
+        P::finish(self, actor, canonical_ref, captured)
     }
 
     pub fn agent_inputs_prepare_send(
@@ -1440,6 +1897,75 @@ impl SessionStore {
         ids: Option<&[String]>,
         expected_rev: u64,
     ) -> Result<AgentInputSendStart> {
+        match self.agent_inputs_prepare_send_inner::<PlanProjection>(
+            actor,
+            canonical_ref,
+            request_id,
+            ids,
+            expected_rev,
+            None,
+        )? {
+            InputSendPreparation::Replay(value) => Ok(AgentInputSendStart::Replay(value)),
+            InputSendPreparation::Prepared(value) => Ok(AgentInputSendStart::Prepared(value)),
+        }
+    }
+
+    pub fn host_inputs_prepare_send(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        operation_key: &str,
+        ids: Option<&[String]>,
+        expected_rev: u64,
+    ) -> Result<HostAgentInputSendStart> {
+        if let Some(ids) = ids {
+            if ids.is_empty() || ids.len() > MAX_ITEMS {
+                return Err(Error::Limit("invalid staged Agent input Send count"));
+            }
+            for id in ids {
+                validate_request_id(id)?;
+            }
+            if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+                return Err(Error::Denied("duplicate staged Agent input Send id"));
+            }
+        }
+        let semantic_ids = ids.map(|ids| {
+            let mut normalized = ids.to_vec();
+            normalized.sort();
+            normalized
+        });
+        let host = self.prepare_host_input_operation(
+            actor,
+            origin_ref,
+            canonical_ref,
+            operation_key,
+            AgentInputMutationOperation::Send,
+            serde_json::json!({"ids":semantic_ids,"rev":expected_rev}),
+        )?;
+        let request_id = host.request_id().to_owned();
+        match self.agent_inputs_prepare_send_inner::<ReceiptProjection>(
+            actor,
+            canonical_ref,
+            &request_id,
+            ids,
+            expected_rev,
+            Some(host),
+        )? {
+            InputSendPreparation::Replay(value) => Ok(HostAgentInputSendStart::Replay(value)),
+            InputSendPreparation::Prepared(value) => Ok(HostAgentInputSendStart::Prepared(value)),
+        }
+    }
+
+    fn agent_inputs_prepare_send_inner<P: MutationProjection>(
+        &self,
+        actor: &PrincipalId,
+        canonical_ref: &str,
+        request_id: &str,
+        ids: Option<&[String]>,
+        expected_rev: u64,
+        host: Option<HostInputOperation>,
+    ) -> Result<InputSendPreparation<P::Output>> {
         validate_request_id(request_id)?;
         let actor_user = self.current_user(actor)?.user_id;
         let semantic_ids = ids.map(|ids| {
@@ -1447,14 +1973,21 @@ impl SessionStore {
             normalized.sort();
             normalized
         });
-        let fingerprint = mutation_fingerprint(
-            "send",
-            canonical_ref,
-            serde_json::json!({"ids":semantic_ids,"rev":expected_rev}),
-        )?;
+        let fingerprint = match &host {
+            Some(host) => host.fingerprint().to_owned(),
+            None => mutation_fingerprint(
+                "send",
+                canonical_ref,
+                serde_json::json!({"ids":semantic_ids,"rev":expected_rev}),
+            )?,
+        };
 
         let prepared = {
-            let connection = self.connection()?;
+            let mut guard = self.connection()?;
+            let connection = db(guard.transaction())?;
+            if let Some(host) = &host {
+                host.check_in(self, actor, &connection)?;
+            }
             let (session, branch, _) = agent_key(
                 &connection,
                 actor,
@@ -1464,17 +1997,22 @@ impl SessionStore {
             if let Some(receipt) = receipt_in(&connection, &actor_user, request_id)? {
                 validate_replay(&receipt, "send", &fingerprint, &session, &branch)?;
                 return match receipt.state {
-                    MutationState::Applied => {
+                    AgentInputMutationState::Applied => {
+                        let captured = P::capture(&connection, self, actor, host.as_ref())?;
                         drop(connection);
-                        Ok(AgentInputSendStart::Replay(
-                            self.agent_inputs_list(actor, canonical_ref)?,
-                        ))
+                        drop(guard);
+                        Ok(InputSendPreparation::Replay(P::finish(
+                            self,
+                            actor,
+                            canonical_ref,
+                            captured,
+                        )?))
                     }
-                    MutationState::Prepared | MutationState::Unknown | MutationState::Rejected => {
-                        Err(Error::Conflict(
-                            "Agent input Send request is non-retryable; inspect its mutation receipt",
-                        ))
-                    }
+                    AgentInputMutationState::Prepared
+                    | AgentInputMutationState::Unknown
+                    | AgentInputMutationState::Rejected => Err(Error::Conflict(
+                        "Agent input Send request is non-retryable; inspect its mutation receipt",
+                    )),
                 };
             }
             require_open(&connection, &session, &branch)?;
@@ -1530,8 +2068,11 @@ impl SessionStore {
             }
         }
 
-        Ok(AgentInputSendStart::Prepared(Box::new(
+        Ok(InputSendPreparation::Prepared(Box::new(
             PreparedAgentInputSend {
+                store: self.clone(),
+                caller: actor.clone(),
+                host,
                 canonical_ref: canonical_ref.to_owned(),
                 session: prepared.0,
                 branch: prepared.1,
@@ -1568,6 +2109,7 @@ impl SessionStore {
         {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            prepared.require_scope(self, actor, &tx)?;
             let (session, branch, _) = agent_key(
                 &tx,
                 actor,
@@ -1601,11 +2143,19 @@ impl SessionStore {
                     "staged Agent input selection changed before live binding",
                 ));
             }
+            let agent = agent_owner::AgentKey::new(&session, &branch);
+            for item in &prepared.selected {
+                require_send_permission(&tx, actor, agent, &prepared.actor_user, item)?;
+                validate_intent(&tx, &session, &branch, &item.intent)?;
+            }
             if prepared.control.is_some() {
                 if receipt_in(&tx, &prepared.actor_user, &prepared.request_id)?.is_some() {
                     return Err(Error::Conflict(
                         "Agent input Send mutation identity was claimed concurrently",
                     ));
+                }
+                if let Some(host) = &prepared.host {
+                    host.record_in(self, actor, &tx)?;
                 }
                 insert_receipt_in(
                     &tx,
@@ -1616,7 +2166,7 @@ impl SessionStore {
                         fingerprint: prepared.fingerprint.clone(),
                         session: session.clone(),
                         branch: branch.clone(),
-                        state: MutationState::Prepared,
+                        state: AgentInputMutationState::Prepared,
                         resulting_inputs_rev: None,
                         result_json: send_result_json(&prepared.selected)?,
                     },
@@ -1664,7 +2214,7 @@ impl SessionStore {
                     let _ = transition_receipt_in(
                         &tx,
                         &receipt,
-                        MutationState::Rejected,
+                        AgentInputMutationState::Rejected,
                         None,
                         &receipt.result_json,
                         Some(&note),
@@ -1683,6 +2233,29 @@ impl SessionStore {
         prepared: &PreparedAgentInputSend,
         control_segment: Option<&aw_agent_core::AuthoritySegment>,
     ) -> Result<AgentInputPlanSnapshot> {
+        self.agent_inputs_commit_send_inner::<PlanProjection>(actor, prepared, control_segment)
+    }
+
+    pub fn host_inputs_commit_send(
+        &self,
+        actor: &PrincipalId,
+        prepared: &PreparedAgentInputSend,
+        control_segment: Option<&aw_agent_core::AuthoritySegment>,
+    ) -> Result<AgentInputMutationReceipt> {
+        if prepared.host.is_none() {
+            return Err(Error::Protocol(
+                "shared Input Send requires its original host preparation",
+            ));
+        }
+        self.agent_inputs_commit_send_inner::<ReceiptProjection>(actor, prepared, control_segment)
+    }
+
+    fn agent_inputs_commit_send_inner<P: MutationProjection>(
+        &self,
+        actor: &PrincipalId,
+        prepared: &PreparedAgentInputSend,
+        control_segment: Option<&aw_agent_core::AuthoritySegment>,
+    ) -> Result<P::Output> {
         let runtime_owner = prepared.runtime_owner.as_ref().ok_or(Error::Conflict(
             "Agent input Send lacks live runtime owner binding",
         ))?;
@@ -1725,9 +2298,10 @@ impl SessionStore {
                 })
         });
 
-        {
+        let captured = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            prepared.require_scope(self, actor, &tx)?;
             let (session, branch, _) = agent_key(
                 &tx,
                 actor,
@@ -1773,7 +2347,7 @@ impl SessionStore {
                     Error::Storage("Agent input Send mutation receipt disappeared"),
                 )?;
                 validate_replay(&receipt, "send", &prepared.fingerprint, &session, &branch)?;
-                if receipt.state != MutationState::Prepared {
+                if receipt.state != AgentInputMutationState::Prepared {
                     return Err(Error::Conflict(
                         "Agent input Send mutation receipt is not Prepared",
                     ));
@@ -1835,12 +2409,15 @@ impl SessionStore {
                 let _ = transition_receipt_in(
                     &tx,
                     &receipt,
-                    MutationState::Applied,
+                    AgentInputMutationState::Applied,
                     Some(next),
                     &result_json,
                     None,
                 )?;
             } else {
+                if let Some(host) = &prepared.host {
+                    host.record_in(self, actor, &tx)?;
+                }
                 insert_receipt_in(
                     &tx,
                     &MutationReceipt {
@@ -1850,20 +2427,22 @@ impl SessionStore {
                         fingerprint: prepared.fingerprint.clone(),
                         session: session.clone(),
                         branch: branch.clone(),
-                        state: MutationState::Applied,
+                        state: AgentInputMutationState::Applied,
                         resulting_inputs_rev: Some(next),
                         result_json,
                     },
                     None,
                 )?;
             }
+            let captured = P::capture(&tx, self, actor, prepared.host.as_ref())?;
             db(tx.commit())?;
-        }
+            captured
+        };
 
         if let Some(custody) = control_staged_custody {
             let _ = self.discard_prepared_queue_custody(&custody);
         }
-        self.agent_inputs_list(actor, &prepared.canonical_ref)
+        P::finish(self, actor, &prepared.canonical_ref, captured)
     }
 
     pub fn agent_inputs_abort_send(
@@ -1872,6 +2451,10 @@ impl SessionStore {
         uncertain: bool,
         note: &str,
     ) -> Result<()> {
+        {
+            let connection = self.connection()?;
+            prepared.require_scope(self, &prepared.caller, &connection)?;
+        }
         let Some(fact) = prepared.prepared_control.as_ref() else {
             return Ok(());
         };
@@ -1888,12 +2471,13 @@ impl SessionStore {
             self.authority_steer_reject_prepared(runtime_owner, fact, &bounded)
         };
         let state = if uncertain || authority.is_err() {
-            MutationState::Unknown
+            AgentInputMutationState::Unknown
         } else {
-            MutationState::Rejected
+            AgentInputMutationState::Rejected
         };
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        prepared.require_scope(self, &prepared.caller, &tx)?;
         let receipt = receipt_in(&tx, &prepared.actor_user, &prepared.request_id)?.ok_or(
             Error::Storage("Agent input Send mutation receipt disappeared"),
         )?;
@@ -1904,7 +2488,7 @@ impl SessionStore {
             &prepared.session,
             &prepared.branch,
         )?;
-        if receipt.state == MutationState::Prepared {
+        if receipt.state == AgentInputMutationState::Prepared {
             let result_json = receipt.result_json.clone();
             let _ =
                 transition_receipt_in(&tx, &receipt, state, None, &result_json, Some(&bounded))?;
@@ -1955,8 +2539,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn v43_staged_input_plan_is_revisioned_encrypted_replay_safe_and_frozen_on_close() {
+    #[tokio::test]
+    async fn v43_staged_input_plan_is_revisioned_encrypted_replay_safe_and_frozen_on_close() {
         let temp = PrivateTemp::new();
         let store = SessionStore::open(&temp.0).unwrap();
         let actor = PrincipalId::new("internal:fixture:input-plan").unwrap();
@@ -2187,25 +2771,279 @@ mod tests {
             Err(Error::Conflict(_))
         ));
 
-        let connection = store.connection().unwrap();
-        let audit: String = connection
-            .query_row(
-                "SELECT group_concat(data_json,'\n') FROM audit WHERE session_id=?1",
-                [&session.id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(!audit.contains("first edited"));
-        assert!(!audit.contains("second"));
-        let changed: u64 = connection
-            .query_row(
-                "SELECT count(*) FROM commit_log
+        {
+            let connection = store.connection().unwrap();
+            let audit: String = connection
+                .query_row(
+                    "SELECT group_concat(data_json,'\n') FROM audit WHERE session_id=?1",
+                    [&session.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!audit.contains("first edited"));
+            assert!(!audit.contains("second"));
+            let changed: u64 = connection
+                .query_row(
+                    "SELECT count(*) FROM commit_log
                  WHERE kind='agent.changed' AND entity_id=?1
                    AND json_extract(payload_json,'$.aspect')='inputs'",
-                [&canonical],
-                |row| row.get(0),
+                    [&canonical],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(changed, 4);
+        }
+
+        // Shared mutation identity reuses original custody, independently of
+        // subsequent mutable plan state and across every host method.
+        let (shared_session, shared_branch) = store
+            .create(&actor, "shared input plan", binding(&temp.0))
+            .unwrap();
+        let bound = store
+            .agent_binding(&actor, &shared_session.id, &shared_branch.id)
+            .unwrap();
+        let target = format!(
+            "/d:{}/i:{}/p:{}/a:{}",
+            bound.domain_handle, bound.identity_handle, bound.project_handle, bound.agent_handle
+        );
+        let additions =
+            ["shared first", "shared second", "shared third"].map(|text| AgentInputAdd {
+                text: text.into(),
+                intent: AgentInputIntent::Followup { after: None },
+                before: None,
+                after: None,
+            });
+        let added = store
+            .host_inputs_add(&actor, &target, &target, "shared-add", &additions, 1)
+            .unwrap();
+        assert_eq!(added.operation, AgentInputMutationOperation::Add);
+        assert_eq!(added.state, AgentInputMutationState::Applied);
+        assert_eq!(added.resulting_revision, Some(2));
+        assert_eq!(added.input_ids.len(), 3);
+        assert_eq!(
+            store
+                .host_operation_get(&actor, &target, "shared-add")
+                .unwrap(),
+            Some(crate::HostOperationReceipt::Inputs(added.clone()))
+        );
+        assert!(matches!(
+            store.agent_send_prepare(
+                &actor,
+                &target,
+                &target,
+                "shared-add",
+                "different method",
+                None
+            ),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            store.host_inputs_add(&actor, &target, &canonical, "shared-add", &additions, 1),
+            Err(Error::Conflict(_))
+        ));
+        let edit = AgentInputEdit {
+            text: Some("shared first edited".into()),
+            intent: None,
+            before: None,
+            after: None,
+        };
+        assert!(matches!(
+            store.host_inputs_edit(
+                &actor,
+                &target,
+                &target,
+                "shared-add",
+                &added.input_ids[0],
+                edit.clone(),
+                2
+            ),
+            Err(Error::Conflict(_))
+        ));
+        let edited = store
+            .host_inputs_edit(
+                &actor,
+                &target,
+                &target,
+                "shared-edit",
+                &added.input_ids[0],
+                edit,
+                2,
             )
             .unwrap();
-        assert_eq!(changed, 4);
+        assert_eq!(edited.input_ids, vec![added.input_ids[0].clone()]);
+        assert_eq!(edited.resulting_revision, Some(3));
+        let remove = vec![added.input_ids[2].clone(), added.input_ids[1].clone()];
+        let removed = store
+            .host_inputs_delete(&actor, &target, &target, "shared-delete", &remove, 3)
+            .unwrap();
+        let mut reversed = remove.clone();
+        reversed.reverse();
+        assert_eq!(
+            store
+                .host_inputs_delete(&actor, &target, &target, "shared-delete", &reversed, 3)
+                .unwrap(),
+            removed
+        );
+        // Old add facts survive edits/deletes and their removed encrypted payloads.
+        assert_eq!(
+            store
+                .host_inputs_add(&actor, &target, &target, "shared-add", &additions, 1)
+                .unwrap(),
+            added
+        );
+
+        let epoch = store
+            .workspace_writer(&actor, None, &shared_session.workspace_id)
+            .unwrap()
+            .writer_epoch;
+        let prepare = || match store
+            .host_inputs_prepare_send(&actor, &target, &target, "shared-send", None, 4)
+            .unwrap()
+        {
+            HostAgentInputSendStart::Prepared(value) => *value,
+            HostAgentInputSendStart::Replay(_) => panic!("expected fresh Send preparation"),
+        };
+        let first = store
+            .agent_inputs_bind_send_runtime(&actor, prepare(), actor.clone(), "local", epoch)
+            .unwrap();
+        let second = store
+            .agent_inputs_bind_send_runtime(&actor, prepare(), actor.clone(), "local", epoch)
+            .unwrap();
+        let other = PrincipalId::new("internal:fixture:other-input-caller").unwrap();
+        {
+            let connection = store.connection().unwrap();
+            crate::ensure_user_for_principal(&connection, &other).unwrap();
+        }
+        assert!(matches!(
+            store.host_inputs_commit_send(&other, &first, None),
+            Err(Error::Denied("prepared Input Send caller identity changed"))
+        ));
+        let other_store = SessionStore::in_memory().unwrap();
+        assert!(matches!(
+            other_store.host_inputs_commit_send(&actor, &first, None),
+            Err(Error::Denied(
+                "prepared Input Send belongs to another live Store owner"
+            ))
+        ));
+        assert!(matches!(
+            other_store.agent_inputs_abort_send(&first, true, "wrong owner"),
+            Err(Error::Denied(
+                "prepared Input Send belongs to another live Store owner"
+            ))
+        ));
+        let sent = store.host_inputs_commit_send(&actor, &first, None).unwrap();
+        assert_eq!(sent.operation, AgentInputMutationOperation::Send);
+        assert_eq!(sent.input_ids, vec![added.input_ids[0].clone()]);
+        assert_eq!(sent.resulting_revision, Some(5));
+        assert!(matches!(
+            store.host_inputs_commit_send(&actor, &second, None),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            store
+                .actor_queue_list(&actor, &shared_session.id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(
+            store.host_inputs_prepare_send(&actor, &target, &target, "shared-send", None, 4).unwrap(),
+            HostAgentInputSendStart::Replay(receipt) if receipt == sent
+        ));
+        assert_eq!(
+            store
+                .host_operation_get(&actor, &target, "shared-send")
+                .unwrap(),
+            Some(crate::HostOperationReceipt::Inputs(sent))
+        );
+
+        // A real admitted Turn lets the original control owner retain an
+        // uncertain staged Send without a fabricated success or replay.
+        use aw_agent_core::{
+            AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, Outcome, Turn,
+            TurnJournal, TurnStart,
+        };
+        let (_, journal) = store
+            .activate(&actor, &shared_session.id, &shared_branch.id)
+            .unwrap();
+        let identity = InvocationIdentity {
+            actor: actor.clone(),
+            account_id: "fixture".into(),
+            account_owner: AccountOwner::User(actor.clone()),
+            payer: BillingOwner::User(actor.clone()),
+            credential_custody: CredentialCustody::UserDevice("fixture".into()),
+            credential_version: None,
+            inference_executor: "local".into(),
+            model: "model".into(),
+            grant_revision: 1,
+        };
+        journal
+            .begin(TurnStart {
+                turn_id: 1,
+                prompt: "active".into(),
+                identity,
+            })
+            .await
+            .unwrap();
+        let control_item = AgentInputAdd {
+            text: "change course".into(),
+            intent: AgentInputIntent::Steer { turn: 1 },
+            before: None,
+            after: None,
+        };
+        let staged = store
+            .host_inputs_add(&actor, &target, &target, "control-add", &[control_item], 5)
+            .unwrap();
+        let HostAgentInputSendStart::Prepared(control) = store
+            .host_inputs_prepare_send(&actor, &target, &target, "control-send", None, 6)
+            .unwrap()
+        else {
+            panic!("expected control preparation")
+        };
+        let control = store
+            .agent_inputs_bind_send_runtime(&actor, *control, actor.clone(), "local", epoch)
+            .unwrap();
+        let Some(crate::HostOperationReceipt::Inputs(prepared)) = store
+            .host_operation_get(&actor, &target, "control-send")
+            .unwrap()
+        else {
+            panic!("missing original prepared receipt")
+        };
+        assert_eq!(prepared.state, AgentInputMutationState::Prepared);
+        assert_eq!(prepared.resulting_revision, None);
+        assert_eq!(prepared.input_ids, staged.input_ids);
+        store
+            .agent_inputs_abort_send(&control, true, "fixture uncertain delivery")
+            .unwrap();
+        let Some(crate::HostOperationReceipt::Inputs(unknown)) = store
+            .host_operation_get(&actor, &target, "control-send")
+            .unwrap()
+        else {
+            panic!("missing original unknown receipt")
+        };
+        assert_eq!(unknown.state, AgentInputMutationState::Unknown);
+        assert_eq!(unknown.input_ids, prepared.input_ids);
+        assert!(matches!(
+            store.host_inputs_prepare_send(&actor, &target, &target, "control-send", None, 6),
+            Err(Error::Conflict(_))
+        ));
+        journal
+            .finish(Turn {
+                id: 1,
+                prompt: "active".into(),
+                answer: String::new(),
+                model: "model".into(),
+                profile: "fixture".into(),
+                outcome: Outcome::Cancelled,
+                meta: None,
+                error: None,
+                actor: Some(actor.clone()),
+                tool_records: Vec::new(),
+                invocations: Vec::new(),
+                context_messages: Vec::new(),
+                needs_reconciliation: false,
+            })
+            .await
+            .unwrap();
     }
 }

@@ -1,0 +1,159 @@
+//! Bounded metadata and exact-revision text reads over the original staged plan.
+
+use super::*;
+
+/// Full bounded plan order and intent, without decrypting draft bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentInputPlanView {
+    pub agent_ref: String,
+    pub revision: u64,
+    pub items: Vec<AgentInputSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentInputSummary {
+    pub id: String,
+    pub intent: AgentInputIntent,
+}
+
+/// UTF-8 text chunk from one immutable payload at an exact plan revision.
+/// Offsets and limits count bytes; next_offset is absent at the end of the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentInputText {
+    pub agent_ref: String,
+    pub id: String,
+    pub revision: u64,
+    pub offset: u32,
+    pub total_bytes: u32,
+    pub text: String,
+    pub next_offset: Option<u32>,
+}
+
+fn authorized_target(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    canonical_ref: &str,
+) -> Result<(String, String)> {
+    let (session, branch, _) = agent_key(
+        connection,
+        caller,
+        origin_ref,
+        agent_owner::AgentPermission::View,
+    )?;
+    if origin_ref == canonical_ref {
+        return Ok((session, branch));
+    }
+    let (session, branch, _) = agent_key(
+        connection,
+        caller,
+        canonical_ref,
+        agent_owner::AgentPermission::View,
+    )?;
+    Ok((session, branch))
+}
+
+impl SessionStore {
+    /// Observe the complete bounded draft order without loading encrypted text.
+    /// Both the bound origin and selected Agent require current View.
+    pub fn host_inputs_list(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+    ) -> Result<AgentInputPlanView> {
+        let mut connection = self.connection()?;
+        let transaction = db(connection.transaction())?;
+        let (session, branch) = authorized_target(&transaction, caller, origin_ref, canonical_ref)?;
+        let revision = plan_rev(&transaction, &session, &branch)?;
+        let items = load_items(&transaction, &session, &branch)?
+            .into_iter()
+            .map(|item| AgentInputSummary {
+                id: item.id,
+                intent: item.intent,
+            })
+            .collect();
+        db(transaction.commit())?;
+        Ok(AgentInputPlanView {
+            agent_ref: canonical_ref.to_owned(),
+            revision,
+            items,
+        })
+    }
+
+    /// Read one bounded text chunk, pinned to the caller's observed plan revision.
+    /// The original authorization, item and payload digest share one read snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn host_inputs_read(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        id: &str,
+        expected_revision: u64,
+        offset: u32,
+        limit: u32,
+    ) -> Result<AgentInputText> {
+        validate_request_id(id)?;
+        if !(4..=16 * 1024).contains(&limit) {
+            return Err(Error::Limit(
+                "staged input text limit must be 4..16384 bytes",
+            ));
+        }
+        let mut connection = self.connection()?;
+        let transaction = db(connection.transaction())?;
+        let (session, branch) = authorized_target(&transaction, caller, origin_ref, canonical_ref)?;
+        let revision = plan_rev(&transaction, &session, &branch)?;
+        require_rev(revision, Some(expected_revision))?;
+        let (payload_ref, payload_sha256): (String, String) = db(transaction
+            .query_row(
+                "SELECT payload_ref,payload_sha256 FROM agent_input_plan_items
+                 WHERE session_id=?1 AND branch_id=?2 AND input_id=?3",
+                params![session, branch, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional())?
+        .ok_or(Error::Denied("staged Agent input does not exist"))?;
+
+        // Existing drafts require existing encrypted custody. A read must not
+        // initialize a replacement master key after incomplete restoration.
+        let directory = self.directory().ok_or(Error::Denied(
+            "persistent state directory required for staged input text",
+        ))?;
+        let vault = crate::secret_store::LocalSecretStore::open_existing(directory)?;
+        let bytes = vault.get(&payload_ref)?;
+        if bytes.is_empty() || bytes.len() > 64 * 1024 {
+            return Err(Error::Storage(
+                "staged Agent input payload exceeds its bound",
+            ));
+        }
+        if format!("{:x}", Sha256::digest(bytes.as_slice())) != payload_sha256 {
+            return Err(Error::Storage(
+                "staged Agent input payload digest no longer matches",
+            ));
+        }
+        let text = std::str::from_utf8(bytes.as_slice())
+            .map_err(|_| Error::Storage("staged Agent input payload is not UTF-8"))?;
+        let start = offset as usize;
+        if start > text.len() || !text.is_char_boundary(start) {
+            return Err(Error::Protocol(
+                "staged input text offset must be an in-range UTF-8 boundary",
+            ));
+        }
+        let mut end = start.saturating_add(limit as usize).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let result = AgentInputText {
+            agent_ref: canonical_ref.to_owned(),
+            id: id.to_owned(),
+            revision,
+            offset,
+            total_bytes: text.len() as u32,
+            text: text[start..end].to_owned(),
+            next_offset: (end < text.len()).then_some(end as u32),
+        };
+        db(transaction.commit())?;
+        Ok(result)
+    }
+}

@@ -64,6 +64,67 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(!validator(Method::AgentsClose).is_valid(&close));
     assert!(decode(Method::AgentsClose, &close).is_err());
 
+    let agent_ref = "/d:local/i:alice/p:repo/a:root";
+    let input_id = format!("q:{}", "a".repeat(64));
+    for (method, mut arguments) in [
+        (Method::InputsList, json!({"agent_ref": agent_ref})),
+        (
+            Method::InputsRead,
+            json!({
+                "agent_ref": agent_ref, "id": input_id,
+                "expected_revision": "1", "offset": 0, "limit": 4,
+            }),
+        ),
+    ] {
+        assert!(validator(method).is_valid(&arguments));
+        assert!(decode(method, &arguments).unwrap().operation_key.is_none());
+        arguments["operation_key"] = json!("inspection-is-read-only");
+        assert!(!validator(method).is_valid(&arguments));
+        assert!(decode(method, &arguments).is_err());
+    }
+
+    for (method, mut arguments) in [
+        (
+            Method::InputsAdd,
+            json!({
+                "agent_ref": agent_ref, "expected_revision": "1",
+                "items": [{"text": "Draft input", "intent": {"kind": "followup"}}],
+            }),
+        ),
+        (
+            Method::InputsEdit,
+            json!({
+                "agent_ref": agent_ref, "expected_revision": "1",
+                "id": input_id, "edit": {"text": "Revised draft"},
+            }),
+        ),
+        (
+            Method::InputsDelete,
+            json!({
+                "agent_ref": agent_ref, "expected_revision": "1",
+                "ids": [input_id],
+            }),
+        ),
+        (
+            Method::InputsSend,
+            json!({"agent_ref": agent_ref, "expected_revision": "1"}),
+        ),
+    ] {
+        assert!(!validator(method).is_valid(&arguments));
+        assert!(decode(method, &arguments).is_err());
+        arguments["operation_key"] = json!("compose-inputs");
+        assert!(validator(method).is_valid(&arguments));
+        let request = decode(method, &arguments).unwrap();
+        assert_eq!(request.call.method(), method);
+        assert_eq!(request.operation_key.unwrap().as_str(), "compose-inputs");
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_revision");
+        assert!(!validator(method).is_valid(&arguments));
+        assert!(decode(method, &arguments).is_err());
+    }
+
     let lookup = json!({"operation_key": "create-helper"});
     assert!(validator(Method::OperationsGet).is_valid(&lookup));
     let request = decode(Method::OperationsGet, &lookup).unwrap();

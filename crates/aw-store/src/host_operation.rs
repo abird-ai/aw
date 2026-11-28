@@ -7,8 +7,10 @@
 //! all outcomes.
 
 mod create;
+mod inputs;
 pub(crate) use create::HostCreateOperation;
 pub use create::{AgentCreateReceipt, AgentCreateState};
+pub(crate) use inputs::HostInputOperation;
 
 use crate::{
     actor_control, actor_queue, agent_owner, audit_with_security_metadata, db, user_for_principal,
@@ -30,6 +32,10 @@ pub(crate) enum HostOperationKind {
     Send,
     Cancel,
     Create,
+    InputsAdd,
+    InputsEdit,
+    InputsDelete,
+    InputsSend,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +65,7 @@ pub enum HostOperationReceipt {
         receipt: AgentCancelReceipt,
     },
     Create(AgentCreateReceipt),
+    Inputs(crate::AgentInputMutationReceipt),
 }
 
 pub(crate) struct HostOperation {
@@ -324,9 +331,13 @@ impl HostOperation {
         let method = match kind {
             HostOperationKind::Send => "agents.send",
             HostOperationKind::Cancel => "jobs.cancel",
-            HostOperationKind::Create => {
+            HostOperationKind::Create
+            | HostOperationKind::InputsAdd
+            | HostOperationKind::InputsEdit
+            | HostOperationKind::InputsDelete
+            | HostOperationKind::InputsSend => {
                 return Err(Error::Protocol(
-                    "Agent creation requires its original construction owner",
+                    "host operation requires its original mutation owner",
                 ))
             }
         };
@@ -575,6 +586,17 @@ impl SessionStore {
                 &origin_session,
                 &locator,
             )?),
+            HostOperationKind::InputsAdd
+            | HostOperationKind::InputsEdit
+            | HostOperationKind::InputsDelete
+            | HostOperationKind::InputsSend => {
+                let agent_ref = authorized_target_ref(&transaction, caller, &locator)?;
+                HostOperationReceipt::Inputs(inputs::receipt_in(
+                    &transaction,
+                    &agent_ref,
+                    &locator,
+                )?)
+            }
         };
         db(transaction.commit())?;
         Ok(Some(receipt))

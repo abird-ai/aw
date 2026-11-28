@@ -737,9 +737,283 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     );
     assert_eq!(owner.controls().unwrap().len(), 1);
 
+    // Staged Inputs share bounded inspection and original keyed custody.
+    // Large payloads are read in revision-checked windows, never copied into
+    // whole-plan or mutation responses.
+    let plan = exchange(
+        &mut driver,
+        "input-plan",
+        Call::InputsList(aw_control::ListInputsRequest {
+            agent_ref: agent_ref.clone(),
+        }),
+    );
+    let ResultValue::InputsList(plan) = result(&plan) else {
+        panic!()
+    };
+    let large_text = "☃".repeat(12_000);
+    let add_request = request(
+        "input-add",
+        Call::InputsAdd(aw_control::AddInputsRequest {
+            agent_ref: agent_ref.clone(),
+            expected_revision: plan.revision,
+            items: vec![
+                aw_control::InputAdd {
+                    text: large_text.clone(),
+                    intent: aw_control::InputIntent::Followup { after: None },
+                    before: None,
+                    after: None,
+                },
+                aw_control::InputAdd {
+                    text: "edit then delete".into(),
+                    intent: aw_control::InputIntent::Followup { after: None },
+                    before: None,
+                    after: None,
+                },
+            ],
+        }),
+        Some("input-add-key"),
+    );
+    let added = serve(&mut driver, std::slice::from_ref(&add_request));
+    let ResultValue::InputsAdd(added) = result(&added[0]) else {
+        panic!()
+    };
+    let original_add = added.clone();
+    assert_eq!(added.input_ids.len(), 2);
+    let input_id = added.input_ids[0].clone();
+    let edited_id = added.input_ids[1].clone();
+    let plan_revision = added.resulting_revision.unwrap();
+    let metadata = exchange(
+        &mut driver,
+        "input-metadata",
+        Call::InputsList(aw_control::ListInputsRequest {
+            agent_ref: agent_ref.clone(),
+        }),
+    );
+    assert!(serde_json::to_vec(&metadata).unwrap().len() < 4096);
+    // Metadata needs no vault access; a text read never recreates a missing key.
+    let master = temp.0.join("secrets/master.key");
+    let held_master = temp.0.join("secrets/fixture-held-master.key");
+    std::fs::rename(&master, &held_master).unwrap();
+    let metadata_without_key = exchange(
+        &mut driver,
+        "input-metadata-no-key",
+        Call::InputsList(aw_control::ListInputsRequest {
+            agent_ref: agent_ref.clone(),
+        }),
+    );
+    assert!(
+        matches!(result(&metadata_without_key), ResultValue::InputsList(plan) if plan.items.len() == 2)
+    );
+    let unavailable = exchange(
+        &mut driver,
+        "input-read-no-key",
+        Call::InputsRead(aw_control::ReadInputRequest {
+            agent_ref: agent_ref.clone(),
+            id: input_id.clone(),
+            expected_revision: plan_revision,
+            offset: 0,
+            limit: 4,
+        }),
+    );
+    assert!(matches!(unavailable.outcome, Outcome::Error(_)));
+    assert!(!master.exists());
+    std::fs::rename(&held_master, &master).unwrap();
+    let mut recovered = String::new();
+    let mut offset = 0;
+    loop {
+        let read = exchange(
+            &mut driver,
+            "input-read",
+            Call::InputsRead(aw_control::ReadInputRequest {
+                agent_ref: agent_ref.clone(),
+                id: input_id.clone(),
+                expected_revision: plan_revision,
+                offset,
+                limit: aw_control::MAX_INPUT_READ_BYTES,
+            }),
+        );
+        let ResultValue::InputsRead(chunk) = result(&read) else {
+            panic!()
+        };
+        assert!(chunk.text.len() <= aw_control::MAX_INPUT_READ_BYTES as usize);
+        recovered.push_str(&chunk.text);
+        match chunk.next_offset {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(recovered, large_text);
+    let invalid_boundary = exchange(
+        &mut driver,
+        "input-boundary",
+        Call::InputsRead(aw_control::ReadInputRequest {
+            agent_ref: agent_ref.clone(),
+            id: input_id.clone(),
+            expected_revision: plan_revision,
+            offset: 1,
+            limit: 4,
+        }),
+    );
+    assert!(matches!(invalid_boundary.outcome, Outcome::Error(_)));
+    let edit_request = request(
+        "input-edit",
+        Call::InputsEdit(aw_control::EditInputRequest {
+            agent_ref: agent_ref.clone(),
+            id: edited_id.clone(),
+            expected_revision: plan_revision,
+            edit: aw_control::InputEdit {
+                text: Some("edited".into()),
+                intent: None,
+                before: None,
+                after: None,
+            },
+        }),
+        Some("input-edit-key"),
+    );
+    let edited = serve(&mut driver, std::slice::from_ref(&edit_request));
+    let ResultValue::InputsEdit(edited) = result(&edited[0]) else {
+        panic!()
+    };
+    let edit_revision = edited.resulting_revision.unwrap();
+    let stale_read = exchange(
+        &mut driver,
+        "input-stale",
+        Call::InputsRead(aw_control::ReadInputRequest {
+            agent_ref: agent_ref.clone(),
+            id: input_id.clone(),
+            expected_revision: plan_revision,
+            offset: 0,
+            limit: 4,
+        }),
+    );
+    assert!(
+        matches!(stale_read.outcome, Outcome::Error(error) if error.code == ErrorCode::Conflict)
+    );
+    let replayed_add = serve(&mut driver, std::slice::from_ref(&add_request));
+    assert_eq!(
+        result(&replayed_add[0]),
+        &ResultValue::InputsAdd(original_add.clone())
+    );
+    let key_collision = control.dispatch(request(
+        "input-key-collision",
+        edit_request.call.clone(),
+        Some("input-add-key"),
+    ));
+    assert!(
+        matches!(key_collision.outcome, Outcome::Error(error) if error.code == ErrorCode::Conflict)
+    );
+
+    let delete_request = aw_control::DeleteInputsRequest {
+        agent_ref: agent_ref.clone(),
+        ids: vec![edited_id],
+        expected_revision: edit_revision,
+    };
+    #[cfg(feature = "mcp-server")]
+    let deleted: aw_control::InputMutationReceipt = {
+        use rmcp::{ClientLifecycleMode, ClientServiceExt};
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (reader, writer) = tokio::io::split(server_io);
+        let server = aw_mcp::server::ControlServer::new(control.clone()).unwrap();
+        let serving = tokio::spawn(server.serve(reader, writer));
+        let client = rmcp::model::ClientConfig::new(
+            Default::default(),
+            rmcp::model::Implementation::new("aw-input-fixture", "1"),
+        )
+        .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
+        .serve_with_lifecycle(
+            client_io,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(client
+            .list_all_tools()
+            .await
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "aw_inputs_read"));
+        let mut args = serde_json::to_value(&delete_request).unwrap();
+        args["operation_key"] = serde_json::json!("input-delete-key");
+        let response = client
+            .call_tool_once(
+                rmcp::model::CallToolRequestParams::new("aw_inputs_delete")
+                    .with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        let rmcp::model::CallToolResponse::Complete(response) = response else {
+            panic!()
+        };
+        assert_eq!(response.is_error, Some(false), "{response:?}");
+        let receipt = serde_json::from_value(response.structured_content.unwrap()).unwrap();
+        client.cancel().await.unwrap();
+        serving.await.unwrap().unwrap();
+        receipt
+    };
+    #[cfg(not(feature = "mcp-server"))]
+    let deleted = {
+        let reply = control.dispatch(request(
+            "input-delete",
+            Call::InputsDelete(delete_request),
+            Some("input-delete-key"),
+        ));
+        let ResultValue::InputsDelete(receipt) = result(&reply) else {
+            panic!()
+        };
+        receipt.clone()
+    };
+    let input_send = aw_control::SendInputsRequest {
+        agent_ref: agent_ref.clone(),
+        expected_revision: deleted.resulting_revision.unwrap(),
+        ids: Some(vec![input_id]),
+    };
+    let input_send_request = request(
+        "input-send-lost",
+        Call::InputsSend(input_send.clone()),
+        Some("input-send-key"),
+    );
+    let mut input_bytes = serde_json::to_vec(&input_send_request).unwrap();
+    input_bytes.push(b'\n');
+    let mut lost = LostReply::default();
+    let failed = headless::serve_stdio(&mut driver, Cursor::new(input_bytes), &mut lost, false);
+    assert!(matches!(failed, Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe));
+    let receipt = exchange(
+        &mut driver,
+        "input-receipt",
+        Call::OperationsGet(GetOperationRequest {
+            operation_key: OperationKey::new("input-send-key").unwrap(),
+        }),
+    );
+    let ResultValue::OperationsGet(receipt) = result(&receipt) else {
+        panic!()
+    };
+    let Some(OperationView::InputsSend(input_sent)) = &receipt.operation else {
+        panic!()
+    };
+    let input_sent = input_sent.clone();
+    assert_eq!(input_sent.state, aw_control::InputMutationState::Applied);
+    let retained_queue_len = owner.queue_list().unwrap().len();
+    assert_eq!(retained_queue_len, 2);
+
     // Observation still works after live routing disappears, and preserves
     // Queue and Control facts rather than inferring a terminal Turn outcome.
     router.clear_live_owner(&canonical).unwrap();
+    let input_replay = serve(&mut driver, std::slice::from_ref(&input_send_request));
+    assert_eq!(
+        result(&input_replay[0]),
+        &ResultValue::InputsSend(input_sent.clone())
+    );
+    let compact = exchange(
+        &mut driver,
+        "input-empty",
+        Call::InputsList(aw_control::ListInputsRequest {
+            agent_ref: agent_ref.clone(),
+        }),
+    );
+    assert!(matches!(result(&compact), ResultValue::InputsList(plan) if plan.items.is_empty()));
+
     let observations = ["durable-send", "durable-cancel", "never-dispatched"].map(|key| {
         request(
             key,
@@ -825,7 +1099,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         .get(&context, "never-dispatched")
         .unwrap()
         .is_none());
-    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(owner.queue_list().unwrap().len(), retained_queue_len);
     assert_eq!(owner.controls().unwrap().len(), 1);
 
     // Cancellation, attachment and unknown provider effects are independent
@@ -898,7 +1172,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         .get(&context, missing_turn.as_str())
         .unwrap()
         .is_none());
-    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(owner.queue_list().unwrap().len(), retained_queue_len);
     assert_eq!(owner.controls().unwrap().len(), 1);
 
     // Snapshot observation is repeatable and needs no live owner. The same
@@ -989,7 +1263,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         }) if value.title == "observed edit"
     ));
 
-    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(owner.queue_list().unwrap().len(), retained_queue_len);
     assert_eq!(owner.controls().unwrap().len(), 1);
 
     // A changed request under the same durable key stays uncertain to the
@@ -1006,7 +1280,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     };
     assert_eq!(error.code, ErrorCode::Conflict);
     assert_eq!(error.effect_state, EffectState::Unknown);
-    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(owner.queue_list().unwrap().len(), retained_queue_len);
 
     // Closing uses the same retained root owner even after its live route is
     // withdrawn. Losing the reply cannot undo terminal Store settlement.
@@ -1110,6 +1384,16 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             unchanged,
             aw_control::ObservationOutcome::Unchanged { .. }
         ));
+        let plan = client.inputs_list(&agent_ref).await.unwrap();
+        assert!(plan.items.is_empty());
+        let replay = client
+            .inputs_send(
+                OperationKey::new("input-send-key").unwrap(),
+                input_send.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay, input_sent);
         let described = client.describe().await.unwrap();
         assert!(described
             .capabilities
@@ -1126,6 +1410,6 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         drop(client);
         server.join().unwrap();
     }
-    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(owner.queue_list().unwrap().len(), retained_queue_len);
     assert_eq!(owner.controls().unwrap().len(), 1);
 }

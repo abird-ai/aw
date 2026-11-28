@@ -208,7 +208,7 @@ async fn uncertain_send_retains_original_owner_and_blocks_replay() {
         )
         .unwrap();
     assert!(matches!(
-        inputs.send(&context, "send-control", ".", None, staged.inputs_rev),
+        inputs.send_keyed(&context, "send-control", ".", None, staged.inputs_rev),
         Err(Error::Conflict(message)) if message.contains("outcome is unknown")
     ));
     assert!(!router.has_live_owner(&canonical).unwrap());
@@ -220,8 +220,23 @@ async fn uncertain_send_retains_original_owner_and_blocks_replay() {
         .unwrap();
     assert_eq!(fact.state, AuthoritySteerState::Unknown);
     assert!(fact.segment_fingerprint.is_none());
+    let receipt = service
+        .operations()
+        .get(&context, "send-control")
+        .unwrap()
+        .unwrap();
+    let aw_store::HostOperationReceipt::Inputs(receipt) = receipt else {
+        panic!()
+    };
+    assert_eq!(
+        receipt.operation,
+        aw_store::AgentInputMutationOperation::Send
+    );
+    assert_eq!(receipt.state, aw_store::AgentInputMutationState::Unknown);
+    assert!(receipt.resulting_revision.is_none());
+    assert_eq!(receipt.input_ids, vec![staged.items[0].id.clone()]);
     assert!(matches!(
-        inputs.send(&context, "send-control", ".", None, staged.inputs_rev),
+        inputs.send_keyed(&context, "send-control", ".", None, staged.inputs_rev),
         Err(Error::Conflict(_))
     ));
     assert_eq!(
