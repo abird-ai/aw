@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations plus repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -75,11 +75,17 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Reuse the existing host Tokio runtime through MCP serving and shutdown, preserving attached tool task lifetimes.
 - [x] Finish the real MCP/driver lifecycle scenario, original child/close regressions, CLI execution and strict validation recorded below.
 
-### This commit — repeatable owner-backed observations
+### `36aba2c` — repeatable owner-backed observations
 
 - [x] Add original Store Agent/Turn snapshots with immutable equality cursors, current authorization and bounded async watching.
 - [x] Expose the same read/watch contract through native Service, shared Control, attached Rust and MCP without execution side effects.
 - [x] Qualify repeatability, authority changes, bounded cancellation and transport behavior through focused existing scenarios.
+
+### This commit — shared Agent close
+
+- [x] Expose revision-checked close through shared Control, attached Rust and MCP using the original bound lifecycle capability.
+- [x] Retain origin/target authorization, original close settlement and entered mutation lifetime through transport cancellation.
+- [x] Qualify original lifecycle, lost replies, shutdown drain, schemas and dependency cuts; results below.
 
 ## Uncommitted
 
@@ -813,7 +819,7 @@ followed by composition and next-admission activation.
 Baseline: signed `b26a96c99b0c958c01e6a4228fe7f97d6ed44a42`.
 That commit records the previous root-driver slice's exact 12 owned paths with
 verified parent/tree and unchanged working-file hashes. No push occurred.
-This commit records the observation slice below.
+Signed `36aba2cdcea41f7e456bb5dc930de7133871e67b` records the observation slice below.
 
 - Original Store `observation_read/watch` observes canonical Agent roots or
   exact Turns. Shared projection helpers retain current origin, target and
@@ -871,3 +877,62 @@ Physical Sandbox and release ownership are unchanged.
 
 Next: complete the remaining shared lifecycle/Input and foundation contracts,
 then normalized composition and next-admission activation.
+
+### Shared Agent close checkpoint — 2026-11-28
+
+Baseline: signed `36aba2cdcea41f7e456bb5dc930de7133871e67b`.
+That commit records the previous observation slice's exact 25 owned paths with
+verified parent/tree and unchanged working-file hashes. No push occurred.
+This commit records the close slice below.
+
+- Shared `CloseAgentRequest` requires canonical Agent plus positive expected
+  revision; no key. Result validates target and Closing/Closed lifecycle.
+- Optional `Control::with_closer` binds the original generic close capability.
+  The CLI reuses its existing `HostAgentClose`; no new runtime owner.
+- Origin View and target Control/CAS are checked before topology and at routed
+  admission. Current close retains original root admission. Disclosure is
+  freshly authorized; lifecycle commits wake existing observers.
+- MCP retains entered async close under existing dispatch capacity through
+  waiter cancellation/disconnect and drains it on normal shutdown. Watches
+  remain detachable. Ordered headless stdio reuses its reader runtime.
+
+Validation passed on the final implementation:
+
+```sh
+cargo test -p aw-control --features schema --locked --offline
+cargo test -p aw-client --test control --locked --offline
+cargo test -p aw-store --lib --locked --offline host_agent_state_shell_creates_reads_edits_and_fences_future_admission -- --test-threads=1
+cargo test -p aw-mcp --features server --locked --offline server::
+cargo test -p aw-cli --no-default-features --features mcp-server,client --locked --offline --test host_control -- --test-threads=1
+cargo test -p aw-cli --lib --no-default-features --features mcp-server --locked --offline agent_lifecycle:: -- --test-threads=1
+cargo clippy -p aw-cli -p aw-store -p aw-host -p aw-control -p aw-client -p aw-mcp --lib --locked --offline --no-deps -- -D warnings
+cargo check -p aw-control --no-default-features --locked --offline
+cargo check -p aw-host --no-default-features --locked --offline
+```
+
+Results: 11 shared-contract tests, 4 attached-client tests, 1 Store lifecycle
+scenario, 3 MCP server tests, 1 real headless/SDK scenario and 3 original
+lifecycle scenarios passed. Strict Clippy for six affected crates and both
+dependency cuts passed. The integration build also compiled the durable CLI.
+
+Focused coverage includes optional discovery/binding, required revision and
+forbidden key, invalid close results, revocation between preflight/admission,
+denied post-close disclosure, lifecycle wake hints, stale close, actual original
+Turn cancellation, lost headless reply, attached SDK terminal inspection/repeat,
+pending Queue retirement and retained MCP close through disconnect/shutdown
+drain. The MCP lifetime gate is after real native settlement; active-Turn
+cancellation is covered by the existing native lifecycle scenario. No external
+model or new process-level CLI execution is claimed.
+
+Toolchain: installed Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified here.
+Reduced-feature builds retain existing dead-code warnings; the strict full
+library check passes. Fifteen JSON examples, 43 relative links, all 14 changed
+Rust files' formatting and owned whitespace checks passed. Exact 19 owned paths;
+no dependency, feature or schema changes.
+
+Next: shared staged Inputs as one bounded family. Reuse original mutation
+receipts and canonical operation locators, preserving Prepared/Unknown custody
+and replay-before-routing. Add bound origin/caller admission checks. Specify
+bounded plan/payload inspection because native plans can exceed shared response
+limits. Then complete remaining shared foundation contracts and normalized
+composition/next-admission activation. HP-1–3 and V1–V7 remain open.

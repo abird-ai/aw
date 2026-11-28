@@ -4464,7 +4464,22 @@ mod tests {
                 .unwrap();
                 assert_eq!(client.peer_info().unwrap().protocol_version, version);
                 let tools = client.list_all_tools().await.unwrap();
-                assert_eq!(tools.len(), aw_control::Method::ALL.len());
+                let discovery = control.dispatch(
+                    aw_control::Request::new(
+                        aw_control::RequestId::new("catalog").unwrap(),
+                        aw_control::Call::SystemDescribe(aw_control::DescribeRequest {}),
+                        None,
+                    )
+                    .unwrap(),
+                );
+                let aw_control::Outcome::Result(aw_control::ResultValue::SystemDescribe(
+                    description,
+                )) = discovery.outcome
+                else {
+                    panic!("the bound host must advertise its actual capabilities");
+                };
+                assert_eq!(tools.len(), description.capabilities.methods.len());
+                assert!(!tools.iter().any(|tool| tool.name == "aw_agents_close"));
                 let create_tool = tools
                     .iter()
                     .find(|tool| tool.name == "aw_agents_create")

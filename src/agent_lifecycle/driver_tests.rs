@@ -42,6 +42,40 @@ impl Provider for GatedProvider {
     }
 }
 
+// Keep the real lifecycle future entered after its durable work finishes,
+// allowing transport loss to race response delivery deterministically.
+struct HeldClose {
+    inner: HostAgentClose,
+    closed: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl aw_host::service::AgentCloseRuntime for HeldClose {
+    fn caller(&self) -> &PrincipalId {
+        aw_host::service::AgentCloseRuntime::caller(&self.inner)
+    }
+
+    fn current_agent_ref(&self) -> &str {
+        self.inner.root_ref()
+    }
+
+    async fn close_current(&self, expected_rev: Option<u64>) -> Result<AgentSnapshot> {
+        let snapshot =
+            aw_host::service::AgentCloseRuntime::close_current(&self.inner, expected_rev).await?;
+        self.closed.notify_one();
+        self.release.notified().await;
+        Ok(snapshot)
+    }
+
+    fn has_close_controller(&self, reference: &str) -> Result<bool> {
+        aw_host::service::AgentCloseRuntime::has_close_controller(&self.inner, reference)
+    }
+
+    fn request_close(&self, reference: &str) -> Result<()> {
+        aw_host::service::AgentCloseRuntime::request_close(&self.inner, reference)
+    }
+}
+
 async fn send(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     root: &str,
@@ -227,6 +261,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     // Starting a transport or observing its Agent does not replay retained work.
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let tools = client.list_all_tools().await.unwrap();
+    assert!(!tools.iter().any(|tool| tool.name == "aw_agents_close"));
     for name in ["aw_observations_read", "aw_observations_watch"] {
         assert!(tools.iter().any(|tool| tool.name == name));
     }
@@ -498,6 +533,100 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .get(&context, "root-five")
         .unwrap()
         .is_some());
+    // Closing is an explicit lifecycle mutation. Its original future remains
+    // entered through response loss; ordinary transport shutdown above did not
+    // close this Agent or retire its pending work.
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let close_release = Arc::new(tokio::sync::Notify::new());
+    let control = Arc::new(
+        aw_host::Control::new(
+            service.clone(),
+            actor.clone(),
+            canonical.clone(),
+            project.clone(),
+            router.clone(),
+        )
+        .unwrap()
+        .with_closer(Arc::new(HeldClose {
+            inner: lifecycle.clone(),
+            closed: closed.clone(),
+            release: close_release.clone(),
+        }))
+        .unwrap(),
+    );
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (reader, writer) = tokio::io::split(server_io);
+    let server = aw_mcp::server::ControlServer::new(control).unwrap();
+    let mut close_serving = tokio::spawn(server.serve(reader, writer));
+    let client = ClientConfig::new(
+        Default::default(),
+        Implementation::new("aw-close-loss-fixture", "1"),
+    )
+    .with_protocol_version(ProtocolVersion::V_2026_07_28)
+    .serve_with_lifecycle(
+        client_io,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(client
+        .list_all_tools()
+        .await
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == "aw_agents_close"));
+    let peer = client.peer().clone();
+    let close_ref = canonical.clone();
+    let close_call = tokio::spawn(async move {
+        peer.call_tool_once(
+            CallToolRequestParams::new("aw_agents_close").with_arguments(
+                serde_json::json!({
+                    "agent_ref": close_ref,
+                    "expected_revision": snapshot.rev.to_string(),
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), closed.notified())
+        .await
+        .expect("the original root lifecycle must settle close");
+    assert_eq!(
+        store.agent_get(&actor, &canonical).unwrap().lifecycle,
+        AgentLifecycle::Closed
+    );
+    assert_eq!(
+        owner.queue_fact(&pending.request_id).unwrap().state,
+        QueueState::Deleted
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    client.cancel().await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(3), close_call)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut close_serving)
+            .await
+            .is_err(),
+        "MCP shutdown must retain the entered lifecycle future"
+    );
+    close_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), close_serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.agent_get(&actor, &canonical).unwrap().lifecycle,
+        AgentLifecycle::Closed
+    );
     drop(lifecycle);
     drop(service);
     drop(owner);

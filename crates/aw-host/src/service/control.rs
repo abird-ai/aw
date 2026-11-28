@@ -4,13 +4,44 @@
 //! but cannot supply identity, change the origin, or create a runtime. Transport
 //! IDs remain response correlation; operation keys reach original Store custody.
 
-use super::{AgentCreator, AgentExecutionOwner, CallContext, InputRuntime, Service};
+use super::{
+    AgentCloseRuntime, AgentCreator, AgentExecutionOwner, Agents, CallContext, InputRuntime,
+    Service,
+};
 use aw_agent_core::{Error, PrincipalId, Result};
 use aw_control::{
     AgentRef, AgentView, Call, CancelReceipt, ControlError, DecimalU64, EffectState, ErrorCode,
     InputSubmission, Request, Response, ResultValue, SystemDescription,
 };
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
+
+// Only the optional heterogeneous host boundary erases its future. Native
+// Agents::close remains generic over the original lifecycle owner.
+trait BoundAgentCloser: Send + Sync {
+    fn close<'a>(
+        &'a self,
+        agents: Agents<'a>,
+        context: CallContext<'a>,
+        reference: &'a str,
+        expected_rev: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<aw_store::AgentSnapshot>> + Send + 'a>>;
+}
+
+impl<C: AgentCloseRuntime + Send + Sync> BoundAgentCloser for C {
+    fn close<'a>(
+        &'a self,
+        agents: Agents<'a>,
+        context: CallContext<'a>,
+        reference: &'a str,
+        expected_rev: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<aw_store::AgentSnapshot>> + Send + 'a>> {
+        Box::pin(async move {
+            agents
+                .close(&context, reference, Some(expected_rev), self)
+                .await
+        })
+    }
+}
 
 /// A typed control endpoint bound to an existing host and immutable Agent origin.
 ///
@@ -26,6 +57,7 @@ pub struct Control<R: ?Sized> {
     origin_project_ref: String,
     runtime: Arc<R>,
     creator: Option<Arc<dyn AgentCreator>>,
+    closer: Option<Arc<dyn BoundAgentCloser>>,
 }
 
 impl<R: ?Sized> Clone for Control<R> {
@@ -37,6 +69,7 @@ impl<R: ?Sized> Clone for Control<R> {
             origin_project_ref: self.origin_project_ref.clone(),
             runtime: self.runtime.clone(),
             creator: self.creator.clone(),
+            closer: self.closer.clone(),
         }
     }
 }
@@ -72,6 +105,7 @@ where
             origin_project_ref,
             runtime,
             creator: None,
+            closer: None,
         })
     }
 
@@ -89,6 +123,26 @@ where
             ));
         }
         self.creator = Some(creator);
+        Ok(self)
+    }
+
+    /// Enable close through the host's existing bound lifecycle capability.
+    ///
+    /// Current-Agent close waits for original work to settle; routed close may
+    /// return Closing. The capability and control must share caller and origin.
+    /// Transports retain an entered close future through response cancellation.
+    pub fn with_closer<C>(mut self, closer: Arc<C>) -> Result<Self>
+    where
+        C: AgentCloseRuntime + Send + Sync + 'static,
+    {
+        if closer.caller() != &self.caller
+            || closer.current_agent_ref() != self.origin_agent_ref.as_str()
+        {
+            return Err(Error::Denied(
+                "Agent closer binding differs from control origin",
+            ));
+        }
+        self.closer = Some(closer);
         Ok(self)
     }
 
@@ -119,32 +173,57 @@ where
         self.finish(request, result)
     }
 
-    /// Dispatch through the same owners, including bounded observation waits.
+    /// Dispatch through the same owners, including close and bounded waits.
     ///
-    /// Dropping a watch future detaches observation only. Other calls retain
-    /// their synchronous admission semantics; transports should keep mutations
-    /// on their existing blocking lane through settlement of the dispatch.
+    /// Dropping a watch future detaches observation only. An entered close
+    /// future must be retained by the transport until its original owner
+    /// settles; dropping it can leave the durable Agent Closing. Synchronous
+    /// mutations retain their existing admission semantics.
     pub async fn dispatch_async(&self, request: Request) -> Response {
-        let Call::ObservationsWatch(params) = &request.call else {
+        if !matches!(
+            &request.call,
+            Call::ObservationsWatch(_) | Call::AgentsClose(_)
+        ) {
             return self.dispatch(request);
-        };
+        }
         if request.validate().is_err() {
             return Response::error(request.id, invalid_request());
         }
         let context = self.context();
-        let result = self
-            .service
-            .observations()
-            .watch(
-                &context,
-                params.target.as_str(),
-                params.after.as_str(),
-                u64::from(params.wait_ms),
-            )
-            .await
-            .and_then(observation_outcome)
-            .map(ResultValue::ObservationsWatch)
-            .map_err(|error| host_error(error, EffectState::NotStarted));
+        let result = match &request.call {
+            Call::ObservationsWatch(params) => self
+                .service
+                .observations()
+                .watch(
+                    &context,
+                    params.target.as_str(),
+                    params.after.as_str(),
+                    u64::from(params.wait_ms),
+                )
+                .await
+                .and_then(observation_outcome)
+                .map(ResultValue::ObservationsWatch)
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::AgentsClose(params) => match &self.closer {
+                Some(closer) => closer
+                    .close(
+                        self.service.agents(),
+                        context,
+                        params.agent_ref.as_str(),
+                        params.expected_revision.get(),
+                    )
+                    .await
+                    .and_then(agent_view)
+                    .map(ResultValue::AgentsClose)
+                    .map_err(|error| host_error(error, EffectState::Unknown)),
+                None => Err(control_error(
+                    ErrorCode::Unsupported,
+                    "This host has no bound Agent close capability.",
+                    EffectState::NotStarted,
+                )),
+            },
+            _ => unreachable!("asynchronous calls were selected above"),
+        };
         self.finish(request, result)
     }
 
@@ -200,6 +279,12 @@ where
                         .capabilities
                         .methods
                         .push(aw_control::Method::AgentsCreate.as_str().to_owned());
+                }
+                if self.closer.is_some() {
+                    description
+                        .capabilities
+                        .methods
+                        .push(aw_control::Method::AgentsClose.as_str().to_owned());
                 }
                 Ok(ResultValue::SystemDescribe(description))
             }
@@ -261,6 +346,11 @@ where
                     .map(ResultValue::AgentsCreate)
                     .map_err(|error| host_error(error, EffectState::Accepted))
             }
+            Call::AgentsClose(_) => Err(control_error(
+                ErrorCode::Unsupported,
+                "Agent close requires asynchronous dispatch.",
+                EffectState::NotStarted,
+            )),
             Call::AgentsEdit(params) => agents
                 .edit(
                     &context,

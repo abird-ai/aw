@@ -48,6 +48,22 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(!validator(Method::AgentsAccessSet).is_valid(&revoke));
     assert!(decode(Method::AgentsAccessSet, &revoke).is_err());
 
+    let mut close = json!({
+        "agent_ref": "/d:local/i:alice/p:repo/a:root",
+        "expected_revision": "1",
+    });
+    assert!(validator(Method::AgentsClose).is_valid(&close));
+    let request = decode(Method::AgentsClose, &close).unwrap();
+    assert!(request.operation_key.is_none());
+    assert!(matches!(request.call, Call::AgentsClose(_)));
+    close["operation_key"] = json!("close-is-CAS");
+    assert!(!validator(Method::AgentsClose).is_valid(&close));
+    assert!(decode(Method::AgentsClose, &close).is_err());
+    close.as_object_mut().unwrap().remove("operation_key");
+    close.as_object_mut().unwrap().remove("expected_revision");
+    assert!(!validator(Method::AgentsClose).is_valid(&close));
+    assert!(decode(Method::AgentsClose, &close).is_err());
+
     let lookup = json!({"operation_key": "create-helper"});
     assert!(validator(Method::OperationsGet).is_valid(&lookup));
     let request = decode(Method::OperationsGet, &lookup).unwrap();

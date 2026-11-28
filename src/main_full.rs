@@ -6158,7 +6158,7 @@ impl Host {
                     tools: self.tools.clone(),
                     router: router.clone(),
                 });
-                self.control_port = Some(Arc::new(control.with_creator(creator.clone())?));
+                let control = control.with_creator(creator.clone())?;
                 self.agent_create_owner = Some(creator);
                 self.agent_inputs_owner =
                     Some(Arc::new(aw::agent_lifecycle::HostAgentInputs::new(
@@ -6175,12 +6175,14 @@ impl Host {
                     self.agent_job_runtime.clone(),
                     router.clone(),
                 )?);
-                self.agent_close_owner = Some(Arc::new(aw::agent_lifecycle::HostAgentClose::new(
+                let closer = Arc::new(aw::agent_lifecycle::HostAgentClose::new(
                     persistent.store.clone(),
                     persistent.actor.clone(),
                     root_close,
                     router.clone(),
-                )?));
+                )?);
+                self.control_port = Some(Arc::new(control.with_closer(closer.clone())?));
+                self.agent_close_owner = Some(closer);
                 self.agent_jobs_owner = Some(owner);
             }
             if local_event_controls && self.tools.mode != aw::ToolMode::Off {

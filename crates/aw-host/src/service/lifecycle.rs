@@ -184,15 +184,26 @@ impl Agents<'_> {
             ));
         }
         let canonical = context.resolve_agent(reference)?;
+        // Both current and routed close are authorized before runtime lookup.
+        // Admission still rechecks authority and CAS in the original owner.
+        let current = self.store.host_agent_close_preflight(
+            context.caller,
+            context.current_agent_ref,
+            canonical,
+            expected_rev,
+        )?;
+        let observe = || {
+            self.store
+                .host_agent_get(context.caller, context.current_agent_ref, canonical)
+        };
         if canonical == runtime.current_agent_ref() {
-            return runtime.close_current(expected_rev).await;
+            // Origin is this same Agent. Its original runtime admits close and
+            // composes settlement; do not consume the CAS revision beforehand.
+            runtime.close_current(expected_rev).await?;
+            return observe();
         }
 
-        // Durable authorization and revision checks precede live topology
-        // lookup. Already-closed Agents require no surviving controller.
-        let current = self
-            .store
-            .agent_close_preflight(context.caller, canonical, expected_rev)?;
+        // Already-closed routed Agents require no surviving controller.
         if current.lifecycle == AgentLifecycle::Closed {
             return Ok(current);
         }
@@ -202,13 +213,16 @@ impl Agents<'_> {
             ));
         }
 
-        let closing = self
-            .store
-            .agent_request_close(context.caller, canonical, expected_rev)?;
+        self.store.host_agent_request_close(
+            context.caller,
+            context.current_agent_ref,
+            canonical,
+            expected_rev,
+        )?;
         match runtime.request_close(canonical) {
-            Ok(()) => Ok(closing),
+            Ok(()) => observe(),
             Err(error) => {
-                let observed = self.store.agent_get(context.caller, canonical)?;
+                let observed = observe()?;
                 if observed.lifecycle == AgentLifecycle::Closed {
                     Ok(observed)
                 } else {

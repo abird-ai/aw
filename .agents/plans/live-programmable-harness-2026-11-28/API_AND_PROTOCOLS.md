@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, control-v2 stdio and the optional MCP tools adapter (thirteen baseline methods plus optional creation) are implemented as recorded below.
+Status: target implementation specification; native Agent operations, control-v2 stdio and the optional MCP tools adapter (thirteen baseline methods plus optional creation and close) are implemented as recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -18,14 +18,14 @@ foundation. HP-4 onward expand independent component implementations over it.
 |---|---|---|
 | Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs, exact-Turn Jobs, Observations and original Operations facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
-| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 discovery, Agent creation/state/access management, direct send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
+| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 discovery, Agent creation/close/state/access management, direct send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
 | MCP server | Optional `aw-mcp/server` tools adapter over the bound `aw-host::Control`; explicit local stdio CLI | Extend the same shared methods; remote transports, Tasks and live programming remain targets |
 | Process Extension | aw-extensions ABI 2 tools/hooks/prompts | Separate successor ABI for scoped full-duplex callbacks |
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
-AW control v2 has thirteen baseline methods plus trusted optional creation; the
+AW control v2 has thirteen baseline methods plus trusted optional creation and close; the
 remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
 retain their actual validation and replay behavior.
 
@@ -178,6 +178,7 @@ runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
 | `agents.get` | Canonical `agent_ref` | Reduced Agent state, decimal revision/active Turn and effective permissions |
 | `agents.list` | Canonical `project_ref`, optional `after`, bounded `limit` | Authorized Agent page and explicit continuation or null |
 | `agents.create` | Required operation key; optional history source, Project, title, initial task, access and Sandbox selection | Published Agent view after original activation returns; advertised only with a bound trusted creator |
+| `agents.close` | Canonical `agent_ref`, required decimal `expected_revision` | Current authorized Agent view in `closing` or `closed`; advertised only with a bound trusted lifecycle capability |
 | `agents.edit` | Canonical `agent_ref`, required decimal `expected_revision`, title | Current authorized Agent view after the original CAS write |
 | `agents.admission` | Canonical `agent_ref`, required decimal `expected_revision`, open/held state | Current authorized Agent view after the original CAS write |
 | `agents.access.list` | Canonical `agent_ref` | Owner and grants, caller permissions, Agent and ACL revisions |
@@ -190,9 +191,10 @@ runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
 | `observations.watch` | Same `target`, required `after`, bounded `wait_ms` | Same comparison after a bounded async wait |
 
 `aw_host::Control<R>` owns a Service handle, immutable trusted caller/origin and
-an Arc to the existing `InputRuntime`, and an optional trusted `AgentCreator`.
-`dispatch(Request) -> Response` delegates to those same native facets;
-`dispatch_async(Request).await` additionally supports bounded observation waits.
+an Arc to the existing `InputRuntime`, and optional trusted creation/close
+capabilities. `dispatch(Request) -> Response` delegates synchronous calls to
+those native facets; `dispatch_async(Request).await` additionally supports
+Agent close and bounded observation waits.
 Neither creates an executor, scheduler or receipt owner.
 The production durable non-web Host binds the port to its existing Agent Router.
 The existing input reader dispatches it before the main provider wait completes,
@@ -211,8 +213,8 @@ uncorrelated invalid-frame event; the typed client closes that connection.
 
 `aw_client::StdioClient<R, W>` takes caller-established trusted AsyncRead/AsyncWrite
 pipes. It offers `attach`, `attach_to`, `description`, `describe`, Agent
-`list/get/create/edit/admission/access_list/access_set`, direct `send`, exact `cancel`,
-read-only `operation(&key)` / `job(&turn_ref)`, and
+`list/get/create/edit/admission/access_list/access_set`, `agents_close(request)`,
+direct `send`, exact `cancel`, read-only `operation(&key)` / `job(&turn_ref)`, and
 `observations_read(request)` / `observations_watch(request)`. `aw_client::contracts`
 re-exports the shared types. It performs no process spawn, host discovery,
 automatic reconnect or mutation retry. One call is
@@ -375,6 +377,76 @@ required and explicitly null before publication; Applied requires the published
 canonical Agent ref. Current origin authority protects every lookup; published
 results additionally require current target View. Candidate IDs, private custody
 locations, semantic digests and provider data remain private.
+
+### Implemented shared Agent close
+
+`CloseAgentRequest { agent_ref: AgentRef, expected_revision: DecimalU64 }`
+is a required positive-revision CAS request. `Call::AgentsClose` and
+`ResultValue::AgentsClose(AgentView)` serve native Control, attached
+`StdioClient::agents_close` and MCP `aw_agents_close`. Success must name the
+requested Agent and report `closing` or `closed`; an open Agent is invalid.
+
+`Control::with_closer(Arc<C>)` accepts the existing
+`C: AgentCloseRuntime + Send + Sync + 'static` and checks its caller/origin
+against the immutable Control binding. No additional public runtime trait is
+needed. Native close remains generic; the optional heterogeneous Control
+boundary boxes only the close future. Discovery omits close without this
+capability. The durable non-web CLI binds its original `HostAgentClose`.
+
+Scoped preflight checks current origin View and target Control/CAS before live
+topology lookup. Routed admission repeats them in the original Immediate
+transaction. Current-Agent admission remains in its original lifecycle owner,
+where origin and target are the same Agent. Final disclosure rechecks current
+origin and target access. Original close admission and terminal settlement
+signal the existing observation wake channel.
+
+Current close awaits cancellation and factual settlement of the original Turn
+and finite work, retires pending input, and closes the original Store lifecycle.
+Routed close can return `closing` after its controller is signalled. Observe
+`agents.get` or `observations.read/watch` for terminal state.
+
+Close has no operation key or new receipt ledger. After an uncertain reply,
+inspect current lifecycle/revision; an explicit further close uses that observed
+revision. Neither SDK nor transport silently repeats it. MCP retains an entered
+close in an owned async task under the existing dispatch permit, even if the
+request waiter disappears. Normal connection shutdown drains that task.
+Headless stdio uses its existing lazy reader runtime and completes dispatch
+before reading the next request; other connections can observe progress.
+An embedding that calls `dispatch_async` directly must retain an entered close
+future through settlement. Runtime/process termination can still interrupt it.
+
+Example shared request:
+
+```json
+{
+  "v": 2,
+  "id": "close-17",
+  "method": "agents.close",
+  "params": {
+    "agent_ref": "/d:local/i:alice/p:repo/a:root",
+    "expected_revision": "17"
+  }
+}
+```
+
+### Next shared Input contract
+
+The existing native staged Input family remains available. Its shared adapter
+must address these existing-owner constraints as one coherent family:
+
+- Original mutation receipts use stable caller plus request ID across Agents.
+  Extend the existing canonical operation locator to derive caller/origin/key
+  identity; retain the original Input receipt as the only outcome owner.
+- Bind locator publication and origin/caller revalidation to each original
+  mutation transaction. Preserve Prepared/Unknown refusal, semantic
+  fingerprints, original live owner retention and replay before routing.
+- Separate bounded public plan inspection from mutation custody. A native plan
+  can contain 256 entries of up to 64 KiB each, exceeding wire/result budgets.
+  Specify usable bounded pages and explicit payload access before advertising
+  the family; do not silently truncate accepted input.
+- Applied native replay currently returns the current plan. Original-operation
+  lookup must describe original custody without presenting that changing
+  snapshot as an immutable receipt.
 
 ### Implemented original-operation lookup
 
@@ -1314,11 +1386,12 @@ control subset.
 
 The fixed catalog is selected from `Method::ALL` and discovery capabilities:
 `aw_system_describe`, `aw_agents_get`, `aw_agents_list`,
-`aw_agents_create`, `aw_agents_edit`, `aw_agents_admission`,
+`aw_agents_create`, `aw_agents_close`, `aw_agents_edit`, `aw_agents_admission`,
 `aw_agents_access_list`, `aw_agents_access_set`, `aw_agents_send`,
 `aw_jobs_get`, `aw_jobs_cancel`, `aw_operations_get`,
 `aw_observations_read`, and `aw_observations_watch`.
-Creation is advertised only when the bound Control has its trusted creator.
+Creation and close are advertised only when the bound Control has the
+corresponding trusted capability.
 
 MCP owns the JSON-RPC envelope. Tool arguments are the original flat typed
 parameters, with a required `operation_key` added for create/send/cancel.
@@ -1361,9 +1434,10 @@ until flush. Duplicate live IDs or a full 16-ID window close the connection;
 reconnect and retain original operation keys when inspecting accepted work.
 Cancellation does not release tombstone capacity or cancel native work.
 
-EOF ends response delivery and drains entered Control calls. MCP request
-cancellation does not mean AW execution cancellation; explicit
-`aw_jobs_cancel` reaches the original owner. A lost reply requires original
+EOF ends response delivery and drains entered synchronous calls and owned
+async close tasks. Watches detach. MCP request cancellation does not mean AW
+execution cancellation; explicit `aw_jobs_cancel` reaches the original Turn
+owner and `aw_agents_close` reaches the original Agent lifecycle owner. A lost reply requires original
 operation lookup for keyed mutations, or current-state inspection before
 deliberately choosing a new CAS write.
 

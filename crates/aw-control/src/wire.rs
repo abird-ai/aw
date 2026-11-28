@@ -39,6 +39,8 @@ pub enum Method {
     AgentsEdit,
     #[serde(rename = "agents.admission")]
     AgentsAdmission,
+    #[serde(rename = "agents.close")]
+    AgentsClose,
     #[serde(rename = "agents.access.list")]
     AgentsAccessList,
     #[serde(rename = "agents.access.set")]
@@ -58,13 +60,14 @@ pub enum Method {
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::SystemDescribe,
         Self::AgentsGet,
         Self::AgentsList,
         Self::AgentsCreate,
         Self::AgentsEdit,
         Self::AgentsAdmission,
+        Self::AgentsClose,
         Self::AgentsAccessList,
         Self::AgentsAccessSet,
         Self::AgentsSend,
@@ -83,6 +86,7 @@ impl Method {
             Self::AgentsCreate => "agents.create",
             Self::AgentsEdit => "agents.edit",
             Self::AgentsAdmission => "agents.admission",
+            Self::AgentsClose => "agents.close",
             Self::AgentsAccessList => "agents.access.list",
             Self::AgentsAccessSet => "agents.access.set",
             Self::AgentsSend => "agents.send",
@@ -101,6 +105,7 @@ impl Method {
                 | Self::JobsCancel
                 | Self::AgentsEdit
                 | Self::AgentsAdmission
+                | Self::AgentsClose
                 | Self::AgentsAccessSet
         )
     }
@@ -302,6 +307,16 @@ pub struct SetAgentAdmissionRequest {
     pub state: AgentAdmission,
 }
 
+/// Begin or continue close at an exact public Agent revision. This is a
+/// state transition without an operation key or retained replay receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CloseAgentRequest {
+    pub agent_ref: AgentRef,
+    pub expected_revision: DecimalU64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -372,6 +387,7 @@ pub enum Call {
     AgentsCreate(CreateAgentRequest),
     AgentsEdit(EditAgentRequest),
     AgentsAdmission(SetAgentAdmissionRequest),
+    AgentsClose(CloseAgentRequest),
     AgentsAccessList(ListAgentAccessRequest),
     AgentsAccessSet(SetAgentAccessRequest),
     AgentsSend(SendTextRequest),
@@ -397,6 +413,7 @@ impl Call {
             Method::AgentsCreate => Self::AgentsCreate(serde_json::from_str(params)?),
             Method::AgentsEdit => Self::AgentsEdit(serde_json::from_str(params)?),
             Method::AgentsAdmission => Self::AgentsAdmission(serde_json::from_str(params)?),
+            Method::AgentsClose => Self::AgentsClose(serde_json::from_str(params)?),
             Method::AgentsAccessList => Self::AgentsAccessList(serde_json::from_str(params)?),
             Method::AgentsAccessSet => Self::AgentsAccessSet(serde_json::from_str(params)?),
             Method::AgentsSend => Self::AgentsSend(serde_json::from_str(params)?),
@@ -416,6 +433,7 @@ impl Call {
             Self::AgentsCreate(_) => Method::AgentsCreate,
             Self::AgentsEdit(_) => Method::AgentsEdit,
             Self::AgentsAdmission(_) => Method::AgentsAdmission,
+            Self::AgentsClose(_) => Method::AgentsClose,
             Self::AgentsAccessList(_) => Method::AgentsAccessList,
             Self::AgentsAccessSet(_) => Method::AgentsAccessSet,
             Self::AgentsSend(_) => Method::AgentsSend,
@@ -448,6 +466,7 @@ impl Call {
                 agent_title(&request.title)
             }
             Self::AgentsAdmission(request) => positive(request.expected_revision),
+            Self::AgentsClose(request) => positive(request.expected_revision),
             Self::AgentsAccessSet(request) => {
                 positive(request.expected_revision)?;
                 if request.agent_ref.domain_ref() != request.principal_ref.domain_ref() {
@@ -535,6 +554,7 @@ impl Serialize for Request {
             Call::AgentsCreate(params) => output.serialize_field("params", params)?,
             Call::AgentsEdit(params) => output.serialize_field("params", params)?,
             Call::AgentsAdmission(params) => output.serialize_field("params", params)?,
+            Call::AgentsClose(params) => output.serialize_field("params", params)?,
             Call::AgentsAccessList(params) => output.serialize_field("params", params)?,
             Call::AgentsAccessSet(params) => output.serialize_field("params", params)?,
             Call::AgentsSend(params) => output.serialize_field("params", params)?,
@@ -1186,6 +1206,8 @@ pub enum ResultValue {
     AgentsEdit(AgentView),
     #[serde(rename = "agents.admission")]
     AgentsAdmission(AgentView),
+    #[serde(rename = "agents.close")]
+    AgentsClose(AgentView),
     #[serde(rename = "agents.access.list")]
     AgentsAccessList(AgentAccessView),
     #[serde(rename = "agents.access.set")]
@@ -1212,6 +1234,7 @@ impl ResultValue {
             Self::AgentsCreate(_) => Method::AgentsCreate,
             Self::AgentsEdit(_) => Method::AgentsEdit,
             Self::AgentsAdmission(_) => Method::AgentsAdmission,
+            Self::AgentsClose(_) => Method::AgentsClose,
             Self::AgentsAccessList(_) => Method::AgentsAccessList,
             Self::AgentsAccessSet(_) => Method::AgentsAccessSet,
             Self::AgentsSend(_) => Method::AgentsSend,
@@ -1230,6 +1253,18 @@ impl ResultValue {
             | Self::AgentsEdit(value)
             | Self::AgentsAdmission(value)
             | Self::AgentsAccessSet(value) => value.validate(),
+            Self::AgentsClose(value) => {
+                value.validate()?;
+                if !matches!(
+                    value.lifecycle,
+                    AgentLifecycle::Closing | AgentLifecycle::Closed
+                ) {
+                    return Err(ValidationError(
+                        "control Agent close result must identify a closing or closed Agent",
+                    ));
+                }
+                Ok(())
+            }
             Self::AgentsList(value) => value.validate(),
             Self::AgentsAccessList(value) => value.validate(),
             Self::AgentsSend(value) => value.validate(),
@@ -1340,6 +1375,13 @@ impl Response {
                 {
                     return Err(ValidationError(
                         "control Agent admission result differs from requested target",
+                    ));
+                }
+                (Call::AgentsClose(request), ResultValue::AgentsClose(value))
+                    if value.agent_ref != request.agent_ref =>
+                {
+                    return Err(ValidationError(
+                        "control Agent close result differs from requested target",
                     ));
                 }
                 (Call::AgentsAccessList(request), ResultValue::AgentsAccessList(value))
@@ -1690,6 +1732,10 @@ mod tests {
                 expected_revision: DecimalU64::new(u64::MAX - 1),
                 state: AgentAdmission::Held,
             }),
+            Call::AgentsClose(CloseAgentRequest {
+                agent_ref: state_target.clone(),
+                expected_revision: DecimalU64::new(u64::MAX - 1),
+            }),
             Call::AgentsAccessSet(SetAgentAccessRequest {
                 agent_ref: state_target.clone(),
                 expected_revision: DecimalU64::new(u64::MAX - 1),
@@ -1714,6 +1760,11 @@ mod tests {
             let result = match request.method() {
                 Method::AgentsEdit => ResultValue::AgentsEdit(state_view.clone()),
                 Method::AgentsAdmission => ResultValue::AgentsAdmission(state_view.clone()),
+                Method::AgentsClose => {
+                    let mut closing = state_view.clone();
+                    closing.lifecycle = AgentLifecycle::Closing;
+                    ResultValue::AgentsClose(closing)
+                }
                 Method::AgentsAccessSet => ResultValue::AgentsAccessSet(state_view.clone()),
                 _ => unreachable!(),
             };
@@ -1727,11 +1778,33 @@ mod tests {
                 Outcome::Result(
                     ResultValue::AgentsEdit(view)
                     | ResultValue::AgentsAdmission(view)
+                    | ResultValue::AgentsClose(view)
                     | ResultValue::AgentsAccessSet(view),
                 ) => view.agent_ref = AgentRef::new("/d:local/i:alice/p:repo/a:other").unwrap(),
                 _ => unreachable!(),
             }
             assert!(wrong.validate_for(&request).is_err());
+            if request.method() == Method::AgentsClose {
+                assert!(ResultValue::AgentsClose(state_view.clone())
+                    .validate()
+                    .is_err());
+                let mut closed = state_view.clone();
+                closed.lifecycle = AgentLifecycle::Closed;
+                Response::success(request.id.clone(), ResultValue::AgentsClose(closed))
+                    .validate_for(&request)
+                    .unwrap();
+                assert!(!Capabilities::baseline().supports(Method::AgentsClose));
+                #[cfg(feature = "schema")]
+                {
+                    let schema = Method::AgentsClose.params_schema();
+                    assert_eq!(schema["additionalProperties"], false);
+                    assert_eq!(schema["properties"]["expected_revision"]["type"], "string");
+                    assert!(schema["required"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&"expected_revision".into()));
+                }
+            }
         }
 
         let project = ProjectRef::new("/d:local/i:alice/p:repo").unwrap();
@@ -1813,6 +1886,8 @@ mod tests {
             br#"{"v":2,"id":"state","method":"agents.admission","params":{"agent_ref":"/d:local/i:alice/p:repo/a:root","expected_revision":"0","state":"held"}}"#.as_slice(),
             br#"{"v":2,"id":"state","method":"agents.access.set","params":{"agent_ref":"/d:local/i:alice/p:repo/a:root","expected_revision":"1","principal_ref":"/d:local/i:bob"}}"#.as_slice(),
             br#"{"v":2,"id":"state","method":"agents.list","params":{"project_ref":"/d:local/i:alice/p:repo","limit":257}}"#.as_slice(),
+            br#"{"v":2,"id":"state","method":"agents.close","params":{"agent_ref":"/d:local/i:alice/p:repo/a:root"}}"#.as_slice(),
+            br#"{"v":2,"id":"state","method":"agents.close","params":{"agent_ref":"/d:local/i:alice/p:repo/a:root","expected_revision":"0"}}"#.as_slice(),
         ] {
             assert!(decode_request(malformed).is_err());
         }

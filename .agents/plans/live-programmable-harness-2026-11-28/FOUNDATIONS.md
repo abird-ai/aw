@@ -439,6 +439,31 @@ Baseline: signed `b26a96c99b0c958c01e6a4228fe7f97d6ed44a42`.
   relabeled as this repeatable observation contract. Finite Jobs, Event pages,
   broad selectors and the other public families remain foundation work.
 
+### Shared Agent close — original lifecycle and transport lifetime
+
+Baseline: signed `36aba2cdcea41f7e456bb5dc930de7133871e67b`.
+
+- `agents.close` / `StdioClient::agents_close` / `aw_agents_close` share one
+  closed request and AgentView result. Required positive revision; no operation
+  key. Success reports Closing or Closed for the requested Agent.
+- `Control::with_closer` binds the existing generic `AgentCloseRuntime`.
+  Caller/origin must match; discovery advertises only actual host support.
+  The CLI supplies its existing root/routed lifecycle capability.
+- Store scoped preflight/admission reuse original target Control/CAS and add
+  current origin View. Final disclosure rechecks origin and target. No new
+  lifecycle state, schema, cancellation owner or outcome ledger.
+- Current close composes original Turn/finite-work settlement and pending Input
+  retirement. Routed close can return Closing. Existing observation hints
+  signal both durable admission and terminal settlement.
+- MCP retains an entered close future and its ordinary dispatch permit through
+  request cancellation/disconnect; normal shutdown drains it. Ordered headless
+  stdio reuses its existing reader runtime. Direct async embeddings own the
+  lifetime of entered mutation futures.
+- The next shared Input family needs canonical caller/origin/key locators over
+  original receipts, admission fences and bounded public plan/payload views.
+  Native full plans can exceed transport budgets; direct serialization is not
+  an adequate public contract.
+
 ### Entry and exit
 
 Entry: owner map and source baseline revalidated; extraction paths claimed.

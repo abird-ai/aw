@@ -42,8 +42,8 @@ pub struct State {
 
 /// Typed control bound to the caller and original Agent at host attachment.
 /// The reader can submit or cancel while the main thread awaits a provider.
-/// Each stdio connection is ordered: use an independent control connection if
-/// cancellation must not wait for a bounded observation watch to complete.
+/// Each stdio connection is ordered: use an independent control connection for
+/// observation or cancellation while a watch or close is waiting.
 pub trait ControlPort: Send + Sync {
     fn dispatch(&self, request: aw_control::Request) -> aw_control::Response;
 
@@ -668,7 +668,10 @@ fn dispatch_control(
     runtime: &mut Option<tokio::runtime::Runtime>,
     request: aw_control::Request,
 ) -> aw_control::Response {
-    if request.method() != aw_control::Method::ObservationsWatch {
+    if !matches!(
+        request.method(),
+        aw_control::Method::ObservationsWatch | aw_control::Method::AgentsClose
+    ) {
         return port.dispatch(request);
     }
     if runtime.is_none() {
@@ -682,7 +685,7 @@ fn dispatch_control(
                     request.id,
                     aw_control::ControlError::new(
                         aw_control::ErrorCode::Unavailable,
-                        "observation watch runtime is unavailable",
+                        "asynchronous control runtime is unavailable",
                         aw_control::EffectState::NotStarted,
                     )
                     .expect("bounded static control error"),
@@ -692,7 +695,7 @@ fn dispatch_control(
     }
     runtime
         .as_ref()
-        .expect("watch runtime was initialized")
+        .expect("control runtime was initialized")
         .block_on(port.dispatch_async(request))
 }
 
@@ -703,7 +706,8 @@ fn stdin_reader<R: Read + Send + 'static>(
     ports: ReaderPorts,
 ) {
     let mut reader = BufReader::new(input);
-    // Ordinary calls need no runtime; bounded watches reuse this reader's one.
+    // Ordinary calls need no runtime; watches and close reuse this reader's one.
+    // Entered close completes here before response delivery or EOF can detach.
     let mut control_runtime = None;
     // The original connection-local identity budget must precede every
     // reader-side effect (including cooperative abort), not just output.

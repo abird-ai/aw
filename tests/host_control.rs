@@ -236,6 +236,27 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert!(!description
         .capabilities
         .supports(aw_control::Method::AgentsCreate));
+    assert!(!description
+        .capabilities
+        .supports(aw_control::Method::AgentsClose));
+    let unsupported_close = control
+        .dispatch_async(request(
+            "close-without-capability",
+            Call::AgentsClose(aw_control::CloseAgentRequest {
+                agent_ref: agent_ref.clone(),
+                expected_revision: native.rev.into(),
+            }),
+            None,
+        ))
+        .await;
+    assert!(matches!(unsupported_close.outcome,
+        Outcome::Error(error) if error.code == ErrorCode::Unsupported
+            && error.effect_state == EffectState::NotStarted
+    ));
+    assert_eq!(
+        store.agent_get(&caller, &canonical).unwrap().lifecycle,
+        aw_store::AgentLifecycle::Open,
+    );
     let unsupported = control.dispatch(request(
         "create-without-capability",
         Call::AgentsCreate(aw_control::CreateAgentRequest::default()),
@@ -968,6 +989,85 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         }) if value.title == "observed edit"
     ));
 
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(owner.controls().unwrap().len(), 1);
+
+    // A changed request under the same durable key stays uncertain to the
+    // remote caller; it cannot silently create another original queue entry.
+    let mut changed = send;
+    changed.text = "different payload".into();
+    let conflict = control.dispatch(request(
+        "changed",
+        Call::AgentsSend(changed),
+        Some("durable-send"),
+    ));
+    let Outcome::Error(error) = conflict.outcome else {
+        panic!()
+    };
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.effect_state, EffectState::Unknown);
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
+
+    // Closing uses the same retained root owner even after its live route is
+    // withdrawn. Losing the reply cannot undo terminal Store settlement.
+    let closer = Arc::new(
+        aw::agent_lifecycle::HostAgentClose::new(
+            store.clone(),
+            caller.clone(),
+            Arc::new(
+                aw::agent_lifecycle::RootAgentClose::new(
+                    store.clone(),
+                    caller.clone(),
+                    canonical.clone(),
+                    owner.clone(),
+                    None,
+                    router.clone(),
+                )
+                .unwrap(),
+            ),
+            router.clone(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        guest_driver.0.as_ref().clone().with_closer(closer.clone()),
+        Err(Error::Denied(_))
+    ));
+    let control = Arc::new(control.as_ref().clone().with_closer(closer).unwrap());
+    let mut driver = Driver(control.clone());
+    let current = service.agents().get(&context, &canonical).unwrap();
+    let stale_close = exchange(
+        &mut driver,
+        "stale-close",
+        Call::AgentsClose(aw_control::CloseAgentRequest {
+            agent_ref: agent_ref.clone(),
+            expected_revision: current.rev.saturating_sub(1).max(1).into(),
+        }),
+    );
+    assert!(matches!(stale_close.outcome,
+        Outcome::Error(error) if error.code == ErrorCode::Conflict
+    ));
+    assert_eq!(
+        store.agent_get(&caller, &canonical).unwrap().lifecycle,
+        aw_store::AgentLifecycle::Open,
+    );
+    let close_request = request(
+        "close-lost-response",
+        Call::AgentsClose(aw_control::CloseAgentRequest {
+            agent_ref: agent_ref.clone(),
+            expected_revision: current.rev.into(),
+        }),
+        None,
+    );
+    let mut input = serde_json::to_vec(&close_request).unwrap();
+    input.push(b'\n');
+    let mut lost_reply = LostReply::default();
+    let failed = headless::serve_stdio(&mut driver, Cursor::new(input), &mut lost_reply, false);
+    assert!(matches!(failed, Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe));
+    assert!(lost_reply.hello_complete && lost_reply.reply_attempted);
+    let closed = service.agents().get(&context, &canonical).unwrap();
+    assert_eq!(closed.lifecycle, aw_store::AgentLifecycle::Closed);
+    assert_eq!(closed.admission, aw_store::AgentAdmission::Held);
     #[cfg(feature = "client")]
     {
         // Real attached SDK over the existing stdio adapter, no fake owner.
@@ -1010,25 +1110,22 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             unchanged,
             aw_control::ObservationOutcome::Unchanged { .. }
         ));
+        let described = client.describe().await.unwrap();
+        assert!(described
+            .capabilities
+            .supports(aw_control::Method::AgentsClose));
+        let repeated = client
+            .agents_close(aw_control::CloseAgentRequest {
+                agent_ref: agent_ref.clone(),
+                expected_revision: closed.rev.into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(repeated.lifecycle, aw_control::AgentLifecycle::Closed);
+        assert_eq!(repeated.revision.get(), closed.rev);
         drop(client);
         server.join().unwrap();
     }
     assert_eq!(owner.queue_list().unwrap().len(), 1);
     assert_eq!(owner.controls().unwrap().len(), 1);
-
-    // A changed request under the same durable key stays uncertain to the
-    // remote caller; it cannot silently create another original queue entry.
-    let mut changed = send;
-    changed.text = "different payload".into();
-    let conflict = control.dispatch(request(
-        "changed",
-        Call::AgentsSend(changed),
-        Some("durable-send"),
-    ));
-    let Outcome::Error(error) = conflict.outcome else {
-        panic!()
-    };
-    assert_eq!(error.code, ErrorCode::Conflict);
-    assert_eq!(error.effect_state, EffectState::Unknown);
-    assert_eq!(owner.queue_list().unwrap().len(), 1);
 }

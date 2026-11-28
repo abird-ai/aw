@@ -19,12 +19,12 @@
 use crate::{Error, Result};
 use aw_control::{
     AgentAccessView, AgentPage, AgentRef, AgentView, Call, CancelReceipt, CancelTurnRequest,
-    CreateAgentRequest, DescribeRequest, EditAgentRequest, GetAgentRequest, GetJobRequest,
-    GetOperationRequest, InputSubmission, JobLookup, ListAgentAccessRequest, ListAgentsRequest,
-    ObservationOutcome, OperationKey, OperationLookup, Outcome, ReadObservationRequest, Request,
-    RequestId, Response, ResultValue, SendTextRequest, SetAgentAccessRequest,
-    SetAgentAdmissionRequest, SystemDescription, TurnRef, WatchObservationRequest,
-    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    CloseAgentRequest, CreateAgentRequest, DescribeRequest, EditAgentRequest, GetAgentRequest,
+    GetJobRequest, GetOperationRequest, InputSubmission, JobLookup, ListAgentAccessRequest,
+    ListAgentsRequest, ObservationOutcome, OperationKey, OperationLookup, Outcome,
+    ReadObservationRequest, Request, RequestId, Response, ResultValue, SendTextRequest,
+    SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnRef,
+    WatchObservationRequest, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -192,6 +192,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     pub async fn admission(&mut self, request: SetAgentAdmissionRequest) -> Result<AgentView> {
         match self.call(Call::AgentsAdmission(request), None).await? {
             ResultValue::AgentsAdmission(agent) => Ok(agent),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Begin or continue closing an Agent at an exact public revision.
+    ///
+    /// The host must advertise close support. A successful response reports
+    /// Closing or Closed; Closing does not prove that active work has settled.
+    /// There is no keyed replay receipt. After a lost reply, inspect current
+    /// state before deliberately choosing a fresh revision. The SDK never
+    /// retries close automatically.
+    pub async fn agents_close(&mut self, request: CloseAgentRequest) -> Result<AgentView> {
+        match self.call(Call::AgentsClose(request), None).await? {
+            ResultValue::AgentsClose(agent) => Ok(agent),
             _ => self.unexpected_result(),
         }
     }

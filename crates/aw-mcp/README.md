@@ -73,7 +73,7 @@ driver requests stop but does not join it.
 ## Tools and arguments
 
 Discovery selects the supported methods from the shared typed catalog. Creation
-appears only when the host has supplied its trusted creator.
+and close appear only when the host supplies the corresponding trusted capability.
 
 | MCP tool | AW method | Write identity |
 |---|---|---|
@@ -81,6 +81,7 @@ appears only when the host has supplied its trusted creator.
 | `aw_agents_get` | `agents.get` | Read |
 | `aw_agents_list` | `agents.list` | Read |
 | `aw_agents_create` | `agents.create` | Required operation key |
+| `aw_agents_close` | `agents.close` | Required expected revision |
 | `aw_agents_edit` | `agents.edit` | Required expected revision |
 | `aw_agents_admission` | `agents.admission` | Required expected revision |
 | `aw_agents_access_list` | `agents.access.list` | Read |
@@ -120,6 +121,26 @@ Input schemas come from the existing `aw-control` DTOs through its optional
 There is one request model shared by native control, the attached SDK and MCP.
 Typed validation remains authoritative for UTF-8 byte limits, integer overflow
 and relationships between fields.
+
+## Close through the original lifecycle owner
+
+Bind an existing `AgentCloseRuntime` with `Control::with_closer(Arc<C>)`.
+Its trusted caller and current Agent must match the Control. The durable CLI
+already binds its original `HostAgentClose`.
+
+`aw_agents_close` accepts `agent_ref` and a positive decimal-string
+`expected_revision`. It returns the current authorized Agent view in
+`closing` or `closed`. Current-Agent close waits for the original Turn and
+finite work to settle and retires pending input; routed close can return
+`closing` while its original controller finishes. Use `aw_agents_get` or
+observation read/watch to inspect progress.
+
+Close is a CAS write with no operation key. After a lost reply, inspect state
+and choose an observed revision for any explicit further close. An entered
+close runs in an owned async task under ordinary dispatch capacity; cancellation
+or disconnect drops its response waiter, not the close task. Normal server
+shutdown waits for that task. Direct Control embeddings must likewise retain
+an entered close future through settlement.
 
 ## Read and watch current state
 
@@ -170,7 +191,7 @@ The server uses the official rmcp 3.5.0 SDK and supports MCP **2026-07-28** and
 | Incoming MCP frame | 200 KiB |
 | Original AW control request | 192 KiB |
 | Serialized complete tool result | 128 KiB |
-| Concurrent synchronous native Control calls | 16 |
+| Concurrent native calls, including entered async close | 16 |
 | Concurrent observation watches | 8 |
 | Outstanding transport request IDs | 16 |
 
@@ -184,7 +205,7 @@ Duplicate live IDs or a full window close the connection. Reconnect and keep
 original operation keys when inspecting previously accepted work. The separate
 native-call bound continues to hold after an MCP waiter is cancelled.
 
-EOF detaches observation watches and drains entered Control calls. The CLI then stops
+EOF detaches observation watches and drains entered Control calls, including close. The CLI then stops
 new root Queue claims, lets the already-admitted Turn finish through its original
 owner, joins the root driver and withdraws only that owner's live route. Driver
 stop is not Agent close: remaining Pending input stays durable and an open Agent
@@ -192,7 +213,7 @@ stays open. Shutdown may therefore wait for the active Turn; it does not add an
 implicit cancellation or replay.
 
 MCP request cancellation detaches the request; use `aw_jobs_cancel` to ask the
-original owner to cancel a Turn. Abrupt process termination cannot promise
+original owner to cancel a Turn, or `aw_agents_close` to close its Agent. Abrupt process termination cannot promise
 response delivery or joined execution.
 
 Root and newly activated child drivers share the same Queue worker body.

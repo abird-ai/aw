@@ -331,10 +331,9 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         let discover = next_request(&mut reader).await;
         assert_eq!(discover.method(), Method::SystemDescribe);
         let mut configured = SystemDescription::baseline(origin());
-        configured
-            .capabilities
-            .methods
-            .push(Method::AgentsCreate.as_str().into());
+        configured.capabilities.methods.extend(
+            [Method::AgentsCreate, Method::AgentsClose].map(|method| method.as_str().to_owned()),
+        );
         write_json(
             reader.get_mut(),
             &Response::success(discover.id, ResultValue::SystemDescribe(configured)),
@@ -403,6 +402,31 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         )
         .await;
 
+        let close = next_request(&mut reader).await;
+        assert!(close.operation_key.is_none());
+        assert!(matches!(&close.call, Call::AgentsClose(request)
+            if request.agent_ref.as_str() == OTHER && request.expected_revision.get() == 1));
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                close.id,
+                ResultValue::AgentsClose(AgentView {
+                    agent_ref: AgentRef::new(OTHER).unwrap(),
+                    title: "Helper".into(),
+                    revision: DecimalU64::new(2),
+                    lifecycle: AgentLifecycle::Closing,
+                    admission: AgentAdmission::Held,
+                    active_turn: None,
+                    permissions: AgentPermissions {
+                        view: true,
+                        manage: true,
+                        ..Default::default()
+                    },
+                }),
+            ),
+        )
+        .await;
+
         let describe = next_request(&mut reader).await;
         write_json(
             reader.get_mut(),
@@ -430,6 +454,16 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
                 OperationKey::new("unsupported").unwrap(),
                 CreateAgentRequest::default()
             )
+            .await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(client.is_connected());
+    assert!(matches!(
+        client
+            .agents_close(CloseAgentRequest {
+                agent_ref: origin(),
+                expected_revision: DecimalU64::new(LARGE),
+            })
             .await,
         Err(Error::Protocol(_))
     ));
@@ -569,6 +603,20 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
     assert_eq!(publication.agent_ref.as_ref().unwrap().as_str(), OTHER);
     let created = client.create(create_key, creation).await.unwrap();
     assert_eq!(created.agent_ref, publication.agent_ref.unwrap());
+    assert!(client
+        .description()
+        .capabilities
+        .supports(Method::AgentsClose));
+    let closing = client
+        .agents_close(CloseAgentRequest {
+            agent_ref: created.agent_ref,
+            expected_revision: created.revision,
+        })
+        .await
+        .unwrap();
+    assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
+    assert_eq!(closing.revision.get(), 2);
+    assert!(client.is_connected());
     assert!(matches!(client.describe().await, Err(Error::Protocol(_))));
     assert!(!client.is_connected());
     peer.await.unwrap();

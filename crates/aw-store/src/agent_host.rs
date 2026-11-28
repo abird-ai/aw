@@ -764,6 +764,31 @@ impl SessionStore {
         )
     }
 
+    pub fn host_agent_close_preflight(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<AgentSnapshot> {
+        self.host_agent_read(actor, origin_ref, |connection| {
+            Self::agent_close_preflight_in(connection, actor, canonical_ref, expected_rev)
+        })
+    }
+
+    /// Origin access and target Control/CAS are checked at close admission.
+    /// Returns that transaction's admission snapshot so the host can signal the
+    /// accepted close before freshly authorizing final result disclosure.
+    pub fn host_agent_request_close(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<AgentSnapshot> {
+        self.agent_request_close_in(actor, Some(origin_ref), canonical_ref, expected_rev)
+    }
+
     pub fn host_agent_access_list(
         &self,
         actor: &PrincipalId,
@@ -1625,14 +1650,23 @@ impl SessionStore {
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
         let connection = self.connection()?;
-        let (session, branch) = key_for_ref_in(&connection, canonical_ref)?;
+        Self::agent_close_preflight_in(&connection, actor, canonical_ref, expected_rev)
+    }
+
+    fn agent_close_preflight_in(
+        connection: &Connection,
+        actor: &PrincipalId,
+        canonical_ref: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<AgentSnapshot> {
+        let (session, branch) = key_for_ref_in(connection, canonical_ref)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
-        agent_owner::authorize_permission(&connection, actor, agent, AgentPermission::Control)?;
-        let revision = agent_owner::revision(&connection, agent)?;
+        agent_owner::authorize_permission(connection, actor, agent, AgentPermission::Control)?;
+        let revision = agent_owner::revision(connection, agent)?;
         if expected_rev.is_some_and(|expected| expected != revision) {
             return Err(Error::Conflict("stale Agent revision"));
         }
-        snapshot_in(&connection, actor, canonical_ref)
+        snapshot_in(connection, actor, canonical_ref)
     }
 
     /// Lower close lifecycle seam for the live host. This atomically fences
@@ -1646,8 +1680,21 @@ impl SessionStore {
         canonical_ref: &str,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
+        self.agent_request_close_in(actor, None, canonical_ref, expected_rev)
+    }
+
+    fn agent_request_close_in(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: Option<&str>,
+        canonical_ref: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<AgentSnapshot> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if let Some(origin_ref) = origin_ref {
+            authorize_host_origin_in(&tx, actor, origin_ref)?;
+        }
         let (session, branch) = key_for_ref_in(&tx, canonical_ref)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
         agent_owner::authorize_permission(&tx, actor, agent, AgentPermission::Control)?;
@@ -1671,8 +1718,15 @@ impl SessionStore {
                 }),
             )?;
         }
+        let admitted = origin_ref
+            .map(|_| snapshot_in(&tx, actor, canonical_ref))
+            .transpose()?;
         db(tx.commit())?;
-        snapshot_in(&connection, actor, canonical_ref)
+        self.signal_event_wake();
+        match admitted {
+            Some(snapshot) => Ok(snapshot),
+            None => snapshot_in(&connection, actor, canonical_ref),
+        }
     }
 
     /// Lower terminal-close seam for the live host.
@@ -1731,6 +1785,7 @@ impl SessionStore {
             }),
         )?;
         db(tx.commit())?;
+        self.signal_event_wake();
         snapshot_in(&connection, actor, canonical_ref)
     }
 
@@ -2064,9 +2119,90 @@ mod tests {
             Err(Error::Conflict(_))
         ));
 
-        let closing = store
-            .agent_request_close(&actor, &created.canonical_ref, Some(granted.rev))
+        // Target Control does not substitute for the bound origin's View
+        // authority. Revoke it between preflight and actual close admission.
+        let close_origin = &redirected.canonical_ref;
+        let origin_revision = store.agent_get(&actor, close_origin).unwrap().rev;
+        let origin_grant = store
+            .agent_access_set_ref(
+                &actor,
+                close_origin,
+                &group.reference,
+                Some(AgentPermissions::VIEW_ONLY),
+                origin_revision,
+            )
             .unwrap();
+        let granted = store
+            .agent_access_set_ref(
+                &actor,
+                &created.canonical_ref,
+                &group.reference,
+                Some(AgentPermissions {
+                    view: true,
+                    control: true,
+                    ..Default::default()
+                }),
+                granted.rev,
+            )
+            .unwrap();
+        store
+            .host_agent_close_preflight(
+                &collaborator,
+                close_origin,
+                &created.canonical_ref,
+                Some(granted.rev),
+            )
+            .unwrap();
+        let origin_revoked = store
+            .agent_access_set_ref(
+                &actor,
+                close_origin,
+                &group.reference,
+                None,
+                origin_grant.rev,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.host_agent_request_close(
+                &collaborator,
+                close_origin,
+                &created.canonical_ref,
+                Some(granted.rev),
+            ),
+            Err(Error::Denied(_))
+        ));
+        let unchanged = store.agent_get(&actor, &created.canonical_ref).unwrap();
+        assert_eq!(unchanged.lifecycle, AgentLifecycle::Open);
+        assert_eq!(unchanged.rev, granted.rev);
+        assert!(matches!(
+            store.host_agent_close_preflight(
+                &collaborator,
+                close_origin,
+                &created.canonical_ref,
+                Some(granted.rev),
+            ),
+            Err(Error::Denied(_))
+        ));
+        let origin_restored = store
+            .agent_access_set_ref(
+                &actor,
+                close_origin,
+                &group.reference,
+                Some(AgentPermissions::VIEW_ONLY),
+                origin_revoked.rev,
+            )
+            .unwrap();
+        let mut wake = store.event_wake_receiver();
+        let closing = store
+            .host_agent_request_close(
+                &collaborator,
+                close_origin,
+                &created.canonical_ref,
+                Some(granted.rev),
+            )
+            .unwrap();
+        assert!(wake.has_changed().unwrap());
+        let _ = wake.borrow_and_update();
         assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
         assert_eq!(closing.admission, AgentAdmission::Held);
         assert!(closing.rev > held.rev);
@@ -2103,6 +2239,7 @@ mod tests {
         let closed = store
             .agent_finish_close(&actor, &created.canonical_ref)
             .unwrap();
+        assert!(wake.has_changed().unwrap());
         assert_eq!(closed.lifecycle, AgentLifecycle::Closed);
         assert_eq!(closed.admission, AgentAdmission::Held);
         assert!(closed.rev > closing.rev);
@@ -2111,6 +2248,19 @@ mod tests {
             .unwrap();
         assert_eq!(replay.rev, closed.rev);
         assert_eq!(replay.lifecycle, AgentLifecycle::Closed);
+        store
+            .agent_access_set_ref(
+                &actor,
+                close_origin,
+                &group.reference,
+                None,
+                origin_restored.rev,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.host_agent_get(&collaborator, close_origin, &created.canonical_ref),
+            Err(Error::Denied(_))
+        ));
 
         let failed = store.agent_create(
             &actor,

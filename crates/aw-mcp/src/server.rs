@@ -127,7 +127,7 @@ where
             Err(_) => Err(Error::Protocol("MCP connection initialization failed")),
         };
         // Late SDK handler futures cannot enter after the drain starts. Permits
-        // stay in blocking closures, including when their async waiter is lost.
+        // stay with entered dispatch work even when its response waiter is lost.
         server.closing.store(true, Ordering::Release);
         server.watch_closing.cancel();
         let _watches_drained = server
@@ -269,11 +269,22 @@ where
             )));
         }
         let control = self.control.clone();
-        let dispatched = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            control.dispatch(request)
-        })
-        .await;
+        let dispatched = if method == Method::AgentsClose {
+            // Close retains original lifecycle work through response loss.
+            // Dropping the JoinHandle detaches only this waiter; its owned task
+            // keeps the dispatch permit until the original close future ends.
+            tokio::spawn(async move {
+                let _permit = permit;
+                control.dispatch_async(request).await
+            })
+            .await
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                control.dispatch(request)
+            })
+            .await
+        };
         Ok(match dispatched {
             Ok(response) => project_response(method, response),
             Err(_) => tool_error(control_error(
@@ -387,6 +398,7 @@ fn result_value(value: ResultValue) -> serde_json::Result<Value> {
         ResultValue::SystemDescribe(value) => serde_json::to_value(value),
         ResultValue::AgentsGet(value)
         | ResultValue::AgentsCreate(value)
+        | ResultValue::AgentsClose(value)
         | ResultValue::AgentsEdit(value)
         | ResultValue::AgentsAdmission(value)
         | ResultValue::AgentsAccessSet(value) => serde_json::to_value(value),
@@ -436,6 +448,7 @@ fn tool_name(method: Method) -> &'static str {
         Method::AgentsGet => "aw_agents_get",
         Method::AgentsList => "aw_agents_list",
         Method::AgentsCreate => "aw_agents_create",
+        Method::AgentsClose => "aw_agents_close",
         Method::AgentsEdit => "aw_agents_edit",
         Method::AgentsAdmission => "aw_agents_admission",
         Method::AgentsAccessList => "aw_agents_access_list",
@@ -473,6 +486,7 @@ fn tool_definition(method: Method) -> Result<Tool> {
         Method::AgentsGet => "Read current Agent state with current authorization.",
         Method::AgentsList => "List a bounded page of currently visible Agents in a Project.",
         Method::AgentsCreate => "Create and activate an Agent through the configured host. Keep operation_key for this exact intent; inspect aw_operations_get after uncertainty.",
+        Method::AgentsClose => "Close an Agent using expected_revision through its original lifecycle owner. Closing may precede terminal settlement; inspect current state after response loss. MCP cancellation does not cancel an entered close.",
         Method::AgentsEdit => "Set an Agent title using expected_revision. Inspect current state after an uncertain reply.",
         Method::AgentsAdmission => "Open or hold Agent admission using expected_revision; this does not cancel an active Turn.",
         Method::AgentsAccessList => "Read the Agent owner, explicit access grants and current permissions.",

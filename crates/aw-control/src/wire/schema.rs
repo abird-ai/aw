@@ -31,6 +31,7 @@ impl Method {
             Self::AgentsCreate => input_schema::<CreateAgentRequest>(),
             Self::AgentsEdit => input_schema::<EditAgentRequest>(),
             Self::AgentsAdmission => input_schema::<SetAgentAdmissionRequest>(),
+            Self::AgentsClose => input_schema::<CloseAgentRequest>(),
             Self::AgentsAccessList => input_schema::<ListAgentAccessRequest>(),
             Self::AgentsAccessSet => input_schema::<SetAgentAccessRequest>(),
             Self::AgentsSend => input_schema::<SendTextRequest>(),
