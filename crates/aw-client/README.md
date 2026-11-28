@@ -10,7 +10,7 @@ See [owner contract](../../.agents/docs/LOCAL-OWNER.md) and [protocol](../../.ag
 
 ## Typed control over existing stdio pipes
 
-`StdioClient` supports `describe`, `get`, direct `send`, exact-Turn `job` observation and `cancel`, and read-only `operation` lookup. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
+`StdioClient` supports `describe`, Agent `list/get/edit/admission/access_list/access_set`, direct `send`, exact-Turn `job` observation and `cancel`, and read-only `operation` lookup. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
 
 ```rust
 use aw_client::{
@@ -52,6 +52,55 @@ the read, not the original mutation. Lookup exposes no input text, journal
 content, authority metadata, or hidden storage locator.
 
 Acceptance records work in the original Queue. The current root Agent still needs its original host drive path to run queued work; existing child workers use their original wake and execution path. A pending submission does not imply a started Turn, and an applied cancellation receipt does not imply terminal completion.
+
+### Inspect and edit Agent state
+
+`list(ListAgentsRequest)` reads one Project page of at most 256 visible Agents.
+Use the returned `next_after` as the next request's `after` cursor. A full page
+supplies its last Agent as the continuation; the following page can be empty.
+Both the Project and cursor use checked canonical references.
+
+State edits use a required `expected_revision` and reject operation keys:
+
+| SDK method | Request | Result |
+|---|---|---|
+| `edit` | `EditAgentRequest`: Agent, expected revision, title | Current `AgentView` |
+| `admission` | `SetAgentAdmissionRequest`: Agent, expected revision, open/held state | Current `AgentView` |
+| `access_list` | Agent ref | Current `AgentAccessView`, requiring Manage |
+| `access_set` | `SetAgentAccessRequest`: Agent, expected revision, principal, permissions | Current `AgentView` |
+
+`permissions: None` explicitly revokes a grant. On the wire it is a required
+JSON null; omitting the field is malformed. ACL responses contain at most 512
+entries and preserve original principal kinds and grant revisions.
+
+```rust
+use aw_client::{
+    contracts::{AgentRef, AgentView, EditAgentRequest},
+    StdioClient,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+async fn rename<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    client: &mut StdioClient<R, W>,
+    agent: &AgentRef,
+    title: String,
+) -> aw_client::Result<AgentView> {
+    let current = client.get(agent).await?;
+    client.edit(EditAgentRequest {
+        agent_ref: agent.clone(),
+        expected_revision: current.revision,
+        title,
+    }).await
+}
+```
+
+The original owner checks the revision and current authority when applying the
+change. A concurrent edit can therefore cause a conflict. Results are current
+state snapshots and can include subsequent changes; they are not immutable
+receipts. A lost response leaves the change uncertain. Inspect current state
+and deliberately select a fresh revision before another edit; there is no
+automatic retry or keyed `operation` lookup for these state changes.
+Holding admission does not cancel an already running Turn.
 
 ### Observe execution and its public result
 

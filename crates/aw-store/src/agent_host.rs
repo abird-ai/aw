@@ -680,7 +680,123 @@ fn install_initial_custom_access(
     Ok(())
 }
 
+fn authorize_host_origin_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    origin_ref: &str,
+) -> Result<()> {
+    let (session, branch) = key_for_ref_in(connection, origin_ref)?;
+    agent_owner::authorize_permission(
+        connection,
+        actor,
+        agent_owner::AgentKey::new(&session, &branch),
+        AgentPermission::View,
+    )?;
+    Ok(())
+}
+
 impl SessionStore {
+    fn host_agent_read<T>(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        read: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        authorize_host_origin_in(&tx, actor, origin_ref)?;
+        let value = read(&tx)?;
+        db(tx.commit())?;
+        Ok(value)
+    }
+
+    /// Current origin and target access are checked in one read snapshot.
+    pub fn host_agent_get(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+    ) -> Result<AgentSnapshot> {
+        self.host_agent_read(actor, origin_ref, |connection| {
+            snapshot_in(connection, actor, canonical_ref)
+        })
+    }
+
+    pub fn host_agent_list(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        project_ref: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentSnapshot>> {
+        self.host_agent_read(actor, origin_ref, |connection| {
+            Self::agent_list_in(connection, actor, project_ref, after, limit)
+        })
+    }
+
+    pub fn host_agent_edit(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        expected_rev: u64,
+        title: &str,
+    ) -> Result<AgentSnapshot> {
+        self.agent_edit_in(actor, Some(origin_ref), canonical_ref, expected_rev, title)
+    }
+
+    pub fn host_agent_admission(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        state: AgentAdmission,
+        expected_rev: Option<u64>,
+    ) -> Result<AgentSnapshot> {
+        self.agent_admission_in(
+            actor,
+            canonical_ref,
+            state,
+            expected_rev,
+            None,
+            Some(origin_ref),
+        )
+    }
+
+    pub fn host_agent_access_list(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+    ) -> Result<AgentAccessSnapshot> {
+        self.host_agent_read(actor, origin_ref, |connection| {
+            Self::agent_access_list_ref_in(connection, actor, canonical_ref)
+        })
+    }
+
+    /// The original ACL update commits before returning the current snapshot.
+    /// Revoking the caller's own access may therefore return a read denial after
+    /// a successful mutation; that error must not imply the grant is unchanged.
+    pub fn host_agent_access_set(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        principal_ref: &str,
+        permissions: Option<AgentPermissions>,
+        expected_rev: u64,
+    ) -> Result<AgentSnapshot> {
+        self.agent_access_set_ref_in(
+            actor,
+            Some(origin_ref),
+            canonical_ref,
+            principal_ref,
+            permissions,
+            expected_rev,
+        )
+    }
+
     /// Pure authoritative Agent read by canonical ref.
     pub fn agent_get(&self, actor: &PrincipalId, canonical_ref: &str) -> Result<AgentSnapshot> {
         let connection = self.connection()?;
@@ -716,11 +832,21 @@ impl SessionStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AgentSnapshot>> {
+        let connection = self.connection()?;
+        Self::agent_list_in(&connection, actor, project_ref, after, limit)
+    }
+
+    fn agent_list_in(
+        connection: &Connection,
+        actor: &PrincipalId,
+        project_ref: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentSnapshot>> {
         if limit == 0 || limit > MAX_AGENT_LIST {
             return Err(Error::Limit("invalid Agent list limit"));
         }
         let project = parse_project_ref(project_ref)?;
-        let connection = self.connection()?;
         let mut cursor = if let Some(reference) = after {
             let row: Option<(i64, String, String, String, String)> = db(connection
                 .query_row(
@@ -792,7 +918,7 @@ impl SessionStore {
                     &project.project,
                     &handle,
                 );
-                match snapshot_in(&connection, actor, &canonical) {
+                match snapshot_in(connection, actor, &canonical) {
                     Ok(snapshot) => out.push(snapshot),
                     Err(Error::Denied(_)) => {}
                     Err(error) => return Err(error),
@@ -1289,12 +1415,32 @@ impl SessionStore {
         expected_rev: u64,
         title: &str,
     ) -> Result<AgentSnapshot> {
-        let (session, branch) = {
-            let connection = self.connection()?;
-            key_for_ref_in(&connection, canonical_ref)?
-        };
-        self.set_agent_title(actor, &session, &branch, expected_rev, title)?;
-        self.agent_get(actor, canonical_ref)
+        self.agent_edit_in(actor, None, canonical_ref, expected_rev, title)
+    }
+
+    fn agent_edit_in(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: Option<&str>,
+        canonical_ref: &str,
+        expected_rev: u64,
+        title: &str,
+    ) -> Result<AgentSnapshot> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if let Some(origin_ref) = origin_ref {
+            authorize_host_origin_in(&tx, actor, origin_ref)?;
+        }
+        let (session, branch) = key_for_ref_in(&tx, canonical_ref)?;
+        Self::set_agent_title_in(
+            &tx,
+            actor,
+            agent_owner::AgentKey::new(&session, &branch),
+            expected_rev,
+            title,
+        )?;
+        db(tx.commit())?;
+        snapshot_in(&connection, actor, canonical_ref)
     }
 
     pub fn agent_admission(
@@ -1304,7 +1450,7 @@ impl SessionStore {
         state: AgentAdmission,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
-        self.agent_admission_in(actor, canonical_ref, state, expected_rev, None)
+        self.agent_admission_in(actor, canonical_ref, state, expected_rev, None, None)
     }
 
     /// Explicit Manage operation under the actual live source execution
@@ -1321,6 +1467,7 @@ impl SessionStore {
             AgentAdmission::Open,
             Some(expected_rev),
             Some(source),
+            None,
         )
     }
 
@@ -1331,10 +1478,14 @@ impl SessionStore {
         state: AgentAdmission,
         expected_rev: Option<u64>,
         source: Option<&crate::SandboxExecution>,
+        origin_ref: Option<&str>,
     ) -> Result<AgentSnapshot> {
         let guard = crate::sandbox_owner::execution::read(source, self)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if let Some(origin_ref) = origin_ref {
+            authorize_host_origin_in(&tx, actor, origin_ref)?;
+        }
         let (session, branch) = key_for_ref_in(&tx, canonical_ref)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
         agent_owner::authorize_permission(&tx, actor, agent, AgentPermission::Manage)?;
@@ -1489,9 +1640,17 @@ impl SessionStore {
         canonical_ref: &str,
     ) -> Result<AgentAccessSnapshot> {
         let connection = self.connection()?;
-        let (session, branch) = key_for_ref_in(&connection, canonical_ref)?;
+        Self::agent_access_list_ref_in(&connection, actor, canonical_ref)
+    }
+
+    fn agent_access_list_ref_in(
+        connection: &Connection,
+        actor: &PrincipalId,
+        canonical_ref: &str,
+    ) -> Result<AgentAccessSnapshot> {
+        let (session, branch) = key_for_ref_in(connection, canonical_ref)?;
         agent_owner::access_snapshot(
-            &connection,
+            connection,
             actor,
             agent_owner::AgentKey::new(&session, &branch),
         )
@@ -1505,19 +1664,41 @@ impl SessionStore {
         permissions: Option<AgentPermissions>,
         expected_rev: u64,
     ) -> Result<AgentSnapshot> {
-        let (session, branch) = {
-            let connection = self.connection()?;
-            key_for_ref_in(&connection, canonical_ref)?
-        };
-        self.agent_access_set(
+        self.agent_access_set_ref_in(
             actor,
-            &session,
-            &branch,
+            None,
+            canonical_ref,
+            principal_ref,
+            permissions,
+            expected_rev,
+        )
+    }
+
+    fn agent_access_set_ref_in(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: Option<&str>,
+        canonical_ref: &str,
+        principal_ref: &str,
+        permissions: Option<AgentPermissions>,
+        expected_rev: u64,
+    ) -> Result<AgentSnapshot> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if let Some(origin_ref) = origin_ref {
+            authorize_host_origin_in(&tx, actor, origin_ref)?;
+        }
+        let (session, branch) = key_for_ref_in(&tx, canonical_ref)?;
+        Self::agent_access_set_in(
+            &tx,
+            actor,
+            agent_owner::AgentKey::new(&session, &branch),
             principal_ref,
             permissions,
             expected_rev,
         )?;
-        self.agent_get(actor, canonical_ref)
+        db(tx.commit())?;
+        snapshot_in(&connection, actor, canonical_ref)
     }
 }
 
@@ -1526,7 +1707,6 @@ mod tests {
     use super::*;
     use crate::SecretStore;
     use aw_store_api::SessionBackend;
-    use aw_tools::job_event::{EventRule, EventRuleSet, JobEventKind, JobWakeMode};
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
@@ -1710,21 +1890,14 @@ mod tests {
             Some(redirected_sandbox.canonical_ref.as_str())
         );
 
-        let (_, subscription) = store
-            .replace_agent_job_subscription(
-                &actor,
-                &root.id,
-                &branch.id,
-                None,
-                None,
-                &created.canonical_ref,
-                "jwa_host_close_fixture",
-                EventRuleSet::new([EventRule::new(JobEventKind::Settled, JobWakeMode::Queue)])
-                    .unwrap(),
-                8,
-            )
+        let result_subject =
+            aw_tools::event_subject::EventSubject::from_resource_ref(&root_ref, "result")
+                .unwrap()
+                .into_string();
+        let subscription = store
+            .events_subscribe(&actor, &result_subject, &created.canonical_ref, true)
             .unwrap();
-        assert!(subscription.active);
+        assert!(subscription.enabled);
         let source_rev_before_close = store
             .agent_public_revision(&actor, &root.id, &branch.id)
             .unwrap();
@@ -1796,26 +1969,26 @@ mod tests {
         assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
         assert_eq!(closing.admission, AgentAdmission::Held);
         assert!(closing.rev > held.rev);
-        let (_, retired) = store
-            .replace_agent_job_subscription(
-                &actor,
-                &root.id,
-                &branch.id,
-                None,
-                None,
-                &created.canonical_ref,
-                "jwa_host_close_fixture",
-                EventRuleSet::default(),
-                8,
-            )
+        assert!(store
+            .events_subscriptions_list(&actor, &created.canonical_ref, None, 16)
+            .unwrap()
+            .is_empty());
+        let retired = store
+            .events_subscribe(&actor, &result_subject, &created.canonical_ref, false)
             .unwrap();
+        assert!(!retired.enabled);
         assert!(!retired.changed);
+        assert_eq!(retired.generation, subscription.generation);
+        assert!(matches!(
+            store.events_subscribe(&actor, &result_subject, &created.canonical_ref, true),
+            Err(Error::Conflict(_))
+        ));
         assert_eq!(
             store
                 .agent_public_revision(&actor, &root.id, &branch.id)
                 .unwrap(),
-            source_rev_before_close + 1,
-            "recipient close retires the inbound source rule exactly once"
+            source_rev_before_close,
+            "recipient close fences its subscription without changing the source Agent"
         );
         assert!(matches!(
             store.agent_admission(

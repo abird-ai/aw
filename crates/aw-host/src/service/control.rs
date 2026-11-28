@@ -86,8 +86,9 @@ where
     /// disconnect or timeout an implicit cancellation of accepted work.
     ///
     /// After a mutating native call begins, an error conservatively reports an
-    /// unknown effect state. A lost reply or unknown result must not be retried
-    /// under a new operation key. Applied cancellation means original Runtime
+    /// unknown effect state. Keyed mutations retain their original operation key;
+    /// CAS-only state changes require current-state inspection after uncertainty.
+    /// Neither path retries automatically. Applied cancellation means original Runtime
     /// delivery was requested; it does not mean the Turn has already settled.
     pub fn dispatch(&self, request: Request) -> Response {
         if request.validate().is_err() {
@@ -140,23 +141,77 @@ where
                     self.origin_agent_ref.clone(),
                 )))
             }
-            Call::AgentsGet(params) => {
-                // Reading another target must not preserve a revoked origin.
-                // Reuse its snapshot for the common current-Agent lookup.
-                let origin = agents
-                    .get(&context, ".")
+            Call::AgentsGet(params) => agents
+                .get(&context, params.agent_ref.as_str())
+                .and_then(agent_view)
+                .map(ResultValue::AgentsGet)
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::AgentsList(params) => {
+                let snapshots = agents
+                    .list(
+                        &context,
+                        Some(params.project_ref.as_str()),
+                        params.after.as_ref().map(AgentRef::as_str),
+                        usize::from(params.limit),
+                    )
                     .map_err(|error| host_error(error, EffectState::NotStarted))?;
-                let snapshot = if params.agent_ref == self.origin_agent_ref {
-                    origin
+                let agents = snapshots
+                    .into_iter()
+                    .map(agent_view)
+                    .collect::<Result<Vec<_>>>()
+                    .map_err(|error| host_error(error, EffectState::NotStarted))?;
+                // A full page supplies a continuation, not a promise that more
+                // visible rows exist. The next authorized page can be empty.
+                let next_after = if agents.len() == usize::from(params.limit) {
+                    agents.last().map(|agent| agent.agent_ref.clone())
                 } else {
-                    agents
-                        .get(&context, params.agent_ref.as_str())
-                        .map_err(|error| host_error(error, EffectState::NotStarted))?
+                    None
                 };
-                agent_view(snapshot)
-                    .map(ResultValue::AgentsGet)
-                    .map_err(|error| host_error(error, EffectState::NotStarted))
+                Ok(ResultValue::AgentsList(aw_control::AgentPage {
+                    project_ref: params.project_ref.clone(),
+                    agents,
+                    next_after,
+                }))
             }
+            Call::AgentsEdit(params) => agents
+                .edit(
+                    &context,
+                    params.agent_ref.as_str(),
+                    params.expected_revision.get(),
+                    &params.title,
+                )
+                .and_then(agent_view)
+                .map(ResultValue::AgentsEdit)
+                .map_err(|error| host_error(error, EffectState::Unknown)),
+            Call::AgentsAdmission(params) => agents
+                .admission(
+                    &context,
+                    params.agent_ref.as_str(),
+                    match params.state {
+                        aw_control::AgentAdmission::Open => aw_store::AgentAdmission::Open,
+                        aw_control::AgentAdmission::Held => aw_store::AgentAdmission::Held,
+                    },
+                    Some(params.expected_revision.get()),
+                )
+                .and_then(agent_view)
+                .map(ResultValue::AgentsAdmission)
+                .map_err(|error| host_error(error, EffectState::Unknown)),
+            Call::AgentsAccessList(params) => agents
+                .access_list(&context, params.agent_ref.as_str())
+                .and_then(|snapshot| agent_access_view(params.agent_ref.clone(), snapshot))
+                .map(ResultValue::AgentsAccessList)
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::AgentsAccessSet(params) => agents
+                .access_set(
+                    &context,
+                    params.agent_ref.as_str(),
+                    params.principal_ref.as_str(),
+                    params.permissions.map(store_permissions),
+                    params.expected_revision.get(),
+                )
+                .and_then(agent_view)
+                .map(ResultValue::AgentsAccessSet)
+                .map_err(|error| host_error(error, EffectState::Unknown)),
             Call::JobsGet(params) => {
                 let observation = self
                     .service
@@ -216,7 +271,6 @@ where
 }
 
 fn agent_view(snapshot: aw_store::AgentSnapshot) -> Result<AgentView> {
-    let permissions = snapshot.caller_permissions;
     Ok(AgentView {
         agent_ref: AgentRef::new(snapshot.canonical_ref)
             .map_err(|_| Error::Storage("original Agent has an invalid canonical ref"))?,
@@ -232,15 +286,68 @@ fn agent_view(snapshot: aw_store::AgentSnapshot) -> Result<AgentView> {
             aw_store::AgentAdmission::Held => aw_control::AgentAdmission::Held,
         },
         active_turn: snapshot.active_turn.map(Into::into),
-        permissions: aw_control::AgentPermissions {
-            view: permissions.view,
-            contribute: permissions.contribute,
-            submit: permissions.submit,
-            control: permissions.control,
-            derive: permissions.derive,
-            share: permissions.share,
-            manage: permissions.manage,
-        },
+        permissions: public_permissions(snapshot.caller_permissions),
+    })
+}
+
+fn public_permissions(permissions: aw_store::AgentPermissions) -> aw_control::AgentPermissions {
+    aw_control::AgentPermissions {
+        view: permissions.view,
+        contribute: permissions.contribute,
+        submit: permissions.submit,
+        control: permissions.control,
+        derive: permissions.derive,
+        share: permissions.share,
+        manage: permissions.manage,
+    }
+}
+
+fn store_permissions(permissions: aw_control::AgentPermissions) -> aw_store::AgentPermissions {
+    aw_store::AgentPermissions {
+        view: permissions.view,
+        contribute: permissions.contribute,
+        submit: permissions.submit,
+        control: permissions.control,
+        derive: permissions.derive,
+        share: permissions.share,
+        manage: permissions.manage,
+    }
+}
+
+fn agent_access_view(
+    agent_ref: AgentRef,
+    snapshot: aw_store::AgentAccessSnapshot,
+) -> Result<aw_control::AgentAccessView> {
+    let entries = snapshot
+        .entries
+        .into_iter()
+        .map(|entry| {
+            Ok(aw_control::AgentAccessEntry {
+                principal_ref: aw_control::PrincipalRef::new(entry.principal_ref).map_err(
+                    |_| Error::Storage("original Agent grant has an invalid principal ref"),
+                )?,
+                kind: match entry.principal_kind.as_str() {
+                    "user" => aw_control::PrincipalKind::User,
+                    "group" => aw_control::PrincipalKind::Group,
+                    _ => {
+                        return Err(Error::Storage(
+                            "original Agent grant has an invalid principal kind",
+                        ))
+                    }
+                },
+                permissions: public_permissions(entry.permissions),
+                grant_revision: entry.grant_revision.into(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(aw_control::AgentAccessView {
+        agent_ref,
+        owner_ref: aw_control::PrincipalRef::new(snapshot.owner_ref)
+            .map_err(|_| Error::Storage("original Agent owner has an invalid principal ref"))?,
+        entries,
+        revision: snapshot.rev.into(),
+        acl_revision: snapshot.acl_rev.into(),
+        permissions: public_permissions(snapshot.caller_permissions),
     })
 }
 

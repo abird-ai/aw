@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations and implemented six-method control-v2 stdio subset recorded below.
+Status: target implementation specification; native Agent operations and implemented eleven-method control-v2 stdio subset recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -18,14 +18,14 @@ foundation. HP-4 onward expand independent component implementations over it.
 |---|---|---|
 | Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs, exact-Turn Jobs and original Operations facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
-| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 describe/get/send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
+| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 discovery, Agent state/access management, direct send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
 | MCP server | No general AW control server | Feature-gated adapter over Service |
 | Process Extension | aw-extensions ABI 2 tools/hooks/prompts | Separate successor ABI for scoped full-duplex callbacks |
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
-AW control v2 has the six-method stdio implementation described below; the
+AW control v2 has the eleven-method stdio implementation described below; the
 remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
 retain their actual validation and replay behavior.
 
@@ -165,6 +165,11 @@ runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
 |---|---|---|
 | `system.describe` | Empty object | Version, immutable origin Agent ref, supported methods and bounded limits |
 | `agents.get` | Canonical `agent_ref` | Reduced Agent state, decimal revision/active Turn and effective permissions |
+| `agents.list` | Canonical `project_ref`, optional `after`, bounded `limit` | Authorized Agent page and explicit continuation or null |
+| `agents.edit` | Canonical `agent_ref`, required decimal `expected_revision`, title | Current authorized Agent view after the original CAS write |
+| `agents.admission` | Canonical `agent_ref`, required decimal `expected_revision`, open/held state | Current authorized Agent view after the original CAS write |
+| `agents.access.list` | Canonical `agent_ref` | Owner and grants, caller permissions, Agent and ACL revisions |
+| `agents.access.set` | Canonical `agent_ref` and `principal_ref`, required decimal `expected_revision`, permissions or explicit null | Current authorized Agent view after the original CAS grant/revocation |
 | `agents.send` | Canonical `agent_ref`, text, optional decimal `expected_revision` | Original queue request ID/state/revision and optional allocated Turn |
 | `jobs.get` | Exact canonical `execution_ref` | Echoed exact Turn plus an explicit observation or null; independent run, attachment, provider and retained-result facts |
 | `jobs.cancel` | Exact canonical `execution_ref`, optional decimal `expected_revision` | Original Control request ID, exact Turn and Control state |
@@ -188,17 +193,19 @@ are rejected before effects. Malformed undecodable input uses the existing
 uncorrelated invalid-frame event; the typed client closes that connection.
 
 `aw_client::StdioClient<R, W>` takes caller-established trusted AsyncRead/AsyncWrite
-pipes. It offers `attach`, `attach_to`, `description`, `describe`, `get`, `send`
-and `cancel`, plus read-only `operation(&key)` and `job(&turn_ref)`; `aw_client::contracts` re-exports
-the shared types. It performs no
-process spawn, host discovery, automatic reconnect or mutation retry. One call is
+pipes. It offers `attach`, `attach_to`, `description`, `describe`, Agent
+`list/get/edit/admission/access_list/access_set`, direct `send`, exact `cancel`,
+and read-only `operation(&key)` / `job(&turn_ref)`. `aw_client::contracts`
+re-exports the shared types. It performs no process spawn, host discovery,
+automatic reconnect or mutation retry. One call is
 in flight. Taking both pipes before awaiting ensures cancellation, timeout,
 malformed replies or connection loss closes the transport. A validated application
 error preserves the connection. `attach_to` checks the expected origin but does
 not authenticate the same host/Store or stable caller; the embedding owns that.
 
-Requests are closed `{v:2,id,operation_key?,method,params}` objects. Reads reject
-operation keys; send/cancel require one. Unknown or duplicate fields are rejected
+Requests are closed `{v:2,id,operation_key?,method,params}` objects. Send/cancel
+require operation keys. Reads and CAS-only state writes reject them; state writes
+require an explicit expected revision. Unknown or duplicate fields are rejected
 from original JSON bytes. Results use `{v:2,id,result:{method,value}}`; errors use
 `{v:2,id,error:{code,message,effect_state}}`, never both. ID, method and target
 correlation are checked where represented. Revisions and Turn IDs are canonical
@@ -219,6 +226,75 @@ below is deliberately rejected by this initial schema; the SDK has a local
 response-wait timeout that neither cancels nor re-admits accepted work. Existing
 same-UID Unix IPC v1 remains unchanged: its web runner does not yet own this native
 queue route. No general AW MCP server is advertised.
+
+### Implemented Agent state and access control
+
+The six native Agent state methods now share origin-aware Store entry points:
+`host_agent_get/list/edit/admission/access_list/access_set`. Origin View and
+read target authority run in one snapshot. For mutations, origin View, target
+Manage, expected revision and original effects share the same Immediate
+transaction. Existing title/ACL mutation helpers and admission source checks
+serve both legacy Store APIs and host-bound calls.
+
+The public contracts reuse `AgentView`, `AgentPermissions`, `AgentAdmission`,
+`DecimalU64` and checked refs. `ProjectRef` validates `/d:…/i:…/p:…`;
+`PrincipalRef` validates `/d:…/i:…`. Both reuse the original Handle grammar.
+Principal kind comes from the original owner and is `user` or `group`.
+
+`agents.list` requires an explicit Project on the wire and accepts 1–256 rows.
+Its `AgentPage { project_ref, agents, next_after }` contains only visible Agents.
+A full page returns the last Agent as its continuation; a later page may be empty.
+Each request is a fresh authorized snapshot, not a retained multi-page snapshot.
+Response validation checks the Project, row count, unique references and exact
+continuation. The initial `after` is optional; response `next_after` is required
+and uses explicit null when absent.
+
+`agents.access.list` requires Manage, matching its original owner. The bounded
+view contains `agent_ref`, `owner_ref`, up to 512 grant entries, current
+`revision`, `acl_revision` and caller `permissions`. Each entry contains its
+canonical `principal_ref`, `kind`, `permissions` and `grant_revision`.
+Internal authorization generations and storage identities stay private.
+
+State writes deliberately use compare-and-set semantics:
+
+- `agents.edit`: nonblank title, at most 160 UTF-8 bytes, no control characters.
+- `agents.admission`: `open` or `held`; the original source/execution guard
+  still controls reopening. Holding future admission leaves an active Turn intact.
+- `agents.access.set`: a complete permission value grants access; explicit
+  `permissions: null` revokes. Omission is malformed.
+- Every write requires a positive decimal `expected_revision`. The operation
+  key is forbidden, rather than accepted without a corresponding owner receipt.
+- The result is a current authorized `AgentView` read after commit. It can show
+  a later concurrent change and does not claim an immutable applied receipt.
+  Self-revocation can commit and then deny the result read.
+
+A single CAS rename looks like:
+
+```json
+{
+  "v": 2,
+  "id": "rename-17",
+  "method": "agents.edit",
+  "params": {
+    "agent_ref": "/d:local/i:alice/p:repo/a:root",
+    "expected_revision": "17",
+    "title": "Review workspace"
+  }
+}
+```
+
+A lost reply, disconnect or post-dispatch error may follow a committed state
+change. Inspect the current authorized Agent state and deliberately choose any
+new CAS action. These methods have no operation-key receipt to recover through
+`operations.get`. The SDK never silently refreshes a revision or retries.
+Shared `Method::is_mutating` remains true for state writes;
+`requires_operation_key` is independently true for send/cancel.
+
+Canonical creation remains separate work. Task-bearing native creation already
+has original construction custody; task-less creation currently lacks replay.
+A shared keyed create must preserve both publication and activation uncertainty,
+reuse the caller/origin/key namespace, represent pre-publication custody without
+inventing an Agent target, and bind the host's original trusted activation route.
 
 ### Implemented original-operation lookup
 
@@ -806,8 +882,9 @@ payload is no longer available.
 The result envelope always carries its method discriminator and typed value.
 For this target mutation, that value is the serialized OperationReceipt<T>;
 optional absent fields are omitted. Read-only results carry their domain value
-without a new receipt. The initial send/cancel subset currently projects its
-original Queue/Control receipts directly, as documented above.
+without a new receipt. Send/cancel currently project their original Queue/Control
+receipts directly. The deliberate CAS-only Agent state methods return current
+authorized snapshots and have no keyed receipt, as documented above.
 Readiness is a reconstructible observation, not an additional durable owner.
 The currently active Turn still reports the revision captured at its admission.
 The response must not call a desired future binding the effective active Turn.
@@ -992,7 +1069,7 @@ authorized and verified.
 | Facet | Proposed methods | Existing authority |
 |---|---|---|
 | Discovery | system.describe | Configured host capabilities |
-| Agents | agents.list/get/create/edit/send/close | Store Agent state, ACL, original Input/creator/close composition |
+| Agents | agents.list/get/create/edit/admission/access.list/access.set/send/close | Store Agent state, ACL, original Input/creator/close composition |
 | Inputs | inputs.list/add/edit/delete/send | Existing staged-input owner and actual Input admission |
 | Jobs | jobs.list/get/read/send/ack/cancel | Original Agent router / JobManager / Process owner |
 | Harnesses | harnesses.list/get/fork/prepare/diff/binding/activate | Composition records plus existing Agent admission |

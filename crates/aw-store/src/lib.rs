@@ -1820,41 +1820,61 @@ impl SessionStore {
         permissions: Option<AgentPermissions>,
         expected_rev: u64,
     ) -> Result<u64> {
-        let permissions = permissions.unwrap_or_default().validate()?;
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let branch = branch_in(&tx, session, branch)?;
-        let agent = agent_owner::AgentKey::new(session, &branch.id);
-        agent_owner::authorize_permission(&tx, requestor, agent, AgentPermission::Manage)?;
-        if agent_owner::revision(&tx, agent)? != expected_rev {
+        let next = Self::agent_access_set_in(
+            &tx,
+            requestor,
+            agent_owner::AgentKey::new(session, &branch.id),
+            principal_ref,
+            permissions,
+            expected_rev,
+        )?;
+        db(tx.commit())?;
+        Ok(next)
+    }
+
+    fn agent_access_set_in(
+        connection: &Connection,
+        requestor: &PrincipalId,
+        agent: agent_owner::AgentKey<'_>,
+        principal_ref: &str,
+        permissions: Option<AgentPermissions>,
+        expected_rev: u64,
+    ) -> Result<u64> {
+        let permissions = permissions.unwrap_or_default().validate()?;
+        agent_owner::authorize_permission(connection, requestor, agent, AgentPermission::Manage)?;
+        if agent_owner::revision(connection, agent)? != expected_rev {
             return Err(Error::Conflict("stale Agent revision"));
         }
-        let (domain, owner_kind, owner_handle): (String, String, String) = db(tx.query_row(
-            "SELECT domain_handle,owner_kind,owner_handle FROM agent_state_current
+        let (domain, owner_kind, owner_handle): (String, String, String) = db(connection
+            .query_row(
+                "SELECT domain_handle,owner_kind,owner_handle FROM agent_state_current
              WHERE session_id=?1 AND branch_id=?2",
-            params![session, branch.id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ))?;
+                params![agent.session, agent.branch],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ))?;
         let (principal_kind, principal_handle) =
-            principal_groups::resolve_principal_ref(&tx, &domain, principal_ref)?;
+            principal_groups::resolve_principal_ref(connection, &domain, principal_ref)?;
         if principal_kind == owner_kind && principal_handle == owner_handle {
             return Err(Error::Denied("Agent owner access is implicit"));
         }
         let (before, _) =
-            agent_owner::acl_permissions(&tx, agent, &principal_kind, &principal_handle)?;
+            agent_owner::acl_permissions(connection, agent, &principal_kind, &principal_handle)?;
         if !before.view && permissions.view {
             history_owner::prepare_disclosure_expansion(
-                &tx,
+                connection,
                 requestor,
                 agent,
                 &principal_kind,
                 &principal_handle,
             )?;
         }
-        let manager = user_for_principal(&tx, requestor)?
+        let manager = user_for_principal(connection, requestor)?
             .ok_or(Error::Denied("Agent manager identity is inactive"))?;
         let (next, grant_rev, changed) = agent_owner::set_acl(
-            &tx,
+            connection,
             agent,
             &principal_kind,
             &principal_handle,
@@ -1864,12 +1884,12 @@ impl SessionStore {
         )?;
         if changed {
             audit(
-                &tx,
-                session,
+                connection,
+                agent.session,
                 requestor,
                 "agent.access.changed",
                 serde_json::json!({
-                    "branch_id":branch.id,
+                    "branch_id":agent.branch,
                     "principal":principal_ref,
                     "principal_kind":principal_kind,
                     "permissions":permissions,
@@ -1878,7 +1898,6 @@ impl SessionStore {
                 }),
             )?;
         }
-        db(tx.commit())?;
         Ok(next)
     }
 
@@ -1958,21 +1977,42 @@ impl SessionStore {
         expected_rev: u64,
         title: &str,
     ) -> Result<u64> {
-        label(title, 160)?;
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let branch = branch_in(&tx, session, branch)?;
-        let agent = agent_owner::AgentKey::new(session, &branch.id);
-        agent_owner::authorize_access(&tx, actor, agent, SessionParticipationAction::Manage)?;
-        let next = agent_owner::set_title(&tx, agent, expected_rev, title)?;
-        audit(
+        let next = Self::set_agent_title_in(
             &tx,
-            session,
             actor,
-            "agent.title.changed",
-            serde_json::json!({"branch_id":branch.id,"title":title,"rev":next}),
+            agent_owner::AgentKey::new(session, &branch.id),
+            expected_rev,
+            title,
         )?;
         db(tx.commit())?;
+        Ok(next)
+    }
+
+    fn set_agent_title_in(
+        connection: &Connection,
+        actor: &PrincipalId,
+        agent: agent_owner::AgentKey<'_>,
+        expected_rev: u64,
+        title: &str,
+    ) -> Result<u64> {
+        label(title, 160)?;
+        agent_owner::authorize_access(
+            connection,
+            actor,
+            agent,
+            SessionParticipationAction::Manage,
+        )?;
+        let next = agent_owner::set_title(connection, agent, expected_rev, title)?;
+        audit(
+            connection,
+            agent.session,
+            actor,
+            "agent.title.changed",
+            serde_json::json!({"branch_id":agent.branch,"title":title,"rev":next}),
+        )?;
         Ok(next)
     }
     /// Legacy Session-scoped title compatibility state. Several public Agents

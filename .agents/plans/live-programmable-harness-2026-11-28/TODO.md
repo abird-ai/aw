@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native Agent operations, typed control-v2 stdio, original-operation lookup and exact Turn/result observation implemented.
+Status: HP-1 in progress; typed control-v2 Agent state/access operations, direct execution control, original-operation lookup and exact Turn/result observation implemented.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -49,9 +49,14 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 - [x] Add authorized read-only lookup of original send/cancel custody through native, shared v2 and attached Rust, retaining uncertainty and recovery without a live runtime route.
 
-### This commit — exact Turn/result observation
+### `aa5c4f8` — exact Turn/result observation
 
 - [x] Read authoritative exact Turn status, attachment, provider uncertainty and bounded retained result through native Jobs, shared jobs.get and attached Rust, preserving original source-access gates without a live runtime route.
+
+### This commit — shared Agent state
+
+- [x] Apply the user-authorized local Git correction to signed `aa5c4f8` with expected-old-ref verification and restore only the 17 owned index entries; working files and unrelated staging are intact.
+- [x] Add shared Agent enumeration, title/admission/access CAS operations and attached SDK methods, with current origin/target authority in the original Store transactions.
 
 ## Uncommitted
 
@@ -464,7 +469,7 @@ composition/activation remain open. HP-1–3 and V1–V7 are not complete.
 
 ### Exact Turn/result observation checkpoint — 2026-11-28
 
-Baseline: `7c0db3c78385a449d9dd33d9775f2bf6a887eedd`. This commit records exact Turn/result observation.
+Commit `aa5c4f8ec6d0de086a86186d3198da9ac133ef66`, based on `7c0db3c78385a449d9dd33d9775f2bf6a887eedd`, records exact Turn/result observation.
 
 Owned source: `crates/aw-store/src/{turn_observation.rs,lib.rs,host_operation.rs}`
 and existing Store/context regression tests; `crates/aw-host/src/service.rs`
@@ -518,3 +523,76 @@ Next: shared creation/state contracts over the existing native owners, then the
 minimal MCP adapter over that same dispatcher. Read/watch cursors, finite-Job
 observation, generic operation references/receipts and live composition/activation
 remain open. HP-1–3 and V1–V7 are not complete.
+
+
+### Shared Agent state checkpoint — 2026-11-28
+
+Baseline: `aa5c4f8ec6d0de086a86186d3198da9ac133ef66`.
+This commit records the verified shared Agent-state slice.
+
+Owned source: `crates/aw-control/src/{wire.rs,wire/values.rs}`;
+`crates/aw-client/{src/control.rs,tests/control.rs,README.md}`;
+`crates/aw-host/src/{service.rs,service/control.rs}`;
+`crates/aw-store/src/{agent_host.rs,lib.rs}`; `tests/host_control.rs`;
+the four current implementation plan documents.
+
+- Shared and attached `agents.list/edit/admission/access.list/access.set`
+  complete the six-operation native state facet alongside `agents.get`.
+- CAS-only writes require an expected revision and forbid operation keys.
+  Their post-commit current views do not pretend to be immutable keyed receipts.
+  Uncertain writes require current-state inspection and deliberate new intent.
+- Host-bound native reads check origin and target in one read snapshot; writes
+  check origin inside the original transaction with target authority, CAS,
+  source checks and effects. Legacy title/ACL paths reuse the same helpers.
+- Pages and ACLs use bounded checked Project/Agent/principal refs. Required-null
+  revocations/continuations and exact response correlation are shared by host
+  and SDK. ACL reads preserve Manage; private authorization generations stay local.
+- Active Turns survive hold/open and state edits. No new schema, dependency,
+  execution owner, receipt ledger or automatic revision refresh/retry was added.
+
+Passed with installed Rust/Cargo **1.95.0**:
+
+| Check | Result |
+|---|---|
+| `cargo test -p aw-control --features wire --locked --offline` | 10 passed; existing wire scenario covers all state requests, CAS/key rules, canonical scopes, bounds and result correlation |
+| `cargo test -p aw-client --test control --locked --offline` | 3 passed; existing typed scenario includes state calls, bounded pages and grant/revocation |
+| `cargo test -p aw-cli --test host_control --no-default-features --features durable --locked --offline` | 1 passed; original provider-blocked Turn, paging, CAS/stale edits, hold/open, real grants/revocation, revoked-origin/target refusal and unchanged execution custody |
+| `cargo test -p aw-store --lib --locked --offline agent_host::tests::host_agent_state_shell_creates_reads_edits_and_fences_future_admission -- --exact` | 1 passed; original state, ACL, admission and current Event-subscription close semantics |
+| `cargo test -p aw-cli --lib --no-default-features --features durable --locked --offline agent_lifecycle::tests:: -- --test-threads=1` | 2 passed; existing task-bearing creation/activation/replay and actual close composition |
+| `cargo clippy -p aw-control -p aw-client -p aw-host -p aw-store --lib --features aw-host/service,aw-control/wire --locked --offline --no-deps -- -D warnings` | Passed |
+| `cargo check -p aw-cli --bin aw --no-default-features --features durable --locked --offline` | Passed |
+
+Seventeen distinct tests passed. The initial Store test run reached an obsolete
+legacy Job Event subscription constructor already refused at the baseline.
+The existing fixture now uses the current Event subscription owner and verifies
+recipient close, retained generation, idempotent disable and refused re-enable.
+Production Event policy is unchanged. No new fixture family was introduced.
+
+Existing feature-cut dead-code warnings remain; pinned Rust **1.98.1** remains
+unavailable and unqualified. Dependency and feature wiring are unchanged.
+The native, shared-contract and documentation reviews found no remaining blocker.
+Owned Rust formatting and whitespace checks passed against a temporary review
+index based on the prepared replacement. Eleven JSON examples parse and 42
+relative documentation links resolve.
+
+#### Resolved local Git correction
+
+The first commit attempt produced `39190abd6ee7ec2aa0d9ba4b9cbae179d426e205`
+with an empty tree because a temporary index did not persist between connector
+calls. The user authorized the concrete correction in the next reply. The
+expected-old-ref update installed signed `aa5c4f8ec6d0de086a86186d3198da9ac133ef66`,
+with original parent `7c0db3c78385a449d9dd33d9775f2bf6a887eedd` and verified
+nonempty tree `59ee79127d0002694d8168736bf81f6928a44632`.
+
+Only the 17 owned index entries were restored. Before/after working-file hashes
+matched, unrelated staging was preserved, and no push occurred. Temporary-index
+creation, staging and tree writing must happen in one connector call; only Git
+object IDs may be carried across calls. Every commit verifies its parent, tree
+and exact owned change set before updating the branch.
+
+Next: canonical creation with original publication/construction custody and the
+trusted host activation route, then minimal MCP. Task-less creation must not
+claim replay merely by forwarding a key to its legacy request ID. Pre-publication
+custody needs an honest observation without a fabricated destination Agent.
+Read/watch cursors and live composition/activation remain open; HP-1–3 and
+V1–V7 are not complete.

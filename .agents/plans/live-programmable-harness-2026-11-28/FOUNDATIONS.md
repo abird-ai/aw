@@ -305,8 +305,32 @@ Baseline: `7c0db3c78385a449d9dd33d9775f2bf6a887eedd`.
 
 Existing real provider cancellation, paid-result attachment-conflict and source
 revocation scenarios cover native and attached projections. Full event/watch
-cursors, finite-Job observation, create/state control contracts, MCP and live
-composition/activation remain open.
+cursors, finite-Job observation, create control contracts, MCP and live
+composition/activation remain open. The next slice adds shared Agent state calls.
+
+### Shared Agent state — explicit CAS and current authority
+
+Baseline: `aa5c4f8ec6d0de086a86186d3198da9ac133ef66` (signed exact
+Turn-observation checkpoint).
+
+- Shared `agents.list/edit/admission/access.list/access.set` and attached Rust
+  complete the six-operation native Agent state facet alongside `agents.get`.
+- State writes require expected revision and deliberately forbid operation keys.
+  They return current post-commit views, not fabricated keyed receipts. A lost
+  response requires current-state inspection and explicit intent for another CAS.
+- Host-bound native reads now check origin View and target authority in one
+  snapshot; writes check origin and target inside the same original transaction.
+  Legacy Store APIs reuse extracted title/ACL helpers and preserve their rules.
+- Bounded Agent pages and ACL views use checked Project/Agent/principal refs,
+  original visibility, required-null continuations/revocations and decimal
+  revisions. Internal authority generations and backing IDs remain private.
+- Original admission checks control reopening; holding future admission preserves
+  already-active work. Revoking the caller can commit before its result read fails.
+- The current dispatcher and SDK remain the transport boundary. No ledger,
+  runtime, listener, schema or dependency is added.
+
+Canonical creation follows with proper original publication/construction custody
+and trusted activation capability. Minimal MCP will consume that shared boundary.
 
 ### Entry and exit
 

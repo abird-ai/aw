@@ -123,7 +123,9 @@ impl<'a> CallContext<'a> {
 ///
 /// `"."` selects the context's current Agent; other targets must be complete
 /// canonical Agent roots. An explicit target may be in another Project when
-/// the caller has access. The context supplies defaults, not extra authority.
+/// the caller has access. Reads and state changes recheck current-origin View in
+/// the same Store transaction as target authority. The context supplies defaults,
+/// not extra authority.
 #[derive(Clone, Copy)]
 pub struct Agents<'a> {
     store: &'a SessionStore,
@@ -142,8 +144,9 @@ impl Agents<'_> {
         limit: usize,
     ) -> Result<Vec<AgentSnapshot>> {
         let after = after.map(canonical_agent_ref).transpose()?;
-        self.store.agent_list(
+        self.store.host_agent_list(
             context.caller,
+            context.current_agent_ref,
             project.unwrap_or(context.current_project_ref),
             after,
             limit,
@@ -151,8 +154,11 @@ impl Agents<'_> {
     }
 
     pub fn get(&self, context: &CallContext<'_>, reference: &str) -> Result<AgentSnapshot> {
-        self.store
-            .agent_get(context.caller, context.resolve_agent(reference)?)
+        self.store.host_agent_get(
+            context.caller,
+            context.current_agent_ref,
+            context.resolve_agent(reference)?,
+        )
     }
 
     /// Edit a title using the original Agent revision comparison.
@@ -163,8 +169,9 @@ impl Agents<'_> {
         expected_rev: u64,
         title: &str,
     ) -> Result<AgentSnapshot> {
-        self.store.agent_edit(
+        self.store.host_agent_edit(
             context.caller,
+            context.current_agent_ref,
             context.resolve_agent(reference)?,
             expected_rev,
             title,
@@ -181,8 +188,9 @@ impl Agents<'_> {
         state: AgentAdmission,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
-        self.store.agent_admission(
+        self.store.host_agent_admission(
             context.caller,
+            context.current_agent_ref,
             context.resolve_agent(reference)?,
             state,
             expected_rev,
@@ -194,8 +202,11 @@ impl Agents<'_> {
         context: &CallContext<'_>,
         reference: &str,
     ) -> Result<AgentAccessSnapshot> {
-        self.store
-            .agent_access_list_ref(context.caller, context.resolve_agent(reference)?)
+        self.store.host_agent_access_list(
+            context.caller,
+            context.current_agent_ref,
+            context.resolve_agent(reference)?,
+        )
     }
 
     /// Set or revoke a grant using the original Agent revision comparison.
@@ -207,8 +218,9 @@ impl Agents<'_> {
         permissions: Option<AgentPermissions>,
         expected_rev: u64,
     ) -> Result<AgentSnapshot> {
-        self.store.agent_access_set_ref(
+        self.store.host_agent_access_set(
             context.caller,
+            context.current_agent_ref,
             context.resolve_agent(reference)?,
             principal,
             permissions,

@@ -1,6 +1,9 @@
 //! Bounded control and original-operation/Turn observation. No transport or authority owner.
 mod values;
-pub use values::{AgentRef, DecimalU64, OperationKey, RequestId, TurnRef, ValidationError};
+pub use values::{
+    AgentRef, DecimalU64, OperationKey, PrincipalRef, ProjectRef, RequestId, TurnRef,
+    ValidationError,
+};
 
 use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -12,6 +15,8 @@ pub const MAX_TEXT_BYTES: usize = 65536;
 /// Maximum UTF-8 bytes retained in one public Turn answer projection.
 pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 pub const MAX_OPERATION_KEY_BYTES: usize = 64;
+pub const MAX_AGENT_LIST: usize = 256;
+pub const MAX_AGENT_ACCESS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Method {
@@ -19,6 +24,16 @@ pub enum Method {
     SystemDescribe,
     #[serde(rename = "agents.get")]
     AgentsGet,
+    #[serde(rename = "agents.list")]
+    AgentsList,
+    #[serde(rename = "agents.edit")]
+    AgentsEdit,
+    #[serde(rename = "agents.admission")]
+    AgentsAdmission,
+    #[serde(rename = "agents.access.list")]
+    AgentsAccessList,
+    #[serde(rename = "agents.access.set")]
+    AgentsAccessSet,
     #[serde(rename = "agents.send")]
     AgentsSend,
     #[serde(rename = "jobs.get")]
@@ -33,6 +48,11 @@ impl Method {
         match self {
             Self::SystemDescribe => "system.describe",
             Self::AgentsGet => "agents.get",
+            Self::AgentsList => "agents.list",
+            Self::AgentsEdit => "agents.edit",
+            Self::AgentsAdmission => "agents.admission",
+            Self::AgentsAccessList => "agents.access.list",
+            Self::AgentsAccessSet => "agents.access.set",
             Self::AgentsSend => "agents.send",
             Self::JobsGet => "jobs.get",
             Self::JobsCancel => "jobs.cancel",
@@ -40,6 +60,17 @@ impl Method {
         }
     }
     pub const fn is_mutating(self) -> bool {
+        matches!(
+            self,
+            Self::AgentsSend
+                | Self::JobsCancel
+                | Self::AgentsEdit
+                | Self::AgentsAdmission
+                | Self::AgentsAccessSet
+        )
+    }
+    /// Only operations whose original owners retain keyed replay custody.
+    pub const fn requires_operation_key(self) -> bool {
         matches!(self, Self::AgentsSend | Self::JobsCancel)
     }
 }
@@ -57,6 +88,49 @@ pub struct DescribeRequest {}
 #[serde(deny_unknown_fields)]
 pub struct GetAgentRequest {
     pub agent_ref: AgentRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAgentsRequest {
+    pub project_ref: ProjectRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<AgentRef>,
+    pub limit: u16,
+}
+
+/// CAS-only state edit; no keyed replay receipt is implied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditAgentRequest {
+    pub agent_ref: AgentRef,
+    pub expected_revision: DecimalU64,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetAgentAdmissionRequest {
+    pub agent_ref: AgentRef,
+    pub expected_revision: DecimalU64,
+    pub state: AgentAdmission,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAgentAccessRequest {
+    pub agent_ref: AgentRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetAgentAccessRequest {
+    pub agent_ref: AgentRef,
+    pub expected_revision: DecimalU64,
+    pub principal_ref: PrincipalRef,
+    /// Explicit null revokes the grant; omission is malformed.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub permissions: Option<AgentPermissions>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +170,11 @@ pub struct GetOperationRequest {
 pub enum Call {
     SystemDescribe(DescribeRequest),
     AgentsGet(GetAgentRequest),
+    AgentsList(ListAgentsRequest),
+    AgentsEdit(EditAgentRequest),
+    AgentsAdmission(SetAgentAdmissionRequest),
+    AgentsAccessList(ListAgentAccessRequest),
+    AgentsAccessSet(SetAgentAccessRequest),
     AgentsSend(SendTextRequest),
     JobsGet(GetJobRequest),
     JobsCancel(CancelTurnRequest),
@@ -106,6 +185,11 @@ impl Call {
         match self {
             Self::SystemDescribe(_) => Method::SystemDescribe,
             Self::AgentsGet(_) => Method::AgentsGet,
+            Self::AgentsList(_) => Method::AgentsList,
+            Self::AgentsEdit(_) => Method::AgentsEdit,
+            Self::AgentsAdmission(_) => Method::AgentsAdmission,
+            Self::AgentsAccessList(_) => Method::AgentsAccessList,
+            Self::AgentsAccessSet(_) => Method::AgentsAccessSet,
             Self::AgentsSend(_) => Method::AgentsSend,
             Self::JobsGet(_) => Method::JobsGet,
             Self::JobsCancel(_) => Method::JobsCancel,
@@ -114,6 +198,39 @@ impl Call {
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
+            Self::AgentsList(request) => {
+                if request.limit == 0
+                    || request.limit as usize > MAX_AGENT_LIST
+                    || request
+                        .after
+                        .as_ref()
+                        .is_some_and(|after| after.project_ref() != request.project_ref.as_str())
+                {
+                    return Err(ValidationError(
+                        "invalid Agent page limit or Project cursor",
+                    ));
+                }
+                Ok(())
+            }
+            Self::AgentsEdit(request) => {
+                positive(request.expected_revision)?;
+                agent_title(&request.title)
+            }
+            Self::AgentsAdmission(request) => positive(request.expected_revision),
+            Self::AgentsAccessSet(request) => {
+                positive(request.expected_revision)?;
+                if request.agent_ref.domain_ref() != request.principal_ref.domain_ref() {
+                    return Err(ValidationError(
+                        "Agent access principal belongs to another Domain",
+                    ));
+                }
+                request
+                    .permissions
+                    .as_ref()
+                    .map(AgentPermissions::validate)
+                    .transpose()
+                    .map(|_| ())
+            }
             Self::AgentsSend(request) => {
                 if request.text.is_empty()
                     || request.text.len() > MAX_TEXT_BYTES
@@ -160,9 +277,9 @@ impl Request {
         self.call.method()
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.method().is_mutating() != self.operation_key.is_some() {
+        if self.method().requires_operation_key() != self.operation_key.is_some() {
             return Err(ValidationError(
-                "mutations require an operation key; reads do not accept one",
+                "send/cancel require an operation key; reads and CAS state writes forbid one",
             ));
         }
         self.call.validate()
@@ -182,6 +299,11 @@ impl Serialize for Request {
         match &self.call {
             Call::SystemDescribe(params) => output.serialize_field("params", params)?,
             Call::AgentsGet(params) => output.serialize_field("params", params)?,
+            Call::AgentsList(params) => output.serialize_field("params", params)?,
+            Call::AgentsEdit(params) => output.serialize_field("params", params)?,
+            Call::AgentsAdmission(params) => output.serialize_field("params", params)?,
+            Call::AgentsAccessList(params) => output.serialize_field("params", params)?,
+            Call::AgentsAccessSet(params) => output.serialize_field("params", params)?,
             Call::AgentsSend(params) => output.serialize_field("params", params)?,
             Call::JobsGet(params) => output.serialize_field("params", params)?,
             Call::JobsCancel(params) => output.serialize_field("params", params)?,
@@ -216,6 +338,21 @@ impl<'de> Deserialize<'de> for Request {
             Method::AgentsGet => {
                 Call::AgentsGet(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
             }
+            Method::AgentsList => {
+                Call::AgentsList(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
+            }
+            Method::AgentsEdit => {
+                Call::AgentsEdit(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
+            }
+            Method::AgentsAdmission => Call::AgentsAdmission(
+                serde_json::from_str(params).map_err(serde::de::Error::custom)?,
+            ),
+            Method::AgentsAccessList => Call::AgentsAccessList(
+                serde_json::from_str(params).map_err(serde::de::Error::custom)?,
+            ),
+            Method::AgentsAccessSet => Call::AgentsAccessSet(
+                serde_json::from_str(params).map_err(serde::de::Error::custom)?,
+            ),
             Method::AgentsSend => {
                 Call::AgentsSend(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
             }
@@ -280,6 +417,11 @@ impl Capabilities {
             methods: [
                 Method::SystemDescribe,
                 Method::AgentsGet,
+                Method::AgentsList,
+                Method::AgentsEdit,
+                Method::AgentsAdmission,
+                Method::AgentsAccessList,
+                Method::AgentsAccessSet,
                 Method::AgentsSend,
                 Method::JobsGet,
                 Method::JobsCancel,
@@ -384,23 +526,125 @@ pub struct AgentView {
 }
 impl AgentView {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.title.trim().is_empty()
-            || self.title.len() > 160
-            || self.title.chars().any(char::is_control)
-        {
-            return Err(ValidationError("invalid Agent title"));
-        }
+        agent_title(&self.title)?;
         positive(self.revision)?;
         positive_optional(self.active_turn)?;
-        if !self.permissions.view
-            && (self.permissions.contribute
-                || self.permissions.submit
-                || self.permissions.control
-                || self.permissions.derive
-                || self.permissions.share
-                || self.permissions.manage)
+        self.permissions.validate()
+    }
+}
+
+fn agent_title(title: &str) -> Result<(), ValidationError> {
+    if title.trim().is_empty() || title.len() > 160 || title.chars().any(char::is_control) {
+        return Err(ValidationError("invalid Agent title"));
+    }
+    Ok(())
+}
+
+impl AgentPermissions {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.view
+            && (self.contribute
+                || self.submit
+                || self.control
+                || self.derive
+                || self.share
+                || self.manage)
         {
             return Err(ValidationError("Agent permissions require View"));
+        }
+        Ok(())
+    }
+}
+
+/// A bounded page in original creation order. A full page may continue to an
+/// empty page; this is a continuation position, not a promise of more results.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPage {
+    pub project_ref: ProjectRef,
+    pub agents: Vec<AgentView>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub next_after: Option<AgentRef>,
+}
+impl AgentPage {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.agents.len() > MAX_AGENT_LIST {
+            return Err(ValidationError("Agent page exceeds its bound"));
+        }
+        for (index, agent) in self.agents.iter().enumerate() {
+            agent.validate()?;
+            if agent.agent_ref.project_ref() != self.project_ref.as_str()
+                || self.agents[..index]
+                    .iter()
+                    .any(|other| other.agent_ref == agent.agent_ref)
+            {
+                return Err(ValidationError(
+                    "invalid Agent page scope or duplicate target",
+                ));
+            }
+        }
+        if self
+            .next_after
+            .as_ref()
+            .is_some_and(|cursor| self.agents.last().map(|agent| &agent.agent_ref) != Some(cursor))
+        {
+            return Err(ValidationError(
+                "Agent page continuation differs from its final item",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalKind {
+    User,
+    Group,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentAccessEntry {
+    pub principal_ref: PrincipalRef,
+    pub kind: PrincipalKind,
+    pub permissions: AgentPermissions,
+    pub grant_revision: DecimalU64,
+}
+
+/// Current authorized ACL projection; internal authority generations stay private.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentAccessView {
+    pub agent_ref: AgentRef,
+    pub owner_ref: PrincipalRef,
+    pub entries: Vec<AgentAccessEntry>,
+    pub revision: DecimalU64,
+    pub acl_revision: DecimalU64,
+    pub permissions: AgentPermissions,
+}
+impl AgentAccessView {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        positive(self.revision)?;
+        positive(self.acl_revision)?;
+        self.permissions.validate()?;
+        if self.entries.len() > MAX_AGENT_ACCESS
+            || self.owner_ref.domain_ref() != self.agent_ref.domain_ref()
+        {
+            return Err(ValidationError("invalid Agent ACL bound or owner scope"));
+        }
+        for (index, entry) in self.entries.iter().enumerate() {
+            entry.permissions.validate()?;
+            positive(entry.grant_revision)?;
+            if entry.principal_ref.domain_ref() != self.agent_ref.domain_ref()
+                || self.entries[..index]
+                    .iter()
+                    .any(|other| other.principal_ref == entry.principal_ref)
+            {
+                return Err(ValidationError(
+                    "invalid Agent ACL scope or duplicate principal",
+                ));
+            }
         }
         Ok(())
     }
@@ -695,6 +939,16 @@ pub enum ResultValue {
     SystemDescribe(SystemDescription),
     #[serde(rename = "agents.get")]
     AgentsGet(AgentView),
+    #[serde(rename = "agents.list")]
+    AgentsList(AgentPage),
+    #[serde(rename = "agents.edit")]
+    AgentsEdit(AgentView),
+    #[serde(rename = "agents.admission")]
+    AgentsAdmission(AgentView),
+    #[serde(rename = "agents.access.list")]
+    AgentsAccessList(AgentAccessView),
+    #[serde(rename = "agents.access.set")]
+    AgentsAccessSet(AgentView),
     #[serde(rename = "agents.send")]
     AgentsSend(InputSubmission),
     #[serde(rename = "jobs.get")]
@@ -709,6 +963,11 @@ impl ResultValue {
         match self {
             Self::SystemDescribe(_) => Method::SystemDescribe,
             Self::AgentsGet(_) => Method::AgentsGet,
+            Self::AgentsList(_) => Method::AgentsList,
+            Self::AgentsEdit(_) => Method::AgentsEdit,
+            Self::AgentsAdmission(_) => Method::AgentsAdmission,
+            Self::AgentsAccessList(_) => Method::AgentsAccessList,
+            Self::AgentsAccessSet(_) => Method::AgentsAccessSet,
             Self::AgentsSend(_) => Method::AgentsSend,
             Self::JobsGet(_) => Method::JobsGet,
             Self::JobsCancel(_) => Method::JobsCancel,
@@ -718,7 +977,12 @@ impl ResultValue {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::SystemDescribe(value) => value.validate(),
-            Self::AgentsGet(value) => value.validate(),
+            Self::AgentsGet(value)
+            | Self::AgentsEdit(value)
+            | Self::AgentsAdmission(value)
+            | Self::AgentsAccessSet(value) => value.validate(),
+            Self::AgentsList(value) => value.validate(),
+            Self::AgentsAccessList(value) => value.validate(),
             Self::AgentsSend(value) => value.validate(),
             Self::JobsGet(value) => value.validate(),
             Self::JobsCancel(value) => value.validate(),
@@ -779,6 +1043,52 @@ impl Response {
                 {
                     return Err(ValidationError(
                         "control Agent result differs from requested target",
+                    ));
+                }
+                (Call::AgentsList(request), ResultValue::AgentsList(value)) => {
+                    let expected_cursor = if value.agents.len() == request.limit as usize {
+                        value.agents.last().map(|agent| &agent.agent_ref)
+                    } else {
+                        None
+                    };
+                    if value.project_ref != request.project_ref
+                        || value.agents.len() > request.limit as usize
+                        || value.next_after.as_ref() != expected_cursor
+                        || request.after.as_ref().is_some_and(|after| {
+                            value.agents.iter().any(|agent| &agent.agent_ref == after)
+                        })
+                    {
+                        return Err(ValidationError(
+                            "control Agent page differs from requested scope",
+                        ));
+                    }
+                }
+                (Call::AgentsEdit(request), ResultValue::AgentsEdit(value))
+                    if value.agent_ref != request.agent_ref =>
+                {
+                    return Err(ValidationError(
+                        "control Agent edit result differs from requested target",
+                    ));
+                }
+                (Call::AgentsAdmission(request), ResultValue::AgentsAdmission(value))
+                    if value.agent_ref != request.agent_ref =>
+                {
+                    return Err(ValidationError(
+                        "control Agent admission result differs from requested target",
+                    ));
+                }
+                (Call::AgentsAccessList(request), ResultValue::AgentsAccessList(value))
+                    if value.agent_ref != request.agent_ref =>
+                {
+                    return Err(ValidationError(
+                        "control Agent access result differs from requested target",
+                    ));
+                }
+                (Call::AgentsAccessSet(request), ResultValue::AgentsAccessSet(value))
+                    if value.agent_ref != request.agent_ref =>
+                {
+                    return Err(ValidationError(
+                        "control Agent access result differs from requested target",
                     ));
                 }
                 (Call::JobsGet(request), ResultValue::JobsGet(value))
@@ -1086,6 +1396,158 @@ mod tests {
         for malformed in [
             br#"{"v":2,"id":"job","method":"jobs.get","params":{"execution_ref":"/d:local/i:alice/p:repo/a:root/t:1","caller":"owner"}}"#.as_slice(),
             br#"{"v":2,"id":"job","method":"jobs.get","params":{"execution_ref":"/d:local/i:alice/p:repo/a:root/j:1"}}"#.as_slice(),
+        ] {
+            assert!(decode_request(malformed).is_err());
+        }
+
+        let state_target = AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap();
+        let state_view = AgentView {
+            agent_ref: state_target.clone(),
+            title: "Edited".into(),
+            revision: DecimalU64::new(u64::MAX),
+            lifecycle: AgentLifecycle::Open,
+            admission: AgentAdmission::Held,
+            active_turn: None,
+            permissions: AgentPermissions {
+                view: true,
+                manage: true,
+                ..Default::default()
+            },
+        };
+        for call in [
+            Call::AgentsEdit(EditAgentRequest {
+                agent_ref: state_target.clone(),
+                expected_revision: DecimalU64::new(u64::MAX - 1),
+                title: "Edited".into(),
+            }),
+            Call::AgentsAdmission(SetAgentAdmissionRequest {
+                agent_ref: state_target.clone(),
+                expected_revision: DecimalU64::new(u64::MAX - 1),
+                state: AgentAdmission::Held,
+            }),
+            Call::AgentsAccessSet(SetAgentAccessRequest {
+                agent_ref: state_target.clone(),
+                expected_revision: DecimalU64::new(u64::MAX - 1),
+                principal_ref: PrincipalRef::new("/d:local/i:bob").unwrap(),
+                permissions: None,
+            }),
+        ] {
+            assert!(call.method().is_mutating());
+            assert!(!call.method().requires_operation_key());
+            let request =
+                Request::new(RequestId::new("state").unwrap(), call.clone(), None).unwrap();
+            assert_eq!(
+                decode_request(&serde_json::to_vec(&request).unwrap()).unwrap(),
+                request
+            );
+            assert!(Request::new(
+                request.id.clone(),
+                call,
+                Some(OperationKey::new("forbidden").unwrap())
+            )
+            .is_err());
+            let result = match request.method() {
+                Method::AgentsEdit => ResultValue::AgentsEdit(state_view.clone()),
+                Method::AgentsAdmission => ResultValue::AgentsAdmission(state_view.clone()),
+                Method::AgentsAccessSet => ResultValue::AgentsAccessSet(state_view.clone()),
+                _ => unreachable!(),
+            };
+            let response = Response::success(request.id.clone(), result);
+            decode_response(&serde_json::to_vec(&response).unwrap())
+                .unwrap()
+                .validate_for(&request)
+                .unwrap();
+            let mut wrong = response;
+            match &mut wrong.outcome {
+                Outcome::Result(
+                    ResultValue::AgentsEdit(view)
+                    | ResultValue::AgentsAdmission(view)
+                    | ResultValue::AgentsAccessSet(view),
+                ) => view.agent_ref = AgentRef::new("/d:local/i:alice/p:repo/a:other").unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(wrong.validate_for(&request).is_err());
+        }
+
+        let project = ProjectRef::new("/d:local/i:alice/p:repo").unwrap();
+        let page_request = Request::new(
+            RequestId::new("page").unwrap(),
+            Call::AgentsList(ListAgentsRequest {
+                project_ref: project.clone(),
+                after: None,
+                limit: 1,
+            }),
+            None,
+        )
+        .unwrap();
+        let page = AgentPage {
+            project_ref: project.clone(),
+            agents: vec![state_view.clone()],
+            next_after: Some(state_target.clone()),
+        };
+        let page_response = Response::success(
+            page_request.id.clone(),
+            ResultValue::AgentsList(page.clone()),
+        );
+        decode_response(&serde_json::to_vec(&page_response).unwrap())
+            .unwrap()
+            .validate_for(&page_request)
+            .unwrap();
+        let mut invalid_page = page;
+        invalid_page.next_after = None;
+        assert!(Response::success(
+            page_request.id.clone(),
+            ResultValue::AgentsList(invalid_page)
+        )
+        .validate_for(&page_request)
+        .is_err());
+        assert!(Call::AgentsList(ListAgentsRequest {
+            project_ref: project,
+            after: Some(AgentRef::new("/d:local/i:alice/p:other/a:root").unwrap()),
+            limit: 256,
+        })
+        .validate()
+        .is_err());
+        assert!(ProjectRef::new("/d:local/i:alice/p:repo/a:root").is_err());
+        assert!(PrincipalRef::new("/d:local/i:bad name").is_err());
+
+        let access_request = Request::new(
+            RequestId::new("access").unwrap(),
+            Call::AgentsAccessList(ListAgentAccessRequest {
+                agent_ref: state_target.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        let access = AgentAccessView {
+            agent_ref: state_target,
+            owner_ref: PrincipalRef::new("/d:local/i:alice").unwrap(),
+            entries: vec![AgentAccessEntry {
+                principal_ref: PrincipalRef::new("/d:local/i:bob").unwrap(),
+                kind: PrincipalKind::User,
+                permissions: AgentPermissions {
+                    view: true,
+                    ..Default::default()
+                },
+                grant_revision: DecimalU64::new(u64::MAX),
+            }],
+            revision: DecimalU64::new(u64::MAX),
+            acl_revision: DecimalU64::new(u64::MAX),
+            permissions: state_view.permissions,
+        };
+        let access_response = Response::success(
+            access_request.id.clone(),
+            ResultValue::AgentsAccessList(access),
+        );
+        decode_response(&serde_json::to_vec(&access_response).unwrap())
+            .unwrap()
+            .validate_for(&access_request)
+            .unwrap();
+        for malformed in [
+            br#"{"v":2,"id":"state","method":"agents.edit","params":{"agent_ref":"/d:local/i:alice/p:repo/a:root","title":"Edited"}}"#.as_slice(),
+            br#"{"v":2,"id":"state","method":"agents.admission","params":{"agent_ref":"/d:local/i:alice/p:repo/a:root","expected_revision":"0","state":"held"}}"#.as_slice(),
+            br#"{"v":2,"id":"state","method":"agents.access.set","params":{"agent_ref":"/d:local/i:alice/p:repo/a:root","expected_revision":"1","principal_ref":"/d:local/i:bob"}}"#.as_slice(),
+            br#"{"v":2,"id":"state","method":"agents.list","params":{"project_ref":"/d:local/i:alice/p:repo","limit":257}}"#.as_slice(),
         ] {
             assert!(decode_request(malformed).is_err());
         }

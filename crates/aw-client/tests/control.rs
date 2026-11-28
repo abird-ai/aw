@@ -80,12 +80,13 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
                 view: true,
                 submit: true,
                 control: true,
+                manage: true,
                 ..Default::default()
             },
         };
         write_json(
             reader.get_mut(),
-            &Response::success(get.id, ResultValue::AgentsGet(view)),
+            &Response::success(get.id, ResultValue::AgentsGet(view.clone())),
         )
         .await;
 
@@ -245,6 +246,88 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
             .await;
         }
 
+        let list = next_request(&mut reader).await;
+        assert!(matches!(&list.call, Call::AgentsList(request)
+            if request.project_ref.as_str() == origin().project_ref() && request.limit == 1));
+        assert!(list.operation_key.is_none());
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                list.id,
+                ResultValue::AgentsList(AgentPage {
+                    project_ref: ProjectRef::new(origin().project_ref()).unwrap(),
+                    agents: vec![view.clone()],
+                    next_after: Some(origin()),
+                }),
+            ),
+        )
+        .await;
+
+        let edit = next_request(&mut reader).await;
+        assert!(matches!(&edit.call, Call::AgentsEdit(request)
+            if request.title == "Edited" && request.expected_revision.get() == LARGE));
+        assert!(edit.operation_key.is_none());
+        let mut state = view;
+        state.title = "Edited".into();
+        state.revision = DecimalU64::new(LARGE + 1);
+        write_json(
+            reader.get_mut(),
+            &Response::success(edit.id, ResultValue::AgentsEdit(state.clone())),
+        )
+        .await;
+
+        let admission = next_request(&mut reader).await;
+        assert!(matches!(&admission.call, Call::AgentsAdmission(request)
+            if request.state == AgentAdmission::Held && request.expected_revision.get() == LARGE + 1));
+        assert!(admission.operation_key.is_none());
+        state.admission = AgentAdmission::Held;
+        state.revision = DecimalU64::new(LARGE + 2);
+        write_json(
+            reader.get_mut(),
+            &Response::success(admission.id, ResultValue::AgentsAdmission(state.clone())),
+        )
+        .await;
+
+        let access = next_request(&mut reader).await;
+        assert!(
+            matches!(&access.call, Call::AgentsAccessList(request) if request.agent_ref == origin())
+        );
+        assert!(access.operation_key.is_none());
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                access.id,
+                ResultValue::AgentsAccessList(AgentAccessView {
+                    agent_ref: origin(),
+                    owner_ref: PrincipalRef::new("/d:personal/i:alice").unwrap(),
+                    entries: vec![AgentAccessEntry {
+                        principal_ref: PrincipalRef::new("/d:personal/i:bob").unwrap(),
+                        kind: PrincipalKind::User,
+                        permissions: AgentPermissions {
+                            view: true,
+                            ..Default::default()
+                        },
+                        grant_revision: DecimalU64::new(LARGE),
+                    }],
+                    revision: state.revision,
+                    acl_revision: DecimalU64::new(LARGE),
+                    permissions: state.permissions,
+                }),
+            ),
+        )
+        .await;
+
+        let revoke = next_request(&mut reader).await;
+        assert!(matches!(&revoke.call, Call::AgentsAccessSet(request)
+            if request.permissions.is_none() && request.expected_revision.get() == LARGE + 2));
+        assert!(revoke.operation_key.is_none());
+        state.revision = DecimalU64::new(LARGE + 3);
+        write_json(
+            reader.get_mut(),
+            &Response::success(revoke.id, ResultValue::AgentsAccessSet(state)),
+        )
+        .await;
+
         let describe = next_request(&mut reader).await;
         write_json(
             reader.get_mut(),
@@ -331,6 +414,48 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         .unwrap()
         .observation
         .is_none());
+    let page = client
+        .list(ListAgentsRequest {
+            project_ref: ProjectRef::new(origin().project_ref()).unwrap(),
+            after: None,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.agents.len(), 1);
+    assert_eq!(page.next_after, Some(origin()));
+    let edited = client
+        .edit(EditAgentRequest {
+            agent_ref: origin(),
+            expected_revision: DecimalU64::new(LARGE),
+            title: "Edited".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(edited.title, "Edited");
+    assert_eq!(edited.revision.get(), LARGE + 1);
+    let held = client
+        .admission(SetAgentAdmissionRequest {
+            agent_ref: origin(),
+            expected_revision: edited.revision,
+            state: AgentAdmission::Held,
+        })
+        .await
+        .unwrap();
+    assert_eq!(held.admission, AgentAdmission::Held);
+    let access = client.access_list(&origin()).await.unwrap();
+    assert_eq!(access.revision.get(), LARGE + 2);
+    assert_eq!(access.entries[0].kind, PrincipalKind::User);
+    let revoked = client
+        .access_set(SetAgentAccessRequest {
+            agent_ref: origin(),
+            expected_revision: access.revision,
+            principal_ref: access.entries[0].principal_ref.clone(),
+            permissions: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(revoked.revision.get(), LARGE + 3);
     assert!(matches!(client.describe().await, Err(Error::Protocol(_))));
     assert!(!client.is_connected());
     peer.await.unwrap();

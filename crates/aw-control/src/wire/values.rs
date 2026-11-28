@@ -1,4 +1,4 @@
-use crate::execution_ref::{ExecutionRef, ExecutionSegment};
+use crate::execution_ref::{ExecutionRef, ExecutionSegment, Handle};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{fmt, str::FromStr};
 
@@ -101,6 +101,56 @@ fn canonical_agent(value: &str) -> Result<(), ValidationError> {
 }
 
 string_value!(AgentRef, canonical_agent);
+
+impl AgentRef {
+    /// Borrow the canonical Project scope without allocation.
+    pub fn project_ref(&self) -> &str {
+        self.0.rsplit_once("/a:").expect("validated Agent ref").0
+    }
+    pub fn domain_ref(&self) -> &str {
+        self.0.split_once("/i:").expect("validated Agent ref").0
+    }
+}
+
+fn canonical_scope(value: &str, prefixes: &[&str]) -> Result<(), ValidationError> {
+    let body = value
+        .strip_prefix('/')
+        .ok_or(ValidationError("scope ref must be fully canonical"))?;
+    let mut segments = body.split('/');
+    for prefix in prefixes {
+        let handle = segments
+            .next()
+            .and_then(|segment| segment.strip_prefix(prefix))
+            .ok_or(ValidationError("invalid canonical scope ref"))?;
+        Handle::new(handle).map_err(|_| ValidationError("invalid canonical scope handle"))?;
+    }
+    if segments.next().is_some() {
+        return Err(ValidationError("unexpected canonical scope suffix"));
+    }
+    Ok(())
+}
+
+// Canonical Project target, never an authority grant.
+string_value!(ProjectRef, |value: &str| canonical_scope(
+    value,
+    &["d:", "i:", "p:"]
+));
+// Canonical user or group principal target; kind is resolved by the owner.
+string_value!(PrincipalRef, |value: &str| canonical_scope(
+    value,
+    &["d:", "i:"]
+));
+
+impl ProjectRef {
+    pub fn domain_ref(&self) -> &str {
+        self.0.split_once("/i:").expect("validated Project ref").0
+    }
+}
+impl PrincipalRef {
+    pub fn domain_ref(&self) -> &str {
+        self.0.split_once("/i:").expect("validated principal ref").0
+    }
+}
 
 /// Exact canonical Turn target; no relative reference or Job suffix is accepted.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

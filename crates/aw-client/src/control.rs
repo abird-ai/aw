@@ -8,7 +8,9 @@
 //! One call may be in flight. Cancelling a call, a timeout, malformed output, or
 //! transport loss closes both pipes without retrying. A lost mutation response
 //! may have been accepted: inspect original custody and explicitly reuse its
-//! operation key only against the same host-bound origin. Use
+//! operation key only against the same host-bound origin. CAS-only state writes
+//! have no keyed receipt: inspect current state and choose a fresh revision
+//! deliberately before another edit. The SDK never retries either kind. Use
 //! [`StdioClient::attach_to`] to check that origin when attaching again. The
 //! embedding application must still authenticate the same host and stable
 //! principal; matching an Agent reference alone does not prove Store identity
@@ -16,10 +18,12 @@
 
 use crate::{Error, Result};
 use aw_control::{
-    AgentRef, AgentView, Call, CancelReceipt, CancelTurnRequest, DescribeRequest, GetAgentRequest,
-    GetJobRequest, GetOperationRequest, InputSubmission, JobLookup, OperationKey, OperationLookup,
-    Outcome, Request, RequestId, Response, ResultValue, SendTextRequest, SystemDescription,
-    TurnRef, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    AgentAccessView, AgentPage, AgentRef, AgentView, Call, CancelReceipt, CancelTurnRequest,
+    DescribeRequest, EditAgentRequest, GetAgentRequest, GetJobRequest, GetOperationRequest,
+    InputSubmission, JobLookup, ListAgentAccessRequest, ListAgentsRequest, OperationKey,
+    OperationLookup, Outcome, Request, RequestId, Response, ResultValue, SendTextRequest,
+    SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnRef, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -130,6 +134,56 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             .await?
         {
             ResultValue::AgentsGet(agent) => Ok(agent),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Enumerate a bounded Project page through the original visibility rules.
+    pub async fn list(&mut self, request: ListAgentsRequest) -> Result<AgentPage> {
+        match self.call(Call::AgentsList(request), None).await? {
+            ResultValue::AgentsList(page) => Ok(page),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Change a title at an exact revision. This has no keyed replay receipt.
+    /// A lost reply requires inspecting current state before a deliberate new CAS.
+    pub async fn edit(&mut self, request: EditAgentRequest) -> Result<AgentView> {
+        match self.call(Call::AgentsEdit(request), None).await? {
+            ResultValue::AgentsEdit(agent) => Ok(agent),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Change admission at an exact revision; this does not cancel an active Turn.
+    /// The returned value is current state, not an immutable mutation receipt.
+    pub async fn admission(&mut self, request: SetAgentAdmissionRequest) -> Result<AgentView> {
+        match self.call(Call::AgentsAdmission(request), None).await? {
+            ResultValue::AgentsAdmission(agent) => Ok(agent),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Read the current ACL; the original owner requires Manage authority.
+    pub async fn access_list(&mut self, agent_ref: &AgentRef) -> Result<AgentAccessView> {
+        match self
+            .call(
+                Call::AgentsAccessList(ListAgentAccessRequest {
+                    agent_ref: agent_ref.clone(),
+                }),
+                None,
+            )
+            .await?
+        {
+            ResultValue::AgentsAccessList(access) => Ok(access),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Set or revoke a grant at an exact revision, without a keyed replay receipt.
+    pub async fn access_set(&mut self, request: SetAgentAccessRequest) -> Result<AgentView> {
+        match self.call(Call::AgentsAccessSet(request), None).await? {
+            ResultValue::AgentsAccessSet(agent) => Ok(agent),
             _ => self.unexpected_result(),
         }
     }

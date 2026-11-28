@@ -7,9 +7,11 @@ use aw_agent_core::{
     Agent, AgentEvent, AgentOptions, CancellationToken, Error, Message, PrincipalId, Result, Turn,
 };
 use aw_control::{
-    AgentRef, Call, CancelTurnRequest, ControlState, DescribeRequest, EffectState, ErrorCode,
-    GetAgentRequest, GetJobRequest, GetOperationRequest, OperationKey, OperationView, Outcome,
-    Request, RequestId, Response, ResultValue, SendTextRequest, TurnAttachment, TurnRef,
+    AgentAdmission, AgentPermissions, AgentRef, Call, CancelTurnRequest, ControlState,
+    DescribeRequest, EditAgentRequest, EffectState, ErrorCode, GetAgentRequest, GetJobRequest,
+    GetOperationRequest, ListAgentAccessRequest, ListAgentsRequest, OperationKey, OperationView,
+    Outcome, PrincipalKind, PrincipalRef, ProjectRef, Request, RequestId, Response, ResultValue,
+    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, TurnAttachment, TurnRef,
     TurnStatus,
 };
 use aw_host::{CallContext, Control, Service};
@@ -125,6 +127,15 @@ fn serve(driver: &mut Driver, requests: &[Request]) -> Vec<Response> {
         .collect()
 }
 
+fn exchange(driver: &mut Driver, id: &str, call: Call) -> Response {
+    let request = request(id, call, None);
+    let mut replies = serve(driver, std::slice::from_ref(&request));
+    assert_eq!(replies.len(), 1);
+    let response = replies.pop().unwrap();
+    response.validate_for(&request).unwrap();
+    response
+}
+
 fn result(response: &Response) -> &ResultValue {
     match &response.outcome {
         Outcome::Result(value) => value,
@@ -142,19 +153,16 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     aw_platform::ensure_private_dir(&temp.0).unwrap();
     let store = SessionStore::open(&temp.0).unwrap();
     let caller = PrincipalId::new("local").unwrap();
+    let stored_binding = SessionBinding {
+        working_directory: temp.0.clone(),
+        tool_root: temp.0.clone(),
+        system_prompt: "system".into(),
+        profile_hint: "fixture".into(),
+        model_hint: "model".into(),
+        destination_fingerprint: "0".repeat(64),
+    };
     let (session, branch) = store
-        .create(
-            &caller,
-            "typed control",
-            SessionBinding {
-                working_directory: temp.0.clone(),
-                tool_root: temp.0.clone(),
-                system_prompt: "system".into(),
-                profile_hint: "fixture".into(),
-                model_hint: "model".into(),
-                destination_fingerprint: "0".repeat(64),
-            },
-        )
+        .create(&caller, "typed control", stored_binding.clone())
         .unwrap();
     let binding = store
         .agent_binding(&caller, &session.id, &branch.id)
@@ -361,6 +369,274 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         native_running.provider_dispatch_unknown
     );
     assert!(running_observation.result.is_none());
+    assert!(owner.controls().unwrap().is_empty());
+
+    // State changes operate on the same Agent while its original provider is
+    // blocked. They must neither retarget nor cancel that admitted Turn.
+    let peer = store
+        .agent_create(
+            &caller,
+            &aw_store::AgentCreateContext {
+                current_project_ref: project.clone(),
+                current_agent_ref: Some(canonical.clone()),
+                binding: stored_binding.clone(),
+                auto_sandbox_ref: native.sandbox_ref.clone(),
+                request_id: None,
+                execution_site: "local".into(),
+            },
+            aw_store::AgentCreateRequest {
+                title: Some("listed peer".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let project_ref = ProjectRef::new(project.clone()).unwrap();
+    let page = exchange(
+        &mut driver,
+        "list-first",
+        Call::AgentsList(ListAgentsRequest {
+            project_ref: project_ref.clone(),
+            after: None,
+            limit: 1,
+        }),
+    );
+    let ResultValue::AgentsList(page) = result(&page) else {
+        panic!()
+    };
+    assert_eq!(page.project_ref, project_ref);
+    assert_eq!(page.agents.len(), 1);
+    let cursor = page.next_after.clone().unwrap();
+    assert_eq!(cursor, page.agents[0].agent_ref);
+    let remaining = exchange(
+        &mut driver,
+        "list-rest",
+        Call::AgentsList(ListAgentsRequest {
+            project_ref: project_ref.clone(),
+            after: Some(cursor),
+            limit: 8,
+        }),
+    );
+    let ResultValue::AgentsList(remaining) = result(&remaining) else {
+        panic!()
+    };
+    assert!(remaining.next_after.is_none());
+    let mut listed = page
+        .agents
+        .iter()
+        .chain(&remaining.agents)
+        .map(|value| value.agent_ref.as_str())
+        .collect::<Vec<_>>();
+    listed.sort_unstable();
+    let mut expected = vec![canonical.as_str(), peer.canonical_ref.as_str()];
+    expected.sort_unstable();
+    assert_eq!(listed, expected);
+
+    let before_edit = service.agents().get(&context, &canonical).unwrap();
+    let edit_request = EditAgentRequest {
+        agent_ref: agent_ref.clone(),
+        expected_revision: before_edit.rev.into(),
+        title: "live programmable title".into(),
+    };
+    let edited = exchange(&mut driver, "edit", Call::AgentsEdit(edit_request.clone()));
+    let ResultValue::AgentsEdit(edited) = result(&edited) else {
+        panic!()
+    };
+    assert_eq!(edited.title, edit_request.title);
+    assert_eq!(edited.active_turn.unwrap().get(), 1);
+    let stale = exchange(&mut driver, "edit-stale", Call::AgentsEdit(edit_request));
+    let Outcome::Error(stale) = stale.outcome else {
+        panic!()
+    };
+    assert_eq!(stale.code, ErrorCode::Conflict);
+    assert_eq!(stale.effect_state, EffectState::Unknown);
+    assert_eq!(
+        service.agents().get(&context, &canonical).unwrap().rev,
+        edited.revision.get()
+    );
+
+    let held = exchange(
+        &mut driver,
+        "hold",
+        Call::AgentsAdmission(SetAgentAdmissionRequest {
+            agent_ref: agent_ref.clone(),
+            expected_revision: edited.revision,
+            state: AgentAdmission::Held,
+        }),
+    );
+    let ResultValue::AgentsAdmission(held) = result(&held) else {
+        panic!()
+    };
+    assert_eq!(held.admission, AgentAdmission::Held);
+    assert_eq!(held.active_turn.unwrap().get(), 1);
+    let opened = exchange(
+        &mut driver,
+        "open",
+        Call::AgentsAdmission(SetAgentAdmissionRequest {
+            agent_ref: agent_ref.clone(),
+            expected_revision: held.revision,
+            state: AgentAdmission::Open,
+        }),
+    );
+    let ResultValue::AgentsAdmission(opened) = result(&opened) else {
+        panic!()
+    };
+    assert_eq!(opened.admission, AgentAdmission::Open);
+    assert_eq!(opened.active_turn.unwrap().get(), 1);
+
+    // A real guest has its own visible origin. Grant and revoke access through
+    // the same control surface, then check retained target and origin bindings.
+    let guest = PrincipalId::new("internal:fixture:control-guest").unwrap();
+    let (guest_session, guest_branch) = store
+        .create(&guest, "guest origin", stored_binding)
+        .unwrap();
+    let guest_binding = store
+        .agent_binding(&guest, &guest_session.id, &guest_branch.id)
+        .unwrap();
+    let guest_project = format!(
+        "/d:{}/i:{}/p:{}",
+        guest_binding.domain_handle, guest_binding.identity_handle, guest_binding.project_handle
+    );
+    let guest_ref = format!("{guest_project}/a:{}", guest_binding.agent_handle);
+    let guest_agent_ref = AgentRef::new(guest_ref.clone()).unwrap();
+    let group = store
+        .create_principal_group(
+            &caller,
+            None,
+            "control state readers",
+            std::slice::from_ref(&guest),
+        )
+        .unwrap();
+    let principal_ref = PrincipalRef::new(group.reference.clone()).unwrap();
+    let granted = exchange(
+        &mut driver,
+        "grant",
+        Call::AgentsAccessSet(SetAgentAccessRequest {
+            agent_ref: agent_ref.clone(),
+            expected_revision: opened.revision,
+            principal_ref: principal_ref.clone(),
+            permissions: Some(AgentPermissions {
+                view: true,
+                contribute: false,
+                submit: false,
+                control: false,
+                derive: false,
+                share: false,
+                manage: true,
+            }),
+        }),
+    );
+    let ResultValue::AgentsAccessSet(granted) = result(&granted) else {
+        panic!()
+    };
+    let access = exchange(
+        &mut driver,
+        "access",
+        Call::AgentsAccessList(ListAgentAccessRequest {
+            agent_ref: agent_ref.clone(),
+        }),
+    );
+    let ResultValue::AgentsAccessList(access) = result(&access) else {
+        panic!()
+    };
+    assert_eq!(access.agent_ref, agent_ref);
+    assert_eq!(access.revision, granted.revision);
+    assert!(access.permissions.manage);
+    let grant = access
+        .entries
+        .iter()
+        .find(|entry| entry.principal_ref == principal_ref)
+        .unwrap();
+    assert_eq!(grant.kind, PrincipalKind::Group);
+    assert!(grant.permissions.view && grant.permissions.manage);
+
+    let mut guest_driver = Driver(Arc::new(
+        Control::new(
+            service.clone(),
+            guest.clone(),
+            guest_ref.clone(),
+            guest_project,
+            router.clone(),
+        )
+        .unwrap(),
+    ));
+    let mut retained_origin_driver = Driver(Arc::new(
+        Control::new(
+            service.clone(),
+            guest.clone(),
+            canonical.clone(),
+            project.clone(),
+            router.clone(),
+        )
+        .unwrap(),
+    ));
+    let visible = exchange(
+        &mut guest_driver,
+        "guest-visible",
+        Call::AgentsAccessList(ListAgentAccessRequest {
+            agent_ref: agent_ref.clone(),
+        }),
+    );
+    assert!(matches!(result(&visible), ResultValue::AgentsAccessList(_)));
+    let revoked = exchange(
+        &mut driver,
+        "revoke",
+        Call::AgentsAccessSet(SetAgentAccessRequest {
+            agent_ref: agent_ref.clone(),
+            expected_revision: granted.revision,
+            principal_ref,
+            permissions: None,
+        }),
+    );
+    let ResultValue::AgentsAccessSet(revoked) = result(&revoked) else {
+        panic!()
+    };
+    let denied_target = exchange(
+        &mut guest_driver,
+        "denied-target",
+        Call::AgentsEdit(EditAgentRequest {
+            agent_ref: agent_ref.clone(),
+            expected_revision: revoked.revision,
+            title: "must not be written".into(),
+        }),
+    );
+    let Outcome::Error(denied_target) = denied_target.outcome else {
+        panic!()
+    };
+    assert_eq!(denied_target.code, ErrorCode::PermissionDenied);
+    assert_eq!(denied_target.effect_state, EffectState::Unknown);
+    let guest_before = store.agent_get(&guest, &guest_ref).unwrap();
+    let denied_origin = exchange(
+        &mut retained_origin_driver,
+        "denied-origin",
+        Call::AgentsEdit(EditAgentRequest {
+            agent_ref: guest_agent_ref,
+            expected_revision: guest_before.rev.into(),
+            title: "must not cross revoked origin".into(),
+        }),
+    );
+    let Outcome::Error(denied_origin) = denied_origin.outcome else {
+        panic!()
+    };
+    assert_eq!(denied_origin.code, ErrorCode::PermissionDenied);
+    assert_eq!(denied_origin.effect_state, EffectState::Unknown);
+    assert_eq!(
+        store.agent_get(&guest, &guest_ref).unwrap().rev,
+        guest_before.rev
+    );
+    let current = service.agents().get(&context, &canonical).unwrap();
+    assert_eq!(current.rev, revoked.revision.get());
+    assert_eq!(current.title, "live programmable title");
+    assert_eq!(current.active_turn, Some(1));
+    assert_eq!(
+        service
+            .jobs()
+            .get(&context, turn_ref.as_str())
+            .unwrap()
+            .unwrap()
+            .status,
+        aw_store::TurnStatus::Running
+    );
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
     assert!(owner.controls().unwrap().is_empty());
 
     let second = [
