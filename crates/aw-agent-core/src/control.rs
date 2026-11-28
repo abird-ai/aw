@@ -29,6 +29,14 @@ pub enum AgentGatePoint {
     BeforeToolBatch,
 }
 pub trait AgentStepGate: Send + Sync {
+    /// Prove child/depth ceilings through the original live Actor Envelope.
+    /// Custom gates must opt in; a successful ordinary checkpoint is not proof.
+    fn validate_harness_budget(&self, _limits: aw_agent_kernel::envelope::Budget) -> Result<()> {
+        Err(Error::Denied(
+            "Actor gate does not support frozen harness limits",
+        ))
+    }
+
     /// Share this *live* host-owned gate with the in-flight ToolContext.
     /// Custom gates must explicitly opt in; no cached allow list or grant.
     /// A gated tool dispatch fails closed if it cannot clone its gate.
@@ -766,6 +774,24 @@ impl crate::hooks::HookContinuationPort for AgentSessionController {
     }
 }
 impl AgentStepGate for AgentSessionController {
+    fn validate_harness_budget(&self, limits: aw_agent_kernel::envelope::Budget) -> Result<()> {
+        if !limits.valid() {
+            return Err(Error::Denied("invalid frozen harness limits"));
+        }
+        self.verify_writer_fence()?;
+        self.with_runtime(|runtime| {
+            let budget = runtime
+                .envelope(&self.principal, self.actor, self.writer_epoch)?
+                .budget();
+            if budget.max_children > limits.max_children || budget.max_depth > limits.max_depth {
+                return Err(Error::Denied(
+                    "Actor Envelope exceeds frozen harness child/depth ceilings",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     fn shared_gate(&self) -> Result<Arc<dyn AgentStepGate>> {
         Ok(Arc::new(self.clone()))
     }
@@ -1012,6 +1038,26 @@ mod tests {
     fn shared_step_gate_rechecks_exact_live_actor_envelope() {
         let (controller, _) = runtime_with_scope(false);
         let gate = AgentStepGate::shared_gate(&controller).unwrap();
+        let limits = Budget {
+            max_model_rounds: 1,
+            max_tool_calls: 0,
+            max_children: 2,
+            max_depth: 2,
+            max_output_bytes: 128,
+        };
+        assert!(gate.validate_harness_budget(limits).is_ok());
+        assert!(gate
+            .validate_harness_budget(Budget {
+                max_children: 1,
+                ..limits
+            })
+            .is_err());
+        assert!(gate
+            .validate_harness_budget(Budget {
+                max_depth: 1,
+                ..limits
+            })
+            .is_err());
         let source = crate::ToolSource::trusted_host();
         assert!(gate
             .allow_tool("count", &source, &crate::ToolEffect::Read)

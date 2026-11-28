@@ -1113,6 +1113,10 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             serde_json::from_value(response.structured_content.unwrap()).unwrap();
         for (name, params) in [
             (
+                "aw_harnesses_binding",
+                serde_json::json!({"agent_ref": agent_ref}),
+            ),
+            (
                 "aw_harnesses_get",
                 serde_json::json!({"revision": candidate_receipt.revision}),
             ),
@@ -1138,6 +1142,12 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             assert_eq!(response.is_error, Some(false), "{response:?}");
             let value = response.structured_content.unwrap();
             match name {
+                "aw_harnesses_binding" => {
+                    let binding: aw_control::HarnessBindingLookup =
+                        serde_json::from_value(value).unwrap();
+                    assert_eq!(binding.agent_ref, agent_ref);
+                    assert!(binding.binding.is_none());
+                }
                 "aw_harnesses_get" => {
                     let revision: aw_control::HarnessRevision =
                         serde_json::from_value(value).unwrap();
@@ -1613,6 +1623,9 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .await
             .unwrap();
         assert_eq!(stored_candidate, candidate_view);
+        let binding = client.harnesses_binding(&agent_ref).await.unwrap();
+        assert_eq!(binding.agent_ref, agent_ref);
+        assert!(binding.binding.is_none());
         let replayed_candidate = client
             .harnesses_prepare(
                 OperationKey::new("harness-candidate").unwrap(),

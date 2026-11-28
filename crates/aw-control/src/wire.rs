@@ -3,7 +3,8 @@ mod candidates;
 pub mod harness;
 pub use candidates::{
     DiffHarnessRequest, DiffHarnessResult, ForkHarnessRequest, ForkHarnessResult,
-    GetHarnessRequest, HarnessPrepareReceipt, HarnessRevision, PrepareHarnessRequest,
+    GetHarnessBindingRequest, GetHarnessRequest, HarnessBinding, HarnessBindingLookup,
+    HarnessPrepareReceipt, HarnessRevision, PrepareHarnessRequest,
 };
 mod inputs;
 mod observation;
@@ -98,10 +99,12 @@ pub enum Method {
     HarnessesFork,
     #[serde(rename = "harnesses.diff")]
     HarnessesDiff,
+    #[serde(rename = "harnesses.binding")]
+    HarnessesBinding,
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::SystemDescribe,
         Self::AgentsGet,
         Self::AgentsList,
@@ -127,6 +130,7 @@ impl Method {
         Self::HarnessesGet,
         Self::HarnessesFork,
         Self::HarnessesDiff,
+        Self::HarnessesBinding,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -156,6 +160,7 @@ impl Method {
             Self::HarnessesGet => "harnesses.get",
             Self::HarnessesFork => "harnesses.fork",
             Self::HarnessesDiff => "harnesses.diff",
+            Self::HarnessesBinding => "harnesses.binding",
         }
     }
     pub const fn is_mutating(self) -> bool {
@@ -479,6 +484,7 @@ pub enum Call {
     HarnessesGet(GetHarnessRequest),
     HarnessesFork(ForkHarnessRequest),
     HarnessesDiff(DiffHarnessRequest),
+    HarnessesBinding(GetHarnessBindingRequest),
 }
 impl Call {
     /// Decode the original typed parameters without normalizing duplicate fields.
@@ -515,6 +521,7 @@ impl Call {
             Method::HarnessesGet => Self::HarnessesGet(serde_json::from_str(params)?),
             Method::HarnessesFork => Self::HarnessesFork(serde_json::from_str(params)?),
             Method::HarnessesDiff => Self::HarnessesDiff(serde_json::from_str(params)?),
+            Method::HarnessesBinding => Self::HarnessesBinding(serde_json::from_str(params)?),
         })
     }
 
@@ -545,6 +552,7 @@ impl Call {
             Self::HarnessesGet(_) => Method::HarnessesGet,
             Self::HarnessesFork(_) => Method::HarnessesFork,
             Self::HarnessesDiff(_) => Method::HarnessesDiff,
+            Self::HarnessesBinding(_) => Method::HarnessesBinding,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -673,6 +681,7 @@ impl Serialize for Request {
             Call::HarnessesGet(params) => output.serialize_field("params", params)?,
             Call::HarnessesFork(params) => output.serialize_field("params", params)?,
             Call::HarnessesDiff(params) => output.serialize_field("params", params)?,
+            Call::HarnessesBinding(params) => output.serialize_field("params", params)?,
         }
         output.end()
     }
@@ -769,6 +778,7 @@ impl Capabilities {
                 Method::HarnessesGet,
                 Method::HarnessesFork,
                 Method::HarnessesDiff,
+                Method::HarnessesBinding,
             ]
             .into_iter()
             .map(|method| method.as_str().to_owned())
@@ -1379,6 +1389,8 @@ pub enum ResultValue {
     HarnessesFork(Box<ForkHarnessResult>),
     #[serde(rename = "harnesses.diff")]
     HarnessesDiff(DiffHarnessResult),
+    #[serde(rename = "harnesses.binding")]
+    HarnessesBinding(HarnessBindingLookup),
 }
 impl ResultValue {
     pub fn method(&self) -> Method {
@@ -1408,6 +1420,7 @@ impl ResultValue {
             Self::HarnessesGet(_) => Method::HarnessesGet,
             Self::HarnessesFork(_) => Method::HarnessesFork,
             Self::HarnessesDiff(_) => Method::HarnessesDiff,
+            Self::HarnessesBinding(_) => Method::HarnessesBinding,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -1447,6 +1460,7 @@ impl ResultValue {
             Self::HarnessesGet(value) => value.validate(),
             Self::HarnessesFork(value) => value.validate(),
             Self::HarnessesDiff(value) => value.validate(),
+            Self::HarnessesBinding(value) => value.validate(),
         }
     }
 }
@@ -1491,6 +1505,13 @@ impl Response {
                 ));
             }
             match (&request.call, result) {
+                (Call::HarnessesBinding(request), ResultValue::HarnessesBinding(value))
+                    if value.agent_ref != request.agent_ref =>
+                {
+                    return Err(ValidationError(
+                        "harness binding differs from requested Agent",
+                    ));
+                }
                 (Call::HarnessesPrepare(request), ResultValue::HarnessesPrepare(value)) => {
                     value.validate_for(request)?;
                 }

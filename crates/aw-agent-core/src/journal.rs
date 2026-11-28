@@ -330,6 +330,32 @@ pub fn validate_revision(
 /// records. Dropped futures/panics leave started records for explicit recovery;
 /// replaying journal data must NEVER invoke providers or tools.
 pub trait TurnJournal: Send + Sync {
+    /// Recheck exact harness custody before context or Prompt hooks run.
+    /// Legacy journals support only an explicitly unbound Agent.
+    fn validate_harness<'a>(
+        &'a self,
+        _identity: &'a InvocationIdentity,
+        harness: Option<&'a crate::HarnessExecutionPin>,
+    ) -> JournalFuture<'a, ()> {
+        Box::pin(async move {
+            if harness.is_some() {
+                Err(Error::Denied("journal does not support harness admission"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Commit the exact selection with the original Turn admission. There is no
+    /// fallback to legacy begin when the journal cannot retain this evidence.
+    fn begin_with_harness<'a>(
+        &'a self,
+        _start: TurnStart,
+        _harness: crate::HarnessExecutionPin,
+    ) -> JournalFuture<'a, ()> {
+        Box::pin(async { Err(Error::Denied("journal does not support harness admission")) })
+    }
+
     /// Current access/dependency gate before any host hook sees restored context.
     fn validate_context(&self) -> JournalFuture<'_, ()> {
         Box::pin(async { Ok(()) })

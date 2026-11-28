@@ -21,13 +21,13 @@ use aw_control::{
     AddInputsRequest, AgentAccessView, AgentPage, AgentRef, AgentView, Call, CancelReceipt,
     CancelTurnRequest, CloseAgentRequest, CreateAgentRequest, DeleteInputsRequest, DescribeRequest,
     DiffHarnessRequest, DiffHarnessResult, EditAgentRequest, EditInputRequest, ForkHarnessRequest,
-    ForkHarnessResult, GetAgentRequest, GetHarnessRequest, GetJobRequest, GetOperationRequest,
-    HarnessPrepareReceipt, HarnessRevision, HarnessRevisionRef, InputMutationReceipt,
-    InputPlanView, InputSubmission, InputText, JobLookup, ListAgentAccessRequest,
-    ListAgentsRequest, ListInputsRequest, ObservationOutcome, OperationKey, OperationLookup,
-    OperationView, Outcome, PrepareHarnessRequest, ReadInputRequest, ReadObservationRequest,
-    Request, RequestId, Response, ResultValue, SendInputsRequest, SendTextRequest,
-    SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnRef,
+    ForkHarnessResult, GetAgentRequest, GetHarnessBindingRequest, GetHarnessRequest, GetJobRequest,
+    GetOperationRequest, HarnessBindingLookup, HarnessPrepareReceipt, HarnessRevision,
+    HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission, InputText, JobLookup,
+    ListAgentAccessRequest, ListAgentsRequest, ListInputsRequest, ObservationOutcome, OperationKey,
+    OperationLookup, OperationView, Outcome, PrepareHarnessRequest, ReadInputRequest,
+    ReadObservationRequest, Request, RequestId, Response, ResultValue, SendInputsRequest,
+    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnRef,
     WatchObservationRequest, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
@@ -379,6 +379,26 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     ) -> Result<DiffHarnessResult> {
         match self.call(Call::HarnessesDiff(request), None).await? {
             ResultValue::HarnessesDiff(diff) => Ok(diff),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Read the Agent's exact selected harness binding, if one exists.
+    /// This selection is independent of any already active Turn.
+    pub async fn harnesses_binding(
+        &mut self,
+        agent_ref: &AgentRef,
+    ) -> Result<HarnessBindingLookup> {
+        match self
+            .call(
+                Call::HarnessesBinding(GetHarnessBindingRequest {
+                    agent_ref: agent_ref.clone(),
+                }),
+                None,
+            )
+            .await?
+        {
+            ResultValue::HarnessesBinding(binding) => Ok(binding),
             _ => self.unexpected_result(),
         }
     }

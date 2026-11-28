@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-three baseline methods plus optional creation and close; in-memory hosts omit the four durable candidate methods.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation and close; in-memory hosts omit the five durable harness methods. Initial frozen native adoption and exact Turn provenance are implemented; live activation remains a target.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -25,9 +25,9 @@ foundation. HP-4 onward expand independent component implementations over it.
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
-AW control v2 has twenty-three baseline methods on a persistent host, plus trusted
-optional creation and close. In-memory hosts omit prepare/get/fork/diff for durable
-harness candidates. The remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
+AW control v2 has twenty-four baseline methods on a persistent host, plus trusted
+optional creation and close. In-memory hosts omit prepare/get/fork/diff/binding
+for durable harnesses. The remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
 retain their actual validation and replay behavior.
 
 ### Implemented native subset
@@ -196,6 +196,7 @@ for Budget validation, and SHA-256 for canonical metadata identity. `aw-host/ser
 | `harnesses.get` | Exact opaque `revision` | Authorized immutable normalized definition, digest and original scope |
 | `harnesses.fork` | Exact `revision`, optional `proposed_name` | Correlated revision and editable definition; no persistent draft |
 | `harnesses.diff` | Exact `before` and `after` revisions | Correlated endpoints and bounded semantic difference |
+| `harnesses.binding` | Canonical `agent_ref` | Echoed Agent and explicitly nullable exact binding; no resolution or readiness assertion |
 | `jobs.get` | Exact canonical `execution_ref` | Echoed exact Turn plus an explicit observation or null; independent run, attachment, provider and retained-result facts |
 | `jobs.cancel` | Exact canonical `execution_ref`, optional decimal `expected_revision` | Original Control request ID, exact Turn and Control state |
 | `operations.get` | Original `operation_key` inside params | Echoed key plus an explicitly present original operation or null |
@@ -1179,8 +1180,8 @@ Available through `aw_control::wire::harness` (also re-exported by
 `aw_control` and `aw_client::contracts`) and the opt-in `aw-host/harness`
 feature. This provides local metadata preparation and native custody. The four
 durable candidate methods below now expose server-issued revision refs through
-Control, the attached SDK and MCP. Binding selection and live activation remain
-unimplemented and are not advertised.
+Control, the attached SDK and MCP. Initial frozen native adoption and binding reads are implemented below. Live
+activation remains unimplemented and is not advertised.
 
 | Public value | Meaning |
 |---|---|
@@ -1260,7 +1261,7 @@ Persistent Store schema 63 retains immutable candidates. The borrowed native
 `Service::harnesses()` facet exposes `prepare(context, key, definition)`,
 `get(context, revision)`, `fork(context, revision, proposed_name)` and
 `diff(context, before, after)`. Shared control, attached Rust and MCP delegate
-to that same Store path. In-memory hosts omit all four methods from discovery
+to that same Store path. In-memory hosts omit those four methods and the binding read from discovery
 and return Unsupported if called directly through Control.
 
 `HarnessPrepareReceipt { request_id, revision, digest, scope_agent_ref }` is the
@@ -1308,6 +1309,64 @@ prefix and shared schemas. Near-ceiling definitions may exceed MCP's existing
 128 KiB result budget after envelope overhead; the adapter returns LimitExceeded
 rather than truncating. The original control/SDK path retains its larger frame
 budget for complete inspection.
+
+### Implemented initial native adoption and Turn identity
+
+With `aw-host` features `harness,service`, the trusted embedding calls:
+
+```rust
+let binding = service.harnesses().bind_native(
+    &context, &agent_ref, revision.as_str(), &prepared, &mut agent,
+)?;
+```
+
+`prepared: PreparedHarness<T>` retains the concrete frozen native components.
+The host attests that those exact descriptors and handles describe this Agent's
+already-installed context, loop, route and toolset. Portable matching alone does
+not prove code identity. This initial adapter keeps those roots unchanged,
+applies ordered instruction contributions as the actual system projection, and
+sets the original model-round, tool-call and output ceilings. Settings are
+refused until an explicit implementation consumes them. The original Agent
+system/output bounds still apply.
+
+The facade checks the stable caller, structural Agent and original journal
+scope, then compares the durable definition/digest with native preparation.
+`Agent::prepare_frozen_harness` validates an installation while borrowing the
+same Agent exclusively. Dropping this guard changes nothing. After Store
+publication, `install()` applies the validated fields without another fallible
+step. Exact native custody stays alive with the Agent; invocation remains on the
+existing owners. No old policy snapshot can restore grants.
+
+Store schema 64 adds an initial binding to `agent_state_current`, with binding
+revision 1, plus immutable `run_harness` associations to existing runs. Initial
+adoption requires current Manage, Project/candidate authority, workspace writer,
+an open lifecycle, structural quiescence and no prior admitted Turn on that
+branch. An already selected different revision conflicts. A new native Agent
+may restore the exact same binding after restart; that idempotent readback does
+not advance the Agent revision. This native initializer has no operation key;
+future live activation retains its separate keyed expected-binding CAS contract.
+
+The frozen Agent retains its exact provider selection and refuses route/model
+or registration replacement. Current revocation remains authoritative. Hosted
+child/depth ceilings are checked against the original Actor Envelope. Ungated
+direct execution requires zero child/depth and no registered Control/Unknown
+tool effects; unsupported combinations refuse before execution.
+
+Before context projection or Prompt hooks, the original journal rechecks the
+actual invocation actor and exact binding. Final `begin_with_harness` rechecks
+inside the original admission transaction and records the association with the
+run. A bound Store with an unprepared Agent refuses; it never executes legacy
+handles under a new label. Same-context retries must retain their first admitted
+harness. Historical unbound runs remain absent. The unchanged `TurnStart` format
+keeps JSONL compatibility; journals without the new port refuse exact admission.
+
+Native `Service::harnesses().binding(context, agent_ref)` returns an optional
+binding; `for_turn(context, exact_turn_ref)` reads the original authorized
+association. Shared `harnesses.binding`, attached `harnesses_binding(&AgentRef)`
+and MCP `aw_harnesses_binding` return
+`{ agent_ref, binding: null | { agent_ref, revision, digest, binding_revision } }`.
+The field is required even when null. Binding revisions are positive decimal
+strings on the wire. These reads assert durable selection, not live readiness.
 
 ### Resolved preparation and activation — target
 
@@ -1516,7 +1575,7 @@ and current expected_binding. It changes future selection only.
 | harnesses.fork — implemented | revision; optional proposed_name | ForkHarnessResult with revision and editable definition; authorized read, no persistent draft owner |
 | harnesses.prepare — implemented metadata | definition; operation_key in envelope | HarnessPrepareReceipt; sole candidate-creation mutation. Native resolved Preparation and generic receipt projection above remain a target |
 | harnesses.diff — implemented | before, after exact revision refs | DiffHarnessResult with endpoints and bounded semantic field/settings/component difference; read |
-| harnesses.binding | agent_ref | Desired HarnessBinding plus authorized active-execution/readiness projection; read |
+| harnesses.binding — implemented selection | agent_ref | HarnessBindingLookup with exact selection or explicit null; active-execution/readiness projection remains a target |
 | harnesses.activate | agent_ref, revision, expected_binding, boundary; optional preparation_ref, evidence_ref; operation_key | OperationReceipt<ActivationResult> with new binding and readiness; same-owner expected-binding CAS |
 
 The target harnesses.list uses the ordinary bounded selector/page contract. There is no

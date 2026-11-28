@@ -275,6 +275,7 @@ where
                     | Call::HarnessesGet(_)
                     | Call::HarnessesFork(_)
                     | Call::HarnessesDiff(_)
+                    | Call::HarnessesBinding(_)
             )
         {
             return Err(control_error(
@@ -297,6 +298,7 @@ where
                                 | "harnesses.get"
                                 | "harnesses.fork"
                                 | "harnesses.diff"
+                                | "harnesses.binding"
                         )
                     });
                 }
@@ -551,6 +553,19 @@ where
                         revision: params.revision.clone(),
                         definition,
                     }))
+                })
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::HarnessesBinding(params) => self
+                .service
+                .harnesses()
+                .binding(&context, params.agent_ref.as_str())
+                .and_then(|binding| {
+                    Ok(ResultValue::HarnessesBinding(
+                        aw_control::HarnessBindingLookup {
+                            agent_ref: params.agent_ref.clone(),
+                            binding: binding.map(harness_binding).transpose()?,
+                        },
+                    ))
                 })
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::HarnessesDiff(params) => self
@@ -894,6 +909,21 @@ fn input_mutation_receipt(
             .map(input_id)
             .collect::<Result<Vec<_>>>()?,
     })
+}
+
+fn harness_binding(binding: aw_store::HarnessBinding) -> Result<aw_control::HarnessBinding> {
+    let binding = aw_control::HarnessBinding {
+        agent_ref: AgentRef::new(binding.agent_ref)
+            .map_err(|_| Error::Storage("invalid stored harness Agent"))?,
+        revision: aw_control::HarnessRevisionRef::new(binding.revision)
+            .map_err(|_| Error::Storage("invalid stored harness revision"))?,
+        digest: binding.digest,
+        binding_revision: DecimalU64::new(binding.binding_revision),
+    };
+    binding
+        .validate()
+        .map_err(|_| Error::Storage("invalid stored harness binding"))?;
+    Ok(binding)
 }
 
 fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control::OperationView> {

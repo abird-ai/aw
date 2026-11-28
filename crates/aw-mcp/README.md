@@ -27,8 +27,9 @@ and replay do not resume retained Pending work.
 
 The current authoring profile exposes Agent control, observation and durable
 harness candidate authoring. Candidates can be prepared, inspected, forked and
-compared while the host runs. Executable binding and live activation, remote
-HTTP serving, Tasks, resources and prompts remain future additions.
+compared while the host runs. Hosts can explicitly adopt a frozen native candidate and expose its binding.
+Live replacement/activation, remote HTTP serving, Tasks, resources and prompts
+remain future additions.
 
 ## Embed the server
 
@@ -75,7 +76,7 @@ driver requests stop but does not join it.
 
 Discovery selects the supported methods from the shared typed catalog. Creation
 and close appear only when the host supplies the corresponding trusted capability.
-The four harness candidate tools require a persistent Store.
+The five harness tools require a persistent Store.
 
 | MCP tool | AW method | Write identity |
 |---|---|---|
@@ -99,6 +100,7 @@ The four harness candidate tools require a persistent Store.
 | `aw_harnesses_get` | `harnesses.get` | Read immutable candidate |
 | `aw_harnesses_fork` | `harnesses.fork` | Read editable definition value |
 | `aw_harnesses_diff` | `harnesses.diff` | Read semantic difference |
+| `aw_harnesses_binding` | `harnesses.binding` | Read exact Agent selection or explicit null |
 | `aw_jobs_get` | `jobs.get` | Read |
 | `aw_jobs_cancel` | `jobs.cancel` | Required operation key |
 | `aw_operations_get` | `operations.get` | Lookup by original operation key |
@@ -180,8 +182,17 @@ without running code or requiring payload decryption.
 Definitions are bounded at 128 KiB. The same MCP result budget includes response
 overhead, so a near-ceiling get/fork may return LimitExceeded; use the original
 control/attached SDK path for complete inspection. Results are never truncated.
-Reopening the Store restores candidates without selecting a binding or starting
-execution.
+Reopening restores durable metadata without starting execution. If a host has
+explicitly adopted a candidate, its exact native preparation must be restored
+before further Turns.
+
+`aw_harnesses_binding` accepts `agent_ref` and returns that Agent plus a required
+`binding` field: null for unbound Agents, otherwise the exact Agent, candidate
+revision, digest and positive decimal-string binding revision. Current candidate
+privacy and Agent access apply. This is a selection read; it neither activates
+code nor asserts executable readiness. Initial adoption currently belongs to the
+trusted native host through `Service::harnesses().bind_native`; live activation
+is not advertised over MCP.
 
 ## Close through the original lifecycle owner
 

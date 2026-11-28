@@ -314,6 +314,7 @@ impl AgentBuilder {
             journal: None,
             execution_binding: None,
             execution_scope: None,
+            frozen_harness: None,
             persistence_fault: false,
             last_portable_trace: Vec::new(),
             hook_observer_failures: AtomicU64::new(0),
@@ -348,6 +349,7 @@ pub struct Agent {
     journal: Option<Arc<dyn TurnJournal>>,
     execution_binding: Option<AgentExecutionBinding>,
     execution_scope: Option<crate::ExecutionOwnershipScope>,
+    frozen_harness: Option<crate::harness::FrozenHarness>,
     persistence_fault: bool,
     // Ephemeral, data-free transition evidence from the common portable
     // kernel. Never persisted as authority, and no credentials are included.
@@ -425,6 +427,110 @@ impl Agent {
         self.execution_scope.as_ref()
     }
 
+    pub fn harness_execution_pin(&self) -> Option<&crate::HarnessExecutionPin> {
+        self.frozen_harness.as_ref().map(|harness| &harness.pin)
+    }
+
+    /// Prepare initial adoption of the existing native tools, hooks and route.
+    /// No registry, grant, history or durable binding changes during preparation.
+    ///
+    /// Instructions and model/tool/output ceilings are installed together.
+    /// Hosted execution also requires the original Envelope to enforce the
+    /// requested child/depth ceilings. Direct execution supports zero children
+    /// and depth, with no registered Control or Unknown tool effects.
+    pub fn prepare_frozen_harness<T: Send + Sync + 'static>(
+        &mut self,
+        pin: crate::HarnessExecutionPin,
+        system_prompt: String,
+        limits: aw_agent_kernel::envelope::Budget,
+        custody: T,
+    ) -> Result<crate::FrozenHarnessInstallation<'_>> {
+        self.require_unfrozen_harness()?;
+        pin.validate()?;
+        if self.journal.is_none() {
+            return Err(Error::Denied(
+                "frozen candidate adoption requires its original Turn journal",
+            ));
+        }
+        if self.needs_reconciliation() {
+            return Err(Error::Denied(
+                "Agent needs factual inspection before harness adoption",
+            ));
+        }
+        if !limits.valid() || limits.max_output_bytes > crate::limits::MAX_OUTPUT_BYTES {
+            return Err(Error::Config("unsupported frozen harness limits".into()));
+        }
+        Conversation::validate_system(&system_prompt)?;
+        self.options.validate()?;
+        self.tool_policy.validate()?;
+        let selection = self.default_pool.select(
+            &self.default_actor,
+            &self.default_account.id,
+            &self.options.model,
+        )?;
+        Ok(crate::FrozenHarnessInstallation {
+            agent: self,
+            harness: crate::harness::FrozenHarness {
+                pin,
+                selection,
+                limits,
+                _custody: Arc::new(custody),
+            },
+            system_prompt,
+        })
+    }
+
+    pub(crate) fn install_frozen_harness(
+        &mut self,
+        harness: crate::harness::FrozenHarness,
+        system_prompt: String,
+    ) {
+        self.options.system_prompt = system_prompt.clone();
+        self.conversation.install_system(system_prompt);
+        self.options.max_output_bytes = harness.limits.max_output_bytes;
+        self.tool_policy.max_model_rounds = harness.limits.max_model_rounds;
+        self.tool_policy.max_tool_calls = harness.limits.max_tool_calls;
+        self.frozen_harness = Some(harness);
+    }
+
+    fn require_unfrozen_harness(&self) -> Result<()> {
+        if self.frozen_harness.is_some() {
+            Err(Error::Conflict(
+                "frozen harness composition cannot be changed in place",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn validate_frozen_execution(
+        &self,
+        selected: &ProviderSelection,
+        gate: Option<&dyn crate::control::AgentStepGate>,
+    ) -> Result<()> {
+        let Some(harness) = &self.frozen_harness else {
+            return Ok(());
+        };
+        harness.validate_selection(selected)?;
+        if let Some(gate) = gate {
+            gate.validate_harness_budget(harness.limits)
+        } else if harness.limits.max_children != 0
+            || harness.limits.max_depth != 0
+            || self.tools.tools.keys().any(|name| {
+                matches!(
+                    self.tools.effect_of(name),
+                    Some(ToolEffect::Control | ToolEffect::Unknown) | None
+                )
+            })
+        {
+            Err(Error::Denied(
+                "frozen harness child/depth limits require the original Actor Envelope",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Allocate a fresh Agent execution identity while preserving only the
     /// embedding host's provider/tool configuration. Conversation, journal,
     /// Session binding, causal execution scope, reconciliation state and
@@ -452,6 +558,7 @@ impl Agent {
             journal: None,
             execution_binding: None,
             execution_scope: None,
+            frozen_harness: None,
             persistence_fault: false,
             last_portable_trace: Vec::new(),
             hook_observer_failures: AtomicU64::new(0),
@@ -502,6 +609,7 @@ impl Agent {
     /// uncertain HTTP error, BeforeDispatch explicitly attests no vendor
     /// bytes were emitted. The same exact account/model is revalidated.
     pub fn set_pre_dispatch_retries(&mut self, retries: u8) -> Result<()> {
+        self.require_unfrozen_harness()?;
         self.options.retry = RetryPolicy::new(retries)?;
         Ok(())
     }
@@ -509,6 +617,7 @@ impl Agent {
     /// permission is created by this setting. Every registered runtime first
     /// validates the complete snapshot; publication happens only if all accept.
     pub fn set_tool_parallelism(&mut self, next: crate::ToolParallelism) -> Result<()> {
+        self.require_unfrozen_harness()?;
         let next = next.validate()?;
         for lifecycle in &self.tool_policy_lifecycles {
             lifecycle.validate_parallelism(next)?;
@@ -555,6 +664,7 @@ impl Agent {
         account: AccountDescriptor,
         provider: Arc<dyn Provider>,
     ) -> Result<()> {
+        self.require_unfrozen_harness()?;
         self.default_pool.register(account, provider)
     }
     pub fn provider_accounts(&self) -> ProviderAccounts {
@@ -602,6 +712,7 @@ impl Agent {
     /// Attach a trusted-host selected hook to the existing Agent. The same
     /// ordered, bounded hook gates apply to CLI full and JSONL minimal.
     pub fn register_host_extension(&mut self, extension: Arc<dyn Extension>) -> Result<()> {
+        self.require_unfrozen_harness()?;
         let mut next = self.extensions.clone();
         next.push(extension);
         crate::extension::validate_extensions(&next)?;
@@ -613,6 +724,7 @@ impl Agent {
     /// Agent's already-authenticated default actor. This never changes provider
     /// accounts, filesystem roots, or another actor's grants.
     pub fn register_host_tool(&mut self, tool: Arc<dyn Tool>) -> Result<()> {
+        self.require_unfrozen_harness()?;
         // Register once and grant the exact validated cached name; do not
         // re-read a potentially stateful third-party Tool::spec implementation.
         let name = self
@@ -639,6 +751,7 @@ impl Agent {
         tool: Arc<dyn Tool>,
         source: crate::tool::ToolSource,
     ) -> Result<()> {
+        self.require_unfrozen_harness()?;
         if source.kind == aw_agent_kernel::capability::SourceKind::Host {
             return Err(Error::Denied(
                 "external registrations cannot impersonate a Host tool source",
@@ -994,6 +1107,11 @@ impl Agent {
         let next_scope = journal
             .as_ref()
             .map_or(Ok(None), |journal| journal.invocation_scope())?;
+        if self.frozen_harness.is_some() && (journal.is_none() || previous_scope != next_scope) {
+            return Err(Error::Conflict(
+                "history replacement cannot retarget a frozen harness",
+            ));
+        }
         if let Some(binding) = &self.execution_binding {
             if next_scope.as_ref().is_none_or(|scope| {
                 scope.session_id != binding.session_id || scope.branch_id != binding.branch_id
@@ -1054,6 +1172,7 @@ impl Agent {
         }
     }
     pub fn set_model(&mut self, model: impl Into<String>) -> Result<()> {
+        self.require_unfrozen_harness()?;
         let mut options = self.options.clone();
         options.model = model.into();
         options.validate()?;
@@ -1287,7 +1406,13 @@ impl Agent {
         C: Future<Output = ()> + Send,
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
-        let mut active_selection = selected.clone();
+        self.validate_frozen_execution(selected, step_gate)?;
+        // Frozen execution uses the original registry reader, even if a caller
+        // supplies matching metadata from a different ProviderAccounts instance.
+        let mut active_selection = self
+            .frozen_harness
+            .as_ref()
+            .map_or_else(|| selected.clone(), |harness| harness.selection.clone());
         let mut identity = active_selection.identity().clone();
         let mut selection_reader = active_selection.reader()?;
         let mut sink_reader = active_selection.reader()?;
@@ -1295,6 +1420,15 @@ impl Agent {
         let deadline = Instant::now() + self.options.request_timeout;
         tokio::pin!(cancel);
         let id = self.conversation.next_turn_id();
+        let harness_pin = self.harness_execution_pin().cloned();
+        if let Some(journal) = &self.journal {
+            controlled(
+                journal.validate_harness(&identity, harness_pin.as_ref()),
+                cancel.as_mut(),
+                deadline,
+            )
+            .await?;
+        }
         macro_rules! hook_context {
             () => {
                 HookContext {
@@ -1351,14 +1485,16 @@ impl Agent {
             Ok(())
         };
         if let Some(journal) = &self.journal {
-            if let Err(e) = journal
-                .begin(TurnStart {
-                    turn_id: id,
-                    prompt: prompt.clone(),
-                    identity: identity.clone(),
-                })
-                .await
-            {
+            let start = TurnStart {
+                turn_id: id,
+                prompt: prompt.clone(),
+                identity: identity.clone(),
+            };
+            let admission = match harness_pin {
+                Some(pin) => journal.begin_with_harness(start, pin),
+                None => journal.begin(start),
+            };
+            if let Err(e) = admission.await {
                 self.persistence_fault = matches!(e, Error::Storage(_));
                 return Err(e);
             }
@@ -1460,6 +1596,7 @@ impl Agent {
                             evidence.validate()?;
                             match evidence.identity.as_ref() {
                                 Some(expected) if expected != &identity => {
+                                    self.require_unfrozen_harness()?;
                                     let next = self.default_pool.select(
                                         &expected.actor,
                                         &expected.account_id,

@@ -154,6 +154,15 @@ pub(crate) fn receipt_for_candidate_in(
     Ok(result)
 }
 
+pub(crate) fn candidate_digest_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    scope: &Scope,
+    revision: &str,
+) -> Result<String> {
+    Ok(candidate_in(connection, caller, scope, revision)?.digest)
+}
+
 fn read_definition(store: &SessionStore, candidate: &Candidate) -> Result<HarnessDefinition> {
     if candidate.bytes == 0
         || candidate.bytes > MAX_HARNESS_DEFINITION_BYTES
@@ -499,7 +508,10 @@ mod tests {
         {
             let connection = store.connection().unwrap();
             connection.execute_batch(
-                "DROP TABLE harness_candidates;
+                "DROP TABLE run_harness;
+                 ALTER TABLE agent_state_current DROP COLUMN harness_binding_rev;
+                 ALTER TABLE agent_state_current DROP COLUMN desired_harness_revision;
+                 DROP TABLE harness_candidates;
                  UPDATE store_meta SET value='62' WHERE key='schema_epoch';
                  UPDATE schema_meta SET schema_epoch=62,activation_epoch=62,migration_phase='ready' WHERE singleton=1;
                  UPDATE migration_lease SET holder_client_id=NULL,current_epoch=62,target_epoch=NULL,lease_expires_at=NULL WHERE singleton=1;
@@ -515,7 +527,7 @@ mod tests {
                 connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u64>(0))
                     .unwrap(),
-                63
+                crate::LATEST_SCHEMA_VERSION as u64
             );
             assert_eq!(
                 connection

@@ -52,6 +52,7 @@ mod event_source;
 mod event_subscription;
 mod extension_secret;
 mod harness;
+mod harness_binding;
 mod history_owner;
 mod host_operation;
 mod identity_continuity;
@@ -178,6 +179,7 @@ pub use event_subscription::{
 };
 pub use extension_secret::{SecretSettingScope, SecretSettingState, SecretSettingView};
 use fs2::FileExt;
+pub use harness_binding::HarnessBinding;
 pub use history_owner::{AgentHistoryForkAccess, TurnFactProvenance};
 pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
@@ -370,7 +372,8 @@ const HELD_SOURCE_BOUNDARY_SCHEMA: &str =
     include_str!("../migrations/061_held_source_boundary.sql");
 const CONTEXT_DISCLOSURE_SCHEMA: &str = include_str!("../migrations/062_context_disclosure.sql");
 const HARNESS_CANDIDATE_SCHEMA: &str = include_str!("../migrations/063_harness_candidates.sql");
-const LATEST_SCHEMA_VERSION: i64 = 63;
+const HARNESS_BINDING_SCHEMA: &str = include_str!("../migrations/064_harness_bindings.sql");
+const LATEST_SCHEMA_VERSION: i64 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -3227,6 +3230,10 @@ fn initialize(c: &mut Connection) -> Result<()> {
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     if current == 62 {
         migrate_source_schema(c, 63, "harness-candidates", HARNESS_CANDIDATE_SCHEMA)?;
+    }
+    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
+    if current == 63 {
+        migrate_source_schema(c, 64, "harness-bindings", HARNESS_BINDING_SCHEMA)?;
     }
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     if current >= 38 {

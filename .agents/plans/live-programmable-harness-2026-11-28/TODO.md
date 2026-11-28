@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Binding selection and live activation remain pending.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented; live replacement and activation remain pending.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -99,13 +99,20 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Resolve exact frozen native descriptors with concrete retained handles, no execution or fallback, and unavailable metadata inspection.
 - [x] Qualify public native custody, canonical format, schema bounds, SDK/MCP compatibility and dependency cuts; results below.
 
-## Uncommitted
-
-### Durable private harness candidates
+### `45920cc` — durable private harness candidates
 
 - [x] Persist bounded immutable normalized definitions in encrypted custody with current creator/Project/origin authority and original keyed publication receipts.
 - [x] Expose prepare/get/fork/diff through native Service, shared Control, attached Rust and MCP without code resolution or activation.
 - [x] Qualify focused Store, protocol, client, native/MCP/stdio integration and dependency cuts; results below.
+
+## Uncommitted
+
+### Initial native harness adoption and admission
+
+- [x] Bind exact durable/native composition once, apply real instructions/limits and retain original native custody.
+- [x] Capture exact identity in original Turn admission with current authority, retry identity and inert restart.
+- [x] Expose authorized binding reads through native, shared Control, attached Rust and MCP.
+- [x] Qualify focused native/Store/controller/transport behavior, strict checks and dependency cuts; results below.
 
 ### Plan and coordination
 
@@ -1090,7 +1097,9 @@ separate release ownership are unchanged.
 Baseline: signed `d08cdb3babd5182952d02811849dfef904f57bdf`.
 That commit records the normalized composition slice's exact 13 owned paths,
 with verified parent/tree/signature and unchanged working-file hashes. No push
-occurred. The durable candidate implementation below is uncommitted.
+occurred. Committed as signed `45920cc6f222e2c159754ef0cc630504871f606d`
+(28 owned paths), with verified parent/tree/signature and unchanged working-file
+hashes. No push occurred.
 
 - Added the private immutable candidate owner in Store schema 63, using the
   existing leased migration and vault custody. Definitions use at most two
@@ -1164,3 +1173,93 @@ before live expected-binding activation. Keep the remaining public facets,
 component ports, atomic root publication and current-authority activation gates
 explicit; HP-1–3 and V1–V7 remain open. Physical Sandbox and separate release
 ownership are unchanged.
+
+
+### Initial native adoption checkpoint — 2026-11-29
+
+Baseline: signed `45920cc6f222e2c159754ef0cc630504871f606d`.
+That commit records the durable candidate slice's exact 28 owned paths, with
+verified parent/tree/signature and unchanged working-file hashes. No push
+occurred. The initial native adoption slice below is uncommitted.
+
+- `Service::harnesses().bind_native` checks exact durable/native metadata,
+  caller, Agent and journal identity. The host attests the installed native
+  roots; settings and implementation replacement are unsupported. A validated
+  guard borrows the original Agent across synchronous Store publication, then
+  installs real system instructions and model/tool/output ceilings infallibly.
+  Failure before publication leaves the Agent unchanged.
+- Core retains exact provider selection and native lifetime custody. Registration,
+  model and frozen policy replacement are refused; current grant revocation
+  remains with the same ToolBindingAuthority. No public Any/component invocation
+  trait or additional runtime was introduced.
+- Hosted child/depth caps are checked by the original Actor Envelope. Direct
+  execution requires zero child/depth and no registered Control/Unknown effects.
+  Original Agent system/output bounds remain authoritative.
+- Schema 64 adds initial binding fields to the original Agent row and immutable
+  association with original runs. Initial adoption requires current authority,
+  writer ownership, original quiescence and no prior Turn. Existing workflow,
+  routing, planner/delegation and subagent custody also blocks adoption, including
+  work admitted before the first Agent Turn. Same-binding restoration is
+  idempotent; replacement is refused.
+- Journal preflight validates actual actor/private candidate access before
+  context/Prompt hooks. Final admission rechecks the pin and records it in the
+  original transaction. Retry retains its original association. Missing native
+  custody refuses even after reopen; historical unbound runs remain unlabelled.
+- New native binding/Turn reads and shared `harnesses.binding` expose exact
+  selection or explicit absence. Attached Rust and MCP share the checked read
+  contract; persistent baseline is 24 methods, with optional creation/close.
+  Binding reads make no executable-readiness claim.
+- TurnStart/JSONL format, original Agent/Actor/Queue/controller/Run owners,
+  physical Sandbox and dependency cuts remain unchanged.
+
+Validation passed:
+
+```sh
+cargo test -p aw-store --lib --locked --offline harness -- --test-threads=1
+cargo test -p aw-agent-core --lib --locked --offline control::tests::
+cargo test -p aw-host --features harness,service --test harness_admission --locked --offline
+cargo test -p aw-control --features schema --locked --offline
+cargo test -p aw-client --test control --locked --offline
+cargo test -p aw-mcp --features server --locked --offline server::
+cargo test -p aw-cli --no-default-features --features mcp-server,client --locked --offline --test host_control -- --test-threads=1
+cargo clippy -p aw-cli -p aw-agent-core -p aw-store -p aw-host -p aw-control -p aw-client -p aw-mcp --features aw-control/schema,aw-host/harness --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-host -p aw-store --features aw-host/harness,aw-host/service --lib --locked --offline --no-deps -- -D warnings
+cargo check -p aw-control --no-default-features --locked --offline
+cargo check -p aw-host --no-default-features --locked --offline
+cargo check -p aw-agent-kernel --no-default-features --features alloc --locked --offline
+```
+
+Results: 2 Store scenarios, 24 existing controller tests, 1 real native admission
+scenario, 14 shared-contract tests, 5 attached-client tests, 3 MCP tests and
+1 real stdio/SDK/MCP integration scenario passed (50 distinct tests). Strict
+library Clippy, default/minimal builds and dependency-tree assertions passed.
+The reduced CLI integration build emitted three existing dead-code warnings in
+unmodified sessions/main/subagents paths; the full-feature strict library check
+passed.
+
+The native scenario proves actual provider-visible instructions, configured
+limits, failed replacement preserving state, unjournaled refusal, retained
+component lifetime, exact original Turn identity, and inert reopen followed by
+same-binding restoration. Store scenarios cover populated 63 → 64 migration,
+pre-Turn workflow custody, both authority gates and revocation, held admission,
+actual-actor isolation, immutable provenance, retry pins and legacy absence.
+The existing controller test additionally exercises live Envelope child/depth
+limits. Protocol/client scenarios verify required null and exact target
+correlation; real MCP/SDK reads verify legacy absence.
+
+Review caught two concrete boundaries: a bound native Agent must retain its
+journal, and pre-Turn workflow custody must prevent initial adoption. Both were
+fixed and exercised. The final Store rerun also passed after moving current
+Project authorization before an absent-Turn response and extending that same
+revocation scenario. Source and adapter review has no outstanding must-fix item.
+
+Installed toolchain: Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified here.
+All 20 changed Rust files are formatted; owned whitespace, 16 JSON examples and
+43 relative links pass. Exact 26 owned paths (4 new source/migration files);
+scoped index is clean. No Cargo dependency or lockfile changes.
+
+Next: carry explicit harness constraints through the original pipeline/controller
+and retry admissions, then add expected-binding activation and exact runtime
+installation at the original admission boundary. Live component replacement
+still requires atomic root publication and existing continuation/retirement
+guards. Remaining public facets/component ports and HP-1–3/V1–V7 exits remain open.

@@ -149,10 +149,19 @@ pub struct Conversation {
 const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 
 impl Conversation {
-    pub fn new(system: String) -> Result<Self> {
+    pub(crate) fn validate_system(system: &str) -> Result<()> {
         if system.len() > MAX_PROMPT_BYTES {
             return Err(Error::Limit("system prompt exceeds 128 KiB"));
         }
+        Ok(())
+    }
+
+    pub(crate) fn install_system(&mut self, system: String) {
+        self.system = system;
+    }
+
+    pub fn new(system: String) -> Result<Self> {
+        Self::validate_system(&system)?;
         Ok(Self {
             system,
             turns: Vec::new(),

@@ -388,7 +388,11 @@ impl SessionHandle {
         }
         Ok(())
     }
-    fn begin_sync(&self, start: TurnStart) -> Result<()> {
+    fn begin_sync(
+        &self,
+        start: TurnStart,
+        harness: Option<aw_agent_core::HarnessExecutionPin>,
+    ) -> Result<()> {
         let source =
             crate::sandbox_owner::execution::read(self.source_execution.as_ref(), &self.store)?;
         let receipt = self
@@ -448,6 +452,16 @@ impl SessionHandle {
         let b = branch_in(&tx, &self.session, &cursor.id)?;
         let writer =
             crate::workspace_writer::require_workspace_writer_for_session(&tx, &self.session)?;
+        let admitted_harness = crate::harness_binding::validate_admission_in(
+            &tx,
+            &start.identity.actor,
+            &self.session,
+            &b.id,
+            harness.as_ref(),
+        )?;
+        if let Some(operation) = retry_of.as_deref() {
+            crate::harness_binding::require_retry_in(&tx, operation, admitted_harness.as_ref())?;
+        }
         if start.identity.actor != self.actor && receipt.is_none() {
             crate::actor_admission::participant_dispatch_in(
                 &tx,
@@ -708,6 +722,9 @@ impl SessionHandle {
                 event_causal.as_ref().map(|scope| scope.parent_event_hop),
             ],
         ))?;
+        if let Some(binding) = admitted_harness.as_ref() {
+            crate::harness_binding::record_in(&tx, &run, binding)?;
+        }
         db(tx.execute("INSERT INTO llm_attempts(id,operation_id,attempt_no,run_id,dispatch_state,started_at) VALUES(?1,?2,?3,?4,'admitted',?5)",params![id("att")?,operation,attempt_no,run,now()]))?;
         db(tx.execute(
             "UPDATE llm_operations SET prompt_node=?1,state='running',settled_at=NULL WHERE id=?2",
@@ -1570,6 +1587,46 @@ impl SessionHandle {
     }
 }
 impl TurnJournal for SessionHandle {
+    fn validate_harness<'a>(
+        &'a self,
+        identity: &'a aw_agent_core::InvocationIdentity,
+        harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
+    ) -> JournalFuture<'a, ()> {
+        let this = self.clone();
+        let actor = identity.actor.clone();
+        let harness = harness.cloned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let branch = this.branch()?;
+                let mut connection = this.store.connection()?;
+                let transaction = db(connection.transaction())?;
+                crate::harness_binding::validate_admission_in(
+                    &transaction,
+                    &actor,
+                    &this.session,
+                    &branch.id,
+                    harness.as_ref(),
+                )?;
+                db(transaction.commit())
+            })
+            .await
+            .map_err(|_| Error::Storage("harness context gate worker failed"))?
+        })
+    }
+
+    fn begin_with_harness<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: aw_agent_core::HarnessExecutionPin,
+    ) -> JournalFuture<'a, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.begin_sync(start, Some(harness)))
+                .await
+                .map_err(|_| Error::Storage("journal worker failed"))?
+        })
+    }
+
     fn bind_event_input(&self, delivery_id: &str) -> Result<()> {
         SessionHandle::bind_event_input(self, delivery_id)
     }
@@ -1815,7 +1872,7 @@ impl TurnJournal for SessionHandle {
     fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
         let this = self.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.begin_sync(start))
+            tokio::task::spawn_blocking(move || this.begin_sync(start, None))
                 .await
                 .map_err(|_| Error::Storage("journal worker failed"))?
         })

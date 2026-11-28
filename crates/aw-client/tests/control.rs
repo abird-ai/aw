@@ -1038,6 +1038,35 @@ async fn harness_candidates_share_receipt_recovery_and_read_only_authoring() {
             ),
         )
         .await;
+        for bound in [false, true] {
+            let binding = next_request(&mut reader).await;
+            assert!(binding.operation_key.is_none());
+            let Call::HarnessesBinding(request) = binding.call else {
+                panic!("expected binding lookup");
+            };
+            let agent_ref = if bound {
+                AgentRef::new(OTHER).unwrap()
+            } else {
+                origin()
+            };
+            assert_eq!(request.agent_ref, agent_ref);
+            write_json(
+                reader.get_mut(),
+                &Response::success(
+                    binding.id,
+                    ResultValue::HarnessesBinding(HarnessBindingLookup {
+                        agent_ref: agent_ref.clone(),
+                        binding: bound.then(|| HarnessBinding {
+                            agent_ref,
+                            revision: peer_receipt.revision.clone(),
+                            digest: peer_receipt.digest.clone(),
+                            binding_revision: DecimalU64::new(LARGE),
+                        }),
+                    }),
+                ),
+            )
+            .await;
+        }
     });
     let (read, write) = split(client);
     let mut client = StdioClient::attach(read, write).await.unwrap();
@@ -1082,6 +1111,26 @@ async fn harness_candidates_share_receipt_recovery_and_read_only_authoring() {
         .unwrap();
     assert_eq!(diff.diff.fields, vec![HarnessField::Name]);
     assert!(diff.diff.components.is_empty());
+    assert_eq!(
+        client.harnesses_binding(&origin()).await.unwrap(),
+        HarnessBindingLookup {
+            agent_ref: origin(),
+            binding: None,
+        }
+    );
+    let target = AgentRef::new(OTHER).unwrap();
+    assert_eq!(
+        client.harnesses_binding(&target).await.unwrap(),
+        HarnessBindingLookup {
+            agent_ref: target.clone(),
+            binding: Some(HarnessBinding {
+                agent_ref: target,
+                revision: HarnessRevisionRef::new("hrev_original").unwrap(),
+                digest: definition.digest().unwrap(),
+                binding_revision: DecimalU64::new(LARGE),
+            }),
+        }
+    );
     assert!(client.is_connected());
     peer.await.unwrap();
 

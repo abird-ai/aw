@@ -659,6 +659,31 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   instead of duplicating definitions or diff semantics. Default control remains
   dependency-free; default host and host+harness remain Store-free.
 
+### Implemented initial native adoption and admission
+
+- Signed `45920cc` records durable candidates. Schema 64 now adds initial
+  Agent binding and immutable association with each original admitted run;
+  existing historical runs remain explicitly unbound.
+- Native `Harnesses::bind_native` compares exact prepared/durable metadata and
+  the Agent/caller/journal scope. A borrowed validated installation keeps the
+  original Agent exclusive while Store publishes, then applies instructions and
+  loop/output ceilings together. Settings and root replacement remain unsupported.
+- Native handles remain retained; provider selection and tool/hook registration
+  stay frozen. Current grants and revocation retain their original owners.
+  Hosted child/depth caps use the original Envelope; direct execution has an
+  explicit restricted profile.
+- The original journal checks exact binding before Prompt projection and again
+  in the original admission transaction. Retry retains its original harness;
+  missing native preparation refuses before execution, including after reopen.
+  The unchanged TurnStart keeps legacy/JSONL framing; unsupported journals refuse
+  the new exact-admission port.
+- Initial selection requires idle original owners and no prior Agent Turn.
+  Same-binding restoration is idempotent; live replacement is refused. Native,
+  SDK and MCP binding reads expose exact selection or explicit absence without
+  claiming readiness.
+- Live activation, admitted pipeline/controller harness constraints, typed
+  component replacement and atomic root publication remain foundation work.
+
 ### Entry and exit
 
 Entry: HP-1 operation context/identity contract and reusable owner access exist.
@@ -690,7 +715,7 @@ struct HarnessDefinition {
     settings: BTreeMap<String, HarnessSetting>,
     components: Vec<ComponentBinding>,
 }
-// Target durable identities/bindings; not yet implemented.
+// Durable revision refs and initial bindings are implemented; live CAS remains a target.
 struct HarnessRevisionRef(RevisionId); // opaque outside its issuing owner
 // Digest and provenance belong to authorized revision metadata, not wire ref shape.
 struct HarnessBinding {
