@@ -28,6 +28,14 @@ pub use aw_policy::{
     SourceKind,
 };
 
+#[cfg(feature = "harness")]
+pub mod harness;
+#[cfg(feature = "harness")]
+pub use harness::{
+    FrozenComponents, HarnessReadiness, HarnessResolution, HarnessResolutionSummary,
+    PreparedHarness,
+};
+
 #[cfg(feature = "service")]
 pub mod service;
 #[cfg(feature = "service")]

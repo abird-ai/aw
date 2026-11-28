@@ -9,6 +9,7 @@ description = "Thin reusable host composition: policy, Agent and original tool e
 
 [features]
 default = []
+harness = ["dep:aw-control"]
 service = ["dep:aw-store", "dep:aw-control"]
 sessions = ["dep:aw-session"]
 source-effects = ["dep:aw-store", "dep:aw-platform", "dep:tokio", "dep:serde_json"]

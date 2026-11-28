@@ -50,6 +50,22 @@ impl Method {
     }
 }
 
+// Map cardinality uses maxProperties; a string/sequence length annotation
+// cannot describe this object bound.
+pub(super) fn harness_settings_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = <std::collections::BTreeMap<String, HarnessSetting>>::json_schema(generator);
+    schema.insert("maxProperties".into(), Value::from(MAX_HARNESS_SETTINGS));
+    schema.insert("propertyNames".into(), identifier_schema(64).to_value());
+    schema
+}
+
+impl HarnessDefinition {
+    /// Bounded portable authoring shape; normalization checks graph semantics.
+    pub fn schema() -> Value {
+        input_schema::<Self>()
+    }
+}
+
 impl OperationKey {
     /// Standalone JSON Schema for the shared stable operation identity.
     pub fn schema() -> Value {

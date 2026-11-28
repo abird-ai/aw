@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition and frozen native preparation; durable candidates and live activation remain pending.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -87,13 +87,19 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Retain origin/target authorization, original close settlement and entered mutation lifetime through transport cancellation.
 - [x] Qualify original lifecycle, lost replies, shutdown drain, schemas and dependency cuts; results below.
 
-## Uncommitted
-
-### Shared staged Inputs
+### `e046cf4` — shared staged Inputs
 
 - [x] Expose bounded Input metadata/text inspection and keyed add/edit/delete/send through native, shared Control, attached Rust and MCP.
 - [x] Reuse original receipts and live publication/rollback, with scoped locators and prepared Store/caller authority.
 - [x] Qualify shared receipt recovery, bounded payloads, original uncertainty, adapters and dependency cuts; results below.
+
+## Uncommitted
+
+### Normalized composition and frozen native bindings
+
+- [x] Establish bounded shared definition/component contracts, canonical normalization, original Budget validation and semantic diff.
+- [x] Resolve exact frozen native descriptors with concrete retained handles, no execution or fallback, and unavailable metadata inspection.
+- [x] Qualify public native custody, canonical format, schema bounds, SDK/MCP compatibility and dependency cuts; results below.
 
 ### Plan and coordination
 
@@ -948,7 +954,7 @@ composition/next-admission activation. HP-1–3 and V1–V7 remain open.
 Baseline: signed `c60ab272b14cdb7d753d5cd39804c7cdb08306f4`.
 That commit records the previous close slice's exact 19 owned paths with verified
 parent/tree/signature and unchanged working-file hashes. No push occurred.
-This Input slice is uncommitted.
+Signed `e046cf42890fdf5196d2818831d22541d321880d` records the Input slice below.
 
 - Six shared operations use original Store/Input/Queue/control owners. Metadata
   avoids vault access; text reads are exact-revision UTF-8 chunks up to 16 KiB.
@@ -1005,3 +1011,68 @@ no dependency, feature or storage schema changes.
 Next: remaining public foundation contracts, normalized immutable composition
 and shared component bindings, then next-admission activation. HP-1–3 and
 V1–V7 remain open. Physical Sandbox and separate release ownership are unchanged.
+
+### Normalized composition checkpoint — 2026-11-28
+
+Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
+That commit records the previous Input slice's exact 23 owned paths, with verified
+parent/tree/signature and unchanged working-file hashes. No push occurred.
+This composition slice is uncommitted.
+
+- Shared definition/component/budget/settings contracts and schemas; one
+  normalization/graph validator reused by portable authoring and frozen native
+  descriptors. Immutable normalized values support canonical encoding and
+  semantic diff.
+- Optional Store-free `aw-host/harness` resolves exact metadata without effects,
+  hashes once and retains concrete original-owner handles without serde/Clone/
+  Any requirements. Unavailable metadata remains inspectable; inconsistent
+  same-reference dependency manifests fail.
+- The original kernel supplies Budget semantics. Default control remains
+  dependency-free; normal host+harness dependencies include neither Store nor
+  SQLite. No new external dependency, registry, scheduler or storage schema.
+
+Validation passed on the completed implementation:
+
+```sh
+cargo test -p aw-control --features schema --locked --offline
+cargo test -p aw-host --features harness --test harness --locked --offline
+cargo test -p aw-client --test control --locked --offline
+cargo test -p aw-mcp --features server --locked --offline server::
+cargo clippy -p aw-control -p aw-host -p aw-client -p aw-mcp --features aw-control/schema,aw-host/harness,aw-host/service,aw-mcp/server --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-control --features schema --all-targets --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-host --features harness --test harness --locked --offline --no-deps -- -D warnings
+cargo check -p aw-control --no-default-features --locked --offline
+cargo check -p aw-host --no-default-features --locked --offline
+cargo check -p aw-agent-kernel --no-default-features --features alloc --locked --offline
+```
+
+Results: 13 shared-contract tests, 1 external native composition scenario,
+4 attached-client tests and 3 MCP tests passed (21 distinct tests). Strict Clippy
+passed for all four affected library surfaces, schema-enabled control targets and
+the new native consumer. Dependency-light builds, kernel alloc-only checking and
+normal dependency-tree assertions passed.
+
+The two coherent composition scenarios cover deterministic normalization,
+instruction order/whitespace, exact pins, graph conflicts/cycles, semantic diff,
+duplicate settings, escaped/aggregate byte bounds, original Budget validation,
+one fixed schema-1 digest, no-execution preparation, unavailable revisions,
+descriptor mismatch, wrong-registry refusal and retained implementation
+retirement. The consumer's native state requires neither serialization nor Clone.
+
+The final schema assertion exposed a missing map-cardinality projection:
+`schemars(length)` did not generate `maxProperties`. The settings schema now
+explicitly supplies that bound and the portable key grammar. All 13 contract
+tests and the native consumer were rerun successfully; final strict Clippy passed.
+No durable candidate, receipt, first-Turn association or live activation is claimed.
+
+Installed toolchain: Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified here.
+All 6 changed Rust files are formatted; owned whitespace, 15 JSON examples and
+41 relative links pass. Exact 13 owned paths (3 new source files); scoped index
+is clean. Source review found no outstanding implementation issue in this slice.
+
+Next: persist scoped immutable candidates through the original Store and
+operation custody, expose prepare/get/fork/diff through the shared contract,
+then bind exact revisions at original admission. Retain the explicit work for
+the remaining public facets, typed component ports, atomic root publication and
+current-authority activation. HP-1–3 and V1–V7 remain open. Physical Sandbox and
+separate release ownership are unchanged.

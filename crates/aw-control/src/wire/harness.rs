@@ -1,0 +1,673 @@
+//! Bounded composition metadata. References describe exact owner bindings; they
+//! grant no authority and do not install, resolve or execute implementations.
+
+use super::{values, DecimalU64, ValidationError};
+use aw_agent_kernel::envelope::Budget;
+use serde::{de, Deserialize, Deserializer, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    io::{self, Write},
+};
+
+pub const HARNESS_DEFINITION_SCHEMA: u32 = 1;
+pub const MAX_HARNESS_COMPONENTS: usize = 64;
+pub const MAX_COMPONENT_DEPENDENCIES: usize = 32;
+pub const MAX_COMPONENT_ID_BYTES: usize = 128;
+pub const MAX_COMPONENT_REVISION_BYTES: usize = 256;
+pub const MAX_HARNESS_INSTRUCTIONS: usize = 16;
+pub const MAX_HARNESS_INSTRUCTION_BYTES: usize = 64 * 1024;
+pub const MAX_HARNESS_SETTINGS: usize = 64;
+pub const MAX_HARNESS_SETTING_BYTES: usize = 4 * 1024;
+pub const MAX_HARNESS_DEFINITION_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum ComponentRole {
+    Context,
+    Strategy,
+    Route,
+    Toolset,
+    Tool,
+    Hook,
+    Action,
+    Resource,
+    View,
+    Event,
+    EventHandler,
+    State,
+    Setting,
+    Evaluator,
+    Provider,
+    SourceDriver,
+    SandboxDriver,
+    VaultProvider,
+}
+
+/// Exact metadata identity. Revision tokens come from the owning implementation;
+/// a transient publication generation is not an implementation revision.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ComponentRef {
+    pub role: ComponentRole,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = MAX_COMPONENT_ID_BYTES)))]
+    pub owner: String,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = MAX_COMPONENT_ID_BYTES)))]
+    pub id: String,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = MAX_COMPONENT_REVISION_BYTES)))]
+    pub revision: String,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    pub contract_version: u32,
+}
+impl ComponentRef {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        values::identifier(&self.owner, MAX_COMPONENT_ID_BYTES)?;
+        values::identifier(&self.id, MAX_COMPONENT_ID_BYTES)?;
+        values::identifier(&self.revision, MAX_COMPONENT_REVISION_BYTES)?;
+        if self.contract_version == 0 {
+            return Err(ValidationError(
+                "component contract version must be positive",
+            ));
+        }
+        Ok(())
+    }
+
+    fn identity(&self) -> (ComponentRole, &str, &str) {
+        (self.role, &self.owner, &self.id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ComponentBinding {
+    pub component: ComponentRef,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(length(max = MAX_COMPONENT_DEPENDENCIES)))]
+    pub dependencies: Vec<ComponentRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HarnessLimits {
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 32)))]
+    pub max_model_rounds: u32,
+    #[cfg_attr(feature = "schema", schemars(range(max = 128)))]
+    pub max_tool_calls: u32,
+    #[cfg_attr(feature = "schema", schemars(range(max = 64)))]
+    pub max_children: u16,
+    #[cfg_attr(feature = "schema", schemars(range(max = 8)))]
+    pub max_depth: u8,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 1048576)))]
+    pub max_output_bytes: u32,
+}
+impl HarnessLimits {
+    pub fn validate(self) -> Result<(), ValidationError> {
+        Budget::try_from(self).map(|_| ())
+    }
+}
+impl TryFrom<HarnessLimits> for Budget {
+    type Error = ValidationError;
+
+    fn try_from(limits: HarnessLimits) -> Result<Self, Self::Error> {
+        let budget = Self {
+            max_model_rounds: limits.max_model_rounds,
+            max_tool_calls: limits.max_tool_calls,
+            max_children: limits.max_children,
+            max_depth: limits.max_depth,
+            max_output_bytes: usize::try_from(limits.max_output_bytes)
+                .map_err(|_| ValidationError("harness output limit is not portable"))?,
+        };
+        if !budget.valid() {
+            return Err(ValidationError(
+                "harness limits exceed the original Budget bounds",
+            ));
+        }
+        Ok(budget)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum HarnessSetting {
+    Bool(bool),
+    Text(#[cfg_attr(feature = "schema", schemars(length(max = MAX_HARNESS_SETTING_BYTES)))] String),
+    Unsigned(DecimalU64),
+}
+
+/// Authoring value. Normalization resolves no aliases and performs no effects;
+/// every component is already an exact owner-issued reference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HarnessDefinition {
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 1)))]
+    pub definition_schema: u32,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 128)))]
+    pub name: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(length(max = MAX_HARNESS_INSTRUCTIONS)))]
+    pub instructions: Vec<String>,
+    pub context: ComponentRef,
+    pub strategy: ComponentRef,
+    pub route: ComponentRef,
+    pub toolset: ComponentRef,
+    pub limits: HarnessLimits,
+    #[serde(default, deserialize_with = "deserialize_settings")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "super::schema::harness_settings_schema")
+    )]
+    pub settings: BTreeMap<String, HarnessSetting>,
+    #[cfg_attr(feature = "schema", schemars(length(max = MAX_HARNESS_COMPONENTS)))]
+    pub components: Vec<ComponentBinding>,
+}
+
+impl HarnessDefinition {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.definition_schema != HARNESS_DEFINITION_SCHEMA {
+            return Err(ValidationError("unsupported harness definition schema"));
+        }
+        text(&self.name, 128)?;
+        if self.name.trim().is_empty() {
+            return Err(ValidationError("harness name must not be empty"));
+        }
+        if self.instructions.len() > MAX_HARNESS_INSTRUCTIONS {
+            return Err(ValidationError("too many harness instructions"));
+        }
+        let mut instruction_bytes = 0usize;
+        for instruction in &self.instructions {
+            text(instruction, MAX_HARNESS_INSTRUCTION_BYTES)?;
+            instruction_bytes = instruction_bytes
+                .checked_add(instruction.len())
+                .filter(|bytes| *bytes <= MAX_HARNESS_INSTRUCTION_BYTES)
+                .ok_or(ValidationError(
+                    "harness instructions exceed their aggregate byte limit",
+                ))?;
+        }
+        self.limits.validate()?;
+        if self.settings.len() > MAX_HARNESS_SETTINGS {
+            return Err(ValidationError("too many harness settings"));
+        }
+        for (key, setting) in &self.settings {
+            values::identifier(key, 64)?;
+            if let HarnessSetting::Text(value) = setting {
+                text(value, MAX_HARNESS_SETTING_BYTES)?;
+            }
+        }
+        validate_bindings(&self.components)?;
+        for (root, role) in [
+            (&self.context, ComponentRole::Context),
+            (&self.strategy, ComponentRole::Strategy),
+            (&self.route, ComponentRole::Route),
+            (&self.toolset, ComponentRole::Toolset),
+        ] {
+            root.validate()?;
+            if root.role != role
+                || !self
+                    .components
+                    .iter()
+                    .any(|binding| &binding.component == root)
+            {
+                return Err(ValidationError(
+                    "harness root does not match an exact declared role",
+                ));
+            }
+        }
+        encoded_bound(self)
+    }
+
+    pub fn normalize(mut self) -> Result<NormalizedHarness, ValidationError> {
+        self.validate()?;
+        sort_bindings(&mut self.components);
+        Ok(NormalizedHarness(self))
+    }
+}
+
+/// Checked immutable metadata. Construct only through HarnessDefinition::normalize;
+/// serde cannot bypass validation by deserializing this wrapper.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct NormalizedHarness(HarnessDefinition);
+
+impl NormalizedHarness {
+    pub fn as_definition(&self) -> &HarnessDefinition {
+        &self.0
+    }
+
+    pub fn into_definition(self) -> HarnessDefinition {
+        self.0
+    }
+
+    /// Schema-1 canonical JSON: fixed struct fields, sorted maps and component
+    /// sets, literal instruction order and text, and no floating-point values.
+    pub fn canonical_json(&self) -> Result<Vec<u8>, ValidationError> {
+        serde_json::to_vec(&self.0)
+            .map_err(|_| ValidationError("harness canonical encoding failed"))
+    }
+
+    pub fn diff(&self, after: &Self) -> HarnessDiff {
+        let before = &self.0;
+        let after = &after.0;
+        let fields = [
+            (HarnessField::Name, before.name != after.name),
+            (
+                HarnessField::Instructions,
+                before.instructions != after.instructions,
+            ),
+            (HarnessField::Context, before.context != after.context),
+            (HarnessField::Strategy, before.strategy != after.strategy),
+            (HarnessField::Route, before.route != after.route),
+            (HarnessField::Toolset, before.toolset != after.toolset),
+            (HarnessField::Limits, before.limits != after.limits),
+        ]
+        .into_iter()
+        .filter_map(|(field, changed)| changed.then_some(field))
+        .collect();
+        let settings = before
+            .settings
+            .keys()
+            .chain(after.settings.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|key| before.settings.get(*key) != after.settings.get(*key))
+            .cloned()
+            .collect();
+        let before_components = before
+            .components
+            .iter()
+            .map(|binding| (binding.component.identity(), binding))
+            .collect::<BTreeMap<_, _>>();
+        let after_components = after
+            .components
+            .iter()
+            .map(|binding| (binding.component.identity(), binding))
+            .collect::<BTreeMap<_, _>>();
+        let components = before_components
+            .keys()
+            .chain(after_components.keys())
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|key| before_components.get(key) != after_components.get(key))
+            .map(|(role, owner, id)| ComponentChange {
+                role,
+                owner: owner.to_owned(),
+                id: id.to_owned(),
+            })
+            .collect();
+        HarnessDiff {
+            fields,
+            settings,
+            components,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum HarnessField {
+    Name,
+    Instructions,
+    Context,
+    Strategy,
+    Route,
+    Toolset,
+    Limits,
+}
+
+/// A changed logical component. Includes changes to its exact pin or dependencies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ComponentChange {
+    pub role: ComponentRole,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = MAX_COMPONENT_ID_BYTES)))]
+    pub owner: String,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = MAX_COMPONENT_ID_BYTES)))]
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HarnessDiff {
+    #[cfg_attr(feature = "schema", schemars(length(max = 7)))]
+    pub fields: Vec<HarnessField>,
+    #[cfg_attr(feature = "schema", schemars(length(max = 128)))]
+    pub settings: Vec<String>,
+    #[cfg_attr(feature = "schema", schemars(length(max = 128)))]
+    pub components: Vec<ComponentChange>,
+}
+impl HarnessDiff {
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.settings.is_empty() && self.components.is_empty()
+    }
+}
+
+/// Shared by authoring values and trusted frozen native manifests. This is
+/// structural validation only; installed-code and authority checks belong to owners.
+pub fn normalize_component_bindings(
+    mut bindings: Vec<ComponentBinding>,
+) -> Result<Vec<ComponentBinding>, ValidationError> {
+    validate_bindings(&bindings)?;
+    encoded_bound(&bindings)?;
+    sort_bindings(&mut bindings);
+    Ok(bindings)
+}
+
+fn sort_bindings(bindings: &mut [ComponentBinding]) {
+    bindings.sort_unstable_by(|left, right| left.component.cmp(&right.component));
+    for binding in bindings {
+        binding.dependencies.sort_unstable();
+    }
+}
+
+fn validate_bindings(bindings: &[ComponentBinding]) -> Result<(), ValidationError> {
+    if bindings.len() > MAX_HARNESS_COMPONENTS {
+        return Err(ValidationError("too many harness components"));
+    }
+    let mut identities = BTreeSet::new();
+    let mut exact = BTreeMap::new();
+    for (index, binding) in bindings.iter().enumerate() {
+        binding.component.validate()?;
+        if !identities.insert(binding.component.identity()) {
+            return Err(ValidationError(
+                "duplicate or conflicting logical component binding",
+            ));
+        }
+        if binding.dependencies.len() > MAX_COMPONENT_DEPENDENCIES {
+            return Err(ValidationError("too many component dependencies"));
+        }
+        let mut dependencies = BTreeSet::new();
+        for dependency in &binding.dependencies {
+            dependency.validate()?;
+            if !dependencies.insert(dependency) {
+                return Err(ValidationError("duplicate component dependency"));
+            }
+        }
+        exact.insert(&binding.component, index);
+    }
+    for binding in bindings {
+        if binding
+            .dependencies
+            .iter()
+            .any(|dependency| !exact.contains_key(dependency))
+        {
+            return Err(ValidationError(
+                "component dependency is not exactly declared",
+            ));
+        }
+    }
+    let mut states = vec![0; bindings.len()];
+    for index in 0..bindings.len() {
+        visit(index, bindings, &exact, &mut states)?;
+    }
+    Ok(())
+}
+
+fn visit(
+    index: usize,
+    bindings: &[ComponentBinding],
+    exact: &BTreeMap<&ComponentRef, usize>,
+    states: &mut [u8],
+) -> Result<(), ValidationError> {
+    match states[index] {
+        1 => return Err(ValidationError("component dependencies contain a cycle")),
+        2 => return Ok(()),
+        _ => {}
+    }
+    states[index] = 1;
+    for dependency in &bindings[index].dependencies {
+        let dependency = exact.get(dependency).copied().ok_or(ValidationError(
+            "component dependency is not exactly declared",
+        ))?;
+        visit(dependency, bindings, exact, states)?;
+    }
+    states[index] = 2;
+    Ok(())
+}
+
+fn text(value: &str, max: usize) -> Result<(), ValidationError> {
+    if value.len() > max
+        || value
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    {
+        return Err(ValidationError(
+            "harness text contains unsupported bytes or exceeds its bound",
+        ));
+    }
+    Ok(())
+}
+
+fn encoded_bound(value: &impl Serialize) -> Result<(), ValidationError> {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > MAX_HARNESS_DEFINITION_BYTES - self.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "harness encoding exceeds bound",
+                ));
+            }
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Counter(0), value)
+        .map_err(|_| ValidationError("harness encoding exceeds its aggregate byte bound"))
+}
+
+fn deserialize_settings<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, HarnessSetting>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Settings;
+    impl<'de> de::Visitor<'de> for Settings {
+        type Value = BTreeMap<String, HarnessSetting>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a bounded object of distinct harness settings")
+        }
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: de::MapAccess<'de>,
+        {
+            let mut settings = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, HarnessSetting>()? {
+                if settings.len() == MAX_HARNESS_SETTINGS {
+                    return Err(de::Error::custom("too many harness settings"));
+                }
+                if settings.insert(key, value).is_some() {
+                    return Err(de::Error::custom("duplicate harness setting key"));
+                }
+            }
+            Ok(settings)
+        }
+    }
+    deserializer.deserialize_map(Settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn definition() -> HarnessDefinition {
+        let refs = [
+            ComponentRole::Context,
+            ComponentRole::Strategy,
+            ComponentRole::Route,
+            ComponentRole::Toolset,
+        ]
+        .map(|role| ComponentRef {
+            role,
+            owner: "test.owner".into(),
+            id: "default".into(),
+            revision: "exact-implementation-1".into(),
+            contract_version: 1,
+        });
+        let components = refs
+            .iter()
+            .cloned()
+            .map(|component| ComponentBinding {
+                component,
+                dependencies: Vec::new(),
+            })
+            .collect();
+        HarnessDefinition {
+            definition_schema: HARNESS_DEFINITION_SCHEMA,
+            name: "Native authoring".into(),
+            instructions: vec![
+                "  Preserve this instruction.\n".into(),
+                "Then verify.".into(),
+            ],
+            context: refs[0].clone(),
+            strategy: refs[1].clone(),
+            route: refs[2].clone(),
+            toolset: refs[3].clone(),
+            limits: HarnessLimits {
+                max_model_rounds: 8,
+                max_tool_calls: 32,
+                max_children: 0,
+                max_depth: 0,
+                max_output_bytes: 4096,
+            },
+            settings: BTreeMap::new(),
+            components,
+        }
+    }
+
+    #[test]
+    fn canonical_composition_preserves_order_and_rejects_ambiguous_or_unbounded_metadata() {
+        let mut definition = definition();
+        definition.components[0].dependencies =
+            vec![definition.route.clone(), definition.toolset.clone()];
+        definition.components[1].dependencies = vec![definition.context.clone()];
+        let normalized = definition.clone().normalize().unwrap();
+        let canonical = normalized.canonical_json().unwrap();
+        let mut reordered = definition.clone();
+        reordered.components.reverse();
+        for binding in &mut reordered.components {
+            binding.dependencies.reverse();
+        }
+        let reordered = reordered.normalize().unwrap();
+        assert_eq!(canonical, reordered.canonical_json().unwrap());
+        assert!(normalized.diff(&reordered).is_empty());
+        assert_eq!(
+            serde_json::from_slice::<HarnessDefinition>(&canonical)
+                .unwrap()
+                .normalize()
+                .unwrap(),
+            normalized,
+        );
+        assert_eq!(
+            normalized.as_definition().instructions[0],
+            "  Preserve this instruction.\n",
+        );
+
+        let mut changed = definition.clone();
+        changed.instructions.swap(0, 1);
+        changed.strategy.revision = "exact-implementation-2".into();
+        changed.components[1].component = changed.strategy.clone();
+        changed.components[0].dependencies.pop();
+        changed
+            .settings
+            .insert("review".into(), HarnessSetting::Bool(true));
+        let diff = normalized.diff(&changed.normalize().unwrap());
+        assert_eq!(
+            diff.fields,
+            vec![HarnessField::Instructions, HarnessField::Strategy]
+        );
+        assert_eq!(diff.settings, vec!["review"]);
+        assert_eq!(
+            diff.components
+                .iter()
+                .map(|change| change.role)
+                .collect::<Vec<_>>(),
+            vec![ComponentRole::Context, ComponentRole::Strategy],
+        );
+
+        let mut invalid = definition.clone();
+        invalid.components[2]
+            .dependencies
+            .push(invalid.context.clone());
+        assert!(invalid.normalize().is_err()); // context -> route -> context
+        let mut invalid = definition.clone();
+        invalid.components.pop();
+        assert!(invalid.normalize().is_err());
+        let mut invalid = definition.clone();
+        let mut conflicting = invalid.components[0].clone();
+        conflicting.component.revision = "another-exact-pin".into();
+        invalid.components.push(conflicting);
+        assert!(invalid.normalize().is_err());
+        let mut invalid = definition.clone();
+        invalid.components[0]
+            .dependencies
+            .push(invalid.route.clone());
+        assert!(invalid.normalize().is_err());
+        let mut invalid = definition.clone();
+        invalid.context = invalid.route.clone();
+        assert!(invalid.normalize().is_err());
+        let mut invalid = definition.clone();
+        invalid.definition_schema += 1;
+        assert!(invalid.normalize().is_err());
+        let mut invalid = definition.clone();
+        invalid.limits.max_model_rounds = 33;
+        assert!(invalid.normalize().is_err());
+
+        let mut oversized = definition.clone();
+        oversized.instructions = vec!["i".repeat(4096); 16];
+        for index in 0..20 {
+            oversized.settings.insert(
+                format!("setting-{index}"),
+                HarnessSetting::Text("s".repeat(MAX_HARNESS_SETTING_BYTES)),
+            );
+        }
+        assert!(oversized.normalize().is_err());
+        let mut escaped = definition.clone();
+        escaped.instructions = vec!["\\".repeat(MAX_HARNESS_INSTRUCTION_BYTES)];
+        assert!(escaped.normalize().is_err());
+        let duplicate_settings = serde_json::to_string(&definition).unwrap().replace(
+            "\"settings\":{}",
+            "\"settings\":{\"same\":{\"kind\":\"bool\",\"value\":true},\"same\":{\"kind\":\"bool\",\"value\":false}}",
+        );
+        assert!(serde_json::from_str::<HarnessDefinition>(&duplicate_settings).is_err());
+
+        let kernel = Budget::try_from(definition.limits).unwrap();
+        assert!(kernel.valid());
+        assert!(normalize_component_bindings(Vec::new()).unwrap().is_empty());
+
+        #[cfg(feature = "schema")]
+        {
+            let schema = HarnessDefinition::schema();
+            assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(
+                schema["properties"]["components"]["maxItems"],
+                MAX_HARNESS_COMPONENTS
+            );
+            assert_eq!(
+                schema["properties"]["instructions"]["maxItems"],
+                MAX_HARNESS_INSTRUCTIONS
+            );
+            assert_eq!(
+                schema["properties"]["settings"]["maxProperties"],
+                MAX_HARNESS_SETTINGS
+            );
+        }
+    }
+}

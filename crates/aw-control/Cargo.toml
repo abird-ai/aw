@@ -9,10 +9,11 @@ description = "Pure execution identities and bounded AW control contracts"
 
 [features]
 default = []
-wire = ["dep:serde", "dep:serde_json"]
+wire = ["dep:serde", "dep:serde_json", "dep:aw-agent-kernel"]
 schema = ["wire", "dep:schemars"]
 
 [dependencies]
+aw-agent-kernel = { version = "=0.15.0", path = "../aw-agent-kernel", default-features = false, features = ["alloc"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 schemars = { version = "=1.2.2", optional = true }

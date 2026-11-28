@@ -328,6 +328,7 @@ dependencies = [
 name = "aw-control"
 version = "0.15.0"
 dependencies = [
+ "aw-agent-kernel",
  "schemars",
  "serde",
  "serde_json",

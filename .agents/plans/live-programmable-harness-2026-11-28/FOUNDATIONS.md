@@ -607,6 +607,34 @@ Read-only status lookup uses the original owner; no global retry ledger.
 
 ## HP-2 — Composition and component contracts
 
+### Implemented normalized definitions and frozen native preparation
+
+Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
+
+- Pure `aw-control/wire` values define exact component refs, four checked root
+  slots, ordered instructions, typed settings, original Budget ceilings and a
+  bounded complete dependency graph. Schema-1 normalization preserves sequence
+  semantics and rejects ambiguous pins, undeclared edges, cycles and oversized
+  encodings. `NormalizedHarness` is immutable; semantic diff is read-only.
+- New `aw-host/harness` is independent of Store/service. A trusted
+  `FrozenComponents<T>` retains the application's concrete original-owner
+  handles. It shares graph validation, hashes canonical metadata once and
+  resolves only exact installed descriptors without invoking anything.
+- `HarnessResolution<T>` retains metadata even when exact code is missing.
+  Ready results additionally retain `PreparedHarness<T>`. Equal reference
+  metadata with a different dependency manifest is refused; missing code never
+  selects another revision. The bundle needs no serde/Clone/Any contract.
+- Existing invocation authorization and retirement remain authoritative. The
+  original View registry consumer exercises native/default/custom metadata,
+  no-execution preparation, wrong-registry rejection and retained implementation
+  custody. This does not establish first Turn admission or historical provenance.
+- The only added dependency is the existing portable kernel behind control's
+  `wire` feature, to reuse `Budget::valid`. Default control remains dependency
+  free; default host and the new harness feature remain Store-free.
+- Durable candidates, scoped receipts, owner-issued harness refs, binding CAS,
+  atomic root publication and live activation remain open. No new harness method
+  is advertised. Full HP-1 and HP-2 exit conditions remain unchecked.
+
 ### Entry and exit
 
 Entry: HP-1 operation context/identity contract and reusable owner access exist.
@@ -625,17 +653,20 @@ admission and implementation-lifetime gates pass.
 ### HP-2A — Typed composition and references
 
 ```rust
-// Proposed semantic shape; exact field types follow existing domain owners.
+// Implemented authoring shape; ComponentRef roles validate the four root slots.
 struct HarnessDefinition {
+    definition_schema: u32,
     name: String,
-    instructions: InstructionComposition,
-    context: ContextProgramRef,
-    strategy: StrategyRef,
-    route: ModelRouteRef,
-    tools: ToolsetRef,
+    instructions: Vec<String>,
+    context: ComponentRef,
+    strategy: ComponentRef,
+    route: ComponentRef,
+    toolset: ComponentRef,
     limits: HarnessLimits,
-    components: Vec<ComponentRef>,
+    settings: BTreeMap<String, HarnessSetting>,
+    components: Vec<ComponentBinding>,
 }
+// Target durable identities/bindings; not yet implemented.
 struct HarnessRevisionRef(RevisionId); // opaque outside its issuing owner
 // Digest and provenance belong to authorized revision metadata, not wire ref shape.
 struct HarnessBinding {

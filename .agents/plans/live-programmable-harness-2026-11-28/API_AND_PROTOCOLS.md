@@ -1167,17 +1167,97 @@ source locator, hidden grant or secret through conflicts and diagnostics.
 
 ## 6. Definitions, preparation and activation
 
-HarnessDefinition is typed composition. The initial serializable fields are:
-name, definition_schema, exact context/strategy/route/toolset references,
-bounded settings/limits and dependency declarations. Human aliases are allowed
-only during authoring; normalization resolves immutable component references.
+### Implemented normalized composition and frozen native bindings
+
+Available through `aw_control::wire::harness` (also re-exported by
+`aw_control` and `aw_client::contracts`) and the opt-in `aw-host/harness`
+feature. This is local metadata preparation and native custody. Durable
+`harnesses.*` operations, server-issued revision refs and live activation remain
+unimplemented and are not advertised by Control or MCP.
+
+| Public value | Meaning |
+|---|---|
+| `ComponentRef` | Exact role, owner namespace, local registration/definition ID, owner-issued revision token and positive contract version |
+| `ComponentBinding` | One exact component plus its exact dependency references |
+| `HarnessDefinition` | Schema/name, ordered instruction text, context/strategy/route/toolset slots, original Budget limits, typed settings and complete declared component graph |
+| `NormalizedHarness` | Validated immutable definition; borrowed inspection, canonical encoding and semantic diff |
+| `HarnessDiff` | Changed top-level fields, setting keys and logical components; dependency changes count |
+| `FrozenComponents<T>` | Trusted immutable installed descriptors with the host's original concrete native bundle |
+| `HarnessResolution<T>` | Normalized metadata and digest, exact missing references, and optional retained `PreparedHarness<T>` |
+
+The four primary slots reuse `ComponentRef`; validation enforces their roles.
+There is no universal component invocation trait. Existing pipeline and routing
+revision IDs remain exact owner references; their definitions are not copied.
+The owner must issue a stable implementation/definition revision. A resettable
+registry counter or equal display metadata cannot authenticate native identity.
+
+Normalization rejects unsupported definition schemas, invalid roots, duplicate or
+conflicting logical bindings, undeclared exact dependencies and cycles. Limits
+convert to the existing `aw_agent_kernel::envelope::Budget` and use its validator;
+this adds no budget or scheduling owner. Settings are a closed Boolean/text/
+unsigned-decimal union. They do not set credentials, grants or runtime state.
+
+Bounds: 64 components, 32 dependencies per component, 16 instruction contributions
+with 64 KiB total text, 64 settings with 4 KiB per text value, and 128 KiB total
+encoded definition/manifest. A counting writer enforces the encoded bound without
+allocating a full output buffer. Duplicate JSON setting keys are rejected.
+
+Schema-1 canonical JSON includes all normalized fields in declaration order.
+Settings sort by key; component and dependency sets sort by role, owner, ID,
+revision and contract version. Role order is Context, Strategy, Route, Toolset,
+Tool, Hook, Action, Resource, View, Event, EventHandler, State, Setting, Evaluator,
+Provider, SourceDriver, SandboxDriver, VaultProvider. Instruction order and exact
+text/whitespace remain unchanged. Omitted optional collections normalize to their
+explicit empty values. No floating-point or arbitrary JSON values participate.
+Changing these canonical rules requires an explicit definition-schema transition.
+
+`NormalizedHarness` can serialize but cannot deserialize unchecked.
+`HarnessDefinition::schema()` under the `schema` feature describes the portable
+authoring shape; `normalize()` additionally enforces semantic and UTF-8 byte
+bounds. Hashing happens once during native preparation:
+SHA-256 over ASCII `aw.harness.definition.v1`, one NUL byte, then canonical JSON.
+The digest identifies metadata; it is not an authorized revision reference.
+
+```rust
+// aw-control with wire; aw-host with harness.
+// The application supplies exact metadata and its original typed owner handles.
+let installed = aw_host::FrozenComponents::new(bindings, native_handles)?;
+let result = installed.prepare(definition)?;
+let summary = &result.summary;
+let digest = summary.digest();
+let missing = summary.missing();
+if let Some(prepared) = result.prepared {
+    let handles = prepared.components(); // &T, no serde/Any or per-call lookup
+    // Explicit invocation still follows each original owner's contract.
+}
+```
+
+`FrozenComponents::new` reuses the shared graph validator. The trusted host
+attests descriptor-to-handle correspondence before freezing the bundle; this
+constructor does not prove code identity. Preparation compares every exact
+binding and dependency manifest. An absent exact pin returns Unavailable with
+the normalized definition still inspectable. A matching pin with a different
+dependency manifest fails, preventing a caller from hiding required components.
+
+Ready results share immutable metadata and retain the original bundle by Arc.
+Neither the bundle nor its handle types need serde or Clone. Preparation never
+calls implementations, discovers extensions, probes providers, starts processes,
+mutates Store or changes grants. Retaining the bundle may conservatively retain
+unused installed handles; retirement and invocation authorization stay with
+their original owners.
+
+### Durable preparation and activation — target
+
+The following owner-backed lifecycle remains foundation work. Its definition
+payload uses the implemented schema above. Human aliases, if later supported by
+authoring helpers, must resolve to exact refs before normalization.
 
 HarnessRevisionRef identifies the immutable normalized composition and its
 provenance. A reference is server-issued and opaque to external clients;
 digest and dependency metadata are inspected through authorized operations.
 
-ContextProgramRef and StrategyRef are proposed typed references. A context
-reference resolves registered projection behavior; a strategy reference resolves
+Context and strategy slots use the shared exact ComponentRef with role checks.
+A context owner resolves registered projection behavior; a strategy owner resolves
 the original loop, a bounded pipeline, or a registered action/controller.
 Neither is arbitrary embedded source code or a replacement TurnMachine.
 
@@ -1228,11 +1308,92 @@ A lost runtime closure never erases the committed candidate's summary/result.
     "definition": {
       "definition_schema": 1,
       "name": "repo-helper",
-      "context": "context:repo-focus:3",
-      "strategy": "strategy:default-agent:1",
-      "route": "route:review:5",
-      "toolset": "toolset:workspace:2",
-      "limits": { "max_turns": 8 }
+      "instructions": [
+        "Preserve accepted decisions."
+      ],
+      "context": {
+        "role": "context",
+        "owner": "example.native",
+        "id": "repo-focus",
+        "revision": "context-v3",
+        "contract_version": 1
+      },
+      "strategy": {
+        "role": "strategy",
+        "owner": "example.native",
+        "id": "default-agent",
+        "revision": "strategy-v1",
+        "contract_version": 1
+      },
+      "route": {
+        "role": "route",
+        "owner": "example.native",
+        "id": "review",
+        "revision": "route-v5",
+        "contract_version": 1
+      },
+      "toolset": {
+        "role": "toolset",
+        "owner": "example.native",
+        "id": "workspace",
+        "revision": "toolset-v2",
+        "contract_version": 1
+      },
+      "limits": {
+        "max_model_rounds": 8,
+        "max_tool_calls": 16,
+        "max_children": 0,
+        "max_depth": 0,
+        "max_output_bytes": 4096
+      },
+      "settings": {
+        "concise": {
+          "kind": "bool",
+          "value": true
+        }
+      },
+      "components": [
+        {
+          "component": {
+            "role": "context",
+            "owner": "example.native",
+            "id": "repo-focus",
+            "revision": "context-v3",
+            "contract_version": 1
+          },
+          "dependencies": []
+        },
+        {
+          "component": {
+            "role": "strategy",
+            "owner": "example.native",
+            "id": "default-agent",
+            "revision": "strategy-v1",
+            "contract_version": 1
+          },
+          "dependencies": []
+        },
+        {
+          "component": {
+            "role": "route",
+            "owner": "example.native",
+            "id": "review",
+            "revision": "route-v5",
+            "contract_version": 1
+          },
+          "dependencies": []
+        },
+        {
+          "component": {
+            "role": "toolset",
+            "owner": "example.native",
+            "id": "workspace",
+            "revision": "toolset-v2",
+            "contract_version": 1
+          },
+          "dependencies": []
+        }
+      ]
     }
   }
 }
