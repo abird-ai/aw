@@ -379,12 +379,39 @@ Baseline: signed `c5c0d8e1dc6323d5ebf4f4111f86e556eaf4ac69`.
   task execution under both supported protocol versions. Catalog validation uses
   the existing AW MCP client's schema admission, not a second validator.
 
-This slice does not add a wake driver to the selected root Agent. A root Queue
-submission can remain Pending until its original driver runs; created task-bearing
-children use their existing worker. Normal transport EOF drains entered Control
-calls and leaves accepted work under its original owner. It does not close an
-Agent or cancel a Turn. Root-driver lifecycle, read/watch cursors, remaining
-contract families and live composition/activation remain foundation work.
+At this MCP checkpoint, root Queue submission could remain Pending without a
+wake driver. The following slice closes that CLI execution gap.
+
+### Original root Agent driver — shared Queue execution and bounded shutdown
+
+Baseline: signed `403e477cc432d29ba18506658165f8dfc7bbfcb5`.
+
+- `HostAgentClose::start_driver(Agent, ProviderSelection)` moves the existing
+  journaled Agent into `BoundAgentDriver`. Its original Actor owner, Runtime,
+  provider selection, registry and Store remain authoritative.
+- Host-created Agents reuse the same worker body and retain their initial-task
+  wake. Root startup installs a wake capability without starting retained work.
+  Fresh send or explicit native Router wake drives the Queue; same-key replay
+  and operation lookup remain observations and never signal execution.
+- A capacity-one channel coalesces wake hints. One hint drains eligible Pending
+  inputs through original claim/ACK and Turn settlement. The original Service
+  serializes enqueue with claim/ACK, retaining poisoned-state and writer checks.
+- Shutdown acknowledgement and Queue claim share a short admission guard.
+  `shutdown(self)` stops new claims, finishes the admitted Turn, conditionally
+  withdraws the exact owner and joins. Pending inputs and durable Agent state
+  survive. Drop only requests stop; it neither blocks nor cancels a Turn.
+- CLI serving reuses its existing Tokio runtime and keeps it polling while a
+  blocking task joins the driver. Attached MCP/extension transports remain live
+  until the current Turn settles. Explicit Agent close keeps its separate
+  original cancellation and durable lifecycle path.
+- Router attachment accepts only the exact already-registered owner with no
+  driver. Withdrawal cannot remove a replacement owner. No new Store schema,
+  operation ledger, grant, provider or domain executor is introduced.
+
+The generic MCP adapter leaves driver lifetime to its embedding host. CLI shutdown
+joins its root driver; host-created children retain their existing detached worker
+ownership. Unified child supervision, read/watch cursors, remaining contract
+families and live composition/activation remain foundation work.
 
 ### Entry and exit
 

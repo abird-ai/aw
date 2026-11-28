@@ -4,6 +4,11 @@
 //! `SessionStore`, current-Turn cancellation remains in `actor_owner`, finite
 //! work remains in `JobRuntime`, and live routing remains in `agent_jobs`.
 
+mod driver;
+pub use driver::BoundAgentDriver;
+#[cfg(all(test, feature = "mcp-server"))]
+mod driver_tests;
+
 use crate::{actor_owner, agent_jobs, Error, PrincipalId, Result};
 use aw_agent_core::{
     Agent, AgentExecutionBinding, AgentOptions, CancellationToken, InvocationScope,
@@ -132,7 +137,8 @@ impl RootAgentClose {
                 "Agent terminal close returned a non-closed lifecycle",
             ));
         }
-        self.router.clear_live_owner(&self.canonical_ref)?;
+        self.router
+            .clear_live_owner_if(&self.canonical_ref, &self.owner)?;
         Ok(closed)
     }
 }
@@ -167,6 +173,15 @@ impl HostAgentClose {
 
     pub fn root_ref(&self) -> &str {
         self.root.canonical_ref()
+    }
+
+    /// Move the already-built root Agent into its original owner's Queue driver.
+    pub fn start_driver(
+        &self,
+        agent: Agent,
+        selection: ProviderSelection,
+    ) -> Result<BoundAgentDriver> {
+        BoundAgentDriver::start(agent, selection, self.root.clone())
     }
 
     fn canonical_ref<'a>(&'a self, reference: &'a str) -> Result<&'a str> {
@@ -558,7 +573,7 @@ pub fn live_agent_channel() -> (
 #[derive(Clone)]
 pub struct ActivatedHostAgent {
     canonical_ref: String,
-    wake: LiveAgentWakeHandle,
+    wake: Arc<dyn agent_jobs::LiveAgentWake>,
 }
 
 impl ActivatedHostAgent {
@@ -567,7 +582,7 @@ impl ActivatedHostAgent {
     }
 
     pub fn close(&self) -> Result<()> {
-        agent_jobs::LiveAgentWake::close(&self.wake)
+        self.wake.close()
     }
 }
 
@@ -814,100 +829,7 @@ impl HostAgentActivation {
             job_runtime,
             self.router.clone(),
         )?);
-        let (wake, receiver, control) = live_agent_channel();
-        let registered_wake: Arc<dyn agent_jobs::LiveAgentWake> = Arc::new(wake.clone());
-        if !self.router.register_live_owner_with_wake_if_absent(
-            canonical_ref,
-            owner.clone(),
-            Some(registered_wake),
-            agent.tool_binding_authority(),
-        )? {
-            return Ok(None);
-        }
-
-        let canonical = canonical_ref.to_owned();
-        let router = self.router.clone();
-        let selection = self.selection.clone();
-        let agent_handle = binding.agent_handle;
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let spawn = std::thread::Builder::new()
-            .name(format!(
-                "aw-host-agent-{}",
-                agent_handle.chars().rev().take(8).collect::<String>()
-            ))
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .max_blocking_threads(4)
-                    .build()
-                {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error.to_string()));
-                        let _ = router.clear_live_owner(&canonical);
-                        return;
-                    }
-                };
-                if ready_tx.send(Ok(())).is_err() {
-                    let _ = router.clear_live_owner(&canonical);
-                    return;
-                }
-                loop {
-                    match receiver.recv() {
-                        Ok(LiveAgentCommand::Wake) => {
-                            if control.is_closing() {
-                                continue;
-                            }
-                            if !matches!(owner.admit_next_queued(&agent), Ok(Some(_))) {
-                                continue;
-                            }
-                            let token = CancellationToken::new();
-                            let guard = match control.begin_turn(token.clone()) {
-                                Ok(guard) => guard,
-                                Err(_) => continue,
-                            };
-                            let _ = runtime.block_on(owner.run_once_selected_with_cancel(
-                                &mut agent,
-                                &selection,
-                                token,
-                                |_| Ok(()),
-                            ));
-                            drop(guard);
-                            let _ = runtime.block_on(
-                                aw_tools_adapter::agent_jobs::AgentJobRouter::deliver_source_events(
-                                    router.as_ref(),
-                                    &canonical,
-                                ),
-                            );
-                        }
-                        Ok(LiveAgentCommand::Close) => {
-                            let result = runtime.block_on(close.close(None));
-                            if result.is_ok() {
-                                break;
-                            }
-                            control.finish_close_attempt();
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-        if let Err(error) = spawn {
-            let _ = self.router.clear_live_owner(canonical_ref);
-            return Err(Error::Io(error));
-        }
-        match ready_rx.recv() {
-            Ok(Ok(())) => {
-                agent_jobs::LiveAgentWake::wake(&wake)?;
-                Ok(Some(ActivatedHostAgent {
-                    canonical_ref: canonical_ref.to_owned(),
-                    wake,
-                }))
-            }
-            Ok(Err(detail)) => Err(Error::StorageDetail(detail)),
-            Err(_) => Err(Error::Storage(
-                "host Agent worker ended before runtime readiness",
-            )),
-        }
+        driver::activate(agent, self.selection.clone(), close)
     }
 }
 

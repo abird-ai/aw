@@ -193,10 +193,11 @@ an Arc to the existing `InputRuntime`, and an optional trusted `AgentCreator`.
 to those same native facets; it creates no executor, scheduler or receipt owner.
 The production durable non-web Host binds the port to its existing Agent Router.
 The existing input reader dispatches it before the main provider wait completes,
-then sends replies through the existing serialized output lane. Root queued work
-still needs its original owner to drive it; child workers retain their existing
-wake path. Neither a Pending result nor an Applied cancel result means a Turn
-has completed.
+then sends replies through the existing serialized output lane. Queued work
+needs its original owner to drive it. The MCP CLI now explicitly owns a bound
+root Queue driver (§9); headless v2 admission alone does not start one. Child
+workers retain their original wake path. Neither a Pending result nor an
+Applied cancel result means a Turn has completed.
 
 The existing v1 hello advertises `capabilities.control_v2: true` only when this
 port exists. Thereafter typed callers send raw JSONL v2 requests and receive raw
@@ -1293,18 +1294,50 @@ until flush. Duplicate live IDs or a full 16-ID window close the connection;
 reconnect and retain original operation keys when inspecting accepted work.
 Cancellation does not release tombstone capacity or cancel native work.
 
-EOF ends response delivery and drains entered Control calls. It does not close
-Agents, cancel Turns, or retry accepted work. MCP request cancellation does not
-mean AW execution cancellation; explicit `aw_jobs_cancel` reaches the original
-owner. A lost reply requires original operation lookup for keyed mutations, or
-current-state inspection before deliberately choosing a new CAS write.
+EOF ends response delivery and drains entered Control calls. MCP request
+cancellation does not mean AW execution cancellation; explicit
+`aw_jobs_cancel` reaches the original owner. A lost reply requires original
+operation lookup for keyed mutations, or current-state inspection before
+deliberately choosing a new CAS write.
 
-This slice adds no root wake driver: input accepted for the root can remain
-Pending until that Agent has an active driver. Created task-bearing children
-continue through their original workers. No HTTP server, Tasks, resources,
-prompts or live harness programming are advertised. Real MCP SDK integration
-has exercised both supported protocol versions through the original Control
-fixture. See [aw-mcp usage](../../../crates/aw-mcp/README.md).
+### Implemented bound root Queue driver
+
+`HostAgentClose::start_driver(Agent, ProviderSelection) -> Result<BoundAgentDriver>`
+moves the already-built, journaled Agent into its original owner's worker.
+It verifies that exact binding and attaches a wake to the existing owner;
+another owner or an existing driver is rejected. The original tools, provider
+selection, authority and journal remain in use. Owner identity is the shared
+state Arc, not matching field values or a new generated identity.
+
+Startup attaches without an automatic wake or new Turn claim. Reconciliation
+of retained legacy event inputs does not signal execution. A fresh send or an
+explicit native Router wake signals the bound route. Same-key send replay
+returns the original receipt before live routing and never wakes the driver;
+startup, lookup and replay do not resume retained Pending input.
+
+Root and newly activated child drivers share the original worker body; a
+coalesced one-slot wake hints that it should drain eligible Queue input, not
+that exactly one input exists. A fresh send can therefore wake the driver to
+drain both earlier retained Pending input and the new input. Queue admission,
+settlement and observational replay remain with their original owners.
+
+After the MCP transport drains entered Control calls, the CLI invokes
+`BoundAgentDriver::shutdown(self) -> Result<()>`: stop new Queue claims, finish
+the already-admitted Turn without implicit cancellation, join the worker, and
+conditionally withdraw only this original owner. Remaining Pending entries
+remain durable. Driver stop does not perform Agent close; an open Agent stays
+open. An explicit Agent close retains its separate cancellation and lifecycle
+semantics. Dropping a driver requests stop without joining.
+
+The generic `ControlServer` remains an adapter; an embedding owns its driver
+and shutdown ordering. The CLI joins its root driver only. Task-bearing
+children retain their original detached workers; this is not a promise that
+all children are joined on root connection shutdown.
+
+No HTTP server, Tasks, resources, prompts or live harness programming are
+advertised. Real MCP SDK integration has exercised both supported protocol
+versions through the original Control fixture. See
+[aw-mcp usage](../../../crates/aw-mcp/README.md).
 
 ### Target evolution beyond the implemented subset
 

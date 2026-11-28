@@ -3370,14 +3370,7 @@ fn run_agent_with_shell_containment(
     }
     #[cfg(feature = "mcp-server")]
     if args.mcp_stdio {
-        host.ensure(false, "MCP harness")?;
-        let control = host
-            .control_port
-            .clone()
-            .ok_or(Error::Denied("MCP serving requires a bound local harness"))?;
-        return runtime()?
-            .block_on(aw_mcp::server::serve_stdio(control))
-            .map(|()| 0);
+        return host.serve_mcp();
     }
     if args.rpc_stdio {
         #[cfg(feature = "workspace")]
@@ -5341,6 +5334,44 @@ impl Host {
             return Err(error);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "mcp-server")]
+    fn serve_mcp(mut self) -> Result<u8> {
+        self.ensure(false, "MCP harness")?;
+        let control = self
+            .control_port
+            .clone()
+            .ok_or(Error::Denied("MCP serving requires a bound local harness"))?;
+        let lifecycle = self.agent_close_owner.clone().ok_or(Error::Denied(
+            "MCP serving requires the original Agent owner",
+        ))?;
+        let selection = self.current_provider_selection()?;
+        let transport = match self.runtime.take() {
+            Some(existing) => existing,
+            None => runtime()?,
+        };
+        let agent = self.agent.take().ok_or(Error::Storage("agent missing"))?;
+        let driver = lifecycle.start_driver(agent, selection)?;
+        let (served, shutdown) = transport.block_on(async move {
+            let served = aw_mcp::server::serve_stdio(control).await;
+            let shutdown = match tokio::task::spawn_blocking(move || driver.shutdown()).await {
+                Ok(result) => result,
+                Err(_) => Err(Error::Storage("MCP driver shutdown task failed")),
+            };
+            (served, shutdown)
+        });
+        match (served, shutdown) {
+            (Err(error), Err(shutdown)) => {
+                eprintln!(
+                    "aw: MCP driver shutdown: {}",
+                    terminal::safe_text(&shutdown.to_string())
+                );
+                Err(error)
+            }
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(0),
+        }
     }
 
     fn current_provider_selection(&self) -> Result<aw::ProviderSelection> {

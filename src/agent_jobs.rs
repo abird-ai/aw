@@ -419,6 +419,107 @@ impl Router {
         Ok(true)
     }
 
+    /// Attach a driver to the already-registered owner without replacing it.
+    pub fn attach_live_wake(
+        &self,
+        canonical_agent_ref: &str,
+        owner: &actor_owner::Service,
+        wake: Arc<dyn LiveAgentWake>,
+    ) -> Result<()> {
+        let canonical = Self::canonical_owner_ref(canonical_agent_ref)?;
+        {
+            let mut owners = self
+                .owners
+                .lock()
+                .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?;
+            let live = owners.get_mut(&canonical).ok_or(Error::Conflict(
+                "Agent is not attached to a live queue/control owner",
+            ))?;
+            if !live.owner.same_instance(owner) {
+                return Err(Error::Conflict(
+                    "Agent live owner changed before driver attachment",
+                ));
+            }
+            if live.wake.is_some() {
+                return Err(Error::Conflict("Agent live owner already has a driver"));
+            }
+            live.wake = Some(wake.clone());
+        }
+        // Reconciliation obtains the owner lock itself; leave startup work dormant.
+        if let Err(error) = self.reconcile_legacy_event_inputs(&canonical, false) {
+            let mut owners = self
+                .owners
+                .lock()
+                .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?;
+            let detached = owners
+                .get_mut(&canonical)
+                .filter(|live| {
+                    live.owner.same_instance(owner)
+                        && live
+                            .wake
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &wake))
+                })
+                .and_then(|live| live.wake.take());
+            drop(owners);
+            drop(detached);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Retire only this original owner, preserving any replacement registration.
+    pub fn clear_live_owner_if(
+        &self,
+        canonical_agent_ref: &str,
+        owner: &actor_owner::Service,
+    ) -> Result<bool> {
+        let canonical = Self::canonical_owner_ref(canonical_agent_ref)?;
+        let mut owners = self
+            .owners
+            .lock()
+            .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?;
+        if !owners
+            .get(&canonical)
+            .is_some_and(|live| live.owner.same_instance(owner))
+        {
+            return Ok(false);
+        }
+        // Keep registration excluded through related cleanup. Acquire every lock
+        // before removal, so a poisoned auxiliary registry leaves the owner intact.
+        let mut admissions = self
+            .wake_admissions
+            .lock()
+            .map_err(|_| Error::Storage("Agent wake admission registry poisoned"))?;
+        let mut watchers = self
+            .revision_watchers
+            .lock()
+            .map_err(|_| Error::Storage("Agent revision watcher registry poisoned"))?;
+        let removed = owners.remove(&canonical);
+        admissions.retain(|_, admission| admission.recipient_ref != canonical);
+        watchers.remove(&canonical);
+        drop(watchers);
+        drop(admissions);
+        drop(owners);
+        // A wake implementation's destructor must not run under registry locks.
+        drop(removed);
+        Ok(true)
+    }
+
+    fn canonical_owner_ref(value: &str) -> Result<String> {
+        let parsed = ExecutionRef::parse(value)
+            .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
+        let resolved = parsed
+            .resolve(None, None)
+            .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
+        if !resolved.suffix().is_empty() {
+            return Err(Error::Denied(
+                "live Agent owner operation needs an Agent root ref",
+            ));
+        }
+        Ok(resolved.agent_ref().canonical())
+    }
+
     fn live_owner_optional(&self, canonical_agent_ref: &str) -> Result<Option<LiveOwner>> {
         Ok(self
             .owners

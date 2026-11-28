@@ -22,7 +22,7 @@ pub(crate) enum Profile {
 #[cfg(feature = "mcp-server")]
 #[derive(clap::Args, Debug)]
 #[command(
-    after_help = "Submissions execute when the selected Agent has an active driver. Closing stdin ends the connection; it does not cancel accepted work."
+    after_help = "New submissions wake the selected Agent. On disconnect, its current Turn finishes; pending inputs and the Agent's admission remain unchanged."
 )]
 pub(crate) struct ServeArgs {
     /// Serve MCP over stdin/stdout; diagnostics use stderr.

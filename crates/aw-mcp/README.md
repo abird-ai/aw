@@ -18,6 +18,13 @@ durable SQLite state. `--stdio` is explicit; `authoring` is the current default
 profile. Stdout carries MCP messages and diagnostics use stderr. Existing
 MCP-client inspection commands remain separate.
 
+The CLI moves its already-built, journaled root Agent into a bound Queue driver.
+It retains the original owner, tools, journal and provider selection. Startup
+attaches the driver without an automatic wake. A fresh send or explicit native
+Router wake signals it through the existing owner route. A same-key send replay
+only returns the original receipt and never wakes the driver. Startup, lookup
+and replay do not resume retained Pending work.
+
 The current authoring profile exposes Agent control and observation. Live
 harness programming, remote HTTP serving, Tasks, resources and prompts are
 future additions.
@@ -52,6 +59,16 @@ Construction checks discovery and opens no transport or Agent. The adapter uses
 the Control's trusted caller and Agent origin. Every operation passes through
 current Store authorization. A request cannot replace its caller, origin,
 execution binding or provider identity.
+
+An embedding owns its Agent driver and shutdown separately from the generic
+ControlServer. For the existing root lifecycle owner,
+`HostAgentClose::start_driver(agent, selection)` consumes the original Agent and
+returns a `BoundAgentDriver`; `BoundAgentDriver::shutdown(self)` stops new Queue
+claims and joins its worker after the admitted Turn finishes. Starting another
+driver for that same live owner is rejected. Shutdown is blocking: async hosts
+must run the join on a blocking lane while continuing to poll attached transport
+tasks. The CLI reuses its existing Tokio runtime for that lifetime. Dropping the
+driver requests stop but does not join it.
 
 ## Tools and arguments
 
@@ -143,14 +160,25 @@ Duplicate live IDs or a full window close the connection. Reconnect and keep
 original operation keys when inspecting previously accepted work. The separate
 native-call bound continues to hold after an MCP waiter is cancelled.
 
-EOF ends the connection and drains entered Control calls. It does not close
-Agents, cancel Turns or retry accepted work. MCP cancellation detaches the
-request; use `aw_jobs_cancel` to ask the original owner to cancel a Turn.
-Abrupt process termination cannot promise response delivery.
+EOF ends the connection and drains entered Control calls. The CLI then stops
+new root Queue claims, lets the already-admitted Turn finish through its original
+owner, joins the root driver and withdraws only that owner's live route. Driver
+stop is not Agent close: remaining Pending input stays durable and an open Agent
+stays open. Shutdown may therefore wait for the active Turn; it does not add an
+implicit cancellation or replay.
 
-**Root execution requires an active driver.** This adapter adds no root wake
-driver, so a root submission can remain Pending. Task-bearing children created
-through the host continue to use their original workers.
+MCP request cancellation detaches the request; use `aw_jobs_cancel` to ask the
+original owner to cancel a Turn. Abrupt process termination cannot promise
+response delivery or joined execution.
+
+Root and newly activated child drivers share the same Queue worker body.
+A coalesced wake is a hint to drain eligible input through original admission;
+it is not a second queue or one-token-per-input counter. A fresh send can wake
+the driver to drain both earlier retained Pending input and the new input.
+Same-key replay remains observational. Task-bearing children
+retain their original detached workers. The CLI joins its root driver, not every
+child worker. A generic embedded ControlServer only drains its entered Control
+calls; its embedding owns any driver stop and join.
 
 The shared integration fixture exercises both supported protocol versions.
 Catalog tests exercise exported schemas through AW's existing MCP client

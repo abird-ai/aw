@@ -63,11 +63,17 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Add keyed Agent creation through native, shared control-v2 and attached Rust using original construction/publication custody, current authority and trusted activation.
 - [x] Qualify focused creation/replay, original host execution and dependency-light builds; strict library Clippy and owned formatting/whitespace pass. Results below.
 
-### This commit — minimal MCP over the shared Control
+### `403e477` — minimal MCP over the shared Control
 
 - [x] Add optional shared input schemas and an explicit MCP tools server over the existing bound Control, retaining original authority, operation custody and execution owners.
 - [x] Add `aw mcp serve --stdio --mcp-profile authoring` and exercise real modern/legacy MCP clients against original native Agent creation and task execution.
 - [x] Complete the final transport, CLI and dependency-cut checks recorded in the checkpoint below.
+
+### This commit — original root Agent driver
+
+- [x] Move the existing root Agent into its original owner's shared Queue driver, with bounded wake hints, exact-owner attachment/withdrawal and joined shutdown without implicit Agent close.
+- [x] Reuse the existing host Tokio runtime through MCP serving and shutdown, preserving attached tool task lifetimes.
+- [x] Finish the real MCP/driver lifecycle scenario, original child/close regressions, CLI execution and strict validation recorded below.
 
 ## Uncommitted
 
@@ -666,7 +672,7 @@ implementation and release ownership are unchanged.
 Baseline: signed `c5c0d8e1dc6323d5ebf4f4111f86e556eaf4ac69`.
 That commit contains exactly the prior 22 owned Agent-creation files, with verified
 parent and nonempty tree; working-file hashes were preserved. No push occurred.
-This commit records the verified minimal MCP slice below.
+Signed commit `403e477cc432d29ba18506658165f8dfc7bbfcb5` records the verified minimal MCP slice below.
 
 - Optional `aw-control/schema` generates input schemas from the existing DTOs;
   `Call::decode_params` shares the original strict typed decoder. Required-null
@@ -734,3 +740,63 @@ adds no root wake driver; root submissions can remain Pending. Task-bearing chil
 Agents use their existing workers. EOF drains entered Control calls without
 closing Agents or cancelling Turns. No Tasks, HTTP server, resource subscriptions,
 complete SDK/MCP parity or HP-1–3/V1–V7 completion is claimed.
+
+
+### Original root driver checkpoint — 2026-11-28
+
+Baseline: signed `403e477cc432d29ba18506658165f8dfc7bbfcb5`.
+That commit records the previous MCP slice's exact 20 owned paths with verified
+parent/tree and unchanged working-file hashes. No push occurred. This commit
+records the driver slice below.
+
+- `HostAgentClose::start_driver(Agent, ProviderSelection)` moves the existing
+  root Agent into `BoundAgentDriver`; its original Actor owner, Runtime, journal,
+  ToolRegistry and selected provider remain authoritative. Host-created Agents
+  reuse the same worker body and retain their initial-task wake.
+- A capacity-one channel coalesces wake hints. Root startup performs no Queue
+  claim. Fresh send or explicit native Router wake drains eligible Pending
+  inputs; same-key send replay and operation lookup remain observational.
+- Exact owner identity uses the existing shared State allocation. Attachment
+  cannot replace an owner/driver; rollback checks the exact wake instance;
+  withdrawal cannot erase a replacement registration. Registry locks are released
+  before user-supplied wake destructors run.
+- Driver stop and Queue claim share a short admission guard. Normal shutdown
+  stops new claims, lets the admitted Turn settle, withdraws its route and joins.
+  Pending input and durable Agent lifecycle/admission remain unchanged. Explicit
+  Agent close retains its original cancellation path; Drop only requests stop.
+- CLI serving keeps the existing Host Tokio runtime polling through transport
+  shutdown and the blocking worker join. Attached MCP/extension tasks remain live
+  until the current Turn finishes. No extra provider construction or Agent owner.
+- The runtime scenario exposed an existing enqueue/claim race: fresh submission
+  could observe transient `claiming` and be rejected as uncertain. One shared
+  mutex in the original Service now serializes append with the full claim/ACK
+  sequence, before the original state lock. Poison, writer, authority and unknown
+  outcome checks are unchanged. No retry, new ledger or weaker guard was added.
+
+Validation uses installed Rust/Cargo **1.95.0**, locked/offline. The pinned
+**1.98.1** toolchain remains unavailable. No dependency, feature or storage-schema
+change was needed.
+
+| Check | Result |
+|---|---|
+| `cargo test -p aw-cli --lib --no-default-features --features mcp-server --locked --offline agent_lifecycle::driver_tests:: -- --test-threads=1` | 1 passed: real MCP, original root identity, dormant startup/replay, coalesced Queue draining, continued submission after drain, active-Turn completion on stop, Pending retention and conditional withdrawal |
+| Same feature set, exact `agent_lifecycle::tests::task_bearing_host_create_activates_and_dispatches_committed_initial_input_once` | Passed: original child activation, keyed creation/recovery, staged input and both MCP protocol versions through the shared worker |
+| Same feature set, exact `agent_lifecycle::tests::root_close_composes_turn_finite_work_and_terminal_store_once` | Passed: explicit close still cancels the original running Turn and reaches factual terminal state |
+| `cargo clippy -p aw-cli --lib --locked --offline --no-deps -- -D warnings` | Passed with the default full library feature set |
+| `cargo build -p aw-cli --bin aw --no-default-features --features mcp-server --locked --offline` | Passed; existing reduced-feature dead-code warnings remain |
+| Actual CLI subprocess, isolated XDG/SQLite state and local HTTP provider fixture | Passed: queued send reached completed Turn and retained answer; replay made no extra provider call; EOF finished the second active Turn and retained the third input Pending; reopening the same Agent preserved Open state and did not replay work |
+
+The CLI scenario made exactly two local fixture provider calls, with no external
+model service. Source formatting and scoped whitespace checks pass. Initial
+fixture failures were corrected by using the required persistent SecretStore and
+preserving observational replay. The subsequent real enqueue/claim failure was
+fixed in the original owner and the same scenario passed without retry loops.
+
+Scope: generic ControlServer embeddings own their driver lifecycle. The CLI joins
+its selected root driver; child workers retain their original detached ownership.
+Unified child/finite-work supervision, read/watch cursors, remaining public
+families and live composition/activation remain open. HP-1–3 and V1–V7 are not
+closed. Physical Sandbox implementation and release ownership are unchanged.
+
+Next: owner-backed read/watch cursors and the remaining foundation contracts,
+followed by composition and next-admission activation.

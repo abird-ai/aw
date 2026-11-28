@@ -238,6 +238,9 @@ pub struct Service {
     site: String,
     controller: AgentSessionController,
     source_execution: Option<aw_store::SandboxExecution>,
+    // Queue append and claim/ACK share this gate: a normal in-flight claim
+    // must finish before send checks the original uncertainty flags.
+    queue_admission: Arc<Mutex<()>>,
     state: Arc<Mutex<State>>,
     change: Arc<tokio::sync::Notify>,
 }
@@ -279,6 +282,11 @@ fn label(key: ActorKey) -> String {
     )
 }
 impl Service {
+    /// Clones share one original live owner; equal binding fields are insufficient.
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     pub fn new(
         store: SessionStore,
         runtime: Arc<Mutex<HostRuntime>>,
@@ -344,6 +352,7 @@ impl Service {
             site,
             controller,
             source_execution: None,
+            queue_admission: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(State::default())),
             change,
         })
@@ -2836,6 +2845,10 @@ impl Service {
     /// crash anywhere after the claim leaves it non-replayable, even if the
     /// original Agent's paid attempt has not yet written a completion receipt.
     pub fn admit_next_queued(&self, agent: &Agent) -> Result<Option<ActorQueueFact>> {
+        let _queue_admission = self
+            .queue_admission
+            .lock()
+            .map_err(|_| Error::Storage("Actor owner Queue admission lock poisoned"))?;
         {
             let mut state = self
                 .state
@@ -2960,6 +2973,10 @@ impl Service {
                 "host submission resolved a different Agent owner",
             ));
         }
+        let _queue_admission = self
+            .queue_admission
+            .lock()
+            .map_err(|_| Error::Storage("Actor owner Queue admission lock poisoned"))?;
         let state = self
             .state
             .lock()
