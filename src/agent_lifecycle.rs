@@ -260,6 +260,19 @@ impl aw_host::service::InputOwner for actor_owner::Service {
     }
 }
 
+impl aw_host::service::AgentExecutionOwner for actor_owner::Service {
+    fn send(&self, request: aw_store::PreparedAgentSend) -> Result<aw_store::ActorQueueView> {
+        self.host_send(request)
+    }
+
+    fn cancel(
+        &self,
+        request: aw_store::PreparedAgentCancel,
+    ) -> Result<aw_store::AgentCancelReceipt> {
+        self.host_cancel(request)
+    }
+}
+
 impl aw_host::service::InputRuntime for agent_jobs::Router {
     type Owner = actor_owner::Service;
 

@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; Agent state, creation, close and staged Inputs service extractions implemented.
+Status: HP-1 in progress; native Agent lifecycle/state, direct execution and staged Inputs implemented.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -33,9 +33,13 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Extract staged Inputs list/add/edit/delete/send with concrete original-owner ports, legacy delegation and original Store receipt/uncertainty semantics; qualify real native/legacy replay and retained-owner rollback.
 - [x] Qualify original-owner uncertainty and replay with an external native consumer; compile the durable adapter and pass strict host Clippy.
 
-### This commit — native Agent creation and close
+### `1d43b82` — native Agent creation and close
 
 - [x] Extract native Agent creation and close through the original activation/lifecycle owners, adapt legacy wrappers and qualify failure/replay, current revocation and actual Turn cancellation.
+
+### This commit — native direct submission and exact-Turn cancellation
+
+- [x] Implement native direct text submission and exact-Turn cancellation with shared original custody, transactional authority and replay; qualify real execution, stale targets and unresolved controls.
 
 ## Uncommitted
 
@@ -231,7 +235,7 @@ SDK/MCP, composition and live activation remain open; HP-1 and V1–V7 are not c
 
 ### Agent creation and close checkpoint — 2026-11-28
 
-Baseline: `8c198bebff543394724c4098c9330af506de7505`. This commit records native Agent creation and close.
+Baseline: `8c198bebff543394724c4098c9330af506de7505`. Commit `1d43b82` records native Agent creation and close.
 
 Owned source: `crates/aw-host/src/{service.rs,service/lifecycle.rs}` and
 `src/agent_lifecycle.rs`. The original Store, HostAgentActivation, RootAgentClose,
@@ -271,9 +275,65 @@ active finite-Job cancellation was not separately exercised here.
 Existing feature-cut dead-code warnings remain. Pinned Rust **1.98.1** is not
 installed and remains unqualified. Feature wiring is unchanged.
 
-Next: direct host text submission and exact Turn cancellation through original
-ActorQueue/Control custody. The source audit in [FOUNDATIONS](FOUNDATIONS.md#next-extraction--direct-submission-and-exact-turn-cancellation)
-records the required host authorization at commit, caller/key fingerprint lookup,
-factual receipts after wake failure and lock-protected exact-Turn targeting.
-Canonical contracts, attached SDK/MCP, composition and live revision activation
-remain open; this checkpoint does not close HP-1 or V1–V7.
+Direct submission and exact Turn cancellation are now implemented in the next
+checkpoint below; [FOUNDATIONS](FOUNDATIONS.md#direct-submission-and-exact-turn-cancellation--original-custody)
+records their original-owner contract. Canonical contracts, attached SDK/MCP,
+composition and live revision activation remain open; this checkpoint does not
+close HP-1 or V1–V7.
+
+### Direct submission and exact-Turn cancellation checkpoint — 2026-11-28
+
+Baseline: `1d43b82fa9c7bba54600600cc46dc973ff45fed4`. This commit records native direct submission and exact-Turn cancellation.
+
+Owned source: `crates/aw-host/src/{service.rs,service/execution.rs}`,
+`crates/aw-store/src/{lib.rs,host_operation.rs,actor_queue.rs,actor_control.rs}`,
+`src/{actor_owner.rs,agent_lifecycle.rs}` and `tests/host_execution.rs`.
+This plan records contracts and results; the coordinator queue and mature README
+remain unchanged.
+
+- Native `Agents::send` admits text directly to the original encrypted queue;
+  staged drafts and their revision are preserved. Original acceptance survives
+  a worker wake failure.
+- Native `Jobs::cancel` targets one canonical Agent Turn. Both operations reuse
+  the existing InputRuntime and concrete original owner through
+  `AgentExecutionOwner`; prepared requests are opaque and Store-bound.
+- Stable caller + bound current-Agent Session/branch + key identifies the intent.
+  Method, target, original text and CAS are fingerprinted separately. One
+  immutable origin locator commits with original queue/control custody, carrying
+  no outcome state. Existing receipt namespaces retain their meanings.
+- Current View authorizes factual replay before runtime lookup. Fresh acceptance
+  rechecks Submit/Control and CAS in the original transaction. Missing or damaged
+  custody cannot become permission to repeat an effect.
+- Fresh submission retains original binding/uncertainty guards. Exact cancellation
+  and delivery share the original state lock; model and close paths reuse the
+  strengthened helper. Only freshly Prepared controls are delivered; unresolved
+  and inspected receipts continue to block redelivery.
+- Locators use the existing Session audit index, with an 8192-origin cap per
+  Session and no automatic key eviction. This is a Session scan, not a constant-
+  time key index. No new schema migration, dependency, feature, scheduler or
+  outcome ledger. The two short-lived cancellation handoff enums stay inline
+  with documented local large-variant lint allowances, avoiding extra boxes.
+
+Passed with installed Rust/Cargo **1.95.0**:
+
+| Check | Result |
+|---|---|
+| `cargo test -p aw-store host_operations_recheck_authority_and_share_one_cross_target_identity --locked --offline` | 1 passed: original transactional Submit/Control revocation, no publication on refusal, concurrent prepared replay, and cross-target/method/text/CAS conflicts |
+| `cargo test -p aw-cli --test host_execution --no-default-features --features durable --locked --offline direct_send_and_exact_cancel_keep_original_custody_and_replay -- --exact` | 1 passed: real Store/Agent/Router/queue/controller, untouched drafts, wake failure, replay without route, two provider Turns, stale-target isolation, interrupted Prepared and retained Inspected controls |
+| `cargo test -p aw-cli --lib --no-default-features --features durable --locked --offline actor_owner::tests::jobs_ -- --test-threads=1` | 4 passed: original model queue/cancel, same-Turn interrupt and steer |
+| `cargo test -p aw-cli --lib --no-default-features --features durable --locked --offline agent_lifecycle::tests:: -- --test-threads=1` | 2 passed: native/legacy creation, staged Inputs and original current/routed close |
+| `cargo clippy -p aw-store --lib --locked --offline --no-deps -- -D warnings` | Passed |
+| `cargo clippy -p aw-host --lib --no-default-features --features service --locked --offline --no-deps -- -D warnings` | Passed |
+| `cargo check -p aw-cli --bin aw --no-default-features --features durable --locked --offline` | Production adapter compiles |
+
+Eight focused tests passed, including two new coherent scenarios. Reviews checked
+authority, original custody, exact targeting, lock order and API/doc agreement.
+Owned formatting and scoped whitespace checks passed. Existing feature-cut
+dead-code warnings remain; pinned Rust **1.98.1** is unavailable and unqualified.
+No performance benchmark or attached/MCP parity is claimed.
+
+Next: establish the shared bounded control contracts and adapt the existing
+attached transport to these working owner operations. Complete canonical receipt/
+error/capability and observation contracts, then the foundation's minimal MCP and
+live harness composition paths. The native create/send/inspect/cancel path now works;
+HP-1 and V1–V7 remain open.

@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent-state, creation/close and staged Inputs subsets recorded below.
+Status: target implementation specification; native Agent lifecycle/state, direct execution and staged Inputs subsets recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -16,7 +16,7 @@ foundation. HP-4 onward expand independent component implementations over it.
 
 | Surface | Current source | Proposed transition |
 |---|---|---|
-| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state and Inputs facets | Extend Service through the same original owners |
+| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs and exact-Turn Jobs facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
 | Headless stdio | aw.rpc v1, underscore method names | Explicit aw.rpc v2 with dot-separated methods |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
@@ -86,10 +86,69 @@ return `Closing` after admission. Closing includes lifecycle retirement and
 settlement; ordinary exact-Turn cancellation remains a separate operation.
 The legacy creator/close adapters delegate to these same native operations.
 
+Direct submission and exact-Turn cancellation are also implemented:
+
+```rust
+impl Agents<'_> {
+    pub fn send<R: InputRuntime + ?Sized>(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        reference: &str,
+        text: &str,
+        expected_rev: Option<u64>,
+        runtime: &R,
+    ) -> Result<ActorQueueView>
+    where
+        R::Owner: AgentExecutionOwner;
+}
+
+impl Jobs<'_> {
+    pub fn cancel<R: InputRuntime + ?Sized>(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        canonical_turn_ref: &str,
+        expected_rev: Option<u64>,
+        runtime: &R,
+    ) -> Result<AgentCancelReceipt>
+    where
+        R::Owner: AgentExecutionOwner;
+}
+```
+
+`Service::jobs()` returns this borrowed facet. `AgentExecutionOwner: InputOwner`
+adds `send(PreparedAgentSend)` and `cancel(PreparedAgentCancel)`; the prepared
+values are opaque, non-serializable and tied to their original Store. The route
+and concrete associated owner are shared with staged Inputs. Direct submission
+preserves draft contents and `inputs_rev`.
+
+For these two native operations, keys contain 1–64 ASCII letters/digits or
+`._-:`. Their namespace is the authenticated stable caller and host-bound current
+Agent Session/branch. Method, resolved canonical target, original text and optional
+Agent revision are fingerprinted; changing any of them under the same key conflicts.
+This rule spans send/cancel and destination Sessions. Text is 1–65536 UTF-8 bytes;
+control characters other than newline/tab are refused. Cancellation requires a
+fully canonical Agent ref followed by one positive canonical-decimal Turn suffix.
+
+Current View authorizes factual replay; fresh mutations additionally require
+Submit/Control, checked inside original queue/control acceptance with any revision
+precondition. Replay needs no surviving live route. Send returns the original
+queue projection; Pending has no Turn ID. Failed wake preserves acceptance.
+Cancellation returns `{ request_id, turn_id, state }`; Applied is a control receipt,
+while Prepared/Unknown/Inspected forbid automatic redelivery. The original owner
+matches the exact Turn while holding its state lock.
+
+An immutable origin locator is atomically recorded with original custody, without
+another outcome state machine or schema migration. New locators are capped at
+8192 per origin Session; existing replay remains available. Lookup reuses the
+Session audit index and is a scan within that Session, not a constant-time key
+index. These are current native results; the generic `OperationReceipt<T>`,
+operation lookup facade, complete control-v2 envelope and schema remain targets.
+
 See [FOUNDATIONS](FOUNDATIONS.md#initial-implementation--agent-state) for scope.
 The remaining contracts in this document are targets; these extractions do not
-advertise control v2, canonical operation-key receipts, attached parity or an MCP
-server. Staged `inputs.send` does not implement direct `agents.send(text)`.
+advertise control v2, attached parity or an MCP server.
 
 ### Foundation delivery contract
 

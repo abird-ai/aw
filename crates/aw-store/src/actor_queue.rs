@@ -727,7 +727,7 @@ impl SessionStore {
         request: ActorQueueRequest,
         payload: &str,
     ) -> Result<ActorQueueFact> {
-        self.actor_queue_enqueue_inner(owner, request, payload, false, None)
+        self.actor_queue_enqueue_inner(owner, request, payload, false, None, None)
     }
 
     /// P6-9D2A: original journaled Agent's explicitly Host/Write-granted
@@ -761,7 +761,45 @@ impl SessionStore {
                 "host-minted queued Input rejects caller-supplied message sequence",
             ));
         }
-        self.actor_queue_enqueue_inner(owner, request, payload, true, expected_rev)
+        self.actor_queue_enqueue_inner(owner, request, payload, true, expected_rev, None)
+    }
+
+    /// Accept direct host text in the original queue. The prepared token is
+    /// bound to this Store; the live owner supplies only its actual runtime
+    /// binding. Caller permission and replay are rechecked in the acceptance
+    /// transaction, which also records the immutable origin locator.
+    pub fn agent_send_accept(
+        &self,
+        owner: &PrincipalId,
+        prepared: &crate::PreparedAgentSend,
+        request: ActorQueueRequest,
+    ) -> Result<ActorQueueView> {
+        prepared.operation.require_store(self)?;
+        if request.request_id != prepared.request_id()
+            || request.session_id != prepared.session_id()
+            || request.branch_id != prepared.branch_id()
+            || request.message_id != 0
+            || request.target != QueueTarget::Auto
+            || request.priority != 0
+        {
+            return Err(Error::Denied(
+                "host send differs from its prepared runtime target",
+            ));
+        }
+        // Factual replay may outlive the runtime writer. No new custody or
+        // sequence is allocated for that read.
+        if let Some(receipt) = self.agent_send_replay(prepared)? {
+            return Ok(receipt);
+        }
+        let fact = self.actor_queue_enqueue_inner(
+            owner,
+            request,
+            prepared.text.as_str(),
+            true,
+            prepared.operation.expected_rev(),
+            Some(&prepared.operation),
+        )?;
+        Ok((&fact).into())
     }
 
     fn actor_queue_enqueue_inner(
@@ -771,6 +809,7 @@ impl SessionStore {
         payload: &str,
         mint_sequence: bool,
         expected_rev: Option<u64>,
+        host: Option<&crate::host_operation::HostOperation>,
     ) -> Result<ActorQueueFact> {
         if mint_sequence {
             request.message_id = 1;
@@ -788,6 +827,22 @@ impl SessionStore {
         let result = (|| {
             let mut conn = self.connection()?;
             let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            if let Some(host) = host {
+                host.authorize_in(&tx, crate::AgentPermission::View)?;
+                if host.queue_replay_in(&tx)?.is_some() {
+                    // Return the original fact to the common caller. The newly
+                    // prepared private blob is discarded after this read-only
+                    // transaction; the original custody is untouched.
+                    let existing = events(&tx, &request.session_id)?
+                        .into_iter()
+                        .rev()
+                        .find(|fact| fact.request.request_id == request.request_id)
+                        .ok_or(Error::Storage("host send lost original queue fact"))?;
+                    db(tx.commit())?;
+                    return Ok(existing);
+                }
+                host.authorize_in(&tx, crate::AgentPermission::Submit)?;
+            }
             writer(&tx, owner, &request.session_id, request.writer_epoch)?;
             let branch = branch_in(&tx, &request.session_id, &request.branch_id)?;
             if branch.id != request.branch_id {
@@ -845,6 +900,9 @@ impl SessionStore {
                 note: None,
             };
             audit_fact(&tx, owner, &fact)?;
+            if let Some(host) = host {
+                host.record_in(&tx)?;
+            }
             crate::agent_owner::changed(
                 &tx,
                 crate::agent_owner::AgentKey::new(
@@ -855,8 +913,9 @@ impl SessionStore {
             db(tx.commit())?;
             Ok(fact)
         })();
-        if result.is_err() {
+        if !matches!(&result, Ok(fact) if fact.payload_ref == blob_ref) {
             // Unique random custody ref, never delete an older accepted blob.
+            // A concurrent host replay returns the original receipt instead.
             let _ = vault.delete(&blob_ref);
         }
         result

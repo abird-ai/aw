@@ -1,24 +1,27 @@
-//! Typed native access to the host's original Agent lifecycle, state and staged Inputs.
+//! Typed native access to the host's original Agent, Input and execution owners.
 //!
 //! This facade shares a `SessionStore`; it does not create another Agent,
-//! lifecycle owner, runtime or mutation ledger. The initial methods preserve
-//! the Store's existing authorization, revision and mutation semantics.
-//! Canonical control-protocol operation keys and receipts are not implemented
-//! by this native extraction.
+//! lifecycle owner, runtime or mutation ledger. Direct send and cancel use
+//! operation identity in the original Queue and Control custody. Other methods
+//! retain their existing native mutation semantics; this module does not
+//! introduce an attached control-protocol transport.
 
 use aw_agent_core::{Error, PrincipalId, Result};
 use aw_store::SessionStore;
 use aw_tools::execution_ref::ExecutionRef;
 
+pub mod execution;
 pub mod inputs;
 pub mod lifecycle;
 
 pub use aw_store::{
-    AgentAccessEntry, AgentAccessSnapshot, AgentAdmission, AgentCreateAccess,
-    AgentCreateAccessGrant, AgentCreateRequest, AgentInputAdd, AgentInputEdit, AgentInputIntent,
-    AgentInputPlanItem, AgentInputPlanSnapshot, AgentInputSendControl, AgentLifecycle,
-    AgentPermissions, AgentSandboxSelection, AgentSnapshot, SessionBinding,
+    ActorControlState, ActorQueueView, AgentAccessEntry, AgentAccessSnapshot, AgentAdmission,
+    AgentCancelReceipt, AgentCreateAccess, AgentCreateAccessGrant, AgentCreateRequest,
+    AgentInputAdd, AgentInputEdit, AgentInputIntent, AgentInputPlanItem, AgentInputPlanSnapshot,
+    AgentInputSendControl, AgentLifecycle, AgentPermissions, AgentSandboxSelection, AgentSnapshot,
+    PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget, SessionBinding,
 };
+pub use execution::{AgentExecutionOwner, Jobs};
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
 pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig};
 

@@ -2953,6 +2953,82 @@ impl Service {
         result.map(Some)
     }
 
+    /// Direct host text admission through this original encrypted Actor queue.
+    pub fn host_send(&self, request: aw_store::PreparedAgentSend) -> Result<ActorQueueView> {
+        if request.session_id() != self.session || request.branch_id() != self.branch {
+            return Err(Error::Denied(
+                "host submission resolved a different Agent owner",
+            ));
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
+        if let Some(receipt) = self.store.agent_send_replay(&request)? {
+            return Ok(receipt);
+        }
+        self.verify_rpc_state()?;
+        if state.poisoned || state.claiming {
+            return Err(Error::Conflict(
+                "Actor owner cannot enqueue while uncertain",
+            ));
+        }
+        self.store.agent_send_accept(
+            &self.owner,
+            &request,
+            ActorQueueRequest {
+                request_id: request.request_id().to_owned(),
+                session_id: self.session.clone(),
+                branch_id: self.branch.clone(),
+                recipient_site: self.site.clone(),
+                sender: label(self.actor),
+                message_id: 0,
+                writer_epoch: self.epoch.get(),
+                target: QueueTarget::Auto,
+                priority: 0,
+            },
+        )
+    }
+
+    /// Exact host cancellation; target selection and delivery share the owner lock.
+    pub fn host_cancel(
+        &self,
+        request: aw_store::PreparedAgentCancel,
+    ) -> Result<aw_store::AgentCancelReceipt> {
+        if request.session_id() != self.session || request.branch_id() != self.branch {
+            return Err(Error::Denied(
+                "host cancellation resolved a different Agent owner",
+            ));
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
+        // A concurrent same-key caller may have completed while we waited.
+        // Recover its original receipt before requiring a still-active Turn.
+        if let Some(receipt) = self.store.agent_cancel_replay(&request)? {
+            return Ok(receipt);
+        }
+        self.verify_rpc_state()?;
+        let admission = self.control_admission(
+            &state,
+            request.request_id().to_owned(),
+            ActorControlAction::CancelTurn,
+            None,
+            Some(request.turn_id()),
+        )?;
+        match self
+            .store
+            .actor_control_prepare_host(&self.owner, &request, admission)?
+        {
+            aw_store::HostControlStart::Replay(receipt) => Ok(receipt),
+            aw_store::HostControlStart::Prepared(prepared) => {
+                let fact = self.deliver_control(&mut state, prepared)?;
+                Ok(aw_store::AgentCancelReceipt::from(&fact))
+            }
+        }
+    }
+
     /// Unified jobs.cancel for the exact currently active Turn. The request
     /// identity is stable per original ToolCall; duplicate delivery returns the
     /// immutable Control fact and never emits a second Runtime cancellation.
@@ -3025,7 +3101,12 @@ impl Service {
             self.epoch.get(),
             &sender,
         )?;
-        self.control(request_id, ActorControlAction::CancelTurn, message_id)
+        self.control_at_turn(
+            request_id,
+            ActorControlAction::CancelTurn,
+            message_id,
+            Some(target_turn),
+        )
     }
 
     /// Trusted host lifecycle cancellation for the exact current Turn.
@@ -3159,8 +3240,13 @@ impl Service {
             self.epoch.get(),
             &sender,
         )?;
-        self.control(request_id, ActorControlAction::CancelTurn, message_id)
-            .map(Some)
+        self.control_at_turn(
+            request_id,
+            ActorControlAction::CancelTurn,
+            message_id,
+            Some(input.turn_id),
+        )
+        .map(Some)
     }
 
     /// Wait for this exact live owner to have no accepted or active Turn.
@@ -3210,23 +3296,50 @@ impl Service {
         action: ActorControlAction,
         message_id: u64,
     ) -> Result<ActorControlFact> {
+        self.control_at_turn(request_id.into(), action, message_id, None)
+    }
+
+    fn control_at_turn(
+        &self,
+        request_id: String,
+        action: ActorControlAction,
+        message_id: u64,
+        target_turn: Option<u64>,
+    ) -> Result<ActorControlFact> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
+        let admission =
+            self.control_admission(&state, request_id, action, Some(message_id), target_turn)?;
+        let prepared = self.store.actor_control_prepare(&self.owner, admission)?;
+        self.deliver_control(&mut state, prepared)
+    }
+
+    /// Build against the exact retained Input while the caller holds the owner lock.
+    fn control_admission(
+        &self,
+        state: &State,
+        request_id: String,
+        action: ActorControlAction,
+        message_id: Option<u64>,
+        target_turn: Option<u64>,
+    ) -> Result<ActorControlAdmission> {
         if self.source_execution.is_some() && action != ActorControlAction::CancelTurn {
             return Err(Error::Denied(
                 "native source Actor admits cancellation only",
             ));
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
         if state.poisoned || !state.busy {
             return Err(Error::Conflict("Control requires this owner's active Turn"));
         }
         let input = state
             .input
             .as_ref()
-            .ok_or(Error::Conflict("Control has no current admitted Input"))?
-            .clone();
+            .ok_or(Error::Conflict("Control has no current admitted Input"))?;
+        if target_turn.is_some_and(|turn| turn != input.turn_id) {
+            return Err(Error::Conflict("Control target Turn is no longer active"));
+        }
         let active = self
             .controller
             .active()?
@@ -3234,27 +3347,49 @@ impl Service {
         if active.id != input.message_id
             || active.to != self.actor
             || !matches!(active.turn,TurnTarget::Exact(t) if t==input.turn_id)
-            || message_id <= input.message_id
         {
             return Err(Error::Denied(
                 "Control could not prove current exact Actor claim",
             ));
         }
-        let admission = ActorControlAdmission {
-            request_id: request_id.into(),
-            input_request_id: input.request_id,
+        let sender = label(self.actor);
+        let message_id = match message_id {
+            Some(id) => id,
+            None => self.store.actor_control_next_message_id(
+                &self.owner,
+                &self.session,
+                self.epoch.get(),
+                &sender,
+            )?,
+        };
+        if message_id <= input.message_id {
+            return Err(Error::Denied("Control source sequence precedes its Input"));
+        }
+        Ok(ActorControlAdmission {
+            request_id,
+            input_request_id: input.request_id.clone(),
             session_id: self.session.clone(),
             branch_id: self.branch.clone(),
             writer_epoch: self.epoch.get(),
             turn_id: input.turn_id,
-            sender: label(self.actor),
-            target: label(self.actor),
+            sender: sender.clone(),
+            target: sender,
             message_id,
             action,
-        };
-        self.store
-            .actor_control_prepare(&self.owner, admission.clone())?;
-        let kind = match action {
+        })
+    }
+
+    /// Only a freshly prepared original Control may reach Runtime delivery.
+    fn deliver_control(
+        &self,
+        state: &mut State,
+        prepared: ActorControlFact,
+    ) -> Result<ActorControlFact> {
+        if prepared.state != ActorControlState::Prepared {
+            return Err(Error::Conflict("Control is not freshly prepared"));
+        }
+        let admission = prepared.admission;
+        let kind = match admission.action {
             ActorControlAction::CancelTurn => ControlKind::Cancel(Scope::Turn),
             ActorControlAction::FreezeTurn => ControlKind::Freeze(Scope::Turn),
             ActorControlAction::ResumeTurn => ControlKind::Resume(Scope::Turn),
@@ -3265,21 +3400,20 @@ impl Service {
             ActorMessage {
                 from: self.actor,
                 to: self.actor,
-                id: message_id,
-                source_sequence: message_id,
+                id: admission.message_id,
+                source_sequence: admission.message_id,
                 kind: Kind::Control(kind),
-                turn: TurnTarget::Exact(input.turn_id),
+                turn: TurnTarget::Exact(admission.turn_id),
                 priority: 0,
                 payload: String::new(),
                 content_type: aw_agent_kernel::message::ContentType::Text,
             },
-            input.turn_id,
+            admission.turn_id,
         );
         let transition = match delivered {
             Ok(Delivery::Applied(_)) => ActorControlState::Applied,
             Ok(Delivery::Consumed) => ActorControlState::Rejected,
-            // A deferred/failed send is potentially ambiguous: never
-            // invent an Applied acknowledgement or retry a Control ID.
+            // Deferred/failed delivery retains uncertainty; never replay this ID.
             Ok(Delivery::Deferred(_) | Delivery::Queued(_)) | Err(_) => ActorControlState::Unknown,
         };
         let outcome = self.store.actor_control_transition(
@@ -3299,6 +3433,7 @@ impl Service {
         }
         Ok(fact)
     }
+
     pub fn control_fact(&self, request_id: &str) -> Result<ActorControlFact> {
         self.store
             .actor_control_fact(&self.owner, &self.session, request_id)

@@ -14,6 +14,7 @@ mod actor_custody;
 mod actor_notice;
 mod actor_peer;
 mod actor_queue;
+mod host_operation;
 mod agent_host;
 mod agent_input_plan;
 mod agent_job_events;
@@ -103,6 +104,10 @@ pub use actor_control::{
     ActorControlAction, ActorControlAdmission, ActorControlFact, ActorControlState,
 };
 pub use actor_custody::CustodySweep;
+pub use host_operation::{
+    AgentCancelReceipt, AgentCancelStart, AgentSendStart, HostControlStart, PreparedAgentCancel,
+    PreparedAgentSend,
+};
 pub use actor_notice::{ActorNoticeFact, ActorNoticeRequest, ActorNoticeState, ActorNoticeView};
 pub use actor_peer::{ActorPeerGrant, ActorPeerGrantState, ActorPeerPermission};
 pub use actor_queue::{

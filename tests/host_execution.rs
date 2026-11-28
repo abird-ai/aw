@@ -1,0 +1,442 @@
+//! Direct host execution through the real Store, Router and original Actor owner.
+#![cfg(all(feature = "durable", unix))]
+
+use aw::{actor_owner, agent_jobs};
+use aw_agent_core::{
+    provider::{CompletionFuture, DeltaSink, Provider},
+    Agent, AgentOptions, CancellationToken, Error, Message, PrincipalId, Result,
+};
+use aw_host::{
+    service::{AgentInputAdd, AgentInputIntent, InputRuntime},
+    CallContext, Service,
+};
+use aw_store::{
+    ActorControlAction, ActorControlAdmission, ActorControlState, AgentCancelStart,
+    HostControlStart, QueueState, SessionBinding, SessionStore,
+};
+use aw_store_api::SessionBackend as _;
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Notify;
+
+struct Temp(PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct BlockingProvider {
+    entered: Arc<Notify>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Provider for BlockingProvider {
+    fn stream<'a>(
+        &'a self,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a mut DeltaSink<'_>,
+    ) -> CompletionFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+struct FailingWake {
+    router: Arc<agent_jobs::Router>,
+    lookups: AtomicUsize,
+    wakes: AtomicUsize,
+}
+
+impl InputRuntime for FailingWake {
+    type Owner = actor_owner::Service;
+
+    fn owner(&self, canonical_ref: &str) -> Result<Self::Owner> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        InputRuntime::owner(self.router.as_ref(), canonical_ref)
+    }
+
+    fn wake(&self, _: &str) -> Result<()> {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        Err(Error::Conflict(
+            "fixture wake failed after durable acceptance",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
+    let temp = Temp(std::env::temp_dir().join(format!(
+        "aw-host-execution-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    aw_platform::ensure_private_dir(&temp.0).unwrap();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let caller = PrincipalId::new("local").unwrap();
+    let session_binding = SessionBinding {
+        working_directory: temp.0.clone(),
+        tool_root: temp.0.clone(),
+        system_prompt: "system".into(),
+        profile_hint: "fixture".into(),
+        model_hint: "model".into(),
+        destination_fingerprint: "0".repeat(64),
+    };
+    let (session, branch) = store
+        .create(&caller, "direct execution", session_binding.clone())
+        .unwrap();
+    let binding = store
+        .agent_binding(&caller, &session.id, &branch.id)
+        .unwrap();
+    let project = format!(
+        "/d:{}/i:{}/p:{}",
+        binding.domain_handle, binding.identity_handle, binding.project_handle
+    );
+    let canonical = format!("{project}/a:{}", binding.agent_handle);
+    let (other_session, other_branch) = store
+        .create(&caller, "other target", session_binding)
+        .unwrap();
+    let other = store
+        .agent_binding(&caller, &other_session.id, &other_branch.id)
+        .unwrap();
+    let other_ref = format!(
+        "/d:{}/i:{}/p:{}/a:{}",
+        other.domain_handle, other.identity_handle, other.project_handle, other.agent_handle
+    );
+
+    let entered = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut agent = Agent::builder(
+        Arc::new(BlockingProvider {
+            entered: entered.clone(),
+            calls: calls.clone(),
+        }),
+        AgentOptions::new("fixture", "model"),
+    )
+    .build()
+    .unwrap();
+    let (view, journal) = store.activate(&caller, &session.id, &branch.id).unwrap();
+    agent
+        .load_history(view.history, Some(Arc::new(journal)))
+        .unwrap();
+    agent
+        .bind_execution_owner(store.agent_execution_binding(&caller, &canonical).unwrap())
+        .unwrap();
+    let owner =
+        actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
+            .unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), caller.clone(), 8).unwrap());
+    router
+        .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
+        .unwrap();
+    let runtime = FailingWake {
+        router: router.clone(),
+        lookups: AtomicUsize::new(0),
+        wakes: AtomicUsize::new(0),
+    };
+    let service = Service::from_store(store.clone());
+    let context = CallContext::from_trusted_host(&caller, &canonical, &project).unwrap();
+    let agents = service.agents();
+    let jobs = service.jobs();
+    let inputs = service.inputs(&runtime);
+    let draft = inputs
+        .add(
+            &context,
+            "draft-kept",
+            ".",
+            &[AgentInputAdd {
+                text: "leave this staged draft unchanged".into(),
+                intent: AgentInputIntent::Followup { after: None },
+                before: None,
+                after: None,
+            }],
+            None,
+        )
+        .unwrap();
+    let send_rev = agents.get(&context, ".").unwrap().rev;
+
+    // Direct submission owns one real queue entry even when its wake fails.
+    let accepted = agents
+        .send(
+            &context,
+            "send-first",
+            ".",
+            "first direct input",
+            Some(send_rev),
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(accepted.state, QueueState::Pending);
+    assert!(accepted.turn_id.is_none());
+    assert_eq!(inputs.list(&context, ".").unwrap(), draft);
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(runtime.lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.wakes.load(Ordering::SeqCst), 1);
+    router.clear_live_owner(&canonical).unwrap();
+    assert_eq!(
+        agents
+            .send(
+                &context,
+                "send-first",
+                &canonical,
+                "first direct input",
+                Some(send_rev),
+                &runtime,
+            )
+            .unwrap(),
+        accepted
+    );
+
+    // The same key binds the payload, exact target and revision precondition.
+    for (target, text, revision) in [
+        (canonical.as_str(), "changed input", Some(send_rev)),
+        (other_ref.as_str(), "first direct input", Some(send_rev)),
+        (canonical.as_str(), "first direct input", Some(send_rev + 1)),
+    ] {
+        assert!(agents
+            .send(&context, "send-first", target, text, revision, &runtime)
+            .is_err());
+    }
+    assert_eq!(runtime.lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
+
+    // Recovery uses the original owner's queue admission and actual Agent loop.
+    router
+        .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
+        .unwrap();
+    let claimed = owner.admit_next_queued(&agent).unwrap().unwrap();
+    assert_eq!(claimed.request.request_id, accepted.request_id);
+    assert_eq!(claimed.claim.as_ref().unwrap().turn_id, 1);
+    let first_owner = owner.clone();
+    let first = tokio::spawn(async move {
+        let result = first_owner
+            .run_once_with_cancel(&mut agent, CancellationToken::new(), |_| Ok(()))
+            .await;
+        (agent, result)
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("Turn 1 must reach the real provider");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let turn_one = format!("{canonical}/t:1");
+    let cancel_rev = agents.get(&context, ".").unwrap().rev;
+    assert!(jobs
+        .cancel(
+            &context,
+            "send-first",
+            &turn_one,
+            Some(cancel_rev),
+            &runtime,
+        )
+        .is_err());
+    assert_eq!(runtime.lookups.load(Ordering::SeqCst), 1);
+    let cancelled = jobs
+        .cancel(
+            &context,
+            "cancel-first",
+            &turn_one,
+            Some(cancel_rev),
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(cancelled.turn_id, 1);
+    assert_eq!(cancelled.state, ActorControlState::Applied);
+    let (mut agent, result) = tokio::time::timeout(Duration::from_secs(3), first)
+        .await
+        .expect("the original owner must settle Turn 1")
+        .unwrap();
+    assert_eq!(
+        result.unwrap().unwrap().outcome,
+        aw_agent_core::Outcome::Cancelled
+    );
+    assert_eq!(
+        owner.queue_fact(&accepted.request_id).unwrap().state,
+        QueueState::Settled
+    );
+
+    router.clear_live_owner(&canonical).unwrap();
+    let looked_up = runtime.lookups.load(Ordering::SeqCst);
+    let replay = jobs
+        .cancel(
+            &context,
+            "cancel-first",
+            &turn_one,
+            Some(cancel_rev),
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(replay.request_id, cancelled.request_id);
+    assert_eq!(replay.turn_id, cancelled.turn_id);
+    assert_eq!(replay.state, cancelled.state);
+    assert_eq!(runtime.lookups.load(Ordering::SeqCst), looked_up);
+
+    router
+        .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
+        .unwrap();
+    let second_accepted = agents
+        .send(
+            &context,
+            "send-second",
+            ".",
+            "second direct input",
+            None,
+            &runtime,
+        )
+        .unwrap();
+    let second_claim = owner.admit_next_queued(&agent).unwrap().unwrap();
+    assert_eq!(second_claim.request.request_id, second_accepted.request_id);
+    assert_eq!(second_claim.claim.as_ref().unwrap().turn_id, 2);
+    let second_owner = owner.clone();
+    let second = tokio::spawn(async move {
+        let result = second_owner
+            .run_once_with_cancel(&mut agent, CancellationToken::new(), |_| Ok(()))
+            .await;
+        (agent, result)
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("Turn 2 must reach the real provider");
+
+    // Neither a stale fresh target nor a receipt replay may cancel the new Turn.
+    assert!(jobs
+        .cancel(&context, "cancel-stale", &turn_one, None, &runtime)
+        .is_err());
+    let looked_up = runtime.lookups.load(Ordering::SeqCst);
+    let replay = jobs
+        .cancel(
+            &context,
+            "cancel-first",
+            &turn_one,
+            Some(cancel_rev),
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(replay.request_id, cancelled.request_id);
+    assert_eq!(replay.state, cancelled.state);
+    assert_eq!(runtime.lookups.load(Ordering::SeqCst), looked_up);
+    assert_eq!(owner.controls().unwrap().len(), 1);
+    tokio::task::yield_now().await;
+    assert!(!second.is_finished());
+    assert_eq!(
+        store
+            .active_turn_for_branch(&caller, &session.id, &branch.id)
+            .unwrap(),
+        Some(2)
+    );
+
+    // Stop at the original durable acceptance boundary, as if its owner were
+    // interrupted before delivering the Runtime control. Retries must retain
+    // this uncertainty rather than look up the owner and issue another cancel.
+    let turn_two = format!("{canonical}/t:2");
+    let AgentCancelStart::Prepared(interrupted) = store
+        .agent_cancel_prepare(&caller, &canonical, &turn_two, "cancel-interrupted", None)
+        .unwrap()
+    else {
+        panic!("a new cancellation must prepare fresh custody");
+    };
+    let input = owner
+        .fact(&aw_store::queued_input_request_id(
+            &session.id,
+            &second_accepted.request_id,
+        ))
+        .unwrap()
+        .admission;
+    let (bound_owner, bound_session, _, _, epoch) = owner.bound_peer_scope();
+    let message_id = store
+        .actor_control_next_message_id(bound_owner, bound_session, epoch, &input.sender)
+        .unwrap();
+    let HostControlStart::Prepared(prepared_control) = store
+        .actor_control_prepare_host(
+            bound_owner,
+            &interrupted,
+            ActorControlAdmission {
+                request_id: interrupted.request_id().to_owned(),
+                input_request_id: input.request_id,
+                session_id: input.session_id,
+                branch_id: input.branch_id,
+                writer_epoch: epoch,
+                turn_id: input.turn_id,
+                sender: input.sender,
+                target: input.target,
+                message_id,
+                action: ActorControlAction::CancelTurn,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("the original Store must record a fresh Prepared control");
+    };
+    assert_eq!(prepared_control.state, ActorControlState::Prepared);
+    assert!(owner.controls().unwrap().contains(&prepared_control));
+    let looked_up = runtime.lookups.load(Ordering::SeqCst);
+    assert!(matches!(
+        jobs.cancel(&context, "cancel-interrupted", &turn_two, None, &runtime),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(runtime.lookups.load(Ordering::SeqCst), looked_up);
+    assert_eq!(
+        owner.control_fact(interrupted.request_id()).unwrap().state,
+        ActorControlState::Prepared
+    );
+    assert!(!second.is_finished());
+
+    let inspected = owner
+        .inspect_control(
+            interrupted.request_id(),
+            "test stopped after preparation without Runtime delivery",
+        )
+        .unwrap();
+    assert_eq!(inspected.state, ActorControlState::Inspected);
+    assert!(matches!(
+        jobs.cancel(&context, "cancel-interrupted", &turn_two, None, &runtime),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(runtime.lookups.load(Ordering::SeqCst), looked_up);
+    assert_eq!(owner.controls().unwrap().len(), 2);
+    assert!(!second.is_finished());
+    assert_eq!(
+        store
+            .active_turn_for_branch(&caller, &session.id, &branch.id)
+            .unwrap(),
+        Some(2)
+    );
+
+    let second_cancel = jobs
+        .cancel(&context, "cancel-second", &turn_two, None, &runtime)
+        .unwrap();
+    assert_eq!(second_cancel.turn_id, 2);
+    assert_eq!(second_cancel.state, ActorControlState::Applied);
+    let (_, result) = tokio::time::timeout(Duration::from_secs(3), second)
+        .await
+        .expect("the original owner must settle Turn 2")
+        .unwrap();
+    assert_eq!(
+        result.unwrap().unwrap().outcome,
+        aw_agent_core::Outcome::Cancelled
+    );
+    assert_eq!(
+        owner.queue_fact(&second_accepted.request_id).unwrap().state,
+        QueueState::Settled
+    );
+    assert_eq!(inputs.list(&context, ".").unwrap(), draft);
+    assert_eq!(owner.queue_list().unwrap().len(), 2);
+    assert_eq!(owner.controls().unwrap().len(), 3);
+    assert_eq!(
+        owner.control_fact(interrupted.request_id()).unwrap().state,
+        ActorControlState::Inspected
+    );
+    assert_eq!(runtime.wakes.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

@@ -1,7 +1,7 @@
 # Foundations — shared contracts, composition and integrated live runtime
 
 Date: 2026-11-28 · Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: **HP-1 in progress; Agent state, creation, close and staged Inputs extracted, foundation exit open**
+Status: **HP-1 in progress; native Agent lifecycle/state, direct execution and staged Inputs implemented, foundation exit open**
 Scope: HP-1–HP-3 are identifiers local to this plan, not new global AW/DL-200 phases.
 Parent: [README](README.md) · [Design](DESIGN.md) · [Queue](TODO.md)
 Contracts: [API and protocols](API_AND_PROTOCOLS.md) · Later work: [Authoring](AUTHORING.md)
@@ -106,8 +106,8 @@ control contract. It retains existing Store CAS and optional admission-revision
 semantics; operation-key receipts, budgets and owner-local observation remain open.
 At that checkpoint, creation, Input send/cancel and close remained in the original
 lifecycle/Input composition. The extractions below now share staged Send,
-create/activation and close through those owners. Direct text submission and
-exact Turn cancellation remain open.
+create/activation, close, direct text submission and exact Turn cancellation
+through those owners.
 Attached Rust, control v2 and the MCP server have not been added by these slices.
 
 The public-consumer scenario and real stdio integration check are recorded in
@@ -133,8 +133,8 @@ Baseline: `22bdf9d05df480a1c9fdc9562d5f3890ce18e9ad`.
 - The facet and ports use concrete generic dispatch and borrowed handles. No new
   runtime dependency, schema, registry, queue or scheduler is introduced.
 
-This is staged `inputs.send`, not the separate planned `agents.send(text)`.
-The latter must use direct original Input admission, not hidden draft mutations.
+Staged `inputs.send` and direct `agents.send(text)` remain distinct operations.
+The direct path below admits text through the original queue and preserves drafts.
 The low-level native API takes its runtime route explicitly; the planned bound
 SDK uses the host's configured route. This keeps the Store service independent
 of the application-specific Router while allowing native static dispatch.
@@ -174,27 +174,53 @@ current-Agent close cancelling a running Turn. Finite-Job close composition rema
 in its original implementation; this slice does not separately qualify cancellation
 of an actively running finite Job.
 
-### Next extraction — direct submission and exact Turn cancellation
+### Direct submission and exact Turn cancellation — original custody
 
-Direct `agents.send(text)` should reuse the original encrypted ActorQueue admission
-and host-minted message sequence. It must not mutate drafts or fabricate a model
-`ToolContext`. Separate authenticated host Submit authorization from the existing
-model/delegation checks, and recheck it inside the original acceptance transaction.
+Baseline: `1d43b82fa9c7bba54600600cc46dc973ff45fed4`.
 
-Extend original Queue/Control custody only where needed for the authenticated
-caller/key namespace and immutable semantic fingerprint. That fingerprint includes
-method, target, payload and revision precondition; same-key retargeting must
-conflict. A session-local lookup or key hashed together with the target cannot
-enforce that rule. Preserve existing request namespaces and return storage errors
-instead of interpreting them as missing receipts.
+- `Agents::send(context, key, agent_ref, text, expected_rev, runtime)` admits text
+  through the existing encrypted ActorQueue and host-minted message sequence.
+  It preserves staged drafts and returns the original reduced `ActorQueueView`.
+  Pending acceptance has no Turn identity; worker wake failure preserves acceptance.
+- `Service::jobs().cancel(context, key, turn_ref, expected_rev, runtime)` accepts
+  exactly one canonical Agent Turn. `AgentCancelReceipt` contains the original
+  request ID, Turn ID and Control state. Applied acknowledges the control;
+  terminal Turn/external-effect settlement remains a separate observation.
+- `AgentExecutionOwner` extends the existing concrete Input owner capability.
+  Both facets reuse `InputRuntime` routing. Prepared tokens retain their original
+  Store instance and private execution intent; another Store cannot accept them.
+  The original model ToolContext/grant/delegation paths retain their own checks.
+- The operation namespace is authenticated stable caller + host-bound current
+  Agent Session/branch + key. Method, canonical target, original text and revision
+  precondition form a separate immutable fingerprint. Changed semantics conflict
+  across destination Sessions and between send/cancel; a new connection cannot
+  silently retarget the original intent.
+- One immutable origin locator is written in existing audit storage in the same
+  transaction as the original Pending queue or Prepared Control fact. It points
+  to custody and has no outcome state. Queue/Control remain the only outcome
+  owners; existing request namespaces are unchanged and no schema migration is added.
+- Preflight validates current visibility before runtime lookup. Fresh acceptance
+  rechecks Submit/Control and CAS in the original mutation transaction. Factual
+  replay requires current View and resolves before live routing or writer gates.
+  Lookup errors remain errors; missing custody cannot authorize replacement work.
+- Original owner state locks cover fresh submission and exact cancellation.
+  Binding/uncertainty checks precede new effects. Cancellation compares the
+  requested Turn with both retained Input and actual controller claim under that
+  lock; only a freshly Prepared Control is delivered. Model and close adapters
+  now use this same exact-target helper.
+- Concurrent prepared calls recover original custody. Prepared, Unknown and
+  Inspected controls block redelivery. Existing transitions preserve poisoning
+  after uncertain Runtime delivery or failure to record its outcome.
 
-Reuse the original reduced queue projection where sufficient. Pending acceptance
-has no invented execution reference, and a failed worker wake does not erase
-acceptance. Exact Turn cancellation belongs to `jobs.cancel`: match the requested
-Turn while holding the original owner's state lock, then use its original Control
-receipt and controller. An unlocked check followed by cancellation could affect a
-later Turn. Prepared/unknown custody blocks blind replay; applied cancellation
-does not itself mean the Turn or external effects have settled.
+Origin lookup uses the existing Session audit index. It scans within that Session;
+there is no constant-time operation-key index. New origin records are capped at
+8192 per origin Session, with the cap checked again at publication. Existing
+replay remains available at capacity. No key eviction or automatic receipt
+compaction is introduced. Queue/Control keep their existing independent limits.
+
+The native create/send/inspect/cancel path is available. Canonical transport
+envelopes, shared bounded schemas, attached Rust/MCP, owner-local observation and
+live harness composition/activation still need implementation; HP-1 remains open.
 
 ### Entry and exit
 

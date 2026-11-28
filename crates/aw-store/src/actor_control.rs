@@ -196,10 +196,58 @@ impl SessionStore {
         actor: &PrincipalId,
         admission: ActorControlAdmission,
     ) -> Result<ActorControlFact> {
+        match self.actor_control_prepare_inner(actor, admission, None)? {
+            crate::HostControlStart::Prepared(fact) => Ok(fact),
+            crate::HostControlStart::Replay(_) => Err(Error::Storage(
+                "ordinary Actor control unexpectedly returned host replay",
+            )),
+        }
+    }
+
+    /// Prepare one host cancellation in the original control transaction.
+    /// Only Prepared permits Runtime delivery; a concurrent same-key terminal
+    /// replay returns Replay without minting or delivering another control.
+    pub fn actor_control_prepare_host(
+        &self,
+        actor: &PrincipalId,
+        prepared: &crate::PreparedAgentCancel,
+        admission: ActorControlAdmission,
+    ) -> Result<crate::HostControlStart> {
+        prepared.operation.require_store(self)?;
+        if admission.request_id != prepared.request_id()
+            || admission.session_id != prepared.session_id()
+            || admission.branch_id != prepared.branch_id()
+            || admission.turn_id != prepared.turn_id()
+            || admission.action != ActorControlAction::CancelTurn
+        {
+            return Err(Error::Denied(
+                "host cancellation differs from its prepared target",
+            ));
+        }
+        self.actor_control_prepare_inner(actor, admission, Some(prepared))
+    }
+
+    fn actor_control_prepare_inner(
+        &self,
+        actor: &PrincipalId,
+        admission: ActorControlAdmission,
+        host: Option<&crate::PreparedAgentCancel>,
+    ) -> Result<crate::HostControlStart> {
         admission.validate()?;
         let owner_process = self.process_identity()?;
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if let Some(host) = host {
+            host.operation
+                .authorize_in(&tx, crate::AgentPermission::View)?;
+            if let Some(receipt) = host.operation.control_replay_in(&tx, host.turn_id())? {
+                db(tx.commit())?;
+                return Ok(crate::HostControlStart::Replay(receipt));
+            }
+            host.operation
+                .authorize_in(&tx, crate::AgentPermission::Control)?;
+            host.operation.require_revision_in(&tx)?;
+        }
         verify_writer(&tx, actor, &admission.session_id, admission.writer_epoch)?;
         let branch = branch_in(&tx, &admission.session_id, &admission.branch_id)?;
         if branch.id != admission.branch_id {
@@ -304,8 +352,11 @@ impl SessionStore {
             owner_store_generation: owner_process.as_ref().map(|p| p.store_generation),
         };
         append(&tx, actor, &fact)?;
+        if let Some(host) = host {
+            host.operation.record_in(&tx)?;
+        }
         db(tx.commit())?;
-        Ok(fact)
+        Ok(crate::HostControlStart::Prepared(fact))
     }
     /// Terminal fact for one synchronous authenticated Runtime Control
     /// admission. "Applied" DOES NOT mean provider, tool or OS effect done.
