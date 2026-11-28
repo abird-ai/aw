@@ -693,6 +693,17 @@ pub(crate) fn require_active_parent_turn(
             "subagent execution admission does not match the active parent turn",
         ));
     }
+    // Delegated work retains the original parent Turn's source authority. A
+    // later desired harness never rewrites that admission, and this does not
+    // select or install a harness for the separate child execution.
+    let constraint = crate::harness_binding::constraint_from_run_in(c, active_run)?;
+    crate::harness_binding::authorize_constraint_in(
+        c,
+        actor,
+        parent_session,
+        &branch.id,
+        &constraint,
+    )?;
     Ok((parent, branch))
 }
 
@@ -706,6 +717,77 @@ pub(crate) fn model_only_child_run_key(
         model_only_parent_run(c, child_session, root_key, Some(identity))?
             .map(|_| format!("subagent:{root_key}:{child_session}")),
     )
+}
+
+/// A child classifier is still provisioning work of its exact original parent
+/// Turn. Running child Agents have their own lifetime and do not use this gate.
+#[cfg(feature = "routing")]
+pub(crate) fn require_delegation_routing_source_in(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    root_id: &str,
+    allocation_id: &str,
+    operation_id: &str,
+) -> Result<()> {
+    let root = delegation_root_row(c, root_id)?;
+    if !principal_is_session_owner(c, &root.root_session_id, actor)? {
+        return Err(Error::Denied("delegation routing belongs to another owner"));
+    }
+    if root.state != "active" || now() >= root.deadline_at {
+        return Err(Error::Limit("delegation root deadline is exhausted"));
+    }
+    let allocation = delegation_allocation_row(c, allocation_id)?;
+    if allocation.root_id != root_id
+        || allocation.state != "reserved"
+        || allocation.child_session_id.is_some()
+        || allocation.routing_operation_id.is_some()
+        || allocation.selected_identity.is_some()
+    {
+        return Err(Error::Denied(
+            "delegation routing allocation is not reserved",
+        ));
+    }
+    let (_, branch) = require_active_parent_turn(
+        c,
+        actor,
+        &allocation.parent_session_id,
+        &allocation.parent_branch_id,
+        allocation.parent_turn_id,
+    )?;
+    let user = ensure_user_for_principal(c, actor)?;
+    let matches: bool = db(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM routing_operations
+         WHERE id=?1 AND actor_user_id=?2 AND session_id=?3 AND branch_id=?4
+           AND branch_head=?5 AND branch_revision=?6 AND revision_id=?7
+           AND role='worker' AND state IN ('admitted','classifier_started','selected')
+           AND consumed_at IS NULL)",
+        params![
+            operation_id,
+            user,
+            allocation.parent_session_id,
+            branch.id,
+            branch.head,
+            branch.revision,
+            root.child_routing_revision_id,
+        ],
+        |row| row.get(0),
+    ))?;
+    if !matches {
+        return Err(Error::Denied(
+            "routing operation differs from its original child source",
+        ));
+    }
+    let run = branch.active_run.as_deref().ok_or(Error::Storage(
+        "verified delegation parent lost its active Turn",
+    ))?;
+    let parent = crate::harness_binding::constraint_from_run_in(c, run)?;
+    let route = crate::routing::constraint_from_route_in(c, operation_id)?;
+    if route != parent {
+        return Err(Error::Conflict(
+            "child route and original parent harness constraints disagree",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_child_routing_revision(
@@ -1095,6 +1177,28 @@ impl SessionStore {
         ids.iter().map(|id| delegation_root_row(&c, id)).collect()
     }
 
+    /// Recheck original child-provisioning authority before classifier hooks or
+    /// provider dispatch. This grants no child execution or model-attempt budget.
+    #[cfg(feature = "routing")]
+    pub fn authorize_delegation_routing(
+        &self,
+        actor: &PrincipalId,
+        root_id: &str,
+        allocation_id: &str,
+        routing_operation_id: &str,
+    ) -> Result<()> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        require_delegation_routing_source_in(
+            &tx,
+            actor,
+            root_id,
+            allocation_id,
+            routing_operation_id,
+        )?;
+        db(tx.commit())
+    }
+
     #[cfg(feature = "routing")]
     pub fn reserve_delegation_routing_attempt(
         &self,
@@ -1106,6 +1210,13 @@ impl SessionStore {
     ) -> Result<()> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        require_delegation_routing_source_in(
+            &tx,
+            actor,
+            root_id,
+            allocation_id,
+            routing_operation_id,
+        )?;
         let root = delegation_root_row(&tx, root_id)?;
         let user = ensure_user_for_principal(&tx, actor)?;
         if !principal_is_session_owner(&tx, &root.root_session_id, actor)?

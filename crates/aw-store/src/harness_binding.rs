@@ -117,26 +117,17 @@ pub(crate) fn constraint_from_run_in(
     }
 }
 
-/// Check current access to the retained candidate without consulting a newer
-/// desired binding. Admission lifecycle is checked separately; holding future
-/// admission does not rewrite a running Turn's identity.
-pub(crate) fn validate_constraint_in(
+/// Access to a retained source candidate, without claiming native execution of
+/// its instructions or limits. Operation owners establish the source identity.
+pub(crate) fn authorize_constraint_in(
     connection: &Connection,
     caller: &PrincipalId,
     session: &str,
     branch: &str,
     constraint: &HarnessConstraint,
-    prepared: Option<&HarnessExecutionPin>,
 ) -> Result<Option<HarnessBinding>> {
-    let expected = match constraint {
-        HarnessConstraint::Legacy | HarnessConstraint::Unbound => {
-            return if prepared.is_none() {
-                Ok(None)
-            } else {
-                Err(Error::Conflict("operation has no exact harness selection"))
-            };
-        }
-        HarnessConstraint::Exact(expected) => expected,
+    let HarnessConstraint::Exact(expected) = constraint else {
+        return Ok(None);
     };
     expected.validate()?;
     let reference =
@@ -148,21 +139,73 @@ pub(crate) fn validate_constraint_in(
             "admitted harness digest differs from candidate",
         ));
     }
-    let prepared = prepared.ok_or(Error::Denied(
-        "selected harness requires its exact native preparation",
-    ))?;
-    prepared.validate()?;
-    if prepared != expected {
-        return Err(Error::Conflict(
-            "prepared harness differs from operation constraint",
-        ));
-    }
     Ok(Some(HarnessBinding {
         agent_ref: reference,
         revision: expected.revision.clone(),
         digest,
         binding_revision: expected.binding_revision,
     }))
+}
+
+/// A paid decision keeps an active source Turn's provenance. A new ordinary
+/// decision uses the current default; workflow-bound decisions resolve their
+/// original receipt separately before calling the common admission owner.
+#[cfg(feature = "routing")]
+pub(crate) fn source_constraint_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    session: &str,
+    branch: &str,
+) -> Result<HarnessConstraint> {
+    crate::authorize(connection, session, caller, true)?;
+    let source = crate::branch_in(connection, session, branch)?;
+    crate::context::authorize_node(connection, session, &source.head, caller)?;
+    let constraint = if let Some(run) = source.active_run.as_deref() {
+        let owned: bool = db(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs
+             WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running')",
+            params![run, session, source.id],
+            |row| row.get(0),
+        ))?;
+        if !owned {
+            return Err(Error::Storage("source Turn does not belong to its Agent"));
+        }
+        constraint_from_run_in(connection, run)?
+    } else {
+        current_constraint_in(connection, caller, session, &source.id)?
+    };
+    authorize_constraint_in(connection, caller, session, &source.id, &constraint)?;
+    Ok(constraint)
+}
+
+/// Exact working execution additionally requires the real native preparation.
+pub(crate) fn validate_constraint_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    session: &str,
+    branch: &str,
+    constraint: &HarnessConstraint,
+    prepared: Option<&HarnessExecutionPin>,
+) -> Result<Option<HarnessBinding>> {
+    let binding = authorize_constraint_in(connection, caller, session, branch, constraint)?;
+    match constraint {
+        HarnessConstraint::Legacy | HarnessConstraint::Unbound if prepared.is_none() => Ok(binding),
+        HarnessConstraint::Legacy | HarnessConstraint::Unbound => {
+            Err(Error::Conflict("operation has no exact harness selection"))
+        }
+        HarnessConstraint::Exact(expected) => {
+            let prepared = prepared.ok_or(Error::Denied(
+                "selected harness requires its exact native preparation",
+            ))?;
+            prepared.validate()?;
+            if prepared != expected {
+                return Err(Error::Conflict(
+                    "prepared harness differs from operation constraint",
+                ));
+            }
+            Ok(binding)
+        }
+    }
 }
 
 pub(crate) fn require_open_admission_in(
@@ -489,7 +532,7 @@ impl SessionStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aw_agent_core::{
         AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, Outcome, Turn,
@@ -503,9 +546,9 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    struct PrivateTemp(PathBuf);
+    pub(crate) struct PrivateTemp(pub(crate) PathBuf);
     impl PrivateTemp {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let path = std::env::temp_dir().join(crate::id("aw-harness-binding").unwrap());
             aw_platform::ensure_private_dir(&path).unwrap();
             Self(path)
@@ -517,7 +560,7 @@ mod tests {
         }
     }
 
-    fn create(
+    pub(crate) fn create(
         store: &SessionStore,
         actor: &PrincipalId,
         root: &Path,
@@ -544,7 +587,7 @@ mod tests {
         (session, branch, reference)
     }
 
-    fn definition() -> HarnessDefinition {
+    pub(crate) fn definition() -> HarnessDefinition {
         let components = [
             ComponentRole::Context,
             ComponentRole::Strategy,
@@ -581,7 +624,7 @@ mod tests {
         }
     }
 
-    fn turn_start(actor: &PrincipalId) -> TurnStart {
+    pub(crate) fn turn_start(actor: &PrincipalId) -> TurnStart {
         TurnStart {
             turn_id: 1,
             prompt: "original admission".into(),
@@ -599,7 +642,7 @@ mod tests {
         }
     }
 
-    fn completed(start: &TurnStart) -> Turn {
+    pub(crate) fn completed(start: &TurnStart) -> Turn {
         Turn {
             id: start.turn_id,
             prompt: start.prompt.clone(),
@@ -633,7 +676,8 @@ mod tests {
         {
             let connection = store.connection().unwrap();
             connection.execute_batch(
-                "DROP TABLE pipeline_harness_constraints;
+                "DROP TABLE routing_harness_constraints;
+                 DROP TABLE pipeline_harness_constraints;
                  DROP TRIGGER pipeline_step_agent_target_immutable;
                  DROP TRIGGER pipeline_step_native_run_immutable;
                  DROP INDEX pipeline_step_native_run;

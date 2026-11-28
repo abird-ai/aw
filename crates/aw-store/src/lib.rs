@@ -375,7 +375,9 @@ const HARNESS_CANDIDATE_SCHEMA: &str = include_str!("../migrations/063_harness_c
 const HARNESS_BINDING_SCHEMA: &str = include_str!("../migrations/064_harness_bindings.sql");
 const PIPELINE_HARNESS_CONSTRAINT_SCHEMA: &str =
     include_str!("../migrations/065_pipeline_harness_constraints.sql");
-const LATEST_SCHEMA_VERSION: i64 = 65;
+const ROUTING_HARNESS_CONSTRAINT_SCHEMA: &str =
+    include_str!("../migrations/066_routing_harness_constraints.sql");
+const LATEST_SCHEMA_VERSION: i64 = 66;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -3244,6 +3246,15 @@ fn initialize(c: &mut Connection) -> Result<()> {
             65,
             "pipeline-harness-constraints",
             PIPELINE_HARNESS_CONSTRAINT_SCHEMA,
+        )?;
+    }
+    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
+    if current == 65 {
+        migrate_source_schema(
+            c,
+            66,
+            "routing-harness-constraints",
+            ROUTING_HARNESS_CONSTRAINT_SCHEMA,
         )?;
     }
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;

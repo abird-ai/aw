@@ -431,6 +431,20 @@ impl Agent {
         self.frozen_harness.as_ref().map(|harness| &harness.pin)
     }
 
+    /// Revalidate and retain the original provider of an adopted native harness.
+    /// This initial fixed composition supports only its exact account/model;
+    /// selecting another target requires explicit native component activation.
+    /// The original registry and provider handle remain authoritative.
+    pub fn frozen_provider_selection(&self) -> Result<Option<ProviderSelection>> {
+        self.frozen_harness
+            .as_ref()
+            .map(|harness| {
+                harness.selection.revalidate()?;
+                Ok(harness.selection.clone())
+            })
+            .transpose()
+    }
+
     /// Prepare initial adoption of the existing native tools, hooks and route.
     /// No registry, grant, history or durable binding changes during preparation.
     ///

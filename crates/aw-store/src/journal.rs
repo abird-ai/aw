@@ -60,7 +60,7 @@ pub struct SessionHandle {
     pending_retry_policy: Arc<Mutex<Option<crate::RetryPolicy>>>,
     source_execution: Option<crate::SandboxExecution>,
     #[cfg(feature = "routing")]
-    pending_routing_operation: Arc<Mutex<Option<String>>>,
+    pending_routing_operation: PendingOperationSlot,
 }
 
 fn authorize_append_or_shared_request(
@@ -454,11 +454,26 @@ impl SessionHandle {
             binding,
         })
     }
-    /// Host-only one-shot binding from a durable Phase-40 route selection to
-    /// the next working Chat admission. It never dispatches by itself.
+    /// Bind the original selected route; it does not grant or dispatch execution.
     #[cfg(feature = "routing")]
     pub fn bind_routing_operation(&self, operation: impl Into<String>) -> Result<()> {
-        let operation = operation.into();
+        self.bind_routing_pending(operation.into()).map(|_| ())
+    }
+
+    #[cfg(feature = "routing")]
+    pub fn bind_routing_operation_scoped(
+        &self,
+        operation: impl Into<String>,
+    ) -> Result<SessionOperationGuard> {
+        let binding = self.bind_routing_pending(operation.into())?;
+        Ok(SessionOperationGuard {
+            slot: self.pending_routing_operation.clone(),
+            binding,
+        })
+    }
+
+    #[cfg(feature = "routing")]
+    fn bind_routing_pending(&self, operation: String) -> Result<Arc<PendingOperation>> {
         if operation.is_empty() || operation.len() > 160 {
             return Err(Error::Config("invalid routing operation ID".into()));
         }
@@ -471,22 +486,107 @@ impl SessionHandle {
                 "a routing operation is already awaiting working admission",
             ));
         }
-        *slot = Some(operation);
-        Ok(())
+        let binding = Arc::new(PendingOperation {
+            operation,
+            #[cfg(feature = "pipelines")]
+            step: None,
+        });
+        *slot = Some(binding.clone());
+        Ok(binding)
     }
 
-    /// Drop only the ephemeral next-begin binding when working admission never
-    /// consumed it. The durable route operation remains inspectable.
+    /// Drop the transient hint only; the original route remains inspectable.
     #[cfg(feature = "routing")]
     pub fn clear_routing_operation(&self, operation: &str) -> Result<()> {
         let mut slot = self
             .pending_routing_operation
             .lock()
             .map_err(|_| Error::Storage("routing binding poisoned"))?;
-        if slot.as_deref() == Some(operation) {
+        if slot
+            .as_ref()
+            .is_some_and(|binding| binding.operation == operation)
+        {
             *slot = None;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "routing")]
+    pub(crate) fn actor(&self) -> &PrincipalId {
+        &self.actor
+    }
+
+    /// Resolve source custody inside routing admission, using only original
+    /// owner IDs. A new route may not replace a same-context retry's route.
+    #[cfg(feature = "routing")]
+    pub(crate) fn routing_source_constraint_in(
+        &self,
+        connection: &Connection,
+        prompt: &str,
+        cursor: &BranchInfo,
+    ) -> Result<crate::harness_binding::HarnessConstraint> {
+        #[cfg(not(feature = "pipelines"))]
+        let _ = prompt;
+        if self
+            .pending_retry_operation
+            .lock()
+            .map_err(|_| Error::Storage("retry binding unavailable"))?
+            .is_some()
+        {
+            return Err(Error::Conflict(
+                "same-context retry must reuse its original route",
+            ));
+        }
+        if self
+            .pending_routing_operation
+            .lock()
+            .map_err(|_| Error::Storage("routing binding unavailable"))?
+            .is_some()
+        {
+            return Err(Error::Conflict(
+                "a route is already awaiting working admission",
+            ));
+        }
+        let branch = branch_in(connection, &self.session, &cursor.id)?;
+        if branch.head != cursor.head || branch.revision != cursor.revision {
+            return Err(Error::Conflict(
+                "routing source changed; reload before admission",
+            ));
+        }
+        if branch.active_run.is_some() {
+            return crate::harness_binding::source_constraint_in(
+                connection,
+                &self.actor,
+                &self.session,
+                &branch.id,
+            );
+        }
+        #[cfg(feature = "pipelines")]
+        if let Some(pipeline) = self
+            .pending_pipeline_operation
+            .lock()
+            .map_err(|_| Error::Storage("pipeline binding unavailable"))?
+            .clone()
+        {
+            return crate::pipelines::pipeline_harness_constraint_in(
+                connection,
+                &self.actor,
+                &pipeline.operation,
+                pipeline
+                    .step
+                    .as_deref()
+                    .ok_or(Error::Storage("pipeline binding lost its original step"))?,
+                &self.session,
+                &branch.id,
+                Some(prompt),
+            );
+        }
+        crate::harness_binding::source_constraint_in(
+            connection,
+            &self.actor,
+            &self.session,
+            &branch.id,
+        )
     }
 
     /// Host-only causal binding. The durable accepted HTTP receipt already
@@ -517,6 +617,7 @@ impl SessionHandle {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn harness_constraint_in(
         &self,
         connection: &Connection,
@@ -525,6 +626,7 @@ impl SessionHandle {
         branch: &BranchInfo,
         retry: Option<&PendingOperation>,
         pipeline: Option<&PendingOperation>,
+        routing: Option<&str>,
     ) -> Result<crate::harness_binding::HarnessConstraint> {
         if let Some(run) = branch.active_run.as_deref() {
             authorize_append_or_shared_run(connection, &identity.actor, run, &self.session)?;
@@ -591,6 +693,43 @@ impl SessionHandle {
         } else {
             selected
         };
+        let selected = if let Some(routing) = routing {
+            #[cfg(feature = "routing")]
+            {
+                if retry.is_some() {
+                    return Err(Error::Conflict(
+                        "same-context retry must reuse its original route",
+                    ));
+                }
+                let constraint = crate::routing::routing_harness_constraint_in(
+                    connection,
+                    &identity.actor,
+                    routing,
+                    &self.session,
+                    &branch.id,
+                    prompt,
+                    Some(identity),
+                )?;
+                if selected
+                    .as_ref()
+                    .is_some_and(|existing| existing != &constraint)
+                {
+                    return Err(Error::Conflict(
+                        "original operation harness constraints disagree",
+                    ));
+                }
+                Some(constraint)
+            }
+            #[cfg(not(feature = "routing"))]
+            {
+                let _ = routing;
+                return Err(Error::Denied(
+                    "routing admission is unavailable in this build",
+                ));
+            }
+        } else {
+            selected
+        };
         match selected {
             Some(constraint) => Ok(constraint),
             None => crate::harness_binding::current_constraint_in(
@@ -636,7 +775,8 @@ impl SessionHandle {
             .pending_routing_operation
             .lock()
             .map_err(|_| Error::Storage("routing binding unavailable"))?
-            .take();
+            .take()
+            .map(|binding| binding.operation.clone());
         #[cfg(not(feature = "routing"))]
         let routing_operation: Option<String> = None;
         Ok(TurnAdmissionBindings {
@@ -706,6 +846,7 @@ impl SessionHandle {
             &b,
             retry_binding.as_deref(),
             pipeline_binding.as_deref(),
+            routing_operation.as_deref(),
         )?;
         crate::harness_binding::validate_constraint_in(
             &tx,
@@ -743,6 +884,7 @@ impl SessionHandle {
                 operation,
                 &self.session,
                 &b,
+                &start.prompt,
                 &start.identity,
             )?;
         }
@@ -1887,6 +2029,14 @@ impl TurnJournal for SessionHandle {
                     .clone();
                 #[cfg(not(feature = "pipelines"))]
                 let pipeline: Option<Arc<PendingOperation>> = None;
+                #[cfg(feature = "routing")]
+                let routing = this
+                    .pending_routing_operation
+                    .lock()
+                    .map_err(|_| Error::Storage("routing binding unavailable"))?
+                    .clone();
+                #[cfg(not(feature = "routing"))]
+                let routing: Option<Arc<PendingOperation>> = None;
                 let mut connection = this.store.connection()?;
                 let transaction = db(connection.transaction())?;
                 let branch = branch_in(&transaction, &this.session, &cursor.id)?;
@@ -1897,6 +2047,7 @@ impl TurnJournal for SessionHandle {
                     &branch,
                     retry.as_deref(),
                     pipeline.as_deref(),
+                    routing.as_ref().map(|binding| binding.operation.as_str()),
                 )?;
                 crate::harness_binding::validate_constraint_in(
                     &transaction,

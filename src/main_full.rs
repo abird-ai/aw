@@ -6368,6 +6368,8 @@ impl Host {
         } else {
             None
         };
+        #[cfg(feature = "routing")]
+        let mut _routing_binding = None;
         let selected = if let Some(selected) = retry_selected {
             Some(selected)
         } else if let Some(account) = self.account_selector.as_deref() {
@@ -6400,9 +6402,11 @@ impl Host {
                     cancelled(cancel.clone()),
                 ))?;
                 if let Some(decision) = decision {
-                    persistent
-                        .handle
-                        .bind_routing_operation(decision.operation.id.clone())?;
+                    _routing_binding = Some(
+                        persistent
+                            .handle
+                            .bind_routing_operation_scoped(decision.operation.id.clone())?,
+                    );
                     self.last_route_operation = Some(decision.operation.id.clone());
                     Some(decision.selection)
                 } else {
@@ -6470,12 +6474,6 @@ impl Host {
         };
         if let Some(canonical) = event_owner.as_deref() {
             let _ = runtime.block_on(self.tools.agent_jobs.deliver_source_events(canonical));
-        }
-        #[cfg(feature = "routing")]
-        if let Some(p) = &self.persistent {
-            if let Some(operation) = self.last_route_operation.as_deref() {
-                let _ = p.handle.clear_routing_operation(operation);
-            }
         }
         if let Ok(turn) = &result {
             let stats =

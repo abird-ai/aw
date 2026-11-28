@@ -508,7 +508,8 @@ mod tests {
         {
             let connection = store.connection().unwrap();
             connection.execute_batch(
-                "DROP TABLE pipeline_harness_constraints;
+                "DROP TABLE routing_harness_constraints;
+                 DROP TABLE pipeline_harness_constraints;
                  DROP TRIGGER pipeline_step_agent_target_immutable;
                  DROP TRIGGER pipeline_step_native_run_immutable;
                  DROP INDEX pipeline_step_native_run;

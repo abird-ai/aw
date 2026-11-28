@@ -1428,6 +1428,57 @@ This establishes selection and admission semantics. Automatic reconstruction of
 missing native implementations, live expected-binding activation, and broader
 routing/planner controller integration remain foundation work.
 
+### Implemented routing and source decision constraints
+
+With the existing `aw-store/routing` feature, bound native admission accepts
+the complete original evidence:
+
+```rust
+let operation = handle.routing_admit_resolved(
+    &input, RoutingSelectionSource::Fixed, target_id,
+)?;
+let _route = handle.bind_routing_operation_scoped(operation.id.clone())?;
+// The selected original receipt is checked again by the working Turn journal.
+```
+
+For classified strategies, `handle.routing_admit_classifier(&input)` records
+intent metadata; the existing routing executor and journal own classifier
+execution and selection. Working binding requires a
+selected receipt. These native methods add no shared Control or MCP capability.
+
+The bound handle resolves existing owner IDs inside admission. An active source
+Turn retains precedence; otherwise a pending pipeline supplies its captured
+constraint, and ordinary new work uses the current default. A new route cannot
+replace a same-context retry's original route. Schema 66 records the source
+constraint on the original routing operation with the same Legacy/Unbound/Exact
+semantics as original runs, without historical backfill.
+
+Before Prompt and again during working admission, the journal verifies original
+actor, Session/branch/head/revision, unconsumed selected receipt, account/model,
+and the canonical routing evidence reconstructed from the effective prompt and
+immutable strategy. Workflow and routing constraints must agree. The actual
+working Agent must retain matching native preparation. The CLI performs that
+preflight before constructing providers or paying for classification.
+
+Classifiers and planners execute their own fixed tool-free protocols. Their
+source candidate is reauthorized at existing hook/provider boundaries; it is not
+an inherited native implementation. Planner source provenance is read through
+its existing original parent Turn coordinates, so no duplicate planner harness
+table is necessary.
+
+Child routing additionally checks the original reserved allocation, active parent
+Turn, retained route/source constraint and deadline before hooks, paid budget
+reservation, provider invocation and consumption. This applies to provisioning;
+independently running child model attempts retain their existing child lifetime.
+Revoked access cannot erase factual provider usage during settlement.
+
+`BudgetJournal` forwards both original harness ports. Child Agents retain their
+own instructions/tools/limits and do not acquire a parent pin by inheritance.
+`Agent::frozen_provider_selection()` returns the revalidated retained native
+selection, or absence for an unbound Agent. Frozen routing uses that handle
+without registering a replacement or selecting a fallback. Child routes also
+avoid replacing a provider account already held by their parent.
+
 ### Resolved preparation and activation — target
 
 The following resolved preparation, binding and activation lifecycle remains

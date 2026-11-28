@@ -705,7 +705,35 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   binding instance, so dropping an old guard cannot clear a later binding.
   Active original-run validation retains its admitted selection while candidate
   access and revocation stay current. No runtime, controller or effect owner is
-  replaced. Routing/planner integration and live activation remain pending.
+  replaced. Routing/planner source integration is recorded below; live activation remains pending.
+
+### Implemented routing and paid-decision source authority
+
+- Schema 66 associates source harness constraints with original routing
+  operations. Historical absence stays absent. No provider/route receipt or
+  execution owner is replaced.
+- Full-input SessionHandle route admission resolves an active original run,
+  pending pipeline receipt, or current default in that order. Same-context
+  retries reuse their original route. The working journal requires route and
+  workflow constraints to agree and verifies canonical input evidence before
+  Prompt and final admission.
+- Classifiers and planners retain their own fixed tool-free protocols. Their
+  source harness establishes provenance and current candidate access, without
+  claiming they execute its instructions or limits. Planner source identity
+  comes directly from its existing parent Session/branch/Turn tuple.
+- Child routing checks its original reserved allocation and active parent before
+  hooks, budget reservation, provider invocation and consumption. Current
+  revocation stops further disclosure/spend; factual settlement still retains
+  known usage. Independently running child model lifetimes are unchanged.
+- Child journals forward the original harness gates. A child has its own native
+  composition; it never inherits a parent execution pin by relabelling.
+- Frozen routing resolves the actual retained provider selection without
+  registration or fallback. Distinct native targets remain unavailable under
+  initial fixed composition. Child routing preserves an account already used
+  by its parent instead of replacing its registration.
+- Scoped route guards reuse the existing operation-binding primitive, including
+  cancellation-safe capture before the blocking admission worker. Live
+  activation and atomic component publication remain open.
 
 ### Entry and exit
 

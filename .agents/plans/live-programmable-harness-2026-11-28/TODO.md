@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints now preserve admitted selection across steps and retry forks; live replacement and activation remain pending.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Live replacement and activation remain pending.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -112,15 +112,23 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Expose authorized binding reads through native, shared Control, attached Rust and MCP.
 - [x] Qualify focused native/Store/controller/transport behavior, strict checks and dependency cuts; results below.
 
-## Uncommitted
-
-### Original pipeline and retry harness constraints
+### `a377bb3` — original pipeline and retry harness constraints
 
 - [x] Preserve exact, explicitly unbound and legacy original-run provenance without backfill.
 - [x] Capture original pipeline selection once, bind exact original attempts and associate native runs transactionally.
 - [x] Resolve retry constraints from the first admitted run; validate input, destination and current authority before Prompt and final admission.
 - [x] Scope transient operation bindings so errors/cancellation cannot contaminate later prompts.
 - [x] Qualify migration, workflow/retry integration and affected feature cuts; results below.
+
+## Uncommitted
+
+### Routing and paid-decision source authority
+
+- [x] Capture original routing source constraints and merge them with workflow pins before working Prompt/admission.
+- [x] Revalidate canonical prompt evidence, actual actor and current candidate access through original routing owners.
+- [x] Reuse original parent-run provenance for planner/delegation source gates without a duplicate snapshot table.
+- [x] Forward child harness gates; preserve provider custody and scoped route cleanup.
+- [x] Qualify migration, native routing, planner/delegation and affected feature cuts; results below.
 
 ### Plan and coordination
 
@@ -1280,7 +1288,10 @@ guards. Remaining public facets/component ports and HP-1–3/V1–V7 exits remai
 Baseline: signed `bc7a28a8b40b6edfe974d6737d59b43ff3ea9324`, which committed
 the initial native adoption slice's exact 26 paths after verifying parent, tree,
 signature and unchanged working-file hashes. No push. The operation-constraint
-slice below is uncommitted and confined to 13 owned paths.
+slice below was committed as signed `a377bb36ee1cf3cc8f0398a1e4d375cb509dc711`
+with its exact 13 owned paths and unchanged working-file hashes. Signature
+verification reports a cryptographically good key matching the accepted parent;
+local signer trust is unknown because the host has no allowed-signers file.
 
 - Schema 65 preserves exact original-run associations, records new explicitly
   unbound admissions and leaves historical absence unchanged. Populated
@@ -1352,3 +1363,73 @@ Next: complete original routing/planner constraint propagation where required,
 then expected-binding activation and exact native installation at eligible
 original admission. Atomic component publication, continuation/retirement custody,
 remaining public facets and HP-1–3/V1–V7 exits remain open.
+
+### Routing/source checkpoint — 2026-11-29
+
+Baseline: signed `a377bb36ee1cf3cc8f0398a1e4d375cb509dc711`.
+This slice is uncommitted; no push.
+
+- Schema 66 records immutable original routing source constraints without
+  backfilling historical operations. Exact, explicitly unbound and legacy
+  constraints remain distinct.
+- Bound SessionHandle route admission accepts the complete RoutingInput and
+  captures original workflow/active-run/default provenance in the original
+  admission transaction. Working admission checks the actual actor, source
+  cursor, canonical effective-prompt evidence, selected provider/model and
+  current candidate authority before consuming its original receipt.
+- Routing uses a scoped binding guard. Working preparation must match the
+  retained native constraint; changing a desired default cannot replace it.
+  A queued retry cannot acquire an unrelated classifier receipt.
+- Classifier and planner calls retain their own fixed tool-free protocols.
+  The parent harness supplies source provenance and current access checks;
+  it is not represented as their executed native composition.
+- Planner and delegation gates reuse the exact original parent Turn's run.
+  Child classifier preflight, budget reservation and route consumption also
+  require their original reserved allocation and matching parent constraint.
+  Revocation prevents new paid work; factual settlement preserves known usage.
+- Child journals forward native harness validation/admission. Children retain
+  their own composition, and same-account child routing reuses the parent's
+  authorized provider custody without replacing its grant.
+- `Agent::frozen_provider_selection()` exposes the actual retained selection
+  after current validation. Main routing requires matching configured target
+  identity and retains that selection instead of registering a replacement.
+- No duplicate planner snapshot table, new execution owner, generic component
+  trait, dependency, Control method or MCP tool was added.
+
+Validation passed on Rust/Cargo 1.95.0:
+
+```sh
+cargo test -p aw-host --features harness,service --test harness_admission --locked --offline
+cargo test -p aw-cli --bin aw --locked --offline typed_routing_planner_and_guardian_step_gate_use_same_parent_actor -- --test-threads=1
+cargo test -p aw-cli --bin aw --locked --offline stable_agent_survives_initial_turn_continues_and_closes_without_reallocation -- --test-threads=1
+cargo test -p aw-store --features routing,pipelines --lib --locked --offline harness -- --test-threads=1
+cargo test -p aw-store --features routing,pipelines --lib --locked --offline routing::tests:: -- --test-threads=1
+cargo check -p aw-cli --locked --offline
+cargo clippy -p aw-cli -p aw-agent-core -p aw-store -p aw-host --features aw-host/harness --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-host -p aw-store --features aw-host/harness,aw-host/service --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-store --features routing --lib --locked --offline --no-deps -- -D warnings
+```
+
+Results: 17 distinct tests passed: six harness Store scenarios, eight additional
+routing scenarios, one native harness scenario and two extended child runtime
+scenarios. Full CLI compilation and strict library Clippy passed, including
+host harness/service and routing-only Store feature cuts. The child runtime
+tests passed against the CLI binary after correcting their fixture to use the
+original SessionHandle. The initial library filter selected zero tests and is
+excluded from the count.
+
+The focused scenarios cover populated 65 → 66 migration, reopened exact/
+unbound/legacy provenance, workflow → routing → working admission, original
+retry lineage, mismatched actor/input/provider/native preparation, current
+candidate revocation before paid work, original parent/allocation liveness and
+known usage after revocation. Review also resolved a cursor/Store lock-order
+risk and the child classifier's missing original-allocation source gate.
+
+All 13 changed Rust roots pass exact-root formatting. Owned whitespace,
+15 JSON examples and 34 relative links pass. The slice owns 18 paths;
+the scoped index is clean. No Cargo or lockfile changes. The pinned 1.98.1
+toolchain remains unqualified here.
+
+Next: expected-binding activation and exact native installation at eligible
+original admission. Atomic component publication, continuation/retirement
+custody, remaining public facets and HP-1–3/V1–V7 exits remain open.

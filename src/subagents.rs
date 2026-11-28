@@ -228,6 +228,21 @@ struct BudgetJournal {
     child_session_id: String,
 }
 impl TurnJournal for BudgetJournal {
+    fn validate_harness<'a>(
+        &'a self,
+        identity: &'a InvocationIdentity,
+        prompt: &'a str,
+        harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
+    ) -> JournalFuture<'a, ()> {
+        self.inner.validate_harness(identity, prompt, harness)
+    }
+    fn begin_with_harness<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: aw_agent_core::HarnessExecutionPin,
+    ) -> JournalFuture<'a, ()> {
+        self.inner.begin_with_harness(start, harness)
+    }
     fn validate_context(&self) -> JournalFuture<'_, ()> {
         self.inner.validate_context()
     }
@@ -340,7 +355,15 @@ impl RoutingJournal for BudgetRoutingJournal {
         input: &'a RoutingInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, ()> {
-        self.inner.authorize(input, identity)
+        Box::pin(async move {
+            self.store.authorize_delegation_routing(
+                &self.actor,
+                &self.root_id,
+                &self.allocation_id,
+                &self.operation_id,
+            )?;
+            self.inner.authorize(input, identity).await
+        })
     }
 
     fn begin<'a>(
@@ -1911,12 +1934,13 @@ impl Service {
                         .ok_or(Error::Storage("fixed child route lost its target"))?;
                     let target = routing_target(strategy, target_id)
                         .map_err(|error| Error::Config(error.to_string()))?;
-                    let selection = crate::routing_runtime::register_target(
+                    let selection = crate::routing_runtime::register_child_target(
                         &scratch,
                         &self.inner.store,
                         &config.profiles,
                         target,
                         config.idle_timeout,
+                        &parent_selection,
                     )?;
                     selection.revalidate()?;
                     let operation = self.inner.store.routing_admit_resolved(
@@ -1947,12 +1971,13 @@ impl Service {
                     {
                         let target = routing_target(strategy, &affinity.target_id)
                             .map_err(|error| Error::Config(error.to_string()))?;
-                        let selection = crate::routing_runtime::register_target(
+                        let selection = crate::routing_runtime::register_child_target(
                             &scratch,
                             &self.inner.store,
                             &config.profiles,
                             target,
                             config.idle_timeout,
+                            &parent_selection,
                         )?;
                         selection.revalidate()?;
                         let operation = self.inner.store.routing_admit_resolved(
@@ -1974,6 +1999,7 @@ impl Service {
                             root,
                             allocation,
                             &scratch,
+                            &parent_selection,
                             config,
                             input,
                             affinity.map(|value| value.revision),
@@ -1982,8 +2008,17 @@ impl Service {
                     }
                 }
                 RoutingMode::RouteEachPrompt => {
-                    self.classify_child_target(ctx, root, allocation, &scratch, config, input, None)
-                        .await?
+                    self.classify_child_target(
+                        ctx,
+                        root,
+                        allocation,
+                        &scratch,
+                        &parent_selection,
+                        config,
+                        input,
+                        None,
+                    )
+                    .await?
                 }
             };
             self.inner.store.routing_consume_for_delegation(
@@ -2009,6 +2044,7 @@ impl Service {
         root: &aw_store::DelegationRootInfo,
         allocation: &aw_store::DelegationChildAllocationInfo,
         scratch: &Agent,
+        parent_selection: &ProviderSelection,
         config: &ChildRoutingConfig,
         input: RoutingInput,
         affinity_expected_revision: Option<u64>,
@@ -2018,12 +2054,13 @@ impl Service {
             .classifier
             .as_ref()
             .ok_or(Error::Storage("classified child route lost its classifier"))?;
-        let classifier_selection = crate::routing_runtime::register_target(
+        let classifier_selection = crate::routing_runtime::register_child_target(
             scratch,
             &self.inner.store,
             &config.profiles,
             classifier,
             config.idle_timeout,
+            parent_selection,
         )?;
         self.authorize_decision(
             ctx,
@@ -2111,12 +2148,13 @@ impl Service {
         }
         let target = routing_target(strategy, &target_id)
             .map_err(|error| Error::Config(error.to_string()))?;
-        let selection = crate::routing_runtime::register_target(
+        let selection = crate::routing_runtime::register_child_target(
             scratch,
             &self.inner.store,
             &config.profiles,
             target,
             config.idle_timeout,
+            parent_selection,
         )?;
         selection.revalidate()?;
         let operation = self
@@ -5446,6 +5484,48 @@ mod tests {
             .select(&owner, "fixture-account", "fixture-model")
             .unwrap();
         let store = SessionStore::in_memory().unwrap();
+        #[cfg(feature = "routing")]
+        {
+            let mut profile = settings().profile;
+            profile.models.push("fixture-not-granted".into());
+            let mut target = aw_routing::RoutingTargetRef {
+                id: "parent-account".into(),
+                account_id: "fixture-account".into(),
+                model: "fixture-model".into(),
+                destination_fingerprint: crate::sessions::destination_fingerprint(&profile)
+                    .unwrap(),
+                description: String::new(),
+            };
+            let profiles = std::collections::BTreeMap::from([("fixture-account".into(), profile)]);
+            let scratch = Agent::builder_from_selection(
+                selected.clone(),
+                AgentOptions::new("fixture-account", "fixture-model"),
+            )
+            .build()
+            .unwrap();
+            let child = crate::routing_runtime::register_child_target(
+                &scratch,
+                &store,
+                &profiles,
+                &target,
+                Duration::from_secs(5),
+                &selected,
+            )
+            .unwrap();
+            assert_eq!(child.identity(), selected.identity());
+            selected.revalidate().unwrap();
+            target.model = "fixture-not-granted".into();
+            assert!(crate::routing_runtime::register_child_target(
+                &scratch,
+                &store,
+                &profiles,
+                &target,
+                Duration::from_secs(5),
+                &selected,
+            )
+            .is_err());
+            selected.revalidate().unwrap();
+        }
         let (root, branch) = store.create(&owner, "Root", binding()).unwrap();
         let bridge = actor_owner(&store, &owner, &root.id, 2);
         let context = ToolContext {
@@ -6632,6 +6712,50 @@ mod tests {
                 .len(),
             1
         );
+
+        // The budget wrapper preserves the original child's harness authority
+        // gate before any context projection or model attempt reservation.
+        let child_journal = BudgetJournal {
+            inner: Arc::new(
+                store
+                    .activate(&actor, &child_session, &child_binding.branch_id)
+                    .unwrap()
+                    .1,
+            ),
+            store: store.clone(),
+            actor: actor.clone(),
+            root_id: relations[0].delegation_root_id.clone().unwrap(),
+            child_session_id: child_session.clone(),
+        };
+        child_journal
+            .validate_harness(&identity, "child continuation", None)
+            .await
+            .unwrap();
+        let inherited_pin = aw_agent_core::HarnessExecutionPin {
+            revision: "hrev_parent".into(),
+            digest: "0".repeat(64),
+            binding_revision: 1,
+        };
+        assert!(matches!(
+            child_journal
+                .validate_harness(&identity, "child continuation", Some(&inherited_pin))
+                .await,
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            child_journal
+                .begin_with_harness(
+                    TurnStart {
+                        turn_id: 2,
+                        prompt: "child continuation".into(),
+                        identity: identity.clone(),
+                    },
+                    inherited_pin,
+                )
+                .await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let child_wake_ctx = ToolContext {
             actor: actor.clone(),

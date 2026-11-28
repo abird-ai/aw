@@ -1130,3 +1130,269 @@ impl PlannerJournal for PlannerJournalHandle {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness_binding::{
+        constraint_from_run_in, current_constraint_in,
+        tests::{completed, create, definition, turn_start, PrivateTemp},
+        HarnessConstraint,
+    };
+    use aw_agent_core::{CompletionMeta, HarnessExecutionPin, TurnJournal, Usage};
+
+    #[tokio::test]
+    async fn planner_retains_parent_harness_and_settles_usage_after_revocation() {
+        let temp = PrivateTemp::new();
+        let owner = PrincipalId::new("internal:fixture:planner-harness-owner").unwrap();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let (session, branch, reference) = create(&store, &owner, &temp.0);
+        let mut original_definition = definition();
+        original_definition.limits.max_children = 4;
+        original_definition.limits.max_depth = 1;
+        let candidate = store
+            .host_harness_prepare(
+                &owner,
+                &reference,
+                "planner-source",
+                original_definition.clone(),
+            )
+            .unwrap();
+        let binding = store
+            .host_harness_bind_native(
+                &owner,
+                &reference,
+                &reference,
+                candidate.revision.as_str(),
+                &candidate.digest,
+            )
+            .unwrap();
+        let pin = HarnessExecutionPin {
+            revision: binding.revision,
+            digest: binding.digest,
+            binding_revision: binding.binding_revision,
+        };
+        original_definition.name = "future planner source".into();
+        let future = store
+            .host_harness_prepare(&owner, &reference, "planner-future", original_definition)
+            .unwrap();
+        let (_, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        let start = turn_start(&owner);
+        handle
+            .begin_with_harness(start.clone(), pin.clone())
+            .await
+            .unwrap();
+        {
+            let connection = store.connection().unwrap();
+            // Fixture-only future activation must not replace the source Turn.
+            connection
+                .execute(
+                    "UPDATE agent_state_current SET desired_harness_revision=?1,harness_binding_rev=2
+                     WHERE session_id=?2 AND branch_id=?3",
+                    params![future.revision.as_str(), session.id, branch.id],
+                )
+                .unwrap();
+            assert_eq!(
+                current_constraint_in(&connection, &owner, &session.id, &branch.id).unwrap(),
+                HarnessConstraint::Exact(HarnessExecutionPin {
+                    revision: future.revision.as_str().to_owned(),
+                    digest: future.digest,
+                    binding_revision: 2,
+                })
+            );
+            let active = branch_in(&connection, &session.id, &branch.id)
+                .unwrap()
+                .active_run
+                .unwrap();
+            assert_eq!(
+                constraint_from_run_in(&connection, &active).unwrap(),
+                HarnessConstraint::Exact(pin),
+            );
+        }
+        let strategy = store
+            .routing_strategy_define(
+                &owner,
+                RoutingStrategyDefinition {
+                    name: "planner-harness-source".into(),
+                    role: "planner".into(),
+                    mode: RoutingMode::Fixed,
+                    fixed_target: Some("planner".into()),
+                    classifier: None,
+                    candidates: vec![aw_routing::RoutingTargetRef {
+                        id: "planner".into(),
+                        account_id: start.identity.account_id.clone(),
+                        model: start.identity.model.clone(),
+                        destination_fingerprint: "0".repeat(64),
+                        description: "planner source fixture".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        let input = PlannerInput {
+            strategy_revision_id: strategy.revision_id,
+            evidence: PlannerEvidence {
+                task: "retain the admitted parent's source authority".into(),
+                allowed_roles: vec!["worker".into()],
+                max_tasks: 1,
+            },
+            timeout_seconds: 30,
+        };
+        let mut worker_definition = strategy.definition;
+        worker_definition.name = "planner-child-source".into();
+        worker_definition.role = "worker".into();
+        worker_definition.mode = RoutingMode::RouteEachPrompt;
+        worker_definition.fixed_target = None;
+        worker_definition.candidates[0].id = "worker".into();
+        let mut classifier = worker_definition.candidates[0].clone();
+        classifier.id = "classifier".into();
+        worker_definition.classifier = Some(classifier);
+        let mut alternative = worker_definition.candidates[0].clone();
+        alternative.id = "alternative".into();
+        alternative.model = "alternative-model".into();
+        worker_definition.candidates.push(alternative);
+        let worker = store
+            .routing_strategy_define(&owner, worker_definition)
+            .unwrap();
+        let limits = crate::DelegationLimits {
+            max_children_created: 4,
+            max_active_children: 2,
+            max_model_attempts: 4,
+            max_depth: 1,
+            deadline_seconds: 60,
+        };
+        let operation = store
+            .planner_admit(
+                &owner,
+                &session.id,
+                &branch.id,
+                start.turn_id,
+                limits,
+                Some(&worker.revision_id),
+                &input,
+                &start.identity,
+            )
+            .unwrap();
+        let journal = store.planner_journal(owner.clone(), &operation.id).unwrap();
+        journal.authorize(&input, &start.identity).await.unwrap();
+        let (_, allocation) = store
+            .reserve_delegation_child(
+                &owner,
+                &session.id,
+                &branch.id,
+                start.turn_id,
+                limits,
+                Some(&worker.revision_id),
+                1,
+            )
+            .unwrap();
+        let user = crate::user_for_principal(&store.connection().unwrap(), &owner)
+            .unwrap()
+            .unwrap();
+        let set_membership = |status: &str| {
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE domain_memberships SET status=?1 WHERE user_id=?2",
+                    params![status, user],
+                )
+                .unwrap();
+        };
+
+        set_membership("revoked");
+        assert!(journal.authorize(&input, &start.identity).await.is_err());
+        assert!(journal.begin(&input, &start.identity).await.is_err());
+        assert!(store
+            .reserve_delegation_child(
+                &owner,
+                &session.id,
+                &branch.id,
+                start.turn_id,
+                limits,
+                Some(&worker.revision_id),
+                1,
+            )
+            .is_err());
+        set_membership("active");
+        let root = store.delegation_root(&owner, &operation.root_id).unwrap();
+        assert_eq!(root.children_created, 1);
+        assert_eq!(root.model_attempts_started, 0);
+
+        journal.begin(&input, &start.identity).await.unwrap();
+        set_membership("revoked");
+        assert!(journal.authorize(&input, &start.identity).await.is_err());
+        // A failed release gate must still preserve the original paid attempt's
+        // usage. Settlement does not grant permission to dispatch again.
+        journal
+            .finish(&PlannerResult {
+                outcome: Outcome::Failed,
+                proposal: None,
+                meta: Some(CompletionMeta {
+                    finish_reason: "stop".into(),
+                    usage: Usage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(5),
+                    },
+                }),
+                error: Some("source authority revoked after planner intent".into()),
+            })
+            .await
+            .unwrap();
+        set_membership("active");
+        let root = store.delegation_root(&owner, &operation.root_id).unwrap();
+        assert_eq!(root.model_attempts_started, 1);
+        assert_eq!(root.model_attempts_finished, 1);
+        assert_eq!(root.input_tokens_known, 7);
+        assert_eq!(root.output_tokens_known, 5);
+        assert_eq!(root.calls_without_complete_usage, 0);
+        assert_eq!(
+            store
+                .planner_operation(&owner, &operation.id)
+                .unwrap()
+                .state,
+            "failed"
+        );
+        assert!(store
+            .planner_tasks(&owner, &operation.id)
+            .unwrap()
+            .is_empty());
+        let route = store
+            .routing_admit_classifier(
+                &owner,
+                &worker.revision_id,
+                &session.id,
+                &branch.id,
+                "worker",
+                "fixture-child",
+                &"0".repeat(64),
+                &"0".repeat(64),
+            )
+            .unwrap();
+        store
+            .authorize_delegation_routing(&owner, &operation.root_id, &allocation.id, &route.id)
+            .unwrap();
+        handle.finish(completed(&start)).await.unwrap();
+        assert!(store
+            .authorize_delegation_routing(&owner, &operation.root_id, &allocation.id, &route.id)
+            .is_err());
+        assert!(store
+            .reserve_delegation_routing_attempt(
+                &owner,
+                &operation.root_id,
+                &allocation.id,
+                &route.id,
+                &start.identity,
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .delegation_root(&owner, &operation.root_id)
+                .unwrap()
+                .model_attempts_started,
+            1,
+        );
+        store
+            .fail_delegation_child_allocation(&owner, &allocation.id, "fixture complete")
+            .unwrap();
+    }
+}

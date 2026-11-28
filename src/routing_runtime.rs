@@ -1,6 +1,6 @@
 use crate::sessions::PersistentSession;
 use aw::{config, Agent, Error, ProviderSelection, Result};
-use aw_agent_core::RoutingInput;
+use aw_agent_core::{RoutingInput, TurnJournal};
 use aw_routing::{candidate_options, target, RoutingEvidence, RoutingMode, RoutingTargetRef};
 use aw_store::{RoutingOperationInfo, RoutingSelectionSource};
 use std::{collections::BTreeMap, future::Future};
@@ -78,6 +78,16 @@ pub(crate) fn register_target(
     idle_timeout: std::time::Duration,
 ) -> Result<ProviderSelection> {
     let profile = target_profile(profiles, target)?;
+    if let Some(selected) = agent.frozen_provider_selection()? {
+        if selected.identity().account_id != target.account_id
+            || selected.identity().model != target.model
+        {
+            return Err(Error::Denied(
+                "frozen native routing requires its original installed account/model",
+            ));
+        }
+        return Ok(selected);
+    }
     if profile.oauth_connector.is_some() {
         #[cfg(feature = "oidc")]
         {
@@ -101,6 +111,29 @@ pub(crate) fn register_target(
     agent
         .provider_accounts()
         .select(agent.actor(), &target.account_id, &target.model)
+}
+
+/// Child decisions share the parent's live registry. Reuse its current account
+/// without replacing the grant that the original parent Turn still owns.
+pub(crate) fn register_child_target(
+    agent: &Agent,
+    store: &aw_store::SessionStore,
+    profiles: &BTreeMap<String, config::Profile>,
+    target: &RoutingTargetRef,
+    idle_timeout: std::time::Duration,
+    parent: &ProviderSelection,
+) -> Result<ProviderSelection> {
+    if target.account_id != parent.identity().account_id {
+        return register_target(agent, store, profiles, target, idle_timeout);
+    }
+    let _ = target_profile(profiles, target)?;
+    parent.revalidate()?;
+    if target.model == parent.identity().model {
+        return Ok(parent.clone());
+    }
+    agent
+        .provider_accounts()
+        .select(&parent.identity().actor, &target.account_id, &target.model)
 }
 
 pub(crate) fn preflight_strategy(
@@ -165,6 +198,13 @@ where
     else {
         return Ok(None);
     };
+    // Reject missing native custody or incompatible original operation constraints
+    // before routing can construct a provider or pay for a classifier decision.
+    let identity = agent.default_identity()?;
+    persistent
+        .handle
+        .validate_harness(&identity, prompt, agent.harness_execution_pin())
+        .await?;
     let strategy = &resolved.strategy.definition;
     let profiles = preflight_strategy(environment.file_config, strategy)?;
     let input = routing_input(
@@ -175,9 +215,6 @@ where
         prompt,
         environment.request_timeout,
     )?;
-    let input_sha = input.digest()?;
-    let candidate_sha = input.candidate_ids_digest()?;
-
     match strategy.mode {
         RoutingMode::Fixed => {
             let target_id = strategy
@@ -193,15 +230,8 @@ where
                 target,
                 environment.idle_timeout,
             )?;
-            let operation = persistent.store.routing_admit_resolved(
-                &persistent.actor,
-                &resolved.strategy.revision_id,
-                persistent.handle.session_id(),
-                &branch.id,
-                &options.role,
-                &options.lineage,
-                &input_sha,
-                &candidate_sha,
+            let operation = persistent.handle.routing_admit_resolved(
+                &input,
                 RoutingSelectionSource::Fixed,
                 target_id,
             )?;
@@ -235,15 +265,8 @@ where
                 // intentionally process-local and is never persisted as affinity
                 // authority; destination/model pins below survive process restart.
                 selection.revalidate()?;
-                let operation = persistent.store.routing_admit_resolved(
-                    &persistent.actor,
-                    &resolved.strategy.revision_id,
-                    persistent.handle.session_id(),
-                    &branch.id,
-                    &options.role,
-                    &options.lineage,
-                    &input_sha,
-                    &candidate_sha,
+                let operation = persistent.handle.routing_admit_resolved(
+                    &input,
                     RoutingSelectionSource::Affinity,
                     &affinity.target_id,
                 )?;
@@ -256,9 +279,7 @@ where
                 agent,
                 persistent,
                 &profiles,
-                resolved.strategy.revision_id.as_str(),
                 strategy,
-                options,
                 input,
                 affinity.map(|affinity| affinity.revision),
                 environment.idle_timeout,
@@ -271,9 +292,7 @@ where
             agent,
             persistent,
             &profiles,
-            resolved.strategy.revision_id.as_str(),
             strategy,
-            options,
             input,
             None,
             environment.idle_timeout,
@@ -289,9 +308,7 @@ async fn classify<C>(
     agent: &Agent,
     persistent: &PersistentSession,
     profiles: &BTreeMap<String, config::Profile>,
-    revision_id: &str,
     strategy: &aw_routing::RoutingStrategyDefinition,
-    options: &RoutingOptions,
     input: RoutingInput,
     affinity_expected_revision: Option<u64>,
     idle_timeout: std::time::Duration,
@@ -308,17 +325,7 @@ where
     // Construct the tool-free evaluator before durable admission so a local
     // extension/configuration error cannot leave an unstarted route behind.
     let executor = agent.routing_executor()?;
-    let branch = persistent.handle.branch()?;
-    let operation = persistent.store.routing_admit_classifier(
-        &persistent.actor,
-        revision_id,
-        persistent.handle.session_id(),
-        &branch.id,
-        &options.role,
-        &options.lineage,
-        &input.digest()?,
-        &input.candidate_ids_digest()?,
-    )?;
+    let operation = persistent.handle.routing_admit_classifier(&input)?;
     let journal = match persistent
         .store
         .routing_classifier_journal(persistent.actor.clone(), &operation.id)

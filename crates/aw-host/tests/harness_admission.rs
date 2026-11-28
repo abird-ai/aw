@@ -184,6 +184,8 @@ async fn frozen_native_candidate_drives_original_turn_and_recovers_exact_provena
         &branch.id,
         provider.clone(),
     );
+    assert!(agent.frozen_provider_selection().unwrap().is_none());
+    let original_identity = agent.default_identity().unwrap();
     assert!(service
         .harnesses()
         .binding(&context, &canonical)
@@ -230,6 +232,8 @@ async fn frozen_native_candidate_drives_original_turn_and_recovers_exact_provena
         definition.instructions.join("\n\n")
     );
     assert_eq!(agent.options().max_output_bytes, 128);
+    let selected = agent.frozen_provider_selection().unwrap().unwrap();
+    assert_eq!(selected.identity(), &original_identity);
 
     // A rejected replacement leaves the actual Agent and original binding intact.
     let mut replacement = definition.clone();
@@ -267,7 +271,12 @@ async fn frozen_native_candidate_drives_original_turn_and_recovers_exact_provena
     assert_eq!(retired.load(Ordering::Relaxed), 0);
 
     let turn = agent
-        .prompt("first exact turn", std::future::pending(), |_| Ok(()))
+        .prompt_as(
+            &selected,
+            "first exact turn",
+            std::future::pending(),
+            |_| Ok(()),
+        )
         .await
         .unwrap();
     assert_eq!(turn.answer, "original loop result");
@@ -352,4 +361,13 @@ async fn frozen_native_candidate_drives_original_turn_and_recovers_exact_provena
         Some(binding)
     );
     assert_eq!(provider.prompts.lock().unwrap().len(), 2);
+
+    let restored_selection = missing.frozen_provider_selection().unwrap().unwrap();
+    assert_eq!(restored_selection.identity(), &original_identity);
+    missing
+        .provider_accounts()
+        .revoke(&original_identity.account_id)
+        .unwrap();
+    assert!(missing.frozen_provider_selection().is_err());
+    assert!(restored_selection.revalidate().is_err());
 }

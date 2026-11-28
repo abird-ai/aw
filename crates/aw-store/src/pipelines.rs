@@ -1869,7 +1869,8 @@ mod tests {
             let c = store.connection().unwrap();
             // Reconstruct the actual predecessor shape, preserving its exact rows only.
             c.execute_batch(
-                "DROP TABLE pipeline_harness_constraints;
+                "DROP TABLE routing_harness_constraints;
+                 DROP TABLE pipeline_harness_constraints;
                  DROP TRIGGER pipeline_step_agent_target_immutable;
                  DROP TRIGGER pipeline_step_native_run_immutable;
                  DROP INDEX pipeline_step_native_run;
@@ -1902,7 +1903,7 @@ mod tests {
             assert_eq!(
                 c.pragma_query_value(None, "user_version", |row| row.get::<_, u64>(0))
                     .unwrap(),
-                65
+                crate::LATEST_SCHEMA_VERSION as u64
             );
             assert_eq!(
                 constraint_from_run_in(&c, &exact_run).unwrap(),

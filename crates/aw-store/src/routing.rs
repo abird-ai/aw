@@ -1,4 +1,5 @@
 use super::*;
+use crate::harness_binding::HarnessConstraint;
 use aw_agent_core::{
     InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, RoutingInput,
     RoutingJournal, RoutingResult,
@@ -508,15 +509,81 @@ fn authorize_route_scope(
     Ok((user, branch))
 }
 
-pub(crate) fn consume_working_route_in(
+pub(crate) fn constraint_from_route_in(
+    c: &Connection,
+    operation: &str,
+) -> Result<HarnessConstraint> {
+    let row: Option<(Option<String>, Option<String>, Option<String>, Option<u64>)> = db(c
+        .query_row(
+            "SELECT h.operation_id,h.revision,c.digest,h.binding_revision
+             FROM routing_operations o
+             LEFT JOIN routing_harness_constraints h ON h.operation_id=o.id
+             LEFT JOIN harness_candidates c ON c.revision=h.revision WHERE o.id=?1",
+            [operation],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional())?;
+    match row {
+        Some((None, None, None, None)) => Ok(HarnessConstraint::Legacy),
+        Some((Some(_), None, None, Some(0))) => Ok(HarnessConstraint::Unbound),
+        Some((Some(_), Some(revision), Some(digest), Some(binding_revision))) => {
+            let pin = aw_agent_core::HarnessExecutionPin {
+                revision,
+                digest,
+                binding_revision,
+            };
+            pin.validate()?;
+            Ok(HarnessConstraint::Exact(pin))
+        }
+        None => Err(Error::Denied("routing operation unavailable")),
+        _ => Err(Error::Storage("invalid routing harness constraint")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn require_routing_evidence_in(
+    c: &Connection,
+    revision: &str,
+    role: &str,
+    lineage: &str,
+    prompt: &str,
+    input_sha256: &str,
+    candidate_ids_sha256: &str,
+) -> Result<()> {
+    if prompt.trim().is_empty() || prompt.len() > aw_routing::MAX_ROUTING_INPUT_BYTES {
+        return Err(Error::Limit("routing evidence exceeds configured bound"));
+    }
+    let strategy = strategy_revision_row(c, revision)?;
+    let evidence = aw_routing::RoutingEvidence {
+        strategy_revision_id: revision.into(),
+        role: role.into(),
+        lineage: lineage.into(),
+        prompt: prompt.into(),
+        candidates: routing_error(aw_routing::candidate_options(&strategy.definition))?,
+    };
+    if strategy.definition.role != role
+        || routing_error(evidence.sha256())? != input_sha256
+        || routing_error(evidence.candidate_ids_sha256())? != candidate_ids_sha256
+    {
+        return Err(Error::Denied(
+            "routing evidence differs from the original prompt/strategy",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the original selected route, never a caller-supplied replacement pin.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn routing_harness_constraint_in(
     c: &Connection,
     actor: &PrincipalId,
     operation_id: &str,
     session: &str,
-    branch: &BranchInfo,
-    identity: &InvocationIdentity,
-) -> Result<()> {
-    let user = ensure_user_for_principal(c, actor)?;
+    branch: &str,
+    prompt: &str,
+    identity: Option<&InvocationIdentity>,
+) -> Result<HarnessConstraint> {
+    let (user, branch) = authorize_route_scope(c, actor, session, branch)?;
     let op = operation_row(c, operation_id)?;
     if op.actor_user_id != user
         || op.session_id != session
@@ -525,23 +592,57 @@ pub(crate) fn consume_working_route_in(
         || op.branch_revision != branch.revision
         || op.state != "selected"
         || op.consumed_at.is_some()
-        || identity.actor != *actor
+        || identity.is_some_and(|identity| identity.actor != *actor)
     {
         return Err(Error::Conflict(
             "routing receipt does not match this exact working Chat admission",
         ));
     }
-    let target_id = op
-        .selected_target_id
-        .as_deref()
-        .ok_or(Error::Storage("selected routing receipt has no target"))?;
-    let strategy = strategy_revision_row(c, &op.revision_id)?;
-    let target = routing_error(strategy_target(&strategy.definition, target_id))?;
-    if target.account_id != identity.account_id || target.model != identity.model {
-        return Err(Error::Denied(
-            "working provider selection differs from the durable routing receipt",
-        ));
+    require_routing_evidence_in(
+        c,
+        &op.revision_id,
+        &op.role,
+        &op.lineage,
+        prompt,
+        &op.input_sha256,
+        &op.candidate_ids_sha256,
+    )?;
+    if let Some(identity) = identity {
+        let target_id = op
+            .selected_target_id
+            .as_deref()
+            .ok_or(Error::Storage("selected routing receipt has no target"))?;
+        let strategy = strategy_revision_row(c, &op.revision_id)?;
+        let target = routing_error(strategy_target(&strategy.definition, target_id))?;
+        if target.account_id != identity.account_id || target.model != identity.model {
+            return Err(Error::Denied(
+                "working provider selection differs from the durable routing receipt",
+            ));
+        }
     }
+    let constraint = constraint_from_route_in(c, operation_id)?;
+    crate::harness_binding::authorize_constraint_in(c, actor, session, &branch.id, &constraint)?;
+    Ok(constraint)
+}
+
+pub(crate) fn consume_working_route_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    operation_id: &str,
+    session: &str,
+    branch: &BranchInfo,
+    prompt: &str,
+    identity: &InvocationIdentity,
+) -> Result<()> {
+    let _ = routing_harness_constraint_in(
+        c,
+        actor,
+        operation_id,
+        session,
+        &branch.id,
+        prompt,
+        Some(identity),
+    )?;
     let changed = db(c.execute(
         "UPDATE routing_operations
          SET working_identity_json=?1,consumed_at=?2,updated_at=?2
@@ -552,6 +653,181 @@ pub(crate) fn consume_working_route_in(
         return Err(Error::Conflict("routing receipt was already consumed"));
     }
     Ok(())
+}
+
+impl SessionHandle {
+    fn admit_route(
+        &self,
+        input: &RoutingInput,
+        source: RoutingSelectionSource,
+        target_id: Option<&str>,
+    ) -> Result<RoutingOperationInfo> {
+        input.validate()?;
+        let branch = self.branch()?;
+        let store = self.store();
+        let mut c = store.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let (_, current) = authorize_route_scope(&tx, self.actor(), self.session_id(), &branch.id)?;
+        if current.head != branch.head || current.revision != branch.revision {
+            return Err(Error::Conflict(
+                "routing source cursor changed; reload before admission",
+            ));
+        }
+        let input_sha256 = input.digest()?;
+        let candidate_ids_sha256 = input.candidate_ids_digest()?;
+        require_routing_evidence_in(
+            &tx,
+            &input.evidence.strategy_revision_id,
+            &input.evidence.role,
+            &input.evidence.lineage,
+            &input.evidence.prompt,
+            &input_sha256,
+            &candidate_ids_sha256,
+        )?;
+        let constraint = self.routing_source_constraint_in(&tx, &input.evidence.prompt, &branch)?;
+        let out = routing_admit_in(
+            &tx,
+            self.actor(),
+            &input.evidence.strategy_revision_id,
+            self.session_id(),
+            &branch.id,
+            &input.evidence.role,
+            &input.evidence.lineage,
+            &input_sha256,
+            &candidate_ids_sha256,
+            source,
+            target_id,
+            &constraint,
+        )?;
+        db(tx.commit())?;
+        Ok(out)
+    }
+
+    /// Admit a route from this handle's original workflow/Turn owner.
+    pub fn routing_admit_resolved(
+        &self,
+        input: &RoutingInput,
+        source: RoutingSelectionSource,
+        target_id: &str,
+    ) -> Result<RoutingOperationInfo> {
+        if source == RoutingSelectionSource::Classifier {
+            return Err(Error::Config(
+                "resolved routing source cannot be classifier".into(),
+            ));
+        }
+        self.admit_route(input, source, Some(target_id))
+    }
+
+    /// Admit a classifier decision while retaining the original source constraint.
+    pub fn routing_admit_classifier(&self, input: &RoutingInput) -> Result<RoutingOperationInfo> {
+        self.admit_route(input, RoutingSelectionSource::Classifier, None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn routing_admit_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    strategy_revision_id: &str,
+    session: &str,
+    branch: &str,
+    role: &str,
+    lineage: &str,
+    input_sha256: &str,
+    candidate_ids_sha256: &str,
+    source: RoutingSelectionSource,
+    target_id: Option<&str>,
+    constraint: &HarnessConstraint,
+) -> Result<RoutingOperationInfo> {
+    bounded_label(role, 64, "invalid routing role")?;
+    bounded_label(lineage, 128, "invalid routing lineage")?;
+    digest(input_sha256)?;
+    digest(candidate_ids_sha256)?;
+    let (user, branch) = authorize_route_scope(c, actor, session, branch)?;
+    let strategy = strategy_revision_row(c, strategy_revision_id)?;
+    if strategy.definition.role != role {
+        return Err(Error::Conflict(
+            "routing operation role differs from strategy role",
+        ));
+    }
+    match source {
+        RoutingSelectionSource::Fixed => {
+            if strategy.definition.mode != RoutingMode::Fixed
+                || target_id != strategy.definition.fixed_target.as_deref()
+            {
+                return Err(Error::Conflict(
+                    "fixed routing selection differs from strategy",
+                ));
+            }
+        }
+        RoutingSelectionSource::Affinity => {
+            if strategy.definition.mode != RoutingMode::RouteOnce {
+                return Err(Error::Conflict(
+                    "affinity is valid only for route-once strategy",
+                ));
+            }
+            let affinity = affinity_row(c, &user, session, &branch.id, role, lineage)?.ok_or(
+                Error::Conflict("routing affinity disappeared; reselect explicitly"),
+            )?;
+            if affinity.strategy_revision_id != strategy.revision_id
+                || Some(affinity.target_id.as_str()) != target_id
+            {
+                return Err(Error::Conflict(
+                    "routing affinity differs from selected strategy/target",
+                ));
+            }
+        }
+        RoutingSelectionSource::Classifier => {
+            if !matches!(
+                strategy.definition.mode,
+                RoutingMode::RouteOnce | RoutingMode::RouteEachPrompt
+            ) || target_id.is_some()
+            {
+                return Err(Error::Conflict(
+                    "classifier admission differs from routing strategy",
+                ));
+            }
+        }
+    }
+    if let Some(target_id) = target_id {
+        let _ = routing_error(strategy_target(&strategy.definition, target_id))?;
+    }
+    let count: i64 = db(c.query_row("SELECT count(*) FROM routing_operations", [], |r| r.get(0)))?;
+    if count >= MAX_ROUTING_OPERATIONS {
+        return Err(Error::Limit(
+            "routing operation limit reached; rotate/archive store explicitly",
+        ));
+    }
+    let id = id("routeop")?;
+    let state = if target_id.is_some() {
+        "selected"
+    } else {
+        "admitted"
+    };
+    let at = now();
+    db(c.execute(
+        "INSERT INTO routing_operations(id,strategy_id,revision_id,actor_user_id,session_id,branch_id,branch_head,branch_revision,role,lineage,mode,selection_source,input_sha256,candidate_ids_sha256,state,selected_target_id,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?17)",
+        params![id,strategy.strategy_id,strategy.revision_id,user,session,branch.id,branch.head,branch.revision,role,lineage,mode_str(strategy.definition.mode),source.as_str(),input_sha256,candidate_ids_sha256,state,target_id,at],
+    ))?;
+    crate::harness_binding::authorize_constraint_in(c, actor, session, &branch.id, constraint)?;
+    match constraint {
+        HarnessConstraint::Legacy => {}
+        HarnessConstraint::Unbound => {
+            db(c.execute(
+                "INSERT INTO routing_harness_constraints(operation_id,revision,binding_revision) VALUES(?1,NULL,0)",
+                [&id],
+            ))?;
+        }
+        HarnessConstraint::Exact(pin) => {
+            pin.validate()?;
+            db(c.execute(
+                "INSERT INTO routing_harness_constraints(operation_id,revision,binding_revision) VALUES(?1,?2,?3)",
+                params![id, pin.revision, pin.binding_revision],
+            ))?;
+        }
+    }
+    operation_row(c, &id)
 }
 
 impl SessionStore {
@@ -894,82 +1170,24 @@ impl SessionStore {
         source: RoutingSelectionSource,
         target_id: Option<&str>,
     ) -> Result<RoutingOperationInfo> {
-        bounded_label(role, 64, "invalid routing role")?;
-        bounded_label(lineage, 128, "invalid routing lineage")?;
-        digest(input_sha256)?;
-        digest(candidate_ids_sha256)?;
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (user, branch) = authorize_route_scope(&tx, actor, session, branch)?;
-        let strategy = strategy_revision_row(&tx, strategy_revision_id)?;
-        if strategy.definition.role != role {
-            return Err(Error::Conflict(
-                "routing operation role differs from strategy role",
-            ));
-        }
-        match source {
-            RoutingSelectionSource::Fixed => {
-                if strategy.definition.mode != RoutingMode::Fixed
-                    || target_id != strategy.definition.fixed_target.as_deref()
-                {
-                    return Err(Error::Conflict(
-                        "fixed routing selection differs from strategy",
-                    ));
-                }
-            }
-            RoutingSelectionSource::Affinity => {
-                if strategy.definition.mode != RoutingMode::RouteOnce {
-                    return Err(Error::Conflict(
-                        "affinity is valid only for route-once strategy",
-                    ));
-                }
-                let affinity = affinity_row(&tx, &user, session, &branch.id, role, lineage)?
-                    .ok_or(Error::Conflict(
-                        "routing affinity disappeared; reselect explicitly",
-                    ))?;
-                if affinity.strategy_revision_id != strategy.revision_id
-                    || Some(affinity.target_id.as_str()) != target_id
-                {
-                    return Err(Error::Conflict(
-                        "routing affinity differs from selected strategy/target",
-                    ));
-                }
-            }
-            RoutingSelectionSource::Classifier => {
-                if !matches!(
-                    strategy.definition.mode,
-                    RoutingMode::RouteOnce | RoutingMode::RouteEachPrompt
-                ) || target_id.is_some()
-                {
-                    return Err(Error::Conflict(
-                        "classifier admission differs from routing strategy",
-                    ));
-                }
-            }
-        }
-        if let Some(target_id) = target_id {
-            let _ = routing_error(strategy_target(&strategy.definition, target_id))?;
-        }
-        let count: i64 =
-            db(tx.query_row("SELECT count(*) FROM routing_operations", [], |r| r.get(0)))?;
-        if count >= MAX_ROUTING_OPERATIONS {
-            return Err(Error::Limit(
-                "routing operation limit reached; rotate/archive store explicitly",
-            ));
-        }
-        let id = id("routeop")?;
-        let state = if target_id.is_some() {
-            "selected"
-        } else {
-            "admitted"
-        };
-        let at = now();
-        db(tx.execute(
-            "INSERT INTO routing_operations(id,strategy_id,revision_id,actor_user_id,session_id,branch_id,branch_head,branch_revision,role,lineage,mode,selection_source,input_sha256,candidate_ids_sha256,state,selected_target_id,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?17)",
-            params![id,strategy.strategy_id,strategy.revision_id,user,session,branch.id,branch.head,branch.revision,role,lineage,mode_str(strategy.definition.mode),source.as_str(),input_sha256,candidate_ids_sha256,state,target_id,at],
-        ))?;
-        let out = operation_row(&tx, &id)?;
+        let _ = authorize_route_scope(&tx, actor, session, branch)?;
+        let constraint = crate::harness_binding::source_constraint_in(&tx, actor, session, branch)?;
+        let out = routing_admit_in(
+            &tx,
+            actor,
+            strategy_revision_id,
+            session,
+            branch,
+            role,
+            lineage,
+            input_sha256,
+            candidate_ids_sha256,
+            source,
+            target_id,
+            &constraint,
+        )?;
         db(tx.commit())?;
         Ok(out)
     }
@@ -1101,6 +1319,21 @@ impl SessionStore {
                 "selected routing operation cannot be consumed by this child allocation",
             ));
         }
+        crate::subagents::require_delegation_routing_source_in(
+            &tx,
+            actor,
+            &allocation.root_id,
+            allocation_id,
+            operation_id,
+        )?;
+        let constraint = constraint_from_route_in(&tx, operation_id)?;
+        crate::harness_binding::authorize_constraint_in(
+            &tx,
+            actor,
+            &op.session_id,
+            &op.branch_id,
+            &constraint,
+        )?;
         let target_id = op.selected_target_id.as_deref().ok_or(Error::Storage(
             "selected child routing operation has no target",
         ))?;
@@ -1309,6 +1542,7 @@ impl RoutingJournalHandle {
         let user = ensure_user_for_principal(c, &self.actor)?;
         let op = operation_row(c, &self.operation_id)?;
         if op.actor_user_id != user
+            || identity.actor != self.actor
             || !states.contains(&op.state.as_str())
             || op.revision_id != input.evidence.strategy_revision_id
             || op.role != input.evidence.role
@@ -1325,6 +1559,23 @@ impl RoutingJournalHandle {
                 "routing source branch changed; working prompt must be re-admitted",
             ));
         }
+        require_routing_evidence_in(
+            c,
+            &op.revision_id,
+            &op.role,
+            &op.lineage,
+            &input.evidence.prompt,
+            &op.input_sha256,
+            &op.candidate_ids_sha256,
+        )?;
+        let constraint = constraint_from_route_in(c, &op.id)?;
+        crate::harness_binding::authorize_constraint_in(
+            c,
+            &self.actor,
+            &op.session_id,
+            &op.branch_id,
+            &constraint,
+        )?;
         let strategy = strategy_revision_row(c, &op.revision_id)?;
         let classifier = strategy
             .definition
@@ -1534,6 +1785,19 @@ mod tests {
         std::iter::repeat_n(c, 64).collect()
     }
 
+    fn input(strategy: &RoutingStrategyRevisionInfo, prompt: &str) -> RoutingInput {
+        RoutingInput {
+            evidence: aw_routing::RoutingEvidence {
+                strategy_revision_id: strategy.revision_id.clone(),
+                role: strategy.definition.role.clone(),
+                lineage: "main".into(),
+                prompt: prompt.into(),
+                candidates: aw_routing::candidate_options(&strategy.definition).unwrap(),
+            },
+            timeout_seconds: 30,
+        }
+    }
+
     fn identity(actor: &PrincipalId, account: &str, model: &str) -> InvocationIdentity {
         InvocationIdentity {
             actor: actor.clone(),
@@ -1721,6 +1985,7 @@ mod tests {
         let strategy = store
             .routing_strategy_define(&actor, strategy(RoutingMode::Fixed))
             .unwrap();
+        let input = input(&strategy, "hello");
         let route = store
             .routing_admit_resolved(
                 &actor,
@@ -1729,8 +1994,8 @@ mod tests {
                 &branch.id,
                 "main",
                 "main",
-                &sha('a'),
-                &sha('b'),
+                &input.digest().unwrap(),
+                &input.candidate_ids_digest().unwrap(),
                 RoutingSelectionSource::Fixed,
                 "fast",
             )
@@ -1760,9 +2025,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(linked, route.id);
-        assert!(
-            consume_working_route_in(&c, &actor, &linked, &session.id, &branch, &working,).is_err()
-        );
+        assert!(consume_working_route_in(
+            &c,
+            &actor,
+            &linked,
+            &session.id,
+            &branch,
+            "hello",
+            &working,
+        )
+        .is_err());
     }
 
     #[test]
@@ -1983,5 +2255,415 @@ mod tests {
             .unwrap();
         assert_eq!(op.state, "selected");
         assert!(store.routing_attempt(&actor, &op.id).unwrap().is_none());
+    }
+    #[tokio::test]
+    async fn harness_routing_constraints_retain_source_and_working_identity() {
+        use crate::harness_binding::{
+            constraint_from_run_in,
+            tests::{completed, create, definition, turn_start, PrivateTemp},
+        };
+        use aw_agent_core::{HarnessExecutionPin, Outcome};
+
+        let temp = PrivateTemp::new();
+        let actor = PrincipalId::new("internal:fixture:routing-harness").unwrap();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let (session, branch, reference) = create(&store, &actor, &temp.0);
+        let first = store
+            .host_harness_prepare(&actor, &reference, "first", definition())
+            .unwrap();
+        let pin = HarnessExecutionPin {
+            revision: first.revision.as_str().into(),
+            digest: first.digest,
+            binding_revision: 1,
+        };
+        store
+            .host_harness_bind_native(&actor, &reference, &reference, &pin.revision, &pin.digest)
+            .unwrap();
+        let first_run = {
+            let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
+            let start = turn_start(&actor);
+            handle
+                .begin_with_harness(start.clone(), pin.clone())
+                .await
+                .unwrap();
+            handle.finish(completed(&start)).await.unwrap();
+            store
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT id FROM runs WHERE session_id=?1 AND turn_id=1",
+                    [&session.id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        let mut fixed_definition = strategy(RoutingMode::Fixed);
+        fixed_definition.name = "fixed-route".into();
+        let fixed = store
+            .routing_strategy_define(&actor, fixed_definition)
+            .unwrap();
+        let classifier = store
+            .routing_strategy_define(&actor, strategy(RoutingMode::RouteEachPrompt))
+            .unwrap();
+        let (legacy_session, legacy_branch, _) = create(&store, &actor, &temp.0);
+        let historical = {
+            let (_, handle) = store
+                .activate(&actor, &legacy_session.id, &legacy_branch.id)
+                .unwrap();
+            handle
+                .routing_admit_resolved(
+                    &input(&fixed, "historical"),
+                    RoutingSelectionSource::Fixed,
+                    "fast",
+                )
+                .unwrap()
+        };
+        {
+            let c = store.connection().unwrap();
+            // Reconstruct schema65 with existing native run and routing receipt.
+            c.execute_batch(
+                "DROP TABLE routing_harness_constraints;
+                 UPDATE store_meta SET value='65' WHERE key='schema_epoch';
+                 UPDATE schema_meta SET schema_epoch=65,activation_epoch=65,migration_phase='ready' WHERE singleton=1;
+                 UPDATE migration_lease SET holder_client_id=NULL,current_epoch=65,target_epoch=NULL,lease_expires_at=NULL WHERE singleton=1;
+                 PRAGMA user_version=65;"
+            ).unwrap();
+        }
+        drop(store);
+        let store = SessionStore::open(&temp.0).unwrap();
+        {
+            let c = store.connection().unwrap();
+            assert_eq!(
+                c.pragma_query_value(None, "user_version", |row| row.get::<_, u64>(0))
+                    .unwrap(),
+                66
+            );
+            assert_eq!(
+                constraint_from_run_in(&c, &first_run).unwrap(),
+                HarnessConstraint::Exact(pin.clone())
+            );
+            assert_eq!(
+                constraint_from_route_in(&c, &historical.id).unwrap(),
+                HarnessConstraint::Legacy
+            );
+        }
+        let mut future_definition = definition();
+        future_definition.name = "future".into();
+        let future = store
+            .host_harness_prepare(&actor, &reference, "future", future_definition)
+            .unwrap();
+        let future_pin = HarnessExecutionPin {
+            revision: future.revision.as_str().into(),
+            digest: future.digest,
+            binding_revision: 2,
+        };
+        let (view, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
+        let prompt = "template[original working prompt]";
+        let classifier_input = input(&classifier, prompt);
+        let route = handle.routing_admit_classifier(&classifier_input).unwrap();
+        let journal = store
+            .routing_classifier_journal(actor.clone(), &route.id)
+            .unwrap();
+        let classifier_identity = identity(&actor, "router", "judge-model");
+        let working = identity(&actor, "fast", "fast-model");
+        let (unbound_session, unbound_branch, _) = create(&store, &actor, &temp.0);
+        let (_, unbound) = store
+            .activate(&actor, &unbound_session.id, &unbound_branch.id)
+            .unwrap();
+        let unbound_input = input(&fixed, "explicit unbound");
+        let unbound_route = unbound
+            .routing_admit_resolved(&unbound_input, RoutingSelectionSource::Fixed, "fast")
+            .unwrap();
+
+        #[cfg(feature = "pipelines")]
+        let pipeline = {
+            use aw_pipeline::{PipelineDefinition, PipelineLimits, PipelineStep};
+            let definition = store
+                .pipeline_define(
+                    &actor,
+                    PipelineDefinition {
+                        name: "routing-source".into(),
+                        description: String::new(),
+                        limits: PipelineLimits::default(),
+                        steps: vec![PipelineStep::Agent {
+                            id: "work".into(),
+                            role: "main".into(),
+                        }],
+                    },
+                )
+                .unwrap();
+            store
+                .pipeline_admit_manual(
+                    &actor,
+                    &definition.pipeline_id,
+                    None,
+                    None,
+                    "routing-source",
+                    "raw pipeline prompt",
+                    Some(&session.id),
+                    Some(&branch.id),
+                )
+                .unwrap()
+        };
+        {
+            let c = store.connection().unwrap();
+            // Fixture-only future-default mutation; no activation API is introduced.
+            for (session, branch) in [
+                (&session.id, &branch.id),
+                (&unbound_session.id, &unbound_branch.id),
+            ] {
+                c.execute("UPDATE agent_state_current SET desired_harness_revision=?1,harness_binding_rev=2,rev=rev+1 WHERE session_id=?2 AND branch_id=?3",
+                    params![future_pin.revision, session, branch]).unwrap();
+            }
+            assert_eq!(
+                constraint_from_route_in(&c, &route.id).unwrap(),
+                HarnessConstraint::Exact(pin.clone())
+            );
+            assert_eq!(
+                constraint_from_route_in(&c, &unbound_route.id).unwrap(),
+                HarnessConstraint::Unbound
+            );
+            assert!(c.execute("UPDATE routing_harness_constraints SET binding_revision=9 WHERE operation_id=?1", [&route.id]).is_err());
+            assert!(c
+                .execute(
+                    "DELETE FROM routing_harness_constraints WHERE operation_id=?1",
+                    [&unbound_route.id]
+                )
+                .is_err());
+        }
+        #[cfg(feature = "pipelines")]
+        {
+            let attempt = match store.pipeline_next(&actor, &pipeline.id).unwrap() {
+                crate::PipelineDirective::Agent { attempt, .. } => attempt,
+                other => panic!("unexpected {other:?}"),
+            };
+            let effective = "template[raw pipeline prompt]";
+            store
+                .pipeline_note_agent_target(
+                    &actor,
+                    &pipeline.id,
+                    &attempt.id,
+                    &session.id,
+                    &branch.id,
+                    effective,
+                )
+                .unwrap();
+            let guard = handle
+                .bind_pipeline_attempt_scoped(&pipeline.id, &attempt.id)
+                .unwrap();
+            assert!(handle
+                .routing_admit_resolved(
+                    &input(&fixed, "raw pipeline prompt"),
+                    RoutingSelectionSource::Fixed,
+                    "fast"
+                )
+                .is_err());
+            let route = handle
+                .routing_admit_resolved(
+                    &input(&fixed, effective),
+                    RoutingSelectionSource::Fixed,
+                    "fast",
+                )
+                .unwrap();
+            assert_eq!(
+                constraint_from_route_in(&store.connection().unwrap(), &route.id).unwrap(),
+                HarnessConstraint::Exact(pin.clone())
+            );
+            drop(guard);
+        }
+
+        let mut other_actor = classifier_identity.clone();
+        other_actor.actor = PrincipalId::new("internal:fixture:other-router").unwrap();
+        assert!(journal
+            .authorize(&classifier_input, &other_actor)
+            .await
+            .is_err());
+        let mut changed_input = classifier_input.clone();
+        changed_input.evidence.prompt = "substituted".into();
+        assert!(journal
+            .authorize(&changed_input, &classifier_identity)
+            .await
+            .is_err());
+        journal
+            .authorize(&classifier_input, &classifier_identity)
+            .await
+            .unwrap();
+        let user = crate::user_for_principal(&store.connection().unwrap(), &actor)
+            .unwrap()
+            .unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE domain_memberships SET status='revoked' WHERE user_id=?1",
+                [&user],
+            )
+            .unwrap();
+        assert!(journal
+            .begin(&classifier_input, &classifier_identity)
+            .await
+            .is_err());
+        assert!(store.routing_attempt(&actor, &route.id).unwrap().is_none());
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE domain_memberships SET status='active' WHERE user_id=?1",
+                [&user],
+            )
+            .unwrap();
+        let invocation = journal
+            .begin(&classifier_input, &classifier_identity)
+            .await
+            .unwrap();
+        assert!(
+            matches!(invocation.purpose, InvocationPurpose::Routing { ref operation_id, .. } if operation_id == &route.id)
+        );
+        journal
+            .finish(&RoutingResult {
+                outcome: Outcome::Completed,
+                proposal: Some(aw_routing::RoutingProposal {
+                    candidate_id: "fast".into(),
+                }),
+                meta: None,
+                error: None,
+            })
+            .await
+            .unwrap();
+
+        let guard = handle
+            .bind_routing_operation_scoped(route.id.clone())
+            .unwrap();
+        assert!(handle
+            .validate_harness(&working, prompt, None)
+            .await
+            .is_err());
+        assert!(handle
+            .validate_harness(&working, prompt, Some(&future_pin))
+            .await
+            .is_err());
+        assert!(handle
+            .validate_harness(&working, "substituted", Some(&pin))
+            .await
+            .is_err());
+        handle
+            .validate_harness(&working, prompt, Some(&pin))
+            .await
+            .unwrap();
+        let start = TurnStart {
+            turn_id: view.session.next_turn,
+            prompt: prompt.into(),
+            identity: working.clone(),
+        };
+        handle
+            .begin_with_harness(start.clone(), pin.clone())
+            .await
+            .unwrap();
+        let mut failed = completed(&start);
+        failed.outcome = Outcome::Failed;
+        failed.answer.clear();
+        failed.error = Some("fixture stopped before provider dispatch".into());
+        handle.finish(failed).await.unwrap();
+        drop(guard);
+        let operation: String = store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT operation_id FROM runs WHERE session_id=?1 AND turn_id=?2",
+                params![session.id, start.turn_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let original = store.authorize_retry(&actor, &operation).unwrap();
+        assert_eq!(
+            original.routing_operation_id.as_deref(),
+            Some(route.id.as_str())
+        );
+        let fork = store
+            .fork(
+                &actor,
+                &session.id,
+                "retained-route-retry",
+                &original.origin_head,
+            )
+            .unwrap();
+        let (retry_view, retry) = store.activate(&actor, &session.id, &fork.id).unwrap();
+        let retry_guard = retry
+            .bind_retry_operation_scoped(operation.clone())
+            .unwrap();
+        assert!(retry.routing_admit_classifier(&classifier_input).is_err());
+        retry
+            .validate_harness(&working, prompt, Some(&pin))
+            .await
+            .unwrap();
+        let retry_start = TurnStart {
+            turn_id: retry_view.session.next_turn,
+            ..start.clone()
+        };
+        retry
+            .begin_with_harness(retry_start.clone(), pin.clone())
+            .await
+            .unwrap();
+        retry.finish(completed(&retry_start)).await.unwrap();
+        drop(retry_guard);
+        {
+            let c = store.connection().unwrap();
+            let mut statement = c
+                .prepare("SELECT id FROM runs WHERE operation_id=?1 ORDER BY attempt_no")
+                .unwrap();
+            let runs = statement
+                .query_map([&operation], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(runs.len(), 2);
+            for run in runs {
+                assert_eq!(
+                    constraint_from_run_in(&c, &run).unwrap(),
+                    HarnessConstraint::Exact(pin.clone())
+                );
+            }
+        }
+        let guard = unbound
+            .bind_routing_operation_scoped(unbound_route.id.clone())
+            .unwrap();
+        unbound
+            .validate_harness(&working, &unbound_input.evidence.prompt, None)
+            .await
+            .unwrap();
+        assert!(unbound
+            .validate_harness(&working, &unbound_input.evidence.prompt, Some(&future_pin))
+            .await
+            .is_err());
+        let unbound_start = TurnStart {
+            turn_id: 1,
+            prompt: unbound_input.evidence.prompt.clone(),
+            identity: working,
+        };
+        unbound.begin(unbound_start.clone()).await.unwrap();
+        unbound.finish(completed(&unbound_start)).await.unwrap();
+        drop(guard);
+        drop((journal, handle, unbound, retry));
+        drop(store);
+        let reopened = SessionStore::open(&temp.0).unwrap();
+        let c = reopened.connection().unwrap();
+        assert_eq!(
+            constraint_from_route_in(&c, &historical.id).unwrap(),
+            HarnessConstraint::Legacy
+        );
+        assert_eq!(
+            constraint_from_route_in(&c, &unbound_route.id).unwrap(),
+            HarnessConstraint::Unbound
+        );
+        assert_eq!(
+            constraint_from_route_in(&c, &route.id).unwrap(),
+            HarnessConstraint::Exact(pin)
+        );
+        let consumed = operation_row(&c, &route.id).unwrap();
+        assert!(consumed.consumed_at.is_some());
+        assert_eq!(
+            attempt_row(&c, &route.id).unwrap().unwrap().state,
+            "completed"
+        );
     }
 }
