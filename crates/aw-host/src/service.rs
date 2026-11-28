@@ -1,8 +1,8 @@
 //! Typed native access to the host's original Agent, Input and execution owners.
 //!
 //! This facade shares a `SessionStore`; it does not create another Agent,
-//! lifecycle owner, runtime or mutation ledger. Direct send and cancel use
-//! operation identity in the original Queue and Control custody. Other methods
+//! lifecycle owner, runtime or mutation ledger. Keyed creation, send and cancel
+//! use operation identity in original construction, Queue and Control custody. Other methods
 //! retain their existing native mutation semantics. `Control` projects the same
 //! APIs into the bounded v2 contract without owning an attached transport.
 
@@ -24,13 +24,13 @@ pub use aw_store::{
     PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget, SessionBinding,
 };
 pub use aw_store::{
-    AgentTurnResult, AgentTurnView, HostOperationOutcome, HostOperationReceipt, TurnAttachment,
-    TurnStatus, MAX_TURN_ANSWER_BYTES,
+    AgentCreateReceipt, AgentCreateState, AgentTurnResult, AgentTurnView, HostOperationReceipt,
+    TurnAttachment, TurnStatus, MAX_TURN_ANSWER_BYTES,
 };
 pub use control::Control;
 pub use execution::{AgentExecutionOwner, Jobs};
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
-pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig};
+pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig, AgentCreator};
 pub use operations::Operations;
 
 /// Reusable native service over the host's existing durable Store.

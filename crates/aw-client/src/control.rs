@@ -19,11 +19,11 @@
 use crate::{Error, Result};
 use aw_control::{
     AgentAccessView, AgentPage, AgentRef, AgentView, Call, CancelReceipt, CancelTurnRequest,
-    DescribeRequest, EditAgentRequest, GetAgentRequest, GetJobRequest, GetOperationRequest,
-    InputSubmission, JobLookup, ListAgentAccessRequest, ListAgentsRequest, OperationKey,
-    OperationLookup, Outcome, Request, RequestId, Response, ResultValue, SendTextRequest,
-    SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnRef, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES,
+    CreateAgentRequest, DescribeRequest, EditAgentRequest, GetAgentRequest, GetJobRequest,
+    GetOperationRequest, InputSubmission, JobLookup, ListAgentAccessRequest, ListAgentsRequest,
+    OperationKey, OperationLookup, Outcome, Request, RequestId, Response, ResultValue,
+    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnRef,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -146,6 +146,37 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
+    /// Publish through original keyed construction custody and activate the
+    /// original live owner. Success returns its published Agent view.
+    ///
+    /// An activation error can follow durable publication. Inspect `operation`
+    /// with the same key before explicitly recovering; no automatic retry follows.
+    pub async fn create(
+        &mut self,
+        operation_key: OperationKey,
+        request: CreateAgentRequest,
+    ) -> Result<AgentView> {
+        let project = request
+            .destination_project()
+            .unwrap_or_else(|| self.description.origin_agent_ref.project_ref())
+            .to_owned();
+        match self
+            .call(Call::AgentsCreate(request), Some(operation_key))
+            .await?
+        {
+            ResultValue::AgentsCreate(agent) if agent.agent_ref.project_ref() == project => {
+                Ok(agent)
+            }
+            ResultValue::AgentsCreate(_) => {
+                self.transport = None;
+                Err(Error::Protocol(
+                    "created Agent differs from the bound destination Project",
+                ))
+            }
+            _ => self.unexpected_result(),
+        }
+    }
+
     /// Change a title at an exact revision. This has no keyed replay receipt.
     /// A lost reply requires inspecting current state before a deliberate new CAS.
     pub async fn edit(&mut self, request: EditAgentRequest) -> Result<AgentView> {
@@ -245,7 +276,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
-    /// Observe original send/cancel custody without submitting or replaying it.
+    /// Observe original create/send/cancel custody without submitting or replaying it.
     ///
     /// A missing locator is a snapshot at this owner, not proof that a lost
     /// request had no effects. No automatic retry follows either lookup result.
@@ -280,6 +311,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             if request.operation_key.as_str().len() > self.description.limits.operation_key_bytes as usize)
             || matches!(&call, Call::AgentsSend(request)
             if request.text.len() > self.description.limits.text_bytes as usize)
+            || matches!(&call, Call::AgentsCreate(request)
+            if request.task.as_ref().is_some_and(|task| task.len() > self.description.limits.text_bytes as usize))
         {
             return Err(Error::Protocol("control request exceeds advertised limit"));
         }

@@ -19,11 +19,12 @@ impl Service {
 }
 
 impl Operations<'_> {
-    /// Find an original send/cancel by key in the trusted caller/origin scope.
+    /// Find an original create/send/cancel by key in the trusted caller/origin scope.
     ///
-    /// The original Store checks current origin and target View permissions in
-    /// the same read snapshot as the receipt. It returns current Queue/Control
-    /// custody, including unresolved controls, without replaying an operation.
+    /// The original Store checks current origin and any published target View
+    /// in the same read snapshot as the receipt. It returns original creation,
+    /// Queue or Control custody, including unresolved states, without replay.
+    /// A creation receipt has no target until the Agent is published.
     ///
     /// None means no locator was retained at the read instant. It is not proof
     /// that a concurrent attempt cannot be accepted, or permission to issue a

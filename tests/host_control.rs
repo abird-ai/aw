@@ -15,7 +15,7 @@ use aw_control::{
     TurnStatus,
 };
 use aw_host::{CallContext, Control, Service};
-use aw_store::{HostOperationOutcome, QueueState, SessionBinding, SessionStore};
+use aw_store::{HostOperationReceipt, QueueState, SessionBinding, SessionStore};
 use aw_store_api::SessionBackend as _;
 use std::{
     io::{self, Cursor, Write},
@@ -233,6 +233,28 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         panic!()
     };
     assert_eq!(description.origin_agent_ref, agent_ref);
+    assert!(!description
+        .capabilities
+        .supports(aw_control::Method::AgentsCreate));
+    let unsupported = control.dispatch(request(
+        "create-without-capability",
+        Call::AgentsCreate(aw_control::CreateAgentRequest::default()),
+        Some("unsupported-create"),
+    ));
+    let Outcome::Error(unsupported) = unsupported.outcome else {
+        panic!()
+    };
+    assert_eq!(unsupported.code, aw_control::ErrorCode::Unsupported);
+    assert_eq!(
+        unsupported.effect_state,
+        aw_control::EffectState::NotStarted
+    );
+    assert!(service
+        .operations()
+        .get(&context, "unsupported-create")
+        .unwrap()
+        .is_none());
+
     let ResultValue::AgentsGet(snapshot) = result(&replies[1]) else {
         panic!()
     };
@@ -267,10 +289,14 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         .get(&context, "durable-send")
         .unwrap()
         .unwrap();
-    assert_eq!(native_pending.agent_ref, canonical);
-    let HostOperationOutcome::Send(native_pending) = native_pending.outcome else {
+    let HostOperationReceipt::Send {
+        agent_ref: observed_ref,
+        receipt: native_pending,
+    } = native_pending
+    else {
         panic!()
     };
+    assert_eq!(observed_ref, canonical);
     assert_eq!(native_pending, accepted);
     let pending_request = request(
         "observe-pending",
@@ -724,10 +750,14 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         .get(&context, "durable-send")
         .unwrap()
         .unwrap();
-    assert_eq!(native_settled.agent_ref, canonical);
-    let HostOperationOutcome::Send(native_settled) = native_settled.outcome else {
+    let HostOperationReceipt::Send {
+        agent_ref: observed_ref,
+        receipt: native_settled,
+    } = native_settled
+    else {
         panic!()
     };
+    assert_eq!(observed_ref, canonical);
     assert_eq!(
         native_settled.request_id,
         send_observation.receipt.request_id
@@ -753,10 +783,14 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         .get(&context, "durable-cancel")
         .unwrap()
         .unwrap();
-    assert_eq!(native_cancel.agent_ref, canonical);
-    let HostOperationOutcome::Cancel(native_cancel) = native_cancel.outcome else {
+    let HostOperationReceipt::Cancel {
+        agent_ref: observed_ref,
+        receipt: native_cancel,
+    } = native_cancel
+    else {
         panic!()
     };
+    assert_eq!(observed_ref, canonical);
     assert_eq!(native_cancel.request_id, cancelled.request_id);
     assert_eq!(native_cancel.turn_id, cancelled.turn_id.get());
     assert_eq!(native_cancel.state, aw_store::ActorControlState::Applied);

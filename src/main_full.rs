@@ -4788,8 +4788,10 @@ fn parse_agent_create_request(params: &serde_json::Value) -> Result<aw_store::Ag
     })
 }
 
-impl aw::headless::AgentCreatePort for StdioAgentCreatePort {
-    fn apply(&self, request_id: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+impl StdioAgentCreatePort {
+    // Resolve current trusted provider configuration for each call. Both legacy
+    // and canonical control entry points reuse this original activation route.
+    fn creator(&self) -> Result<aw::agent_lifecycle::HostAgentCreator> {
         let stable_user = self.store.current_user(&self.caller)?;
         let child_actor = aw_store::stable_user_principal(&stable_user.user_id)?;
         let configured = aw::configured_provider_selection_for_actor(
@@ -4807,15 +4809,40 @@ impl aw::headless::AgentCreatePort for StdioAgentCreatePort {
             self.tools.clone(),
             child_router,
         )?;
-        let creator = aw::agent_lifecycle::HostAgentCreator::new(
+        aw::agent_lifecycle::HostAgentCreator::new(
             self.store.clone(),
             self.caller.clone(),
             self.current_agent_ref.clone(),
             self.binding.clone(),
             self.execution_site.clone(),
             activation,
-        )?;
-        let created = creator.create(request_id, parse_agent_create_request(&params)?)?;
+        )
+    }
+}
+
+impl aw_host::AgentCreator for StdioAgentCreatePort {
+    fn caller(&self) -> &aw_agent_core::PrincipalId {
+        &self.caller
+    }
+
+    fn current_agent_ref(&self) -> &str {
+        &self.current_agent_ref
+    }
+
+    fn create(
+        &self,
+        operation_key: &str,
+        request: aw_store::AgentCreateRequest,
+    ) -> Result<aw_store::AgentSnapshot> {
+        self.creator()?.create_keyed(operation_key, request)
+    }
+}
+
+impl aw::headless::AgentCreatePort for StdioAgentCreatePort {
+    fn apply(&self, request_id: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        let created = self
+            .creator()?
+            .create(request_id, parse_agent_create_request(&params)?)?;
         Ok(serde_json::json!({
             "ref":created.canonical_ref,
             "rev":created.rev,
@@ -6043,13 +6070,13 @@ impl Host {
                     .ok_or(Error::Storage(
                         "canonical Agent ref is missing its Agent segment",
                     ))?;
-                self.control_port = Some(Arc::new(aw_host::Control::new(
+                let control = aw_host::Control::new(
                     aw_host::Service::from_store(persistent.store.clone()),
                     persistent.actor.clone(),
                     canonical.clone(),
                     current_project_ref.clone(),
                     router.clone(),
-                )?));
+                )?;
                 self.agent_state_port = Some(Arc::new(StdioAgentStatePort {
                     store: persistent.store.clone(),
                     caller: persistent.actor.clone(),
@@ -6063,7 +6090,7 @@ impl Host {
                     current_project_ref,
                     source_metadata: None,
                 }));
-                self.agent_create_owner = Some(Arc::new(StdioAgentCreatePort {
+                let creator = Arc::new(StdioAgentCreatePort {
                     store: persistent.store.clone(),
                     caller: persistent.actor.clone(),
                     current_agent_ref: canonical.clone(),
@@ -6073,7 +6100,9 @@ impl Host {
                     account_selector: self.account_selector.clone(),
                     tools: self.tools.clone(),
                     router: router.clone(),
-                }));
+                });
+                self.control_port = Some(Arc::new(control.with_creator(creator.clone())?));
+                self.agent_create_owner = Some(creator);
                 self.agent_inputs_owner =
                     Some(Arc::new(aw::agent_lifecycle::HostAgentInputs::new(
                         persistent.store.clone(),

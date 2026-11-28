@@ -10,7 +10,7 @@ See [owner contract](../../.agents/docs/LOCAL-OWNER.md) and [protocol](../../.ag
 
 ## Typed control over existing stdio pipes
 
-`StdioClient` supports `describe`, Agent `list/get/edit/admission/access_list/access_set`, direct `send`, exact-Turn `job` observation and `cancel`, and read-only `operation` lookup. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
+`StdioClient` supports `describe`, Agent `list/get/edit/admission/access_list/access_set`, advertised `create`, direct `send`, exact-Turn `job` observation and `cancel`, and read-only `operation` lookup. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
 
 ```rust
 use aw_client::{
@@ -39,10 +39,11 @@ Retain the operation key and exact request when recovering an uncertain result. 
 After explicitly reattaching to the same authenticated owner and origin, use
 `client.operation(&operation_key).await?` to observe original custody without
 resubmitting its request. The result echoes the key and contains either the
-original send receipt with its Agent ref or the original cancel receipt with its
-exact Turn ref. Queue and Control states remain distinct; unresolved
-Prepared/Unknown/Inspected controls can be observed without redelivery.
-Authorization is checked against current origin and target visibility.
+original creation, send or cancellation receipt. Creation has a published Agent
+ref only after Applied; sends identify their Agent and cancellations their exact
+Turn. Construction, Queue and Control states remain distinct. Unresolved
+construction or Control receipts can be inspected without repeating effects.
+Authorization checks current origin and any published target visibility.
 
 A missing operation means no retained locator existed at that owner's read
 instant. It does not prove that a lost request had no effects, wait for an
@@ -52,6 +53,52 @@ the read, not the original mutation. Lookup exposes no input text, journal
 content, authority metadata, or hidden storage locator.
 
 Acceptance records work in the original Queue. The current root Agent still needs its original host drive path to run queued work; existing child workers use their original wake and execution path. A pending submission does not imply a started Turn, and an applied cancellation receipt does not imply terminal completion.
+
+### Create an Agent through its original owner
+
+`create(operation_key, CreateAgentRequest)` is available when the host advertises
+`agents.create`. The host supplies the trusted execution binding and existing
+activation route. A successful call returns the published `AgentView`.
+
+```rust
+use aw_client::{
+    contracts::{AgentView, CreateAgentRequest, OperationKey},
+    StdioClient,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+async fn create_reviewer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    client: &mut StdioClient<R, W>,
+    operation_key: OperationKey,
+) -> aw_client::Result<AgentView> {
+    client.create(operation_key, CreateAgentRequest {
+        title: Some("Reviewer".into()),
+        task: Some("Review the current project.".into()),
+        ..Default::default()
+    }).await
+}
+```
+
+The request can select canonical Agent or settled Turn history through `from`,
+an explicit `project_ref`, a title, an initial task, private/inherited/custom
+access, and automatic or existing Sandbox selection. Inherited access requires
+an Agent source. Without an explicit Project, history selects its source Project;
+otherwise the bound origin supplies it. Cross-Project construction still obeys
+the original destination and explicit-Sandbox rules. Titles are at most 160
+bytes, tasks 64 KiB, and custom access lists 512 grants, within the overall frame
+bound. Provider settings, execution sites and credentials are host configuration.
+
+Every create, including one without a task, uses the caller/origin/key namespace
+shared with send/cancel. Exact recovery observes the same original construction;
+changing semantic arguments under an existing key conflicts.
+
+Publication and activation are separate facts. An activation failure can follow
+durable Agent publication and initial-task acceptance. After an uncertain call,
+`operation(&key)` returns `OperationView::AgentsCreate(CreateAgentReceipt)`:
+Prepared/Rejected/Unknown have an explicit absent target; Applied identifies the
+published Agent. Applied does not establish current runtime readiness. Inspect
+that receipt before deliberately recovering the exact request under the same
+key. The SDK never retries, activates from a read, or generates recovery keys.
 
 ### Inspect and edit Agent state
 

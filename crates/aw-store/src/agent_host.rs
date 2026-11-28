@@ -947,6 +947,34 @@ impl SessionStore {
         context: &AgentCreateContext,
         request: AgentCreateRequest,
     ) -> Result<AgentSnapshot> {
+        self.agent_create_in(actor, context, request, None)
+    }
+
+    /// Canonical keyed creation, sharing send/cancel's caller and origin scope.
+    /// Publication and task preparation retain their original custody owners.
+    pub fn host_agent_create(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        operation_key: &str,
+        context: &AgentCreateContext,
+        request: AgentCreateRequest,
+    ) -> Result<AgentSnapshot> {
+        if context.current_agent_ref.as_deref() != Some(origin_ref) {
+            return Err(Error::Denied(
+                "host creation origin differs from its trusted context",
+            ));
+        }
+        self.agent_create_in(actor, context, request, Some(operation_key))
+    }
+
+    fn agent_create_in(
+        &self,
+        actor: &PrincipalId,
+        context: &AgentCreateContext,
+        request: AgentCreateRequest,
+        operation_key: Option<&str>,
+    ) -> Result<AgentSnapshot> {
         crate::validate_binding(&context.binding)?;
         validate_execution_site(&context.execution_site)?;
         let current_project = parse_project_ref(&context.current_project_ref)?;
@@ -998,13 +1026,48 @@ impl SessionStore {
             validate_initial_custom_access(grants)?;
         }
 
+        let host_operation = if let Some(key) = operation_key {
+            let origin_ref = context.current_agent_ref.as_deref().ok_or(Error::Denied(
+                "keyed Agent creation requires a bound current Agent",
+            ))?;
+            let fingerprint = agent_create_fingerprint(
+                context,
+                &request,
+                source.as_ref().map(|(canonical, _, _)| canonical.as_str()),
+                &selected_project,
+                title,
+            )?;
+            let mut connection = self.connection()?;
+            let tx = db(connection.transaction())?;
+            let operation = crate::host_operation::HostCreateOperation::prepare(
+                &tx,
+                actor,
+                origin_ref,
+                key,
+                fingerprint,
+                request.task.is_some(),
+            )?;
+            let replay = operation.replay_in(&tx)?;
+            db(tx.commit())?;
+            if let Some(snapshot) = replay {
+                return Ok(snapshot);
+            }
+            Some(operation)
+        } else {
+            None
+        };
+        let request_id = host_operation
+            .as_ref()
+            .map(crate::host_operation::HostCreateOperation::request_id)
+            .or(context.request_id.as_deref());
+
         let prepared_task = if let Some(task) = request.task.as_deref() {
             if self.directory().is_none() {
                 return Err(Error::Denied(
                     "task-bearing Agent creation requires persistent SecretStore custody",
                 ));
             }
-            let request_id = context.request_id.as_deref().ok_or(Error::Denied(
+            let request_id = request_id.ok_or(Error::Denied(
                 "task-bearing Agent creation requires a stable host request identity",
             ))?;
             validate_host_request_id(request_id)?;
@@ -1021,24 +1084,25 @@ impl SessionStore {
             )?;
 
             let (parent_session, parent_branch, creator) = {
-                let connection = self.connection()?;
-                authorize_project_create(&connection, actor, &selected_project)?;
+                let mut connection = self.connection()?;
+                let tx = db(connection.transaction())?;
+                authorize_project_create(&tx, actor, &selected_project)?;
                 if let Some((canonical_source, _, _)) = source.as_ref() {
                     history_owner::preflight_canonical_history_source_in(
-                        &connection,
+                        &tx,
                         actor,
                         canonical_source,
                     )?;
                     if redirected_from_source {
                         history_owner::authorize_canonical_history_share_in(
-                            &connection,
+                            &tx,
                             actor,
                             canonical_source,
                         )?;
                     }
                 }
                 crate::sandbox_owner::preflight_initial_selection(
-                    &connection,
+                    &tx,
                     actor,
                     &selected_project.domain,
                     &selected_project.identity,
@@ -1046,38 +1110,48 @@ impl SessionStore {
                     &context.binding,
                     requested_sandbox,
                 )?;
-                let (session, branch) = key_for_ref_in(&connection, &parent_ref)?;
+                let (session, branch) = key_for_ref_in(&tx, &parent_ref)?;
                 agent_owner::authorize_permission(
-                    &connection,
+                    &tx,
                     actor,
                     agent_owner::AgentKey::new(&session, &branch),
                     AgentPermission::View,
                 )?;
                 if let Some(existing) =
-                    agent_create_preparation_in(&connection, &session, &branch, request_id)?
+                    agent_create_preparation_in(&tx, &session, &branch, request_id)?
                 {
-                    existing.require_actor(&connection, actor)?;
+                    existing.require_actor(&tx, actor)?;
                     if existing.fingerprint != fingerprint {
                         return Err(Error::Denied(
                             "Agent create request identity was reused with changed semantics",
                         ));
                     }
-                    return match existing.state {
+                    if let Some(operation) = &host_operation {
+                        let replay = operation.replay_in(&tx)?.ok_or(Error::Storage(
+                            "keyed Agent creation lost its original origin locator",
+                        ))?;
+                        db(tx.commit())?;
+                        return Ok(replay);
+                    }
+                    let replay = match existing.state {
                         AgentCreatePreparationState::Applied => {
                             let canonical = existing.result_ref.ok_or(Error::Storage(
                                 "applied Agent create receipt lost its result ref",
                             ))?;
-                            snapshot_in(&connection, actor, &canonical)
+                            snapshot_in(&tx, actor, &canonical)?
                         }
                         AgentCreatePreparationState::Prepared
                         | AgentCreatePreparationState::Unknown
-                        | AgentCreatePreparationState::Rejected => Err(Error::Conflict(
+                        | AgentCreatePreparationState::Rejected => return Err(Error::Conflict(
                             "Agent create request is non-retryable; inspect its prepared receipt",
                         )),
                     };
+                    db(tx.commit())?;
+                    return Ok(replay);
                 }
-                let creator = user_for_principal(&connection, actor)?
+                let creator = user_for_principal(&tx, actor)?
                     .ok_or(Error::Denied("Agent create caller unavailable"))?;
+                db(tx.commit())?;
                 (session, branch, creator)
             };
 
@@ -1159,6 +1233,10 @@ impl SessionStore {
                     self.inner.source_limit,
                     &preparation,
                 )?;
+                if let Some(operation) = &host_operation {
+                    let ids = preparation.candidate.agent_ids()?;
+                    operation.record_in(&tx, &ids.session, &ids.branch)?;
+                }
                 db(tx.commit())?;
             }
 
@@ -1232,13 +1310,22 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))
             .map_err(&reject_precommit)?;
         let publication = (|| -> Result<String> {
+            if let Some(operation) = &host_operation {
+                operation.authorize_in(&tx)?;
+            }
+            if prepared_task.is_none() {
+                if let Some(operation) = &host_operation {
+                    if let Some(snapshot) = operation.replay_in(&tx)? {
+                        return Ok(snapshot.canonical_ref);
+                    }
+                }
+            }
             // Do not turn a consumed effectful request into a store-only
             // constructor by removing its task on retry.
             if request.task.is_none() {
-                if let (Some(request_id), Some(origin)) = (
-                    context.request_id.as_deref(),
-                    context.current_agent_ref.as_deref(),
-                ) {
+                if let (Some(request_id), Some(origin)) =
+                    (request_id, context.current_agent_ref.as_deref())
+                {
                     validate_host_request_id(request_id)?;
                     let (session, branch) = key_for_ref_in(&tx, origin)?;
                     if agent_create_preparation_in(&tx, &session, &branch, request_id)?.is_some() {
@@ -1355,21 +1442,32 @@ impl SessionStore {
                 params![session.id, branch.id],
                 |row| row.get::<_, String>(0),
             ))?;
-            audit(
-                &tx,
-                &session.id,
-                actor,
-                "agent.created",
-                serde_json::json!({
-                    "branch_id":branch.id,
-                    "ref":canonical,
-                    "from":request.from,
-                    "project":selected_project.canonical(),
-                    "access":request.access,
-                    "sandbox":selected_sandbox,
-                    "initial_task":prepared_task.as_ref().and_then(|(_,_,preparation,_)| preparation.task.as_ref().map(|task| task.queue_request_id.as_str())),
-                }),
-            )?;
+            let public_creation = serde_json::json!({
+                "branch_id":branch.id,
+                "ref":canonical,
+                "from":request.from,
+                "project":selected_project.canonical(),
+                "access":request.access,
+                "sandbox":selected_sandbox,
+                "initial_task":prepared_task.as_ref().and_then(|(_,_,preparation,_)| preparation.task.as_ref().map(|task| task.queue_request_id.as_str())),
+            });
+            if let Some(operation) = &host_operation {
+                let mut private_creation = public_creation.clone();
+                private_creation["host_operation"] = operation.publication_identity();
+                crate::audit_with_security_metadata(
+                    &tx,
+                    &session.id,
+                    actor,
+                    "agent.created",
+                    private_creation,
+                    Some(public_creation),
+                )?;
+                if prepared_task.is_none() {
+                    operation.record_in(&tx, &session.id, &branch.id)?;
+                }
+            } else {
+                audit(&tx, &session.id, actor, "agent.created", public_creation)?;
+            }
             if let Some((parent_session, parent_branch, preparation, _)) = &prepared_task {
                 transition_agent_create_preparation(
                     &tx,
@@ -2109,6 +2207,287 @@ mod tests {
         assert!(matches!(
             store.agent_create(&actor, &context, changed),
             Err(Error::Denied(_))
+        ));
+
+        // Canonical keys retain metadata-only publication and survive a changed
+        // current title. The legacy request ID in context is not the keyed identity.
+        let metadata_request = AgentCreateRequest {
+            title: Some("keyed metadata child".into()),
+            ..Default::default()
+        };
+        let metadata = store
+            .host_agent_create(
+                &actor,
+                &root_ref,
+                "metadata-key",
+                &context,
+                metadata_request.clone(),
+            )
+            .unwrap();
+        let edited = store
+            .agent_edit(
+                &actor,
+                &metadata.canonical_ref,
+                metadata.rev,
+                "edited after creation",
+            )
+            .unwrap();
+        let metadata_replay = store
+            .host_agent_create(
+                &actor,
+                &root_ref,
+                "metadata-key",
+                &context,
+                metadata_request.clone(),
+            )
+            .unwrap();
+        assert_eq!(metadata_replay, edited);
+        let crate::HostOperationReceipt::Create(metadata_receipt) = store
+            .host_operation_get(&actor, &root_ref, "metadata-key")
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("creation lookup returned another method")
+        };
+        assert_eq!(metadata_receipt.state, crate::AgentCreateState::Applied);
+        assert_eq!(
+            metadata_receipt.agent_ref.as_deref(),
+            Some(metadata.canonical_ref.as_str())
+        );
+        assert!(metadata_receipt.request_id.starts_with("ho_"));
+        assert!(matches!(
+            store.agent_send_prepare(
+                &actor,
+                &root_ref,
+                &metadata.canonical_ref,
+                "metadata-key",
+                "never queued",
+                None,
+            ),
+            Err(Error::Conflict(_))
+        ));
+        let mut changed_metadata = metadata_request;
+        changed_metadata.title = Some("different request".into());
+        assert!(matches!(
+            store.host_agent_create(
+                &actor,
+                &root_ref,
+                "metadata-key",
+                &context,
+                changed_metadata
+            ),
+            Err(Error::Conflict(_))
+        ));
+
+        let keyed_task_request = AgentCreateRequest {
+            title: Some("keyed task child".into()),
+            task: Some("perform keyed initial task".into()),
+            ..Default::default()
+        };
+        let keyed_task = store
+            .host_agent_create(
+                &actor,
+                &root_ref,
+                "task-key",
+                &context,
+                keyed_task_request.clone(),
+            )
+            .unwrap();
+        let keyed_replay = store
+            .host_agent_create(
+                &actor,
+                &root_ref,
+                "task-key",
+                &context,
+                keyed_task_request.clone(),
+            )
+            .unwrap();
+        assert_eq!(keyed_replay, keyed_task);
+        let crate::HostOperationReceipt::Create(task_receipt) = store
+            .host_operation_get(&actor, &root_ref, "task-key")
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("task creation lookup returned another method")
+        };
+        assert_eq!(task_receipt.state, crate::AgentCreateState::Applied);
+        assert_eq!(
+            task_receipt.agent_ref.as_deref(),
+            Some(keyed_task.canonical_ref.as_str())
+        );
+        {
+            let connection = store.connection().unwrap();
+            let (session, _) = key_for_ref_in(&connection, &keyed_task.canonical_ref).unwrap();
+            assert_eq!(actor_queue::events(&connection, &session).unwrap().len(), 1);
+        }
+
+        // Exercise the real pre-effect claim boundary. An unpublished candidate
+        // is observable through its original receipt, never as an addressable Agent.
+        let pending_request = AgentCreateRequest {
+            title: Some("unpublished keyed child".into()),
+            task: Some("pending keyed task".into()),
+            ..Default::default()
+        };
+        let preparation = {
+            let mut connection = store.connection().unwrap();
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let fingerprint = agent_create_fingerprint(
+                &context,
+                &pending_request,
+                None,
+                &parse_project_ref(&project_ref).unwrap(),
+                "unpublished keyed child",
+            )
+            .unwrap();
+            let intent = crate::host_operation::HostCreateOperation::prepare(
+                &tx,
+                &actor,
+                &root_ref,
+                "pending-key",
+                fingerprint.clone(),
+                true,
+            )
+            .unwrap();
+            let ids = resources::mint_session_candidate_ids().unwrap();
+            let creator = user_for_principal(&tx, &actor).unwrap().unwrap();
+            let operation = ConstructionOperation::AgentCreate;
+            let initial_task = InitialTask::mint(
+                intent.request_id(),
+                &ids.session,
+                "pending keyed task",
+                "local",
+            )
+            .unwrap();
+            let preparation = AgentCreatePreparation {
+                operation,
+                scope: operation.scope(&creator, agent_owner::AgentKey::new(&root.id, &branch.id)),
+                creator,
+                parent_session_id: root.id.clone(),
+                parent_branch_id: branch.id.clone(),
+                request_id: intent.request_id().to_owned(),
+                fingerprint,
+                state: AgentCreatePreparationState::Prepared,
+                candidate: ConstructionCandidate::Agent {
+                    session: ids.session.clone(),
+                    root: ids.root,
+                    branch: ids.branch.clone(),
+                    sandbox: None,
+                },
+                task: Some(initial_task),
+                sources: None,
+                capture_boundary: None,
+                restore_boundary: None,
+                sandbox_boundary: None,
+                result_ref: None,
+                note: None,
+            };
+            construction_receipt::claim_in(
+                &tx,
+                &actor,
+                &store.inner.source_drivers,
+                store.inner.source_limit,
+                &preparation,
+            )
+            .unwrap();
+            intent.record_in(&tx, &ids.session, &ids.branch).unwrap();
+            tx.commit().unwrap();
+            preparation
+        };
+        let crate::HostOperationReceipt::Create(pending) = store
+            .host_operation_get(&actor, &root_ref, "pending-key")
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("prepared creation lookup returned another method")
+        };
+        assert_eq!(pending.state, crate::AgentCreateState::Prepared);
+        assert!(pending.agent_ref.is_none());
+        assert!(matches!(
+            store.host_agent_create(
+                &actor,
+                &root_ref,
+                "pending-key",
+                &context,
+                pending_request.clone(),
+            ),
+            Err(Error::Conflict(_))
+        ));
+        persist_agent_create_preparation_transition(
+            &store,
+            &actor,
+            &root.id,
+            &branch.id,
+            &preparation,
+            AgentCreatePreparationState::Unknown,
+            Some("fixture interrupted preparation".into()),
+        )
+        .unwrap();
+        let crate::HostOperationReceipt::Create(unknown) = store
+            .host_operation_get(&actor, &root_ref, "pending-key")
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("unknown creation lookup returned another method")
+        };
+        assert_eq!(unknown.state, crate::AgentCreateState::Unknown);
+        assert!(unknown.agent_ref.is_none());
+        assert!(matches!(
+            store.host_agent_create(&actor, &root_ref, "pending-key", &context, pending_request),
+            Err(Error::Conflict(_))
+        ));
+        assert!(!store
+            .agent_list(&actor, &project_ref, None, 16)
+            .unwrap()
+            .iter()
+            .any(|view| view.title == "unpublished keyed child"));
+
+        // A Task locator without its matching preparation must not infer
+        // success from an already published Agent. Keep immutable audit intact.
+        {
+            let mut connection = store.connection().unwrap();
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let fingerprint = agent_create_fingerprint(
+                &context,
+                &keyed_task_request,
+                None,
+                &parse_project_ref(&project_ref).unwrap(),
+                "keyed task child",
+            )
+            .unwrap();
+            let intent = crate::host_operation::HostCreateOperation::prepare(
+                &tx,
+                &actor,
+                &root_ref,
+                "missing-task-key",
+                fingerprint,
+                true,
+            )
+            .unwrap();
+            let (session, branch) = key_for_ref_in(&tx, &keyed_task.canonical_ref).unwrap();
+            intent.record_in(&tx, &session, &branch).unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(matches!(
+            store.host_operation_get(&actor, &root_ref, "missing-task-key"),
+            Err(Error::Storage(
+                "host creation lost its original task preparation"
+            ))
+        ));
+        assert!(matches!(
+            store.host_agent_create(
+                &actor,
+                &root_ref,
+                "missing-task-key",
+                &context,
+                keyed_task_request,
+            ),
+            Err(Error::Storage(
+                "host creation lost its original task preparation"
+            ))
         ));
     }
 }

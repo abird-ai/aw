@@ -329,8 +329,32 @@ Turn-observation checkpoint).
 - The current dispatcher and SDK remain the transport boundary. No ledger,
   runtime, listener, schema or dependency is added.
 
-Canonical creation follows with proper original publication/construction custody
-and trusted activation capability. Minimal MCP will consume that shared boundary.
+### Canonical Agent creation — original publication and activation
+
+Baseline: `38172bcd0be10b471041723331b77c30d2760cbc`.
+
+- Native `Agents::create_keyed` and shared `agents.create` use the same original
+  constructor and trusted activator. Attached Rust consumes the shared DTOs.
+- Caller/origin/key identity spans create/send/cancel. Task preparation records
+  its locator before external custody; task-less publication commits its locator
+  with the original `agent.created` fact. No schema or outcome ledger is added.
+- Current stable caller and origin View are checked in original preparation and
+  publication transactions. Published replay and lookup also require target View;
+  original history-source, destination and Sandbox guards remain authoritative.
+- Native receipts are a method enum. Creation has an optional published target,
+  allowing Prepared/Rejected/Unknown observation without a fabricated Agent.
+  Missing task custody never falls back to task-less publication lookup.
+- Applied means durable publication. A subsequent activation failure is still
+  observable; explicit same-key retry reuses that Agent and the original worker.
+- `Control::with_creator` checks the trusted caller/origin binding and advertises
+  creation only when present. The production adapter shares the original
+  provider-selection factory with legacy creation and resolves it per call.
+- Concrete native creation remains generic over `AgentActivator`; dynamic
+  dispatch is confined to the optional host capability boundary. Existing identity,
+  capacity, constructor, receipt, reference and permission helpers are reused.
+
+Minimal MCP will consume this shared boundary next. Read/watch cursors, remaining
+public families and live composition/activation still belong to HP-1–3.
 
 ### Entry and exit
 

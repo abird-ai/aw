@@ -1,7 +1,7 @@
 //! Bounded control and original-operation/Turn observation. No transport or authority owner.
 mod values;
 pub use values::{
-    AgentRef, DecimalU64, OperationKey, PrincipalRef, ProjectRef, RequestId, TurnRef,
+    AgentRef, DecimalU64, OperationKey, PrincipalRef, ProjectRef, RequestId, SandboxRef, TurnRef,
     ValidationError,
 };
 
@@ -26,6 +26,8 @@ pub enum Method {
     AgentsGet,
     #[serde(rename = "agents.list")]
     AgentsList,
+    #[serde(rename = "agents.create")]
+    AgentsCreate,
     #[serde(rename = "agents.edit")]
     AgentsEdit,
     #[serde(rename = "agents.admission")]
@@ -49,6 +51,7 @@ impl Method {
             Self::SystemDescribe => "system.describe",
             Self::AgentsGet => "agents.get",
             Self::AgentsList => "agents.list",
+            Self::AgentsCreate => "agents.create",
             Self::AgentsEdit => "agents.edit",
             Self::AgentsAdmission => "agents.admission",
             Self::AgentsAccessList => "agents.access.list",
@@ -63,6 +66,7 @@ impl Method {
         matches!(
             self,
             Self::AgentsSend
+                | Self::AgentsCreate
                 | Self::JobsCancel
                 | Self::AgentsEdit
                 | Self::AgentsAdmission
@@ -71,7 +75,10 @@ impl Method {
     }
     /// Only operations whose original owners retain keyed replay custody.
     pub const fn requires_operation_key(self) -> bool {
-        matches!(self, Self::AgentsSend | Self::JobsCancel)
+        matches!(
+            self,
+            Self::AgentsSend | Self::AgentsCreate | Self::JobsCancel
+        )
     }
 }
 impl fmt::Display for Method {
@@ -97,6 +104,134 @@ pub struct ListAgentsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<AgentRef>,
     pub limit: u16,
+}
+
+/// Canonical history ancestry. Serialization is a checked Agent or Turn string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AgentHistorySource {
+    Agent(AgentRef),
+    Turn(TurnRef),
+}
+impl AgentHistorySource {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Agent(reference) => reference.as_str(),
+            Self::Turn(reference) => reference.as_str(),
+        }
+    }
+    pub fn project_ref(&self) -> &str {
+        match self {
+            Self::Agent(reference) => reference.project_ref(),
+            Self::Turn(reference) => {
+                reference
+                    .agent_ref()
+                    .rsplit_once("/a:")
+                    .expect("validated Turn ref")
+                    .0
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCreateAccessGrant {
+    pub principal_ref: PrincipalRef,
+    pub permissions: AgentPermissions,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "snake_case",
+    tag = "mode",
+    content = "grants",
+    deny_unknown_fields
+)]
+pub enum AgentCreateAccess {
+    #[default]
+    Private,
+    Inherit,
+    Custom(Vec<AgentCreateAccessGrant>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "snake_case",
+    tag = "mode",
+    content = "reference",
+    deny_unknown_fields
+)]
+pub enum AgentSandboxSelection {
+    #[default]
+    Auto,
+    Existing(SandboxRef),
+}
+
+/// Caller-selected construction semantics. Execution binding, provider identity
+/// and activation authority come only from the trusted host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateAgentRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<AgentHistorySource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ref: Option<ProjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub access: AgentCreateAccess,
+    #[serde(default)]
+    pub sandbox: AgentSandboxSelection,
+}
+impl CreateAgentRequest {
+    /// Explicit or source-derived destination; None selects the bound origin's Project.
+    pub fn destination_project(&self) -> Option<&str> {
+        self.project_ref
+            .as_ref()
+            .map(ProjectRef::as_str)
+            .or_else(|| self.from.as_ref().map(AgentHistorySource::project_ref))
+    }
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(title) = &self.title {
+            agent_title(title)?;
+        }
+        if self.task.as_ref().is_some_and(|task| {
+            task.trim().is_empty() || task.len() > MAX_TEXT_BYTES || task.contains('\0')
+        }) {
+            return Err(ValidationError("invalid initial Agent task"));
+        }
+        match &self.access {
+            AgentCreateAccess::Inherit
+                if !matches!(self.from, Some(AgentHistorySource::Agent(_))) =>
+            {
+                return Err(ValidationError(
+                    "inherited access requires an Agent history source",
+                ));
+            }
+            AgentCreateAccess::Custom(grants) => {
+                if grants.len() > MAX_AGENT_ACCESS {
+                    return Err(ValidationError("initial Agent access exceeds its bound"));
+                }
+                for (index, grant) in grants.iter().enumerate() {
+                    grant.permissions.validate()?;
+                    if !grant.permissions.view
+                        || grants[..index]
+                            .iter()
+                            .any(|other| other.principal_ref == grant.principal_ref)
+                    {
+                        return Err(ValidationError(
+                            "initial Agent grants must be nonempty and unique",
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// CAS-only state edit; no keyed replay receipt is implied.
@@ -171,6 +306,7 @@ pub enum Call {
     SystemDescribe(DescribeRequest),
     AgentsGet(GetAgentRequest),
     AgentsList(ListAgentsRequest),
+    AgentsCreate(CreateAgentRequest),
     AgentsEdit(EditAgentRequest),
     AgentsAdmission(SetAgentAdmissionRequest),
     AgentsAccessList(ListAgentAccessRequest),
@@ -186,6 +322,7 @@ impl Call {
             Self::SystemDescribe(_) => Method::SystemDescribe,
             Self::AgentsGet(_) => Method::AgentsGet,
             Self::AgentsList(_) => Method::AgentsList,
+            Self::AgentsCreate(_) => Method::AgentsCreate,
             Self::AgentsEdit(_) => Method::AgentsEdit,
             Self::AgentsAdmission(_) => Method::AgentsAdmission,
             Self::AgentsAccessList(_) => Method::AgentsAccessList,
@@ -198,6 +335,7 @@ impl Call {
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
+            Self::AgentsCreate(request) => request.validate(),
             Self::AgentsList(request) => {
                 if request.limit == 0
                     || request.limit as usize > MAX_AGENT_LIST
@@ -279,7 +417,7 @@ impl Request {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.method().requires_operation_key() != self.operation_key.is_some() {
             return Err(ValidationError(
-                "send/cancel require an operation key; reads and CAS state writes forbid one",
+                "create/send/cancel require an operation key; reads and CAS state writes forbid one",
             ));
         }
         self.call.validate()
@@ -300,6 +438,7 @@ impl Serialize for Request {
             Call::SystemDescribe(params) => output.serialize_field("params", params)?,
             Call::AgentsGet(params) => output.serialize_field("params", params)?,
             Call::AgentsList(params) => output.serialize_field("params", params)?,
+            Call::AgentsCreate(params) => output.serialize_field("params", params)?,
             Call::AgentsEdit(params) => output.serialize_field("params", params)?,
             Call::AgentsAdmission(params) => output.serialize_field("params", params)?,
             Call::AgentsAccessList(params) => output.serialize_field("params", params)?,
@@ -337,6 +476,9 @@ impl<'de> Deserialize<'de> for Request {
             ),
             Method::AgentsGet => {
                 Call::AgentsGet(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
+            }
+            Method::AgentsCreate => {
+                Call::AgentsCreate(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
             }
             Method::AgentsList => {
                 Call::AgentsList(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
@@ -798,6 +940,37 @@ impl JobLookup {
     }
 }
 
+/// Original construction custody. Applied establishes durable publication,
+/// independently of whether subsequent live activation succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentCreateState {
+    Prepared,
+    Applied,
+    Rejected,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateAgentReceipt {
+    pub request_id: String,
+    pub state: AgentCreateState,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub agent_ref: Option<AgentRef>,
+}
+impl CreateAgentReceipt {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        values::identifier(&self.request_id, 128)?;
+        if (self.state == AgentCreateState::Applied) != self.agent_ref.is_some() {
+            return Err(ValidationError(
+                "creation target must identify only an applied publication",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Read projection of an original direct-submission receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -814,11 +987,13 @@ pub struct CancelOperation {
     pub receipt: CancelReceipt,
 }
 
-/// Original custody only. Queue and Control retain their own factual states;
+/// Original custody only. Construction, Queue and Control retain their factual states;
 /// observing a receipt neither wakes work nor delivers a control.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "value", deny_unknown_fields)]
 pub enum OperationView {
+    #[serde(rename = "agents.create")]
+    AgentsCreate(CreateAgentReceipt),
     #[serde(rename = "agents.send")]
     AgentsSend(SendOperation),
     #[serde(rename = "jobs.cancel")]
@@ -827,6 +1002,7 @@ pub enum OperationView {
 impl OperationView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
+            Self::AgentsCreate(value) => value.validate(),
             Self::AgentsSend(value) => value.receipt.validate(),
             Self::JobsCancel(value) => {
                 value.receipt.validate()?;
@@ -941,6 +1117,8 @@ pub enum ResultValue {
     AgentsGet(AgentView),
     #[serde(rename = "agents.list")]
     AgentsList(AgentPage),
+    #[serde(rename = "agents.create")]
+    AgentsCreate(AgentView),
     #[serde(rename = "agents.edit")]
     AgentsEdit(AgentView),
     #[serde(rename = "agents.admission")]
@@ -964,6 +1142,7 @@ impl ResultValue {
             Self::SystemDescribe(_) => Method::SystemDescribe,
             Self::AgentsGet(_) => Method::AgentsGet,
             Self::AgentsList(_) => Method::AgentsList,
+            Self::AgentsCreate(_) => Method::AgentsCreate,
             Self::AgentsEdit(_) => Method::AgentsEdit,
             Self::AgentsAdmission(_) => Method::AgentsAdmission,
             Self::AgentsAccessList(_) => Method::AgentsAccessList,
@@ -978,6 +1157,7 @@ impl ResultValue {
         match self {
             Self::SystemDescribe(value) => value.validate(),
             Self::AgentsGet(value)
+            | Self::AgentsCreate(value)
             | Self::AgentsEdit(value)
             | Self::AgentsAdmission(value)
             | Self::AgentsAccessSet(value) => value.validate(),
@@ -1043,6 +1223,15 @@ impl Response {
                 {
                     return Err(ValidationError(
                         "control Agent result differs from requested target",
+                    ));
+                }
+                (Call::AgentsCreate(request), ResultValue::AgentsCreate(value))
+                    if request
+                        .destination_project()
+                        .is_some_and(|project| value.agent_ref.project_ref() != project) =>
+                {
+                    return Err(ValidationError(
+                        "created Agent belongs to a different Project",
                     ));
                 }
                 (Call::AgentsList(request), ResultValue::AgentsList(value)) => {
@@ -1551,6 +1740,104 @@ mod tests {
         ] {
             assert!(decode_request(malformed).is_err());
         }
+
+        let creation = CreateAgentRequest {
+            from: Some(AgentHistorySource::Agent(
+                AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap(),
+            )),
+            project_ref: Some(ProjectRef::new("/d:local/i:alice/p:repo").unwrap()),
+            title: Some("Helper".into()),
+            task: Some("Inspect this project.".into()),
+            access: AgentCreateAccess::Custom(vec![AgentCreateAccessGrant {
+                principal_ref: PrincipalRef::new("/d:local/i:bob").unwrap(),
+                permissions: AgentPermissions {
+                    view: true,
+                    ..Default::default()
+                },
+            }]),
+            sandbox: AgentSandboxSelection::Existing(
+                SandboxRef::new("/d:local/i:alice/p:repo/s:workspace").unwrap(),
+            ),
+        };
+        let create = Request::new(
+            RequestId::new("create").unwrap(),
+            Call::AgentsCreate(creation.clone()),
+            Some(OperationKey::new("create-helper").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            decode_request(&serde_json::to_vec(&create).unwrap()).unwrap(),
+            create
+        );
+        assert!(create.method().is_mutating());
+        assert!(create.method().requires_operation_key());
+        assert!(Request::new(create.id.clone(), create.call.clone(), None).is_err());
+        assert!(!Capabilities::baseline().supports(Method::AgentsCreate));
+        let mut configured = Capabilities::baseline();
+        configured
+            .methods
+            .push(Method::AgentsCreate.as_str().into());
+        configured.validate().unwrap();
+        let created = Response::success(
+            create.id.clone(),
+            ResultValue::AgentsCreate(state_view.clone()),
+        );
+        created.validate_for(&create).unwrap();
+        let mut elsewhere = state_view.clone();
+        elsewhere.agent_ref = AgentRef::new("/d:local/i:alice/p:other/a:helper").unwrap();
+        assert!(
+            Response::success(create.id.clone(), ResultValue::AgentsCreate(elsewhere))
+                .validate_for(&create)
+                .is_err()
+        );
+        let mut invalid_create = creation;
+        invalid_create.access = AgentCreateAccess::Inherit;
+        invalid_create.from = Some(AgentHistorySource::Turn(
+            TurnRef::new("/d:local/i:alice/p:repo/a:root/t:1").unwrap(),
+        ));
+        assert!(invalid_create.validate().is_err());
+        assert!(SandboxRef::new("/d:local/i:alice/p:repo/a:root").is_err());
+        for state in [
+            AgentCreateState::Prepared,
+            AgentCreateState::Applied,
+            AgentCreateState::Rejected,
+            AgentCreateState::Unknown,
+        ] {
+            let receipt = CreateAgentReceipt {
+                request_id: "construction-original".into(),
+                state,
+                agent_ref: (state == AgentCreateState::Applied)
+                    .then(|| AgentRef::new("/d:local/i:alice/p:repo/a:helper").unwrap()),
+            };
+            receipt.validate().unwrap();
+            let original = Response::success(
+                RequestId::new("lookup-create").unwrap(),
+                ResultValue::OperationsGet(OperationLookup {
+                    operation_key: OperationKey::new("create-helper").unwrap(),
+                    operation: Some(OperationView::AgentsCreate(receipt)),
+                }),
+            );
+            assert_eq!(
+                decode_response(&serde_json::to_vec(&original).unwrap()).unwrap(),
+                original
+            );
+        }
+        assert!(CreateAgentReceipt {
+            request_id: "construction-original".into(),
+            state: AgentCreateState::Applied,
+            agent_ref: None,
+        }
+        .validate()
+        .is_err());
+        for malformed in [
+            br#"{"v":2,"id":"create","operation_key":"create-helper","method":"agents.create","params":{"from":"."}}"#.as_slice(),
+            br#"{"v":2,"id":"create","operation_key":"create-helper","method":"agents.create","params":{"execution_site":"caller-selected"}}"#.as_slice(),
+            br#"{"v":2,"id":"create","operation_key":"create-helper","method":"agents.create","params":{"access":{"mode":"private","caller":"owner"}}}"#.as_slice(),
+            br#"{"v":2,"id":"create","operation_key":"create-helper","method":"agents.create","params":{"task":"   "}}"#.as_slice(),
+        ] {
+            assert!(decode_request(malformed).is_err());
+        }
+        assert!(decode_response(br#"{"v":2,"id":"lookup-create","result":{"method":"operations.get","value":{"operation_key":"create-helper","operation":{"method":"agents.create","value":{"request_id":"construction-original","state":"prepared"}}}}}"#).is_err());
 
         let mut future =
             SystemDescription::baseline(AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap());

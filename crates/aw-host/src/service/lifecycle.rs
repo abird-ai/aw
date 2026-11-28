@@ -37,6 +37,20 @@ pub trait AgentActivator {
     fn activate(&self, canonical_ref: &str) -> Result<()>;
 }
 
+/// Trusted, bound creation capability supplied by an embedding host.
+///
+/// Implementations use trusted provider and execution configuration with
+/// `Agents::create_keyed` and the original activation route. A configured host
+/// may resolve its current provider selection per call. The caller/origin binding
+/// is immutable and checked when attaching it to `Control`.
+pub trait AgentCreator: Send + Sync {
+    fn caller(&self) -> &PrincipalId;
+
+    fn current_agent_ref(&self) -> &str;
+
+    fn create(&self, operation_key: &str, request: AgentCreateRequest) -> Result<AgentSnapshot>;
+}
+
 /// The original host lifecycle owners for a bound current Agent and its routes.
 ///
 /// This port does not replace Turn cancellation, finite-Job quiescence, pending
@@ -78,6 +92,47 @@ impl Agents<'_> {
         config: AgentCreateConfig<'_>,
         activation: &A,
     ) -> Result<AgentSnapshot> {
+        let creation = self.create_context(context, Some(request_id), config, activation)?;
+        let snapshot = self
+            .store
+            .agent_create(context.caller, &creation, request)?;
+        activation.activate(&snapshot.canonical_ref)?;
+        Ok(snapshot)
+    }
+
+    /// Publish once in the caller/origin/key namespace, then activate its owner.
+    ///
+    /// Both task-bearing and task-less requests retain original durable creation
+    /// custody. An explicit retry reuses a published Agent and its existing live
+    /// owner. If activation fails, publication remains observable through
+    /// `Operations::get`; an Applied creation receipt does not assert readiness.
+    pub fn create_keyed<A: AgentActivator + ?Sized>(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        request: AgentCreateRequest,
+        config: AgentCreateConfig<'_>,
+        activation: &A,
+    ) -> Result<AgentSnapshot> {
+        let creation = self.create_context(context, None, config, activation)?;
+        let snapshot = self.store.host_agent_create(
+            context.caller,
+            context.current_agent_ref,
+            operation_key,
+            &creation,
+            request,
+        )?;
+        activation.activate(&snapshot.canonical_ref)?;
+        Ok(snapshot)
+    }
+
+    fn create_context<A: AgentActivator + ?Sized>(
+        &self,
+        context: &CallContext<'_>,
+        request_id: Option<&str>,
+        config: AgentCreateConfig<'_>,
+        activation: &A,
+    ) -> Result<AgentCreateContext> {
         let current = self
             .store
             .agent_get(context.caller, context.current_agent_ref)?;
@@ -98,21 +153,14 @@ impl Agents<'_> {
         {
             return Err(Error::Denied("invalid trusted Agent execution site"));
         }
-
-        let snapshot = self.store.agent_create(
-            context.caller,
-            &AgentCreateContext {
-                current_project_ref: current.project_ref,
-                current_agent_ref: Some(context.current_agent_ref.to_owned()),
-                binding: config.binding.clone(),
-                auto_sandbox_ref: Some(auto_sandbox_ref),
-                request_id: Some(request_id.to_owned()),
-                execution_site: config.execution_site.to_owned(),
-            },
-            request,
-        )?;
-        activation.activate(&snapshot.canonical_ref)?;
-        Ok(snapshot)
+        Ok(AgentCreateContext {
+            current_project_ref: current.project_ref,
+            current_agent_ref: Some(context.current_agent_ref.to_owned()),
+            binding: config.binding.clone(),
+            auto_sandbox_ref: Some(auto_sandbox_ref),
+            request_id: request_id.map(str::to_owned),
+            execution_site: config.execution_site.to_owned(),
+        })
     }
 
     /// Close through the original current or routed lifecycle controller.

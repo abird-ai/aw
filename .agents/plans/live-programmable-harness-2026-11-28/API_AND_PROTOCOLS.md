@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations and implemented eleven-method control-v2 stdio subset recorded below.
+Status: target implementation specification; native Agent operations and implemented control-v2 stdio subset (eleven baseline methods plus optional creation) recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -18,14 +18,14 @@ foundation. HP-4 onward expand independent component implementations over it.
 |---|---|---|
 | Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs, exact-Turn Jobs and original Operations facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
-| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 discovery, Agent state/access management, direct send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
+| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 discovery, Agent creation/state/access management, direct send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
 | MCP server | No general AW control server | Feature-gated adapter over Service |
 | Process Extension | aw-extensions ABI 2 tools/hooks/prompts | Separate successor ABI for scoped full-duplex callbacks |
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
-AW control v2 has the eleven-method stdio implementation described below; the
+AW control v2 has eleven baseline methods plus trusted optional creation; the
 remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
 retain their actual validation and replay behavior.
 
@@ -57,6 +57,15 @@ impl Agents<'_> {
         activation: &A,
     ) -> Result<AgentSnapshot>;
 
+    pub fn create_keyed<A: AgentActivator + ?Sized>(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        request: AgentCreateRequest,
+        config: AgentCreateConfig<'_>,
+        activation: &A,
+    ) -> Result<AgentSnapshot>;
+
     pub async fn close<R: AgentCloseRuntime + ?Sized>(
         &self,
         context: &CallContext<'_>,
@@ -71,14 +80,16 @@ impl Agents<'_> {
 |---|---|
 | `AgentCreateConfig<'a>` | Borrowed `binding: &'a SessionBinding` and `execution_site: &'a str`; trusted host configuration, no Deserialize |
 | `AgentActivator` | `actor() -> &PrincipalId` and `activate(canonical_ref) -> Result<()>`; original post-publication activation, reusing an already-live owner |
+| `AgentCreator` | Trusted Send + Sync capability: `caller()`, `current_agent_ref()` and keyed `create(key, request)`; `Control::with_creator` verifies the fixed binding |
 | `AgentCloseRuntime` | Borrowed `caller()` / `current_agent_ref()`; `close_current(expected_rev)` returns a Send future with `Result<AgentSnapshot>`; `has_close_controller(canonical_ref)` and `request_close(canonical_ref)` reach original routes |
 
 Create resolves current-Agent View and Sandbox per call, then uses the original
 Store publication and task-bearing replay. The live View check deliberately
 prevents a retained creator from creating a fresh task-less Agent after revocation.
-An activation failure preserves durable publication. A request ID alone does not
-make task-less creation idempotent; these legacy identities are not the future
-canonical `operation_key` contract.
+An activation failure preserves durable publication. Legacy `create` retains
+its request-ID semantics: a request ID alone does not make task-less creation
+idempotent. `create_keyed` adds the canonical caller/origin/key namespace to both
+forms through the original preparation and publication transactions.
 
 Close requires its runtime's exact caller/current-Agent binding to match the
 context. Current close waits for its original lifecycle owner; routed close may
@@ -133,7 +144,7 @@ For these two native operations, keys contain 1–64 ASCII letters/digits or
 `._-:`. Their namespace is the authenticated stable caller and host-bound current
 Agent Session/branch. Method, resolved canonical target, original text and optional
 Agent revision are fingerprinted; changing any of them under the same key conflicts.
-This rule spans send/cancel and destination Sessions. Text is 1–65536 UTF-8 bytes;
+This rule spans send/cancel/create and destination Sessions. Text is 1–65536 UTF-8 bytes;
 control characters other than newline/tab are refused. Cancellation requires a
 fully canonical Agent ref followed by one positive canonical-decimal Turn suffix.
 
@@ -166,6 +177,7 @@ runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
 | `system.describe` | Empty object | Version, immutable origin Agent ref, supported methods and bounded limits |
 | `agents.get` | Canonical `agent_ref` | Reduced Agent state, decimal revision/active Turn and effective permissions |
 | `agents.list` | Canonical `project_ref`, optional `after`, bounded `limit` | Authorized Agent page and explicit continuation or null |
+| `agents.create` | Required operation key; optional history source, Project, title, initial task, access and Sandbox selection | Published Agent view after original activation returns; advertised only with a bound trusted creator |
 | `agents.edit` | Canonical `agent_ref`, required decimal `expected_revision`, title | Current authorized Agent view after the original CAS write |
 | `agents.admission` | Canonical `agent_ref`, required decimal `expected_revision`, open/held state | Current authorized Agent view after the original CAS write |
 | `agents.access.list` | Canonical `agent_ref` | Owner and grants, caller permissions, Agent and ACL revisions |
@@ -176,7 +188,8 @@ runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
 | `operations.get` | Original `operation_key` inside params | Echoed key plus an explicitly present original operation or null |
 
 `aw_host::Control<R>` owns a Service handle, immutable trusted caller/origin and
-an Arc to the existing `InputRuntime`. `dispatch(Request) -> Response` delegates
+an Arc to the existing `InputRuntime`, and an optional trusted `AgentCreator`.
+`dispatch(Request) -> Response` delegates
 to those same native facets; it creates no executor, scheduler or receipt owner.
 The production durable non-web Host binds the port to its existing Agent Router.
 The existing input reader dispatches it before the main provider wait completes,
@@ -194,7 +207,7 @@ uncorrelated invalid-frame event; the typed client closes that connection.
 
 `aw_client::StdioClient<R, W>` takes caller-established trusted AsyncRead/AsyncWrite
 pipes. It offers `attach`, `attach_to`, `description`, `describe`, Agent
-`list/get/edit/admission/access_list/access_set`, direct `send`, exact `cancel`,
+`list/get/create/edit/admission/access_list/access_set`, direct `send`, exact `cancel`,
 and read-only `operation(&key)` / `job(&turn_ref)`. `aw_client::contracts`
 re-exports the shared types. It performs no process spawn, host discovery,
 automatic reconnect or mutation retry. One call is
@@ -203,7 +216,7 @@ malformed replies or connection loss closes the transport. A validated applicati
 error preserves the connection. `attach_to` checks the expected origin but does
 not authenticate the same host/Store or stable caller; the embedding owns that.
 
-Requests are closed `{v:2,id,operation_key?,method,params}` objects. Send/cancel
+Requests are closed `{v:2,id,operation_key?,method,params}` objects. Send/cancel/create
 require operation keys. Reads and CAS-only state writes reject them; state writes
 require an explicit expected revision. Unknown or duplicate fields are rejected
 from original JSON bytes. Results use `{v:2,id,result:{method,value}}`; errors use
@@ -220,7 +233,7 @@ before dispatch reports `not_started`. The adapter does not infer absence of
 effects from a generic Conflict/Storage error.
 
 This is an implemented subset, not complete SDK/MCP parity. The generic receipt,
-lookup by operation reference, creation over v2, remaining method families, minimal MCP and
+lookup by operation reference, remaining method families, minimal MCP and
 live harness revision activation remain open. `timeout_ms` in the future envelope
 below is deliberately rejected by this initial schema; the SDK has a local
 response-wait timeout that neither cancels nor re-admits accepted work. Existing
@@ -288,27 +301,90 @@ change. Inspect the current authorized Agent state and deliberately choose any
 new CAS action. These methods have no operation-key receipt to recover through
 `operations.get`. The SDK never silently refreshes a revision or retries.
 Shared `Method::is_mutating` remains true for state writes;
-`requires_operation_key` is independently true for send/cancel.
+`requires_operation_key` is independently true for send/cancel/create.
 
-Canonical creation remains separate work. Task-bearing native creation already
-has original construction custody; task-less creation currently lacks replay.
-A shared keyed create must preserve both publication and activation uncertainty,
-reuse the caller/origin/key namespace, represent pre-publication custody without
-inventing an Agent target, and bind the host's original trusted activation route.
+### Implemented canonical Agent creation
+
+`agents.create` and `StdioClient::create(key, request)` use the shared
+`CreateAgentRequest`. The request contains only caller-selected semantics:
+
+| Field | Contract |
+|---|---|
+| `from` | Optional canonical Agent or exact Turn history source; one string via `AgentHistorySource` |
+| `project_ref` | Optional canonical Project; defaults to the source Project, then the bound origin Project |
+| `title` | Optional nonblank title, at most 160 UTF-8 bytes, no control characters |
+| `task` | Optional nonblank initial task, at most 65536 UTF-8 bytes, no NUL |
+| `access` | Tagged `private` (default), `inherit` (Agent source required), or `custom` with at most 512 unique canonical principal grants |
+| `sandbox` | Tagged `auto` (default), or `existing` with canonical `/d:…/i:…/p:…/s:…` reference |
+
+Defaults and limits reuse the original constructor. Cross-Project creation still
+requires an explicit destination Sandbox; physical materialization remains with
+its original owner. Execution binding/site, credentials, provider selection and
+runtime identity cannot be supplied by wire fields.
+
+```json
+{
+  "v": 2,
+  "id": "create-17",
+  "operation_key": "review-child-17",
+  "method": "agents.create",
+  "params": {
+    "title": "Review worker",
+    "task": "Review the current change and explain the risks.",
+    "access": { "mode": "private" },
+    "sandbox": { "mode": "auto" }
+  }
+}
+```
+
+The trusted `AgentCreator` capability is optional. `Control::with_creator` rejects
+a different caller or origin; `system.describe` advertises creation only after
+binding it. The durable CLI attaches its existing `StdioAgentCreatePort`. Its
+legacy and v2 paths share a factory that resolves current trusted provider
+configuration for each call, then uses `HostAgentCreator` and the original
+`HostAgentActivation`. Explicitly configured native hosts can retain their own
+provider selection. There is no new executor, worker registry or scheduler.
+
+`SessionStore::host_agent_create` reuses the original constructor and its semantic
+fingerprint. Task-bearing creation records its immutable origin locator inside
+the original Prepared transaction, before external task custody. Task-less
+creation records the locator and keyed metadata inside the original
+`agent.created` publication transaction. Shared locator capacity and identity
+helpers serve send, cancel and create; no new schema or outcome ledger is added.
+The explicit private custody kind prevents missing task preparation from being
+misread as task-less publication.
+
+A successful response returns `AgentView` after the original activator returns.
+If activation fails after publication, the response can report unknown effects
+while `operations.get` returns factual Applied publication. That receipt is not
+an assertion of current worker readiness. An explicit same-key retry reuses the
+published Agent and invokes the original activation path, which reuses an
+already-live owner. Changed semantics or a key already used for send/cancel
+conflicts. Prepared, Rejected and Unknown construction states are observable and
+are not automatically replayed. The SDK never retries implicitly.
+
+Creation lookup returns `CreateAgentReceipt { request_id, state, agent_ref }`.
+The states are `prepared`, `applied`, `rejected` and `unknown`. `agent_ref` is
+required and explicitly null before publication; Applied requires the published
+canonical Agent ref. Current origin authority protects every lookup; published
+results additionally require current target View. Candidate IDs, private custody
+locations, semantic digests and provider data remain private.
 
 ### Implemented original-operation lookup
 
 `Service::operations().get(&context, operation_key)` returns
 `Result<Option<HostOperationReceipt>>`. The cheap borrowed facet needs only its
-original Store. Native receipts contain a canonical `agent_ref` and
-`HostOperationOutcome::Send(ActorQueueView)` or
-`HostOperationOutcome::Cancel(AgentCancelReceipt)`; these are also re-exported
-from `aw_host::service`.
+original Store. Native `HostOperationReceipt` is a method enum:
+`Send { agent_ref, receipt: ActorQueueView }`,
+`Cancel { agent_ref, receipt: AgentCancelReceipt }`, or
+`Create(AgentCreateReceipt)`. These are re-exported from `aw_host::service`.
+Creation can therefore represent pre-publication custody without a fake target.
 
 The original stable caller + origin Session/branch + key derives the same request
-identity used by send/cancel. One read transaction checks current origin View,
+identity used by send/cancel/create. One read transaction checks current origin View,
 finds the existing immutable locator, checks current target View, and reads the
-latest original Queue/Control fact. No runtime resolution, wake, admission,
+latest original Queue/Control/construction fact. Creation checks target View
+only after publication; origin authority protects its preparation receipt. No runtime resolution, wake, admission,
 writer claim, new receipt ledger or storage migration is involved. Lookup shares
 identity and receipt helpers with mutation replay, but reads Prepared/Unknown/
 Inspected controls factually; mutation replay continues to reject those states.
@@ -327,7 +403,8 @@ The raw request is a read, with no outer mutation key:
 Its typed `OperationLookup` result echoes the key and requires an explicit
 `operation` member. A found operation is tagged by its original method:
 `agents.send` contains `{agent_ref, receipt: InputSubmission}`;
-`jobs.cancel` contains `{execution_ref, receipt: CancelReceipt}`. Response key
+`jobs.cancel` contains `{execution_ref, receipt: CancelReceipt}`;
+`agents.create` contains its `CreateAgentReceipt`. Response key
 correlation and cancellation target/Turn consistency are validated. Text,
 fingerprints, internal Session/branch IDs and owner-process details are excluded.
 

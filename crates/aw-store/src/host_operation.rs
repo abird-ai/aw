@@ -1,9 +1,14 @@
-//! Host submission identity over the original Actor queue/control custody.
+//! Host operation identity over original queue, control, and creation custody.
 //!
-//! One immutable locator is appended in the same transaction as the original
-//! Pending queue or Prepared control fact. It has no execution/outcome state.
-//! The authenticated caller and bound current Agent anchor replay across targets
-//! using the existing audit_by_session index; original owners retain all outcomes.
+//! One immutable locator commits with the original Pending queue, Prepared
+//! control/construction fact, or task-less Agent publication. It has no outcome
+//! state. The authenticated caller and bound current Agent anchor replay across
+//! targets using the existing audit_by_session index; original owners retain
+//! all outcomes.
+
+mod create;
+pub(crate) use create::HostCreateOperation;
+pub use create::{AgentCreateReceipt, AgentCreateState};
 
 use crate::{
     actor_control, actor_queue, agent_owner, audit_with_security_metadata, db, user_for_principal,
@@ -24,6 +29,7 @@ const MAX_ORIGINS_PER_SESSION: u64 = 8192;
 pub(crate) enum HostOperationKind {
     Send,
     Cancel,
+    Create,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,21 +43,22 @@ struct Locator {
     kind: HostOperationKind,
     target_session: String,
     target_branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation: Option<create::CreateCustody>,
 }
 
 /// Factual original custody, read without admitting or redelivering work.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostOperationReceipt {
-    pub agent_ref: String,
-    pub outcome: HostOperationOutcome,
-}
-
-/// Queue/control states keep their original meanings. In particular, Prepared,
-/// Unknown and Inspected controls remain observable without becoming replayable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HostOperationOutcome {
-    Send(ActorQueueView),
-    Cancel(AgentCancelReceipt),
+pub enum HostOperationReceipt {
+    Send {
+        agent_ref: String,
+        receipt: ActorQueueView,
+    },
+    Cancel {
+        agent_ref: String,
+        receipt: AgentCancelReceipt,
+    },
+    Create(AgentCreateReceipt),
 }
 
 pub(crate) struct HostOperation {
@@ -240,7 +247,8 @@ fn locator_in(
         [] => Ok(None),
         [value] => {
             let locator: Locator = crate::decode(value)?;
-            if locator.version != 1
+            if (locator.kind == HostOperationKind::Create) != locator.creation.is_some()
+                || locator.version != 1
                 || locator.request_id != request_id
                 || locator.fingerprint.len() != 64
                 || !locator
@@ -316,6 +324,11 @@ impl HostOperation {
         let method = match kind {
             HostOperationKind::Send => "agents.send",
             HostOperationKind::Cancel => "jobs.cancel",
+            HostOperationKind::Create => {
+                return Err(Error::Protocol(
+                    "Agent creation requires its original construction owner",
+                ))
+            }
         };
         let revision = expected_rev
             .map(|value| value.to_string())
@@ -344,6 +357,7 @@ impl HostOperation {
                 kind,
                 target_session,
                 target_branch,
+                creation: None,
             },
         };
         operation.authorize_in(connection, AgentPermission::View)?;
@@ -457,35 +471,60 @@ impl HostOperation {
     }
 
     fn require_capacity_in(&self, connection: &Connection) -> Result<()> {
-        let count: u64 = db(connection.query_row(
-            "SELECT COUNT(*) FROM audit WHERE session_id=?1 AND action=?2",
-            params![self.origin_session, ACTION],
-            |row| row.get(0),
-        ))?;
-        if count >= MAX_ORIGINS_PER_SESSION {
-            return Err(Error::Limit(
-                "host operation origin capacity requires inspection",
-            ));
-        }
-        Ok(())
+        require_capacity_in(connection, &self.origin_session)
     }
 
     pub(crate) fn record_in(&self, connection: &Connection) -> Result<()> {
-        // This check is inside the original acceptance/preparation transaction;
-        // exhaustion cannot publish queue/control custody without its locator.
-        self.require_capacity_in(connection)?;
-        audit_with_security_metadata(
+        record_locator_in(
             connection,
             &self.origin_session,
             &self.caller,
-            ACTION,
-            serde_json::to_value(&self.locator)
-                .map_err(|_| Error::Storage("cannot encode host operation origin"))?,
-            Some(
-                serde_json::json!({"request_id":self.locator.request_id,"kind":self.locator.kind}),
-            ),
+            &self.locator,
         )
     }
+}
+
+fn require_capacity_in(connection: &Connection, origin_session: &str) -> Result<()> {
+    // Checked inside the original acceptance/preparation/publication transaction.
+    let count: u64 = db(connection.query_row(
+        "SELECT COUNT(*) FROM audit WHERE session_id=?1 AND action=?2",
+        params![origin_session, ACTION],
+        |row| row.get(0),
+    ))?;
+    if count >= MAX_ORIGINS_PER_SESSION {
+        return Err(Error::Limit(
+            "host operation origin capacity requires inspection",
+        ));
+    }
+    Ok(())
+}
+
+fn record_locator_in(
+    connection: &Connection,
+    origin_session: &str,
+    caller: &PrincipalId,
+    locator: &Locator,
+) -> Result<()> {
+    require_capacity_in(connection, origin_session)?;
+    audit_with_security_metadata(
+        connection,
+        origin_session,
+        caller,
+        ACTION,
+        serde_json::to_value(locator)
+            .map_err(|_| Error::Storage("cannot encode host operation origin"))?,
+        Some(serde_json::json!({"request_id":locator.request_id,"kind":locator.kind})),
+    )
+}
+
+fn authorized_target_ref(
+    connection: &Connection,
+    caller: &PrincipalId,
+    locator: &Locator,
+) -> Result<String> {
+    let target = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
+    agent_owner::authorize_permission(connection, caller, target, AgentPermission::View)?;
+    agent_owner::canonical_ref(connection, target)
 }
 
 impl SessionStore {
@@ -521,19 +560,24 @@ impl SessionStore {
                 "host operation locator scope differs from its identity",
             ));
         }
-        let target = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
-        agent_owner::authorize_permission(&transaction, caller, target, AgentPermission::View)?;
-        let agent_ref = agent_owner::canonical_ref(&transaction, target)?;
-        let outcome = match locator.kind {
-            HostOperationKind::Send => {
-                HostOperationOutcome::Send(queue_receipt_in(&transaction, &locator)?)
-            }
-            HostOperationKind::Cancel => {
-                HostOperationOutcome::Cancel(control_receipt_in(&transaction, &locator)?)
-            }
+        let receipt = match locator.kind {
+            HostOperationKind::Send => HostOperationReceipt::Send {
+                agent_ref: authorized_target_ref(&transaction, caller, &locator)?,
+                receipt: queue_receipt_in(&transaction, &locator)?,
+            },
+            HostOperationKind::Cancel => HostOperationReceipt::Cancel {
+                agent_ref: authorized_target_ref(&transaction, caller, &locator)?,
+                receipt: control_receipt_in(&transaction, &locator)?,
+            },
+            HostOperationKind::Create => HostOperationReceipt::Create(create::receipt_in(
+                &transaction,
+                caller,
+                &origin_session,
+                &locator,
+            )?),
         };
         db(transaction.commit())?;
-        Ok(Some(HostOperationReceipt { agent_ref, outcome }))
+        Ok(Some(receipt))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -895,6 +939,28 @@ mod tests {
         assert_eq!(replay, accepted);
         assert_eq!(locator_count(), 1);
 
+        // Creation uses the same caller/origin/key namespace before any
+        // destination publication or task preparation can occur.
+        let create_context = crate::AgentCreateContext {
+            current_project_ref: origin_ref.rsplit_once("/a:").unwrap().0.to_owned(),
+            current_agent_ref: Some(origin_ref.clone()),
+            binding: binding.clone(),
+            auto_sandbox_ref: store.agent_get(&caller, &origin_ref).unwrap().sandbox_ref,
+            request_id: None,
+            execution_site: "local".into(),
+        };
+        assert!(matches!(
+            store.host_agent_create(
+                &caller,
+                &origin_ref,
+                "one-intent",
+                &create_context,
+                crate::AgentCreateRequest::default(),
+            ),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(locator_count(), 1);
+
         let audit_count = || {
             store
                 .connection()
@@ -903,9 +969,9 @@ mod tests {
                 .unwrap()
         };
         let before_reads = audit_count();
-        let expected = Some(HostOperationReceipt {
+        let expected = Some(HostOperationReceipt::Send {
             agent_ref: target_ref.clone(),
-            outcome: HostOperationOutcome::Send(accepted.clone()),
+            receipt: accepted.clone(),
         });
         assert_eq!(
             store

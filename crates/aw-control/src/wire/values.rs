@@ -141,6 +141,17 @@ string_value!(PrincipalRef, |value: &str| canonical_scope(
     &["d:", "i:"]
 ));
 
+string_value!(SandboxRef, |value: &str| canonical_scope(
+    value,
+    &["d:", "i:", "p:", "s:"]
+));
+
+impl SandboxRef {
+    pub fn project_ref(&self) -> &str {
+        self.0.rsplit_once("/s:").expect("validated Sandbox ref").0
+    }
+}
+
 impl ProjectRef {
     pub fn domain_ref(&self) -> &str {
         self.0.split_once("/i:").expect("validated Project ref").0

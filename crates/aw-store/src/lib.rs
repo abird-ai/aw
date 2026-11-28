@@ -176,8 +176,8 @@ pub use extension_secret::{SecretSettingScope, SecretSettingState, SecretSetting
 use fs2::FileExt;
 pub use history_owner::{AgentHistoryForkAccess, TurnFactProvenance};
 pub use host_operation::{
-    AgentCancelReceipt, AgentCancelStart, AgentSendStart, HostControlStart, HostOperationOutcome,
-    HostOperationReceipt, PreparedAgentCancel, PreparedAgentSend,
+    AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
+    HostControlStart, HostOperationReceipt, PreparedAgentCancel, PreparedAgentSend,
 };
 pub use identity_continuity::*;
 pub use job_exposure::{FiniteExposure, FiniteExposureState};

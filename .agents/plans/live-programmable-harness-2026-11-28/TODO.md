@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; typed control-v2 Agent state/access operations, direct execution control, original-operation lookup and exact Turn/result observation implemented.
+Status: HP-1 in progress; typed control-v2 Agent creation/state/access operations, direct execution control, original-operation lookup and exact Turn/result observation implemented.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -53,10 +53,15 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 - [x] Read authoritative exact Turn status, attachment, provider uncertainty and bounded retained result through native Jobs, shared jobs.get and attached Rust, preserving original source-access gates without a live runtime route.
 
-### This commit — shared Agent state
+### `38172bc` — shared Agent state
 
 - [x] Apply the user-authorized local Git correction to signed `aa5c4f8` with expected-old-ref verification and restore only the 17 owned index entries; working files and unrelated staging are intact.
 - [x] Add shared Agent enumeration, title/admission/access CAS operations and attached SDK methods, with current origin/target authority in the original Store transactions.
+
+### This commit — canonical Agent creation
+
+- [x] Add keyed Agent creation through native, shared control-v2 and attached Rust using original construction/publication custody, current authority and trusted activation.
+- [x] Qualify focused creation/replay, original host execution and dependency-light builds; strict library Clippy and owned formatting/whitespace pass. Results below.
 
 ## Uncommitted
 
@@ -528,7 +533,7 @@ remain open. HP-1–3 and V1–V7 are not complete.
 ### Shared Agent state checkpoint — 2026-11-28
 
 Baseline: `aa5c4f8ec6d0de086a86186d3198da9ac133ef66`.
-This commit records the verified shared Agent-state slice.
+Commit `38172bcd0be10b471041723331b77c30d2760cbc` records the verified shared Agent-state slice.
 
 Owned source: `crates/aw-control/src/{wire.rs,wire/values.rs}`;
 `crates/aw-client/{src/control.rs,tests/control.rs,README.md}`;
@@ -590,9 +595,61 @@ creation, staging and tree writing must happen in one connector call; only Git
 object IDs may be carried across calls. Every commit verifies its parent, tree
 and exact owned change set before updating the branch.
 
-Next: canonical creation with original publication/construction custody and the
-trusted host activation route, then minimal MCP. Task-less creation must not
-claim replay merely by forwarding a key to its legacy request ID. Pre-publication
-custody needs an honest observation without a fabricated destination Agent.
-Read/watch cursors and live composition/activation remain open; HP-1–3 and
-V1–V7 are not complete.
+Next: minimal MCP over the shared control boundary, followed by read/watch
+cursors and the remaining foundation contracts. Live composition/activation and
+HP-1–3/V1–V7 completion remain open.
+
+### Canonical Agent creation checkpoint — 2026-11-28
+
+Baseline: `38172bcd0be10b471041723331b77c30d2760cbc`.
+This commit records the verified canonical Agent-creation slice.
+
+- Shared `agents.create`, typed attached `create(key, request)` and native
+  `create_keyed` reuse original Store construction and host activation.
+- Canonical history/Project/Sandbox/principal refs share the pure Handle grammar.
+  Create selectors contain no trusted binding, execution site or provider fields.
+- Task-less creation keeps atomic original publication custody; task-bearing
+  creation keeps its original preparation before SecretStore effects. Explicit
+  custody kinds forbid a missing task receipt from masquerading as publication.
+- Send/cancel/create share stable caller + origin Session/branch + key identity,
+  locator bounds and exact-semantic replay. Current origin authority is checked
+  again at original publication; published observation also requires target View.
+- An Applied receipt proves publication, not worker readiness. Failed activation
+  can be inspected and explicitly retried with the same key; the original
+  activator reuses the Agent and live owner. Unresolved construction never replays.
+- Optional trusted `AgentCreator` binding controls discovery. Legacy and v2
+  production adapters share current provider selection and the same activation
+  implementation. No new executor, schema, dependency or outcome ledger.
+- Reuse existing wire, SDK, lifecycle and Store scenarios; focus on publication
+  failure/recovery, changed semantics, cross-method collision and one real initial
+  task dispatch. Preserve the original default/minimal/stateless/no_std cuts.
+
+Validation uses installed Rust/Cargo **1.95.0**, locked/offline; pinned
+**1.98.1** remains unavailable. No dependency or feature wiring changed.
+
+| Command | Result |
+|---|---|
+| `cargo test -p aw-control --features wire --locked --offline` | 10 passed; existing contract scenarios extended for canonical creation, capability/key requirements and required-null publication states |
+| `cargo test -p aw-client --test control --locked --offline` | 3 passed; typed creation, destination correlation, publication lookup after activation uncertainty and explicit same-key recovery |
+| `cargo test -p aw-cli --lib --no-default-features --features durable --locked --offline agent_lifecycle::tests:: -- --test-threads=1` | 2 passed; actual original activation/close, task-less activation failure/recovery, correct creator binding, shared creation/lookup and one initial-task dispatch |
+| `cargo test -p aw-cli --test host_control --test host_execution --no-default-features --features durable --locked --offline` | 2 passed; original stdio/native execution recovery retained, unsupported creation has no effects; durable CLI compiled |
+| `cargo test -p aw-store --lib --locked --offline agent_host::tests::task_bearing_create_publishes_pending_input_atomically_and_replays_exactly -- --exact` | 1 passed; both creation forms, mutable-state replay, Prepared/Unknown observation, no re-admission and missing-task-custody refusal |
+| `cargo test -p aw-store --lib --locked --offline host_operation::tests::host_operations_recheck_authority_and_share_one_cross_target_identity -- --exact` | 1 passed; existing current-authority and cross-target identity scenario now also rejects send-key reuse for create |
+| `cargo clippy -p aw-control -p aw-client -p aw-host -p aw-store --lib --features aw-host/service,aw-control/wire --locked --offline --no-deps -- -D warnings` | Passed |
+
+Nineteen distinct focused tests passed. Existing scenarios were extended instead
+of adding an accessor-by-accessor matrix. Initial fixture failures were corrected:
+the real provider retains its original exact task assertion, and missing-custody
+coverage uses a test-only inconsistent locator without disabling immutable audit.
+The capacity helper was factored for both original preflight and atomic acceptance.
+
+The final exact native creation scenario passed again after the read-snapshot
+refinement. `cargo check -p aw-control --no-default-features --locked --offline`
+and the matching `aw-host` command both passed. Existing durable-CLI feature-cut
+dead-code warnings remain. Owned formatting/whitespace passed; 12 JSON examples
+parse and 40 relative documentation links resolve. No outstanding validation
+failure remains within this slice; the unavailable pinned toolchain is unqualified.
+
+Next: minimal MCP over these shared capabilities, then read/watch cursors and
+remaining foundation families. HP-1–3 and V1–V7 remain open; physical Sandbox
+implementation and release ownership are unchanged.

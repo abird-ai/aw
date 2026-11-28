@@ -12,7 +12,7 @@ use aw_host::{
 };
 use aw_store::{
     ActorControlAction, ActorControlAdmission, ActorControlState, AgentCancelStart,
-    HostControlStart, HostOperationOutcome, QueueState, SessionBinding, SessionStore,
+    HostControlStart, HostOperationReceipt, QueueState, SessionBinding, SessionStore,
 };
 use aw_store_api::SessionBackend as _;
 use std::{
@@ -387,10 +387,14 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         .get(&context, "cancel-interrupted")
         .unwrap()
         .unwrap();
-    assert_eq!(observed.agent_ref, canonical);
-    let HostOperationOutcome::Cancel(observed) = observed.outcome else {
+    let HostOperationReceipt::Cancel {
+        agent_ref: observed_ref,
+        receipt: observed,
+    } = observed
+    else {
         panic!("cancel lookup returned another operation kind");
     };
+    assert_eq!(observed_ref, canonical);
     assert_eq!(observed.request_id, interrupted.request_id());
     assert_eq!(observed.turn_id, 2);
     assert_eq!(observed.state, ActorControlState::Prepared);
@@ -419,7 +423,10 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         .get(&context, "cancel-interrupted")
         .unwrap()
         .unwrap();
-    let HostOperationOutcome::Cancel(observed) = observed.outcome else {
+    let HostOperationReceipt::Cancel {
+        receipt: observed, ..
+    } = observed
+    else {
         panic!("cancel lookup returned another operation kind");
     };
     assert_eq!(observed.request_id, interrupted.request_id());

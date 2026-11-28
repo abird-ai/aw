@@ -989,6 +989,42 @@ impl HostAgentCreator {
             &self.activation,
         )
     }
+
+    pub fn create_keyed(
+        &self,
+        operation_key: &str,
+        request: AgentCreateRequest,
+    ) -> Result<AgentSnapshot> {
+        let context = aw_host::CallContext::from_trusted_host(
+            &self.caller,
+            &self.current_agent_ref,
+            &self.current_project_ref,
+        )?;
+        self.service.agents().create_keyed(
+            &context,
+            operation_key,
+            request,
+            aw_host::service::AgentCreateConfig {
+                binding: &self.binding,
+                execution_site: &self.execution_site,
+            },
+            &self.activation,
+        )
+    }
+}
+
+impl aw_host::AgentCreator for HostAgentCreator {
+    fn caller(&self) -> &PrincipalId {
+        &self.caller
+    }
+
+    fn current_agent_ref(&self) -> &str {
+        &self.current_agent_ref
+    }
+
+    fn create(&self, operation_key: &str, request: AgentCreateRequest) -> Result<AgentSnapshot> {
+        self.create_keyed(operation_key, request)
+    }
 }
 
 #[cfg(test)]
@@ -4215,9 +4251,9 @@ mod tests {
             store.clone(),
             actor.clone(),
             parent_ref.clone(),
-            binding,
+            binding.clone(),
             "local",
-            activation,
+            activation.clone(),
         )
         .unwrap();
         store
@@ -4251,6 +4287,220 @@ mod tests {
             before
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Keyed task-less publication has durable original custody even when
+        // activation fails. Lookup does not start a worker or retry creation.
+        let idle_key = "keyed-idle";
+        let idle_request = AgentCreateRequest {
+            title: Some("keyed idle child".into()),
+            ..Default::default()
+        };
+        assert!(service
+            .operations()
+            .get(&context, idle_key)
+            .unwrap()
+            .is_none());
+        let keyed_config = aw_host::service::AgentCreateConfig {
+            binding: &binding,
+            execution_site: "local",
+        };
+        assert!(matches!(
+            service.agents().create_keyed(
+                &context,
+                idle_key,
+                idle_request.clone(),
+                keyed_config,
+                &UnavailableActivation(&activation),
+            ),
+            Err(Error::Conflict("fixture activation unavailable"))
+        ));
+        let aw_store::HostOperationReceipt::Create(publication) = service
+            .operations()
+            .get(&context, idle_key)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("creation must retain its original publication receipt")
+        };
+        assert_eq!(publication.state, aw_store::AgentCreateState::Applied);
+        let published_ref = publication.agent_ref.as_ref().unwrap();
+        assert!(!router.has_live_owner(published_ref).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let idle = service
+            .agents()
+            .create_keyed(
+                &context,
+                idle_key,
+                idle_request.clone(),
+                keyed_config,
+                &activation,
+            )
+            .unwrap();
+        assert_eq!(&idle.canonical_ref, published_ref);
+        let idle_replay = service
+            .agents()
+            .create_keyed(
+                &context,
+                idle_key,
+                idle_request.clone(),
+                keyed_config,
+                &activation,
+            )
+            .unwrap();
+        assert_eq!(idle_replay.canonical_ref, idle.canonical_ref);
+        let idle_owner = router.host_live_owner(&idle.canonical_ref).unwrap();
+        assert!(idle_owner.queue_list().unwrap().is_empty());
+        let mut changed_idle = idle_request;
+        changed_idle.title = Some("must not create a second child".into());
+        assert!(service
+            .agents()
+            .create_keyed(&context, idle_key, changed_idle, keyed_config, &activation)
+            .is_err());
+
+        // The shared dispatcher uses the same configured native creator. The
+        // original initial-task worker runs once across a fresh transport ID.
+        let control = aw_host::Control::new(
+            service.clone(),
+            actor.clone(),
+            root_ref.clone(),
+            root_project.clone(),
+            router.clone(),
+        )
+        .unwrap()
+        .with_creator(Arc::new(creator.clone()))
+        .unwrap();
+        assert!(matches!(
+            control.clone().with_creator(Arc::new(retained)),
+            Err(Error::Denied(_))
+        ));
+        let describe = aw_control::Request::new(
+            aw_control::RequestId::new("keyed-create-describe").unwrap(),
+            aw_control::Call::SystemDescribe(aw_control::DescribeRequest {}),
+            None,
+        )
+        .unwrap();
+        let described = control.dispatch(describe.clone());
+        described.validate_for(&describe).unwrap();
+        let aw_control::Outcome::Result(aw_control::ResultValue::SystemDescribe(description)) =
+            described.outcome
+        else {
+            panic!("bound creation must be discoverable")
+        };
+        assert!(description
+            .capabilities
+            .supports(aw_control::Method::AgentsCreate));
+        let wire_create = aw_control::Request::new(
+            aw_control::RequestId::new("keyed-create").unwrap(),
+            aw_control::Call::AgentsCreate(aw_control::CreateAgentRequest {
+                from: None,
+                project_ref: None,
+                title: Some("keyed task child".into()),
+                task: Some("perform the initial task".into()),
+                access: aw_control::AgentCreateAccess::Private,
+                sandbox: aw_control::AgentSandboxSelection::Auto,
+            }),
+            Some(aw_control::OperationKey::new("keyed-task").unwrap()),
+        )
+        .unwrap();
+        let response = control.dispatch(wire_create.clone());
+        response.validate_for(&wire_create).unwrap();
+        let aw_control::Outcome::Result(aw_control::ResultValue::AgentsCreate(task_child)) =
+            response.outcome
+        else {
+            panic!("configured creation must return its original Agent")
+        };
+        let task_owner = router
+            .host_live_owner(task_child.agent_ref.as_str())
+            .unwrap();
+        let mut replay_request = wire_create;
+        replay_request.id = aw_control::RequestId::new("keyed-create-reconnect").unwrap();
+        let replay_response = control.dispatch(replay_request.clone());
+        replay_response.validate_for(&replay_request).unwrap();
+        let aw_control::Outcome::Result(aw_control::ResultValue::AgentsCreate(task_replay)) =
+            replay_response.outcome
+        else {
+            panic!("exact creation replay must recover the published Agent")
+        };
+        assert_eq!(task_replay.agent_ref, task_child.agent_ref);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let facts = task_owner.queue_list().unwrap();
+                if facts.len() == 1 && facts[0].state == QueueState::Settled {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("keyed initial task must settle through the original worker");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let aw_store::HostOperationReceipt::Create(task_publication) = service
+            .operations()
+            .get(&context, "keyed-task")
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("task creation must share the original operation namespace")
+        };
+        assert_eq!(task_publication.state, aw_store::AgentCreateState::Applied);
+        assert_eq!(
+            task_publication.agent_ref.as_deref(),
+            Some(task_child.agent_ref.as_str())
+        );
+        let lookup = aw_control::Request::new(
+            aw_control::RequestId::new("keyed-create-observe").unwrap(),
+            aw_control::Call::OperationsGet(aw_control::GetOperationRequest {
+                operation_key: aw_control::OperationKey::new("keyed-task").unwrap(),
+            }),
+            None,
+        )
+        .unwrap();
+        let observed = control.dispatch(lookup.clone());
+        observed.validate_for(&lookup).unwrap();
+        let aw_control::Outcome::Result(aw_control::ResultValue::OperationsGet(lookup)) =
+            observed.outcome
+        else {
+            panic!("creation lookup must use the shared original receipt projection")
+        };
+        let Some(aw_control::OperationView::AgentsCreate(observed)) = lookup.operation else {
+            panic!("creation lookup must preserve its method")
+        };
+        assert_eq!(observed.request_id, task_publication.request_id);
+        assert_eq!(observed.state, aw_control::AgentCreateState::Applied);
+        assert_eq!(observed.agent_ref.as_ref(), Some(&task_child.agent_ref));
+
+        // A create key cannot become a send key, even with another target.
+        assert!(matches!(
+            service.agents().send(
+                &context,
+                idle_key,
+                task_child.agent_ref.as_str(),
+                "must not become another queue entry",
+                None,
+                router.as_ref(),
+            ),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(task_owner.queue_list().unwrap().len(), 1);
+        assert!(idle_owner.queue_list().unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        for child in [idle.canonical_ref.as_str(), task_child.agent_ref.as_str()] {
+            service
+                .agents()
+                .close(&context, child, None, &host_close)
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    if store.agent_get(&actor, child).unwrap().lifecycle == AgentLifecycle::Closed {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("created original worker must close before fixture cleanup");
+        }
         let _ = std::fs::remove_dir_all(state_dir);
     }
 }

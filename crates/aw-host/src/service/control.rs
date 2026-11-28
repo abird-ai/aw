@@ -4,7 +4,7 @@
 //! but cannot supply identity, change the origin, or create a runtime. Transport
 //! IDs remain response correlation; operation keys reach original Store custody.
 
-use super::{AgentExecutionOwner, CallContext, InputRuntime, Service};
+use super::{AgentCreator, AgentExecutionOwner, CallContext, InputRuntime, Service};
 use aw_agent_core::{Error, PrincipalId, Result};
 use aw_control::{
     AgentRef, AgentView, Call, CancelReceipt, ControlError, DecimalU64, EffectState, ErrorCode,
@@ -25,6 +25,7 @@ pub struct Control<R: ?Sized> {
     origin_agent_ref: AgentRef,
     origin_project_ref: String,
     runtime: Arc<R>,
+    creator: Option<Arc<dyn AgentCreator>>,
 }
 
 impl<R: ?Sized> Clone for Control<R> {
@@ -35,6 +36,7 @@ impl<R: ?Sized> Clone for Control<R> {
             origin_agent_ref: self.origin_agent_ref.clone(),
             origin_project_ref: self.origin_project_ref.clone(),
             runtime: self.runtime.clone(),
+            creator: self.creator.clone(),
         }
     }
 }
@@ -69,7 +71,25 @@ where
             origin_agent_ref,
             origin_project_ref,
             runtime,
+            creator: None,
         })
+    }
+
+    /// Enable creation using the host's original, bound creation capability.
+    ///
+    /// The capability must have the same authenticated caller and immutable
+    /// origin. It owns provider selection and activation; neither is supplied by
+    /// wire fields. Creation is advertised only after this capability is bound.
+    pub fn with_creator(mut self, creator: Arc<dyn AgentCreator>) -> Result<Self> {
+        if creator.caller() != &self.caller
+            || creator.current_agent_ref() != self.origin_agent_ref.as_str()
+        {
+            return Err(Error::Denied(
+                "Agent creator binding differs from control origin",
+            ));
+        }
+        self.creator = Some(creator);
+        Ok(self)
     }
 
     /// The trusted origin used for relative scope and operation-key identity.
@@ -137,9 +157,14 @@ where
                 agents
                     .get(&context, ".")
                     .map_err(|error| host_error(error, EffectState::NotStarted))?;
-                Ok(ResultValue::SystemDescribe(SystemDescription::baseline(
-                    self.origin_agent_ref.clone(),
-                )))
+                let mut description = SystemDescription::baseline(self.origin_agent_ref.clone());
+                if self.creator.is_some() {
+                    description
+                        .capabilities
+                        .methods
+                        .push(aw_control::Method::AgentsCreate.as_str().to_owned());
+                }
+                Ok(ResultValue::SystemDescribe(description))
             }
             Call::AgentsGet(params) => agents
                 .get(&context, params.agent_ref.as_str())
@@ -172,6 +197,32 @@ where
                     agents,
                     next_after,
                 }))
+            }
+            Call::AgentsCreate(params) => {
+                let creator = self.creator.as_ref().ok_or_else(|| {
+                    control_error(
+                        ErrorCode::Unsupported,
+                        "This host has no bound Agent creation capability.",
+                        EffectState::NotStarted,
+                    )
+                })?;
+                let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                let snapshot = creator
+                    .create(key.as_str(), create_request(params))
+                    .map_err(|error| host_error(error, EffectState::Unknown))?;
+                let destination = params
+                    .destination_project()
+                    .unwrap_or(&self.origin_project_ref);
+                if snapshot.project_ref != destination {
+                    return Err(control_error(
+                        ErrorCode::Internal,
+                        "The created Agent belongs to an unexpected Project.",
+                        EffectState::Accepted,
+                    ));
+                }
+                agent_view(snapshot)
+                    .map(ResultValue::AgentsCreate)
+                    .map_err(|error| host_error(error, EffectState::Accepted))
             }
             Call::AgentsEdit(params) => agents
                 .edit(
@@ -393,25 +444,75 @@ fn job_lookup(
 }
 
 fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control::OperationView> {
-    match receipt.outcome {
-        aw_store::HostOperationOutcome::Send(queue) => Ok(aw_control::OperationView::AgentsSend(
-            aw_control::SendOperation {
-                agent_ref: AgentRef::new(receipt.agent_ref)
+    match receipt {
+        aw_store::HostOperationReceipt::Send { agent_ref, receipt } => Ok(
+            aw_control::OperationView::AgentsSend(aw_control::SendOperation {
+                agent_ref: AgentRef::new(agent_ref)
                     .map_err(|_| Error::Storage("original operation has an invalid Agent ref"))?,
-                receipt: input_submission(queue),
-            },
-        )),
-        aw_store::HostOperationOutcome::Cancel(control) => {
+                receipt: input_submission(receipt),
+            }),
+        ),
+        aw_store::HostOperationReceipt::Cancel { agent_ref, receipt } => {
             let execution_ref =
-                aw_control::TurnRef::new(format!("{}/t:{}", receipt.agent_ref, control.turn_id))
+                aw_control::TurnRef::new(format!("{}/t:{}", agent_ref, receipt.turn_id))
                     .map_err(|_| Error::Storage("original operation has an invalid Turn ref"))?;
             Ok(aw_control::OperationView::JobsCancel(
                 aw_control::CancelOperation {
                     execution_ref,
-                    receipt: cancel_receipt(control),
+                    receipt: cancel_receipt(receipt),
                 },
             ))
         }
+        aw_store::HostOperationReceipt::Create(receipt) => Ok(
+            aw_control::OperationView::AgentsCreate(aw_control::CreateAgentReceipt {
+                request_id: receipt.request_id,
+                state: match receipt.state {
+                    aw_store::AgentCreateState::Prepared => aw_control::AgentCreateState::Prepared,
+                    aw_store::AgentCreateState::Applied => aw_control::AgentCreateState::Applied,
+                    aw_store::AgentCreateState::Rejected => aw_control::AgentCreateState::Rejected,
+                    aw_store::AgentCreateState::Unknown => aw_control::AgentCreateState::Unknown,
+                },
+                agent_ref: receipt
+                    .agent_ref
+                    .map(AgentRef::new)
+                    .transpose()
+                    .map_err(|_| Error::Storage("original creation has an invalid Agent ref"))?,
+            }),
+        ),
+    }
+}
+
+fn create_request(request: &aw_control::CreateAgentRequest) -> aw_store::AgentCreateRequest {
+    aw_store::AgentCreateRequest {
+        from: request
+            .from
+            .as_ref()
+            .map(|reference| reference.as_str().to_owned()),
+        project: request
+            .project_ref
+            .as_ref()
+            .map(|reference| reference.as_str().to_owned()),
+        title: request.title.clone(),
+        task: request.task.clone(),
+        access: match &request.access {
+            aw_control::AgentCreateAccess::Private => aw_store::AgentCreateAccess::Private,
+            aw_control::AgentCreateAccess::Inherit => aw_store::AgentCreateAccess::Inherit,
+            aw_control::AgentCreateAccess::Custom(grants) => aw_store::AgentCreateAccess::Custom(
+                grants
+                    .iter()
+                    .map(|grant| aw_store::AgentCreateAccessGrant {
+                        principal: grant.principal_ref.as_str().to_owned(),
+                        permissions: store_permissions(grant.permissions),
+                    })
+                    .collect(),
+            ),
+        },
+        sandbox: match &request.sandbox {
+            aw_control::AgentSandboxSelection::Auto => aw_store::AgentSandboxSelection::Auto,
+            aw_control::AgentSandboxSelection::Existing(reference) => {
+                aw_store::AgentSandboxSelection::Existing(reference.as_str().to_owned())
+            }
+        },
     }
 }
 

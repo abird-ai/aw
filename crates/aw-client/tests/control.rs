@@ -328,6 +328,81 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         )
         .await;
 
+        let discover = next_request(&mut reader).await;
+        assert_eq!(discover.method(), Method::SystemDescribe);
+        let mut configured = SystemDescription::baseline(origin());
+        configured
+            .capabilities
+            .methods
+            .push(Method::AgentsCreate.as_str().into());
+        write_json(
+            reader.get_mut(),
+            &Response::success(discover.id, ResultValue::SystemDescribe(configured)),
+        )
+        .await;
+        let create = next_request(&mut reader).await;
+        assert_eq!(create.method(), Method::AgentsCreate);
+        assert_eq!(
+            create.operation_key.as_ref().unwrap().as_str(),
+            "create:helper"
+        );
+        assert!(matches!(&create.call, Call::AgentsCreate(request)
+            if request.title.as_deref() == Some("Helper") && request.task.is_none()));
+        write_json(
+            reader.get_mut(),
+            &Response::error(
+                create.id.clone(),
+                ControlError::new(
+                    ErrorCode::UnknownOutcome,
+                    "Inspect original construction custody.",
+                    EffectState::Unknown,
+                )
+                .unwrap(),
+            ),
+        )
+        .await;
+        let lookup = next_request(&mut reader).await;
+        assert!(matches!(&lookup.call, Call::OperationsGet(request)
+            if request.operation_key.as_str() == "create:helper"));
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                lookup.id,
+                ResultValue::OperationsGet(OperationLookup {
+                    operation_key: OperationKey::new("create:helper").unwrap(),
+                    operation: Some(OperationView::AgentsCreate(CreateAgentReceipt {
+                        request_id: "construction-original".into(),
+                        state: AgentCreateState::Applied,
+                        agent_ref: Some(AgentRef::new(OTHER).unwrap()),
+                    })),
+                }),
+            ),
+        )
+        .await;
+        let replay = next_request(&mut reader).await;
+        assert_eq!(replay.call, create.call);
+        assert_eq!(replay.operation_key, create.operation_key);
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                replay.id,
+                ResultValue::AgentsCreate(AgentView {
+                    agent_ref: AgentRef::new(OTHER).unwrap(),
+                    title: "Helper".into(),
+                    revision: DecimalU64::new(1),
+                    lifecycle: AgentLifecycle::Open,
+                    admission: AgentAdmission::Open,
+                    active_turn: None,
+                    permissions: AgentPermissions {
+                        view: true,
+                        manage: true,
+                        ..Default::default()
+                    },
+                }),
+            ),
+        )
+        .await;
+
         let describe = next_request(&mut reader).await;
         write_json(
             reader.get_mut(),
@@ -349,6 +424,16 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         .await
         .unwrap();
     assert_eq!(client.description().origin_agent_ref, origin());
+    assert!(matches!(
+        client
+            .create(
+                OperationKey::new("unsupported").unwrap(),
+                CreateAgentRequest::default()
+            )
+            .await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(client.is_connected());
     assert_eq!(client.get(&origin()).await.unwrap().revision.get(), LARGE);
     let key = OperationKey::new("intent:one").unwrap();
     match client.send(key.clone(), text_request()).await.unwrap_err() {
@@ -456,6 +541,34 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         .await
         .unwrap();
     assert_eq!(revoked.revision.get(), LARGE + 3);
+    assert!(client
+        .describe()
+        .await
+        .unwrap()
+        .capabilities
+        .supports(Method::AgentsCreate));
+    let create_key = OperationKey::new("create:helper").unwrap();
+    let creation = CreateAgentRequest {
+        title: Some("Helper".into()),
+        ..Default::default()
+    };
+    let Error::Control(error) = client
+        .create(create_key.clone(), creation.clone())
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected original activation uncertainty")
+    };
+    assert_eq!(error.effect_state, EffectState::Unknown);
+    assert!(client.is_connected());
+    let publication = client.operation(&create_key).await.unwrap();
+    let Some(OperationView::AgentsCreate(publication)) = publication.operation else {
+        panic!("expected original publication receipt")
+    };
+    assert_eq!(publication.state, AgentCreateState::Applied);
+    assert_eq!(publication.agent_ref.as_ref().unwrap().as_str(), OTHER);
+    let created = client.create(create_key, creation).await.unwrap();
+    assert_eq!(created.agent_ref, publication.agent_ref.unwrap());
     assert!(matches!(client.describe().await, Err(Error::Protocol(_))));
     assert!(!client.is_connected());
     peer.await.unwrap();
