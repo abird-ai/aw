@@ -10,10 +10,7 @@ pub use aw_control::{
     normalize_component_bindings, ComponentBinding, ComponentRef, HarnessDefinition,
     NormalizedHarness,
 };
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
-
-const DEFINITION_DIGEST_DOMAIN: &[u8] = b"aw.harness.definition.v1\0";
 
 struct Frozen<T> {
     bindings: Vec<ComponentBinding>,
@@ -64,14 +61,8 @@ impl<T> FrozenComponents<T> {
     /// invalid; a caller cannot reduce the installed implementation's closure.
     pub fn prepare(&self, definition: HarnessDefinition) -> Result<HarnessResolution<T>> {
         let definition = definition.normalize().map_err(invalid_definition)?;
-        let encoded = definition.canonical_json().map_err(invalid_definition)?;
-        let mut digest = Sha256::new();
-        digest.update(DEFINITION_DIGEST_DOMAIN);
-        digest.update(encoded);
-        let metadata = Arc::new(ResolvedDefinition {
-            definition,
-            digest: format!("{:x}", digest.finalize()),
-        });
+        let digest = definition.digest().map_err(invalid_definition)?;
+        let metadata = Arc::new(ResolvedDefinition { definition, digest });
 
         let mut missing = Vec::new();
         for required in &metadata.definition.as_definition().components {

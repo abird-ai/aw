@@ -435,6 +435,7 @@ impl SessionStore {
                                AND json_extract(data_json,'$.state')='prepared'
                                AND json_type(data_json,'$.task')='object'
                                AND json_type(data_json,'$.restore_boundary.baseline_digest')='text')
+                     OR EXISTS(SELECT 1 FROM harness_candidates LIMIT 1)
                      OR EXISTS(SELECT 1 FROM provider_secret_versions LIMIT 1)
                      OR EXISTS(SELECT 1 FROM provider_accounts WHERE secret_ref IS NOT NULL LIMIT 1)
                      OR EXISTS(SELECT 1 FROM oidc_provider_secret_versions LIMIT 1)

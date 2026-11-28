@@ -95,6 +95,8 @@ macro_rules! string_value {
 }
 
 string_value!(RequestId, |value: &str| identifier(value, 64));
+// Opaque owner-issued immutable candidate identity, never a disclosure grant.
+string_value!(HarnessRevisionRef, |value: &str| identifier(value, 128));
 string_value!(InputId, |value: &str| identifier(
     value,
     super::MAX_INPUT_ID_BYTES

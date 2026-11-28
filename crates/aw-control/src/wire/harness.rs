@@ -177,10 +177,7 @@ impl HarnessDefinition {
         if self.definition_schema != HARNESS_DEFINITION_SCHEMA {
             return Err(ValidationError("unsupported harness definition schema"));
         }
-        text(&self.name, 128)?;
-        if self.name.trim().is_empty() {
-            return Err(ValidationError("harness name must not be empty"));
-        }
+        validate_harness_name(&self.name)?;
         if self.instructions.len() > MAX_HARNESS_INSTRUCTIONS {
             return Err(ValidationError("too many harness instructions"));
         }
@@ -253,6 +250,16 @@ impl NormalizedHarness {
     pub fn canonical_json(&self) -> Result<Vec<u8>, ValidationError> {
         serde_json::to_vec(&self.0)
             .map_err(|_| ValidationError("harness canonical encoding failed"))
+    }
+
+    /// SHA-256 of the schema-1 canonical encoding with its fixed domain prefix.
+    /// The digest describes metadata; it is not a revision reference or grant.
+    pub fn digest(&self) -> Result<String, ValidationError> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"aw.harness.definition.v1\0");
+        hash.update(self.canonical_json()?);
+        Ok(format!("{:x}", hash.finalize()))
     }
 
     pub fn diff(&self, after: &Self) -> HarnessDiff {
@@ -435,6 +442,14 @@ fn visit(
         visit(dependency, bindings, exact, states)?;
     }
     states[index] = 2;
+    Ok(())
+}
+
+pub(super) fn validate_harness_name(value: &str) -> Result<(), ValidationError> {
+    text(value, 128)?;
+    if value.trim().is_empty() {
+        return Err(ValidationError("harness name must not be empty"));
+    }
     Ok(())
 }
 

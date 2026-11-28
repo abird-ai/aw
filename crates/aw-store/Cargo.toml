@@ -14,6 +14,7 @@ pipelines = ["dep:aw-pipeline", "aw-agent-core/planner", "aw-agent-core/reviewer
 routing = ["dep:aw-routing", "aw-agent-core/routing"]
 
 [dependencies]
+aw-control = { version = "=0.15.0", path = "../aw-control", features = ["wire"] }
 aw-platform = { version = "=0.15.0", path = "../aw-platform" }
 aw-store-api = { version = "=0.15.0", path = "../aw-store-api" }
 aw-agent-core = { version = "=0.15.0", path = "../aw-agent-core" }

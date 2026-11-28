@@ -631,9 +631,33 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
 - The only added dependency is the existing portable kernel behind control's
   `wire` feature, to reuse `Budget::valid`. Default control remains dependency
   free; default host and the new harness feature remain Store-free.
-- Durable candidates, scoped receipts, owner-issued harness refs, binding CAS,
-  atomic root publication and live activation remain open. No new harness method
-  is advertised. Full HP-1 and HP-2 exit conditions remain unchecked.
+- This normalized composition slice is committed as signed `d08cdb3`. Durable
+  metadata follows below; binding CAS, atomic root publication and live activation
+  remain open. Full HP-1 and HP-2 exit conditions remain unchecked.
+
+### Implemented durable private candidates
+
+- Schema 63 adds immutable owner/Project/origin-scoped metadata using the original
+  leased migration path. Canonical definitions use at most two encrypted 64 KiB
+  blobs in existing vault custody. Reads verify lengths, canonical bytes and the
+  shared digest, and never create replacement key material.
+- `Service::harnesses()` and the four shared prepare/get/fork/diff methods provide
+  the same native, attached Rust and MCP authoring path. Prepare alone mutates;
+  fork returns a local value. Persistent hosts advertise these capabilities;
+  in-memory hosts omit them.
+- Candidate publication and its compact receipt use the original operation key,
+  immutable audit and common locator transaction. Same-key recovery needs no live
+  runtime or decrypted payload. Identical content deduplicates only within the
+  stable owner's original Agent scope. No additional outcome ledger is created.
+- Every access checks creator privacy, verified Project, current membership and
+  principal state, plus View on the bound and original Agents. Fresh writes also
+  require Contribute and the original workspace writer. Current revocation wins.
+- Reopen restores inert metadata. Stored definitions do not imply installed code,
+  resolved native handles, first Turn provenance or a selected Agent binding.
+  The existing `FrozenComponents<T>` keeps its concrete generic handle custody.
+- SHA-256 moves to the shared normalizer; Store depends on the same wire model
+  instead of duplicating definitions or diff semantics. Default control remains
+  dependency-free; default host and host+harness remain Store-free.
 
 ### Entry and exit
 

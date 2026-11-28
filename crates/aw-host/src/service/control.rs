@@ -268,12 +268,38 @@ where
     fn execute(&self, request: &Request) -> std::result::Result<ResultValue, ControlError> {
         let context = self.context();
         let agents = self.service.agents();
+        if !self.service.harnesses().is_available()
+            && matches!(
+                &request.call,
+                Call::HarnessesPrepare(_)
+                    | Call::HarnessesGet(_)
+                    | Call::HarnessesFork(_)
+                    | Call::HarnessesDiff(_)
+            )
+        {
+            return Err(control_error(
+                ErrorCode::Unsupported,
+                "Harness candidate custody requires a persistent Store.",
+                EffectState::NotStarted,
+            ));
+        }
         match &request.call {
             Call::SystemDescribe(_) => {
                 agents
                     .get(&context, ".")
                     .map_err(|error| host_error(error, EffectState::NotStarted))?;
                 let mut description = SystemDescription::baseline(self.origin_agent_ref.clone());
+                if !self.service.harnesses().is_available() {
+                    description.capabilities.methods.retain(|method| {
+                        !matches!(
+                            method.as_str(),
+                            "harnesses.prepare"
+                                | "harnesses.get"
+                                | "harnesses.fork"
+                                | "harnesses.diff"
+                        )
+                    });
+                }
                 if self.creator.is_some() {
                     description
                         .capabilities
@@ -498,6 +524,47 @@ where
                     .map(ResultValue::InputsSend)
                     .map_err(|error| host_error(error, EffectState::Unknown))
             }
+            Call::HarnessesPrepare(params) => {
+                let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                self.service
+                    .harnesses()
+                    .prepare(&context, key.as_str(), params.definition.clone())
+                    .map(ResultValue::HarnessesPrepare)
+                    .map_err(|error| host_error(error, EffectState::Unknown))
+            }
+            Call::HarnessesGet(params) => self
+                .service
+                .harnesses()
+                .get(&context, params.revision.as_str())
+                .map(|revision| ResultValue::HarnessesGet(Box::new(revision)))
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::HarnessesFork(params) => self
+                .service
+                .harnesses()
+                .fork(
+                    &context,
+                    params.revision.as_str(),
+                    params.proposed_name.as_deref(),
+                )
+                .map(|definition| {
+                    ResultValue::HarnessesFork(Box::new(aw_control::ForkHarnessResult {
+                        revision: params.revision.clone(),
+                        definition,
+                    }))
+                })
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::HarnessesDiff(params) => self
+                .service
+                .harnesses()
+                .diff(&context, params.before.as_str(), params.after.as_str())
+                .map(|diff| {
+                    ResultValue::HarnessesDiff(aw_control::DiffHarnessResult {
+                        before: params.before.clone(),
+                        after: params.after.clone(),
+                        diff,
+                    })
+                })
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::JobsGet(params) => {
                 let observation = self
                     .service
@@ -848,6 +915,9 @@ fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control:
                     receipt: cancel_receipt(receipt),
                 },
             ))
+        }
+        aw_store::HostOperationReceipt::HarnessPrepare(receipt) => {
+            Ok(aw_control::OperationView::HarnessesPrepare(receipt))
         }
         aw_store::HostOperationReceipt::Inputs(receipt) => {
             let receipt = input_mutation_receipt(receipt)?;

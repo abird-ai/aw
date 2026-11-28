@@ -39,7 +39,9 @@ pub use harness::{
 #[cfg(feature = "service")]
 pub mod service;
 #[cfg(feature = "service")]
-pub use service::{AgentCreator, Agents, CallContext, Control, Observations, Operations, Service};
+pub use service::{
+    AgentCreator, Agents, CallContext, Control, Harnesses, Observations, Operations, Service,
+};
 
 #[cfg(feature = "sessions")]
 pub use aw_session::{CoordinatorBinding, Sessions};

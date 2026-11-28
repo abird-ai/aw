@@ -143,6 +143,60 @@ fn result(response: &Response) -> &ResultValue {
     }
 }
 
+fn harness_definition() -> aw_control::HarnessDefinition {
+    use aw_control::{
+        ComponentBinding, ComponentRef, ComponentRole, HarnessDefinition, HarnessLimits,
+        HarnessSetting,
+    };
+    let refs = [
+        ComponentRole::Context,
+        ComponentRole::Strategy,
+        ComponentRole::Route,
+        ComponentRole::Toolset,
+    ]
+    .map(|role| ComponentRef {
+        role,
+        owner: "host-fixture".into(),
+        id: "default".into(),
+        revision: "native-v1".into(),
+        contract_version: 1,
+    });
+    HarnessDefinition {
+        definition_schema: 1,
+        name: "private fixture".into(),
+        instructions: vec![format!(
+            "Private candidate instructions: {}",
+            "x".repeat(60 * 1024)
+        )],
+        context: refs[0].clone(),
+        strategy: refs[1].clone(),
+        route: refs[2].clone(),
+        toolset: refs[3].clone(),
+        limits: HarnessLimits {
+            max_model_rounds: 8,
+            max_tool_calls: 16,
+            max_children: 0,
+            max_depth: 0,
+            max_output_bytes: 4096,
+        },
+        settings: (0..3)
+            .map(|index| {
+                (
+                    format!("note-{index}"),
+                    HarnessSetting::Text("s".repeat(4096)),
+                )
+            })
+            .collect(),
+        components: refs
+            .into_iter()
+            .map(|component| ComponentBinding {
+                component,
+                dependencies: vec![],
+            })
+            .collect(),
+    }
+}
+
 #[tokio::test]
 async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn() {
     let temp = Temp(std::env::temp_dir().join(format!(
@@ -282,6 +336,89 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert_eq!(snapshot.revision.get(), native.rev);
     assert_eq!(snapshot.title, native.title);
     assert!(owner.queue_list().unwrap().is_empty());
+
+    // Candidate preparation uses original operation custody without entering
+    // execution. Its encrypted payload crosses the existing 64 KiB vault limit.
+    let candidate_definition = harness_definition();
+    assert!(
+        candidate_definition
+            .clone()
+            .normalize()
+            .unwrap()
+            .canonical_json()
+            .unwrap()
+            .len()
+            > 64 * 1024
+    );
+    let candidate_prepare = aw_control::PrepareHarnessRequest {
+        definition: candidate_definition.clone(),
+    };
+    let candidate_request = request(
+        "candidate-lost",
+        Call::HarnessesPrepare(Box::new(candidate_prepare.clone())),
+        Some("harness-candidate"),
+    );
+    let mut candidate_bytes = serde_json::to_vec(&candidate_request).unwrap();
+    candidate_bytes.push(b'\n');
+    let mut lost_candidate_reply = LostReply::default();
+    assert!(matches!(
+        headless::serve_stdio(&mut driver, Cursor::new(candidate_bytes), &mut lost_candidate_reply, false),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe
+    ));
+    let recovered_candidate = exchange(
+        &mut driver,
+        "candidate-recovery",
+        Call::OperationsGet(GetOperationRequest {
+            operation_key: OperationKey::new("harness-candidate").unwrap(),
+        }),
+    );
+    let ResultValue::OperationsGet(recovered_candidate) = result(&recovered_candidate) else {
+        panic!()
+    };
+    let Some(OperationView::HarnessesPrepare(candidate_receipt)) = &recovered_candidate.operation
+    else {
+        panic!()
+    };
+    let candidate_receipt = candidate_receipt.clone();
+    assert_eq!(candidate_receipt.scope_agent_ref, agent_ref);
+    let candidate_replay = serve(&mut driver, std::slice::from_ref(&candidate_request));
+    assert_eq!(
+        result(&candidate_replay[0]),
+        &ResultValue::HarnessesPrepare(candidate_receipt.clone())
+    );
+    let candidate_view = service
+        .harnesses()
+        .get(&context, candidate_receipt.revision.as_str())
+        .unwrap();
+    assert_eq!(
+        candidate_view.definition,
+        candidate_definition
+            .clone()
+            .normalize()
+            .unwrap()
+            .into_definition()
+    );
+    assert_eq!(candidate_view.digest, candidate_receipt.digest);
+    let local_variant = service
+        .harnesses()
+        .fork(
+            &context,
+            candidate_receipt.revision.as_str(),
+            Some("local variant"),
+        )
+        .unwrap();
+    assert_eq!(local_variant.name, "local variant");
+    assert!(service
+        .harnesses()
+        .diff(
+            &context,
+            candidate_receipt.revision.as_str(),
+            candidate_receipt.revision.as_str()
+        )
+        .unwrap()
+        .is_empty());
+    assert!(owner.queue_list().unwrap().is_empty());
+    assert!(owner.controls().unwrap().is_empty());
 
     // The actual adapter fails to write its reply after the original owner has
     // durably accepted the send. No successful wire receipt reaches this client.
@@ -948,6 +1085,83 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         };
         assert_eq!(response.is_error, Some(false), "{response:?}");
         let receipt = serde_json::from_value(response.structured_content.unwrap()).unwrap();
+        // The same connection prepares and inspects private harness metadata.
+        let tools = client.list_all_tools().await.unwrap();
+        assert!(tools.iter().any(|tool| tool.name == "aw_harnesses_prepare"));
+        let mut variant = local_variant.clone();
+        variant
+            .instructions
+            .push("Review the proposed change.".into());
+        let response = client
+            .call_tool_once(
+                rmcp::model::CallToolRequestParams::new("aw_harnesses_prepare").with_arguments(
+                    serde_json::json!({
+                        "definition": variant, "operation_key": "harness-mcp-variant"
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        let rmcp::model::CallToolResponse::Complete(response) = response else {
+            panic!()
+        };
+        assert_eq!(response.is_error, Some(false), "{response:?}");
+        let variant_receipt: aw_control::HarnessPrepareReceipt =
+            serde_json::from_value(response.structured_content.unwrap()).unwrap();
+        for (name, params) in [
+            (
+                "aw_harnesses_get",
+                serde_json::json!({"revision": candidate_receipt.revision}),
+            ),
+            (
+                "aw_harnesses_fork",
+                serde_json::json!({"revision": candidate_receipt.revision, "proposed_name": "MCP local copy"}),
+            ),
+            (
+                "aw_harnesses_diff",
+                serde_json::json!({"before": candidate_receipt.revision, "after": variant_receipt.revision}),
+            ),
+        ] {
+            let response = client
+                .call_tool_once(
+                    rmcp::model::CallToolRequestParams::new(name)
+                        .with_arguments(params.as_object().unwrap().clone()),
+                )
+                .await
+                .unwrap();
+            let rmcp::model::CallToolResponse::Complete(response) = response else {
+                panic!()
+            };
+            assert_eq!(response.is_error, Some(false), "{response:?}");
+            let value = response.structured_content.unwrap();
+            match name {
+                "aw_harnesses_get" => {
+                    let revision: aw_control::HarnessRevision =
+                        serde_json::from_value(value).unwrap();
+                    assert_eq!(revision, candidate_view);
+                }
+                "aw_harnesses_fork" => {
+                    let fork: aw_control::ForkHarnessResult =
+                        serde_json::from_value(value).unwrap();
+                    assert_eq!(fork.definition.name, "MCP local copy");
+                    assert_eq!(fork.revision, candidate_receipt.revision);
+                }
+                _ => {
+                    let diff: aw_control::DiffHarnessResult =
+                        serde_json::from_value(value).unwrap();
+                    assert_eq!(
+                        diff.diff.fields,
+                        vec![
+                            aw_control::HarnessField::Name,
+                            aw_control::HarnessField::Instructions
+                        ]
+                    );
+                }
+            }
+        }
         client.cancel().await.unwrap();
         serving.await.unwrap().unwrap();
         receipt
@@ -1394,6 +1608,27 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .await
             .unwrap();
         assert_eq!(replay, input_sent);
+        let stored_candidate = client
+            .harnesses_get(&candidate_receipt.revision)
+            .await
+            .unwrap();
+        assert_eq!(stored_candidate, candidate_view);
+        let replayed_candidate = client
+            .harnesses_prepare(
+                OperationKey::new("harness-candidate").unwrap(),
+                candidate_prepare.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed_candidate, candidate_receipt);
+        let local_copy = client
+            .harnesses_fork(aw_control::ForkHarnessRequest {
+                revision: candidate_receipt.revision.clone(),
+                proposed_name: Some("SDK local copy".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(local_copy.definition.name, "SDK local copy");
         let described = client.describe().await.unwrap();
         assert!(described
             .capabilities

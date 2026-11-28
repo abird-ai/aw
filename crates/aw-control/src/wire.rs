@@ -1,5 +1,10 @@
 //! Bounded control and original-operation/Turn observation. No transport or authority owner.
+mod candidates;
 pub mod harness;
+pub use candidates::{
+    DiffHarnessRequest, DiffHarnessResult, ForkHarnessRequest, ForkHarnessResult,
+    GetHarnessRequest, HarnessPrepareReceipt, HarnessRevision, PrepareHarnessRequest,
+};
 mod inputs;
 mod observation;
 #[cfg(feature = "schema")]
@@ -24,8 +29,8 @@ pub use observation::{
     WatchObservationRequest, MAX_OBSERVATION_CURSOR_BYTES, MAX_OBSERVATION_WAIT_MS,
 };
 pub use values::{
-    AgentRef, DecimalU64, InputId, ObservationCursor, OperationKey, PrincipalRef, ProjectRef,
-    RequestId, SandboxRef, TurnRef, ValidationError,
+    AgentRef, DecimalU64, HarnessRevisionRef, InputId, ObservationCursor, OperationKey,
+    PrincipalRef, ProjectRef, RequestId, SandboxRef, TurnRef, ValidationError,
 };
 
 use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
@@ -85,10 +90,18 @@ pub enum Method {
     InputsDelete,
     #[serde(rename = "inputs.send")]
     InputsSend,
+    #[serde(rename = "harnesses.prepare")]
+    HarnessesPrepare,
+    #[serde(rename = "harnesses.get")]
+    HarnessesGet,
+    #[serde(rename = "harnesses.fork")]
+    HarnessesFork,
+    #[serde(rename = "harnesses.diff")]
+    HarnessesDiff,
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 25] = [
         Self::SystemDescribe,
         Self::AgentsGet,
         Self::AgentsList,
@@ -110,6 +123,10 @@ impl Method {
         Self::InputsEdit,
         Self::InputsDelete,
         Self::InputsSend,
+        Self::HarnessesPrepare,
+        Self::HarnessesGet,
+        Self::HarnessesFork,
+        Self::HarnessesDiff,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -135,6 +152,10 @@ impl Method {
             Self::InputsEdit => "inputs.edit",
             Self::InputsDelete => "inputs.delete",
             Self::InputsSend => "inputs.send",
+            Self::HarnessesPrepare => "harnesses.prepare",
+            Self::HarnessesGet => "harnesses.get",
+            Self::HarnessesFork => "harnesses.fork",
+            Self::HarnessesDiff => "harnesses.diff",
         }
     }
     pub const fn is_mutating(self) -> bool {
@@ -151,6 +172,7 @@ impl Method {
                 | Self::InputsEdit
                 | Self::InputsDelete
                 | Self::InputsSend
+                | Self::HarnessesPrepare
         )
     }
     /// Only operations whose original owners retain keyed replay custody.
@@ -164,6 +186,7 @@ impl Method {
                 | Self::InputsEdit
                 | Self::InputsDelete
                 | Self::InputsSend
+                | Self::HarnessesPrepare
         )
     }
 }
@@ -452,6 +475,10 @@ pub enum Call {
     InputsEdit(EditInputRequest),
     InputsDelete(DeleteInputsRequest),
     InputsSend(SendInputsRequest),
+    HarnessesPrepare(Box<PrepareHarnessRequest>),
+    HarnessesGet(GetHarnessRequest),
+    HarnessesFork(ForkHarnessRequest),
+    HarnessesDiff(DiffHarnessRequest),
 }
 impl Call {
     /// Decode the original typed parameters without normalizing duplicate fields.
@@ -484,6 +511,10 @@ impl Call {
             Method::InputsEdit => Self::InputsEdit(serde_json::from_str(params)?),
             Method::InputsDelete => Self::InputsDelete(serde_json::from_str(params)?),
             Method::InputsSend => Self::InputsSend(serde_json::from_str(params)?),
+            Method::HarnessesPrepare => Self::HarnessesPrepare(serde_json::from_str(params)?),
+            Method::HarnessesGet => Self::HarnessesGet(serde_json::from_str(params)?),
+            Method::HarnessesFork => Self::HarnessesFork(serde_json::from_str(params)?),
+            Method::HarnessesDiff => Self::HarnessesDiff(serde_json::from_str(params)?),
         })
     }
 
@@ -510,11 +541,17 @@ impl Call {
             Self::InputsEdit(_) => Method::InputsEdit,
             Self::InputsDelete(_) => Method::InputsDelete,
             Self::InputsSend(_) => Method::InputsSend,
+            Self::HarnessesPrepare(_) => Method::HarnessesPrepare,
+            Self::HarnessesGet(_) => Method::HarnessesGet,
+            Self::HarnessesFork(_) => Method::HarnessesFork,
+            Self::HarnessesDiff(_) => Method::HarnessesDiff,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::AgentsCreate(request) => request.validate(),
+            Self::HarnessesPrepare(request) => request.validate(),
+            Self::HarnessesFork(request) => request.validate(),
             Self::AgentsList(request) => {
                 if request.limit == 0
                     || request.limit as usize > MAX_AGENT_LIST
@@ -632,6 +669,10 @@ impl Serialize for Request {
             Call::InputsEdit(params) => output.serialize_field("params", params)?,
             Call::InputsDelete(params) => output.serialize_field("params", params)?,
             Call::InputsSend(params) => output.serialize_field("params", params)?,
+            Call::HarnessesPrepare(params) => output.serialize_field("params", params)?,
+            Call::HarnessesGet(params) => output.serialize_field("params", params)?,
+            Call::HarnessesFork(params) => output.serialize_field("params", params)?,
+            Call::HarnessesDiff(params) => output.serialize_field("params", params)?,
         }
         output.end()
     }
@@ -724,6 +765,10 @@ impl Capabilities {
                 Method::InputsEdit,
                 Method::InputsDelete,
                 Method::InputsSend,
+                Method::HarnessesPrepare,
+                Method::HarnessesGet,
+                Method::HarnessesFork,
+                Method::HarnessesDiff,
             ]
             .into_iter()
             .map(|method| method.as_str().to_owned())
@@ -1164,11 +1209,14 @@ pub enum OperationView {
     InputsDelete(InputMutationReceipt),
     #[serde(rename = "inputs.send")]
     InputsSend(InputMutationReceipt),
+    #[serde(rename = "harnesses.prepare")]
+    HarnessesPrepare(HarnessPrepareReceipt),
 }
 impl OperationView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::AgentsCreate(value) => value.validate(),
+            Self::HarnessesPrepare(value) => value.validate(),
             Self::AgentsSend(value) => value.receipt.validate(),
             Self::InputsAdd(value) => value.validate_operation(InputOperation::Add),
             Self::InputsEdit(value) => value.validate_operation(InputOperation::Edit),
@@ -1323,6 +1371,14 @@ pub enum ResultValue {
     InputsDelete(InputMutationReceipt),
     #[serde(rename = "inputs.send")]
     InputsSend(InputMutationReceipt),
+    #[serde(rename = "harnesses.prepare")]
+    HarnessesPrepare(HarnessPrepareReceipt),
+    #[serde(rename = "harnesses.get")]
+    HarnessesGet(Box<HarnessRevision>),
+    #[serde(rename = "harnesses.fork")]
+    HarnessesFork(Box<ForkHarnessResult>),
+    #[serde(rename = "harnesses.diff")]
+    HarnessesDiff(DiffHarnessResult),
 }
 impl ResultValue {
     pub fn method(&self) -> Method {
@@ -1348,6 +1404,10 @@ impl ResultValue {
             Self::InputsEdit(_) => Method::InputsEdit,
             Self::InputsDelete(_) => Method::InputsDelete,
             Self::InputsSend(_) => Method::InputsSend,
+            Self::HarnessesPrepare(_) => Method::HarnessesPrepare,
+            Self::HarnessesGet(_) => Method::HarnessesGet,
+            Self::HarnessesFork(_) => Method::HarnessesFork,
+            Self::HarnessesDiff(_) => Method::HarnessesDiff,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -1383,6 +1443,10 @@ impl ResultValue {
             Self::InputsEdit(value) => value.validate_applied(InputOperation::Edit),
             Self::InputsDelete(value) => value.validate_applied(InputOperation::Delete),
             Self::InputsSend(value) => value.validate_applied(InputOperation::Send),
+            Self::HarnessesPrepare(value) => value.validate(),
+            Self::HarnessesGet(value) => value.validate(),
+            Self::HarnessesFork(value) => value.validate(),
+            Self::HarnessesDiff(value) => value.validate(),
         }
     }
 }
@@ -1427,6 +1491,26 @@ impl Response {
                 ));
             }
             match (&request.call, result) {
+                (Call::HarnessesPrepare(request), ResultValue::HarnessesPrepare(value)) => {
+                    value.validate_for(request)?;
+                }
+                (Call::HarnessesGet(request), ResultValue::HarnessesGet(value))
+                    if value.revision != request.revision =>
+                {
+                    return Err(ValidationError(
+                        "harness result differs from requested revision",
+                    ));
+                }
+                (Call::HarnessesFork(request), ResultValue::HarnessesFork(value)) => {
+                    value.validate_for(request)?;
+                }
+                (Call::HarnessesDiff(request), ResultValue::HarnessesDiff(value))
+                    if value.before != request.before || value.after != request.after =>
+                {
+                    return Err(ValidationError(
+                        "harness diff differs from requested revisions",
+                    ));
+                }
                 (Call::InputsList(request), ResultValue::InputsList(value))
                     if value.agent_ref != request.agent_ref =>
                 {
@@ -2361,7 +2445,10 @@ mod tests {
 
         let mut future =
             SystemDescription::baseline(AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap());
-        future.capabilities.methods.push("harnesses.prepare".into());
+        future
+            .capabilities
+            .methods
+            .push("harnesses.activate".into());
         let advertised = Response::success(
             RequestId::new("describe").unwrap(),
             ResultValue::SystemDescribe(future.clone()),
@@ -2376,9 +2463,9 @@ mod tests {
             .capabilities
             .methods
             .iter()
-            .any(|name| name == "harnesses.prepare"));
+            .any(|name| name == "harnesses.activate"));
         assert!(
-            decode_request(br#"{"v":2,"id":"r","method":"harnesses.prepare","params":{}}"#)
+            decode_request(br#"{"v":2,"id":"r","method":"harnesses.activate","params":{}}"#)
                 .is_err()
         );
 

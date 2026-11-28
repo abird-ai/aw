@@ -46,6 +46,10 @@ impl Method {
             Self::InputsEdit => input_schema::<EditInputRequest>(),
             Self::InputsDelete => input_schema::<DeleteInputsRequest>(),
             Self::InputsSend => input_schema::<SendInputsRequest>(),
+            Self::HarnessesPrepare => input_schema::<PrepareHarnessRequest>(),
+            Self::HarnessesGet => input_schema::<GetHarnessRequest>(),
+            Self::HarnessesFork => input_schema::<ForkHarnessRequest>(),
+            Self::HarnessesDiff => input_schema::<DiffHarnessRequest>(),
         }
     }
 }
@@ -119,6 +123,7 @@ fn scope_schema(prefixes: &[&str], suffix: &str) -> Schema {
 }
 
 string_schema!(RequestId, identifier_schema(64));
+string_schema!(HarnessRevisionRef, identifier_schema(128));
 string_schema!(InputId, identifier_schema(MAX_INPUT_ID_BYTES));
 string_schema!(OperationKey, identifier_schema(MAX_OPERATION_KEY_BYTES));
 string_schema!(

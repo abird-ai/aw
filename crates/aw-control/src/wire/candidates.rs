@@ -1,0 +1,425 @@
+//! Durable candidate metadata. Preparation records a definition; it does not
+//! establish executable availability, activate a binding or grant authority.
+use super::{
+    harness::validate_harness_name, values, AgentRef, HarnessDefinition, HarnessDiff,
+    HarnessRevisionRef, NormalizedHarness, ValidationError, MAX_COMPONENT_ID_BYTES,
+    MAX_HARNESS_COMPONENTS, MAX_HARNESS_SETTINGS,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PrepareHarnessRequest {
+    pub definition: HarnessDefinition,
+}
+impl PrepareHarnessRequest {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.definition.validate()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GetHarnessRequest {
+    pub revision: HarnessRevisionRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ForkHarnessRequest {
+    pub revision: HarnessRevisionRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 128)))]
+    pub proposed_name: Option<String>,
+}
+impl ForkHarnessRequest {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.proposed_name
+            .as_deref()
+            .map(validate_harness_name)
+            .transpose()
+            .map(|_| ())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DiffHarnessRequest {
+    pub before: HarnessRevisionRef,
+    pub after: HarnessRevisionRef,
+}
+
+/// Presence records committed metadata in original keyed operation custody.
+/// Transport uncertainty is represented by the control envelope, not a fabricated
+/// candidate execution state. No readiness or activation claim is implied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessPrepareReceipt {
+    pub request_id: String,
+    pub revision: HarnessRevisionRef,
+    pub digest: String,
+    pub scope_agent_ref: AgentRef,
+}
+impl HarnessPrepareReceipt {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        values::identifier(&self.request_id, 128)?;
+        digest(&self.digest)
+    }
+
+    pub(super) fn validate_for(
+        &self,
+        request: &PrepareHarnessRequest,
+    ) -> Result<(), ValidationError> {
+        self.validate()?;
+        if self.digest != request.definition.clone().normalize()?.digest()? {
+            return Err(ValidationError(
+                "prepared digest differs from requested definition",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Authorized immutable metadata. Exact references never carry read authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessRevision {
+    pub revision: HarnessRevisionRef,
+    pub scope_agent_ref: AgentRef,
+    pub digest: String,
+    pub definition: HarnessDefinition,
+}
+impl HarnessRevision {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        digest(&self.digest)?;
+        if normalized(&self.definition)?.digest()? != self.digest {
+            return Err(ValidationError(
+                "harness definition differs from its digest",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Editable local authoring value; forking creates no persistent draft.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkHarnessResult {
+    pub revision: HarnessRevisionRef,
+    pub definition: HarnessDefinition,
+}
+impl ForkHarnessResult {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        normalized(&self.definition).map(|_| ())
+    }
+
+    pub(super) fn validate_for(&self, request: &ForkHarnessRequest) -> Result<(), ValidationError> {
+        if self.revision != request.revision
+            || request
+                .proposed_name
+                .as_ref()
+                .is_some_and(|name| &self.definition.name != name)
+        {
+            return Err(ValidationError(
+                "forked definition differs from requested revision or name",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiffHarnessResult {
+    pub before: HarnessRevisionRef,
+    pub after: HarnessRevisionRef,
+    pub diff: HarnessDiff,
+}
+impl DiffHarnessResult {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.diff.validate()?;
+        if self.before == self.after && !self.diff.is_empty() {
+            return Err(ValidationError("identical harness revisions cannot differ"));
+        }
+        Ok(())
+    }
+}
+
+impl HarnessDiff {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.fields.len() > 7
+            || self.settings.len() > MAX_HARNESS_SETTINGS * 2
+            || self.components.len() > MAX_HARNESS_COMPONENTS * 2
+            || self
+                .fields
+                .iter()
+                .enumerate()
+                .any(|(index, field)| self.fields[..index].contains(field))
+        {
+            return Err(ValidationError(
+                "harness diff exceeds bounds or repeats fields",
+            ));
+        }
+        let mut settings = BTreeSet::new();
+        for key in &self.settings {
+            values::identifier(key, 64)?;
+            if !settings.insert(key) {
+                return Err(ValidationError("harness diff repeats a setting"));
+            }
+        }
+        let mut components = BTreeSet::new();
+        for component in &self.components {
+            values::identifier(&component.owner, MAX_COMPONENT_ID_BYTES)?;
+            values::identifier(&component.id, MAX_COMPONENT_ID_BYTES)?;
+            if !components.insert((component.role, &component.owner, &component.id)) {
+                return Err(ValidationError("harness diff repeats a component"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn digest(value: &str) -> Result<(), ValidationError> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ValidationError("invalid harness digest"));
+    }
+    Ok(())
+}
+
+fn normalized(definition: &HarnessDefinition) -> Result<NormalizedHarness, ValidationError> {
+    let normalized = definition.clone().normalize()?;
+    if normalized.as_definition() != definition {
+        return Err(ValidationError("harness result is not normalized"));
+    }
+    Ok(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        decode_request, decode_response, Call, ComponentBinding, ComponentRef, ComponentRole,
+        HarnessLimits, Method, OperationKey, OperationLookup, OperationView, Request, RequestId,
+        Response, ResultValue,
+    };
+
+    fn definition() -> HarnessDefinition {
+        let refs = [
+            ComponentRole::Context,
+            ComponentRole::Strategy,
+            ComponentRole::Route,
+            ComponentRole::Toolset,
+        ]
+        .map(|role| ComponentRef {
+            role,
+            owner: "fixture".into(),
+            id: "default".into(),
+            revision: "native-v1".into(),
+            contract_version: 1,
+        });
+        HarnessDefinition {
+            definition_schema: 1,
+            name: "candidate".into(),
+            instructions: vec!["Preserve exact semantics.".into()],
+            context: refs[0].clone(),
+            strategy: refs[1].clone(),
+            route: refs[2].clone(),
+            toolset: refs[3].clone(),
+            limits: HarnessLimits {
+                max_model_rounds: 8,
+                max_tool_calls: 16,
+                max_children: 0,
+                max_depth: 0,
+                max_output_bytes: 4096,
+            },
+            settings: Default::default(),
+            components: refs
+                .into_iter()
+                .map(|component| ComponentBinding {
+                    component,
+                    dependencies: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn candidate_contracts_preserve_exact_identity_and_local_fork_semantics() {
+        let definition = definition().normalize().unwrap();
+        let revision = HarnessRevisionRef::new("hrev_original").unwrap();
+        let other = HarnessRevisionRef::new("hrev_other").unwrap();
+        let key = OperationKey::new("prepare:one").unwrap();
+        let request = Request::new(
+            RequestId::new("prepare").unwrap(),
+            Call::HarnessesPrepare(Box::new(PrepareHarnessRequest {
+                definition: definition.as_definition().clone(),
+            })),
+            Some(key.clone()),
+        )
+        .unwrap();
+        assert!(Method::HarnessesPrepare.is_mutating());
+        assert!(Method::HarnessesPrepare.requires_operation_key());
+        assert!(Request::new(request.id.clone(), request.call.clone(), None).is_err());
+        assert_eq!(
+            decode_request(&serde_json::to_vec(&request).unwrap()).unwrap(),
+            request
+        );
+        let receipt = HarnessPrepareReceipt {
+            request_id: "ho_original".into(),
+            revision: revision.clone(),
+            digest: definition.digest().unwrap(),
+            scope_agent_ref: AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap(),
+        };
+        let response = Response::success(
+            request.id.clone(),
+            ResultValue::HarnessesPrepare(receipt.clone()),
+        );
+        response.validate_for(&request).unwrap();
+        decode_response(&serde_json::to_vec(&response).unwrap())
+            .unwrap()
+            .validate_for(&request)
+            .unwrap();
+        let mut wrong = receipt.clone();
+        wrong.digest = "0".repeat(64);
+        assert!(
+            Response::success(request.id.clone(), ResultValue::HarnessesPrepare(wrong))
+                .validate_for(&request)
+                .is_err()
+        );
+
+        let get = Request::new(
+            RequestId::new("get").unwrap(),
+            Call::HarnessesGet(GetHarnessRequest {
+                revision: revision.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        let candidate = HarnessRevision {
+            revision: revision.clone(),
+            scope_agent_ref: receipt.scope_agent_ref.clone(),
+            digest: receipt.digest.clone(),
+            definition: definition.as_definition().clone(),
+        };
+        Response::success(
+            get.id.clone(),
+            ResultValue::HarnessesGet(Box::new(candidate.clone())),
+        )
+        .validate_for(&get)
+        .unwrap();
+        let mut corrupted = candidate.clone();
+        corrupted.definition.instructions.push("changed".into());
+        assert!(corrupted.validate().is_err());
+        let mut unordered = candidate.clone();
+        unordered.definition.components.reverse();
+        assert!(unordered.validate().is_err());
+        let mut different = candidate;
+        different.revision = other.clone();
+        assert!(Response::success(
+            get.id.clone(),
+            ResultValue::HarnessesGet(Box::new(different))
+        )
+        .validate_for(&get)
+        .is_err());
+
+        let fork = Request::new(
+            RequestId::new("fork").unwrap(),
+            Call::HarnessesFork(ForkHarnessRequest {
+                revision: revision.clone(),
+                proposed_name: Some("my variant".into()),
+            }),
+            None,
+        )
+        .unwrap();
+        let mut value = definition.as_definition().clone();
+        value.name = "my variant".into();
+        let forked = ForkHarnessResult {
+            revision: revision.clone(),
+            definition: value,
+        };
+        Response::success(
+            fork.id.clone(),
+            ResultValue::HarnessesFork(Box::new(forked.clone())),
+        )
+        .validate_for(&fork)
+        .unwrap();
+        let mut wrong = forked.clone();
+        wrong.definition.name = "unexpected".into();
+        assert!(
+            Response::success(fork.id.clone(), ResultValue::HarnessesFork(Box::new(wrong)))
+                .validate_for(&fork)
+                .is_err()
+        );
+        assert!(!Method::HarnessesFork.is_mutating());
+        assert!(ForkHarnessRequest {
+            revision: revision.clone(),
+            proposed_name: Some(" ".into())
+        }
+        .validate()
+        .is_err());
+        let diff = DiffHarnessResult {
+            before: revision.clone(),
+            after: other.clone(),
+            diff: definition.diff(&forked.definition.normalize().unwrap()),
+        };
+        let diff_request = Request::new(
+            RequestId::new("diff").unwrap(),
+            Call::HarnessesDiff(DiffHarnessRequest {
+                before: revision.clone(),
+                after: other.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        Response::success(
+            diff_request.id.clone(),
+            ResultValue::HarnessesDiff(diff.clone()),
+        )
+        .validate_for(&diff_request)
+        .unwrap();
+        let mut wrong = diff;
+        wrong.after = revision.clone();
+        assert!(wrong.validate().is_err());
+        let mut duplicate = definition.diff(&definition);
+        duplicate.settings = vec!["same".into(), "same".into()];
+        assert!(duplicate.validate().is_err());
+
+        let lookup = Request::new(
+            RequestId::new("lookup").unwrap(),
+            Call::OperationsGet(crate::GetOperationRequest {
+                operation_key: key.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        Response::success(
+            lookup.id.clone(),
+            ResultValue::OperationsGet(OperationLookup {
+                operation_key: key,
+                operation: Some(OperationView::HarnessesPrepare(receipt)),
+            }),
+        )
+        .validate_for(&lookup)
+        .unwrap();
+        for method in [
+            Method::HarnessesGet,
+            Method::HarnessesFork,
+            Method::HarnessesDiff,
+        ] {
+            assert!(!method.requires_operation_key());
+            #[cfg(feature = "schema")]
+            assert_eq!(method.params_schema()["additionalProperties"], false);
+        }
+        let extra = br#"{"v":2,"id":"get","method":"harnesses.get","params":{"revision":"hrev_original","authority":"owner"}}"#;
+        assert!(decode_request(extra).is_err());
+    }
+}

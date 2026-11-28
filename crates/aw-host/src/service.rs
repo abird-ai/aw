@@ -12,6 +12,7 @@ use aw_tools::execution_ref::ExecutionRef;
 
 pub mod control;
 pub mod execution;
+pub mod harnesses;
 pub mod inputs;
 pub mod lifecycle;
 pub mod observations;
@@ -35,6 +36,7 @@ pub use aw_store::{
 pub use aw_store::{ObservationOutcome, ObservationValue};
 pub use control::Control;
 pub use execution::{AgentExecutionOwner, Jobs};
+pub use harnesses::Harnesses;
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
 pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig, AgentCreator};
 pub use observations::Observations;

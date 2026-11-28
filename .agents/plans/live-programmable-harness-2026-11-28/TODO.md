@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition and frozen native preparation; durable candidates and live activation remain pending.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Binding selection and live activation remain pending.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -93,13 +93,19 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Reuse original receipts and live publication/rollback, with scoped locators and prepared Store/caller authority.
 - [x] Qualify shared receipt recovery, bounded payloads, original uncertainty, adapters and dependency cuts; results below.
 
-## Uncommitted
-
-### Normalized composition and frozen native bindings
+### `d08cdb3` — normalized composition and frozen native bindings
 
 - [x] Establish bounded shared definition/component contracts, canonical normalization, original Budget validation and semantic diff.
 - [x] Resolve exact frozen native descriptors with concrete retained handles, no execution or fallback, and unavailable metadata inspection.
 - [x] Qualify public native custody, canonical format, schema bounds, SDK/MCP compatibility and dependency cuts; results below.
+
+## Uncommitted
+
+### Durable private harness candidates
+
+- [x] Persist bounded immutable normalized definitions in encrypted custody with current creator/Project/origin authority and original keyed publication receipts.
+- [x] Expose prepare/get/fork/diff through native Service, shared Control, attached Rust and MCP without code resolution or activation.
+- [x] Qualify focused Store, protocol, client, native/MCP/stdio integration and dependency cuts; results below.
 
 ### Plan and coordination
 
@@ -1017,7 +1023,8 @@ V1–V7 remain open. Physical Sandbox and separate release ownership are unchang
 Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
 That commit records the previous Input slice's exact 23 owned paths, with verified
 parent/tree/signature and unchanged working-file hashes. No push occurred.
-This composition slice is uncommitted.
+Committed as signed `d08cdb3babd5182952d02811849dfef904f57bdf` (13 owned paths),
+with verified parent/tree/signature and unchanged working-file hashes. No push occurred.
 
 - Shared definition/component/budget/settings contracts and schemas; one
   normalization/graph validator reused by portable authoring and frozen native
@@ -1076,3 +1083,84 @@ then bind exact revisions at original admission. Retain the explicit work for
 the remaining public facets, typed component ports, atomic root publication and
 current-authority activation. HP-1–3 and V1–V7 remain open. Physical Sandbox and
 separate release ownership are unchanged.
+
+
+### Durable candidate checkpoint — 2026-11-28
+
+Baseline: signed `d08cdb3babd5182952d02811849dfef904f57bdf`.
+That commit records the normalized composition slice's exact 13 owned paths,
+with verified parent/tree/signature and unchanged working-file hashes. No push
+occurred. The durable candidate implementation below is uncommitted.
+
+- Added the private immutable candidate owner in Store schema 63, using the
+  existing leased migration and vault custody. Definitions use at most two
+  64 KiB encrypted blobs; SQL stores metadata and opaque refs. Reads verify
+  normalized bytes and the shared digest without creating replacement keys.
+- Added prepare/get/fork/diff through the borrowed native Service, shared wire
+  contract, attached Rust client and optional MCP server. Only prepare mutates.
+  Fork returns a local authoring value. Persistent discovery includes all four;
+  in-memory hosts omit and refuse them.
+- Preparation publishes the candidate, original audit receipt and common locator
+  atomically. Replay and original-operation lookup survive a lost reply, closed
+  Agent or missing payload key without code resolution or additional execution.
+  Content dedup remains private to the same owner and origin.
+- Current authority covers creator privacy, the verified Project, active
+  membership/principal state and View on both bound and original Agents.
+  Fresh writes also require Contribute and the original workspace writer.
+  Review caught and fixed the missing explicit Project-membership check behind
+  the existing Agent-owner shortcut.
+- The SDK rejects direct or recovered prepare receipts for a different attached
+  origin and closes that uncertain transport without retry. Authorized reads
+  across Agents in the same Project remain supported.
+- Canonical hashing moved to the shared normalizer. No new external package,
+  registry, runtime, scheduler or generic outcome ledger was added. Stored
+  metadata asserts no executable readiness or active binding.
+
+Validation passed on the completed implementation:
+
+```sh
+cargo test -p aw-store --lib --locked --offline harness::tests:: -- --test-threads=1
+cargo test -p aw-control --features schema --locked --offline
+cargo test -p aw-client --test control --locked --offline
+cargo test -p aw-mcp --features server --locked --offline server::
+cargo test -p aw-host --features harness --test harness --locked --offline
+cargo test -p aw-cli --no-default-features --features mcp-server,client --locked --offline --test host_control -- --test-threads=1
+cargo clippy -p aw-cli -p aw-store -p aw-host -p aw-control -p aw-client -p aw-mcp --features aw-control/schema,aw-host/harness --lib --locked --offline --no-deps -- -D warnings
+cargo check -p aw-control --no-default-features --locked --offline
+cargo check -p aw-host --no-default-features --locked --offline
+```
+
+Results: 1 integrated Store scenario, 14 shared-contract tests, 5 attached-client
+tests, 3 MCP tests, 1 existing native composition scenario and 1 real
+stdio/SDK/MCP integration scenario passed (25 distinct tests). Strict library
+Clippy and minimal builds passed. Normal dependency-tree assertions confirm
+default control has no dependencies and host+harness has no Store or SQLite.
+
+The Store scenario covers populated schema 62 → 63 migration and reopen,
+encrypted payloads above 64 KiB, canonical replay/dedup, changed-content and
+cross-method key conflicts, immutable rows, fork/diff, restart inertness,
+missing-master receipt recovery without key recreation, collaborator isolation
+and current ACL/membership revocation. The existing end-to-end scenario exercises
+lost prepare replies, native inspection, all four real MCP operations, large
+structured-only MCP output, attached SDK recovery and unchanged original
+Queue/Control behavior. Frozen native custody retains its fixed schema-1 digest.
+
+The first shared-contract run identified an outdated future-capability fixture
+that still used the now-implemented prepare method; it now uses the unsupported
+activate method, preserving the original unknown-capability assertion. The
+complete remaining queue passed after that fix. Cargo normalized the lockfile's
+existing SHA-256 package reference once offline; the final locked runs pass.
+No dependency versions changed.
+
+Installed toolchain: Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified here.
+All 19 changed Rust files are formatted. Owned whitespace, 16 JSON examples and
+43 relative links pass. Exact 28 owned paths (5 new source/migration files);
+scoped index is clean. Independent Store-authority and adapter review found no
+outstanding must-fix issue.
+
+Next: connect exact candidate identity to installed native resolution and original
+Agent admission, establishing selected-binding custody and first-Turn provenance
+before live expected-binding activation. Keep the remaining public facets,
+component ports, atomic root publication and current-authority activation gates
+explicit; HP-1–3 and V1–V7 remain open. Physical Sandbox and separate release
+ownership are unchanged.

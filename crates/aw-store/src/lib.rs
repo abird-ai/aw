@@ -51,6 +51,7 @@ mod event_scan;
 mod event_source;
 mod event_subscription;
 mod extension_secret;
+mod harness;
 mod history_owner;
 mod host_operation;
 mod identity_continuity;
@@ -368,7 +369,8 @@ const PROJECT_CONSTRUCTION_ORIGIN_SCHEMA: &str =
 const HELD_SOURCE_BOUNDARY_SCHEMA: &str =
     include_str!("../migrations/061_held_source_boundary.sql");
 const CONTEXT_DISCLOSURE_SCHEMA: &str = include_str!("../migrations/062_context_disclosure.sql");
-const LATEST_SCHEMA_VERSION: i64 = 62;
+const HARNESS_CANDIDATE_SCHEMA: &str = include_str!("../migrations/063_harness_candidates.sql");
+const LATEST_SCHEMA_VERSION: i64 = 63;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -3221,6 +3223,10 @@ fn initialize(c: &mut Connection) -> Result<()> {
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     if current == 61 {
         migrate_source_schema(c, 62, "context-disclosure", CONTEXT_DISCLOSURE_SCHEMA)?;
+    }
+    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
+    if current == 62 {
+        migrate_source_schema(c, 63, "harness-candidates", HARNESS_CANDIDATE_SCHEMA)?;
     }
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     if current >= 38 {

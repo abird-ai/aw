@@ -25,9 +25,10 @@ Router wake signals it through the existing owner route. A same-key send replay
 only returns the original receipt and never wakes the driver. Startup, lookup
 and replay do not resume retained Pending work.
 
-The current authoring profile exposes Agent control and observation. Live
-harness programming, remote HTTP serving, Tasks, resources and prompts are
-future additions.
+The current authoring profile exposes Agent control, observation and durable
+harness candidate authoring. Candidates can be prepared, inspected, forked and
+compared while the host runs. Executable binding and live activation, remote
+HTTP serving, Tasks, resources and prompts remain future additions.
 
 ## Embed the server
 
@@ -74,6 +75,7 @@ driver requests stop but does not join it.
 
 Discovery selects the supported methods from the shared typed catalog. Creation
 and close appear only when the host supplies the corresponding trusted capability.
+The four harness candidate tools require a persistent Store.
 
 | MCP tool | AW method | Write identity |
 |---|---|---|
@@ -93,6 +95,10 @@ and close appear only when the host supplies the corresponding trusted capabilit
 | `aw_inputs_edit` | `inputs.edit` | Operation key and expected plan revision |
 | `aw_inputs_delete` | `inputs.delete` | Operation key and expected plan revision |
 | `aw_inputs_send` | `inputs.send` | Operation key and expected plan revision |
+| `aw_harnesses_prepare` | `harnesses.prepare` | Required operation key |
+| `aw_harnesses_get` | `harnesses.get` | Read immutable candidate |
+| `aw_harnesses_fork` | `harnesses.fork` | Read editable definition value |
+| `aw_harnesses_diff` | `harnesses.diff` | Read semantic difference |
 | `aw_jobs_get` | `jobs.get` | Read |
 | `aw_jobs_cancel` | `jobs.cancel` | Required operation key |
 | `aw_operations_get` | `operations.get` | Lookup by original operation key |
@@ -110,7 +116,7 @@ to `aw_agents_send` are:
 }
 ```
 
-Create/direct send/cancel and all staged Input writes extract `operation_key`
+Create/direct send/cancel, candidate prepare and all staged Input writes extract `operation_key`
 into the AW mutation envelope.
 The arguments to `aw_operations_get` are
 `{"operation_key":"review-change-1"}`; its key stays in the original lookup
@@ -149,6 +155,33 @@ same receipt even after the plan changes. `aw_operations_get` exposes Prepared,
 Applied, Rejected or Unknown original custody. An uncertain control is inspected
 before any further action. Same-key Send replay never resolves or wakes a live
 runtime; accepted publication does not establish Turn completion.
+
+## Compose durable harness candidates
+
+`aw_harnesses_prepare` accepts a bounded `definition` and an `operation_key`.
+It returns the original `request_id`, opaque `revision`, canonical `digest`
+and `scope_agent_ref`. The definition uses exact component references, ordered
+instructions, typed settings and existing Budget limits. Schema and semantic
+validation are shared with native Rust. Publication stores metadata; it does
+not resolve code or activate an Agent.
+
+`aw_harnesses_get` reads that immutable revision. `aw_harnesses_fork` accepts
+a revision and optional `proposed_name`, returning a local editable definition
+without creating a draft. `aw_harnesses_diff` compares exact `before` and
+`after` revisions and returns changed fields, setting keys and components.
+
+Candidates are private to their stable owner in the verified Project. Current
+Project membership and access to both the bound Agent and original Agent are
+checked on every request. Fresh prepare additionally requires contribution
+authority. Private definitions use existing encrypted vault custody. Same-key
+prepare replay and `aw_operations_get` recover the original compact receipt
+without running code or requiring payload decryption.
+
+Definitions are bounded at 128 KiB. The same MCP result budget includes response
+overhead, so a near-ceiling get/fork may return LimitExceeded; use the original
+control/attached SDK path for complete inspection. Results are never truncated.
+Reopening the Store restores candidates without selecting a binding or starting
+execution.
 
 ## Close through the original lifecycle owner
 
@@ -202,7 +235,8 @@ bounded `LimitExceeded` error with its factual effect state.
 Application errors set `isError` and retain the shared error code, message and
 `effect_state`. Native errors are not assigned MCP-reserved protocol codes.
 
-Keep an operation key for the same create/direct-send/cancel or staged Input intent. After a lost
+Keep an operation key for the same create/direct-send/cancel, candidate prepare or
+staged Input intent. After a lost
 reply, inspect original custody with `aw_operations_get`. Queue acceptance does
 not establish Turn completion, cancellation delivery does not establish settled
 completion, and durable Agent publication does not establish worker readiness.

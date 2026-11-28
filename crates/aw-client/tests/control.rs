@@ -884,3 +884,255 @@ async fn invalid_or_oversized_replies_and_wrong_attachment_origin_fail_closed() 
         peer.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn harness_candidates_share_receipt_recovery_and_read_only_authoring() {
+    let components = [
+        ComponentRole::Context,
+        ComponentRole::Strategy,
+        ComponentRole::Route,
+        ComponentRole::Toolset,
+    ]
+    .map(|role| ComponentRef {
+        role,
+        owner: "fixture".into(),
+        id: "default".into(),
+        revision: "native-v1".into(),
+        contract_version: 1,
+    });
+    let definition = HarnessDefinition {
+        definition_schema: 1,
+        name: "original".into(),
+        instructions: vec!["Preserve scope.".into()],
+        context: components[0].clone(),
+        strategy: components[1].clone(),
+        route: components[2].clone(),
+        toolset: components[3].clone(),
+        limits: HarnessLimits {
+            max_model_rounds: 8,
+            max_tool_calls: 16,
+            max_children: 0,
+            max_depth: 0,
+            max_output_bytes: 4096,
+        },
+        settings: Default::default(),
+        components: components
+            .into_iter()
+            .map(|component| ComponentBinding {
+                component,
+                dependencies: vec![],
+            })
+            .collect(),
+    }
+    .normalize()
+    .unwrap();
+    let receipt = HarnessPrepareReceipt {
+        request_id: "ho_candidate".into(),
+        revision: HarnessRevisionRef::new("hrev_original").unwrap(),
+        digest: definition.digest().unwrap(),
+        scope_agent_ref: origin(),
+    };
+    let peer_definition = definition.clone();
+    let peer_receipt = receipt.clone();
+    let (client, server) = duplex(4096);
+    let peer = tokio::spawn(async move {
+        let mut reader = handshake(server).await;
+        let prepared = next_request(&mut reader).await;
+        assert_eq!(
+            prepared.operation_key.as_ref().unwrap().as_str(),
+            "prepare:one"
+        );
+        assert!(matches!(&prepared.call, Call::HarnessesPrepare(request)
+            if request.definition == *peer_definition.as_definition()));
+        write_json(
+            reader.get_mut(),
+            &Response::error(
+                prepared.id.clone(),
+                ControlError::new(
+                    ErrorCode::UnknownOutcome,
+                    "Inspect original candidate custody.",
+                    EffectState::Unknown,
+                )
+                .unwrap(),
+            ),
+        )
+        .await;
+        let lookup = next_request(&mut reader).await;
+        assert!(lookup.operation_key.is_none());
+        assert!(matches!(&lookup.call, Call::OperationsGet(request)
+            if request.operation_key.as_str() == "prepare:one"));
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                lookup.id,
+                ResultValue::OperationsGet(OperationLookup {
+                    operation_key: OperationKey::new("prepare:one").unwrap(),
+                    operation: Some(OperationView::HarnessesPrepare(peer_receipt.clone())),
+                }),
+            ),
+        )
+        .await;
+        let replay = next_request(&mut reader).await;
+        assert_eq!(replay.call, prepared.call);
+        assert_eq!(replay.operation_key, prepared.operation_key);
+        assert_ne!(replay.id, prepared.id);
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                replay.id,
+                ResultValue::HarnessesPrepare(peer_receipt.clone()),
+            ),
+        )
+        .await;
+        let get = next_request(&mut reader).await;
+        assert!(get.operation_key.is_none());
+        assert!(
+            matches!(&get.call, Call::HarnessesGet(request) if request.revision == peer_receipt.revision)
+        );
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                get.id,
+                ResultValue::HarnessesGet(Box::new(HarnessRevision {
+                    revision: peer_receipt.revision.clone(),
+                    scope_agent_ref: origin(),
+                    digest: peer_receipt.digest.clone(),
+                    definition: peer_definition.as_definition().clone(),
+                })),
+            ),
+        )
+        .await;
+        let fork = next_request(&mut reader).await;
+        assert!(fork.operation_key.is_none());
+        assert!(matches!(&fork.call, Call::HarnessesFork(request)
+            if request.revision == peer_receipt.revision && request.proposed_name.as_deref() == Some("variant")));
+        let mut variant = peer_definition.as_definition().clone();
+        variant.name = "variant".into();
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                fork.id,
+                ResultValue::HarnessesFork(Box::new(ForkHarnessResult {
+                    revision: peer_receipt.revision.clone(),
+                    definition: variant.clone(),
+                })),
+            ),
+        )
+        .await;
+        let diff = next_request(&mut reader).await;
+        assert!(diff.operation_key.is_none());
+        let Call::HarnessesDiff(request) = diff.call else {
+            panic!("expected diff")
+        };
+        assert_eq!(request.before, peer_receipt.revision);
+        assert_eq!(request.after.as_str(), "hrev_variant");
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                diff.id,
+                ResultValue::HarnessesDiff(DiffHarnessResult {
+                    before: request.before,
+                    after: request.after,
+                    diff: peer_definition.diff(&variant.normalize().unwrap()),
+                }),
+            ),
+        )
+        .await;
+    });
+    let (read, write) = split(client);
+    let mut client = StdioClient::attach(read, write).await.unwrap();
+    let key = OperationKey::new("prepare:one").unwrap();
+    let request = PrepareHarnessRequest {
+        definition: definition.as_definition().clone(),
+    };
+    let Error::Control(error) = client
+        .harnesses_prepare(key.clone(), request.clone())
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected uncertain preparation");
+    };
+    assert_eq!(error.effect_state, EffectState::Unknown);
+    let lookup = client.operation(&key).await.unwrap();
+    assert_eq!(
+        lookup.operation,
+        Some(OperationView::HarnessesPrepare(receipt.clone()))
+    );
+    assert_eq!(
+        client.harnesses_prepare(key, request).await.unwrap(),
+        receipt
+    );
+    let candidate = client.harnesses_get(&receipt.revision).await.unwrap();
+    assert_eq!(candidate.definition, *definition.as_definition());
+    let forked = client
+        .harnesses_fork(ForkHarnessRequest {
+            revision: receipt.revision.clone(),
+            proposed_name: Some("variant".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(forked.definition.name, "variant");
+    assert_eq!(forked.revision, receipt.revision);
+    let diff = client
+        .harnesses_diff(DiffHarnessRequest {
+            before: receipt.revision,
+            after: HarnessRevisionRef::new("hrev_variant").unwrap(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(diff.diff.fields, vec![HarnessField::Name]);
+    assert!(diff.diff.components.is_empty());
+    assert!(client.is_connected());
+    peer.await.unwrap();
+
+    // Both direct preparation and its recovered receipt remain bound to the
+    // attached origin. A valid digest cannot authenticate a different scope.
+    for lookup in [false, true] {
+        let foreign_receipt = HarnessPrepareReceipt {
+            request_id: "ho_foreign".into(),
+            revision: HarnessRevisionRef::new("hrev_foreign").unwrap(),
+            digest: definition.digest().unwrap(),
+            scope_agent_ref: AgentRef::new(OTHER).unwrap(),
+        };
+        let (client, server) = duplex(4096);
+        let peer = tokio::spawn(async move {
+            let mut reader = handshake(server).await;
+            let request = next_request(&mut reader).await;
+            let result = if lookup {
+                let Call::OperationsGet(parameters) = request.call else {
+                    panic!("expected receipt lookup");
+                };
+                ResultValue::OperationsGet(OperationLookup {
+                    operation_key: parameters.operation_key,
+                    operation: Some(OperationView::HarnessesPrepare(foreign_receipt)),
+                })
+            } else {
+                assert!(matches!(request.call, Call::HarnessesPrepare(_)));
+                ResultValue::HarnessesPrepare(foreign_receipt)
+            };
+            write_json(reader.get_mut(), &Response::success(request.id, result)).await;
+            let mut remaining = Vec::new();
+            reader.read_to_end(&mut remaining).await.unwrap();
+            assert!(remaining.is_empty());
+        });
+        let (read, write) = split(client);
+        let mut client = StdioClient::attach(read, write).await.unwrap();
+        let key = OperationKey::new("foreign:receipt").unwrap();
+        let error = if lookup {
+            client.operation(&key).await.unwrap_err()
+        } else {
+            client
+                .harnesses_prepare(
+                    key,
+                    PrepareHarnessRequest {
+                        definition: definition.as_definition().clone(),
+                    },
+                )
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(error, Error::Protocol(_)));
+        assert!(!client.is_connected());
+        peer.await.unwrap();
+    }
+}

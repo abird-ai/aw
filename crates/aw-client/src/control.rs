@@ -20,13 +20,15 @@ use crate::{Error, Result};
 use aw_control::{
     AddInputsRequest, AgentAccessView, AgentPage, AgentRef, AgentView, Call, CancelReceipt,
     CancelTurnRequest, CloseAgentRequest, CreateAgentRequest, DeleteInputsRequest, DescribeRequest,
-    EditAgentRequest, EditInputRequest, GetAgentRequest, GetJobRequest, GetOperationRequest,
-    InputMutationReceipt, InputPlanView, InputSubmission, InputText, JobLookup,
-    ListAgentAccessRequest, ListAgentsRequest, ListInputsRequest, ObservationOutcome, OperationKey,
-    OperationLookup, Outcome, ReadInputRequest, ReadObservationRequest, Request, RequestId,
-    Response, ResultValue, SendInputsRequest, SendTextRequest, SetAgentAccessRequest,
-    SetAgentAdmissionRequest, SystemDescription, TurnRef, WatchObservationRequest,
-    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    DiffHarnessRequest, DiffHarnessResult, EditAgentRequest, EditInputRequest, ForkHarnessRequest,
+    ForkHarnessResult, GetAgentRequest, GetHarnessRequest, GetJobRequest, GetOperationRequest,
+    HarnessPrepareReceipt, HarnessRevision, HarnessRevisionRef, InputMutationReceipt,
+    InputPlanView, InputSubmission, InputText, JobLookup, ListAgentAccessRequest,
+    ListAgentsRequest, ListInputsRequest, ObservationOutcome, OperationKey, OperationLookup,
+    OperationView, Outcome, PrepareHarnessRequest, ReadInputRequest, ReadObservationRequest,
+    Request, RequestId, Response, ResultValue, SendInputsRequest, SendTextRequest,
+    SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnRef,
+    WatchObservationRequest, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -321,6 +323,66 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
+    /// Record a scoped immutable candidate without resolving or invoking code.
+    /// A lost response is recovered through the original operation key.
+    pub async fn harnesses_prepare(
+        &mut self,
+        operation_key: OperationKey,
+        request: PrepareHarnessRequest,
+    ) -> Result<HarnessPrepareReceipt> {
+        match self
+            .call(
+                Call::HarnessesPrepare(Box::new(request)),
+                Some(operation_key),
+            )
+            .await?
+        {
+            ResultValue::HarnessesPrepare(receipt) => Ok(receipt),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Read an exact immutable candidate under current owner authorization.
+    pub async fn harnesses_get(
+        &mut self,
+        revision: &HarnessRevisionRef,
+    ) -> Result<HarnessRevision> {
+        match self
+            .call(
+                Call::HarnessesGet(GetHarnessRequest {
+                    revision: revision.clone(),
+                }),
+                None,
+            )
+            .await?
+        {
+            ResultValue::HarnessesGet(revision) => Ok(*revision),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Return an editable definition without creating a persistent draft.
+    pub async fn harnesses_fork(
+        &mut self,
+        request: ForkHarnessRequest,
+    ) -> Result<ForkHarnessResult> {
+        match self.call(Call::HarnessesFork(request), None).await? {
+            ResultValue::HarnessesFork(definition) => Ok(*definition),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Compare two exact candidates without changing either revision.
+    pub async fn harnesses_diff(
+        &mut self,
+        request: DiffHarnessRequest,
+    ) -> Result<DiffHarnessResult> {
+        match self.call(Call::HarnessesDiff(request), None).await? {
+            ResultValue::HarnessesDiff(diff) => Ok(diff),
+            _ => self.unexpected_result(),
+        }
+    }
+
     /// Submit text through the original live owner and durable Queue.
     ///
     /// `operation_key` identifies semantic intent independently of connection
@@ -485,6 +547,24 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         )
         .await
         .map_err(|_| Error::Timeout)??;
+        // Candidate preparation is scoped to the attached origin, including
+        // receipt recovery. Exact revision reads may legitimately have another
+        // authorized scope and are not restricted by this correlation check.
+        let candidate_scope = match &response.outcome {
+            Outcome::Result(ResultValue::HarnessesPrepare(receipt)) => {
+                Some(&receipt.scope_agent_ref)
+            }
+            Outcome::Result(ResultValue::OperationsGet(lookup)) => match &lookup.operation {
+                Some(OperationView::HarnessesPrepare(receipt)) => Some(&receipt.scope_agent_ref),
+                _ => None,
+            },
+            _ => None,
+        };
+        if candidate_scope.is_some_and(|scope| scope != &self.description.origin_agent_ref) {
+            return Err(Error::Protocol(
+                "candidate receipt differs from the bound origin",
+            ));
+        }
         // A validated application error is a complete response and does not
         // poison the connection. No automatic replay follows any error.
         self.transport = Some(transport);

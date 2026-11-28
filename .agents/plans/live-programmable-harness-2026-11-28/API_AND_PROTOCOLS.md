@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, control-v2 stdio and the optional MCP tools adapter (nineteen baseline methods plus optional creation and close) are implemented as recorded below.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-three baseline methods plus optional creation and close; in-memory hosts omit the four durable candidate methods.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -25,8 +25,9 @@ foundation. HP-4 onward expand independent component implementations over it.
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
-AW control v2 has nineteen baseline methods plus trusted optional creation and close; the
-remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
+AW control v2 has twenty-three baseline methods on a persistent host, plus trusted
+optional creation and close. In-memory hosts omit prepare/get/fork/diff for durable
+harness candidates. The remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
 retain their actual validation and replay behavior.
 
 ### Implemented native subset
@@ -169,7 +170,8 @@ lookup by the original operation key is implemented below.
 `aw-control` now owns the existing pure ExecutionRef parser and the opt-in
 `wire` contracts. The former `aw_tools::execution_ref` import re-exports that
 single implementation. Its default dependency set has no serde, Agent, Store,
-runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
+runtime or transport; `wire` adds serde/serde_json, the existing portable kernel
+for Budget validation, and SHA-256 for canonical metadata identity. `aw-host/service` and
 `aw-client` consume the same checked request, response, reference and integer types.
 
 | Method | Request | Result |
@@ -190,6 +192,10 @@ runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
 | `inputs.edit` | Required key and plan revision; Input ID and nonempty edit | Original compact Applied mutation receipt |
 | `inputs.delete` | Required key and plan revision; distinct Input IDs | Original compact Applied mutation receipt |
 | `inputs.send` | Required key and plan revision; optional distinct IDs, otherwise all staged Inputs | Original compact Applied publication receipt |
+| `harnesses.prepare` | Required operation key; bounded `definition` | Original compact receipt with opaque revision, canonical digest and origin scope; no resolution or activation |
+| `harnesses.get` | Exact opaque `revision` | Authorized immutable normalized definition, digest and original scope |
+| `harnesses.fork` | Exact `revision`, optional `proposed_name` | Correlated revision and editable definition; no persistent draft |
+| `harnesses.diff` | Exact `before` and `after` revisions | Correlated endpoints and bounded semantic difference |
 | `jobs.get` | Exact canonical `execution_ref` | Echoed exact Turn plus an explicit observation or null; independent run, attachment, provider and retained-result facts |
 | `jobs.cancel` | Exact canonical `execution_ref`, optional decimal `expected_revision` | Original Control request ID, exact Turn and Control state |
 | `operations.get` | Original `operation_key` inside params | Echoed key plus an explicitly present original operation or null |
@@ -1171,9 +1177,10 @@ source locator, hidden grant or secret through conflicts and diagnostics.
 
 Available through `aw_control::wire::harness` (also re-exported by
 `aw_control` and `aw_client::contracts`) and the opt-in `aw-host/harness`
-feature. This is local metadata preparation and native custody. Durable
-`harnesses.*` operations, server-issued revision refs and live activation remain
-unimplemented and are not advertised by Control or MCP.
+feature. This provides local metadata preparation and native custody. The four
+durable candidate methods below now expose server-issued revision refs through
+Control, the attached SDK and MCP. Binding selection and live activation remain
+unimplemented and are not advertised.
 
 | Public value | Meaning |
 |---|---|
@@ -1214,7 +1221,8 @@ Changing these canonical rules requires an explicit definition-schema transition
 `NormalizedHarness` can serialize but cannot deserialize unchecked.
 `HarnessDefinition::schema()` under the `schema` feature describes the portable
 authoring shape; `normalize()` additionally enforces semantic and UTF-8 byte
-bounds. Hashing happens once during native preparation:
+bounds. `NormalizedHarness::digest()` shares the same metadata identity across
+native preparation, durable custody and client verification:
 SHA-256 over ASCII `aw.harness.definition.v1`, one NUL byte, then canonical JSON.
 The digest identifies metadata; it is not an authorized revision reference.
 
@@ -1246,10 +1254,68 @@ mutates Store or changes grants. Retaining the bundle may conservatively retain
 unused installed handles; retirement and invocation authorization stay with
 their original owners.
 
-### Durable preparation and activation — target
+### Implemented durable candidate metadata
 
-The following owner-backed lifecycle remains foundation work. Its definition
-payload uses the implemented schema above. Human aliases, if later supported by
+Persistent Store schema 63 retains immutable candidates. The borrowed native
+`Service::harnesses()` facet exposes `prepare(context, key, definition)`,
+`get(context, revision)`, `fork(context, revision, proposed_name)` and
+`diff(context, before, after)`. Shared control, attached Rust and MCP delegate
+to that same Store path. In-memory hosts omit all four methods from discovery
+and return Unsupported if called directly through Control.
+
+`HarnessPrepareReceipt { request_id, revision, digest, scope_agent_ref }` is the
+compact durable publication fact. `revision` is a checked, opaque
+`HarnessRevisionRef`; its current server spelling starts with `hrev_`.
+Clients must not derive it from the digest. `HarnessRevision` adds the complete
+normalized `definition`. Fork returns `{ revision, definition }`; diff returns
+`{ before, after, diff }`. A stored revision asserts neither installed code nor
+executable readiness. Frozen native resolution remains a separate local API.
+
+Only prepare mutates. Its key uses the original stable caller + bound origin
+Session/branch namespace, shared with other original operations. Normalized
+content is fingerprinted; changed content or a different method under that key
+conflicts. A same-key retry returns the original receipt, including after Agent
+closure. A different key for the same owner/origin/digest reuses the immutable
+candidate but records its own original operation. At most 4096 candidates are
+retained per owner/origin; the existing 8192-origin-operation bound also applies.
+Fork creates no persistent draft and requires no operation key.
+
+Candidates are private to their stable user owner within the verified Project.
+Every access checks current active Project membership/principal state and View
+on both the bound origin and the candidate's original Agent. Fresh publication
+also requires Contribute and the original workspace writer. An opaque reference
+or digest grants no access. The SDK checks that both direct and recovered prepare
+receipts match its attached origin; other reads may inspect an authorized
+candidate from another Agent in the same Project.
+
+The canonical definition is encrypted in at most two existing 64 KiB vault
+blobs. SQL retains bounded metadata and opaque blob refs. Candidate row, original
+`harness.prepared` publication and common operation locator commit in the same
+original Store transaction. Failed precommit writes clean up only their new
+blobs; an uncertain commit retains custody for recovery. No second receipt ledger
+is introduced.
+
+Reads open existing custody without creating a key, check exact byte lengths,
+canonical normalization and digest, and return complete values. Diff authorizes
+both revisions in one read snapshot. Original receipt lookup and same-key replay
+need no payload decryption. Restart restores inert metadata and never resolves
+code, starts an execution, changes grants or selects an Agent binding.
+
+Attached Rust methods are `harnesses_prepare(OperationKey, PrepareHarnessRequest)`,
+`harnesses_get(&HarnessRevisionRef)`, `harnesses_fork(ForkHarnessRequest)` and
+`harnesses_diff(DiffHarnessRequest)`. MCP tool names use the `aw_harnesses_`
+prefix and shared schemas. Near-ceiling definitions may exceed MCP's existing
+128 KiB result budget after envelope overhead; the adapter returns LimitExceeded
+rather than truncating. The original control/SDK path retains its larger frame
+budget for complete inspection.
+
+### Resolved preparation and activation — target
+
+The following resolved preparation, binding and activation lifecycle remains
+foundation work. Its definition payload and prepare request use the implemented
+schema above; the generic receipt/readiness response below remains a target,
+while today's durable response is the compact publication receipt just specified.
+Human aliases, if later supported by
 authoring helpers, must resolve to exact refs before normalization.
 
 HarnessRevisionRef identifies the immutable normalized composition and its
@@ -1446,14 +1512,14 @@ and current expected_binding. It changes future selection only.
 
 | Method | Required request / optional fields | Result and mutation behavior |
 |---|---|---|
-| harnesses.get | revision | Authorized immutable normalized definition, component references and provenance; read |
-| harnesses.fork | revision; optional proposed_name | Editable definition value returned to caller; authorized read, no persistent draft owner |
-| harnesses.prepare | definition; operation_key in envelope | Native OperationReceipt<Preparation>, projected to wire OperationReceipt<PreparationSummary> as above; sole candidate-creation mutation |
-| harnesses.diff | before, after exact revision refs | Bounded semantic component/settings/requirements difference; read |
+| harnesses.get — implemented | revision | HarnessRevision with immutable normalized definition, digest and original scope; authorized read |
+| harnesses.fork — implemented | revision; optional proposed_name | ForkHarnessResult with revision and editable definition; authorized read, no persistent draft owner |
+| harnesses.prepare — implemented metadata | definition; operation_key in envelope | HarnessPrepareReceipt; sole candidate-creation mutation. Native resolved Preparation and generic receipt projection above remain a target |
+| harnesses.diff — implemented | before, after exact revision refs | DiffHarnessResult with endpoints and bounded semantic field/settings/component difference; read |
 | harnesses.binding | agent_ref | Desired HarnessBinding plus authorized active-execution/readiness projection; read |
 | harnesses.activate | agent_ref, revision, expected_binding, boundary; optional preparation_ref, evidence_ref; operation_key | OperationReceipt<ActivationResult> with new binding and readiness; same-owner expected-binding CAS |
 
-harnesses.list uses the ordinary bounded selector/page contract. There is no
+The target harnesses.list uses the ordinary bounded selector/page contract. There is no
 additional define/save-draft operation: authors edit returned values locally,
 then prepare an immutable candidate. Validation failures create no active
 binding; candidate metadata is retained only through the original candidate
