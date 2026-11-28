@@ -4,7 +4,10 @@ use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
     Agent, AgentOptions, CompletionMeta, Message, PrincipalId,
 };
-use aw_control::{ComponentBinding, ComponentRef, ComponentRole, HarnessDefinition, HarnessLimits};
+use aw_control::{
+    ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
+    HarnessActivationBoundary, HarnessDefinition, HarnessLimits,
+};
 use aw_host::{CallContext, FrozenComponents, Service};
 use aw_store::{SessionBinding, SessionStore};
 use aw_store_api::SessionBackend as _;
@@ -123,7 +126,7 @@ fn load_agent(
 }
 
 #[tokio::test]
-async fn frozen_native_candidate_drives_original_turn_and_recovers_exact_provenance() {
+async fn frozen_native_activation_drives_original_turns_and_recovers_exact_provenance() {
     let temp = Temp(std::env::temp_dir().join(format!(
         "aw-native-harness-{}-{}", std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
@@ -238,14 +241,28 @@ async fn frozen_native_candidate_drives_original_turn_and_recovers_exact_provena
     // A rejected replacement leaves the actual Agent and original binding intact.
     let mut replacement = definition.clone();
     replacement.instructions = vec!["Different instructions.".into()];
-    let replacement_prepared = installed
+    replacement.limits.max_model_rounds = 3;
+    replacement.limits.max_output_bytes = 32;
+    // A preparation can come from another attested bundle. Replacement must
+    // preserve the original Agent's actual provider and component custody.
+    let replacement_retired = Arc::new(AtomicUsize::new(0));
+    let replacement_provider = Arc::new(RecordingProvider::default());
+    let replacement_installed = FrozenComponents::new(
+        replacement.components.clone(),
+        NativeComponents {
+            _provider: replacement_provider.clone(),
+            retired: replacement_retired.clone(),
+        },
+    )
+    .unwrap();
+    let replacement_prepared = replacement_installed
         .prepare(replacement.clone())
         .unwrap()
         .prepared
         .unwrap();
     let replacement_receipt = service
         .harnesses()
-        .prepare(&context, "native-replacement", replacement)
+        .prepare(&context, "native-replacement", replacement.clone())
         .unwrap();
     assert!(service
         .harnesses()
@@ -265,9 +282,6 @@ async fn frozen_native_candidate_drives_original_turn_and_recovers_exact_provena
         service.harnesses().binding(&context, &canonical).unwrap(),
         Some(binding.clone())
     );
-    drop(replacement_prepared);
-    drop(prepared);
-    drop(installed);
     assert_eq!(retired.load(Ordering::Relaxed), 0);
 
     let turn = agent
@@ -295,6 +309,159 @@ async fn frozen_native_candidate_drives_original_turn_and_recovers_exact_provena
             .unwrap(),
         Some(binding.clone())
     );
+    let activation = ActivateHarnessRequest {
+        agent_ref: AgentRef::new(canonical.clone()).unwrap(),
+        revision: replacement_receipt.revision.clone(),
+        expected_binding: DecimalU64::new(1),
+        boundary: HarnessActivationBoundary::NextTurn,
+    };
+    let activated = service
+        .harnesses()
+        .activate_native(
+            &context,
+            "native-activation",
+            &activation,
+            &replacement_prepared,
+            &mut agent,
+        )
+        .unwrap();
+    assert_eq!(activated.binding.binding_revision.get(), 2);
+    assert_eq!(activated.binding.revision, replacement_receipt.revision);
+    let binding2 = service
+        .harnesses()
+        .binding(&context, &canonical)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding2.binding_revision, 2);
+    assert_eq!(agent.harness_execution_pin().unwrap().binding_revision, 2);
+    assert_eq!(
+        agent.options().system_prompt,
+        replacement.instructions.join("\n\n")
+    );
+    assert_eq!(agent.options().max_output_bytes, 32);
+    assert_eq!(
+        agent
+            .frozen_provider_selection()
+            .unwrap()
+            .unwrap()
+            .identity(),
+        &original_identity
+    );
+
+    // A stale CAS and changed semantics under an accepted key change neither
+    // the durable selection nor the real Agent configuration.
+    assert!(service
+        .harnesses()
+        .activate_native(
+            &context,
+            "stale-activation",
+            &activation,
+            &replacement_prepared,
+            &mut agent,
+        )
+        .is_err());
+    let mut collision = activation.clone();
+    collision.revision = receipt.revision.clone();
+    assert!(service
+        .harnesses()
+        .activate_native(
+            &context,
+            "native-activation",
+            &collision,
+            &prepared,
+            &mut agent,
+        )
+        .is_err());
+    assert_eq!(
+        service.harnesses().binding(&context, &canonical).unwrap(),
+        Some(binding2.clone())
+    );
+    assert_eq!(
+        agent.options().system_prompt,
+        replacement.instructions.join("\n\n")
+    );
+
+    let second = agent
+        .prompt("second exact turn", std::future::pending(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(second.id, 2);
+    assert_eq!(second.answer, "original loop result");
+    assert_eq!(provider.prompts.lock().unwrap().len(), 2);
+    assert!(provider.prompts.lock().unwrap()[1][0]
+        .content
+        .contains("Different instructions."));
+    assert!(replacement_provider.prompts.lock().unwrap().is_empty());
+    assert_eq!(
+        service
+            .harnesses()
+            .for_turn(&context, &format!("{canonical}/t:1"))
+            .unwrap(),
+        Some(binding.clone())
+    );
+    assert_eq!(
+        service
+            .harnesses()
+            .for_turn(&context, &format!("{canonical}/t:2"))
+            .unwrap(),
+        Some(binding2.clone())
+    );
+
+    let rollback = ActivateHarnessRequest {
+        agent_ref: activation.agent_ref.clone(),
+        revision: receipt.revision.clone(),
+        expected_binding: DecimalU64::new(2),
+        boundary: HarnessActivationBoundary::NextTurn,
+    };
+    let rolled_back = service
+        .harnesses()
+        .activate_native(
+            &context,
+            "native-rollback",
+            &rollback,
+            &prepared,
+            &mut agent,
+        )
+        .unwrap();
+    assert_eq!(rolled_back.binding.binding_revision.get(), 3);
+    let binding3 = service
+        .harnesses()
+        .binding(&context, &canonical)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding3.revision, binding.revision);
+    assert_eq!(binding3.binding_revision, 3);
+    assert_eq!(
+        agent.options().system_prompt,
+        definition.instructions.join("\n\n")
+    );
+    assert_eq!(agent.options().max_output_bytes, 128);
+    let replay = service
+        .harnesses()
+        .activate_native(
+            &context,
+            "native-activation",
+            &activation,
+            &replacement_prepared,
+            &mut agent,
+        )
+        .unwrap();
+    assert_eq!(replay, activated);
+    assert_eq!(agent.harness_execution_pin().unwrap().binding_revision, 3);
+    assert_eq!(
+        agent.options().system_prompt,
+        definition.instructions.join("\n\n")
+    );
+    assert_eq!(
+        service.harnesses().binding(&context, &canonical).unwrap(),
+        Some(binding3.clone())
+    );
+    drop(replacement_prepared);
+    drop(replacement_installed);
+    assert_eq!(replacement_retired.load(Ordering::Relaxed), 1);
+    drop(prepared);
+    drop(installed);
+    assert_eq!(retired.load(Ordering::Relaxed), 0);
     drop(agent);
     assert_eq!(retired.load(Ordering::Relaxed), 1);
     drop(service);
@@ -315,10 +482,10 @@ async fn frozen_native_candidate_drives_original_turn_and_recovers_exact_provena
         .prompt("must not run", std::future::pending(), |_| Ok(()))
         .await
         .is_err());
-    assert_eq!(provider.prompts.lock().unwrap().len(), 1);
+    assert_eq!(provider.prompts.lock().unwrap().len(), 2);
     assert_eq!(
         service.harnesses().binding(&context, &canonical).unwrap(),
-        Some(binding.clone())
+        Some(binding3.clone())
     );
     assert_eq!(
         service
@@ -347,20 +514,24 @@ async fn frozen_native_candidate_drives_original_turn_and_recovers_exact_provena
             &mut missing,
         )
         .unwrap();
-    assert_eq!(restored, binding);
-    let second = missing
-        .prompt("second exact turn", std::future::pending(), |_| Ok(()))
+    assert_eq!(restored, binding3);
+    assert_eq!(missing.harness_execution_pin().unwrap().binding_revision, 3);
+    let third = missing
+        .prompt("third exact turn", std::future::pending(), |_| Ok(()))
         .await
         .unwrap();
-    assert_eq!(second.id, 2);
+    assert_eq!(third.id, 3);
     assert_eq!(
         service
             .harnesses()
-            .for_turn(&context, &format!("{canonical}/t:2"))
+            .for_turn(&context, &format!("{canonical}/t:3"))
             .unwrap(),
-        Some(binding)
+        Some(binding3)
     );
-    assert_eq!(provider.prompts.lock().unwrap().len(), 2);
+    assert_eq!(provider.prompts.lock().unwrap().len(), 3);
+    assert!(provider.prompts.lock().unwrap()[2][0]
+        .content
+        .contains("Be concise."));
 
     let restored_selection = missing.frozen_provider_selection().unwrap().unwrap();
     assert_eq!(restored_selection.identity(), &original_identity);

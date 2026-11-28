@@ -949,6 +949,9 @@ fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control:
         aw_store::HostOperationReceipt::HarnessPrepare(receipt) => {
             Ok(aw_control::OperationView::HarnessesPrepare(receipt))
         }
+        aw_store::HostOperationReceipt::HarnessActivate(receipt) => {
+            Ok(aw_control::OperationView::HarnessesActivate(receipt))
+        }
         aw_store::HostOperationReceipt::Inputs(receipt) => {
             let receipt = input_mutation_receipt(receipt)?;
             Ok(match receipt.operation {

@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Live replacement and activation remain pending.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Keyed native activation changes instructions/limits over the same installed components with exact restart restoration. Shared executable activation and component replacement remain pending.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -120,15 +120,22 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Scope transient operation bindings so errors/cancellation cannot contaminate later prompts.
 - [x] Qualify migration, workflow/retry integration and affected feature cuts; results below.
 
-## Uncommitted
-
-### Routing and paid-decision source authority
+### `da2c480` — routing and paid-decision source authority
 
 - [x] Capture original routing source constraints and merge them with workflow pins before working Prompt/admission.
 - [x] Revalidate canonical prompt evidence, actual actor and current candidate access through original routing owners.
 - [x] Reuse original parent-run provenance for planner/delegation source gates without a duplicate snapshot table.
 - [x] Forward child harness gates; preserve provider custody and scoped route cleanup.
 - [x] Qualify migration, native routing, planner/delegation and affected feature cuts; results below.
+
+## Uncommitted
+
+### Expected-binding native activation
+
+- [x] Establish canonical activation request/receipt and recover original publication through shared operation lookup.
+- [x] Commit keyed expected-binding activation through the original Store while retaining native preparation and actual authority.
+- [x] Replace instructions/limits over the same installed composition, preserving original custody and exact restart restoration.
+- [x] Qualify real native execution, stale/replayed requests, rollback, original-work quiescence and affected dependency cuts; results below.
 
 ### Plan and coordination
 
@@ -1367,7 +1374,10 @@ remaining public facets and HP-1–3/V1–V7 exits remain open.
 ### Routing/source checkpoint — 2026-11-29
 
 Baseline: signed `a377bb36ee1cf3cc8f0398a1e4d375cb509dc711`.
-This slice is uncommitted; no push.
+Committed as signed `da2c48060a1dbef682e422c5e9559d490779b6e2` with its exact
+18 owned paths and unchanged working-file hashes. The signature is
+cryptographically good and matches the accepted parent key; local signer trust
+remains unknown because the host has no allowed-signers file. No push.
 
 - Schema 66 records immutable original routing source constraints without
   backfilling historical operations. Exact, explicitly unbound and legacy
@@ -1433,3 +1443,81 @@ toolchain remains unqualified here.
 Next: expected-binding activation and exact native installation at eligible
 original admission. Atomic component publication, continuation/retirement
 custody, remaining public facets and HP-1–3/V1–V7 exits remain open.
+
+### Native activation checkpoint — 2026-11-29
+
+Baseline: signed `da2c48060a1dbef682e422c5e9559d490779b6e2`.
+This slice is uncommitted; no push.
+
+- Canonical `ActivateHarnessRequest` requires exact Agent/candidate, positive
+  expected binding and explicit next-Turn boundary. `HarnessActivationReceipt`
+  records original request identity and resulting selection, without conflating
+  publication with ongoing readiness.
+- Store preflight returns an original receipt or opaque prepared capability.
+  Final commit rechecks current authority, writer, lifecycle, exact pins and
+  outstanding custody, then commits binding/Agent revision/audit/locator together.
+  A new key advances the binding once, including explicit same-candidate
+  reselection. No new table, schema version, revision clock or dependency.
+- Native activation validates the actual Agent/journal and exact component graph,
+  stages instructions/ceilings under exclusive access, then installs only after
+  a fresh commit. Original provider selection, component custody, history, tools
+  and grants remain with their owners. Settings and component replacement remain
+  unsupported; original Actor Envelope checks still own child/depth limits.
+- Historical and concurrent key replay return original facts without installing.
+  Rollback uses a new key and current expected binding. Restart derives and
+  verifies the exact current generation, including A → B → A changes.
+  Missing preparation refuses execution.
+- Original-work guards cover active/claimed/uncertain execution, live workflows,
+  captured targets of initially untargeted pipelines and eligible retry forks.
+  The retry predicate includes original/previous attempt branches and
+  same-Session branches at the original head. Settled historical worktree and
+  delegation metadata do not independently block activation.
+- Shared operation lookup projects native activation receipts through Control,
+  attached Rust and MCP. Executable shared activation remains unadvertised until
+  a trusted installer is bound to the actual live Agent owner.
+
+Validation passed:
+
+```sh
+cargo test -p aw-control --features schema --lib --locked --offline
+cargo test -p aw-store --features routing,pipelines --lib --locked --offline harness -- --test-threads=1
+cargo test -p aw-store --features routing,pipelines --lib --locked --offline pipelines::tests:: -- --test-threads=1
+cargo test -p aw-host --features harness,service --test harness_admission --locked --offline
+cargo test -p aw-cli --no-default-features --features mcp-server,client --test host_control --locked --offline -- --test-threads=1
+cargo clippy -p aw-agent-core --lib --locked --offline --no-deps -- -D warnings
+cargo check -p aw-cli --locked --offline
+cargo clippy -p aw-cli -p aw-control -p aw-agent-core -p aw-store -p aw-host --features aw-host/harness --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-host -p aw-store --features aw-host/harness,aw-host/service --lib --locked --offline --no-deps -- -D warnings
+cargo check -p aw-host --no-default-features --features harness --locked --offline
+cargo check -p aw-control --no-default-features --locked --offline
+```
+
+Results: 30 distinct tests passed: 14 shared-contract tests, seven Store harness
+scenarios, seven additional pipeline scenarios, one real native activation
+scenario and one real stdio/SDK/MCP compatibility scenario. Full CLI compilation
+and strict library Clippy passed, including the smaller host/service and
+Store-free host+harness/default-control feature cuts. The reduced CLI integration
+build retains the same three pre-existing dead-code warnings
+(`bind_execution_owner`, `config_path`, `authorize_decision`).
+
+The real native scenario runs R1 → R2 → rollback with actual provider messages,
+changed limits, original custody and exact Turn associations, then reopens and
+restores binding generation three. Store scenarios cover active-Turn races,
+revocation after preflight, concurrent same-key replay, competing CAS, changed
+key semantics, same-candidate reselection, immutable historical provenance,
+untargeted pipeline ownership between steps and eligible fork retry custody.
+The first regression run was cancelled after its new test fixture held a Store
+connection across a public API call; that guard was released before the final
+passing rerun. No production lock change was required. Independent review has
+no outstanding must-fix finding.
+
+All 12 changed Rust roots pass formatting, including the corrected test root.
+Owned whitespace and plan examples/links pass. There are 16 owned paths, with
+one new original-operation module; the scoped index is clean. No Cargo/lockfile
+changes. Installed Rust/Cargo is 1.95.0; pinned 1.98.1 remains unqualified here.
+
+Next: bind the trusted native installer to the original live Agent driver and
+expose executable activation through shared Control/attached Rust/MCP. Exact
+resolution of older retained closures, atomic component publication,
+continuation/retirement custody, remaining public facets and HP-1–3/V1–V7 exits
+remain open.

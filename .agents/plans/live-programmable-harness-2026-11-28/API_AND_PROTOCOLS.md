@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation and close; in-memory hosts omit the five durable harness methods. Initial frozen native adoption and exact Turn provenance are implemented; live activation remains a target.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation and close; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed native activation over the same installed components are implemented. Shared executable activation and component replacement remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -1344,7 +1344,7 @@ an open lifecycle, structural quiescence and no prior admitted Turn on that
 branch. An already selected different revision conflicts. A new native Agent
 may restore the exact same binding after restart; that idempotent readback does
 not advance the Agent revision. This native initializer has no operation key;
-future live activation retains its separate keyed expected-binding CAS contract.
+keyed native activation below owns subsequent expected-binding changes.
 
 The frozen Agent retains its exact provider selection and refuses route/model
 or registration replacement. Current revocation remains authoritative. Hosted
@@ -1478,6 +1478,70 @@ own instructions/tools/limits and do not acquire a parent pin by inheritance.
 selection, or absence for an unbound Agent. Frozen routing uses that handle
 without registering a replacement or selecting a fallback. Child routes also
 avoid replacing a provider account already held by their parent.
+
+### Implemented expected-binding native activation
+
+`aw-host/harness,service` exposes the shared typed request through the native
+embedding boundary:
+
+```rust
+let request = aw_control::ActivateHarnessRequest {
+    agent_ref: aw_control::AgentRef::new(agent_ref.clone())?,
+    revision: candidate.revision.clone(),
+    expected_binding: binding.binding_revision.into(),
+    boundary: aw_control::HarnessActivationBoundary::NextTurn,
+};
+let receipt = service.harnesses().activate_native(
+    &context, "activate:precise-v2", &request, &prepared, &mut agent,
+)?;
+```
+
+| Type | Contract |
+|---|---|
+| `ActivateHarnessRequest` | Exact Agent/candidate, positive `expected_binding` and explicit `next_turn`; only already-adopted Agents in this native slice |
+| `HarnessActivationReceipt` | Original `request_id` and exact resulting `HarnessBinding`; durable publication, not lasting readiness |
+| `HarnessActivationBoundary` | Closed `next_turn` enum; unsupported boundaries/fields fail decoding |
+
+A fresh semantic key advances the binding revision exactly once, including
+explicit reselection of the same candidate. Rollback uses an older compatible
+candidate, a new key and the current expected binding. Key replay returns the
+original receipt even after subsequent activations; it never reinstalls a
+historical binding. A reused key with different intent conflicts.
+
+Store preparation returns either that original receipt or an opaque capability
+with exact expected/next pins. Final commit rechecks current authority, writer,
+lifecycle, binding CAS and original execution custody in one immediate
+transaction. It publishes the binding, original audit and operation locator
+together, using existing tables and clocks. A competing same-key commit returns
+`Replayed`; the host drops its prepared installation. A fresh `Applied` result
+installs synchronously while the same Agent remains exclusively borrowed.
+
+This adapter changes ordered instructions and supported execution ceilings over
+the same installed context/strategy/route/toolset and complete dependency graph.
+Both definitions must have empty settings. Native replacement retains the
+original provider selection and component custody; a supplied preparation from
+another bundle cannot replace either. History, tool registrations, grants,
+journal and execution identity stay with their original owners. Child/depth
+ceilings still require a compatible original Actor Envelope at execution.
+
+The eligible boundary excludes active/claimed/uncertain execution and original
+workflow/retry work that still owns its previous selection. Pending unclaimed
+Inputs have no execution custody and select when actually admitted. Historical
+settled delegation metadata alone does not block activation. Resolving older
+native closures alongside a newer default remains a separate capability.
+
+Restart restoration derives the actual current binding generation, including
+generations above one. It compares the complete returned pin before installing,
+so an A → B → A race cannot relabel stale preparation. A crash after durable
+publication leaves execution refused until that exact current native binding
+is restored; there is no fallback to the previous composition.
+
+Native activation receipts are recoverable through the existing shared
+`operations.get` as `OperationView::HarnessesActivate`, including attached Rust
+and MCP lookup. Executable `harnesses.activate` is not yet advertised by shared
+Control/MCP: those adapters still need a trusted installer bound to the real
+live Agent owner. Optional preparation/evidence/promotion fields remain target
+contracts and are rejected by the implemented closed request.
 
 ### Resolved preparation and activation — target
 
@@ -1687,7 +1751,8 @@ and current expected_binding. It changes future selection only.
 | harnesses.prepare — implemented metadata | definition; operation_key in envelope | HarnessPrepareReceipt; sole candidate-creation mutation. Native resolved Preparation and generic receipt projection above remain a target |
 | harnesses.diff — implemented | before, after exact revision refs | DiffHarnessResult with endpoints and bounded semantic field/settings/component difference; read |
 | harnesses.binding — implemented selection | agent_ref | HarnessBindingLookup with exact selection or explicit null; active-execution/readiness projection remains a target |
-| harnesses.activate | agent_ref, revision, expected_binding, boundary; optional preparation_ref, evidence_ref; operation_key | OperationReceipt<ActivationResult> with new binding and readiness; same-owner expected-binding CAS |
+| Native activate_native — implemented | ActivateHarnessRequest, semantic key, PreparedHarness and exclusive original Agent | HarnessActivationReceipt; compatible instructions/limits, keyed expected-binding CAS and exact native installation |
+| harnesses.activate — shared execution target | agent_ref, revision, expected_binding, boundary; optional preparation_ref, evidence_ref; operation_key | Future configured live-owner installer and explicit readiness projection; not advertised by current Control/MCP |
 
 The target harnesses.list uses the ordinary bounded selector/page contract. There is no
 additional define/save-draft operation: authors edit returned values locally,

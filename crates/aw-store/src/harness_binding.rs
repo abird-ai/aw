@@ -14,6 +14,192 @@ pub struct HarnessBinding {
     pub binding_revision: u64,
 }
 
+/// Original publication is recovered before any native preparation.
+pub enum HarnessActivationStart {
+    Replay(aw_control::HarnessActivationReceipt),
+    Prepared(PreparedHarnessActivation),
+}
+
+/// A concurrent replay is factual recovery and must never install old handles.
+pub enum HarnessActivationCommit {
+    Applied(aw_control::HarnessActivationReceipt),
+    Replayed(aw_control::HarnessActivationReceipt),
+}
+
+/// Store-bound preflight. Final publication repeats all mutable owner checks.
+/// No executable handles or authority serialize through this capability.
+pub struct PreparedHarnessActivation {
+    store: SessionStore,
+    caller: PrincipalId,
+    origin_ref: String,
+    operation_key: String,
+    request: aw_control::ActivateHarnessRequest,
+    expected: HarnessExecutionPin,
+    next: HarnessExecutionPin,
+}
+
+impl PreparedHarnessActivation {
+    pub fn expected_pin(&self) -> &HarnessExecutionPin {
+        &self.expected
+    }
+
+    pub fn next_pin(&self) -> &HarnessExecutionPin {
+        &self.next
+    }
+
+    pub fn commit(self) -> Result<HarnessActivationCommit> {
+        let mut connection = self.store.connection()?;
+        let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let operation = host_operation::HostHarnessActivationOperation::prepare(
+            &transaction,
+            &self.caller,
+            &self.origin_ref,
+            &self.operation_key,
+            &self.request,
+        )?;
+        if let Some(receipt) = operation.replay_in(&transaction)? {
+            db(transaction.commit())?;
+            return Ok(HarnessActivationCommit::Replayed(receipt));
+        }
+        let (scope, expected, next) =
+            activation_state_in(&transaction, &self.caller, &self.request)?;
+        if expected != self.expected || next != self.next {
+            return Err(Error::Conflict(
+                "native activation preparation became stale",
+            ));
+        }
+        let changed = db(transaction.execute(
+            "UPDATE agent_state_current
+             SET desired_harness_revision=?1,harness_binding_rev=?2
+             WHERE session_id=?3 AND branch_id=?4
+               AND desired_harness_revision=?5 AND harness_binding_rev=?6",
+            params![
+                next.revision,
+                next.binding_revision,
+                scope.session,
+                scope.branch,
+                expected.revision,
+                expected.binding_revision
+            ],
+        ))?;
+        if changed != 1 {
+            return Err(Error::Conflict("harness binding changed concurrently"));
+        }
+        agent_owner::changed(
+            &transaction,
+            agent_owner::AgentKey::new(&scope.session, &scope.branch),
+        )?;
+        let receipt = operation.record_in(&transaction, &next)?;
+        db(transaction.commit())?;
+        self.store.signal_event_wake();
+        Ok(HarnessActivationCommit::Applied(receipt))
+    }
+}
+
+fn activation_state_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    request: &aw_control::ActivateHarnessRequest,
+) -> Result<(harness::Scope, HarnessExecutionPin, HarnessExecutionPin)> {
+    let scope = harness::authorize_origin(connection, caller, request.agent_ref.as_str(), false)?;
+    let agent = agent_owner::AgentKey::new(&scope.session, &scope.branch);
+    agent_owner::authorize_permission(connection, caller, agent, AgentPermission::Manage)?;
+    workspace_writer::require_workspace_writer_for_session(connection, &scope.session)?;
+    if agent_owner::lifecycle(connection, agent)?.0 != "open" {
+        return Err(Error::Denied("harness activation requires an open Agent"));
+    }
+    let expected = pin(
+        &binding_in(connection, caller, &scope)?.ok_or(Error::Conflict(
+            "native activation requires an already adopted harness",
+        ))?,
+    );
+    if expected.binding_revision != request.expected_binding.get() {
+        return Err(Error::Conflict("harness expected binding changed"));
+    }
+    if expected.binding_revision >= i64::MAX as u64 {
+        return Err(Error::Limit("harness binding revision exhausted"));
+    }
+    let next = HarnessExecutionPin {
+        revision: request.revision.as_str().to_owned(),
+        digest: harness::candidate_digest_in(
+            connection,
+            caller,
+            &scope,
+            request.revision.as_str(),
+        )?,
+        binding_revision: expected.binding_revision + 1,
+    };
+    next.validate()?;
+    actor_queue::require_structural_quiescence_in(connection, &scope.session, &scope.branch)?;
+    require_activation_quiescence_in(connection, &scope.session, &scope.branch)?;
+    Ok((scope, expected, next))
+}
+
+fn require_activation_quiescence_in(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+) -> Result<()> {
+    // Original outstanding work owns its own selection. Historical budgets and
+    // retained settled worktrees do not imply a running native implementation.
+    let outstanding: bool = db(connection.query_row(
+        "SELECT
+         EXISTS(SELECT 1 FROM pipeline_runs
+           WHERE session_id=?1 AND branch_id=?2
+             AND state IN ('admitted','running_external','waiting_approval'))
+         OR EXISTS(SELECT 1 FROM pipeline_harness_constraints h JOIN pipeline_runs r ON r.id=h.pipeline_run_id
+           WHERE h.session_id=?1 AND h.branch_id=?2
+             AND r.state IN ('admitted','running_external','waiting_approval'))
+         OR EXISTS(SELECT 1 FROM pipeline_step_attempts
+           WHERE kind='agent' AND state='started'
+             AND ((agent_session_id=?1 AND agent_branch_id=?2)
+               OR (json_extract(receipt_json,'$.session_id')=?1
+                 AND json_extract(receipt_json,'$.branch_id')=?2)))
+         OR EXISTS(SELECT 1 FROM routing_operations o
+           WHERE session_id=?1 AND branch_id=?2
+             AND (state IN ('admitted','classifier_started','unknown_external_effect')
+               OR (state='selected' AND consumed_at IS NULL)
+               OR EXISTS(SELECT 1 FROM routing_attempts a
+                 WHERE a.operation_id=o.id AND a.state IN ('started','unknown_external_effect'))))
+         OR EXISTS(SELECT 1 FROM planner_operations
+           WHERE parent_session_id=?1 AND parent_branch_id=?2
+             AND state IN ('admitted','started','planned','running','unknown'))
+         OR EXISTS(SELECT 1 FROM planner_task_runs WHERE child_session_id=?1 AND state='running')
+         OR EXISTS(SELECT 1 FROM delegation_child_allocations a JOIN delegation_roots r ON r.id=a.root_id
+           WHERE ((a.parent_session_id=?1 AND a.parent_branch_id=?2) OR a.child_session_id=?1
+             OR (r.root_session_id=?1 AND r.root_branch_id=?2))
+             AND a.state IN ('reserved','bound','running'))
+         OR EXISTS(SELECT 1 FROM delegation_model_attempts a JOIN delegation_roots r ON r.id=a.root_id
+           WHERE (a.child_session_id=?1 OR (r.root_session_id=?1 AND r.root_branch_id=?2))
+             AND a.state IN ('started','unknown'))
+         OR EXISTS(SELECT 1 FROM delegation_routing_attempts a JOIN delegation_roots r ON r.id=a.root_id
+           WHERE r.root_session_id=?1 AND r.root_branch_id=?2 AND a.state IN ('started','unknown'))
+         OR EXISTS(SELECT 1 FROM subagent_sessions
+           WHERE ((parent_session_id=?1 AND parent_branch_id=?2) OR child_session_id=?1)
+             AND state IN ('admitted','running'))
+         OR EXISTS(SELECT 1 FROM subagent_execution_bindings
+           WHERE ((parent_session_id=?1 AND parent_branch_id=?2) OR child_session_id=?1)
+             AND state IN ('planned','ready','cleanup_planned','unknown'))
+         OR EXISTS(SELECT 1 FROM retry_schedules s JOIN llm_operations o ON o.id=s.operation_id
+           WHERE o.session_id=?1 AND (o.origin_branch_id=?2
+             OR EXISTS(SELECT 1 FROM runs r WHERE r.operation_id=o.id AND r.session_id=?1 AND r.branch_id=?2)
+             OR EXISTS(SELECT 1 FROM branches b WHERE b.session_id=?1 AND b.id=?2 AND b.head=o.origin_head))
+             AND s.state IN ('waiting_user','scheduled','claimed','blocked'))
+         OR EXISTS(SELECT 1 FROM llm_operations o
+           WHERE o.session_id=?1 AND (o.origin_branch_id=?2
+             OR EXISTS(SELECT 1 FROM runs r WHERE r.operation_id=o.id AND r.session_id=?1 AND r.branch_id=?2)
+             OR EXISTS(SELECT 1 FROM branches b WHERE b.session_id=?1 AND b.id=?2 AND b.head=o.origin_head))
+             AND o.state IN ('running','needs_attention','retry_scheduled'))",
+        params![session, branch], |row| row.get(0),
+    ))?;
+    if outstanding {
+        return Err(Error::Conflict(
+            "harness activation requires original workflow and retry custody to settle",
+        ));
+    }
+    Ok(())
+}
+
 fn binding_in(
     connection: &Connection,
     caller: &PrincipalId,
@@ -371,6 +557,43 @@ fn require_workflow_quiescence_in(
 }
 
 impl SessionStore {
+    /// Stage a keyed native selection at the next eligible Turn boundary.
+    /// Replay recovers the original result and never changes current selection.
+    pub fn host_harness_activate_prepare(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        operation_key: &str,
+        request: &aw_control::ActivateHarnessRequest,
+    ) -> Result<HarnessActivationStart> {
+        let mut connection = self.connection()?;
+        let transaction = db(connection.transaction())?;
+        let operation = host_operation::HostHarnessActivationOperation::prepare(
+            &transaction,
+            caller,
+            origin_ref,
+            operation_key,
+            request,
+        )?;
+        if let Some(receipt) = operation.replay_in(&transaction)? {
+            db(transaction.commit())?;
+            return Ok(HarnessActivationStart::Replay(receipt));
+        }
+        let (_, expected, next) = activation_state_in(&transaction, caller, request)?;
+        db(transaction.commit())?;
+        Ok(HarnessActivationStart::Prepared(
+            PreparedHarnessActivation {
+                store: self.clone(),
+                caller: caller.clone(),
+                origin_ref: origin_ref.to_owned(),
+                operation_key: operation_key.to_owned(),
+                request: request.clone(),
+                expected,
+                next,
+            },
+        ))
+    }
+
     /// Trusted native adoption after exact handle preparation. This records only
     /// the initial selection; it cannot replace a previously selected harness.
     pub fn host_harness_bind_native(
@@ -401,12 +624,9 @@ impl SessionStore {
             ));
         }
         if let Some(existing) = binding_in(&transaction, caller, &scope)? {
-            if existing.revision != revision
-                || existing.digest != digest
-                || existing.binding_revision != 1
-            {
+            if existing.revision != revision || existing.digest != digest {
                 return Err(Error::Conflict(
-                    "Agent already adopted a different harness; live activation is unavailable",
+                    "Agent adopted a different harness; restore requires its current exact selection",
                 ));
             }
             db(transaction.commit())?;
@@ -1139,6 +1359,47 @@ pub(crate) mod tests {
                 &original.origin_head,
             )
             .unwrap();
+        {
+            let connection = store.connection().unwrap();
+            let fork_ref = agent_owner::canonical_ref(
+                &connection,
+                agent_owner::AgentKey::new(&session.id, &fork.id),
+            )
+            .unwrap();
+            // A first retry has no destination run yet. Its original head still
+            // owns eligible fork admission, even with an adopted target default.
+            connection.execute(
+                "UPDATE agent_state_current SET desired_harness_revision=?1,harness_binding_rev=1
+                 WHERE session_id=?2 AND branch_id=?3",
+                params![pin.revision,session.id,fork.id],
+            ).unwrap();
+            drop(connection);
+            let request = aw_control::ActivateHarnessRequest {
+                agent_ref: aw_control::AgentRef::new(fork_ref).unwrap(),
+                revision: future.revision.clone(),
+                expected_binding: 1.into(),
+                boundary: aw_control::HarnessActivationBoundary::NextTurn,
+            };
+            assert!(matches!(
+                store.host_harness_activate_prepare(
+                    &owner,
+                    &reference,
+                    "pending-fork-retry",
+                    &request
+                ),
+                Err(Error::Conflict(
+                    "harness activation requires original workflow and retry custody to settle"
+                ))
+            ));
+            // Restore the deliberately unbound default for the original retry
+            // propagation scenario below; no activation was published.
+            let connection = store.connection().unwrap();
+            connection.execute(
+                "UPDATE agent_state_current SET desired_harness_revision=NULL,harness_binding_rev=0
+                 WHERE session_id=?1 AND branch_id=?2",
+                params![session.id,fork.id],
+            ).unwrap();
+        }
         let (view, retry) = store.activate(&owner, &session.id, &fork.id).unwrap();
         let mut retry_start = start.clone();
         retry_start.turn_id = view.session.next_turn;
@@ -1254,5 +1515,175 @@ pub(crate) mod tests {
         assert!(connection
             .execute("DELETE FROM run_harness WHERE run_id=?1", [&run])
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn native_activation_rechecks_custody_and_replays_original_selection() {
+        let temp = PrivateTemp::new();
+        let owner = PrincipalId::new("internal:fixture:harness-activation-owner").unwrap();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let (session, branch, reference) = create(&store, &owner, &temp.0);
+        let original = store
+            .host_harness_prepare(&owner, &reference, "activation-original", definition())
+            .unwrap();
+        let original_binding = store
+            .host_harness_bind_native(
+                &owner,
+                &reference,
+                &reference,
+                original.revision.as_str(),
+                &original.digest,
+            )
+            .unwrap();
+        let mut revised = definition();
+        revised.instructions = vec!["next eligible Turn instructions".into()];
+        let candidate = store
+            .host_harness_prepare(&owner, &reference, "activation-successor", revised)
+            .unwrap();
+        let request = aw_control::ActivateHarnessRequest {
+            agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+            revision: candidate.revision.clone(),
+            expected_binding: 1.into(),
+            boundary: aw_control::HarnessActivationBoundary::NextTurn,
+        };
+        let prepare = |key: &str, request: &aw_control::ActivateHarnessRequest| match store
+            .host_harness_activate_prepare(&owner, &reference, key, request)
+            .unwrap()
+        {
+            HarnessActivationStart::Prepared(capability) => capability,
+            HarnessActivationStart::Replay(_) => panic!("expected a fresh activation preflight"),
+        };
+        let busy = prepare("active-turn", &request);
+        let (_, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        let start = turn_start(&owner);
+        handle
+            .begin_with_harness(start.clone(), pin(&original_binding))
+            .await
+            .unwrap();
+        assert!(busy.commit().is_err());
+        assert!(store
+            .host_harness_activate_prepare(&owner, &reference, "busy", &request)
+            .is_err());
+        handle.finish(completed(&start)).await.unwrap();
+
+        let revoked = prepare("selection-r2", &request);
+        let first = prepare("selection-r2", &request);
+        let concurrent = prepare("selection-r2", &request);
+        let competing = prepare("competing-selection", &request);
+        assert_eq!(first.expected_pin(), &pin(&original_binding));
+        assert_eq!(first.next_pin().binding_revision, 2);
+        let user = crate::user_for_principal(&store.connection().unwrap(), &owner)
+            .unwrap()
+            .unwrap();
+        let set_membership = |status: &str| {
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE domain_memberships SET status=?1 WHERE user_id=?2",
+                    params![status, user],
+                )
+                .unwrap();
+        };
+        set_membership("revoked");
+        assert!(revoked.commit().is_err());
+        set_membership("active");
+        assert_eq!(
+            store
+                .host_harness_binding(&owner, &reference, &reference)
+                .unwrap(),
+            Some(original_binding.clone()),
+        );
+        assert!(store
+            .host_operation_get(&owner, &reference, "selection-r2")
+            .unwrap()
+            .is_none());
+
+        let HarnessActivationCommit::Applied(receipt) = first.commit().unwrap() else {
+            panic!("first publication must apply");
+        };
+        assert_eq!(receipt.binding.binding_revision.get(), 2);
+        assert_eq!(receipt.binding.revision, candidate.revision);
+        let HarnessActivationCommit::Replayed(replayed) = concurrent.commit().unwrap() else {
+            panic!("same-key concurrent commit must recover the original publication");
+        };
+        assert_eq!(replayed, receipt);
+        assert!(competing.commit().is_err());
+        assert!(store
+            .host_operation_get(&owner, &reference, "competing-selection")
+            .unwrap()
+            .is_none());
+
+        let rollback = aw_control::ActivateHarnessRequest {
+            revision: original.revision.clone(),
+            expected_binding: 2.into(),
+            ..request.clone()
+        };
+        let HarnessActivationCommit::Applied(rolled_back) =
+            prepare("rollback", &rollback).commit().unwrap()
+        else {
+            panic!("rollback is a new publication");
+        };
+        assert_eq!(rolled_back.binding.binding_revision.get(), 3);
+        assert_eq!(rolled_back.binding.revision, original.revision);
+        let HarnessActivationStart::Replay(old_receipt) = store
+            .host_harness_activate_prepare(&owner, &reference, "selection-r2", &request)
+            .unwrap()
+        else {
+            panic!("historical key must recover its original receipt");
+        };
+        assert_eq!(old_receipt, receipt);
+        assert_eq!(
+            store
+                .host_operation_get(&owner, &reference, "selection-r2")
+                .unwrap(),
+            Some(crate::HostOperationReceipt::HarnessActivate(receipt)),
+        );
+        assert_eq!(
+            store
+                .host_harness_binding(&owner, &reference, &reference)
+                .unwrap()
+                .unwrap()
+                .binding_revision,
+            3
+        );
+        assert!(store
+            .host_harness_activate_prepare(&owner, &reference, "selection-r2", &rollback)
+            .is_err());
+        // Restore returns the actual current generation, including an A -> B -> A
+        // sequence, so the native host can reject a stale staged pin.
+        let restored = store
+            .host_harness_bind_native(
+                &owner,
+                &reference,
+                &reference,
+                original.revision.as_str(),
+                &original.digest,
+            )
+            .unwrap();
+        assert_eq!(restored.binding_revision, 3);
+        assert_ne!(pin(&restored), pin(&original_binding));
+        let same_candidate = aw_control::ActivateHarnessRequest {
+            expected_binding: 3.into(),
+            ..rollback
+        };
+        let HarnessActivationCommit::Applied(selected_again) =
+            prepare("select-again", &same_candidate).commit().unwrap()
+        else {
+            panic!("a new semantic key records an explicit selection event");
+        };
+        assert_eq!(selected_again.binding.binding_revision.get(), 4);
+        let connection = store.connection().unwrap();
+        let run: String = connection
+            .query_row(
+                "SELECT id FROM runs WHERE session_id=?1 AND turn_id=1",
+                [&session.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            constraint_from_run_in(&connection, &run).unwrap(),
+            HarnessConstraint::Exact(pin(&original_binding))
+        );
     }
 }

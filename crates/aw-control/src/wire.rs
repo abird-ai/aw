@@ -2,9 +2,10 @@
 mod candidates;
 pub mod harness;
 pub use candidates::{
-    DiffHarnessRequest, DiffHarnessResult, ForkHarnessRequest, ForkHarnessResult,
-    GetHarnessBindingRequest, GetHarnessRequest, HarnessBinding, HarnessBindingLookup,
-    HarnessPrepareReceipt, HarnessRevision, PrepareHarnessRequest,
+    ActivateHarnessRequest, DiffHarnessRequest, DiffHarnessResult, ForkHarnessRequest,
+    ForkHarnessResult, GetHarnessBindingRequest, GetHarnessRequest, HarnessActivationBoundary,
+    HarnessActivationReceipt, HarnessBinding, HarnessBindingLookup, HarnessPrepareReceipt,
+    HarnessRevision, PrepareHarnessRequest,
 };
 mod inputs;
 mod observation;
@@ -1221,12 +1222,15 @@ pub enum OperationView {
     InputsSend(InputMutationReceipt),
     #[serde(rename = "harnesses.prepare")]
     HarnessesPrepare(HarnessPrepareReceipt),
+    #[serde(rename = "harnesses.activate")]
+    HarnessesActivate(HarnessActivationReceipt),
 }
 impl OperationView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::AgentsCreate(value) => value.validate(),
             Self::HarnessesPrepare(value) => value.validate(),
+            Self::HarnessesActivate(value) => value.validate(),
             Self::AgentsSend(value) => value.receipt.validate(),
             Self::InputsAdd(value) => value.validate_operation(InputOperation::Add),
             Self::InputsEdit(value) => value.validate_operation(InputOperation::Edit),

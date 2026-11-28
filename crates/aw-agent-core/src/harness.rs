@@ -1,4 +1,5 @@
-//! Initial adoption of a fixed native Agent composition; no registry or authority.
+//! Adoption and bounded updates of a fixed native Agent composition.
+//! This module owns no component registry or execution authority.
 
 use crate::{Agent, Error, ProviderSelection, Result};
 use aw_agent_kernel::envelope::Budget;
@@ -52,11 +53,13 @@ impl FrozenHarness {
     }
 }
 
-/// Validated initial installation holding exclusive access to the same Agent.
+/// Validated native installation holding exclusive access to the same Agent.
 ///
 /// A trusted host can commit its durable binding while holding this guard, then
 /// install without another fallible runtime step. Dropping it changes nothing.
 /// Existing tools, hooks, grants, history and journal remain in their owners.
+/// Replacement retains the original provider selection and concrete custody;
+/// only instructions, execution ceilings and their exact binding pin change.
 #[must_use = "commit the matching host binding, then install; dropping leaves the Agent unchanged"]
 pub struct FrozenHarnessInstallation<'a> {
     pub(crate) agent: &'a mut Agent,

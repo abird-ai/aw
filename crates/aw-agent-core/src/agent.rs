@@ -445,7 +445,8 @@ impl Agent {
             .transpose()
     }
 
-    /// Prepare initial adoption of the existing native tools, hooks and route.
+    /// Prepare adoption or restoration of the existing native tools, hooks and route.
+    /// The host supplies the exact current binding pin when restoring a fresh Agent.
     /// No registry, grant, history or durable binding changes during preparation.
     ///
     /// Instructions and model/tool/output ceilings are installed together.
@@ -461,22 +462,7 @@ impl Agent {
     ) -> Result<crate::FrozenHarnessInstallation<'_>> {
         self.require_unfrozen_harness()?;
         pin.validate()?;
-        if self.journal.is_none() {
-            return Err(Error::Denied(
-                "frozen candidate adoption requires its original Turn journal",
-            ));
-        }
-        if self.needs_reconciliation() {
-            return Err(Error::Denied(
-                "Agent needs factual inspection before harness adoption",
-            ));
-        }
-        if !limits.valid() || limits.max_output_bytes > crate::limits::MAX_OUTPUT_BYTES {
-            return Err(Error::Config("unsupported frozen harness limits".into()));
-        }
-        Conversation::validate_system(&system_prompt)?;
-        self.options.validate()?;
-        self.tool_policy.validate()?;
+        self.validate_frozen_harness_preparation(&system_prompt, limits)?;
         let selection = self.default_pool.select(
             &self.default_actor,
             &self.default_account.id,
@@ -494,6 +480,76 @@ impl Agent {
         })
     }
 
+    /// Prepare an instructions/limits update over the same installed native closure.
+    /// The original provider selection and component custody are retained exactly.
+    ///
+    /// The trusted host must check the component closure and commit the expected
+    /// binding through its original admission owner before installing this guard.
+    /// Preparation changes no Agent state, and a rejected CAS can drop it safely.
+    pub fn prepare_frozen_harness_replacement(
+        &mut self,
+        expected: &crate::HarnessExecutionPin,
+        next: crate::HarnessExecutionPin,
+        system_prompt: String,
+        limits: aw_agent_kernel::envelope::Budget,
+    ) -> Result<crate::FrozenHarnessInstallation<'_>> {
+        expected.validate()?;
+        next.validate()?;
+        self.validate_frozen_harness_preparation(&system_prompt, limits)?;
+        let current = self.frozen_harness.as_ref().ok_or(Error::Conflict(
+            "native harness replacement requires an installed harness",
+        ))?;
+        if &current.pin != expected {
+            return Err(Error::Conflict(
+                "installed native harness differs from expected binding",
+            ));
+        }
+        let next_revision = expected
+            .binding_revision
+            .checked_add(1)
+            .ok_or(Error::Limit("harness binding revision exhausted"))?;
+        if next.binding_revision != next_revision {
+            return Err(Error::Conflict(
+                "native harness replacement must advance binding revision once",
+            ));
+        }
+        current.selection.revalidate()?;
+        let harness = crate::harness::FrozenHarness {
+            pin: next,
+            selection: current.selection.clone(),
+            limits,
+            _custody: current._custody.clone(),
+        };
+        Ok(crate::FrozenHarnessInstallation {
+            agent: self,
+            harness,
+            system_prompt,
+        })
+    }
+
+    fn validate_frozen_harness_preparation(
+        &self,
+        system_prompt: &str,
+        limits: aw_agent_kernel::envelope::Budget,
+    ) -> Result<()> {
+        if self.journal.is_none() {
+            return Err(Error::Denied(
+                "native harness installation requires its original Turn journal",
+            ));
+        }
+        if self.needs_reconciliation() {
+            return Err(Error::Denied(
+                "Agent needs factual inspection before harness installation",
+            ));
+        }
+        if !limits.valid() || limits.max_output_bytes > crate::limits::MAX_OUTPUT_BYTES {
+            return Err(Error::Config("unsupported frozen harness limits".into()));
+        }
+        Conversation::validate_system(system_prompt)?;
+        self.options.validate()?;
+        self.tool_policy.validate()
+    }
+
     pub(crate) fn install_frozen_harness(
         &mut self,
         harness: crate::harness::FrozenHarness,
@@ -504,7 +560,9 @@ impl Agent {
         self.options.max_output_bytes = harness.limits.max_output_bytes;
         self.tool_policy.max_model_rounds = harness.limits.max_model_rounds;
         self.tool_policy.max_tool_calls = harness.limits.max_tool_calls;
-        self.frozen_harness = Some(harness);
+        // Release the previous custody only after every field and the exact pin
+        // describe the installed execution; no retirement runs mid-installation.
+        drop(self.frozen_harness.replace(harness));
     }
 
     fn require_unfrozen_harness(&self) -> Result<()> {

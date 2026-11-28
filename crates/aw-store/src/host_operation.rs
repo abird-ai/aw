@@ -8,10 +8,12 @@
 
 mod create;
 mod harness;
+mod harness_activation;
 mod inputs;
 pub(crate) use create::HostCreateOperation;
 pub use create::{AgentCreateReceipt, AgentCreateState};
 pub(crate) use harness::HostHarnessOperation;
+pub(crate) use harness_activation::HostHarnessActivationOperation;
 pub(crate) use inputs::HostInputOperation;
 
 use crate::{
@@ -39,6 +41,7 @@ pub(crate) enum HostOperationKind {
     InputsDelete,
     InputsSend,
     HarnessPrepare,
+    HarnessActivate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +73,7 @@ pub enum HostOperationReceipt {
     Create(AgentCreateReceipt),
     Inputs(crate::AgentInputMutationReceipt),
     HarnessPrepare(aw_control::HarnessPrepareReceipt),
+    HarnessActivate(aw_control::HarnessActivationReceipt),
 }
 
 pub(crate) struct HostOperation {
@@ -340,7 +344,8 @@ impl HostOperation {
             | HostOperationKind::InputsEdit
             | HostOperationKind::InputsDelete
             | HostOperationKind::InputsSend
-            | HostOperationKind::HarnessPrepare => {
+            | HostOperationKind::HarnessPrepare
+            | HostOperationKind::HarnessActivate => {
                 return Err(Error::Protocol(
                     "host operation requires its original mutation owner",
                 ))
@@ -593,6 +598,9 @@ impl SessionStore {
             )?),
             HostOperationKind::HarnessPrepare => HostOperationReceipt::HarnessPrepare(
                 harness::receipt_in(&transaction, caller, &origin_session, &locator)?,
+            ),
+            HostOperationKind::HarnessActivate => HostOperationReceipt::HarnessActivate(
+                harness_activation::receipt_in(&transaction, caller, &origin_session, &locator)?,
             ),
             HostOperationKind::InputsAdd
             | HostOperationKind::InputsEdit

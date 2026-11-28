@@ -78,6 +78,64 @@ impl HarnessBinding {
     }
 }
 
+/// Native activation over an already adopted binding. The boundary is explicit;
+/// hosts advertise execution only when they own an actual native installer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum HarnessActivationBoundary {
+    NextTurn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ActivateHarnessRequest {
+    pub agent_ref: AgentRef,
+    pub revision: HarnessRevisionRef,
+    pub expected_binding: DecimalU64,
+    pub boundary: HarnessActivationBoundary,
+}
+impl ActivateHarnessRequest {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::positive(self.expected_binding)?;
+        self.expected_binding
+            .get()
+            .checked_add(1)
+            .ok_or(ValidationError("harness binding revision exhausted"))?;
+        Ok(())
+    }
+}
+
+/// Original committed selection, not a claim of continued executable readiness.
+/// A replay returns this receipt without reinstalling its historical selection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessActivationReceipt {
+    pub request_id: String,
+    pub binding: HarnessBinding,
+}
+impl HarnessActivationReceipt {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        values::identifier(&self.request_id, 128)?;
+        self.binding.validate()
+    }
+
+    pub fn validate_for(&self, request: &ActivateHarnessRequest) -> Result<(), ValidationError> {
+        request.validate()?;
+        self.validate()?;
+        if self.binding.agent_ref != request.agent_ref
+            || self.binding.revision != request.revision
+            || self.binding.binding_revision.get() != request.expected_binding.get() + 1
+        {
+            return Err(ValidationError(
+                "activation receipt differs from its request",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Explicit null preserves legacy absence; it does not infer a revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -522,6 +580,63 @@ mod tests {
         )
         .validate_for(&binding_request)
         .is_err());
+        let activation = ActivateHarnessRequest {
+            agent_ref: agent_ref.clone(),
+            revision: HarnessRevisionRef::new("hrev_activated").unwrap(),
+            expected_binding: DecimalU64::new(1),
+            boundary: HarnessActivationBoundary::NextTurn,
+        };
+        activation.validate().unwrap();
+        let encoded = serde_json::to_value(&activation).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ActivateHarnessRequest>(encoded.clone()).unwrap(),
+            activation
+        );
+        let mut unsupported = encoded.clone();
+        unsupported["boundary"] = serde_json::json!("immediate");
+        assert!(serde_json::from_value::<ActivateHarnessRequest>(unsupported).is_err());
+        let mut omitted = encoded;
+        omitted.as_object_mut().unwrap().remove("expected_binding");
+        assert!(serde_json::from_value::<ActivateHarnessRequest>(omitted).is_err());
+        let mut exhausted = activation.clone();
+        exhausted.expected_binding = DecimalU64::new(u64::MAX);
+        assert!(exhausted.validate().is_err());
+        exhausted.expected_binding = DecimalU64::new(0);
+        assert!(exhausted.validate().is_err());
+        let activated = HarnessActivationReceipt {
+            request_id: "ho_activation".into(),
+            binding: HarnessBinding {
+                agent_ref: agent_ref.clone(),
+                revision: activation.revision.clone(),
+                digest: definition.digest().unwrap(),
+                binding_revision: DecimalU64::new(2),
+            },
+        };
+        activated.validate_for(&activation).unwrap();
+        let mut stale = activation.clone();
+        stale.expected_binding = DecimalU64::new(2);
+        assert!(activated.validate_for(&stale).is_err());
+        let activation_key = OperationKey::new("activate:one").unwrap();
+        let activation_lookup = Request::new(
+            RequestId::new("activation-lookup").unwrap(),
+            Call::OperationsGet(crate::GetOperationRequest {
+                operation_key: activation_key.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        let recovered = Response::success(
+            activation_lookup.id.clone(),
+            ResultValue::OperationsGet(OperationLookup {
+                operation_key: activation_key,
+                operation: Some(OperationView::HarnessesActivate(activated)),
+            }),
+        );
+        decode_response(&serde_json::to_vec(&recovered).unwrap())
+            .unwrap()
+            .validate_for(&activation_lookup)
+            .unwrap();
+
         #[cfg(feature = "schema")]
         {
             let schema = Method::HarnessesBinding.params_schema();

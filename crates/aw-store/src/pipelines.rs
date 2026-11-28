@@ -2157,6 +2157,30 @@ mod tests {
         store
             .pipeline_settle_agent(&actor, &run.id, &attempt.id, "unbound answer", &receipt)
             .unwrap();
+        // The untargeted run retains its captured target between Agent steps,
+        // after the first attempt has settled and before the next one starts.
+        let target = crate::agent_owner::canonical_ref(
+            &store.connection().unwrap(),
+            crate::agent_owner::AgentKey::new(&unbound_session.id, &unbound_branch.id),
+        )
+        .unwrap();
+        let activation = aw_control::ActivateHarnessRequest {
+            agent_ref: aw_control::AgentRef::new(target).unwrap(),
+            revision: second.revision.clone(),
+            expected_binding: 1.into(),
+            boundary: aw_control::HarnessActivationBoundary::NextTurn,
+        };
+        assert!(matches!(
+            store.host_harness_activate_prepare(
+                &actor,
+                &reference,
+                "between-pipeline-steps",
+                &activation
+            ),
+            Err(Error::Conflict(
+                "harness activation requires original workflow and retry custody to settle"
+            ))
+        ));
         assert_eq!(
             constraint_from_run_in(&store.connection().unwrap(), &unbound_run).unwrap(),
             HarnessConstraint::Unbound

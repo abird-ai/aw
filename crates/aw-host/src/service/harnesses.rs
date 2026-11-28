@@ -1,5 +1,5 @@
 //! Durable candidate metadata through the original Store and operation custody.
-//! Persistence does not resolve code, grant authority or activate an Agent.
+//! Metadata persistence and trusted native installation retain their original owners.
 
 use super::{CallContext, Service};
 use aw_agent_core::Result;
@@ -30,7 +30,8 @@ impl Harnesses<'_> {
     /// already installed on this Agent. This applies ordered instructions and
     /// original execution ceilings; it neither installs code nor changes grants.
     /// Initial adoption requires an idle Agent with no prior admitted Turn.
-    /// Restoring the same immutable binding is allowed; replacement is not.
+    /// Restoring the exact current binding is allowed at any binding revision;
+    /// replacement uses the keyed activation path.
     #[cfg(feature = "harness")]
     pub fn bind_native<T: Send + Sync + 'static>(
         &self,
@@ -40,24 +41,7 @@ impl Harnesses<'_> {
         prepared: &crate::harness::PreparedHarness<T>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_store::HarnessBinding> {
-        let execution = agent
-            .execution_binding()
-            .ok_or(aw_agent_core::Error::Conflict(
-                "native harness requires an Agent execution owner",
-            ))?;
-        if execution.canonical_ref() != agent_ref || agent.actor() != context.caller {
-            return Err(aw_agent_core::Error::Conflict(
-                "native harness target or caller differs from the Agent execution owner",
-            ));
-        }
-        let scope = agent.journal_scope()?.ok_or(aw_agent_core::Error::Denied(
-            "native harness requires its original journal",
-        ))?;
-        if scope.session_id != execution.session_id() || scope.branch_id != execution.branch_id() {
-            return Err(aw_agent_core::Error::Conflict(
-                "native harness journal differs from the Agent execution owner",
-            ));
-        }
+        require_native_agent(context, agent_ref, agent)?;
         let candidate = self.get(context, revision)?;
         if candidate.digest != prepared.digest() || &candidate.definition != prepared.definition() {
             return Err(aw_agent_core::Error::Conflict(
@@ -69,13 +53,25 @@ impl Harnesses<'_> {
                 "frozen native adoption does not support harness settings".into(),
             ));
         }
+        let current = self.binding(context, agent_ref)?;
+        let binding_revision = match current {
+            Some(current) if current.revision == revision && current.digest == candidate.digest => {
+                current.binding_revision
+            }
+            Some(_) => {
+                return Err(aw_agent_core::Error::Conflict(
+                    "restoration requires the exact current harness binding",
+                ))
+            }
+            None => 1,
+        };
         let pin = aw_agent_core::HarnessExecutionPin {
             revision: candidate.revision.as_str().to_owned(),
             digest: candidate.digest.clone(),
-            binding_revision: 1,
+            binding_revision,
         };
         let installation = agent.prepare_frozen_harness(
-            pin,
+            pin.clone(),
             candidate.definition.instructions.join("\n\n"),
             candidate.definition.limits.try_into().map_err(
                 |error: aw_control::ValidationError| {
@@ -91,8 +87,96 @@ impl Harnesses<'_> {
             revision,
             &candidate.digest,
         )?;
+        // Exact restoration is read-only. A concurrent A→B→A activation must
+        // not install the older preparation under a newer binding generation.
+        if binding.revision != pin.revision
+            || binding.digest != pin.digest
+            || binding.binding_revision != pin.binding_revision
+        {
+            return Err(aw_agent_core::Error::Conflict(
+                "harness binding changed during native restoration",
+            ));
+        }
         installation.install();
         Ok(binding)
+    }
+
+    /// Commit a compatible next-Turn selection and replace this idle native
+    /// Agent's instructions/limits while retaining its original implementations.
+    /// Historical or concurrent key replay returns the original receipt only.
+    #[cfg(feature = "harness")]
+    pub fn activate_native<T: Send + Sync + 'static>(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        request: &aw_control::ActivateHarnessRequest,
+        prepared: &crate::harness::PreparedHarness<T>,
+        agent: &mut aw_agent_core::Agent,
+    ) -> Result<aw_control::HarnessActivationReceipt> {
+        let activation = match self.store.host_harness_activate_prepare(
+            context.caller,
+            context.current_agent_ref,
+            operation_key,
+            request,
+        )? {
+            aw_store::HarnessActivationStart::Replay(receipt) => return Ok(receipt),
+            aw_store::HarnessActivationStart::Prepared(activation) => activation,
+        };
+        require_native_agent(context, request.agent_ref.as_str(), agent)?;
+        let expected = activation.expected_pin();
+        let candidate = self.get(context, request.revision.as_str())?;
+        if candidate.digest != prepared.digest()
+            || &candidate.definition != prepared.definition()
+            || candidate.digest != activation.next_pin().digest
+        {
+            return Err(aw_agent_core::Error::Conflict(
+                "native preparation differs from the activation candidate",
+            ));
+        }
+        let previous = self.get(context, &expected.revision)?;
+        if previous.digest != expected.digest {
+            return Err(aw_agent_core::Error::Conflict(
+                "current native candidate identity changed",
+            ));
+        }
+        let before = &previous.definition;
+        let after = &candidate.definition;
+        if !before.settings.is_empty() || !after.settings.is_empty() {
+            return Err(aw_agent_core::Error::Config(
+                "frozen native activation does not support harness settings".into(),
+            ));
+        }
+        if before.context != after.context
+            || before.strategy != after.strategy
+            || before.route != after.route
+            || before.toolset != after.toolset
+            || before.components != after.components
+        {
+            return Err(aw_agent_core::Error::Conflict(
+                "frozen native activation requires the original exact component graph",
+            ));
+        }
+        let installation = agent.prepare_frozen_harness_replacement(
+            expected,
+            activation.next_pin().clone(),
+            after.instructions.join("\n\n"),
+            after
+                .limits
+                .try_into()
+                .map_err(|error: aw_control::ValidationError| {
+                    aw_agent_core::Error::Config(error.to_string())
+                })?,
+        )?;
+        match activation.commit()? {
+            aw_store::HarnessActivationCommit::Applied(receipt) => {
+                installation.install();
+                Ok(receipt)
+            }
+            aw_store::HarnessActivationCommit::Replayed(receipt) => {
+                drop(installation);
+                Ok(receipt)
+            }
+        }
     }
 
     pub fn binding(
@@ -157,4 +241,31 @@ impl Harnesses<'_> {
         self.store
             .host_harness_diff(context.caller, context.current_agent_ref, before, after)
     }
+}
+
+#[cfg(feature = "harness")]
+fn require_native_agent(
+    context: &CallContext<'_>,
+    agent_ref: &str,
+    agent: &aw_agent_core::Agent,
+) -> Result<()> {
+    let execution = agent
+        .execution_binding()
+        .ok_or(aw_agent_core::Error::Conflict(
+            "native harness requires an Agent execution owner",
+        ))?;
+    if execution.canonical_ref() != agent_ref || agent.actor() != context.caller {
+        return Err(aw_agent_core::Error::Conflict(
+            "native harness target or caller differs from the Agent execution owner",
+        ));
+    }
+    let scope = agent.journal_scope()?.ok_or(aw_agent_core::Error::Denied(
+        "native harness requires its original journal",
+    ))?;
+    if scope.session_id != execution.session_id() || scope.branch_id != execution.branch_id() {
+        return Err(aw_agent_core::Error::Conflict(
+            "native harness journal differs from the Agent execution owner",
+        ));
+    }
+    Ok(())
 }

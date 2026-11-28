@@ -179,7 +179,9 @@ pub use event_subscription::{
 };
 pub use extension_secret::{SecretSettingScope, SecretSettingState, SecretSettingView};
 use fs2::FileExt;
-pub use harness_binding::HarnessBinding;
+pub use harness_binding::{
+    HarnessActivationCommit, HarnessActivationStart, HarnessBinding, PreparedHarnessActivation,
+};
 pub use history_owner::{AgentHistoryForkAccess, TurnFactProvenance};
 pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,

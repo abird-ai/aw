@@ -678,11 +678,11 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   The unchanged TurnStart keeps legacy/JSONL framing; unsupported journals refuse
   the new exact-admission port.
 - Initial selection requires idle original owners and no prior Agent Turn.
-  Same-binding restoration is idempotent; live replacement is refused. Native,
-  SDK and MCP binding reads expose exact selection or explicit absence without
-  claiming readiness.
-- Live activation, other controller constraints, typed component replacement
-  and atomic root publication remain foundation work.
+  Exact current-binding restoration is idempotent; compatible keyed replacement
+  is recorded under HP-3 below. Native, SDK and MCP binding reads expose exact
+  selection or explicit absence without claiming readiness.
+- Shared live activation, broader controller integration, typed component
+  replacement and atomic root publication remain foundation work.
 
 ### Implemented pipeline and retry constraints
 
@@ -705,7 +705,8 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   binding instance, so dropping an old guard cannot clear a later binding.
   Active original-run validation retains its admitted selection while candidate
   access and revocation stay current. No runtime, controller or effect owner is
-  replaced. Routing/planner source integration is recorded below; live activation remains pending.
+  replaced. Routing/planner source integration is recorded below; compatible
+  native activation is recorded under HP-3.
 
 ### Implemented routing and paid-decision source authority
 
@@ -732,7 +733,7 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   initial fixed composition. Child routing preserves an account already used
   by its parent instead of replacing its registration.
 - Scoped route guards reuse the existing operation-binding primitive, including
-  cancellation-safe capture before the blocking admission worker. Live
+  cancellation-safe capture before the blocking admission worker. Shared live
   activation and atomic component publication remain open.
 
 ### Entry and exit
@@ -921,6 +922,28 @@ tables or reserve migration numbers.
   or compatibility; do not generate a parallel checklist of every field.
 
 ## HP-3 — Live runtime and integrated foundation
+
+### Implemented native activation over the installed composition
+
+- Canonical activation request/receipt uses an explicit next-Turn boundary and
+  positive expected binding; original operation lookup recovers the receipt.
+- Keyed Store preparation and commit reuse the original binding, audit and
+  operation locator. Current authority, lifecycle, writer and expected binding
+  are checked at commit; no new activation table or revision clock.
+- An exclusive native guard stages instructions/limits, then installs only a
+  newly committed result. Historical and concurrent replay never reinstall.
+- Exact component roots and dependency graph must match. The actual original
+  provider selection and native custody remain retained; generic preparation
+  does not install arbitrary code into an Agent.
+- Actual outstanding execution/workflow/retry custody blocks replacement.
+  Pending unclaimed Inputs select at admission; settled historical delegation
+  metadata is not a permanent blocker.
+- Rollback is a normal new keyed activation. Reopen restores the exact current
+  binding generation; missing preparation refuses effects. Original Turn
+  associations remain immutable.
+- Shared Control/MCP can inspect activation receipts through operations.get.
+  Executable activation still needs a real live-owner installer capability;
+  overlapping old native closures and component registry replacement remain open.
 
 ### Entry and exit
 
