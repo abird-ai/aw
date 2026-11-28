@@ -631,9 +631,31 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
 - The only added dependency is the existing portable kernel behind control's
   `wire` feature, to reuse `Budget::valid`. Default control remains dependency
   free; default host and the new harness feature remain Store-free.
-- This normalized composition slice is committed as signed `d08cdb3`. Durable
-  metadata follows below; binding CAS, atomic root publication and live activation
-  remain open. Full HP-1 and HP-2 exit conditions remain unchecked.
+- This normalized composition slice is committed as signed `d08cdb3`. Subsequent
+  slices below add durable metadata, binding CAS and atomic root publication.
+  Full HP-1 and HP-2 exit conditions remain unchecked.
+
+### Implemented preparation from coherent native snapshots
+
+- `FrozenComponents::from_snapshot` validates the existing complete graph, then
+  supplies one `SnapshotResolver` over an owned `ExtensionRegistrySnapshot`.
+  Typed Event, EventHandler and View methods check declared references, exact
+  original registration membership, owner/ID and schema contract. Every declared
+  binding in those three roles must be resolved; caught resolution failures also
+  reject construction.
+- Stable implementation revisions and dependency declarations remain explicit
+  trusted-host assertions. Root/leaf publication counters are not portable code
+  identities, and the callback's arbitrary concrete `T` is not introspected.
+  Other families retain the original `FrozenComponents::new` attestation boundary.
+- The existing `Frozen<T>` retains the snapshot beside the concrete bundle;
+  `PreparedHarness<T>` and original Agent installation inherit that same custody.
+  No new registry, runtime owner, serialization or per-invocation lookup is added.
+  Later publication cannot retarget a preparation, and retained snapshots keep
+  the original conservative View withdrawal fence.
+- The public composition scenario exercises actual typed native values; the
+  existing journaled Agent scenario carries snapshot custody through adoption,
+  activation, rollback and exact restoration. This does not make optional Views
+  part of the fixed Agent loop or implement executable component replacement.
 
 ### Implemented durable private candidates
 
@@ -681,8 +703,9 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   Exact current-binding restoration is idempotent; compatible keyed replacement
   is recorded under HP-3 below. Native, SDK and MCP binding reads expose exact
   selection or explicit absence without claiming readiness.
-- Shared live activation, broader controller integration, typed component
-  replacement and atomic root publication remain foundation work.
+- Shared compatible activation and atomic root publication are recorded under
+  HP-3. Broader controller integration and typed component replacement remain
+  foundation work.
 
 ### Implemented pipeline and retry constraints
 
@@ -733,8 +756,9 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   initial fixed composition. Child routing preserves an account already used
   by its parent instead of replacing its registration.
 - Scoped route guards reuse the existing operation-binding primitive, including
-  cancellation-safe capture before the blocking admission worker. Shared live
-  activation and atomic component publication remain open.
+  cancellation-safe capture before the blocking admission worker. Shared driver
+  activation and atomic native publication are recorded under HP-3; executable
+  component replacement remains open.
 
 ### Entry and exit
 

@@ -1,11 +1,13 @@
 #![cfg(feature = "harness")]
 
-use aw_agent_core::{View, ViewFailure, ViewHandle, ViewRegistry};
+use aw_agent_core::{
+    EventKey, ExtensionRegistry, View, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,
+};
 use aw_control::{
     ComponentBinding, ComponentRef, ComponentRole, DecimalU64, HarnessDefinition, HarnessField,
     HarnessLimits, HarnessSetting,
 };
-use aw_host::harness::{FrozenComponents, HarnessReadiness};
+use aw_host::harness::{FrozenComponents, HarnessReadiness, SnapshotResolver};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -107,6 +109,22 @@ struct NativeComponents {
     strategy: NativeStrategy,
     // Retain the actual owner handle as well as the resolved implementation.
     _view: ViewHandle<ProjectSummary>,
+}
+
+struct NativeIndexer {
+    calls: Arc<AtomicUsize>,
+}
+impl NativeIndexer {
+    fn index(&self, decision: &str) -> String {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        format!("Accepted: {decision}")
+    }
+}
+
+struct SnapshotComponents {
+    event: EventKey<String>,
+    indexer: Arc<NativeIndexer>,
+    view: Arc<ProjectSummary>,
 }
 
 #[test]
@@ -267,4 +285,203 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         assert!(registry.remove(&view, Some(registration_revision)).is_err());
     }
     registry.remove(&view, Some(registration_revision)).unwrap();
+
+    // One owned registry snapshot supplies exact typed definitions. Portable
+    // implementation revisions remain explicit host attestations, never epochs.
+    let root = ExtensionRegistry::new();
+    let view_calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = Arc::new(AtomicUsize::new(0));
+    let (event, handler, snapshot_view) = root
+        .register("example.native", Some(0), |registration| {
+            let event = registration.event_type::<String>("accepted", 1)?;
+            let subject = aw_tools::event_subject::EventSubject::from_resource_ref(
+                "/d:fixture/i:host/p:example/a:assistant",
+                event.event(),
+            )
+            .unwrap();
+            let handler = registration.event_handler(
+                "indexer",
+                subject.as_str(),
+                1,
+                NativeIndexer {
+                    calls: handler_calls.clone(),
+                },
+            )?;
+            let view = registration.wire_view(
+                "project-summary",
+                1,
+                ProjectSummary {
+                    calls: view_calls.clone(),
+                },
+            )?;
+            Ok((event, handler, view))
+        })
+        .unwrap();
+    let snapshot = root.snapshot().unwrap();
+    let event_ref = component(ComponentRole::Event, "accepted", "event-v1");
+    let handler_ref = component(ComponentRole::EventHandler, "indexer", "indexer-v1");
+    let view_ref = component(ComponentRole::View, "project-summary", "projection-v1");
+    let mut graph = definition();
+    graph.components.extend([
+        ComponentBinding {
+            component: event_ref.clone(),
+            dependencies: vec![],
+        },
+        ComponentBinding {
+            component: handler_ref.clone(),
+            dependencies: vec![event_ref.clone()],
+        },
+    ]);
+    let resolve = |resolver: &mut SnapshotResolver<'_>| {
+        Ok(SnapshotComponents {
+            event: resolver.event_type(&event_ref, &event)?,
+            indexer: resolver.event_handler(&handler_ref, &handler)?,
+            view: resolver.view(&view_ref, &snapshot_view)?,
+        })
+    };
+    let installed =
+        FrozenComponents::from_snapshot(graph.components.clone(), snapshot.clone(), resolve)
+            .unwrap();
+
+    // A successful callback must cover every declared registry-backed role.
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            resolver.event_type(&event_ref, &event)?;
+            resolver.view(&view_ref, &snapshot_view)?;
+            Ok(())
+        },
+    )
+    .is_err());
+
+    // Catching a rejected exact lookup cannot make the construction succeed,
+    // even if the callback subsequently resolves every declared component.
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            let _ = resolver.view(&view_ref, &foreign);
+            resolve(resolver)
+        },
+    )
+    .is_err());
+    let mut changed_revision = view_ref.clone();
+    changed_revision.revision = "projection-v2".into();
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| resolver.view(&changed_revision, &snapshot_view),
+    )
+    .is_err());
+
+    // Matching a qualified View string is insufficient: owner/local ID and
+    // schema must match separately, including dotted extension namespaces.
+    let mut wrong_schema = view_ref.clone();
+    wrong_schema.contract_version = 2;
+    let mut wrong_owner = view_ref.clone();
+    wrong_owner.owner = "different".into();
+    let mut wrong_role = view_ref.clone();
+    wrong_role.role = ComponentRole::Event;
+    let mut wrong_split = view_ref.clone();
+    wrong_split.owner = "example".into();
+    wrong_split.id = "native.project-summary".into();
+    for mismatch in [wrong_schema, wrong_owner, wrong_role, wrong_split] {
+        assert!(FrozenComponents::from_snapshot(
+            vec![ComponentBinding {
+                component: mismatch.clone(),
+                dependencies: vec![],
+            }],
+            snapshot.clone(),
+            |resolver| resolver.view(&mismatch, &snapshot_view),
+        )
+        .is_err());
+    }
+
+    let mut views = root.views();
+    let future = views
+        .register(
+            "example.native",
+            "future",
+            1,
+            ProjectSummary {
+                calls: view_calls.clone(),
+            },
+            Some(1),
+        )
+        .unwrap();
+    let future_ref = component(ComponentRole::View, "future", "future-v1");
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: future_ref.clone(),
+            dependencies: vec![],
+        }],
+        snapshot.clone(),
+        |resolver| resolver.view(&future_ref, &future),
+    )
+    .is_err());
+    assert_eq!(snapshot.revision(), 1);
+    assert_eq!(root.revision().unwrap(), 2);
+
+    let prepared = installed.prepare(graph.clone()).unwrap().prepared.unwrap();
+    let mut hidden_dependency = graph;
+    hidden_dependency
+        .components
+        .iter_mut()
+        .find(|binding| binding.component == handler_ref)
+        .unwrap()
+        .dependencies
+        .clear();
+    assert!(installed.prepare(hidden_dependency).is_err());
+    assert_eq!(view_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
+
+    // Native use is explicit, after preparation, through the original typed
+    // interfaces. The View consumes an already-authorized host projection.
+    let native = prepared.components();
+    let decision = root
+        .event_types()
+        .reader()
+        .unwrap()
+        .decode(
+            &native.event,
+            Some(&native.event.schema()),
+            Some(&"retain the decision".into()),
+        )
+        .unwrap();
+    let projection = native.indexer.index(&decision);
+    assert_eq!(
+        native.view.read(&projection, true).unwrap(),
+        "Accepted: retain the decision"
+    );
+    assert_eq!(
+        views.reader().unwrap().read_wire(
+            "example.native.project-summary",
+            &projection,
+            true.into(),
+            128,
+        ),
+        ViewOutcome::Ok {
+            value: projection.clone().into(),
+        }
+    );
+    assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(view_calls.load(Ordering::Relaxed), 2);
+
+    // Frozen and prepared bundles retain the same snapshot's lifetime fence.
+    // Releasing the publishing root cannot retire an implementation in use.
+    drop(root);
+    drop(snapshot);
+    assert!(views.remove(&snapshot_view, Some(2)).is_err());
+    drop(installed);
+    assert!(views.remove(&snapshot_view, Some(2)).is_err());
+    let live = prepared.components().view.clone();
+    let weak = Arc::downgrade(&live);
+    assert_eq!(live.read(&projection, true).unwrap(), projection);
+    drop(prepared);
+    assert!(views.remove(&snapshot_view, Some(2)).is_err());
+    drop(live);
+    assert!(views.remove(&snapshot_view, Some(2)).is_err());
+    drop(weak);
+    assert_eq!(views.remove(&snapshot_view, Some(2)).unwrap(), 3);
 }

@@ -142,14 +142,20 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Expose the canonical keyed request/receipt through configured Control, attached Rust and MCP.
 - [x] Qualify real driver execution, active-work refusal, replay/response loss, shutdown and affected feature cuts; results below.
 
-## Uncommitted
-
-### Atomic native extension publication
+### `10f7c98` — atomic native extension publication
 
 - [x] Compose EventType, EventHandler and View definitions under one typed publication root using the existing staging/CAS owner.
 - [x] Preserve existing leaf APIs, independent leaf revisions and exact registration identity across unrelated publication.
 - [x] Provide extension-scoped typed registration and one coherent owned snapshot, with conservative original View retirement guards.
 - [x] Qualify actual typed Event delivery/handler/View execution, failed and competing publication, aborted handles and affected dependency cuts; results below.
+
+## Uncommitted
+
+### Snapshot-backed native preparation
+
+- [x] Connect coherent typed registry resolution to the existing frozen native harness bundle.
+- [x] Check declared registered component identities and retain original snapshot/native custody without assigning portable meaning to publication counters.
+- [x] Qualify the public native composition and original Agent adoption/activation paths with affected dependency cuts; results below.
 
 ### Plan and coordination
 
@@ -1602,7 +1608,7 @@ or in-Turn activation executable.
 ### Atomic native extension publication checkpoint — 2026-11-29
 
 Baseline: signed `3bbf77029fe6c257769e71ac54270caff8171e7e`.
-This slice is uncommitted; no push.
+Committed as signed `10f7c9828913659e83f70bb335111b30e8be832d`; no push.
 
 - Added `ExtensionRegistry`, namespace-scoped `ExtensionRegistration` and owned,
   cheaply cloneable `ExtensionRegistrySnapshot`. One actual typed snapshot holds
@@ -1662,3 +1668,53 @@ SourceDriver/SandboxDriver/VaultProvider retain their original maintenance owner
 Next foundation work connects exact harness resolution to coherent native
 snapshots and adds remaining typed component families with their original
 activation/retirement boundaries. HP-1–3 exits remain open.
+
+### Snapshot-backed native preparation checkpoint — 2026-11-29
+
+Baseline: signed `10f7c9828913659e83f70bb335111b30e8be832d`.
+This slice is uncommitted; no push.
+
+- Added `FrozenComponents::from_snapshot` and `SnapshotResolver` in the existing
+  optional host harness module. The shared graph normalizer runs before the
+  callback; three concrete typed methods resolve Event, EventHandler and View
+  registrations from one owned snapshot.
+- Exact declared references, private registration membership, role, owner/local
+  ID and schema contract must agree. Every declared binding in these three roles
+  must resolve. Caught lookup errors still reject construction; a registration
+  published later cannot resolve through an earlier snapshot. View namespace comparison
+  preserves the original owner/local-ID split.
+- `Frozen<T>` retains the coherent snapshot beside the application's concrete
+  bundle. Existing `PreparedHarness<T>` and original Agent installation share
+  that custody, without serialization, another registry or per-call resolution.
+  Stable implementation revisions, dependency declarations and arbitrary `T`
+  fields remain trusted-host assertions; publication counters are not code IDs.
+- Extended two existing scenarios. Public composition preserves its canonical
+  digest fixture, checks the new resolver's failure boundaries, invokes actual
+  typed Event/handler/native+wire View paths and preserves original Arc/Weak
+  retirement. The journaled Agent scenario independently proves snapshot-only
+  definition custody through real Turns, activation, rollback, reopen and exact
+  restoration; optional Views are not claimed as new fixed-loop behavior.
+
+Validation passed:
+
+```sh
+cargo test -p aw-host --features harness --test harness --locked --offline
+cargo test -p aw-host --features harness,service --test harness_admission --locked --offline
+cargo check -p aw-host --no-default-features --features harness --locked --offline
+cargo check -p aw-cli --locked --offline
+cargo clippy -p aw-host --features harness,service --lib --locked --offline --no-deps -- -D warnings
+```
+
+Results: both existing integration scenarios passed; no failed runtime test.
+The Store-free harness cut, full CLI check and strict host library Clippy passed
+without warnings. Four changed Rust roots pass formatting; owned whitespace,
+15 JSON examples, 41 relative links and document fences/newlines pass. No new
+fixture, dependency, lockfile, schema, wire operation or runtime owner. Installed
+Rust/Cargo 1.95.0 is qualified; pinned 1.98.1 remains unqualified here.
+
+Eight owned paths contain this implementation, two integrated test extensions
+and four plan updates. Independent production review found no outstanding
+must-fix. Further work adds the remaining typed component contracts and their
+stable implementation identity, activation and retirement integration; automatic
+resolution of arbitrary portable references and executable component replacement
+remain open. HP-1–3 exit conditions are unchanged.

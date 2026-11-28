@@ -5,7 +5,11 @@
 //! Invocation still uses each handle's original owner and current authorization.
 //! No registration, Store mutation, process startup or model call occurs here.
 
-use aw_agent_core::{Error, Result};
+use aw_agent_core::{
+    Error, EventHandlerKey, EventKey, EventPayload, ExtensionRegistrySnapshot, Result, View,
+    ViewHandle,
+};
+use aw_control::ComponentRole;
 pub use aw_control::{
     normalize_component_bindings, ComponentBinding, ComponentRef, HarnessDefinition,
     NormalizedHarness,
@@ -15,6 +19,9 @@ use std::sync::Arc;
 struct Frozen<T> {
     bindings: Vec<ComponentBinding>,
     components: T,
+    // Retain coherent definition custody, including the original View retirement
+    // fence. Native invocation still uses the concrete bundle and its owners.
+    _snapshot: Option<ExtensionRegistrySnapshot>,
 }
 
 /// An immutable descriptor set and its trusted concrete native handle bundle.
@@ -46,6 +53,53 @@ impl<T> FrozenComponents<T> {
             inner: Arc::new(Frozen {
                 bindings,
                 components,
+                _snapshot: None,
+            }),
+        })
+    }
+
+    /// Resolve a native bundle against one owned coherent definition snapshot.
+    ///
+    /// The graph is validated before the trusted host callback runs. Every
+    /// declared Event, EventHandler and View must resolve through its exact typed
+    /// key with matching role, namespace, local ID and schema/contract version.
+    /// Errors abort construction even when the callback catches them. Other
+    /// roles retain the trusted host attestation contract of [`Self::new`].
+    ///
+    /// Stable implementation revision tokens and dependency declarations remain
+    /// host assertions: a registry generation cannot authenticate code identity.
+    /// Checked lookups do not inspect arbitrary fields of the returned `T`.
+    /// The callback constructs `T` without serde or Clone bounds and should only
+    /// perform effect-free resolution. The library invokes no component, grants
+    /// no authority, and does not install or replace an Agent's native components.
+    /// The resulting bundle retains this snapshot throughout preparation custody.
+    pub fn from_snapshot(
+        bindings: Vec<ComponentBinding>,
+        snapshot: ExtensionRegistrySnapshot,
+        resolve: impl FnOnce(&mut SnapshotResolver<'_>) -> Result<T>,
+    ) -> Result<Self> {
+        let bindings = normalize_component_bindings(bindings).map_err(invalid_definition)?;
+        let mut resolver = SnapshotResolver {
+            bindings: &bindings,
+            snapshot: &snapshot,
+            resolved: bindings
+                .iter()
+                .map(|binding| {
+                    !matches!(
+                        binding.component.role,
+                        ComponentRole::Event | ComponentRole::EventHandler | ComponentRole::View
+                    )
+                })
+                .collect(),
+            failed: false,
+        };
+        let components = resolve(&mut resolver)?;
+        resolver.finish()?;
+        Ok(Self {
+            inner: Arc::new(Frozen {
+                bindings,
+                components,
+                _snapshot: Some(snapshot),
             }),
         })
     }
@@ -98,6 +152,130 @@ impl<T> FrozenComponents<T> {
 
 fn invalid_definition(error: aw_control::ValidationError) -> Error {
     Error::Config(error.to_string())
+}
+
+/// Checked typed lookup during [`FrozenComponents::from_snapshot`] construction.
+///
+/// This transient facade owns no registry or execution authority. Each successful
+/// lookup covers one declared component; repeated lookup of the same exact
+/// component is allowed. Contract versions map to the original leaf's schema
+/// version. Implementation revision tokens remain explicitly host-attested.
+pub struct SnapshotResolver<'a> {
+    bindings: &'a [ComponentBinding],
+    snapshot: &'a ExtensionRegistrySnapshot,
+    resolved: Vec<bool>,
+    failed: bool,
+}
+
+impl SnapshotResolver<'_> {
+    fn declared(&self, reference: &ComponentRef, role: ComponentRole) -> Result<usize> {
+        if reference.role != role {
+            return Err(Error::Conflict(
+                "component role differs from typed snapshot lookup",
+            ));
+        }
+        self.bindings
+            .binary_search_by(|binding| binding.component.cmp(reference))
+            .map_err(|_| {
+                Error::Denied("snapshot lookup requires an exact declared component reference")
+            })
+    }
+
+    fn validate_contract(
+        reference: &ComponentRef,
+        owner: &str,
+        id: &str,
+        schema_version: u32,
+    ) -> Result<()> {
+        if reference.owner != owner
+            || reference.id != id
+            || reference.contract_version != schema_version
+        {
+            return Err(Error::Conflict(
+                "snapshot registration differs from declared component contract",
+            ));
+        }
+        Ok(())
+    }
+
+    fn record<T>(&mut self, result: Result<(usize, T)>) -> Result<T> {
+        match result {
+            Ok((index, value)) => {
+                self.resolved[index] = true;
+                Ok(value)
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.failed {
+            return Err(Error::Conflict(
+                "snapshot resolution contains a rejected component",
+            ));
+        }
+        if self.resolved.iter().any(|resolved| !resolved) {
+            return Err(Error::Conflict(
+                "snapshot resolution omitted a declared registered component",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn event_type<T: EventPayload>(
+        &mut self,
+        reference: &ComponentRef,
+        key: &EventKey<T>,
+    ) -> Result<EventKey<T>> {
+        let result = (|| {
+            let index = self.declared(reference, ComponentRole::Event)?;
+            let descriptor = self.snapshot.event_type(key)?;
+            Self::validate_contract(
+                reference,
+                &descriptor.extension,
+                &descriptor.id,
+                descriptor.schema_version,
+            )?;
+            Ok((index, key.clone()))
+        })();
+        self.record(result)
+    }
+
+    pub fn event_handler<H: Send + Sync + 'static>(
+        &mut self,
+        reference: &ComponentRef,
+        key: &EventHandlerKey<H>,
+    ) -> Result<Arc<H>> {
+        let result = (|| {
+            let index = self.declared(reference, ComponentRole::EventHandler)?;
+            let handler = self.snapshot.event_handler(key)?;
+            Self::validate_contract(reference, key.extension(), key.id(), key.schema_version())?;
+            Ok((index, handler))
+        })();
+        self.record(result)
+    }
+
+    pub fn view<V: View>(
+        &mut self,
+        reference: &ComponentRef,
+        handle: &ViewHandle<V>,
+    ) -> Result<Arc<V>> {
+        let result = (|| {
+            let index = self.declared(reference, ComponentRole::View)?;
+            let view = self.snapshot.view(handle)?;
+            let descriptor = handle.descriptor();
+            let (owner, id) = descriptor
+                .name
+                .rsplit_once('.')
+                .ok_or(Error::Storage("invalid published View registration name"))?;
+            Self::validate_contract(reference, owner, id, descriptor.schema_version)?;
+            Ok((index, view))
+        })();
+        self.record(result)
+    }
 }
 
 #[derive(Debug)]

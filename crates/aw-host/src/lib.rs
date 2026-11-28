@@ -33,7 +33,7 @@ pub mod harness;
 #[cfg(feature = "harness")]
 pub use harness::{
     FrozenComponents, HarnessReadiness, HarnessResolution, HarnessResolutionSummary,
-    PreparedHarness,
+    PreparedHarness, SnapshotResolver,
 };
 
 #[cfg(feature = "service")]

@@ -2,7 +2,8 @@
 
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
-    Agent, AgentOptions, CompletionMeta, Message, PrincipalId,
+    Agent, AgentOptions, CompletionMeta, ExtensionRegistry, Message, PrincipalId, View,
+    ViewFailure,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
@@ -61,6 +62,70 @@ impl Drop for NativeComponents {
     }
 }
 
+struct NativeContextView {
+    retired: Arc<AtomicUsize>,
+}
+impl View for NativeContextView {
+    type Resource = String;
+    type Query = ();
+    type Output = String;
+
+    fn read(&self, resource: &String, (): ()) -> Result<String, ViewFailure> {
+        Ok(resource.clone())
+    }
+}
+impl Drop for NativeContextView {
+    fn drop(&mut self) {
+        self.retired.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn context_view_reference() -> ComponentRef {
+    ComponentRef {
+        role: ComponentRole::View,
+        owner: "fixture.native".into(),
+        id: "context".into(),
+        revision: "native-v1".into(),
+        contract_version: 1,
+    }
+}
+
+fn frozen_components(
+    definition: &HarnessDefinition,
+    provider: Arc<RecordingProvider>,
+    retired: Arc<AtomicUsize>,
+    view_retired: Arc<AtomicUsize>,
+) -> FrozenComponents<NativeComponents> {
+    let registry = ExtensionRegistry::new();
+    let view = registry
+        .register("fixture.native", Some(0), |registration| {
+            registration.view(
+                "context",
+                1,
+                NativeContextView {
+                    retired: view_retired,
+                },
+            )
+        })
+        .unwrap();
+    let installed = FrozenComponents::from_snapshot(
+        definition.components.clone(),
+        registry.snapshot().unwrap(),
+        |resolver| {
+            // Resolve exact native membership, then release the returned Arc.
+            // Only the retained snapshot owns this optional View afterward.
+            drop(resolver.view(&context_view_reference(), &view)?);
+            Ok(NativeComponents {
+                _provider: provider,
+                retired,
+            })
+        },
+    )
+    .unwrap();
+    drop(registry);
+    installed
+}
+
 fn definition() -> HarnessDefinition {
     let refs = [
         ComponentRole::Context,
@@ -74,6 +139,22 @@ fn definition() -> HarnessDefinition {
         id: "original".into(),
         revision: "native-v1".into(),
         contract_version: 1,
+    });
+    let view = context_view_reference();
+    let mut components = refs
+        .iter()
+        .map(|component| ComponentBinding {
+            component: component.clone(),
+            dependencies: if component.role == ComponentRole::Context {
+                vec![view.clone()]
+            } else {
+                vec![]
+            },
+        })
+        .collect::<Vec<_>>();
+    components.push(ComponentBinding {
+        component: view,
+        dependencies: vec![],
     });
     HarnessDefinition {
         definition_schema: 1,
@@ -94,13 +175,7 @@ fn definition() -> HarnessDefinition {
             max_output_bytes: 128,
         },
         settings: BTreeMap::new(),
-        components: refs
-            .into_iter()
-            .map(|component| ComponentBinding {
-                component,
-                dependencies: vec![],
-            })
-            .collect(),
+        components,
     }
 }
 
@@ -161,15 +236,15 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let service = Service::from_store(store.clone());
     let provider = Arc::new(RecordingProvider::default());
     let retired = Arc::new(AtomicUsize::new(0));
+    let view_retired = Arc::new(AtomicUsize::new(0));
     let definition = definition();
-    let installed = FrozenComponents::new(
-        definition.components.clone(),
-        NativeComponents {
-            _provider: provider.clone(),
-            retired: retired.clone(),
-        },
-    )
-    .unwrap();
+    let installed = frozen_components(
+        &definition,
+        provider.clone(),
+        retired.clone(),
+        view_retired.clone(),
+    );
+    assert_eq!(view_retired.load(Ordering::Relaxed), 0);
     let prepared = installed
         .prepare(definition.clone())
         .unwrap()
@@ -246,15 +321,14 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     // A preparation can come from another attested bundle. Replacement must
     // preserve the original Agent's actual provider and component custody.
     let replacement_retired = Arc::new(AtomicUsize::new(0));
+    let replacement_view_retired = Arc::new(AtomicUsize::new(0));
     let replacement_provider = Arc::new(RecordingProvider::default());
-    let replacement_installed = FrozenComponents::new(
-        replacement.components.clone(),
-        NativeComponents {
-            _provider: replacement_provider.clone(),
-            retired: replacement_retired.clone(),
-        },
-    )
-    .unwrap();
+    let replacement_installed = frozen_components(
+        &replacement,
+        replacement_provider.clone(),
+        replacement_retired.clone(),
+        replacement_view_retired.clone(),
+    );
     let replacement_prepared = replacement_installed
         .prepare(replacement.clone())
         .unwrap()
@@ -392,6 +466,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .content
         .contains("Different instructions."));
     assert!(replacement_provider.prompts.lock().unwrap().is_empty());
+    assert_eq!(view_retired.load(Ordering::Relaxed), 0);
+    assert_eq!(replacement_view_retired.load(Ordering::Relaxed), 0);
     assert_eq!(
         service
             .harnesses()
@@ -447,11 +523,14 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     drop(replacement_prepared);
     drop(replacement_installed);
     assert_eq!(replacement_retired.load(Ordering::Relaxed), 1);
+    assert_eq!(replacement_view_retired.load(Ordering::Relaxed), 1);
     drop(prepared);
     drop(installed);
     assert_eq!(retired.load(Ordering::Relaxed), 0);
+    assert_eq!(view_retired.load(Ordering::Relaxed), 0);
     drop(agent);
     assert_eq!(retired.load(Ordering::Relaxed), 1);
+    assert_eq!(view_retired.load(Ordering::Relaxed), 1);
     drop(service);
     drop(store);
 
@@ -483,14 +562,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         Some(binding.clone())
     );
 
-    let installed = FrozenComponents::new(
-        definition.components.clone(),
-        NativeComponents {
-            _provider: provider.clone(),
-            retired: retired.clone(),
-        },
-    )
-    .unwrap();
+    let installed = frozen_components(
+        &definition,
+        provider.clone(),
+        retired.clone(),
+        view_retired.clone(),
+    );
     let prepared = installed.prepare(definition).unwrap().prepared.unwrap();
     let restored = service
         .harnesses()
@@ -529,4 +606,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .unwrap();
     assert!(missing.frozen_provider_selection().is_err());
     assert!(restored_selection.revalidate().is_err());
+    drop(prepared);
+    drop(installed);
+    assert_eq!(view_retired.load(Ordering::Relaxed), 1);
+    drop(missing);
+    assert_eq!(retired.load(Ordering::Relaxed), 2);
+    assert_eq!(view_retired.load(Ordering::Relaxed), 2);
 }

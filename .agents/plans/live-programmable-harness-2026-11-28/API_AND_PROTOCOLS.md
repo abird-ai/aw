@@ -1228,8 +1228,9 @@ Available through `aw_control::wire::harness` (also re-exported by
 `aw_control` and `aw_client::contracts`) and the opt-in `aw-host/harness`
 feature. This provides local metadata preparation and native custody. The four
 durable candidate methods below now expose server-issued revision refs through
-Control, the attached SDK and MCP. Initial frozen native adoption and binding reads are implemented below. Live
-activation remains unimplemented and is not advertised.
+Control, the attached SDK and MCP. Initial native adoption, binding reads and
+compatible activation through the original adopted Agent driver are implemented
+below. Replacing executable component families remains separate foundation work.
 
 | Public value | Meaning |
 |---|---|
@@ -1302,6 +1303,65 @@ calls implementations, discovers extensions, probes providers, starts processes,
 mutates Store or changes grants. Retaining the bundle may conservatively retain
 unused installed handles; retirement and invocation authorization stay with
 their original owners.
+
+### Implemented preparation from coherent native snapshots
+
+`FrozenComponents::from_snapshot(bindings, snapshot, resolve)` adds checked
+native construction over one owned `ExtensionRegistrySnapshot`. The existing
+graph validator runs before the trusted resolver callback. `SnapshotResolver`
+borrows that graph and snapshot for the callback; it creates no registry or
+execution owner. The callback remains trusted Rust and should perform only
+resolution and native bundle construction.
+
+| Typed resolver method | Result | Required registered role |
+|---|---|---|
+| `event_type(&component, &key)` | `EventKey<T>` | `Event` |
+| `event_handler(&component, &key)` | `Arc<H>` | `EventHandler` |
+| `view(&component, &handle)` | `Arc<V>` | `View` |
+
+Each method checks the exact declared `ComponentRef`, role, owner namespace,
+local ID and contract version against its original typed registration. For these
+three leaves, `contract_version` is the registered `schema_version`. Private
+registration identity is validated through the supplied snapshot, so a foreign,
+aborted or later registration cannot satisfy an older snapshot by matching
+public metadata. View owner/ID comparison preserves the original namespace
+split; dots in an owner cannot be reinterpreted as part of the local ID.
+
+All declared Event, EventHandler and View bindings must be resolved before
+construction succeeds. Repeated successful resolution is allowed. Any rejected
+lookup poisons construction even if the callback catches its error. Other roles
+keep the existing trusted native attestation contract; their implementations
+remain with their original owners.
+
+```rust
+// Exact metadata and typed keys come from the trusted native installation.
+let installed = aw_host::FrozenComponents::from_snapshot(
+    bindings,
+    registry.snapshot()?,
+    |resolve| {
+        Ok((
+            resolve.event_type(&event_ref, &event_key)?,
+            resolve.event_handler(&handler_ref, &handler_key)?,
+            resolve.view(&view_ref, &view_handle)?,
+        ))
+    },
+)?;
+let result = installed.prepare(definition)?;
+```
+
+The same `Frozen<T>` retains both the resolved concrete bundle and the owned
+snapshot. Existing `PreparedHarness<T>` and original Agent native adoption share
+that custody; later publication never changes it. Retention includes unused
+snapshot definitions and participates in the original conservative View removal
+fence. Native invocation still uses `&T` and its original typed handles, without
+per-call resolution or wire conversion.
+
+The trusted host still attests stable implementation revision tokens and complete
+dependency declarations. The resolver does not inspect arbitrary fields of `T`
+or establish those assertions from public metadata. Neither root generations
+nor leaf registration revisions become portable implementation identities.
+Snapshot retention supplies no grants or runtime readiness; it does not install
+code over MCP or replace an Agent's actual component implementations.
 
 ### Implemented durable candidate metadata
 
