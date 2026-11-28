@@ -17,8 +17,9 @@
 use crate::{Error, Result};
 use aw_control::{
     AgentRef, AgentView, Call, CancelReceipt, CancelTurnRequest, DescribeRequest, GetAgentRequest,
-    InputSubmission, OperationKey, Outcome, Request, RequestId, Response, ResultValue,
-    SendTextRequest, SystemDescription, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    GetOperationRequest, InputSubmission, OperationKey, OperationLookup, Outcome, Request,
+    RequestId, Response, ResultValue, SendTextRequest, SystemDescription, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -168,6 +169,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
+    /// Observe original send/cancel custody without submitting or replaying it.
+    ///
+    /// A missing locator is a snapshot at this owner, not proof that a lost
+    /// request had no effects. No automatic retry follows either lookup result.
+    pub async fn operation(&mut self, operation_key: &OperationKey) -> Result<OperationLookup> {
+        match self
+            .call(
+                Call::OperationsGet(GetOperationRequest {
+                    operation_key: operation_key.clone(),
+                }),
+                None,
+            )
+            .await?
+        {
+            ResultValue::OperationsGet(operation) => Ok(operation),
+            _ => self.unexpected_result(),
+        }
+    }
+
     async fn call(
         &mut self,
         call: Call,
@@ -180,7 +200,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
         if operation_key.as_ref().is_some_and(|key| {
             key.as_str().len() > self.description.limits.operation_key_bytes as usize
-        }) || matches!(&call, Call::AgentsSend(request)
+        }) || matches!(&call, Call::OperationsGet(request)
+            if request.operation_key.as_str().len() > self.description.limits.operation_key_bytes as usize)
+            || matches!(&call, Call::AgentsSend(request)
             if request.text.len() > self.description.limits.text_bytes as usize)
         {
             return Err(Error::Protocol("control request exceeds advertised limit"));

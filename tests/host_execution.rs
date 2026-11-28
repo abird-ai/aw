@@ -12,7 +12,7 @@ use aw_host::{
 };
 use aw_store::{
     ActorControlAction, ActorControlAdmission, ActorControlState, AgentCancelStart,
-    HostControlStart, QueueState, SessionBinding, SessionStore,
+    HostControlStart, HostOperationOutcome, QueueState, SessionBinding, SessionStore,
 };
 use aw_store_api::SessionBackend as _;
 use std::{
@@ -381,6 +381,21 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     assert_eq!(prepared_control.state, ActorControlState::Prepared);
     assert!(owner.controls().unwrap().contains(&prepared_control));
     let looked_up = runtime.lookups.load(Ordering::SeqCst);
+    // Read-only recovery exposes unresolved custody without redelivering it.
+    let observed = service
+        .operations()
+        .get(&context, "cancel-interrupted")
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.agent_ref, canonical);
+    let HostOperationOutcome::Cancel(observed) = observed.outcome else {
+        panic!("cancel lookup returned another operation kind");
+    };
+    assert_eq!(observed.request_id, interrupted.request_id());
+    assert_eq!(observed.turn_id, 2);
+    assert_eq!(observed.state, ActorControlState::Prepared);
+    assert_eq!(runtime.lookups.load(Ordering::SeqCst), looked_up);
+    assert_eq!(owner.controls().unwrap().len(), 2);
     assert!(matches!(
         jobs.cancel(&context, "cancel-interrupted", &turn_two, None, &runtime),
         Err(Error::Conflict(_))
@@ -399,6 +414,17 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         )
         .unwrap();
     assert_eq!(inspected.state, ActorControlState::Inspected);
+    let observed = service
+        .operations()
+        .get(&context, "cancel-interrupted")
+        .unwrap()
+        .unwrap();
+    let HostOperationOutcome::Cancel(observed) = observed.outcome else {
+        panic!("cancel lookup returned another operation kind");
+    };
+    assert_eq!(observed.request_id, interrupted.request_id());
+    assert_eq!(observed.turn_id, 2);
+    assert_eq!(observed.state, ActorControlState::Inspected);
     assert!(matches!(
         jobs.cancel(&context, "cancel-interrupted", &turn_two, None, &runtime),
         Err(Error::Conflict(_))

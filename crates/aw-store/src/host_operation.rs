@@ -39,6 +39,21 @@ struct Locator {
     target_branch: String,
 }
 
+/// Factual original custody, read without admitting or redelivering work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostOperationReceipt {
+    pub agent_ref: String,
+    pub outcome: HostOperationOutcome,
+}
+
+/// Queue/control states keep their original meanings. In particular, Prepared,
+/// Unknown and Inspected controls remain observable without becoming replayable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostOperationOutcome {
+    Send(ActorQueueView),
+    Cancel(AgentCancelReceipt),
+}
+
 pub(crate) struct HostOperation {
     store: SessionStore,
     caller: PrincipalId,
@@ -172,6 +187,112 @@ fn hash_parts(domain: &[u8], parts: &[&[u8]]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+fn operation_request_id(
+    caller_user: &str,
+    origin_session: &str,
+    origin_branch: &str,
+    key: &str,
+) -> Result<String> {
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
+    {
+        return Err(Error::Protocol(
+            "host operation key must be 1..64 safe ASCII bytes",
+        ));
+    }
+    Ok(format!(
+        "ho_{}",
+        hash_parts(
+            b"aw-host-agent-operation-id-v1\0",
+            &[
+                caller_user.as_bytes(),
+                origin_session.as_bytes(),
+                origin_branch.as_bytes(),
+                key.as_bytes(),
+            ],
+        )
+    ))
+}
+
+fn locator_in(
+    connection: &Connection,
+    origin_session: &str,
+    request_id: &str,
+) -> Result<Option<Locator>> {
+    // Existing audit_by_session is the bounded origin anchor, not an O(1)
+    // operation-key index. Two rows detect broken uniqueness rather than retry.
+    let mut query = db(connection.prepare(
+        "SELECT data_json FROM audit
+         WHERE session_id=?1 AND action=?2
+           AND json_extract(data_json,'$.request_id')=?3
+         ORDER BY seq LIMIT 2",
+    ))?;
+    let rows = db(
+        query.query_map(params![origin_session, ACTION, request_id], |row| {
+            row.get::<_, String>(0)
+        }),
+    )?;
+    let values = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
+    match values.as_slice() {
+        [] => Ok(None),
+        [value] => {
+            let locator: Locator = crate::decode(value)?;
+            if locator.version != 1
+                || locator.request_id != request_id
+                || locator.fingerprint.len() != 64
+                || !locator
+                    .fingerprint
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(Error::Storage("invalid host operation origin locator"));
+            }
+            Ok(Some(locator))
+        }
+        _ => Err(Error::Storage("duplicate host operation origin locator")),
+    }
+}
+
+fn queue_receipt_in(connection: &Connection, locator: &Locator) -> Result<ActorQueueView> {
+    let fact = actor_queue::events(connection, &locator.target_session)?
+        .into_iter()
+        .rev()
+        .find(|fact| fact.request.request_id == locator.request_id)
+        .ok_or(Error::Storage(
+            "host operation lost its original queue custody",
+        ))?;
+    if fact.request.session_id != locator.target_session
+        || fact.request.branch_id != locator.target_branch
+    {
+        return Err(Error::Storage(
+            "host queue custody target differs from its origin locator",
+        ));
+    }
+    Ok((&fact).into())
+}
+
+fn control_receipt_in(connection: &Connection, locator: &Locator) -> Result<AgentCancelReceipt> {
+    let fact = actor_control::events(connection, &locator.target_session)?
+        .into_iter()
+        .rev()
+        .find(|fact| fact.admission.request_id == locator.request_id)
+        .ok_or(Error::Storage(
+            "host operation lost its original control custody",
+        ))?;
+    if fact.admission.session_id != locator.target_session
+        || fact.admission.branch_id != locator.target_branch
+        || fact.admission.action != crate::ActorControlAction::CancelTurn
+    {
+        return Err(Error::Storage(
+            "host control custody target differs from its origin locator",
+        ));
+    }
+    Ok((&fact).into())
+}
+
 impl HostOperation {
     #[allow(clippy::too_many_arguments)]
     fn prepare(
@@ -186,33 +307,12 @@ impl HostOperation {
         expected_rev: Option<u64>,
         kind: HostOperationKind,
     ) -> Result<Self> {
-        if key.is_empty()
-            || key.len() > 64
-            || !key
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
-        {
-            return Err(Error::Protocol(
-                "host operation key must be 1..64 safe ASCII bytes",
-            ));
-        }
         canonical_target(origin_ref, false)?;
         let (origin_session, origin_branch) = agent_owner::key_for_ref(connection, origin_ref)?;
         let (target_session, target_branch) = agent_owner::key_for_ref(connection, &agent_ref)?;
         let caller_user = user_for_principal(connection, caller)?
             .ok_or(Error::Denied("host operation caller is unavailable"))?;
-        let request_id = format!(
-            "ho_{}",
-            hash_parts(
-                b"aw-host-agent-operation-id-v1\0",
-                &[
-                    caller_user.as_bytes(),
-                    origin_session.as_bytes(),
-                    origin_branch.as_bytes(),
-                    key.as_bytes()
-                ],
-            )
-        );
+        let request_id = operation_request_id(&caller_user, &origin_session, &origin_branch, key)?;
         let method = match kind {
             HostOperationKind::Send => "agents.send",
             HostOperationKind::Cancel => "jobs.cancel",
@@ -309,35 +409,17 @@ impl HostOperation {
     }
 
     fn exists_in(&self, connection: &Connection) -> Result<bool> {
-        // The trusted origin Session is a stable indexed anchor even when the
-        // submitted target or method changes. This scans that Session's bounded
-        // host origins through audit_by_session; it is not an O(1) key index.
-        // Fetch at most two rows so a broken
-        // uniqueness invariant is an explicit storage failure, not new intent.
-        let mut query = db(connection.prepare(
-            "SELECT data_json FROM audit
-             WHERE session_id=?1 AND action=?2
-               AND json_extract(data_json,'$.request_id')=?3
-             ORDER BY seq LIMIT 2",
-        ))?;
-        let rows = db(query.query_map(
-            params![self.origin_session, ACTION, self.locator.request_id],
-            |row| row.get::<_, String>(0),
-        ))?;
-        let values = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-        match values.as_slice() {
-            [] => Ok(false),
-            [value] => {
-                let existing: Locator = crate::decode(value)?;
-                if existing != self.locator {
-                    return Err(Error::Conflict(
-                        "host operation key was reused with changed semantics",
-                    ));
-                }
-                Ok(true)
-            }
-            _ => Err(Error::Storage("duplicate host operation origin locator")),
+        let Some(existing) =
+            locator_in(connection, &self.origin_session, &self.locator.request_id)?
+        else {
+            return Ok(false);
+        };
+        if existing != self.locator {
+            return Err(Error::Conflict(
+                "host operation key was reused with changed semantics",
+            ));
         }
+        Ok(true)
     }
 
     pub(crate) fn queue_replay_in(
@@ -347,21 +429,7 @@ impl HostOperation {
         if !self.exists_in(connection)? {
             return Ok(None);
         }
-        let fact = actor_queue::events(connection, &self.locator.target_session)?
-            .into_iter()
-            .rev()
-            .find(|fact| fact.request.request_id == self.locator.request_id)
-            .ok_or(Error::Storage(
-                "host operation lost its original queue custody",
-            ))?;
-        if fact.request.session_id != self.locator.target_session
-            || fact.request.branch_id != self.locator.target_branch
-        {
-            return Err(Error::Storage(
-                "host queue custody target differs from its origin locator",
-            ));
-        }
-        Ok(Some((&fact).into()))
+        queue_receipt_in(connection, &self.locator).map(Some)
     }
 
     pub(crate) fn control_replay_in(
@@ -372,24 +440,14 @@ impl HostOperation {
         if !self.exists_in(connection)? {
             return Ok(None);
         }
-        let fact = actor_control::events(connection, &self.locator.target_session)?
-            .into_iter()
-            .rev()
-            .find(|fact| fact.admission.request_id == self.locator.request_id)
-            .ok_or(Error::Storage(
-                "host operation lost its original control custody",
-            ))?;
-        if fact.admission.session_id != self.locator.target_session
-            || fact.admission.branch_id != self.locator.target_branch
-            || fact.admission.turn_id != turn_id
-            || fact.admission.action != crate::ActorControlAction::CancelTurn
-        {
+        let receipt = control_receipt_in(connection, &self.locator)?;
+        if receipt.turn_id != turn_id {
             return Err(Error::Storage(
                 "host control custody target differs from its origin locator",
             ));
         }
-        match fact.state {
-            ActorControlState::Applied | ActorControlState::Rejected => Ok(Some((&fact).into())),
+        match receipt.state {
+            ActorControlState::Applied | ActorControlState::Rejected => Ok(Some(receipt)),
             ActorControlState::Prepared
             | ActorControlState::Unknown
             | ActorControlState::Inspected => Err(Error::Conflict(
@@ -431,6 +489,53 @@ impl HostOperation {
 }
 
 impl SessionStore {
+    /// Read original host operation custody in the authenticated origin namespace.
+    /// A missing locator means only that this owner has no retained receipt for
+    /// the key. Reads never admit work, wake an owner or resolve an unknown effect.
+    pub fn host_operation_get(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        operation_key: &str,
+    ) -> Result<Option<HostOperationReceipt>> {
+        canonical_target(origin_ref, false)?;
+        let mut connection = self.connection()?;
+        let transaction = db(connection.transaction())?;
+        let (origin_session, origin_branch) = agent_owner::key_for_ref(&transaction, origin_ref)?;
+        agent_owner::authorize_permission(
+            &transaction,
+            caller,
+            agent_owner::AgentKey::new(&origin_session, &origin_branch),
+            AgentPermission::View,
+        )?;
+        let caller_user = user_for_principal(&transaction, caller)?
+            .ok_or(Error::Denied("host operation caller is unavailable"))?;
+        let request_id =
+            operation_request_id(&caller_user, &origin_session, &origin_branch, operation_key)?;
+        let Some(locator) = locator_in(&transaction, &origin_session, &request_id)? else {
+            db(transaction.commit())?;
+            return Ok(None);
+        };
+        if locator.caller_user != caller_user || locator.origin_branch != origin_branch {
+            return Err(Error::Storage(
+                "host operation locator scope differs from its identity",
+            ));
+        }
+        let target = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
+        agent_owner::authorize_permission(&transaction, caller, target, AgentPermission::View)?;
+        let agent_ref = agent_owner::canonical_ref(&transaction, target)?;
+        let outcome = match locator.kind {
+            HostOperationKind::Send => {
+                HostOperationOutcome::Send(queue_receipt_in(&transaction, &locator)?)
+            }
+            HostOperationKind::Cancel => {
+                HostOperationOutcome::Cancel(control_receipt_in(&transaction, &locator)?)
+            }
+        };
+        db(transaction.commit())?;
+        Ok(Some(HostOperationReceipt { agent_ref, outcome }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn agent_send_prepare(
         &self,
@@ -789,5 +894,124 @@ mod tests {
         };
         assert_eq!(replay, accepted);
         assert_eq!(locator_count(), 1);
+
+        let audit_count = || {
+            store
+                .connection()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM audit", [], |row| row.get::<_, u64>(0))
+                .unwrap()
+        };
+        let before_reads = audit_count();
+        let expected = Some(HostOperationReceipt {
+            agent_ref: target_ref.clone(),
+            outcome: HostOperationOutcome::Send(accepted.clone()),
+        });
+        assert_eq!(
+            store
+                .host_operation_get(&caller, &origin_ref, "one-intent")
+                .unwrap(),
+            expected
+        );
+        // Neither a preflight nor an absent key is original accepted custody.
+        for key in ["revoked-send", "revoked-cancel", "never-submitted"] {
+            assert_eq!(
+                store.host_operation_get(&caller, &origin_ref, key).unwrap(),
+                None
+            );
+        }
+        // Keys remain scoped to both the stable caller and original Agent.
+        assert_eq!(
+            store
+                .host_operation_get(&owner, &origin_ref, "one-intent")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .host_operation_get(&caller, &target_ref, "one-intent")
+                .unwrap(),
+            None
+        );
+        assert_eq!(audit_count(), before_reads);
+        assert_eq!(store.actor_queue_list(&owner, &target.id).unwrap().len(), 1);
+
+        // Lookup needs current View only, and rechecks both ends on every call.
+        grant(&target_ref, AgentPermissions::VIEW_ONLY);
+        assert_eq!(
+            store
+                .host_operation_get(&caller, &origin_ref, "one-intent")
+                .unwrap(),
+            expected
+        );
+        grant(&target_ref, AgentPermissions::default());
+        assert!(matches!(
+            store.host_operation_get(&caller, &origin_ref, "one-intent"),
+            Err(Error::Denied(_))
+        ));
+        grant(&target_ref, AgentPermissions::VIEW_ONLY);
+        grant(&origin_ref, AgentPermissions::default());
+        for key in ["one-intent", "never-submitted"] {
+            assert!(matches!(
+                store.host_operation_get(&caller, &origin_ref, key),
+                Err(Error::Denied(_))
+            ));
+        }
+        grant(&origin_ref, AgentPermissions::VIEW_ONLY);
+        assert_eq!(
+            store
+                .host_operation_get(&caller, &origin_ref, "one-intent")
+                .unwrap(),
+            expected
+        );
+
+        // Deliberately broken retained facts must be errors, never an absent
+        // operation that could be mistaken for permission to submit again.
+        let append_locator = |locator: &Locator| {
+            audit_with_security_metadata(
+                &store.connection().unwrap(),
+                &origin.id,
+                &caller,
+                ACTION,
+                serde_json::to_value(locator).unwrap(),
+                None,
+            )
+            .unwrap();
+        };
+        let mut dangling = first.operation.locator.clone();
+        dangling.request_id = operation_request_id(
+            &dangling.caller_user,
+            &origin.id,
+            &dangling.origin_branch,
+            "dangling",
+        )
+        .unwrap();
+        append_locator(&dangling);
+        assert!(matches!(
+            store.host_operation_get(&caller, &origin_ref, "dangling"),
+            Err(Error::Storage(_))
+        ));
+        let mut malformed = dangling.clone();
+        malformed.request_id = operation_request_id(
+            &malformed.caller_user,
+            &origin.id,
+            &malformed.origin_branch,
+            "malformed",
+        )
+        .unwrap();
+        malformed.fingerprint.clear();
+        append_locator(&malformed);
+        assert!(matches!(
+            store.host_operation_get(&caller, &origin_ref, "malformed"),
+            Err(Error::Storage(_))
+        ));
+        append_locator(&first.operation.locator);
+        let before_broken_read = audit_count();
+        assert!(matches!(
+            store.host_operation_get(&caller, &origin_ref, "one-intent"),
+            Err(Error::Storage(_))
+        ));
+        assert_eq!(audit_count(), before_broken_read);
+        assert_eq!(store.actor_queue_list(&owner, &target.id).unwrap().len(), 1);
     }
 }

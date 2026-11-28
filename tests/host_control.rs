@@ -8,11 +8,11 @@ use aw_agent_core::{
 };
 use aw_control::{
     AgentRef, Call, CancelTurnRequest, ControlState, DescribeRequest, EffectState, ErrorCode,
-    GetAgentRequest, OperationKey, Outcome, Request, RequestId, Response, ResultValue,
-    SendTextRequest, TurnRef,
+    GetAgentRequest, GetOperationRequest, OperationKey, OperationView, Outcome, Request, RequestId,
+    Response, ResultValue, SendTextRequest, TurnRef,
 };
 use aw_host::{CallContext, Control, Service};
-use aw_store::{QueueState, SessionBinding, SessionStore};
+use aw_store::{HostOperationOutcome, QueueState, SessionBinding, SessionStore};
 use aw_store_api::SessionBackend as _;
 use std::{
     io::{self, Cursor, Write},
@@ -249,8 +249,47 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert_eq!(accepted.state, QueueState::Pending);
     assert_eq!(accepted.turn_id, None);
 
+    // Lost-reply recovery observes original custody without a live route or
+    // re-submitting the mutation. Pending queue acceptance has no Turn yet.
+    router.clear_live_owner(&canonical).unwrap();
+    let native_pending = service
+        .operations()
+        .get(&context, "durable-send")
+        .unwrap()
+        .unwrap();
+    assert_eq!(native_pending.agent_ref, canonical);
+    let HostOperationOutcome::Send(native_pending) = native_pending.outcome else {
+        panic!()
+    };
+    assert_eq!(native_pending, accepted);
+    let pending_request = request(
+        "observe-pending",
+        Call::OperationsGet(GetOperationRequest {
+            operation_key: OperationKey::new("durable-send").unwrap(),
+        }),
+        None,
+    );
+    let pending = serve(&mut driver, std::slice::from_ref(&pending_request));
+    pending[0].validate_for(&pending_request).unwrap();
+    let ResultValue::OperationsGet(pending) = result(&pending[0]) else {
+        panic!()
+    };
+    assert_eq!(pending.operation_key.as_str(), "durable-send");
+    let Some(OperationView::AgentsSend(observed)) = &pending.operation else {
+        panic!()
+    };
+    assert_eq!(observed.agent_ref, agent_ref);
+    assert_eq!(observed.receipt.request_id, accepted.request_id);
+    assert_eq!(observed.receipt.state, aw_control::QueueState::Pending);
+    assert_eq!(observed.receipt.turn_id, None);
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert!(owner.controls().unwrap().is_empty());
+
     // Reconnect changes the transport ID, never the durable operation key.
     // The root queue is driven by its original owner, not a transport executor.
+    router
+        .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
+        .unwrap();
     owner.admit_next_queued(&agent).unwrap().unwrap();
     let running_owner = owner.clone();
     let running = tokio::spawn(async move {
@@ -310,6 +349,89 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         owner.queue_fact(&accepted.request_id).unwrap().state,
         QueueState::Settled
     );
+    assert_eq!(owner.controls().unwrap().len(), 1);
+
+    // Observation still works after live routing disappears, and preserves
+    // Queue and Control facts rather than inferring a terminal Turn outcome.
+    router.clear_live_owner(&canonical).unwrap();
+    let observations = ["durable-send", "durable-cancel", "never-dispatched"].map(|key| {
+        request(
+            key,
+            Call::OperationsGet(GetOperationRequest {
+                operation_key: OperationKey::new(key).unwrap(),
+            }),
+            None,
+        )
+    });
+    let observed = serve(&mut driver, &observations);
+    for (response, request) in observed.iter().zip(&observations) {
+        response.validate_for(request).unwrap();
+    }
+    let ResultValue::OperationsGet(send_observation) = result(&observed[0]) else {
+        panic!()
+    };
+    let Some(OperationView::AgentsSend(send_observation)) = &send_observation.operation else {
+        panic!()
+    };
+    assert_eq!(send_observation.agent_ref, agent_ref);
+    assert_eq!(send_observation.receipt.request_id, accepted.request_id);
+    assert_eq!(
+        send_observation.receipt.state,
+        aw_control::QueueState::Settled
+    );
+    assert_eq!(send_observation.receipt.turn_id.unwrap().get(), 1);
+    let native_settled = service
+        .operations()
+        .get(&context, "durable-send")
+        .unwrap()
+        .unwrap();
+    assert_eq!(native_settled.agent_ref, canonical);
+    let HostOperationOutcome::Send(native_settled) = native_settled.outcome else {
+        panic!()
+    };
+    assert_eq!(
+        native_settled.request_id,
+        send_observation.receipt.request_id
+    );
+    assert_eq!(native_settled.state, QueueState::Settled);
+    assert_eq!(
+        native_settled.revision,
+        send_observation.receipt.revision.get()
+    );
+    let ResultValue::OperationsGet(cancel_observation) = result(&observed[1]) else {
+        panic!()
+    };
+    let Some(OperationView::JobsCancel(cancel_observation)) = &cancel_observation.operation else {
+        panic!()
+    };
+    assert_eq!(
+        cancel_observation.execution_ref.as_str(),
+        format!("{canonical}/t:1")
+    );
+    assert_eq!(&cancel_observation.receipt, cancelled);
+    let native_cancel = service
+        .operations()
+        .get(&context, "durable-cancel")
+        .unwrap()
+        .unwrap();
+    assert_eq!(native_cancel.agent_ref, canonical);
+    let HostOperationOutcome::Cancel(native_cancel) = native_cancel.outcome else {
+        panic!()
+    };
+    assert_eq!(native_cancel.request_id, cancelled.request_id);
+    assert_eq!(native_cancel.turn_id, cancelled.turn_id.get());
+    assert_eq!(native_cancel.state, aw_store::ActorControlState::Applied);
+    let ResultValue::OperationsGet(absent) = result(&observed[2]) else {
+        panic!()
+    };
+    assert_eq!(absent.operation_key.as_str(), "never-dispatched");
+    assert!(absent.operation.is_none());
+    assert!(service
+        .operations()
+        .get(&context, "never-dispatched")
+        .unwrap()
+        .is_none());
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
     assert_eq!(owner.controls().unwrap().len(), 1);
 
     // A changed request under the same durable key stays uncertain to the

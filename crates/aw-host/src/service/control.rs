@@ -157,6 +157,19 @@ where
                     .map(ResultValue::AgentsGet)
                     .map_err(|error| host_error(error, EffectState::NotStarted))
             }
+            Call::OperationsGet(params) => {
+                // A read error makes no claim about the original mutation's effects.
+                let operation = self
+                    .service
+                    .operations()
+                    .get(&context, params.operation_key.as_str())
+                    .and_then(|receipt| receipt.map(operation_view).transpose())
+                    .map_err(|error| host_error(error, EffectState::NotStarted))?;
+                Ok(ResultValue::OperationsGet(aw_control::OperationLookup {
+                    operation_key: params.operation_key.clone(),
+                    operation,
+                }))
+            }
             Call::AgentsSend(params) => {
                 let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
                 // The native facade checks current origin/target authority and
@@ -220,6 +233,29 @@ fn agent_view(snapshot: aw_store::AgentSnapshot) -> Result<AgentView> {
             manage: permissions.manage,
         },
     })
+}
+
+fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control::OperationView> {
+    match receipt.outcome {
+        aw_store::HostOperationOutcome::Send(queue) => Ok(aw_control::OperationView::AgentsSend(
+            aw_control::SendOperation {
+                agent_ref: AgentRef::new(receipt.agent_ref)
+                    .map_err(|_| Error::Storage("original operation has an invalid Agent ref"))?,
+                receipt: input_submission(queue),
+            },
+        )),
+        aw_store::HostOperationOutcome::Cancel(control) => {
+            let execution_ref =
+                aw_control::TurnRef::new(format!("{}/t:{}", receipt.agent_ref, control.turn_id))
+                    .map_err(|_| Error::Storage("original operation has an invalid Turn ref"))?;
+            Ok(aw_control::OperationView::JobsCancel(
+                aw_control::CancelOperation {
+                    execution_ref,
+                    receipt: cancel_receipt(control),
+                },
+            ))
+        }
+    }
 }
 
 fn input_submission(receipt: aw_store::ActorQueueView) -> InputSubmission {

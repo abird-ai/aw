@@ -14,6 +14,7 @@ pub mod control;
 pub mod execution;
 pub mod inputs;
 pub mod lifecycle;
+pub mod operations;
 
 pub use aw_store::{
     ActorControlState, ActorQueueView, AgentAccessEntry, AgentAccessSnapshot, AgentAdmission,
@@ -22,10 +23,12 @@ pub use aw_store::{
     AgentInputSendControl, AgentLifecycle, AgentPermissions, AgentSandboxSelection, AgentSnapshot,
     PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget, SessionBinding,
 };
+pub use aw_store::{HostOperationOutcome, HostOperationReceipt};
 pub use control::Control;
 pub use execution::{AgentExecutionOwner, Jobs};
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
 pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig};
+pub use operations::Operations;
 
 /// Reusable native service over the host's existing durable Store.
 ///

@@ -14,7 +14,6 @@ mod actor_custody;
 mod actor_notice;
 mod actor_peer;
 mod actor_queue;
-mod host_operation;
 mod agent_host;
 mod agent_input_plan;
 mod agent_job_events;
@@ -53,6 +52,7 @@ mod event_source;
 mod event_subscription;
 mod extension_secret;
 mod history_owner;
+mod host_operation;
 mod identity_continuity;
 mod job_exposure;
 mod journal;
@@ -104,10 +104,6 @@ pub use actor_control::{
     ActorControlAction, ActorControlAdmission, ActorControlFact, ActorControlState,
 };
 pub use actor_custody::CustodySweep;
-pub use host_operation::{
-    AgentCancelReceipt, AgentCancelStart, AgentSendStart, HostControlStart, PreparedAgentCancel,
-    PreparedAgentSend,
-};
 pub use actor_notice::{ActorNoticeFact, ActorNoticeRequest, ActorNoticeState, ActorNoticeView};
 pub use actor_peer::{ActorPeerGrant, ActorPeerGrantState, ActorPeerPermission};
 pub use actor_queue::{
@@ -178,6 +174,10 @@ pub use event_subscription::{
 pub use extension_secret::{SecretSettingScope, SecretSettingState, SecretSettingView};
 use fs2::FileExt;
 pub use history_owner::{AgentHistoryForkAccess, TurnFactProvenance};
+pub use host_operation::{
+    AgentCancelReceipt, AgentCancelStart, AgentSendStart, HostControlStart, HostOperationOutcome,
+    HostOperationReceipt, PreparedAgentCancel, PreparedAgentSend,
+};
 pub use identity_continuity::*;
 pub use job_exposure::{FiniteExposure, FiniteExposureState};
 pub use journal::SessionHandle;

@@ -108,6 +108,47 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         )
         .await;
 
+        // Observation is a read with a nested lookup key, never a mutation key
+        // or replay of the request that produced the uncertain response.
+        let lookup = next_request(&mut reader).await;
+        assert!(lookup.operation_key.is_none());
+        assert!(matches!(&lookup.call, Call::OperationsGet(value)
+            if value.operation_key.as_str() == "intent:one"));
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                lookup.id,
+                ResultValue::OperationsGet(OperationLookup {
+                    operation_key: OperationKey::new("intent:one").unwrap(),
+                    operation: Some(OperationView::AgentsSend(SendOperation {
+                        agent_ref: origin(),
+                        receipt: InputSubmission {
+                            request_id: "host:original".into(),
+                            state: QueueState::Pending,
+                            revision: DecimalU64::new(LARGE),
+                            turn_id: None,
+                        },
+                    })),
+                }),
+            ),
+        )
+        .await;
+        let absent = next_request(&mut reader).await;
+        assert!(absent.operation_key.is_none());
+        assert!(matches!(&absent.call, Call::OperationsGet(value)
+            if value.operation_key.as_str() == "not-observed"));
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                absent.id,
+                ResultValue::OperationsGet(OperationLookup {
+                    operation_key: OperationKey::new("not-observed").unwrap(),
+                    operation: None,
+                }),
+            ),
+        )
+        .await;
+
         // An explicit caller retry gets a fresh transport ID and the same key.
         let second = next_request(&mut reader).await;
         assert_ne!(first.id, second.id);
@@ -147,6 +188,29 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         )
         .await;
 
+        let observation = next_request(&mut reader).await;
+        assert!(observation.operation_key.is_none());
+        assert!(matches!(&observation.call, Call::OperationsGet(value)
+            if value.operation_key.as_str() == "cancel:one"));
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                observation.id,
+                ResultValue::OperationsGet(OperationLookup {
+                    operation_key: OperationKey::new("cancel:one").unwrap(),
+                    operation: Some(OperationView::JobsCancel(CancelOperation {
+                        execution_ref: TurnRef::new(format!("{ORIGIN}/t:{LARGE}")).unwrap(),
+                        receipt: CancelReceipt {
+                            request_id: "host:cancel".into(),
+                            turn_id: DecimalU64::new(LARGE),
+                            state: ControlState::Inspected,
+                        },
+                    })),
+                }),
+            ),
+        )
+        .await;
+
         let describe = next_request(&mut reader).await;
         write_json(
             reader.get_mut(),
@@ -178,6 +242,21 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         error => panic!("unexpected error: {error}"),
     }
     assert!(client.is_connected());
+    let lookup = client.operation(&key).await.unwrap();
+    assert_eq!(lookup.operation_key, key);
+    let Some(OperationView::AgentsSend(original)) = lookup.operation else {
+        panic!("expected original send custody");
+    };
+    assert_eq!(original.agent_ref, origin());
+    assert_eq!(original.receipt.request_id, "host:original");
+    assert_eq!(original.receipt.state, QueueState::Pending);
+    assert_eq!(original.receipt.revision.get(), LARGE);
+    assert!(client
+        .operation(&OperationKey::new("not-observed").unwrap())
+        .await
+        .unwrap()
+        .operation
+        .is_none());
     let receipt = client.send(key, text_request()).await.unwrap();
     assert_eq!(receipt.request_id, "host:original");
     assert_eq!(receipt.turn_id.unwrap().get(), LARGE);
@@ -193,6 +272,15 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
         .unwrap();
     assert_eq!(cancel.turn_id.get(), LARGE);
     assert_eq!(cancel.state, ControlState::Applied);
+    let lookup = client
+        .operation(&OperationKey::new("cancel:one").unwrap())
+        .await
+        .unwrap();
+    let Some(OperationView::JobsCancel(original)) = lookup.operation else {
+        panic!("expected original cancellation custody");
+    };
+    assert_eq!(original.execution_ref.turn_id(), LARGE);
+    assert_eq!(original.receipt.state, ControlState::Inspected);
     assert!(matches!(client.describe().await, Err(Error::Protocol(_))));
     assert!(!client.is_connected());
     peer.await.unwrap();

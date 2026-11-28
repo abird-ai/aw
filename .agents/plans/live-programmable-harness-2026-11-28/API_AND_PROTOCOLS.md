@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations and implemented four-method control-v2 stdio subset recorded below.
+Status: target implementation specification; native Agent operations and implemented five-method control-v2 stdio subset recorded below.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -16,16 +16,16 @@ foundation. HP-4 onward expand independent component implementations over it.
 
 | Surface | Current source | Proposed transition |
 |---|---|---|
-| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs and exact-Turn Jobs facets | Extend Service through the same original owners |
+| Embedded Rust | AgentBuilder, aw-host LocalHost, opt-in Service Agent lifecycle/state, Inputs, exact-Turn Jobs and original Operations facets | Extend Service through the same original owners |
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
-| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 describe/get/send/cancel | Expand the same shared domain contract over existing owners |
+| Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 describe/get/send/cancel/operation lookup | Expand the same shared domain contract over existing owners |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
 | MCP server | No general AW control server | Feature-gated adapter over Service |
 | Process Extension | aw-extensions ABI 2 tools/hooks/prompts | Separate successor ABI for scoped full-duplex callbacks |
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
-AW control v2 has the four-method stdio implementation described below; the
+AW control v2 has the five-method stdio implementation described below; the
 remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
 retain their actual validation and replay behavior.
 
@@ -144,7 +144,8 @@ another outcome state machine or schema migration. New locators are capped at
 8192 per origin Session; existing replay remains available. Lookup reuses the
 Session audit index and is a scan within that Session, not a constant-time key
 index. These are current native results; the generic `OperationReceipt<T>`,
-operation lookup facade and the remaining domain schemas remain targets.
+operation references and the remaining domain schemas remain targets. Read-only
+lookup by the original operation key is implemented below.
 
 ### Implemented shared control and attached stdio subset
 
@@ -160,6 +161,7 @@ runtime or transport; `wire` adds only serde/serde_json. `aw-host/service` and
 | `agents.get` | Canonical `agent_ref` | Reduced Agent state, decimal revision/active Turn and effective permissions |
 | `agents.send` | Canonical `agent_ref`, text, optional decimal `expected_revision` | Original queue request ID/state/revision and optional allocated Turn |
 | `jobs.cancel` | Exact canonical `execution_ref`, optional decimal `expected_revision` | Original Control request ID, exact Turn and Control state |
+| `operations.get` | Original `operation_key` inside params | Echoed key plus an explicitly present original operation or null |
 
 `aw_host::Control<R>` owns a Service handle, immutable trusted caller/origin and
 an Arc to the existing `InputRuntime`. `dispatch(Request) -> Response` delegates
@@ -180,7 +182,8 @@ uncorrelated invalid-frame event; the typed client closes that connection.
 
 `aw_client::StdioClient<R, W>` takes caller-established trusted AsyncRead/AsyncWrite
 pipes. It offers `attach`, `attach_to`, `description`, `describe`, `get`, `send`
-and `cancel`; `aw_client::contracts` re-exports the shared types. It performs no
+and `cancel`, plus read-only `operation(&key)`; `aw_client::contracts` re-exports
+the shared types. It performs no
 process spawn, host discovery, automatic reconnect or mutation retry. One call is
 in flight. Taking both pipes before awaiting ensures cancellation, timeout,
 malformed replies or connection loss closes the transport. A validated application
@@ -203,12 +206,61 @@ before dispatch reports `not_started`. The adapter does not infer absence of
 effects from a generic Conflict/Storage error.
 
 This is an implemented subset, not complete SDK/MCP parity. The generic receipt,
-operations lookup, creation over v2, remaining method families, minimal MCP and
+lookup by operation reference, creation over v2, remaining method families, minimal MCP and
 live harness revision activation remain open. `timeout_ms` in the future envelope
 below is deliberately rejected by this initial schema; the SDK has a local
 response-wait timeout that neither cancels nor re-admits accepted work. Existing
 same-UID Unix IPC v1 remains unchanged: its web runner does not yet own this native
 queue route. No general AW MCP server is advertised.
+
+### Implemented original-operation lookup
+
+`Service::operations().get(&context, operation_key)` returns
+`Result<Option<HostOperationReceipt>>`. The cheap borrowed facet needs only its
+original Store. Native receipts contain a canonical `agent_ref` and
+`HostOperationOutcome::Send(ActorQueueView)` or
+`HostOperationOutcome::Cancel(AgentCancelReceipt)`; these are also re-exported
+from `aw_host::service`.
+
+The original stable caller + origin Session/branch + key derives the same request
+identity used by send/cancel. One read transaction checks current origin View,
+finds the existing immutable locator, checks current target View, and reads the
+latest original Queue/Control fact. No runtime resolution, wake, admission,
+writer claim, new receipt ledger or storage migration is involved. Lookup shares
+identity and receipt helpers with mutation replay, but reads Prepared/Unknown/
+Inspected controls factually; mutation replay continues to reject those states.
+
+The raw request is a read, with no outer mutation key:
+
+```json
+{
+  "v": 2,
+  "id": "lookup-17",
+  "method": "operations.get",
+  "params": { "operation_key": "review-17" }
+}
+```
+
+Its typed `OperationLookup` result echoes the key and requires an explicit
+`operation` member. A found operation is tagged by its original method:
+`agents.send` contains `{agent_ref, receipt: InputSubmission}`;
+`jobs.cancel` contains `{execution_ref, receipt: CancelReceipt}`. Response key
+correlation and cancellation target/Turn consistency are validated. Text,
+fingerprints, internal Session/branch IDs and owner-process details are excluded.
+
+`operation: null` means no locator existed in this authorized namespace at the
+read snapshot. It neither waits for an in-flight request nor proves that an
+uncertain request had no effects. An omitted member is malformed, never inferred
+absence. A present locator with malformed, duplicate, mismatched or missing custody
+returns an error. A lookup error's `effect_state: not_started` describes the read
+request; it says nothing about the original mutation's effects.
+
+`StdioClient::operation(&key)` performs this read without implicit replay.
+It remains available when the original runtime route is gone. Queue Settled and
+Control Applied retain their original meanings; they are not terminal Turn
+outcomes. Full journal/result observation and read/watch cursors remain pending.
+Lookup reuses the bounded original audit reads and Session index; it does not
+introduce an O(1) operation index or automatic polling.
 
 See [FOUNDATIONS](FOUNDATIONS.md#initial-implementation--agent-state) for scope.
 The remaining contracts in this document are targets unless explicitly identified

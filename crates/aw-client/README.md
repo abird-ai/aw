@@ -10,7 +10,7 @@ See [owner contract](../../.agents/docs/LOCAL-OWNER.md) and [protocol](../../.ag
 
 ## Typed control over existing stdio pipes
 
-`StdioClient` supports `describe`, `get`, direct `send`, and exact-Turn `cancel`. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
+`StdioClient` supports `describe`, `get`, direct `send`, exact-Turn `cancel`, and read-only `operation` lookup. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
 
 ```rust
 use aw_client::{
@@ -35,5 +35,20 @@ async fn submit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ```
 
 Retain the operation key and exact request when recovering an uncertain result. The client never reconnects or retries automatically. `attach_to` checks the server-bound origin; the embedding application must still authenticate the same host and stable principal. Matching an Agent reference alone does not establish caller authority or Store identity. Drain a spawned process's stderr independently.
+
+After explicitly reattaching to the same authenticated owner and origin, use
+`client.operation(&operation_key).await?` to observe original custody without
+resubmitting its request. The result echoes the key and contains either the
+original send receipt with its Agent ref or the original cancel receipt with its
+exact Turn ref. Queue and Control states remain distinct; unresolved
+Prepared/Unknown/Inspected controls can be observed without redelivery.
+Authorization is checked against current origin and target visibility.
+
+A missing operation means no retained locator existed at that owner's read
+instant. It does not prove that a lost request had no effects, wait for an
+in-flight request, or authorize an automatic retry. Corrupt or missing custody
+behind an existing locator is an error. A lookup error's effect state describes
+the read, not the original mutation. Lookup exposes no input text, journal
+content, authority metadata, or hidden storage locator.
 
 Acceptance records work in the original Queue. The current root Agent still needs its original host drive path to run queued work; existing child workers use their original wake and execution path. A pending submission does not imply a started Turn, and an applied cancellation receipt does not imply terminal completion.

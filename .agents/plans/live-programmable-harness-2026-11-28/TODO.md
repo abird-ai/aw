@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native Agent operations and typed control-v2 stdio subset implemented.
+Status: HP-1 in progress; native Agent operations, typed control-v2 stdio and read-only original-operation lookup implemented.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -41,9 +41,13 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 - [x] Implement native direct text submission and exact-Turn cancellation with shared original custody, transactional authority and replay; qualify real execution, stale targets and unresolved controls.
 
-### This commit — shared control and attached stdio
+### `d161f14` — shared control and attached stdio
 
 - [x] Extract pure shared identities and bounded four-method control-v2 contracts; bind typed dispatch to existing native owners and expose it through durable stdio and the attached Rust client.
+
+### This commit — original-operation lookup
+
+- [x] Add authorized read-only lookup of original send/cancel custody through native, shared v2 and attached Rust, retaining uncertainty and recovery without a live runtime route.
 
 ## Uncommitted
 
@@ -131,8 +135,8 @@ See [LEARNING_AND_DELIVERY](LEARNING_AND_DELIVERY.md).
 
 ## Tests and verification
 
-The HP-1 native operations and four-method attached stdio subset have focused
-runtime coverage below. Full foundation runtime gates remain open; these checks
+The HP-1 native operations, attached stdio and original-operation lookup have
+focused runtime coverage below. Full foundation runtime gates remain open; these checks
 do not establish complete SDK/MCP parity or live revision activation.
 The foundation reuses V1/V2/V7 plus the existing native composition scenario in V3.
 V4–V6 qualify later implementations when present; no separate evidence framework.
@@ -344,7 +348,7 @@ HP-1 and V1–V7 remain open.
 
 ### Shared control and attached stdio checkpoint — 2026-11-28
 
-Baseline: `d3bad0f1b3b3a2fcca03b30e64f52f3f43842767`. This commit records shared control and attached stdio.
+Baseline: `d3bad0f1b3b3a2fcca03b30e64f52f3f43842767`. Commit `d161f14` records shared control and attached stdio.
 
 Owned source: new `crates/aw-control`; `crates/aw-tools` parser re-export;
 `crates/aw-host/src/service/control.rs`; `crates/aw-client` typed stdio adapter,
@@ -401,3 +405,53 @@ extend the typed path to native creation/state operations, and expose that same
 dispatcher through the foundation's minimal MCP adapter. Then complete the
 composition/activation substrate and remaining declared component contracts.
 HP-1–3 and V1–V7 remain open.
+
+### Original-operation lookup checkpoint — 2026-11-28
+
+Baseline: `d161f14b2cf9d719c88d25999e6ab90c35e5cb3a`. This commit records original-operation lookup.
+
+Owned source: `crates/aw-store/src/{host_operation.rs,lib.rs}`;
+`crates/aw-host/src/{lib.rs,service.rs,service/control.rs,service/operations.rs}`;
+`crates/aw-control/src/wire.rs`; `crates/aw-client/{src/control.rs,tests/control.rs,README.md}`;
+`tests/{host_control.rs,host_execution.rs}`; this plan.
+
+- Native `Service::operations().get(&context, key)`, shared `operations.get`
+  and attached `StdioClient::operation(&key)` all read original custody.
+  The native facet is borrowed and needs no live runtime capability.
+- The original caller/origin/key identity and immutable locator are reused.
+  One read transaction authorizes current origin and target View and retrieves
+  original Queue/Control state. Identity and receipt helpers are shared with
+  mutation replay; unresolved controls remain non-replayable.
+- Wire lookup echoes its key and requires an explicit operation or null.
+  Method-tagged observations retain original canonical targets and receipt types;
+  cancellation target/Turn correlation is checked. Input text, fingerprints and
+  internal authority/storage metadata stay private.
+- Absence is only absence at that read snapshot. It does not await concurrent
+  acceptance or prove no effect. Malformed, duplicate or dangling retained
+  custody is an error; read error effect state does not describe the original
+  mutation. There is no automatic resubmission or polling.
+- No dependencies, migrations, additional outcome ledger, execution owner or
+  cursor machinery were added. The existing bounded Session audit reads remain
+  linear; no constant-time operation index or benchmark result is claimed.
+
+Passed with installed Rust/Cargo **1.95.0**:
+
+| Check | Result |
+|---|---|
+| `cargo test -p aw-control --features wire --locked --offline` | 10 passed; existing wire scenario now validates read-key placement, explicit absence, unresolved controls, key/Turn correlation and malformed omitted lookup field |
+| `cargo test -p aw-client --test control --locked --offline` | 3 passed; existing typed scenario now observes Pending/Inspected/missing custody before any explicit caller replay |
+| `cargo test -p aw-store host_operations_recheck_authority_and_share_one_cross_target_identity --locked --offline` | 1 passed; shared original identity/replay plus pure lookup, scope isolation, current View revocation and malformed/duplicate/dangling custody |
+| `cargo test -p aw-cli --test host_control --test host_execution --no-default-features --features durable --locked --offline` | 2 passed; real reply loss, route-independent pending/settled/applied reads and unresolved Prepared/Inspected observations without redelivery |
+| `cargo clippy -p aw-control -p aw-client -p aw-host -p aw-store --lib --features aw-host/service,aw-control/wire --locked --offline --no-deps -- -D warnings` | Passed |
+| `cargo check -p aw-cli --bin aw --no-default-features --features durable --locked --offline` | Passed |
+
+Sixteen distinct tests passed. Existing coherent scenarios were extended; no
+additional test matrix or evidence framework was introduced. Owned formatting,
+scoped whitespace and edited documentation checks passed. Existing feature-cut
+dead-code warnings remain. Pinned Rust **1.98.1** is unavailable and unqualified;
+dependency manifests and feature boundaries are unchanged by this slice.
+
+Next: authoritative Turn/result observation with honest attachment/uncertainty,
+then the remaining shared creation/state contracts and minimal MCP adapter.
+Full read/watch cursors, generic operation references/receipts and live harness
+composition/activation remain open. HP-1–3 and V1–V7 are not complete.

@@ -31,7 +31,7 @@ pub use aw_policy::{
 #[cfg(feature = "service")]
 pub mod service;
 #[cfg(feature = "service")]
-pub use service::{Agents, CallContext, Control, Service};
+pub use service::{Agents, CallContext, Control, Operations, Service};
 
 #[cfg(feature = "sessions")]
 pub use aw_session::{CoordinatorBinding, Sessions};

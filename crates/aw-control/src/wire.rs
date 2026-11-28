@@ -1,4 +1,4 @@
-//! The implemented four-method control contract. No transport or authority owner.
+//! Bounded control and original-operation observation. No transport or authority owner.
 mod values;
 pub use values::{AgentRef, DecimalU64, OperationKey, RequestId, TurnRef, ValidationError};
 
@@ -21,6 +21,8 @@ pub enum Method {
     AgentsSend,
     #[serde(rename = "jobs.cancel")]
     JobsCancel,
+    #[serde(rename = "operations.get")]
+    OperationsGet,
 }
 impl Method {
     pub const fn as_str(self) -> &'static str {
@@ -29,6 +31,7 @@ impl Method {
             Self::AgentsGet => "agents.get",
             Self::AgentsSend => "agents.send",
             Self::JobsCancel => "jobs.cancel",
+            Self::OperationsGet => "operations.get",
         }
     }
     pub const fn is_mutating(self) -> bool {
@@ -68,12 +71,21 @@ pub struct CancelTurnRequest {
     pub expected_revision: Option<DecimalU64>,
 }
 
+/// Lookup uses the original key in the host-bound caller/origin namespace.
+/// It does not accept a target or grant and never repeats the original mutation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOperationRequest {
+    pub operation_key: OperationKey,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
     SystemDescribe(DescribeRequest),
     AgentsGet(GetAgentRequest),
     AgentsSend(SendTextRequest),
     JobsCancel(CancelTurnRequest),
+    OperationsGet(GetOperationRequest),
 }
 impl Call {
     pub fn method(&self) -> Method {
@@ -82,6 +94,7 @@ impl Call {
             Self::AgentsGet(_) => Method::AgentsGet,
             Self::AgentsSend(_) => Method::AgentsSend,
             Self::JobsCancel(_) => Method::JobsCancel,
+            Self::OperationsGet(_) => Method::OperationsGet,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -156,6 +169,7 @@ impl Serialize for Request {
             Call::AgentsGet(params) => output.serialize_field("params", params)?,
             Call::AgentsSend(params) => output.serialize_field("params", params)?,
             Call::JobsCancel(params) => output.serialize_field("params", params)?,
+            Call::OperationsGet(params) => output.serialize_field("params", params)?,
         }
         output.end()
     }
@@ -191,6 +205,9 @@ impl<'de> Deserialize<'de> for Request {
             }
             Method::JobsCancel => {
                 Call::JobsCancel(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
+            }
+            Method::OperationsGet => {
+                Call::OperationsGet(serde_json::from_str(params).map_err(serde::de::Error::custom)?)
             }
         };
         Self::new(raw.id, call, raw.operation_key).map_err(serde::de::Error::custom)
@@ -238,7 +255,7 @@ pub struct Capabilities {
     pub methods: Vec<String>,
 }
 impl Capabilities {
-    /// Only the four operations implemented by this initial contract.
+    /// Only the operations implemented by this control contract.
     pub fn baseline() -> Self {
         Self {
             methods: [
@@ -246,6 +263,7 @@ impl Capabilities {
                 Method::AgentsGet,
                 Method::AgentsSend,
                 Method::JobsCancel,
+                Method::OperationsGet,
             ]
             .into_iter()
             .map(|method| method.as_str().to_owned())
@@ -427,6 +445,71 @@ impl CancelReceipt {
     }
 }
 
+/// Read projection of an original direct-submission receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendOperation {
+    pub agent_ref: AgentRef,
+    pub receipt: InputSubmission,
+}
+
+/// Read projection of an original exact-Turn cancellation receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelOperation {
+    pub execution_ref: TurnRef,
+    pub receipt: CancelReceipt,
+}
+
+/// Original custody only. Queue and Control retain their own factual states;
+/// observing a receipt neither wakes work nor delivers a control.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "value", deny_unknown_fields)]
+pub enum OperationView {
+    #[serde(rename = "agents.send")]
+    AgentsSend(SendOperation),
+    #[serde(rename = "jobs.cancel")]
+    JobsCancel(CancelOperation),
+}
+impl OperationView {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::AgentsSend(value) => value.receipt.validate(),
+            Self::JobsCancel(value) => {
+                value.receipt.validate()?;
+                if value.execution_ref.turn_id() != value.receipt.turn_id.get() {
+                    return Err(ValidationError(
+                        "operation cancellation target differs from its original Turn",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A lookup snapshot in the authenticated host-bound caller/origin namespace.
+///
+/// None means no retained locator existed at the read instant. It does not prove
+/// that an earlier intent had no effects or authorize automatic resubmission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationLookup {
+    pub operation_key: OperationKey,
+    // An explicit null is absence; a missing member is a malformed observation.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub operation: Option<OperationView>,
+}
+impl OperationLookup {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.operation
+            .as_ref()
+            .map(OperationView::validate)
+            .transpose()
+            .map(|_| ())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -507,6 +590,8 @@ pub enum ResultValue {
     AgentsSend(InputSubmission),
     #[serde(rename = "jobs.cancel")]
     JobsCancel(CancelReceipt),
+    #[serde(rename = "operations.get")]
+    OperationsGet(OperationLookup),
 }
 impl ResultValue {
     pub fn method(&self) -> Method {
@@ -515,6 +600,7 @@ impl ResultValue {
             Self::AgentsGet(_) => Method::AgentsGet,
             Self::AgentsSend(_) => Method::AgentsSend,
             Self::JobsCancel(_) => Method::JobsCancel,
+            Self::OperationsGet(_) => Method::OperationsGet,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -523,6 +609,7 @@ impl ResultValue {
             Self::AgentsGet(value) => value.validate(),
             Self::AgentsSend(value) => value.validate(),
             Self::JobsCancel(value) => value.validate(),
+            Self::OperationsGet(value) => value.validate(),
         }
     }
 }
@@ -567,6 +654,13 @@ impl Response {
                 ));
             }
             match (&request.call, result) {
+                (Call::OperationsGet(request), ResultValue::OperationsGet(value))
+                    if value.operation_key != request.operation_key =>
+                {
+                    return Err(ValidationError(
+                        "control operation result differs from requested key",
+                    ));
+                }
                 (Call::AgentsGet(request), ResultValue::AgentsGet(value))
                     if value.agent_ref != request.agent_ref =>
                 {
@@ -735,6 +829,71 @@ mod tests {
             }),
         );
         assert!(wrong_turn.validate_for(&cancel).is_err());
+
+        let key = OperationKey::new("retained-intent").unwrap();
+        let lookup = Request::new(
+            RequestId::new("lookup").unwrap(),
+            Call::OperationsGet(GetOperationRequest {
+                operation_key: key.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_request(&serde_json::to_vec(&lookup).unwrap()).unwrap(),
+            lookup
+        );
+        assert!(Request::new(lookup.id.clone(), lookup.call.clone(), Some(key.clone())).is_err());
+        let found = Response::success(
+            lookup.id.clone(),
+            ResultValue::OperationsGet(OperationLookup {
+                operation_key: key.clone(),
+                operation: Some(OperationView::JobsCancel(CancelOperation {
+                    execution_ref: TurnRef::new("/d:local/i:alice/p:repo/a:root/t:7").unwrap(),
+                    receipt: CancelReceipt {
+                        request_id: "ho_cancel".into(),
+                        turn_id: DecimalU64::new(7),
+                        state: ControlState::Unknown,
+                    },
+                })),
+            }),
+        );
+        let decoded = decode_response(&serde_json::to_vec(&found).unwrap()).unwrap();
+        decoded.validate_for(&lookup).unwrap();
+        assert_eq!(decoded, found);
+        let mut wrong_key = found.clone();
+        if let Outcome::Result(ResultValue::OperationsGet(value)) = &mut wrong_key.outcome {
+            value.operation_key = OperationKey::new("another-intent").unwrap();
+        }
+        assert!(wrong_key.validate_for(&lookup).is_err());
+        let mut wrong_target = found;
+        if let Outcome::Result(ResultValue::OperationsGet(value)) = &mut wrong_target.outcome {
+            if let Some(OperationView::JobsCancel(operation)) = &mut value.operation {
+                operation.receipt.turn_id = DecimalU64::new(8);
+            }
+        }
+        assert!(wrong_target.validate().is_err());
+        let absent = Response::success(
+            lookup.id.clone(),
+            ResultValue::OperationsGet(OperationLookup {
+                operation_key: key,
+                operation: None,
+            }),
+        );
+        let decoded = decode_response(&serde_json::to_vec(&absent).unwrap()).unwrap();
+        decoded.validate_for(&lookup).unwrap();
+        assert_eq!(decoded, absent);
+        assert!(decode_response(
+            br#"{"v":2,"id":"lookup","result":{"method":"operations.get","value":{"operation_key":"retained-intent"}}}"#
+        ).is_err());
+        for malformed in [
+            br#"{"v":2,"id":"lookup","method":"operations.get","params":{"operation_key":"one","operation_key":"two"}}"#.as_slice(),
+            br#"{"v":2,"id":"lookup","method":"operations.get","params":{"operation_key":"one","caller":"owner"}}"#.as_slice(),
+            br#"{"v":2,"id":"lookup","operation_key":"mutation","method":"operations.get","params":{"operation_key":"one"}}"#.as_slice(),
+        ] {
+            assert!(decode_request(malformed).is_err());
+        }
+
         let mut future =
             SystemDescription::baseline(AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap());
         future.capabilities.methods.push("harnesses.prepare".into());

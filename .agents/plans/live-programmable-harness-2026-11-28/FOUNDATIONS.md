@@ -252,8 +252,33 @@ Baseline: `d3bad0f1b3b3a2fcca03b30e64f52f3f43842767`.
   acceptance/control custody, never an invented completion state.
 
 See [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md#implemented-shared-control-and-attached-stdio-subset)
-for exact schema and API details. Full operation receipts/lookup, create over v2,
-MCP and composition/activation remain part of the open foundation gate.
+for exact schema and API details. The lookup slice below adds factual recovery
+by key; generic operation receipts/references, create over v2, MCP and
+composition/activation remain part of the open foundation gate.
+
+### Original-operation lookup — read-only recovery
+
+Baseline: `d161f14b2cf9d719c88d25999e6ab90c35e5cb3a`.
+
+- Native `Service::operations().get(context, key)` borrows the Store; attached
+  `StdioClient::operation(&key)` maps to the shared `operations.get` contract.
+- Original caller + bound origin Session/branch + key selects existing custody.
+  Current origin and target View are checked in the same read transaction.
+  No live route, execution owner or retained runtime is required.
+- Existing Queue/Control receipts are returned with their canonical target.
+  Prepared/Unknown/Inspected controls are observable without redelivery;
+  mutation replay preserves its independent unresolved-state refusal.
+- Missing means no locator at that snapshot, never proof of no effects.
+  Missing/malformed/duplicate custody behind a retained locator stays an error.
+  The wire result requires an explicit operation/null and echoes its lookup key.
+- Identity, locator and factual receipt helpers are reused with send/cancel.
+  There is no schema migration, second ledger, inferred completion state or
+  automatic polling. Existing bounded Session audit scans remain the lookup path.
+
+The existing real reply-loss and exact-cancellation scenarios also exercise
+observation with the live Router route removed and unresolved controls retained.
+Full Turn output/settlement observation, read/watch cursors and generic operation
+references are still open; this slice establishes read-only original custody.
 
 ### Entry and exit
 
