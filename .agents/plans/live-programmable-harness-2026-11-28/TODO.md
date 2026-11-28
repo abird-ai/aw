@@ -149,13 +149,19 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Provide extension-scoped typed registration and one coherent owned snapshot, with conservative original View retirement guards.
 - [x] Qualify actual typed Event delivery/handler/View execution, failed and competing publication, aborted handles and affected dependency cuts; results below.
 
-## Uncommitted
-
-### Snapshot-backed native preparation
+### `bcb1dc1` — snapshot-backed native preparation
 
 - [x] Connect coherent typed registry resolution to the existing frozen native harness bundle.
 - [x] Check declared registered component identities and retain original snapshot/native custody without assigning portable meaning to publication counters.
 - [x] Qualify the public native composition and original Agent adoption/activation paths with affected dependency cuts; results below.
+
+## Uncommitted
+
+### Registered native hook revisions
+
+- [x] Publish exact native Hook revisions atomically through the shared root while preserving original dispatch and retirement owners.
+- [x] Resolve declared Hook references against registered implementation revisions and original typed identity.
+- [x] Execute an independently authored registered Prompt hook through the original journaled Agent; qualify snapshot/revision/custody behavior and affected cuts; results below.
 
 ### Plan and coordination
 
@@ -1672,7 +1678,7 @@ activation/retirement boundaries. HP-1–3 exits remain open.
 ### Snapshot-backed native preparation checkpoint — 2026-11-29
 
 Baseline: signed `10f7c9828913659e83f70bb335111b30e8be832d`.
-This slice is uncommitted; no push.
+Committed as signed `bcb1dc1e346a43ecbe274c8ab932052db2ac5abe`; no push.
 
 - Added `FrozenComponents::from_snapshot` and `SnapshotResolver` in the existing
   optional host harness module. The shared graph normalizer runs before the
@@ -1718,3 +1724,61 @@ must-fix. Further work adds the remaining typed component contracts and their
 stable implementation identity, activation and retirement integration; automatic
 resolution of arbitrary portable references and executable component replacement
 remain open. HP-1–3 exit conditions are unchanged.
+
+### Registered native Hook revisions checkpoint — 2026-11-29
+
+Baseline: signed `bcb1dc1e346a43ecbe274c8ab932052db2ac5abe`.
+This slice is uncommitted; no push.
+
+- Added typed `HookRegistry`, `HookRegistryReader`, `HookKey<H>` and
+  `HookDescriptor` over the existing native `Extension` contract. Hooks now
+  participate in the same `DefinitionSnapshot`, namespace-scoped registration
+  and coherent native lookup as Events, EventHandlers and Views.
+- Exact `(extension, id, implementation_revision)` registrations are immutable;
+  R1/R2 can coexist without a latest alias or code substitution. Stable revision
+  tokens are publisher-supplied bounded identifiers, separate from schema,
+  registration identity and publication generation. Publishing/looking up a
+  Hook calls no implementation method, including its runtime name accessor.
+- The leaf reuses original staged publication, native handle storage and
+  conservative owner/reader/snapshot/Arc/Weak withdrawal. No Agent, hook dispatcher,
+  continuation or retirement owner was added. Native invocation stays on the
+  existing selected Arc through the original ordered extension pipeline.
+- `SnapshotResolver::hook` checks exact declared reference and typed membership,
+  including the recorded implementation revision. Hook declarations join the
+  existing complete-coverage and caught-error rejection checks. Other families'
+  implementation labels and all dependency manifests retain host attestation.
+- The existing journaled Agent scenario now executes a real registered Prompt
+  hook. The provider sees its prefix while accepted user/history data stays
+  intact. R2 publication and alternative preparation do not retarget installed
+  R1; changed hook-graph activation is refused. Compatible activation, rollback,
+  exact restoration, current provider revocation and original custody still pass.
+
+Validation passed:
+
+```sh
+cargo test -p aw-agent-core --lib --locked --offline hook_registry::tests:: -- --test-threads=1
+cargo test -p aw-host --features harness --test harness --locked --offline
+cargo test -p aw-host --features harness,service --test harness_admission --locked --offline
+cargo test -p aw-agent-core --test sdk --locked --offline
+cargo check -p aw-cli --locked --offline
+cargo check -p aw-host --no-default-features --features harness --locked --offline
+cargo check -p aw-cli --no-default-features --locked --offline
+cargo clippy -p aw-agent-core -p aw-host --features aw-host/harness,aw-host/service --lib --locked --offline --no-deps -- -D warnings
+```
+
+Results: one new coherent registry scenario, two extended existing harness
+scenarios and all 14 existing SDK tests passed (17 total; no failed runtime test).
+Full/minimal CLI and the Store-free host harness cut pass. The minimal CLI still
+reports the two unchanged dead-code warnings in `configured_agent_options` and
+`local_provider_account`; strict changed-library Clippy passes. Six Rust roots,
+owned whitespace, 15 JSON examples, 41 relative links and document fences/newlines
+pass. No dependency, lockfile, Store schema or wire-operation changes. Installed
+Rust/Cargo 1.95.0 is qualified; pinned 1.98.1 remains unqualified here.
+
+Ten owned paths include one new core module, two existing scenario extensions
+and four plan updates. Independent review found no outstanding must-fix.
+An explicitly ordered hook/context selection and guarded next-Turn replacement
+remain the next executable integration boundary: the normalized component graph
+is a set, not a dispatch sequence, and existing continuation/admission guards
+must remain authoritative. Broader ContextProgram, Strategy and remaining
+component-family contracts remain open; HP-1–3 exits are unchanged.

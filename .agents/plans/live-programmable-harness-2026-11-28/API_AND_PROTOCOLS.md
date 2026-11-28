@@ -952,9 +952,9 @@ context, receipt semantics, registry ownership or transport envelope.
 
 ### Implemented atomic native extension registration
 
-`aw_agent_core::ExtensionRegistry` publishes EventTypes, EventHandlers and Views
-as one typed definition snapshot. The existing leaf facades remain usable:
-`event_types()`, `event_handlers()` and `views()`. Their standalone constructors
+`aw_agent_core::ExtensionRegistry` publishes EventTypes, EventHandlers, Hooks and
+Views as one typed definition snapshot. Its typed leaf facades are
+`event_types()`, `event_handlers()`, `hooks()` and `views()`. Their standalone constructors
 create a private root; there is no second copy of definition state.
 
 ```rust
@@ -972,7 +972,7 @@ host; registration does not authorize subscriptions to it. The closure receives
 an extension-scoped registration builder; its result is returned only after complete validation and one successful publication. A
 failed closure, rejected contribution (even when caught by the callback), or stale
 expected root revision publishes no staged member. Empty registrations are rejected.
-The builder's `event_type`, `event_handler`, `view` and `wire_view` methods reuse
+The builder's `event_type`, `event_handler`, `hook`, `view` and `wire_view` methods reuse
 the same typed insertion and validation as their public leaf APIs. Native
 implementations stay native; wire codecs are opt-in where already supported.
 
@@ -983,7 +983,7 @@ Private per-registration identity also prevents a tentative handle retained
 from an abandoned transaction from matching a later equal-looking registration.
 
 `registry.snapshot()` captures one owned immutable generation for coherent
-cross-leaf lookup. Its typed `event_type`, `event_handler` and `view` accessors
+cross-leaf lookup. Its typed `event_type`, `event_handler`, `hook` and `view` accessors
 return the original descriptor or concrete native handle. Separate ordinary
 leaf reads can observe different successive generations; callers requiring one
 composition use the root snapshot. An owned snapshot retains its exact definitions
@@ -991,12 +991,62 @@ even after live registry owners are dropped; it is not a readiness check.
 A snapshot or native handle is not authority
 to invoke effects, publish Events, read a resource or activate a durable handler.
 
-This first root supports additive publication of those three families. Existing
-View removal retains owner/reader and native implementation quiescence checks;
+The root supports additive publication of those four families. Hook and View
+removal require owner/reader and native implementation quiescence;
 a shared root also requires its sibling facades and snapshots to release custody.
 SourceDriver, SandboxDriver, VaultProvider and other planned families are not
 implicitly included. No MCP request installs native code through this API, and
 atomic definition publication does not itself change an Agent's harness binding.
+
+### Implemented exact native Hook revisions
+
+Hooks reuse `aw_agent_core::Extension` and its existing `on_hook` contract.
+`HookRegistry` owns definitions; the original Agent owns the selected ordered
+hook chain, stage dispatch, timeout, cancellation, continuations and validation.
+Registration and lookup never call a Hook method, including `Extension::name`.
+
+```rust
+let key = registry.register("example", None, |registration| {
+    registration.hook("instructions", "instructions-v1", 1, NativeInstructions)
+})?;
+let native = registry.snapshot()?.hook(&key)?;
+let agent = aw_agent_core::Agent::builder(provider, options)
+    .shared_extension(native)
+    .build()?;
+```
+
+`HookKey<H>` retains exact native registration identity and type. Its descriptor
+contains `extension`, `id`, `implementation_revision`, `schema_version` and local
+`registration_revision`. The stable implementation token is supplied once by the
+trusted publisher: 1–256 ASCII alphanumeric or `._-:` bytes. Publication counters
+retain only their existing local/CAS meanings. A second registration under the
+same namespace, local ID and implementation revision is rejected; different
+immutable revisions coexist and require explicit selection. There is no latest
+alias or in-place code replacement.
+
+The leaf supports `register`, `register_if`, `reader`, `get`, `descriptor`, `list`,
+`revision` and `remove`; a registered reader provides typed `get`, `descriptor`,
+`list` and local `revision`. `register_if` fences the leaf revision, while the
+root registration callback fences the complete snapshot. Withdrawal requires
+exclusive root custody and no retained readers, snapshots or native Arc/Weak
+users; it cannot remove an installed Agent's hook or invalidate a continuation.
+
+`SnapshotResolver::hook` also checks the registered implementation revision
+against `ComponentRef.revision`. Native registration remains the publisher's
+assertion of what that token implements. The host explicitly supplies the
+resolved Arc through `AgentBuilder::shared_extension` or the existing trusted
+registration method before native harness adoption/restoration. Registry order
+and the normalized component set do not determine dispatch order. The original
+Agent preserves the host's explicit order and validates names and chain limits.
+
+A registered Prompt hook can prepend bounded trusted instruction contributions;
+it cannot rewrite accepted messages, user input, attributed context or private
+provider state. Source imports and paid compaction keep their original
+ContextFlow/journal owners. The same existing dispatcher applies at its existing
+Agent and auxiliary seams; registration creates no new execution seam.
+Publishing R2 leaves an Agent's installed R1 unchanged. Shared harness activation
+continues to reject a changed executable hook graph until explicit ordered-chain
+replacement and continuation/quiescence integration are implemented.
 
 ## 3. Capabilities and versions
 
@@ -1317,17 +1367,18 @@ resolution and native bundle construction.
 |---|---|---|
 | `event_type(&component, &key)` | `EventKey<T>` | `Event` |
 | `event_handler(&component, &key)` | `Arc<H>` | `EventHandler` |
+| `hook(&component, &key)` | `Arc<H>` | `Hook` |
 | `view(&component, &handle)` | `Arc<V>` | `View` |
 
 Each method checks the exact declared `ComponentRef`, role, owner namespace,
 local ID and contract version against its original typed registration. For these
-three leaves, `contract_version` is the registered `schema_version`. Private
+four leaves, `contract_version` is the registered `schema_version`. Private
 registration identity is validated through the supplied snapshot, so a foreign,
 aborted or later registration cannot satisfy an older snapshot by matching
 public metadata. View owner/ID comparison preserves the original namespace
 split; dots in an owner cannot be reinterpreted as part of the local ID.
 
-All declared Event, EventHandler and View bindings must be resolved before
+All declared Event, EventHandler, Hook and View bindings must be resolved before
 construction succeeds. Repeated successful resolution is allowed. Any rejected
 lookup poisons construction even if the callback catches its error. Other roles
 keep the existing trusted native attestation contract; their implementations
@@ -1342,6 +1393,7 @@ let installed = aw_host::FrozenComponents::from_snapshot(
         Ok((
             resolve.event_type(&event_ref, &event_key)?,
             resolve.event_handler(&handler_ref, &handler_key)?,
+            resolve.hook(&hook_ref, &hook_key)?,
             resolve.view(&view_ref, &view_handle)?,
         ))
     },
@@ -1356,10 +1408,12 @@ snapshot definitions and participates in the original conservative View removal
 fence. Native invocation still uses `&T` and its original typed handles, without
 per-call resolution or wire conversion.
 
-The trusted host still attests stable implementation revision tokens and complete
-dependency declarations. The resolver does not inspect arbitrary fields of `T`
-or establish those assertions from public metadata. Neither root generations
-nor leaf registration revisions become portable implementation identities.
+For Hooks, resolution checks the implementation token recorded with the native
+registration. Event, EventHandler and View implementation tokens still use the
+trusted host's existing attestation boundary. Complete dependency declarations
+and arbitrary fields of `T` remain host assertions; the resolver does not inspect
+native implementations. Neither root generations nor leaf registration revisions
+become portable implementation identities.
 Snapshot retention supplies no grants or runtime readiness; it does not install
 code over MCP or replace an Agent's actual component implementations.
 

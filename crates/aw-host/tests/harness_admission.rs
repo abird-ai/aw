@@ -2,8 +2,8 @@
 
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
-    Agent, AgentOptions, CompletionMeta, ExtensionRegistry, Message, PrincipalId, View,
-    ViewFailure,
+    Agent, AgentOptions, CompletionMeta, Extension, ExtensionRegistry, HookContext, HookEvent,
+    HookFlow, HookFuture, HookStage, Message, PrincipalId, Role, View, ViewFailure,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
@@ -52,8 +52,42 @@ impl Provider for RecordingProvider {
     }
 }
 
+const ORIGINAL_PREFIX: &str = "Registered native context hook v1.";
+const NEXT_PREFIX: &str = "Registered native context hook v2.";
+
+struct NativePromptHook {
+    prefix: &'static str,
+    calls: Arc<AtomicUsize>,
+}
+impl Extension for NativePromptHook {
+    fn name(&self) -> &str {
+        "fixture.native.context-prefix"
+    }
+
+    fn wants_stage(&self, stage: HookStage) -> bool {
+        stage == HookStage::Prompt
+    }
+
+    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+        Box::pin(async move {
+            match event {
+                HookEvent::Prompt {
+                    input,
+                    mut messages,
+                } => {
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    messages.insert(0, Message::text(999, Role::System, self.prefix));
+                    Ok(HookFlow::Next(Some(HookEvent::Prompt { input, messages })))
+                }
+                other => Ok(HookFlow::Next(Some(other))),
+            }
+        })
+    }
+}
+
 struct NativeComponents {
     _provider: Arc<RecordingProvider>,
+    hook: Arc<NativePromptHook>,
     retired: Arc<AtomicUsize>,
 }
 impl Drop for NativeComponents {
@@ -90,22 +124,43 @@ fn context_view_reference() -> ComponentRef {
     }
 }
 
+fn context_hook_reference() -> ComponentRef {
+    ComponentRef {
+        role: ComponentRole::Hook,
+        owner: "fixture.native".into(),
+        id: "context-prefix".into(),
+        revision: "hook-v1".into(),
+        contract_version: 1,
+    }
+}
+
 fn frozen_components(
     definition: &HarnessDefinition,
     provider: Arc<RecordingProvider>,
     retired: Arc<AtomicUsize>,
     view_retired: Arc<AtomicUsize>,
-) -> FrozenComponents<NativeComponents> {
+    hook_calls: Arc<AtomicUsize>,
+) -> (FrozenComponents<NativeComponents>, ExtensionRegistry) {
     let registry = ExtensionRegistry::new();
-    let view = registry
+    let (view, hook) = registry
         .register("fixture.native", Some(0), |registration| {
-            registration.view(
+            let view = registration.view(
                 "context",
                 1,
                 NativeContextView {
                     retired: view_retired,
                 },
-            )
+            )?;
+            let hook = registration.hook(
+                "context-prefix",
+                "hook-v1",
+                1,
+                NativePromptHook {
+                    prefix: ORIGINAL_PREFIX,
+                    calls: hook_calls,
+                },
+            )?;
+            Ok((view, hook))
         })
         .unwrap();
     let installed = FrozenComponents::from_snapshot(
@@ -113,17 +168,17 @@ fn frozen_components(
         registry.snapshot().unwrap(),
         |resolver| {
             // Resolve exact native membership, then release the returned Arc.
-            // Only the retained snapshot owns this optional View afterward.
+            // Registry/snapshot custody carries the View, with no extra Arc in T.
             drop(resolver.view(&context_view_reference(), &view)?);
             Ok(NativeComponents {
                 _provider: provider,
+                hook: resolver.hook(&context_hook_reference(), &hook)?,
                 retired,
             })
         },
     )
     .unwrap();
-    drop(registry);
-    installed
+    (installed, registry)
 }
 
 fn definition() -> HarnessDefinition {
@@ -141,12 +196,13 @@ fn definition() -> HarnessDefinition {
         contract_version: 1,
     });
     let view = context_view_reference();
+    let hook = context_hook_reference();
     let mut components = refs
         .iter()
         .map(|component| ComponentBinding {
             component: component.clone(),
             dependencies: if component.role == ComponentRole::Context {
-                vec![view.clone()]
+                vec![view.clone(), hook.clone()]
             } else {
                 vec![]
             },
@@ -154,6 +210,10 @@ fn definition() -> HarnessDefinition {
         .collect::<Vec<_>>();
     components.push(ComponentBinding {
         component: view,
+        dependencies: vec![],
+    });
+    components.push(ComponentBinding {
+        component: hook,
         dependencies: vec![],
     });
     HarnessDefinition {
@@ -186,10 +246,15 @@ fn load_agent(
     session: &str,
     branch: &str,
     provider: Arc<RecordingProvider>,
+    hook: Option<Arc<NativePromptHook>>,
 ) -> Agent {
     let mut options = AgentOptions::new("fixture", "model");
     options.system_prompt = "legacy instructions".into();
-    let mut agent = Agent::builder(provider, options).build().unwrap();
+    let mut builder = Agent::builder(provider, options);
+    if let Some(hook) = hook {
+        builder = builder.shared_extension(hook);
+    }
+    let mut agent = builder.build().unwrap();
     let (view, journal) = store.activate(caller, session, branch).unwrap();
     agent
         .load_history(view.history, Some(Arc::new(journal)))
@@ -237,14 +302,17 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let provider = Arc::new(RecordingProvider::default());
     let retired = Arc::new(AtomicUsize::new(0));
     let view_retired = Arc::new(AtomicUsize::new(0));
+    let hook_calls = Arc::new(AtomicUsize::new(0));
     let definition = definition();
-    let installed = frozen_components(
+    let (installed, registry) = frozen_components(
         &definition,
         provider.clone(),
         retired.clone(),
         view_retired.clone(),
+        hook_calls.clone(),
     );
     assert_eq!(view_retired.load(Ordering::Relaxed), 0);
+    assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
     let prepared = installed
         .prepare(definition.clone())
         .unwrap()
@@ -261,6 +329,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         &session.id,
         &branch.id,
         provider.clone(),
+        Some(prepared.components().hook.clone()),
     );
     assert!(agent.frozen_provider_selection().unwrap().is_none());
     let original_identity = agent.default_identity().unwrap();
@@ -323,12 +392,15 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let replacement_retired = Arc::new(AtomicUsize::new(0));
     let replacement_view_retired = Arc::new(AtomicUsize::new(0));
     let replacement_provider = Arc::new(RecordingProvider::default());
-    let replacement_installed = frozen_components(
+    let replacement_hook_calls = Arc::new(AtomicUsize::new(0));
+    let (replacement_installed, replacement_registry) = frozen_components(
         &replacement,
         replacement_provider.clone(),
         replacement_retired.clone(),
         replacement_view_retired.clone(),
+        replacement_hook_calls.clone(),
     );
+    drop(replacement_registry);
     let replacement_prepared = replacement_installed
         .prepare(replacement.clone())
         .unwrap()
@@ -369,12 +441,21 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .unwrap();
     assert_eq!(turn.answer, "original loop result");
     assert_eq!(turn.id, 1);
+    assert_eq!(turn.prompt, "first exact turn");
+    assert!(turn
+        .context_messages
+        .iter()
+        .all(|message| message.content != ORIGINAL_PREFIX));
+    assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
     let prompts = provider.prompts.lock().unwrap();
-    assert!(prompts[0][0].content.contains("Be concise."));
-    assert!(prompts[0][0]
+    assert_eq!(prompts[0][0].content, ORIGINAL_PREFIX);
+    assert_eq!(prompts[0][0].role, Role::System);
+    assert!(prompts[0][1].content.contains("Be concise."));
+    assert!(prompts[0][1]
         .content
         .contains("Preserve exact source identity."));
-    assert!(!prompts[0][0].content.contains("legacy instructions"));
+    assert!(!prompts[0][1].content.contains("legacy instructions"));
+    assert_eq!(prompts[0].last().unwrap().content, "first exact turn");
     drop(prompts);
     assert_eq!(
         service
@@ -383,6 +464,35 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             .unwrap(),
         Some(binding.clone())
     );
+    // Publishing another implementation leaves the exact installed R1 handle
+    // and the original shared Prompt pipeline unchanged.
+    let next_hook_calls = Arc::new(AtomicUsize::new(0));
+    let next_hook = registry
+        .register("fixture.native", Some(1), |registration| {
+            registration.hook(
+                "context-prefix",
+                "hook-v2",
+                1,
+                NativePromptHook {
+                    prefix: NEXT_PREFIX,
+                    calls: next_hook_calls.clone(),
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(next_hook.descriptor().implementation_revision, "hook-v2");
+    assert_eq!(registry.hooks().list().unwrap().len(), 2);
+    assert_eq!(
+        registry
+            .snapshot()
+            .unwrap()
+            .hook(&next_hook)
+            .unwrap()
+            .prefix,
+        NEXT_PREFIX
+    );
+    drop(registry);
+
     let activation = ActivateHarnessRequest {
         agent_ref: AgentRef::new(canonical.clone()).unwrap(),
         revision: replacement_receipt.revision.clone(),
@@ -461,10 +571,31 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .unwrap();
     assert_eq!(second.id, 2);
     assert_eq!(second.answer, "original loop result");
+    assert_eq!(second.prompt, "second exact turn");
+    assert_eq!(hook_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(replacement_hook_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(next_hook_calls.load(Ordering::Relaxed), 0);
     assert_eq!(provider.prompts.lock().unwrap().len(), 2);
-    assert!(provider.prompts.lock().unwrap()[1][0]
-        .content
-        .contains("Different instructions."));
+    {
+        let prompts = provider.prompts.lock().unwrap();
+        assert_eq!(prompts[1][0].content, ORIGINAL_PREFIX);
+        assert!(prompts[1][1].content.contains("Different instructions."));
+        assert_eq!(
+            prompts[1]
+                .iter()
+                .filter(|message| message.content == ORIGINAL_PREFIX)
+                .count(),
+            1
+        );
+        assert_eq!(
+            prompts[1]
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first exact turn", "second exact turn"]
+        );
+    }
     assert!(replacement_provider.prompts.lock().unwrap().is_empty());
     assert_eq!(view_retired.load(Ordering::Relaxed), 0);
     assert_eq!(replacement_view_retired.load(Ordering::Relaxed), 0);
@@ -482,6 +613,48 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             .unwrap(),
         Some(binding2.clone())
     );
+
+    // The portable candidate cannot replace an executable hook chain. Even a
+    // registered R2 requires a separate supported native installation boundary.
+    let mut changed_graph = replacement.clone();
+    let old_hook = context_hook_reference();
+    let mut new_hook = old_hook.clone();
+    new_hook.revision = "hook-v2".into();
+    for binding in &mut changed_graph.components {
+        if binding.component == old_hook {
+            binding.component = new_hook.clone();
+        }
+        for dependency in &mut binding.dependencies {
+            if *dependency == old_hook {
+                *dependency = new_hook.clone();
+            }
+        }
+    }
+    let changed_candidate = service
+        .harnesses()
+        .prepare(&context, "native-hook-change", changed_graph)
+        .unwrap();
+    let changed_request = ActivateHarnessRequest {
+        agent_ref: activation.agent_ref.clone(),
+        revision: changed_candidate.revision,
+        expected_binding: DecimalU64::new(2),
+        boundary: HarnessActivationBoundary::NextTurn,
+    };
+    assert!(service
+        .harnesses()
+        .activate_installed(
+            &context,
+            "native-hook-activation",
+            &changed_request,
+            &mut agent,
+        )
+        .is_err());
+    assert_eq!(
+        service.harnesses().binding(&context, &canonical).unwrap(),
+        Some(binding2.clone())
+    );
+    assert_eq!(hook_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(next_hook_calls.load(Ordering::Relaxed), 0);
 
     let rollback = ActivateHarnessRequest {
         agent_ref: activation.agent_ref.clone(),
@@ -544,6 +717,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         &session.id,
         &branch.id,
         provider.clone(),
+        None,
     );
     assert!(missing
         .prompt("must not run", std::future::pending(), |_| Ok(()))
@@ -562,13 +736,19 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         Some(binding.clone())
     );
 
-    let installed = frozen_components(
+    let restored_hook_calls = Arc::new(AtomicUsize::new(0));
+    let (installed, restored_registry) = frozen_components(
         &definition,
         provider.clone(),
         retired.clone(),
         view_retired.clone(),
+        restored_hook_calls.clone(),
     );
+    drop(restored_registry);
     let prepared = installed.prepare(definition).unwrap().prepared.unwrap();
+    missing
+        .register_host_extension(prepared.components().hook.clone())
+        .unwrap();
     let restored = service
         .harnesses()
         .bind_native(
@@ -594,9 +774,15 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         Some(binding3)
     );
     assert_eq!(provider.prompts.lock().unwrap().len(), 3);
-    assert!(provider.prompts.lock().unwrap()[2][0]
+    assert_eq!(
+        provider.prompts.lock().unwrap()[2][0].content,
+        ORIGINAL_PREFIX
+    );
+    assert!(provider.prompts.lock().unwrap()[2][1]
         .content
         .contains("Be concise."));
+    assert_eq!(third.prompt, "third exact turn");
+    assert_eq!(restored_hook_calls.load(Ordering::Relaxed), 1);
 
     let restored_selection = missing.frozen_provider_selection().unwrap().unwrap();
     assert_eq!(restored_selection.identity(), &original_identity);
@@ -606,6 +792,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .unwrap();
     assert!(missing.frozen_provider_selection().is_err());
     assert!(restored_selection.revalidate().is_err());
+    assert!(missing
+        .prompt("revoked original owner", std::future::pending(), |_| Ok(()))
+        .await
+        .is_err());
+    assert_eq!(restored_hook_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(provider.prompts.lock().unwrap().len(), 3);
     drop(prepared);
     drop(installed);
     assert_eq!(view_retired.load(Ordering::Relaxed), 1);

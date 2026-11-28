@@ -639,13 +639,14 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
 
 - `FrozenComponents::from_snapshot` validates the existing complete graph, then
   supplies one `SnapshotResolver` over an owned `ExtensionRegistrySnapshot`.
-  Typed Event, EventHandler and View methods check declared references, exact
-  original registration membership, owner/ID and schema contract. Every declared
-  binding in those three roles must be resolved; caught resolution failures also
+  Typed Event, EventHandler, Hook and View methods check declared references,
+  exact original registration membership, owner/ID and schema contract. Every
+  declared binding in those four roles must resolve; caught resolution failures also
   reject construction.
-- Stable implementation revisions and dependency declarations remain explicit
-  trusted-host assertions. Root/leaf publication counters are not portable code
-  identities, and the callback's arbitrary concrete `T` is not introspected.
+- Hooks additionally match the implementation revision recorded with their
+  native registration. Other implementation revisions and dependency declarations
+  retain their explicit trusted-host assertions. Root/leaf publication counters
+  are not portable code identities, and arbitrary concrete `T` is not introspected.
   Other families retain the original `FrozenComponents::new` attestation boundary.
 - The existing `Frozen<T>` retains the snapshot beside the concrete bundle;
   `PreparedHarness<T>` and original Agent installation inherit that same custody.
@@ -990,8 +991,8 @@ public libraries without root-private access or changes to core ownership.
 
 ### Implemented atomic native extension publication
 
-- `ExtensionRegistry` composes the existing EventType, EventHandler and View
-  leaves over one concrete immutable snapshot and the original
+- `ExtensionRegistry` composes EventType, EventHandler, Hook and View leaves
+  over one concrete immutable snapshot and the original
   `StagedRegistry`/`Publisher`. No descriptor-only shadow registry.
 - Extension-scoped typed registration stages every contribution privately and
   CAS-publishes one complete successor. Failure or a competing publication
@@ -999,15 +1000,36 @@ public libraries without root-private access or changes to core ownership.
 - Existing leaf APIs share that owner; standalone constructors create a private
   root. Leaf revisions remain independent of aggregate publication generation.
   Exact registration tokens reject foreign and abandoned-stage handles.
-- An owned root snapshot resolves all three native families from one generation.
+- An owned root snapshot resolves all four native families from one generation.
   Ordinary leaf readers remain registered readers over the same publication;
   independent calls may straddle a publication and are not a transaction.
 - Original native invocation and Store activation/delivery/ACK remain separate.
   Views still consume an already-authorized host projection, with opt-in codecs.
-- This root is additive. View withdrawal keeps original owner/reader and native
+- This root is additive. Hook and View withdrawal keep original owner/reader and native
   Arc/Weak quiescence guards; a shared root additionally requires sibling
   facades and coherent snapshots to release custody. SourceDriver, SandboxDriver
   and VaultProvider remain with their existing maintenance owners.
+
+### Implemented registered native Hook revisions
+
+- `HookRegistry` publishes definitions of the existing `Extension` hook trait.
+  The original Agent still owns ordered selection, dispatch, validation, timeout,
+  cancellation and continuations. Registration/lookup invokes no Hook callback.
+- Stable implementation tokens are recorded with each exact native definition;
+  same-ID R1/R2 coexist without an alias or in-place replacement. Private tokens
+  and native types remain exact, independent of root/leaf publication revisions.
+- `SnapshotResolver::hook` checks the complete declared reference against that
+  registered revision. The host explicitly attaches the resolved Arc through
+  `AgentBuilder::shared_extension` before adopting the same prepared custody.
+  A normalized component set is not an ordered runtime chain.
+- The original journaled Agent scenario executes a registered native Prompt hook
+  and observes its bounded prefix in the provider request. User/history evidence,
+  current provider revocation and original publication provenance stay intact.
+  Publishing R2 does not retarget the installed R1, including after compatible
+  activation and exact restore. Changed executable hook graphs remain refused.
+- This supplies native context variation through the existing supported seam.
+  Broader ContextProgram recipes, Strategy dispatch and explicit ordered-chain
+  replacement retain their separate original-owner integration work.
 
 ### HP-3A — Complete the ExtensionRegistry root
 

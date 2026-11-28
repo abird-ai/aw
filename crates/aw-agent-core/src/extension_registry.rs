@@ -1,17 +1,19 @@
 //! Atomic native definition composition over the original typed leaf owners.
 //!
 //! Registration publishes definitions, never grants or runtime activation. This
-//! first root composes EventTypes, EventHandlers and Views; source, sandbox and
+//! root composes EventTypes, EventHandlers, Views and Hooks; source, sandbox and
 //! vault maintenance retain their separate original owners.
 
 use crate::{
     event_handler::{self, EventHandlerSnapshot},
     event_type::{self, EventTypeSnapshot},
+    hook_registry::{self, HookSnapshot},
     publication,
     registry::{self, StagedRegistry},
     view::{self, ViewSnapshot},
     Error, EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistry, EventKey, EventPayload,
-    EventTypeDescriptor, EventTypeRegistry, Result, View, ViewHandle, ViewRegistry,
+    EventTypeDescriptor, EventTypeRegistry, Extension, HookDescriptor, HookKey, HookRegistry,
+    Result, View, ViewHandle, ViewRegistry,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::{Arc, Weak};
@@ -21,19 +23,21 @@ pub(crate) struct DefinitionSnapshot {
     pub(crate) event_types: EventTypeSnapshot,
     pub(crate) event_handlers: EventHandlerSnapshot,
     pub(crate) views: ViewSnapshot,
+    pub(crate) hooks: HookSnapshot,
 }
 
 fn validate_snapshot(snapshot: &DefinitionSnapshot) -> Result<()> {
     event_type::validate_snapshot(&snapshot.event_types)?;
     event_handler::validate_snapshot(&snapshot.event_handlers)?;
-    view::validate_snapshot(&snapshot.views)
+    view::validate_snapshot(&snapshot.views)?;
+    hook_registry::validate_snapshot(&snapshot.hooks)
 }
 
 /// One publication root for existing typed native definition registries.
 ///
 /// Root generations fence complete publication. Each leaf retains its own
 /// revision, and unrelated publication does not invalidate exact typed handles.
-/// Root transactions are additive; View withdrawal retains its conservative
+/// Root transactions are additive; View/Hook withdrawal retains its conservative
 /// exclusive-owner requirement, including all root facades and snapshots.
 #[derive(Clone)]
 pub struct ExtensionRegistry {
@@ -69,6 +73,10 @@ impl ExtensionRegistry {
 
     pub fn views(&self) -> ViewRegistry {
         ViewRegistry::from_owner(self.owner.clone(), self.identity.clone())
+    }
+
+    pub fn hooks(&self) -> HookRegistry {
+        HookRegistry::from_owner(self.owner.clone())
     }
 
     /// Stage one namespace's contributions, validate all leaves, then publish once.
@@ -211,6 +219,24 @@ impl ExtensionRegistration<'_> {
         );
         self.contribution(result)
     }
+
+    pub fn hook<H: Extension + 'static>(
+        &mut self,
+        id: &str,
+        implementation_revision: &str,
+        schema_version: u32,
+        hook: H,
+    ) -> Result<HookKey<H>> {
+        let result = hook_registry::register_in(
+            &mut self.snapshot.hooks,
+            self.extension,
+            id,
+            implementation_revision,
+            schema_version,
+            hook,
+        );
+        self.contribution(result)
+    }
 }
 
 /// An owned, coherent definition version with exact typed native lookups.
@@ -222,8 +248,8 @@ impl ExtensionRegistration<'_> {
 pub struct ExtensionRegistrySnapshot {
     version: Arc<publication::Version<DefinitionSnapshot>>,
     identity: Arc<()>,
-    // An owned snapshot can resolve a View later, so it must participate in
-    // the original conservative View withdrawal fence just like a leaf reader.
+    // An owned snapshot can resolve a View or Hook later, so it participates
+    // in their conservative withdrawal fence just like a native leaf reader.
     _owner: Weak<StagedRegistry<DefinitionSnapshot>>,
 }
 
@@ -252,6 +278,17 @@ impl ExtensionRegistrySnapshot {
 
     pub fn view<V: View>(&self, handle: &ViewHandle<V>) -> Result<Arc<V>> {
         view::get_in(&self.version.value.views, &self.identity, handle)
+    }
+
+    pub fn hook<H: Extension + 'static>(&self, key: &HookKey<H>) -> Result<Arc<H>> {
+        hook_registry::get_in(&self.version.value.hooks, key)
+    }
+
+    pub fn hook_descriptor<H: Extension + 'static>(
+        &self,
+        key: &HookKey<H>,
+    ) -> Result<HookDescriptor> {
+        hook_registry::descriptor_in(&self.version.value.hooks, key)
     }
 }
 

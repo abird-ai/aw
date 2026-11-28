@@ -1,7 +1,8 @@
 #![cfg(feature = "harness")]
 
 use aw_agent_core::{
-    EventKey, ExtensionRegistry, View, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,
+    EventKey, Extension, ExtensionRegistry, View, ViewFailure, ViewHandle, ViewOutcome,
+    ViewRegistry,
 };
 use aw_control::{
     ComponentBinding, ComponentRef, ComponentRole, DecimalU64, HarnessDefinition, HarnessField,
@@ -121,10 +122,18 @@ impl NativeIndexer {
     }
 }
 
+struct NativeHook(&'static str);
+impl Extension for NativeHook {
+    fn name(&self) -> &str {
+        "fixture-instructions"
+    }
+}
+
 struct SnapshotComponents {
     event: EventKey<String>,
     indexer: Arc<NativeIndexer>,
     view: Arc<ProjectSummary>,
+    hook: Arc<NativeHook>,
 }
 
 #[test]
@@ -291,7 +300,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let root = ExtensionRegistry::new();
     let view_calls = Arc::new(AtomicUsize::new(0));
     let handler_calls = Arc::new(AtomicUsize::new(0));
-    let (event, handler, snapshot_view) = root
+    let (event, handler, snapshot_view, hook) = root
         .register("example.native", Some(0), |registration| {
             let event = registration.event_type::<String>("accepted", 1)?;
             let subject = aw_tools::event_subject::EventSubject::from_resource_ref(
@@ -314,13 +323,20 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                     calls: view_calls.clone(),
                 },
             )?;
-            Ok((event, handler, view))
+            let hook = registration.hook(
+                "instructions",
+                "instructions-v1",
+                1,
+                NativeHook("first implementation"),
+            )?;
+            Ok((event, handler, view, hook))
         })
         .unwrap();
     let snapshot = root.snapshot().unwrap();
     let event_ref = component(ComponentRole::Event, "accepted", "event-v1");
     let handler_ref = component(ComponentRole::EventHandler, "indexer", "indexer-v1");
     let view_ref = component(ComponentRole::View, "project-summary", "projection-v1");
+    let hook_ref = component(ComponentRole::Hook, "instructions", "instructions-v1");
     let mut graph = definition();
     graph.components.extend([
         ComponentBinding {
@@ -331,12 +347,17 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             component: handler_ref.clone(),
             dependencies: vec![event_ref.clone()],
         },
+        ComponentBinding {
+            component: hook_ref.clone(),
+            dependencies: vec![],
+        },
     ]);
     let resolve = |resolver: &mut SnapshotResolver<'_>| {
         Ok(SnapshotComponents {
             event: resolver.event_type(&event_ref, &event)?,
             indexer: resolver.event_handler(&handler_ref, &handler)?,
             view: resolver.view(&view_ref, &snapshot_view)?,
+            hook: resolver.hook(&hook_ref, &hook)?,
         })
     };
     let installed =
@@ -349,6 +370,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         snapshot.clone(),
         |resolver| {
             resolver.event_type(&event_ref, &event)?;
+            resolver.event_handler(&handler_ref, &handler)?;
             resolver.view(&view_ref, &snapshot_view)?;
             Ok(())
         },
@@ -398,6 +420,104 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         .is_err());
     }
 
+    // Hooks bind stable implementation revisions at registration. Matching
+    // names and schemas cannot relabel R1 as another recorded implementation.
+    let next_hook_ref = component(ComponentRole::Hook, "instructions", "instructions-v2");
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: next_hook_ref.clone(),
+            dependencies: vec![],
+        }],
+        snapshot.clone(),
+        |resolver| resolver.hook(&next_hook_ref, &hook),
+    )
+    .is_err());
+    let foreign_hook = ExtensionRegistry::new()
+        .register("example.native", Some(0), |registration| {
+            registration.hook(
+                "instructions",
+                "instructions-v1",
+                1,
+                NativeHook("foreign implementation"),
+            )
+        })
+        .unwrap();
+    assert_eq!(foreign_hook.descriptor(), hook.descriptor());
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            let _ = resolver.hook(&hook_ref, &foreign_hook);
+            resolve(resolver)
+        },
+    )
+    .is_err());
+
+    let next_hook = root
+        .register("example.native", Some(1), |registration| {
+            registration.hook(
+                "instructions",
+                "instructions-v2",
+                1,
+                NativeHook("second implementation"),
+            )
+        })
+        .unwrap();
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: next_hook_ref.clone(),
+            dependencies: vec![],
+        }],
+        snapshot.clone(),
+        |resolver| resolver.hook(&next_hook_ref, &next_hook),
+    )
+    .is_err());
+    {
+        let first = installed.prepare(graph.clone()).unwrap().prepared.unwrap();
+        let mut next_graph = graph.clone();
+        next_graph
+            .components
+            .iter_mut()
+            .find(|binding| binding.component == hook_ref)
+            .unwrap()
+            .component = next_hook_ref.clone();
+        let next_installed = FrozenComponents::from_snapshot(
+            next_graph.components.clone(),
+            root.snapshot().unwrap(),
+            |resolver| {
+                Ok(SnapshotComponents {
+                    event: resolver.event_type(&event_ref, &event)?,
+                    indexer: resolver.event_handler(&handler_ref, &handler)?,
+                    view: resolver.view(&view_ref, &snapshot_view)?,
+                    hook: resolver.hook(&next_hook_ref, &next_hook)?,
+                })
+            },
+        )
+        .unwrap();
+        let next = next_installed
+            .prepare(next_graph.clone())
+            .unwrap()
+            .prepared
+            .unwrap();
+        assert_eq!(first.components().hook.0, "first implementation");
+        assert_eq!(next.components().hook.0, "second implementation");
+        assert!(!Arc::ptr_eq(
+            &first.components().hook,
+            &next.components().hook
+        ));
+        let unavailable = installed.prepare(next_graph).unwrap();
+        assert_eq!(unavailable.summary.missing(), &[next_hook_ref]);
+        assert!(unavailable.prepared.is_none());
+        assert_eq!(
+            next_installed
+                .prepare(graph.clone())
+                .unwrap()
+                .summary
+                .missing(),
+            std::slice::from_ref(&hook_ref)
+        );
+    }
+
     let mut views = root.views();
     let future = views
         .register(
@@ -421,7 +541,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     )
     .is_err());
     assert_eq!(snapshot.revision(), 1);
-    assert_eq!(root.revision().unwrap(), 2);
+    assert_eq!(root.revision().unwrap(), 3);
 
     let prepared = installed.prepare(graph.clone()).unwrap().prepared.unwrap();
     let mut hidden_dependency = graph;

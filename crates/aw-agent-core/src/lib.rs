@@ -19,6 +19,7 @@ pub mod event_type;
 pub mod extension;
 pub mod extension_registry;
 pub mod harness;
+pub mod hook_registry;
 /// One typed nonblocking Next/Defer hook service; no alternate Agent engine.
 pub mod hooks;
 pub mod journal;
@@ -72,6 +73,7 @@ pub use event_type::{
 pub use extension::{DecisionKind, DecisionPhase, Extension, HookContext, HookEvent, HookFuture};
 pub use extension_registry::{ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot};
 pub use harness::{FrozenHarnessInstallation, HarnessExecutionPin};
+pub use hook_registry::{HookDescriptor, HookKey, HookRegistry, HookRegistryReader};
 pub use journal::{
     AuthorityBoundaryKind, AuthoritySegment, AuthoritySegmentEvidence, HistoryState, JournalEntry,
     JournalFuture, ModelInvocationAdmission, ToolSourceEvidence, TurnJournal, TurnStart,

@@ -6,8 +6,8 @@
 //! No registration, Store mutation, process startup or model call occurs here.
 
 use aw_agent_core::{
-    Error, EventHandlerKey, EventKey, EventPayload, ExtensionRegistrySnapshot, Result, View,
-    ViewHandle,
+    Error, EventHandlerKey, EventKey, EventPayload, Extension, ExtensionRegistrySnapshot, HookKey,
+    Result, View, ViewHandle,
 };
 use aw_control::ComponentRole;
 pub use aw_control::{
@@ -61,13 +61,15 @@ impl<T> FrozenComponents<T> {
     /// Resolve a native bundle against one owned coherent definition snapshot.
     ///
     /// The graph is validated before the trusted host callback runs. Every
-    /// declared Event, EventHandler and View must resolve through its exact typed
-    /// key with matching role, namespace, local ID and schema/contract version.
+    /// declared Event, EventHandler, View and Hook must resolve through its exact
+    /// typed key with matching role, namespace, local ID and schema/contract version.
     /// Errors abort construction even when the callback catches them. Other
     /// roles retain the trusted host attestation contract of [`Self::new`].
     ///
-    /// Stable implementation revision tokens and dependency declarations remain
-    /// host assertions: a registry generation cannot authenticate code identity.
+    /// Hook revisions must match the stable token recorded with the native entry.
+    /// Other implementation revisions and all dependency declarations remain host
+    /// assertions. Registration does not authenticate code, and publication
+    /// generations are never implementation revision tokens.
     /// Checked lookups do not inspect arbitrary fields of the returned `T`.
     /// The callback constructs `T` without serde or Clone bounds and should only
     /// perform effect-free resolution. The library invokes no component, grants
@@ -87,7 +89,10 @@ impl<T> FrozenComponents<T> {
                 .map(|binding| {
                     !matches!(
                         binding.component.role,
-                        ComponentRole::Event | ComponentRole::EventHandler | ComponentRole::View
+                        ComponentRole::Event
+                            | ComponentRole::EventHandler
+                            | ComponentRole::View
+                            | ComponentRole::Hook
                     )
                 })
                 .collect(),
@@ -159,7 +164,8 @@ fn invalid_definition(error: aw_control::ValidationError) -> Error {
 /// This transient facade owns no registry or execution authority. Each successful
 /// lookup covers one declared component; repeated lookup of the same exact
 /// component is allowed. Contract versions map to the original leaf's schema
-/// version. Implementation revision tokens remain explicitly host-attested.
+/// version. Hooks additionally check their recorded implementation revision;
+/// other families retain explicitly host-attested implementation revisions.
 pub struct SnapshotResolver<'a> {
     bindings: &'a [ComponentBinding],
     snapshot: &'a ExtensionRegistrySnapshot,
@@ -254,6 +260,32 @@ impl SnapshotResolver<'_> {
             let handler = self.snapshot.event_handler(key)?;
             Self::validate_contract(reference, key.extension(), key.id(), key.schema_version())?;
             Ok((index, handler))
+        })();
+        self.record(result)
+    }
+
+    /// Resolve the exact registered native hook without invoking or installing it.
+    pub fn hook<H: Extension + 'static>(
+        &mut self,
+        reference: &ComponentRef,
+        key: &HookKey<H>,
+    ) -> Result<Arc<H>> {
+        let result = (|| {
+            let index = self.declared(reference, ComponentRole::Hook)?;
+            let hook = self.snapshot.hook(key)?;
+            let descriptor = key.descriptor();
+            Self::validate_contract(
+                reference,
+                &descriptor.extension,
+                &descriptor.id,
+                descriptor.schema_version,
+            )?;
+            if reference.revision != descriptor.implementation_revision {
+                return Err(Error::Conflict(
+                    "snapshot hook implementation revision differs from declared component",
+                ));
+            }
+            Ok((index, hook))
         })();
         self.record(result)
     }
