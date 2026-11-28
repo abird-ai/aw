@@ -289,6 +289,9 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert_eq!(description.origin_agent_ref, agent_ref);
     assert!(!description
         .capabilities
+        .supports(aw_control::Method::HarnessesActivate));
+    assert!(!description
+        .capabilities
         .supports(aw_control::Method::AgentsCreate));
     assert!(!description
         .capabilities
@@ -381,6 +384,25 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     };
     let candidate_receipt = candidate_receipt.clone();
     assert_eq!(candidate_receipt.scope_agent_ref, agent_ref);
+    let unsupported_activation = control.dispatch(request(
+        "activate-without-capability",
+        Call::HarnessesActivate(aw_control::ActivateHarnessRequest {
+            agent_ref: agent_ref.clone(),
+            revision: candidate_receipt.revision.clone(),
+            expected_binding: 1.into(),
+            boundary: aw_control::HarnessActivationBoundary::NextTurn,
+        }),
+        Some("unsupported-activation"),
+    ));
+    assert!(matches!(unsupported_activation.outcome,
+        Outcome::Error(error) if error.code == ErrorCode::Unsupported
+            && error.effect_state == EffectState::NotStarted
+    ));
+    assert!(service
+        .operations()
+        .get(&context, "unsupported-activation")
+        .unwrap()
+        .is_none());
     let candidate_replay = serve(&mut driver, std::slice::from_ref(&candidate_request));
     assert_eq!(
         result(&candidate_replay[0]),
@@ -1088,6 +1110,9 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         // The same connection prepares and inspects private harness metadata.
         let tools = client.list_all_tools().await.unwrap();
         assert!(tools.iter().any(|tool| tool.name == "aw_harnesses_prepare"));
+        assert!(!tools
+            .iter()
+            .any(|tool| tool.name == "aw_harnesses_activate"));
         let mut variant = local_variant.clone();
         variant
             .instructions

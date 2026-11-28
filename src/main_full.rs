@@ -5383,6 +5383,10 @@ impl Host {
         };
         let agent = self.agent.take().ok_or(Error::Storage("agent missing"))?;
         let driver = lifecycle.start_driver(agent, selection)?;
+        let control = match driver.harness_activator() {
+            Some(activator) => Arc::new((*control).clone().with_harness_activator(activator)?),
+            None => control,
+        };
         let (served, shutdown) = transport.block_on(async move {
             let served = aw_mcp::server::serve_stdio(control).await;
             let shutdown = match tokio::task::spawn_blocking(move || driver.shutdown()).await {

@@ -15,6 +15,22 @@ use aw_control::{
 };
 use std::{future::Future, pin::Pin, sync::Arc};
 
+/// Trusted native installation capability bound to an existing caller and origin.
+///
+/// Implementations acquire the original Agent owner and call
+/// `Harnesses::activate_installed` with its actual native Agent. They retain
+/// entered mutation work through response loss; requests never supply code,
+/// provider identity, a replacement runtime, or an authority grant.
+pub trait HarnessActivator: Send + Sync {
+    fn caller(&self) -> &PrincipalId;
+    fn current_agent_ref(&self) -> &str;
+    fn activate(
+        &self,
+        operation_key: &str,
+        request: &aw_control::ActivateHarnessRequest,
+    ) -> Result<aw_control::HarnessActivationReceipt>;
+}
+
 // Only the optional heterogeneous host boundary erases its future. Native
 // Agents::close remains generic over the original lifecycle owner.
 trait BoundAgentCloser: Send + Sync {
@@ -57,6 +73,7 @@ pub struct Control<R: ?Sized> {
     origin_project_ref: String,
     runtime: Arc<R>,
     creator: Option<Arc<dyn AgentCreator>>,
+    harness_activator: Option<Arc<dyn HarnessActivator>>,
     closer: Option<Arc<dyn BoundAgentCloser>>,
 }
 
@@ -69,6 +86,7 @@ impl<R: ?Sized> Clone for Control<R> {
             origin_project_ref: self.origin_project_ref.clone(),
             runtime: self.runtime.clone(),
             creator: self.creator.clone(),
+            harness_activator: self.harness_activator.clone(),
             closer: self.closer.clone(),
         }
     }
@@ -105,6 +123,7 @@ where
             origin_project_ref,
             runtime,
             creator: None,
+            harness_activator: None,
             closer: None,
         })
     }
@@ -123,6 +142,26 @@ where
             ));
         }
         self.creator = Some(creator);
+        Ok(self)
+    }
+
+    /// Enable keyed native activation through this host's original Agent owner.
+    /// The immutable caller/origin binding must match; candidate metadata alone
+    /// does not establish executable availability.
+    pub fn with_harness_activator(mut self, activator: Arc<dyn HarnessActivator>) -> Result<Self> {
+        if activator.caller() != &self.caller
+            || activator.current_agent_ref() != self.origin_agent_ref.as_str()
+        {
+            return Err(Error::Denied(
+                "harness activator binding differs from control origin",
+            ));
+        }
+        if !self.service.harnesses().is_available() {
+            return Err(Error::Denied(
+                "native activation requires a persistent Store",
+            ));
+        }
+        self.harness_activator = Some(activator);
         Ok(self)
     }
 
@@ -276,6 +315,7 @@ where
                     | Call::HarnessesFork(_)
                     | Call::HarnessesDiff(_)
                     | Call::HarnessesBinding(_)
+                    | Call::HarnessesActivate(_)
             )
         {
             return Err(control_error(
@@ -307,6 +347,12 @@ where
                         .capabilities
                         .methods
                         .push(aw_control::Method::AgentsCreate.as_str().to_owned());
+                }
+                if self.harness_activator.is_some() && self.service.harnesses().is_available() {
+                    description
+                        .capabilities
+                        .methods
+                        .push(aw_control::Method::HarnessesActivate.as_str().to_owned());
                 }
                 if self.closer.is_some() {
                     description
@@ -524,6 +570,20 @@ where
                     )
                     .and_then(input_mutation_receipt)
                     .map(ResultValue::InputsSend)
+                    .map_err(|error| host_error(error, EffectState::Unknown))
+            }
+            Call::HarnessesActivate(params) => {
+                let activator = self.harness_activator.as_ref().ok_or_else(|| {
+                    control_error(
+                        ErrorCode::Unsupported,
+                        "This host has no bound native harness activation capability.",
+                        EffectState::NotStarted,
+                    )
+                })?;
+                let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                activator
+                    .activate(key.as_str(), params)
+                    .map(ResultValue::HarnessesActivate)
                     .map_err(|error| host_error(error, EffectState::Unknown))
             }
             Call::HarnessesPrepare(params) => {

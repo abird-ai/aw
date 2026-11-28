@@ -15,16 +15,18 @@ struct GatedProvider {
     calls: Arc<AtomicUsize>,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    prompts: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 
 impl Provider for GatedProvider {
     fn stream<'a>(
         &'a self,
-        _messages: &'a [Message],
+        messages: &'a [Message],
         _model: &'a str,
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
         Box::pin(async move {
+            self.prompts.lock().unwrap().push(messages.to_vec());
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if matches!(call, 0 | 3) {
                 self.entered.notify_one();
@@ -125,7 +127,11 @@ async fn control_result(
 
 #[tokio::test]
 async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_work() {
-    use aw_control::{ObservationOutcome, ObservationValue};
+    use aw_control::{
+        ActivateHarnessRequest, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
+        HarnessActivationBoundary, HarnessDefinition, HarnessLimits, ObservationOutcome,
+        ObservationValue,
+    };
     let actor = PrincipalId::new("internal:fixture:root-driver").unwrap();
     let directory = crate::test_support::temp_dir("root-driver");
     aw_platform::ensure_private_dir(&directory).unwrap();
@@ -158,21 +164,21 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     let calls = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let mut agent = Agent::builder(
-        Arc::new(GatedProvider {
-            calls: calls.clone(),
-            entered: entered.clone(),
-            release: release.clone(),
-        }),
-        AgentOptions::new("fixture", "model"),
-    )
-    .account(
-        AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
-        actor.clone(),
-        "local",
-    )
-    .build()
-    .unwrap();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(GatedProvider {
+        calls: calls.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+        prompts: prompts.clone(),
+    });
+    let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
+        .account(
+            AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
+            actor.clone(),
+            "local",
+        )
+        .build()
+        .unwrap();
     let (view, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
     agent
         .load_history(view.history, Some(Arc::new(journal)))
@@ -191,6 +197,89 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .provider_accounts()
         .select(&actor, "fixture", "model")
         .unwrap();
+    let service = aw_host::Service::from_store(store.clone());
+    let context = aw_host::CallContext::from_trusted_host(&actor, &canonical, &project).unwrap();
+    let components = [
+        ComponentRole::Context,
+        ComponentRole::Strategy,
+        ComponentRole::Route,
+        ComponentRole::Toolset,
+    ]
+    .map(|role| ComponentRef {
+        role,
+        owner: "fixture.driver".into(),
+        id: "original".into(),
+        revision: "native-v1".into(),
+        contract_version: 1,
+    });
+    let mut definition = HarnessDefinition {
+        definition_schema: 1,
+        name: "native root driver".into(),
+        instructions: vec!["Original driver instructions.".into()],
+        context: components[0].clone(),
+        strategy: components[1].clone(),
+        route: components[2].clone(),
+        toolset: components[3].clone(),
+        limits: HarnessLimits {
+            max_model_rounds: 32,
+            max_tool_calls: 128,
+            max_children: 64,
+            max_depth: 8,
+            max_output_bytes: 32 * 1024,
+        },
+        settings: Default::default(),
+        components: components
+            .into_iter()
+            .map(|component| ComponentBinding {
+                component,
+                dependencies: vec![],
+            })
+            .collect(),
+    };
+    let original_harness = service
+        .harnesses()
+        .prepare(&context, "driver-native-original", definition.clone())
+        .unwrap();
+    // Trusted host adoption retains the concrete provider already installed in
+    // this Agent. No transport request can create this native installation.
+    let installation = agent
+        .prepare_frozen_harness(
+            aw_agent_core::HarnessExecutionPin {
+                revision: original_harness.revision.as_str().to_owned(),
+                digest: original_harness.digest.clone(),
+                binding_revision: 1,
+            },
+            definition.instructions.join("\n\n"),
+            definition.limits.try_into().unwrap(),
+            provider.clone(),
+        )
+        .unwrap();
+    store
+        .host_harness_bind_native(
+            &actor,
+            &canonical,
+            &canonical,
+            original_harness.revision.as_str(),
+            &original_harness.digest,
+        )
+        .unwrap();
+    installation.install();
+    definition.instructions = vec!["Updated driver instructions.".into()];
+    let next_harness = service
+        .harnesses()
+        .prepare(&context, "driver-native-next", definition)
+        .unwrap();
+    let activation_request = ActivateHarnessRequest {
+        agent_ref: aw_control::AgentRef::new(canonical.clone()).unwrap(),
+        revision: next_harness.revision.clone(),
+        expected_binding: DecimalU64::new(1),
+        boundary: HarnessActivationBoundary::NextTurn,
+    };
+    let mut activation_arguments = serde_json::to_value(&activation_request).unwrap();
+    activation_arguments.as_object_mut().unwrap().insert(
+        "operation_key".into(),
+        serde_json::json!("driver-native-activate"),
+    );
     let owner =
         actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
             .unwrap();
@@ -211,8 +300,6 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     );
     let lifecycle =
         HostAgentClose::new(store.clone(), actor.clone(), root_close, router.clone()).unwrap();
-    let service = aw_host::Service::from_store(store.clone());
-    let context = aw_host::CallContext::from_trusted_host(&actor, &canonical, &project).unwrap();
     let original = service
         .agents()
         .send(
@@ -227,6 +314,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(original.state, QueueState::Pending);
 
     let driver = lifecycle.start_driver(agent, selection).unwrap();
+    let activator = driver
+        .harness_activator()
+        .expect("actual adopted native Agent");
     assert!(router
         .host_live_owner(&canonical)
         .unwrap()
@@ -239,6 +329,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             project.clone(),
             router.clone(),
         )
+        .unwrap()
+        .with_harness_activator(activator.clone())
         .unwrap(),
     );
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
@@ -262,6 +354,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let tools = client.list_all_tools().await.unwrap();
     assert!(!tools.iter().any(|tool| tool.name == "aw_agents_close"));
+    assert!(tools
+        .iter()
+        .any(|tool| tool.name == "aw_harnesses_activate"));
     for name in ["aw_observations_read", "aw_observations_watch"] {
         assert!(tools.iter().any(|tool| tool.name == name));
     }
@@ -346,6 +441,28 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .await
         .unwrap();
     send(&client, &canonical, "root-three", "third").await;
+    let busy = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.call_tool_once(
+            CallToolRequestParams::new("aw_harnesses_activate")
+                .with_arguments(activation_arguments.as_object().unwrap().clone()),
+        ),
+    )
+    .await
+    .expect("self-MCP activation must reject before waiting for its Turn")
+    .unwrap();
+    let CallToolResponse::Complete(busy) = busy else {
+        panic!("activation rejects synchronously");
+    };
+    assert_eq!(busy.is_error, Some(true));
+    assert_eq!(
+        store
+            .host_harness_binding(&actor, &canonical, &canonical)
+            .unwrap()
+            .unwrap()
+            .binding_revision,
+        1
+    );
     let first_turn_ref = format!("{canonical}/t:1");
     let first_running: ObservationOutcome = serde_json::from_value(
         control_result(
@@ -445,10 +562,37 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(replay.request_id, first.request_id);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
+    let activated: aw_control::HarnessActivationReceipt = serde_json::from_value(
+        control_result(
+            client.peer(),
+            "aw_harnesses_activate",
+            activation_arguments.clone(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(activated.binding.binding_revision.get(), 2);
+    assert_eq!(activated.binding.revision, next_harness.revision);
+    assert!(prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|prompt| prompt[0].content.contains("Original driver instructions.")));
     let fourth = send(&client, &canonical, "root-four", "fourth").await;
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
         .await
         .unwrap();
+    assert!(prompts.lock().unwrap()[3][0]
+        .content
+        .contains("Updated driver instructions."));
+    let replay: aw_control::HarnessActivationReceipt = serde_json::from_value(
+        control_result(client.peer(), "aw_harnesses_activate", activation_arguments).await,
+    )
+    .unwrap();
+    assert_eq!(
+        replay, activated,
+        "historical replay stays observational during a Turn"
+    );
     let pending = send(&client, &canonical, "root-five", "fifth").await;
     let active_ref = format!("{canonical}/t:4");
     let active: ObservationOutcome = serde_json::from_value(
@@ -528,6 +672,25 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(snapshot.admission, aw_store::AgentAdmission::Open);
     assert!(snapshot.active_turn.is_none());
     assert!(!router.has_live_owner(&canonical).unwrap());
+    assert_eq!(
+        activator
+            .activate("driver-native-activate", &activation_request)
+            .unwrap(),
+        activated
+    );
+    let mut stopped_request = activation_request.clone();
+    stopped_request.expected_binding = DecimalU64::new(2);
+    assert!(activator
+        .activate("driver-native-stopped", &stopped_request)
+        .is_err());
+    assert_eq!(
+        store
+            .host_harness_binding(&actor, &canonical, &canonical)
+            .unwrap()
+            .unwrap()
+            .binding_revision,
+        2
+    );
     assert!(service
         .operations()
         .get(&context, "root-five")

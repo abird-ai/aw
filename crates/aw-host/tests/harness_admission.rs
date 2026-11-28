@@ -415,13 +415,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     };
     let rolled_back = service
         .harnesses()
-        .activate_native(
-            &context,
-            "native-rollback",
-            &rollback,
-            &prepared,
-            &mut agent,
-        )
+        .activate_installed(&context, "native-rollback", &rollback, &mut agent)
         .unwrap();
     assert_eq!(rolled_back.binding.binding_revision.get(), 3);
     let binding3 = service
@@ -438,13 +432,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(agent.options().max_output_bytes, 128);
     let replay = service
         .harnesses()
-        .activate_native(
-            &context,
-            "native-activation",
-            &activation,
-            &replacement_prepared,
-            &mut agent,
-        )
+        .activate_installed(&context, "native-activation", &activation, &mut agent)
         .unwrap();
     assert_eq!(replay, activated);
     assert_eq!(agent.harness_execution_pin().unwrap().binding_revision, 3);

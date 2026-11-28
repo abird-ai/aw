@@ -40,7 +40,8 @@ pub use harness::{
 pub mod service;
 #[cfg(feature = "service")]
 pub use service::{
-    AgentCreator, Agents, CallContext, Control, Harnesses, Observations, Operations, Service,
+    AgentCreator, Agents, CallContext, Control, HarnessActivator, Harnesses, Observations,
+    Operations, Service,
 };
 
 #[cfg(feature = "sessions")]

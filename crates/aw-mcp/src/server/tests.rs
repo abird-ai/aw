@@ -125,6 +125,32 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         assert!(decode(method, &arguments).is_err());
     }
 
+    let mut activation = json!({
+        "agent_ref": agent_ref, "revision": "hrev_exact",
+        "expected_binding": "9007199254740993", "boundary": "next_turn",
+    });
+    assert!(!validator(Method::HarnessesActivate).is_valid(&activation));
+    assert!(decode(Method::HarnessesActivate, &activation).is_err());
+    activation["operation_key"] = json!("activate:one");
+    assert!(validator(Method::HarnessesActivate).is_valid(&activation));
+    let request = decode(Method::HarnessesActivate, &activation).unwrap();
+    assert_eq!(request.operation_key.unwrap().as_str(), "activate:one");
+    assert!(
+        matches!(request.call, Call::HarnessesActivate(params) if params.expected_binding.get() == 9_007_199_254_740_993)
+    );
+    activation["boundary"] = json!("immediate");
+    assert!(!validator(Method::HarnessesActivate).is_valid(&activation));
+    assert!(decode(Method::HarnessesActivate, &activation).is_err());
+    activation["boundary"] = json!("next_turn");
+    activation["expected_binding"] = json!("18446744073709551615");
+    assert!(decode(Method::HarnessesActivate, &activation).is_err());
+    activation["expected_binding"] = json!("0");
+    assert!(decode(Method::HarnessesActivate, &activation).is_err());
+    activation["expected_binding"] = json!("1");
+    activation["caller"] = json!("owner");
+    assert!(!validator(Method::HarnessesActivate).is_valid(&activation));
+    assert!(decode(Method::HarnessesActivate, &activation).is_err());
+
     let lookup = json!({"operation_key": "create-helper"});
     assert!(validator(Method::OperationsGet).is_valid(&lookup));
     let request = decode(Method::OperationsGet, &lookup).unwrap();

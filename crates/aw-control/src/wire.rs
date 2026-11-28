@@ -102,10 +102,12 @@ pub enum Method {
     HarnessesDiff,
     #[serde(rename = "harnesses.binding")]
     HarnessesBinding,
+    #[serde(rename = "harnesses.activate")]
+    HarnessesActivate,
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::SystemDescribe,
         Self::AgentsGet,
         Self::AgentsList,
@@ -132,6 +134,7 @@ impl Method {
         Self::HarnessesFork,
         Self::HarnessesDiff,
         Self::HarnessesBinding,
+        Self::HarnessesActivate,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -162,6 +165,7 @@ impl Method {
             Self::HarnessesFork => "harnesses.fork",
             Self::HarnessesDiff => "harnesses.diff",
             Self::HarnessesBinding => "harnesses.binding",
+            Self::HarnessesActivate => "harnesses.activate",
         }
     }
     pub const fn is_mutating(self) -> bool {
@@ -179,6 +183,7 @@ impl Method {
                 | Self::InputsDelete
                 | Self::InputsSend
                 | Self::HarnessesPrepare
+                | Self::HarnessesActivate
         )
     }
     /// Only operations whose original owners retain keyed replay custody.
@@ -193,6 +198,7 @@ impl Method {
                 | Self::InputsDelete
                 | Self::InputsSend
                 | Self::HarnessesPrepare
+                | Self::HarnessesActivate
         )
     }
 }
@@ -486,6 +492,7 @@ pub enum Call {
     HarnessesFork(ForkHarnessRequest),
     HarnessesDiff(DiffHarnessRequest),
     HarnessesBinding(GetHarnessBindingRequest),
+    HarnessesActivate(ActivateHarnessRequest),
 }
 impl Call {
     /// Decode the original typed parameters without normalizing duplicate fields.
@@ -523,6 +530,7 @@ impl Call {
             Method::HarnessesFork => Self::HarnessesFork(serde_json::from_str(params)?),
             Method::HarnessesDiff => Self::HarnessesDiff(serde_json::from_str(params)?),
             Method::HarnessesBinding => Self::HarnessesBinding(serde_json::from_str(params)?),
+            Method::HarnessesActivate => Self::HarnessesActivate(serde_json::from_str(params)?),
         })
     }
 
@@ -554,12 +562,14 @@ impl Call {
             Self::HarnessesFork(_) => Method::HarnessesFork,
             Self::HarnessesDiff(_) => Method::HarnessesDiff,
             Self::HarnessesBinding(_) => Method::HarnessesBinding,
+            Self::HarnessesActivate(_) => Method::HarnessesActivate,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::AgentsCreate(request) => request.validate(),
             Self::HarnessesPrepare(request) => request.validate(),
+            Self::HarnessesActivate(request) => request.validate(),
             Self::HarnessesFork(request) => request.validate(),
             Self::AgentsList(request) => {
                 if request.limit == 0
@@ -683,6 +693,7 @@ impl Serialize for Request {
             Call::HarnessesFork(params) => output.serialize_field("params", params)?,
             Call::HarnessesDiff(params) => output.serialize_field("params", params)?,
             Call::HarnessesBinding(params) => output.serialize_field("params", params)?,
+            Call::HarnessesActivate(params) => output.serialize_field("params", params)?,
         }
         output.end()
     }
@@ -1395,6 +1406,8 @@ pub enum ResultValue {
     HarnessesDiff(DiffHarnessResult),
     #[serde(rename = "harnesses.binding")]
     HarnessesBinding(HarnessBindingLookup),
+    #[serde(rename = "harnesses.activate")]
+    HarnessesActivate(HarnessActivationReceipt),
 }
 impl ResultValue {
     pub fn method(&self) -> Method {
@@ -1425,6 +1438,7 @@ impl ResultValue {
             Self::HarnessesFork(_) => Method::HarnessesFork,
             Self::HarnessesDiff(_) => Method::HarnessesDiff,
             Self::HarnessesBinding(_) => Method::HarnessesBinding,
+            Self::HarnessesActivate(_) => Method::HarnessesActivate,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -1465,6 +1479,7 @@ impl ResultValue {
             Self::HarnessesFork(value) => value.validate(),
             Self::HarnessesDiff(value) => value.validate(),
             Self::HarnessesBinding(value) => value.validate(),
+            Self::HarnessesActivate(value) => value.validate(),
         }
     }
 }
@@ -1515,6 +1530,9 @@ impl Response {
                     return Err(ValidationError(
                         "harness binding differs from requested Agent",
                     ));
+                }
+                (Call::HarnessesActivate(request), ResultValue::HarnessesActivate(value)) => {
+                    value.validate_for(request)?;
                 }
                 (Call::HarnessesPrepare(request), ResultValue::HarnessesPrepare(value)) => {
                     value.validate_for(request)?;
@@ -2470,10 +2488,7 @@ mod tests {
 
         let mut future =
             SystemDescription::baseline(AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap());
-        future
-            .capabilities
-            .methods
-            .push("harnesses.activate".into());
+        future.capabilities.methods.push("harnesses.list".into());
         let advertised = Response::success(
             RequestId::new("describe").unwrap(),
             ResultValue::SystemDescribe(future.clone()),
@@ -2488,10 +2503,9 @@ mod tests {
             .capabilities
             .methods
             .iter()
-            .any(|name| name == "harnesses.activate"));
+            .any(|name| name == "harnesses.list"));
         assert!(
-            decode_request(br#"{"v":2,"id":"r","method":"harnesses.activate","params":{}}"#)
-                .is_err()
+            decode_request(br#"{"v":2,"id":"r","method":"harnesses.list","params":{}}"#).is_err()
         );
 
         // Decode raw bytes: neither duplicate members nor unsupported authority

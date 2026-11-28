@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation and close; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed native activation over the same installed components are implemented. Shared executable activation and component replacement remain targets.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Component replacement and older-closure resolution remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -1479,7 +1479,7 @@ selection, or absence for an unbound Agent. Frozen routing uses that handle
 without registering a replacement or selecting a fallback. Child routes also
 avoid replacing a provider account already held by their parent.
 
-### Implemented expected-binding native activation
+### Implemented expected-binding activation
 
 `aw-host/harness,service` exposes the shared typed request through the native
 embedding boundary:
@@ -1536,12 +1536,54 @@ so an A → B → A race cannot relabel stale preparation. A crash after durable
 publication leaves execution refused until that exact current native binding
 is restored; there is no fallback to the previous composition.
 
-Native activation receipts are recoverable through the existing shared
-`operations.get` as `OperationView::HarnessesActivate`, including attached Rust
-and MCP lookup. Executable `harnesses.activate` is not yet advertised by shared
-Control/MCP: those adapters still need a trusted installer bound to the real
-live Agent owner. Optional preparation/evidence/promotion fields remain target
-contracts and are rejected by the implemented closed request.
+Activation receipts are recoverable through the existing shared `operations.get`
+as `OperationView::HarnessesActivate`, including attached Rust and MCP lookup.
+`Harnesses::activate_installed(context, key, request, &mut agent)` shares the
+same validation and commit path without requiring a second `PreparedHarness`:
+initial trusted native adoption already retained the actual executable custody.
+The generic `activate_native` entry additionally checks its supplied preparation.
+`activate_installed` and the shared installer capability require `aw-host/service`
+alone. The `PreparedHarness`-based `bind_native` and `activate_native` methods
+require both `harness` and `service`.
+
+`aw_host::HarnessActivator` is the optional synchronous host capability:
+
+```rust
+pub trait HarnessActivator: Send + Sync {
+    fn caller(&self) -> &PrincipalId;
+    fn current_agent_ref(&self) -> &str;
+    fn activate(
+        &self,
+        operation_key: &str,
+        request: &aw_control::ActivateHarnessRequest,
+    ) -> aw_agent_core::Result<aw_control::HarnessActivationReceipt>;
+}
+```
+
+`Control::with_harness_activator` requires a persistent Store and matching bound
+caller/origin. Only that configured Control advertises `harnesses.activate`.
+The attached `StdioClient::harnesses_activate(operation_key, request)` and MCP
+`aw_harnesses_activate` use the same closed request and publication receipt.
+No code, replacement runtime or authority grant is accepted in the request.
+
+`BoundAgentDriver::harness_activator()` returns a capability only when its actual
+original Agent already has an installed native binding. This first driver adapter
+serves that Agent only. The CLI MCP serving path attaches the capability when
+present; an unadopted Agent does not advertise activation. Embedders may bind
+the same driver capability to attached or MCP transports through Control.
+
+The driver recovers original key replay before checking runtime availability.
+Fresh activation requires idle original execution; it is rejected while a Turn
+or other original-work constraint remains active, including a self-MCP call from
+inside that Turn. `next_turn` therefore does not wait for a running Turn to end.
+A bounded command is accepted under the same admission fence as Queue claims,
+then processed on the original Agent before the next claim. Dropped reply
+interest does not cancel entered work. Stop/close withdraw admission and settle
+or reject waiting commands; transport loss requires original-key lookup rather
+than automatic retry. Publication remains distinct from ongoing readiness.
+
+Optional preparation/evidence/promotion fields remain target contracts and are
+rejected by the implemented closed request.
 
 ### Resolved preparation and activation — target
 
@@ -1751,8 +1793,8 @@ and current expected_binding. It changes future selection only.
 | harnesses.prepare — implemented metadata | definition; operation_key in envelope | HarnessPrepareReceipt; sole candidate-creation mutation. Native resolved Preparation and generic receipt projection above remain a target |
 | harnesses.diff — implemented | before, after exact revision refs | DiffHarnessResult with endpoints and bounded semantic field/settings/component difference; read |
 | harnesses.binding — implemented selection | agent_ref | HarnessBindingLookup with exact selection or explicit null; active-execution/readiness projection remains a target |
-| Native activate_native — implemented | ActivateHarnessRequest, semantic key, PreparedHarness and exclusive original Agent | HarnessActivationReceipt; compatible instructions/limits, keyed expected-binding CAS and exact native installation |
-| harnesses.activate — shared execution target | agent_ref, revision, expected_binding, boundary; optional preparation_ref, evidence_ref; operation_key | Future configured live-owner installer and explicit readiness projection; not advertised by current Control/MCP |
+| Native activate_native / activate_installed — implemented | ActivateHarnessRequest, semantic key and exclusive original Agent; activate_native also checks PreparedHarness | HarnessActivationReceipt; compatible instructions/limits, keyed expected-binding CAS and exact native installation |
+| harnesses.activate — implemented when configured | agent_ref, revision, expected_binding, boundary; operation_key in envelope | HarnessActivationReceipt through the original adopted Agent driver; idle execution required, optional capability discovery, original-key recovery |
 
 The target harnesses.list uses the ordinary bounded selector/page contract. There is no
 additional define/save-draft operation: authors edit returned values locally,

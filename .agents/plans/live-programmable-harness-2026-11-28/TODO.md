@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Keyed native activation changes instructions/limits over the same installed components with exact restart restoration. Shared executable activation and component replacement remain pending.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Keyed native activation changes instructions/limits over the same installed components with exact restart restoration. Configured shared Control, attached Rust and MCP now activate compatible candidates through the original adopted Agent driver. Component replacement and overlapping older native closures remain pending.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -128,14 +128,21 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Forward child harness gates; preserve provider custody and scoped route cleanup.
 - [x] Qualify migration, native routing, planner/delegation and affected feature cuts; results below.
 
-## Uncommitted
-
-### Expected-binding native activation
+### `3df3c2b` — expected-binding native activation
 
 - [x] Establish canonical activation request/receipt and recover original publication through shared operation lookup.
 - [x] Commit keyed expected-binding activation through the original Store while retaining native preparation and actual authority.
 - [x] Replace instructions/limits over the same installed composition, preserving original custody and exact restart restoration.
 - [x] Qualify real native execution, stale/replayed requests, rollback, original-work quiescence and affected dependency cuts; results below.
+
+## Uncommitted
+
+### Original-driver activation across shared APIs
+
+- [x] Bind optional executable activation to the original already-adopted Agent driver, without a second Agent or resolver.
+- [x] Reuse installed native custody through a shared service helper and the original admission fence.
+- [x] Expose the canonical keyed request/receipt through configured Control, attached Rust and MCP.
+- [x] Qualify real driver execution, active-work refusal, replay/response loss, shutdown and affected feature cuts; results below.
 
 ### Plan and coordination
 
@@ -1447,7 +1454,7 @@ custody, remaining public facets and HP-1–3/V1–V7 exits remain open.
 ### Native activation checkpoint — 2026-11-29
 
 Baseline: signed `da2c48060a1dbef682e422c5e9559d490779b6e2`.
-This slice is uncommitted; no push.
+Committed as signed `3df3c2bd587f9914e65d98972e7ef1a55287d1ce`; no push.
 
 - Canonical `ActivateHarnessRequest` requires exact Agent/candidate, positive
   expected binding and explicit next-Turn boundary. `HarnessActivationReceipt`
@@ -1521,3 +1528,66 @@ expose executable activation through shared Control/attached Rust/MCP. Exact
 resolution of older retained closures, atomic component publication,
 continuation/retirement custody, remaining public facets and HP-1–3/V1–V7 exits
 remain open.
+
+### Shared original-driver activation checkpoint — 2026-11-29
+
+Baseline: signed `3df3c2bd587f9914e65d98972e7ef1a55287d1ce`.
+This slice is uncommitted; no push.
+
+- Added canonical keyed `harnesses.activate` Call/Method/result/schema, attached
+  `StdioClient::harnesses_activate` and MCP `aw_harnesses_activate`. Successful
+  responses correlate the exact Agent, candidate and expected next generation.
+- Optional `HarnessActivator` binds the trusted caller/origin to persistent
+  Control. Discovery advertises activation only when that capability exists;
+  absence returns Unsupported/NotStarted without original mutation custody.
+- `Harnesses::activate_installed` shares native validation/CAS/installation while
+  reusing the Agent's already retained concrete closure. It needs `service`
+  alone; generic preparation methods retain their additional `harness` feature.
+- The original driver exposes the capability only for an adopted native Agent.
+  Its bounded commands share the Queue admission mutex and run before the next
+  claim. Preflight rejects active original work before enqueue; a self-MCP call
+  cannot wait on its own Turn. Bounded wake draining cannot starve queue claims.
+- Key replay precedes availability, including after withdrawal. Existing entered
+  mutation work survives response loss. Stop/close reject or release remaining
+  waiters. The first adapter targets its own bound Agent; the CLI attaches it
+  conditionally. Unadopted hosts continue to omit executable activation.
+
+Validation passed:
+
+```sh
+cargo test -p aw-control --features schema --lib --locked --offline
+cargo test -p aw-client --test control --locked --offline
+cargo test -p aw-mcp --features server --lib --locked --offline
+cargo test -p aw-host --features harness,service --test harness_admission --locked --offline
+cargo test -p aw-cli --no-default-features --features mcp-server,client --test host_control --locked --offline -- --test-threads=1
+cargo test -p aw-cli --lib --no-default-features --features mcp-server,client --locked --offline agent_lifecycle::driver_tests::original_root_driver_coalesces_wakes_and_detaches_without_cancelling_work -- --exact --test-threads=1
+cargo check -p aw-cli --locked --offline
+cargo check -p aw-host --no-default-features --features service --locked --offline
+cargo check -p aw-host --no-default-features --features harness --locked --offline
+cargo check -p aw-control --no-default-features --locked --offline
+cargo clippy -p aw-cli -p aw-control -p aw-host -p aw-client -p aw-mcp --features aw-host/harness --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-host -p aw-control -p aw-client -p aw-mcp --features aw-host/service,aw-mcp/server --lib --locked --offline --no-deps -- -D warnings
+```
+
+Results: 45 distinct tests passed (14 control, five attached client, 23 MCP,
+one native activation, one original stdio/SDK/MCP compatibility scenario and
+one original-driver scenario). The driver scenario uses the same actual
+provider, observes original instructions for the first three Turns and updated
+instructions on the fourth, and checks busy rejection plus replay during a Turn
+and after shutdown. The attached fixture qualifies precision, uncertain receipt
+recovery and malformed replies; it is not claimed as native execution evidence.
+
+The initial driver run exposed an unsupported fixture output ceiling; the
+fixture now uses 32 KiB and passes with an Actor Envelope derived from its actual
+installed options. No production behavior was relaxed. Full CLI compilation,
+strict library Clippy and smaller feature cuts pass. Reduced CLI builds retain
+only the three previously recorded dead-code warnings. All 16 changed Rust
+roots pass formatting; owned whitespace, 15 JSON examples and 41 relative links
+pass. There are 20 owned paths and the scoped index is clean. No dependency,
+lockfile or schema change. Rust/Cargo 1.95.0 is qualified here; pinned 1.98.1 is not.
+
+Independent review found no outstanding must-fix. Remaining foundation work:
+exact component resolution and atomic composition publication, overlapping old
+closures, continuation/state retirement, remaining public facets and HP-1–3
+exit qualification. This slice does not make arbitrary component replacement
+or in-Turn activation executable.

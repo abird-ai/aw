@@ -941,9 +941,17 @@ tables or reserve migration numbers.
 - Rollback is a normal new keyed activation. Reopen restores the exact current
   binding generation; missing preparation refuses effects. Original Turn
   associations remain immutable.
-- Shared Control/MCP can inspect activation receipts through operations.get.
-  Executable activation still needs a real live-owner installer capability;
-  overlapping old native closures and component registry replacement remain open.
+- Shared Control, attached Rust and MCP execute activation when bound to an
+  optional caller/origin-matched native installer. The original driver exposes
+  that capability only for its already-adopted Agent; default unadopted hosts
+  omit it from discovery. Receipt recovery uses existing operations.get.
+- Driver commands use the original Queue admission fence and execute before the
+  next claim. Active work is rejected before waiting, so a self-MCP activation
+  cannot wait on its own Turn. Response loss does not cancel entered work;
+  shutdown/close reject remaining waiters without creating a new runtime owner.
+- Installed activation reuses retained concrete custody without a redundant
+  preparation argument. Overlapping older native closures, arbitrary component
+  replacement and atomic component publication remain open.
 
 ### Entry and exit
 

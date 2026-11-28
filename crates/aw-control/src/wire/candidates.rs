@@ -617,6 +617,43 @@ mod tests {
         stale.expected_binding = DecimalU64::new(2);
         assert!(activated.validate_for(&stale).is_err());
         let activation_key = OperationKey::new("activate:one").unwrap();
+        assert!(Method::HarnessesActivate.is_mutating());
+        assert!(Method::HarnessesActivate.requires_operation_key());
+        assert!(!crate::SystemDescription::baseline(agent_ref.clone())
+            .capabilities
+            .supports(Method::HarnessesActivate));
+        assert!(Request::new(
+            RequestId::new("activation").unwrap(),
+            Call::HarnessesActivate(activation.clone()),
+            None
+        )
+        .is_err());
+        let activation_request = Request::new(
+            RequestId::new("activation").unwrap(),
+            Call::HarnessesActivate(activation.clone()),
+            Some(activation_key.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            decode_request(&serde_json::to_vec(&activation_request).unwrap()).unwrap(),
+            activation_request
+        );
+        let activation_response = Response::success(
+            activation_request.id.clone(),
+            ResultValue::HarnessesActivate(activated.clone()),
+        );
+        decode_response(&serde_json::to_vec(&activation_response).unwrap())
+            .unwrap()
+            .validate_for(&activation_request)
+            .unwrap();
+        let mut wrong_activation = activated.clone();
+        wrong_activation.binding.revision = HarnessRevisionRef::new("hrev_other").unwrap();
+        assert!(Response::success(
+            activation_request.id.clone(),
+            ResultValue::HarnessesActivate(wrong_activation)
+        )
+        .validate_for(&activation_request)
+        .is_err());
         let activation_lookup = Request::new(
             RequestId::new("activation-lookup").unwrap(),
             Call::OperationsGet(crate::GetOperationRequest {

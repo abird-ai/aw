@@ -51,6 +51,7 @@ impl Method {
             Self::HarnessesFork => input_schema::<ForkHarnessRequest>(),
             Self::HarnessesDiff => input_schema::<DiffHarnessRequest>(),
             Self::HarnessesBinding => input_schema::<GetHarnessBindingRequest>(),
+            Self::HarnessesActivate => input_schema::<ActivateHarnessRequest>(),
         }
     }
 }

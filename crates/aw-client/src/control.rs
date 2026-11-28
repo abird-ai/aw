@@ -18,11 +18,12 @@
 
 use crate::{Error, Result};
 use aw_control::{
-    AddInputsRequest, AgentAccessView, AgentPage, AgentRef, AgentView, Call, CancelReceipt,
-    CancelTurnRequest, CloseAgentRequest, CreateAgentRequest, DeleteInputsRequest, DescribeRequest,
-    DiffHarnessRequest, DiffHarnessResult, EditAgentRequest, EditInputRequest, ForkHarnessRequest,
-    ForkHarnessResult, GetAgentRequest, GetHarnessBindingRequest, GetHarnessRequest, GetJobRequest,
-    GetOperationRequest, HarnessBindingLookup, HarnessPrepareReceipt, HarnessRevision,
+    ActivateHarnessRequest, AddInputsRequest, AgentAccessView, AgentPage, AgentRef, AgentView,
+    Call, CancelReceipt, CancelTurnRequest, CloseAgentRequest, CreateAgentRequest,
+    DeleteInputsRequest, DescribeRequest, DiffHarnessRequest, DiffHarnessResult, EditAgentRequest,
+    EditInputRequest, ForkHarnessRequest, ForkHarnessResult, GetAgentRequest,
+    GetHarnessBindingRequest, GetHarnessRequest, GetJobRequest, GetOperationRequest,
+    HarnessActivationReceipt, HarnessBindingLookup, HarnessPrepareReceipt, HarnessRevision,
     HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission, InputText, JobLookup,
     ListAgentAccessRequest, ListAgentsRequest, ListInputsRequest, ObservationOutcome, OperationKey,
     OperationLookup, OperationView, Outcome, PrepareHarnessRequest, ReadInputRequest,
@@ -319,6 +320,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             | ResultValue::InputsEdit(receipt)
             | ResultValue::InputsDelete(receipt)
             | ResultValue::InputsSend(receipt) => Ok(receipt),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Activate a compatible candidate through the owner's configured native
+    /// installer. After uncertainty, inspect this original key; no retry or
+    /// fallback is automatic. Existing admitted work remains under its owner.
+    pub async fn harnesses_activate(
+        &mut self,
+        operation_key: OperationKey,
+        request: ActivateHarnessRequest,
+    ) -> Result<HarnessActivationReceipt> {
+        match self
+            .call(Call::HarnessesActivate(request), Some(operation_key))
+            .await?
+        {
+            ResultValue::HarnessesActivate(receipt) => Ok(receipt),
             _ => self.unexpected_result(),
         }
     }

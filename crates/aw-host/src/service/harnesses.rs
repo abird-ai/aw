@@ -113,6 +113,39 @@ impl Harnesses<'_> {
         prepared: &crate::harness::PreparedHarness<T>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_control::HarnessActivationReceipt> {
+        self.activate_installed_inner(
+            context,
+            operation_key,
+            request,
+            Some((prepared.definition(), prepared.digest())),
+            agent,
+        )
+    }
+
+    /// Activate compatible candidate metadata over this Agent's retained native
+    /// composition. Initial adoption already attested the concrete components;
+    /// replacement preserves those handles and their original provider exactly.
+    ///
+    /// No executable component comes from the request or candidate. Historical
+    /// replay returns its original receipt without requiring native installation.
+    pub fn activate_installed(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        request: &aw_control::ActivateHarnessRequest,
+        agent: &mut aw_agent_core::Agent,
+    ) -> Result<aw_control::HarnessActivationReceipt> {
+        self.activate_installed_inner(context, operation_key, request, None, agent)
+    }
+
+    fn activate_installed_inner(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        request: &aw_control::ActivateHarnessRequest,
+        prepared: Option<(&HarnessDefinition, &str)>,
+        agent: &mut aw_agent_core::Agent,
+    ) -> Result<aw_control::HarnessActivationReceipt> {
         let activation = match self.store.host_harness_activate_prepare(
             context.caller,
             context.current_agent_ref,
@@ -125,9 +158,10 @@ impl Harnesses<'_> {
         require_native_agent(context, request.agent_ref.as_str(), agent)?;
         let expected = activation.expected_pin();
         let candidate = self.get(context, request.revision.as_str())?;
-        if candidate.digest != prepared.digest()
-            || &candidate.definition != prepared.definition()
-            || candidate.digest != activation.next_pin().digest
+        if candidate.digest != activation.next_pin().digest
+            || prepared.is_some_and(|(definition, digest)| {
+                candidate.digest != digest || &candidate.definition != definition
+            })
         {
             return Err(aw_agent_core::Error::Conflict(
                 "native preparation differs from the activation candidate",
@@ -243,7 +277,6 @@ impl Harnesses<'_> {
     }
 }
 
-#[cfg(feature = "harness")]
 fn require_native_agent(
     context: &CallContext<'_>,
     agent_ref: &str,

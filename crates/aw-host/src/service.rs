@@ -34,7 +34,7 @@ pub use aw_store::{
     AgentInputPlanView, AgentInputSummary, AgentInputText,
 };
 pub use aw_store::{ObservationOutcome, ObservationValue};
-pub use control::Control;
+pub use control::{Control, HarnessActivator};
 pub use execution::{AgentExecutionOwner, Jobs};
 pub use harnesses::Harnesses;
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};

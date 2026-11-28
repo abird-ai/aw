@@ -35,6 +35,12 @@ async fn next_request(reader: &mut BufReader<DuplexStream>) -> Request {
     decode_request(line.trim_end().as_bytes()).unwrap()
 }
 async fn handshake(stream: DuplexStream) -> BufReader<DuplexStream> {
+    handshake_with_methods(stream, &[]).await
+}
+async fn handshake_with_methods(
+    stream: DuplexStream,
+    methods: &[Method],
+) -> BufReader<DuplexStream> {
     let mut reader = BufReader::new(stream);
     write_json(
         reader.get_mut(),
@@ -51,12 +57,14 @@ async fn handshake(stream: DuplexStream) -> BufReader<DuplexStream> {
     let request = next_request(&mut reader).await;
     assert_eq!(request.method(), Method::SystemDescribe);
     assert!(request.operation_key.is_none());
+    let mut description = SystemDescription::baseline(origin());
+    description
+        .capabilities
+        .methods
+        .extend(methods.iter().map(|method| method.as_str().to_owned()));
     write_json(
         reader.get_mut(),
-        &Response::success(
-            request.id,
-            ResultValue::SystemDescribe(SystemDescription::baseline(origin())),
-        ),
+        &Response::success(request.id, ResultValue::SystemDescribe(description)),
     )
     .await;
     reader
@@ -886,7 +894,7 @@ async fn invalid_or_oversized_replies_and_wrong_attachment_origin_fail_closed() 
 }
 
 #[tokio::test]
-async fn harness_candidates_share_receipt_recovery_and_read_only_authoring() {
+async fn harness_candidates_and_activation_share_original_receipt_recovery() {
     let components = [
         ComponentRole::Context,
         ComponentRole::Strategy,
@@ -936,7 +944,7 @@ async fn harness_candidates_share_receipt_recovery_and_read_only_authoring() {
     let peer_receipt = receipt.clone();
     let (client, server) = duplex(4096);
     let peer = tokio::spawn(async move {
-        let mut reader = handshake(server).await;
+        let mut reader = handshake_with_methods(server, &[Method::HarnessesActivate]).await;
         let prepared = next_request(&mut reader).await;
         assert_eq!(
             prepared.operation_key.as_ref().unwrap().as_str(),
@@ -1067,6 +1075,77 @@ async fn harness_candidates_share_receipt_recovery_and_read_only_authoring() {
             )
             .await;
         }
+        // Transport fixture only: original native execution is qualified by
+        // the real host/driver scenario, not by these serialized receipts.
+        let activation = next_request(&mut reader).await;
+        assert_eq!(
+            activation.operation_key.as_ref().unwrap().as_str(),
+            "activate:one"
+        );
+        let Call::HarnessesActivate(parameters) = &activation.call else {
+            panic!("expected activation");
+        };
+        assert_eq!(parameters.agent_ref.as_str(), OTHER);
+        assert_eq!(parameters.expected_binding.get(), LARGE);
+        assert_eq!(parameters.revision, peer_receipt.revision);
+        let activation_receipt = HarnessActivationReceipt {
+            request_id: "ho_activation".into(),
+            binding: HarnessBinding {
+                agent_ref: parameters.agent_ref.clone(),
+                revision: parameters.revision.clone(),
+                digest: peer_receipt.digest.clone(),
+                binding_revision: DecimalU64::new(LARGE + 1),
+            },
+        };
+        write_json(
+            reader.get_mut(),
+            &Response::error(
+                activation.id.clone(),
+                ControlError::new(
+                    ErrorCode::UnknownOutcome,
+                    "Inspect original activation custody.",
+                    EffectState::Unknown,
+                )
+                .unwrap(),
+            ),
+        )
+        .await;
+        let lookup = next_request(&mut reader).await;
+        assert!(lookup.operation_key.is_none());
+        assert!(
+            matches!(&lookup.call, Call::OperationsGet(request) if request.operation_key.as_str() == "activate:one")
+        );
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                lookup.id,
+                ResultValue::OperationsGet(OperationLookup {
+                    operation_key: OperationKey::new("activate:one").unwrap(),
+                    operation: Some(OperationView::HarnessesActivate(activation_receipt.clone())),
+                }),
+            ),
+        )
+        .await;
+        let replay = next_request(&mut reader).await;
+        assert_eq!(replay.call, activation.call);
+        assert_eq!(replay.operation_key, activation.operation_key);
+        assert_ne!(replay.id, activation.id);
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                replay.id,
+                ResultValue::HarnessesActivate(activation_receipt.clone()),
+            ),
+        )
+        .await;
+        let mismatched = next_request(&mut reader).await;
+        let mut wrong = activation_receipt;
+        wrong.binding.binding_revision = DecimalU64::new(LARGE + 2);
+        write_json(
+            reader.get_mut(),
+            &Response::success(mismatched.id, ResultValue::HarnessesActivate(wrong)),
+        )
+        .await;
     });
     let (read, write) = split(client);
     let mut client = StdioClient::attach(read, write).await.unwrap();
@@ -1131,7 +1210,41 @@ async fn harness_candidates_share_receipt_recovery_and_read_only_authoring() {
             }),
         }
     );
+    let activation_key = OperationKey::new("activate:one").unwrap();
+    let activation = ActivateHarnessRequest {
+        agent_ref: AgentRef::new(OTHER).unwrap(),
+        revision: HarnessRevisionRef::new("hrev_original").unwrap(),
+        expected_binding: DecimalU64::new(LARGE),
+        boundary: HarnessActivationBoundary::NextTurn,
+    };
+    let Error::Control(error) = client
+        .harnesses_activate(activation_key.clone(), activation.clone())
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected uncertain activation");
+    };
+    assert_eq!(error.effect_state, EffectState::Unknown);
+    let recovered = client.operation(&activation_key).await.unwrap();
+    let Some(OperationView::HarnessesActivate(recovered)) = recovered.operation else {
+        panic!("expected activation custody");
+    };
+    assert_eq!(recovered.binding.binding_revision.get(), LARGE + 1);
+    assert_eq!(
+        client
+            .harnesses_activate(activation_key, activation.clone())
+            .await
+            .unwrap(),
+        recovered
+    );
     assert!(client.is_connected());
+    assert!(matches!(
+        client
+            .harnesses_activate(OperationKey::new("activate:wrong").unwrap(), activation)
+            .await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(!client.is_connected());
     peer.await.unwrap();
 
     // Both direct preparation and its recovered receipt remain bound to the
