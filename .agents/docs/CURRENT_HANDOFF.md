@@ -6,7 +6,116 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current native Prompt Tool visibility checkpoint — 2026-11-30
+## Current scoped native Tool callback inspection checkpoint — 2026-11-30
+
+Signed entry HEAD: `cf510a25f01dc11dc2587a932a051582eb5b7e4e`
+(`feat(harness): restrict native prompt tool visibility`), exact parent
+`08970703e95431b8c262431ffa5d11589de02976`, author time **03:39:00 +08:00**.
+All 21 owned hashes matched the prior 17-test checkpoint; exact tree, SSH
+signature and expected-parent publication verified. Unrelated staging stayed
+opaque. Prior native visibility qualification is signed, not recounted below.
+
+The **uncommitted Tool callback inspection slice** extends the existing optional
+NativeToolInspection to original ToolCall and serial/parallel ToolResult.
+A crate-private Copy enum distinguishes prospective Prompt selection/mask from
+a borrow of the originating invocation's existing specs vector. No public field,
+registry or retained cache is added. Tool visible intersects those actual
+declarations, explicit metadata scope and current original allows_bound;
+registered/callable retain their independent meanings and explicit empty stays
+empty. Original authority-segment reprojection replaces specs before later work.
+
+The dispatcher checks actual event kind before entry. Tool callbacks never probe
+the Prompt visibility getter and receive no mutation port. Generic/auxiliary/
+Step/observation dispatch remains absent. Exact original scope validation,
+callback timeout/panic/cancellation and continuation custody remain unchanged.
+
+ToolCall remains after the whole-batch declaration, authority and argument fences
+and before intents/effects. ToolResult remains after factual settlement; parallel
+execution persists all wave receipts before its first result callback. Existing
+per-call result limits and live authority still gate publication to the model.
+
+A real companion-capability policy qualifies both serial and actual two-read-wave
+execution. Hiding the companion during Prompt leaves it callable but undeclared;
+the ToolCall policy denies both proposed work Tools before any intent/effect.
+Explicit intended-verdict markers prevent a caught panic from masquerading as
+that proof. Fresh preparation restores the companion. Result redaction changes
+model text while factual receipts stay original. Oversized projection and
+revocation across an awaited callback stop before a later model invocation,
+preserving completed effects and receipts.
+
+**19 distinct focused tests pass:** core scope/dispatcher 8, instruction units 6,
+three core integration scenarios, native activation/restart 1 and original driver 1.
+Both strict core cuts and all three strict host cuts pass. Default/minimal CLI,
+kernel alloc and dependency exclusions pass; counts remain 94/249/1. Minimal
+retains only configured_agent_options/local_provider_account warnings.
+Rust/Cargo 1.95.0; six-file formatting and scoped whitespace pass. Independent
+review found no production blocker; its denial-proof gap was corrected and the
+final exact scenario explicitly recompiled and passed. All owned job output was
+consumed/ACKed; exact commands and limits are in the latest plan TODO.
+
+**Git checkpoint:** main, **20 ahead / 0 behind** locally recorded origin/main at
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch or push.
+Thirteen tracked owned paths remain unstaged: six Rust and seven docs; owned
+index empty. Rust: core src/{agent,extension,hooks,instructions,tool}.rs and
+tests/parallel_read_waves.rs. No new files, dependencies, manifest/lockfile,
+Store/schema, wire or Process ABI changes. Product 0.15.0 and Store71/conditional
+archive5/replica6/JSONL2/portableAW2 remain. Full handoff §12 and Appendix A retain
+their historical bytes.
+
+**Next bounded executable boundary:** scoped read-only Tool inspection for an
+existing native ContextProgram, with a capability-aware context recipe as the
+real consumer.
+
+ContextInput already borrows the original prompt, identity and authorized
+pending ContextBlocks. Add a default-absent ContextProgram::tool_scope and a
+read-only tools accessor on that existing input. Reuse original
+NativeToolInspectionHost in Prompt mode with the retained Toolset and no mask;
+Context evaluation precedes Prompt Hooks, so visible is prospective, never a
+claim about final provider declarations. No mutation or invocation port belongs
+in this slice.
+
+Validate exact owner/registrations at fixed builder/fresh-execution configuration,
+selected FrozenHarnessInstallation::with_context_program preparation before CAS,
+retained Context in unchanged replacement, and each callback. Scope-getter panic
+handling must be explicit; the existing context_program::project catch protects
+authored project construction/polling,
+not an earlier getter. Preserve original timeout/cancellation and current
+authority checks. Propagate selected preparation failure through original host
+initial/restoration and activation paths rather than publishing invalid custody.
+
+Extend an existing native Context scenario: choose/order/prefix already captured
+Tool-specific documentation according to current scoped callable/selected Tools.
+Assert actual model context and original selected/discarded/prefix evidence;
+cover default absence, foreign/stale scope refusal, revocation across await and
+fresh original-owner captures after restart. Retain original ContextFlow capture,
+admission and source authority; later authority segments reuse admitted Context
+without rerunning the recipe. No new source lookup, registry, cache or ledger.
+
+Native Tool invocation remains a separate open gate. Prompt preparation precedes
+journal admission and TurnMachine creation; ToolCall is inside original
+whole-batch validation, and ToolResult follows factual settlement. Adding a
+borrowed field to owned Clone ToolContext would require a separate audit of
+detached operation custody. An eventual call consumer must reuse original prepare_tool →
+acknowledged ToolStarted → intent_recorded → current authority → start_effect →
+factual settlement, with original causal limits, cancellation and execution
+ownership. Do not add a direct Tool::execute path or a second ledger.
+
+General visibility replacement, wider role ports, complete invocation scopes/
+causal budgets and Process ABI3 remain open. ABI2 cannot accept nested ctx calls.
+No existing request-cache or mutable Extension State consumer was found; do not
+manufacture one to close those gates.
+
+Independent auxiliary selection, admitted old/new overlap, continuation/State
+retirement, State values/CAS/migration, broader Route/Context, pipeline/controller
+Strategy and full HP-1–3/V1–V7 remain open. Pinned Rust 1.98.1 and broader
+workspace/platform/performance qualification remain untested.
+
+No second commit/push, new worktree, UX/staging inspection or frozen physical
+Sandbox change.
+
+## Prior native Prompt Tool visibility checkpoint — 2026-11-30
+
+This prior pre-commit snapshot is now signed in cf510a2 as recorded above.
 
 Signed entry HEAD: `08970703e95431b8c262431ffa5d11589de02976`
 (`feat(harness): expose scoped tools to instruction programs`), exact parent

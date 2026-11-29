@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Signed checkpoint `f1ad21c` composes checked native State declarations and typed owner handles through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Signed checkpoint `d0b1fd5` adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter. Signed checkpoint `ac016eb` binds pending-context captures to original admission; signed `dc7dce8` preserves durable order, repetitions and empty evidence through ContextFlow, archive and replication (Store schema 69). Signed checkpoint `5ee840e` adds native ContextProgram ordering; signed `51ce053` adds explicit selected/discarded partitions under original full-set authority and admission. Signed checkpoint `1a6063b` adds exact bounded UTF-8 prefixes with per-occurrence evidence through Store schema 70, archive v4 and replica v5, retaining legacy full-text representations. Signed checkpoints `ba2caac`, `bfcb442`, `8e8afc4`, `d3cc03a` and `d9ee39d` add checked native Context selection, admitted Context retention, original-loop Strategy, Toolset selection and same-account Route selection. Signed `09e2857` carries typed Tool declaration evidence through original per-attempt admission, journals and recovery, with Store71/JSONL2/archive5/portableAW2/replica6 reader gates. Signed `e5c25dd` exposes scoped borrowed Tool inspection during native Prompt callbacks, retaining original owner/registration proof and current ToolPolicy/Envelope checks. Signed `0897070` forwards explicit optional scopes through typed instruction programs. The uncommitted native Prompt visibility slice adds separately authorized scoped restriction before original final declarations/evidence, preserving current authority and monotone composition. Unchanged handles and component dependencies remain exact; original CAS/replay, current authority and self-MCP busy refusal remain. Broader source selection and later-segment semantics remain open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Signed checkpoint `f1ad21c` composes checked native State declarations and typed owner handles through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Signed checkpoint `d0b1fd5` adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter. Signed checkpoint `ac016eb` binds pending-context captures to original admission; signed `dc7dce8` preserves durable order, repetitions and empty evidence through ContextFlow, archive and replication (Store schema 69). Signed checkpoint `5ee840e` adds native ContextProgram ordering; signed `51ce053` adds explicit selected/discarded partitions under original full-set authority and admission. Signed checkpoint `1a6063b` adds exact bounded UTF-8 prefixes with per-occurrence evidence through Store schema 70, archive v4 and replica v5, retaining legacy full-text representations. Signed checkpoints `ba2caac`, `bfcb442`, `8e8afc4`, `d3cc03a` and `d9ee39d` add checked native Context selection, admitted Context retention, original-loop Strategy, Toolset selection and same-account Route selection. Signed `09e2857` carries typed Tool declaration evidence through original per-attempt admission, journals and recovery, with Store71/JSONL2/archive5/portableAW2/replica6 reader gates. Signed `e5c25dd` exposes scoped borrowed Tool inspection during native Prompt callbacks, retaining original owner/registration proof and current ToolPolicy/Envelope checks. Signed `0897070` forwards explicit optional scopes through typed instruction programs. Signed `cf510a2` adds separately authorized native Prompt visibility restriction before original final declarations/evidence, preserving current authority and monotone composition. The uncommitted Tool-stage inspection slice borrows actual originating invocation declarations at original ToolCall/ToolResult callbacks; current authority still filters each read and mutation stays Prompt-only. Unchanged handles and component dependencies remain exact; original CAS/replay, current authority and self-MCP busy refusal remain. Broader source selection and later-segment semantics remain open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -2615,7 +2615,7 @@ selected auxiliary declarations or overlapping admitted execution.
 ### Implemented scoped native Prompt Tool inspection (`e5c25dd`)
 
 `HookContext.tools: Option<NativeToolInspection<'a>>` exposes borrowed native
-metadata during original Agent Prompt preparation. The single `Extension::on_hook`
+metadata during original Agent Prompt preparation and Tool callbacks. The single `Extension::on_hook`
 callback remains; `tool_scope() -> Option<&ToolSelection>` defaults to None.
 Trusted host code captures the explicit disclosure subset with the original
 `ToolBindingAuthority::select_tools` and supplies it to its native Hook.
@@ -2626,12 +2626,12 @@ Hook's name nor portable component metadata grants discovery or execution.
 |---|---|
 | `registered()` | Cached schemas in the exact host-selected disclosure subset |
 | `callable()` | That subset intersected with current availability and original ToolPolicy/Envelope |
-| `visible()` | Callable subset intersected with the currently selected model Toolset |
+| `visible()` | Callable subset intersected with prospective Prompt selection/mask, or actual declarations of the originating model invocation |
 
 Reads return bounded Vec<ToolSpec> metadata and never call Tool::spec again.
 The original limit32 and per-registration schema bounds apply; provider128 KiB
 aggregate enforcement remains at final declaration preparation, not at inspection.
-The private view retains the original actor, registry, policy, selected Toolset
+The private view retains the original actor, registry, policy, declaration boundary
 and live AgentStepGate. Editing public HookContext identity cannot retarget it.
 Callability and visibility run existing allows_bound on every read, including
 after an await. Observed metadata grants no future invocation permission.
@@ -2646,8 +2646,9 @@ detached static capability. Existing ToolSelection retention remains unchanged.
 
 Prompt visible() is prospective: the original Agent still recomputes actual Tool
 declarations and their evidence after the awaited Hook, under original authority.
-Other stages, auxiliary/direct calls and observations expose None. Default Hooks
-retain None; the typed instruction adapter's explicit opt-in is described below.
+Original ToolCall/ToolResult instead read actual originating declarations as described
+below. Other stages, auxiliary/direct dispatch and observations expose None. Default
+Hooks retain None; the typed instruction adapter's explicit opt-in is described below.
 Generic dispatch clears an incoming port rather than forwarding another context.
 
 Existing external HookContext struct literals must add `tools: None`; existing
@@ -2681,7 +2682,7 @@ This authoring capability remains read-only. The separate native Prompt restrict
 below supplies no mutation authority to instruction programs; native Tool
 invocation remains open.
 
-### Implemented native Prompt Tool visibility restriction (uncommitted)
+### Implemented native Prompt Tool visibility restriction (`cf510a2`)
 
 The trusted original ToolBindingAuthority mints a distinct ToolVisibilityScope
 through authorize_tool_visibility(names). It privately retains the original
@@ -2718,6 +2719,43 @@ External HookContext literals add tool_visibility:None. No serde/wire/Process AB
 Store schema, manifest or dependency change. General set_visible replacement,
 native Tool invocation, wider role ports and complete invocation budgets remain
 open. The current native method is deliberately named restrict_visible.
+
+### Implemented scoped native Tool callback inspection (uncommitted)
+
+Original Agent ToolCall and both serial/parallel ToolResult callbacks now supply
+the same optional NativeToolInspection to an Extension declaring an exact
+tool_scope. The public API is unchanged. A private Copy declaration enum separates
+prospective Prompt selection/mask from a borrow of the originating model
+invocation's existing ToolSpec vector.
+
+Tool-stage visible() intersects that actual vector, the explicit disclosure scope
+and current original allows_bound. An explicit empty declaration slice stays
+empty; registered/callable keep their independent semantics. Current Toolset or
+a later Prompt mask cannot replace the originating invocation's declarations.
+Original authority-segment reprojection replaces specs before later model work;
+the callback borrows that existing owner and adds no retained cache.
+
+Dispatch validates declaration mode against the actual event variant before
+callback entry. ToolCall/ToolResult never probe tool_visibility_scope and receive
+no mutation port, even when the same Hook separately declares Prompt mutation.
+Generic/auxiliary/Step/observation dispatch remains unavailable. Original exact
+scope validation, timeout, panic, cancellation and continuation handling remain.
+
+ToolCall stays after the whole-batch declaration/current-authority/argument fence
+and before durable intents/effects. ToolResult stays after factual settlement;
+parallel execution persists every wave receipt before any result callback.
+A projected result still passes original per-call limits and current authority
+before model publication. Inspection failure cannot rewrite completed effects.
+
+The real companion policy covers callable-but-undeclared refusal before effects,
+fresh Prompt restoration, actual serial and two-read-wave redaction, oversized
+projection and availability revocation after an await. Explicit branch markers
+distinguish the intended veto from a panic-derived denial. Factual receipts remain
+unchanged and failed publication reaches no later model invocation.
+
+This adds no invocation grant, registry, journal, Store/wire/Process ABI or new
+public field. General visibility replacement, native Tool call, wider role ports,
+complete causal budgets and the remaining HP-1–3 gates remain open.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

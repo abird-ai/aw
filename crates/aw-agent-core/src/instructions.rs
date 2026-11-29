@@ -296,9 +296,11 @@ mod tests {
             authority: &authority,
             actor: &identity.actor,
             policy: &policy,
-            selected: None,
+            declarations: crate::tool::NativeToolDeclarations::Prompt {
+                selected: None,
+                visibility: Some(&visibility),
+            },
             gate: None,
-            visibility: Some(&visibility),
         };
         let mut ctx = context(&identity);
         ctx.tools = Some(host.scoped(&scope).unwrap());

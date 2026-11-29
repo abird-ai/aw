@@ -308,10 +308,14 @@ async fn dispatch_report<'a>(
                     .tool_scope()
                     .map(|scope| host.scoped(scope))
                     .transpose()?;
-                let visibility = extension
-                    .tool_visibility_scope()
-                    .map(|scope| host.scoped_visibility(scope))
-                    .transpose()?;
+                let visibility = if host.is_prompt() {
+                    extension
+                        .tool_visibility_scope()
+                        .map(|scope| host.scoped_visibility(scope))
+                        .transpose()?
+                } else {
+                    None
+                };
                 Ok((inspection, visibility))
             })
         }))
@@ -413,7 +417,8 @@ pub(crate) async fn dispatch_extension(
         .await
         .map(|(next, _)| next)
 }
-/// Original Agent Prompt supplies the owner; each callback supplies its exact scope.
+/// Original Agent Prompt/Tool callbacks supply the owner and declaration context.
+/// Each native callback supplies its exact inspection or Prompt mutation scope.
 pub(crate) async fn dispatch_extension_with_tools<'a>(
     extensions: &'a [Arc<dyn Extension>],
     ctx: HookContext<'a>,
@@ -422,6 +427,11 @@ pub(crate) async fn dispatch_extension_with_tools<'a>(
     port: Option<&dyn HookContinuationPort>,
     tools: crate::tool::NativeToolInspectionHost<'a>,
 ) -> Result<HookEvent> {
+    if !tools.matches_event(&event) {
+        return Err(Error::Denied(
+            "native Tool declarations do not match hook event",
+        ));
+    }
     dispatch_report(extensions, ctx, event, timeout, port, Some(tools))
         .await
         .map(|(next, _)| next)
@@ -505,9 +515,11 @@ mod tests {
             authority: &authority,
             actor: &actor,
             policy: &policy,
-            selected: None,
+            declarations: crate::tool::NativeToolDeclarations::Prompt {
+                selected: None,
+                visibility: None,
+            },
             gate: None,
-            visibility: None,
         };
         let ctx = HookContext {
             turn_id: 1,
@@ -561,6 +573,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(valid.calls.load(Ordering::SeqCst), 1);
+
+        let invocation = crate::tool::NativeToolInspectionHost {
+            declarations: crate::tool::NativeToolDeclarations::Invocation(&[]),
+            ..host
+        };
+        let result = || HookEvent::ToolResult {
+            call: crate::ToolCall {
+                id: "call".into(),
+                name: "tool".into(),
+                arguments: "{}".into(),
+            },
+            receipt: crate::ToolOutput::text("receipt"),
+            visible: crate::ToolOutput::text("receipt"),
+        };
+        dispatch_extension_with_tools(&chain, ctx, result(), timeout, None, invocation)
+            .await
+            .unwrap();
+        assert_eq!(valid.calls.load(Ordering::SeqCst), 2);
+        for (event, owner) in [
+            (event(), invocation),
+            (result(), host),
+            (
+                HookEvent::Observation {
+                    stage: Stage::Tool,
+                    label: "tool".into(),
+                },
+                invocation,
+            ),
+        ] {
+            assert!(
+                dispatch_extension_with_tools(&chain, ctx, event, timeout, None, owner)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(valid.calls.load(Ordering::SeqCst), 2);
 
         let panicking = probe(scope.clone(), false, true, true);
         let chain: Vec<Arc<dyn Extension>> = vec![panicking.clone()];
@@ -630,9 +678,11 @@ mod tests {
             authority: &authority,
             actor: &actor,
             policy: &policy,
-            selected: None,
+            declarations: crate::tool::NativeToolDeclarations::Prompt {
+                selected: None,
+                visibility: Some(&visibility),
+            },
             gate: None,
-            visibility: Some(&visibility),
         };
         let ctx = HookContext {
             turn_id: 1,
@@ -685,6 +735,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(valid.calls.load(Ordering::SeqCst), 1);
+
+        // Original Tool callbacks never probe the Prompt mutation capability.
+        let invocation = crate::tool::NativeToolInspectionHost {
+            declarations: crate::tool::NativeToolDeclarations::Invocation(&[]),
+            ..host
+        };
+        let chain: Vec<Arc<dyn Extension>> = vec![generic.clone()];
+        dispatch_extension_with_tools(
+            &chain,
+            ctx,
+            HookEvent::ToolResult {
+                call: crate::ToolCall {
+                    id: "call".into(),
+                    name: "tool".into(),
+                    arguments: "{}".into(),
+                },
+                receipt: crate::ToolOutput::text("receipt"),
+                visible: crate::ToolOutput::text("receipt"),
+            },
+            timeout,
+            None,
+            invocation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(generic.calls.load(Ordering::SeqCst), 2);
     }
 
     fn nz(n: u64) -> NonZeroU64 {

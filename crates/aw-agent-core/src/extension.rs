@@ -26,7 +26,8 @@ pub struct HookContext<'a> {
     pub profile: &'a str,
     pub model: &'a str,
     pub identity: &'a InvocationIdentity,
-    /// Exact host-selected native inspection; currently available during Agent Prompt only.
+    /// Scoped native inspection at original Agent Prompt, ToolCall and ToolResult callbacks.
+    /// Tool callbacks inspect declarations from their originating model invocation.
     pub tools: Option<crate::NativeToolInspection<'a>>,
     /// Separately authorized native Prompt restriction; never a Tool invocation grant.
     pub tool_visibility: Option<crate::NativeToolVisibility<'a>>,

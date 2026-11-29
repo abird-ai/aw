@@ -1631,6 +1631,300 @@ async fn provider_receives_error_outputs_in_original_order() {
     assert_eq!(tools[1].content, "ERROR: fixture-error");
     assert_eq!(turn.tool_records[1].status, ToolStatus::Failed);
 }
+#[tokio::test]
+async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
+    #[derive(Clone, Copy)]
+    enum Projection {
+        Redact,
+        Oversize,
+        Revoke,
+    }
+    struct CompanionPolicy {
+        scope: ToolSelection,
+        visibility: ToolVisibilityScope,
+        hide_companion: Arc<AtomicBool>,
+        projection: Arc<Mutex<Projection>>,
+        visibility_probes: Arc<AtomicUsize>,
+        proof: Arc<Proof>,
+    }
+    impl Extension for CompanionPolicy {
+        fn name(&self) -> &str {
+            "declared_companion_policy"
+        }
+        fn wants_stage(&self, stage: HookStage) -> bool {
+            matches!(stage, HookStage::Prompt | HookStage::Tool)
+        }
+        fn tool_scope(&self) -> Option<&ToolSelection> {
+            Some(&self.scope)
+        }
+        fn tool_visibility_scope(&self) -> Option<&ToolVisibilityScope> {
+            self.visibility_probes.fetch_add(1, Ordering::SeqCst);
+            Some(&self.visibility)
+        }
+        fn on_hook<'a>(&'a self, ctx: HookContext<'a>, mut event: HookEvent) -> HookFuture<'a> {
+            Box::pin(async move {
+                if matches!(event, HookEvent::Prompt { .. }) {
+                    if self.hide_companion.load(Ordering::SeqCst) {
+                        ctx.tool_visibility.unwrap().restrict_visible(&[])?;
+                    }
+                    return Ok(HookFlow::Next(Some(event)));
+                }
+                if !matches!(
+                    event,
+                    HookEvent::ToolCall { .. } | HookEvent::ToolResult { .. }
+                ) {
+                    return Ok(HookFlow::Next(Some(event)));
+                }
+                assert!(
+                    ctx.tool_visibility.is_none(),
+                    "Tool callbacks are read-only"
+                );
+                let tools = ctx.tools.expect("explicit original Tool callback scope");
+                let names = |specs: Vec<ToolSpec>| {
+                    specs.into_iter().map(|spec| spec.name).collect::<Vec<_>>()
+                };
+                assert_eq!(names(tools.registered()), ["a", "b", "companion"]);
+                let actual = self
+                    .proof
+                    .declared_tools
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .filter(|spec| spec.name != "hidden")
+                    .map(|spec| spec.name.clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(names(tools.visible()), actual);
+                match &mut event {
+                    HookEvent::ToolCall { call, .. } => {
+                        self.proof.emit(format!("hook:call:{}", call.name));
+                        assert_eq!(names(tools.callable()), ["a", "b", "companion"]);
+                        if !tools.visible().iter().any(|spec| spec.name == "companion") {
+                            self.proof
+                                .emit(format!("policy:undeclared-companion:{}", call.name));
+                            return Err(Error::Denied("required companion was not declared"));
+                        }
+                        self.proof.denied.store(true, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        assert!(tools.callable().is_empty());
+                        assert!(tools.visible().is_empty());
+                        self.proof.denied.store(false, Ordering::SeqCst);
+                    }
+                    HookEvent::ToolResult {
+                        call,
+                        receipt,
+                        visible,
+                    } => {
+                        self.proof.emit(format!("hook:result:{}", call.name));
+                        assert_eq!(*receipt, ToolOutput::text(format!("out:{}", call.name)));
+                        let projection = *self.projection.lock().unwrap();
+                        match projection {
+                            Projection::Redact => {
+                                visible.content = format!("redacted:{}", call.name);
+                            }
+                            Projection::Oversize => {
+                                visible.content = "x".repeat(tool::MAX_TOOL_RESULT_BYTES + 1);
+                            }
+                            Projection::Revoke => {
+                                self.proof.denied.store(true, Ordering::SeqCst);
+                                tokio::task::yield_now().await;
+                                assert!(tools.callable().is_empty());
+                                assert!(tools.visible().is_empty());
+                                visible.content = format!("redacted:{}", call.name);
+                            }
+                        }
+                    }
+                    _ => panic!("only original Prompt and Tool callbacks are requested"),
+                }
+                Ok(HookFlow::Next(Some(event)))
+            })
+        }
+    }
+
+    fn assert_receipts(turn: &Turn, proof: &Proof, count: usize) {
+        assert_eq!(turn.tool_records.len(), count);
+        let log = proof.entries();
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry.starts_with("receipt:"))
+                .count(),
+            count
+        );
+        for record in &turn.tool_records {
+            assert_eq!(record.status, ToolStatus::Succeeded);
+            assert_eq!(
+                record.output,
+                Some(ToolOutput::text(format!("out:{}", record.call.name)))
+            );
+            let receipt = format!("receipt:{}:Succeeded", record.call.name);
+            let projected = format!("hook:result:{}", record.call.name);
+            if let Some(hook) = log.iter().position(|entry| entry == &projected) {
+                assert!(log.iter().position(|entry| entry == &receipt).unwrap() < hook);
+            }
+        }
+        assert!(!turn.needs_reconciliation);
+    }
+
+    for parallel in [1, 2] {
+        let barrier = Arc::new(Barrier::new(2));
+        let behavior = if parallel == 2 {
+            Behavior::Barrier(barrier, Duration::ZERO)
+        } else {
+            Behavior::Immediate
+        };
+        let (mut agent, proof, requests) = setup(Config {
+            names: vec![
+                ("a", ToolEffect::Read, behavior.clone()),
+                ("b", ToolEffect::Read, behavior),
+                ("companion", ToolEffect::Read, Behavior::Immediate),
+                ("hidden", ToolEffect::Read, Behavior::Immediate),
+            ],
+            parallel,
+            timeout: Duration::from_secs(1),
+            fail_intent: None,
+            fail_receipt: None,
+        });
+        *proof.proposed_tools.lock().unwrap() = Some(vec!["a".into(), "b".into()]);
+        let authority = agent.tool_binding_authority();
+        let actor = PrincipalId::new("local").unwrap();
+        let companion = authority.permitted_binding(&actor, "companion").unwrap();
+        let hide_companion = Arc::new(AtomicBool::new(true));
+        let projection = Arc::new(Mutex::new(Projection::Redact));
+        let probes = Arc::new(AtomicUsize::new(0));
+        agent
+            .register_host_extension(Arc::new(CompanionPolicy {
+                scope: authority.select_tools(&["a", "b", "companion"]).unwrap(),
+                visibility: authority.authorize_tool_visibility(&["companion"]).unwrap(),
+                hide_companion: hide_companion.clone(),
+                projection: projection.clone(),
+                visibility_probes: probes.clone(),
+                proof: proof.clone(),
+            }))
+            .unwrap();
+
+        let before = probes.load(Ordering::SeqCst);
+        let denied = prompt(&mut agent).await.unwrap();
+        proof.assert_declarations(&denied);
+        assert_eq!(denied.outcome, Outcome::Completed, "{:?}", denied.error);
+        assert_eq!(denied.tool_records.len(), 2);
+        assert_eq!(
+            proof
+                .entries()
+                .iter()
+                .filter(|entry| entry.starts_with("hook:call:"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["hook:call:a", "hook:call:b"],
+            "the companion policy inspects both otherwise declared calls"
+        );
+        assert_eq!(
+            proof
+                .entries()
+                .iter()
+                .filter(|entry| entry.starts_with("policy:undeclared-companion:"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "policy:undeclared-companion:a",
+                "policy:undeclared-companion:b"
+            ],
+            "only the intended policy verdict proves the veto, not a caught assertion panic"
+        );
+        assert!(denied
+            .tool_records
+            .iter()
+            .all(|record| record.status == ToolStatus::Denied));
+        assert_eq!(proof.effects.load(Ordering::SeqCst), 0);
+        assert!(!proof
+            .entries()
+            .iter()
+            .any(|entry| entry.starts_with("intent:")));
+        assert!(proof.declared_tools.lock().unwrap().iter().all(|specs| {
+            specs
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>()
+                == ["a", "b", "hidden"]
+        }));
+        authority.revalidate(&actor, &companion).unwrap();
+        assert_eq!(probes.load(Ordering::SeqCst) - before, 1);
+
+        hide_companion.store(false, Ordering::SeqCst);
+        proof.declared_tools.lock().unwrap().clear();
+        proof.log.lock().unwrap().clear();
+        requests.lock().unwrap().clear();
+        let before = probes.load(Ordering::SeqCst);
+        let redacted = tokio::time::timeout(Duration::from_secs(2), prompt(&mut agent))
+            .await
+            .unwrap()
+            .unwrap();
+        proof.assert_declarations(&redacted);
+        assert_eq!(redacted.outcome, Outcome::Completed, "{:?}", redacted.error);
+        assert_receipts(&redacted, &proof, 2);
+        assert_eq!(proof.effects.load(Ordering::SeqCst), 2);
+        assert_eq!(proof.max_active.load(Ordering::SeqCst), parallel);
+        assert_eq!(
+            agent
+                .portable_trace()
+                .iter()
+                .any(|event| matches!(event, Event::ReadWaveStarted(2))),
+            parallel == 2
+        );
+        assert_eq!(probes.load(Ordering::SeqCst) - before, 1);
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let current = requests[1]
+                .iter()
+                .rposition(|message| message.role == Role::User)
+                .unwrap();
+            let results = requests[1][current + 1..]
+                .iter()
+                .filter(|message| message.role == Role::Tool)
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(results, ["redacted:a", "redacted:b"]);
+        }
+        authority.revalidate(&actor, &companion).unwrap();
+
+        for mode in [Projection::Oversize, Projection::Revoke] {
+            *projection.lock().unwrap() = mode;
+            proof.denied.store(false, Ordering::SeqCst);
+            proof.effects.store(0, Ordering::SeqCst);
+            proof.declared_tools.lock().unwrap().clear();
+            proof.log.lock().unwrap().clear();
+            requests.lock().unwrap().clear();
+            let before = probes.load(Ordering::SeqCst);
+            let refused = tokio::time::timeout(Duration::from_secs(2), prompt(&mut agent))
+                .await
+                .unwrap()
+                .unwrap();
+            proof.assert_declarations(&refused);
+            assert_eq!(refused.outcome, Outcome::Failed);
+            assert_receipts(&refused, &proof, parallel);
+            assert_eq!(proof.effects.load(Ordering::SeqCst), parallel);
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                1,
+                "no post-result model call"
+            );
+            assert_eq!(probes.load(Ordering::SeqCst) - before, 1);
+            let expected = match mode {
+                Projection::Oversize => "tool hook projection exceeded per-call context budget",
+                Projection::Revoke => "revoked before result publication",
+                Projection::Redact => unreachable!(),
+            };
+            assert!(
+                refused.error.as_deref().unwrap().contains(expected),
+                "{:?}",
+                refused.error
+            );
+        }
+        assert_eq!(proof.spec_calls.load(Ordering::SeqCst), 4);
+    }
+}
+
 struct AfterTrace(Arc<Proof>);
 impl Extension for AfterTrace {
     fn name(&self) -> &str {

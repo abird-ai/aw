@@ -1202,6 +1202,31 @@ impl NativeToolVisibilityState {
     }
 }
 
+/// Borrowed original declaration boundary; only Prompt can restrict visibility.
+#[derive(Clone, Copy)]
+pub(crate) enum NativeToolDeclarations<'a> {
+    Prompt {
+        selected: Option<&'a ToolSelection>,
+        visibility: Option<&'a NativeToolVisibilityState>,
+    },
+    Invocation(&'a [ToolSpec]),
+}
+
+impl NativeToolDeclarations<'_> {
+    fn contains(self, registry: &ToolRegistry, name: &str) -> bool {
+        match self {
+            Self::Prompt {
+                selected,
+                visibility,
+            } => {
+                selected.is_none_or(|selection| selection.entries.contains_key(name))
+                    && visibility.is_none_or(|state| state.contains(registry, name))
+            }
+            Self::Invocation(declared) => declared.iter().any(|spec| spec.name == name),
+        }
+    }
+}
+
 /// Callback-borrowed permission to hide Tools within an exact host scope.
 /// Restrictions compose monotonically for this Prompt; fresh preparation resets them.
 #[derive(Clone, Copy)]
@@ -1226,15 +1251,15 @@ impl NativeToolVisibility<'_> {
             return Err(Error::Limit("at most 32 visible tools"));
         }
         let inspection = self.inspection;
+        let NativeToolDeclarations::Prompt { selected, .. } = inspection.declarations else {
+            return Err(Error::Denied("native Tool visibility is unavailable"));
+        };
         let mut requested = 0u32;
         for name in names {
             if !inspection.scope.entries.contains_key(*name) {
                 return Err(Error::Denied("Tool is outside visibility scope"));
             }
-            if inspection
-                .selected
-                .is_some_and(|selection| !selection.entries.contains_key(*name))
-            {
+            if selected.is_some_and(|selection| !selection.entries.contains_key(*name)) {
                 return Err(Error::Denied("Tool is outside selected Toolset"));
             }
             if !inspection.registry.allows_bound(
@@ -1278,9 +1303,8 @@ pub struct NativeToolInspection<'a> {
     scope: &'a ToolSelection,
     actor: &'a PrincipalId,
     policy: &'a ToolPolicy,
-    selected: Option<&'a ToolSelection>,
+    declarations: NativeToolDeclarations<'a>,
     gate: Option<&'a dyn crate::control::AgentStepGate>,
-    visibility: Option<&'a NativeToolVisibilityState>,
 }
 
 impl std::fmt::Debug for NativeToolInspection<'_> {
@@ -1302,8 +1326,8 @@ impl NativeToolInspection<'_> {
         self.inspect(false)
     }
 
-    /// Currently callable scoped registrations selected for model declaration.
-    /// During Prompt this is prospective; final preparation repeats authority checks.
+    /// Currently callable scoped registrations in the original declaration boundary.
+    /// Prompt is prospective; Tool callbacks use their originating invocation.
     pub fn visible(&self) -> Vec<ToolSpec> {
         self.inspect(true)
     }
@@ -1313,13 +1337,7 @@ impl NativeToolInspection<'_> {
             .entries
             .values()
             .filter(|entry| {
-                !selected_only
-                    || (self
-                        .selected
-                        .is_none_or(|selection| selection.entries.contains_key(&entry.spec.name))
-                        && self.visibility.is_none_or(|visibility| {
-                            visibility.contains(self.registry, &entry.spec.name)
-                        }))
+                !selected_only || self.declarations.contains(self.registry, &entry.spec.name)
             })
             .filter(|entry| {
                 self.registry
@@ -1330,22 +1348,42 @@ impl NativeToolInspection<'_> {
     }
 }
 
-/// Original Agent borrow supplied only to its Prompt dispatcher.
+/// Original Agent borrow for its Prompt and Tool callback dispatch.
 #[derive(Clone, Copy)]
 pub(crate) struct NativeToolInspectionHost<'a> {
     pub registry: &'a ToolRegistry,
     pub authority: &'a ToolBindingAuthority,
     pub actor: &'a PrincipalId,
     pub policy: &'a ToolPolicy,
-    pub selected: Option<&'a ToolSelection>,
+    pub declarations: NativeToolDeclarations<'a>,
     pub gate: Option<&'a dyn crate::control::AgentStepGate>,
-    pub visibility: Option<&'a NativeToolVisibilityState>,
 }
 
 impl<'a> NativeToolInspectionHost<'a> {
+    pub fn matches_event(self, event: &crate::HookEvent) -> bool {
+        matches!(
+            (self.declarations, event),
+            (
+                NativeToolDeclarations::Prompt { .. },
+                crate::HookEvent::Prompt { .. }
+            ) | (
+                NativeToolDeclarations::Invocation(_),
+                crate::HookEvent::ToolCall { .. } | crate::HookEvent::ToolResult { .. }
+            )
+        )
+    }
+
+    pub fn is_prompt(self) -> bool {
+        matches!(self.declarations, NativeToolDeclarations::Prompt { .. })
+    }
+
     pub fn scoped(self, scope: &'a ToolSelection) -> Result<NativeToolInspection<'a>> {
         scope.validate_for(self.authority, self.registry)?;
-        if let Some(selected) = self.selected {
+        if let NativeToolDeclarations::Prompt {
+            selected: Some(selected),
+            ..
+        } = self.declarations
+        {
             selected.validate_for(self.authority, self.registry)?;
         }
         Ok(NativeToolInspection {
@@ -1353,9 +1391,8 @@ impl<'a> NativeToolInspectionHost<'a> {
             scope,
             actor: self.actor,
             policy: self.policy,
-            selected: self.selected,
+            declarations: self.declarations,
             gate: self.gate,
-            visibility: self.visibility,
         })
     }
 
@@ -1363,9 +1400,13 @@ impl<'a> NativeToolInspectionHost<'a> {
         self,
         scope: &'a ToolVisibilityScope,
     ) -> Result<NativeToolVisibility<'a>> {
-        let state = self
-            .visibility
-            .ok_or(Error::Denied("native Tool visibility is unavailable"))?;
+        let NativeToolDeclarations::Prompt {
+            visibility: Some(state),
+            ..
+        } = self.declarations
+        else {
+            return Err(Error::Denied("native Tool visibility is unavailable"));
+        };
         Ok(NativeToolVisibility {
             inspection: self.scoped(&scope.selection)?,
             state,
@@ -1918,7 +1959,7 @@ mod binding_authority_tests {
         for name in ["a", "b", "c", "hidden"] {
             registry.register(Arc::new(ReadTool(name))).unwrap();
         }
-        for name in ["a", "b"] {
+        for name in ["a", "b", "hidden"] {
             policy
                 .permit_host(actor.clone(), name, &ToolEffect::Read)
                 .unwrap();
@@ -1933,9 +1974,11 @@ mod binding_authority_tests {
             authority: &authority,
             actor: &actor,
             policy: &policy,
-            selected: Some(&selected),
+            declarations: NativeToolDeclarations::Prompt {
+                selected: Some(&selected),
+                visibility: None,
+            },
             gate: Some(&gate),
-            visibility: None,
         };
         let view = host.scoped(&scope).unwrap();
         let names =
@@ -1974,6 +2017,36 @@ mod binding_authority_tests {
         context.identity = &changed_identity;
         assert_eq!(names(context.tools.unwrap().callable()), ["a", "b"]);
 
+        let declared = authority
+            .select_tools(&["b", "c", "hidden"])
+            .unwrap()
+            .specs();
+        let invocation = NativeToolInspectionHost {
+            declarations: NativeToolDeclarations::Invocation(&declared),
+            ..host
+        };
+        let actual = invocation.scoped(&scope).unwrap();
+        assert!(host.is_prompt());
+        assert!(!invocation.is_prompt());
+        assert_eq!(names(actual.registered()), ["a", "b", "c"]);
+        assert_eq!(names(actual.callable()), ["a", "b"]);
+        assert_eq!(names(actual.visible()), ["b"]);
+        gate.0.store(false, Ordering::SeqCst);
+        assert!(actual.callable().is_empty());
+        assert!(actual.visible().is_empty());
+        gate.0.store(true, Ordering::SeqCst);
+        assert_eq!(names(actual.visible()), ["b"]);
+        let no_declarations = NativeToolInspectionHost {
+            declarations: NativeToolDeclarations::Invocation(&[]),
+            ..host
+        }
+        .scoped(&scope)
+        .unwrap();
+        assert_eq!(names(no_declarations.callable()), ["a", "b"]);
+        assert!(no_declarations.visible().is_empty());
+        let visibility_scope = authority.authorize_tool_visibility(&["a", "b"]).unwrap();
+        assert!(invocation.scoped_visibility(&visibility_scope).is_err());
+
         let foreign = ToolBindingAuthority::default();
         foreign.publish(&registry, &policy).unwrap();
         let foreign_scope = foreign.select_tools(&["a"]).unwrap();
@@ -1981,7 +2054,10 @@ mod binding_authority_tests {
         let empty = authority.select_tools(&[]).unwrap();
         assert!(host.scoped(&empty).unwrap().registered().is_empty());
         assert!(NativeToolInspectionHost {
-            selected: Some(&foreign_scope),
+            declarations: NativeToolDeclarations::Prompt {
+                selected: Some(&foreign_scope),
+                visibility: None,
+            },
             ..host
         }
         .scoped(&scope)
@@ -2035,9 +2111,11 @@ mod binding_authority_tests {
             authority: &authority,
             actor: &actor,
             policy: &policy,
-            selected: Some(&selected),
+            declarations: NativeToolDeclarations::Prompt {
+                selected: Some(&selected),
+                visibility: Some(&state),
+            },
             gate: Some(&gate),
-            visibility: Some(&state),
         };
         let names =
             |specs: Vec<ToolSpec>| specs.into_iter().map(|spec| spec.name).collect::<Vec<_>>();
@@ -2068,7 +2146,10 @@ mod binding_authority_tests {
         assert!(foreign_scope.validate_for(&authority, &registry).is_err());
         assert!(host.scoped_visibility(&foreign_scope).is_err());
         assert!(NativeToolInspectionHost {
-            visibility: None,
+            declarations: NativeToolDeclarations::Prompt {
+                selected: Some(&selected),
+                visibility: None,
+            },
             ..host
         }
         .scoped_visibility(&scope)
@@ -2095,7 +2176,10 @@ mod binding_authority_tests {
 
         let fresh = NativeToolVisibilityState::default();
         let fresh_host = NativeToolInspectionHost {
-            visibility: Some(&fresh),
+            declarations: NativeToolDeclarations::Prompt {
+                selected: Some(&selected),
+                visibility: Some(&fresh),
+            },
             ..host
         };
         assert_eq!(

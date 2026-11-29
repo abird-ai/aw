@@ -1735,9 +1735,11 @@ impl Agent {
                 authority: &self.binding_authority,
                 actor: &identity.actor,
                 policy: &self.tool_policy,
-                selected: self.turn_toolset(),
+                declarations: crate::tool::NativeToolDeclarations::Prompt {
+                    selected: self.turn_toolset(),
+                    visibility: Some(&visibility),
+                },
                 gate: step_gate,
-                visibility: Some(&visibility),
             },
         )
         .await?
@@ -2354,7 +2356,7 @@ impl Agent {
                         continue;
                     }
                     let approval = controlled(
-                        crate::hooks::dispatch_extension(
+                        crate::hooks::dispatch_extension_with_tools(
                             self.turn_extensions(),
                             hook_context!(),
                             crate::extension::HookEvent::ToolCall {
@@ -2363,6 +2365,14 @@ impl Agent {
                             },
                             self.options.hook_timeout,
                             step_gate.and_then(|gate| gate.hook_continuation_port()),
+                            crate::tool::NativeToolInspectionHost {
+                                registry: &self.tools,
+                                authority: &self.binding_authority,
+                                actor: &identity.actor,
+                                policy: &self.tool_policy,
+                                declarations: crate::tool::NativeToolDeclarations::Invocation(&specs),
+                                gate: step_gate,
+                            },
                         ),
                         cancel.as_mut(),
                         deadline,
@@ -3208,7 +3218,7 @@ impl Agent {
                                 },
                             );
                             let public = controlled(
-                                crate::hooks::dispatch_extension(
+                                crate::hooks::dispatch_extension_with_tools(
                                     self.turn_extensions(),
                                     hook_context!(),
                                     crate::extension::HookEvent::ToolResult {
@@ -3218,6 +3228,16 @@ impl Agent {
                                     },
                                     self.options.hook_timeout,
                                     step_gate.and_then(|gate| gate.hook_continuation_port()),
+                                    crate::tool::NativeToolInspectionHost {
+                                        registry: &self.tools,
+                                        authority: &self.binding_authority,
+                                        actor: &identity.actor,
+                                        policy: &self.tool_policy,
+                                        declarations: crate::tool::NativeToolDeclarations::Invocation(
+                                            &specs,
+                                        ),
+                                        gate: step_gate,
+                                    },
                                 ),
                                 cancel.as_mut(),
                                 deadline,
@@ -3406,7 +3426,7 @@ impl Agent {
                                 },
                             );
                             let public = controlled(
-                                crate::hooks::dispatch_extension(
+                                crate::hooks::dispatch_extension_with_tools(
                                     self.turn_extensions(),
                                     hook_context!(),
                                     crate::extension::HookEvent::ToolResult {
@@ -3416,6 +3436,16 @@ impl Agent {
                                     },
                                     self.options.hook_timeout,
                                     step_gate.and_then(|gate| gate.hook_continuation_port()),
+                                    crate::tool::NativeToolInspectionHost {
+                                        registry: &self.tools,
+                                        authority: &self.binding_authority,
+                                        actor: &identity.actor,
+                                        policy: &self.tool_policy,
+                                        declarations: crate::tool::NativeToolDeclarations::Invocation(
+                                            &specs,
+                                        ),
+                                        gate: step_gate,
+                                    },
                                 ),
                                 cancel.as_mut(),
                                 deadline,

@@ -1547,8 +1547,8 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 
 ### Implemented scoped native Prompt Tool inspection (`e5c25dd`)
 
-- HookContext has an optional borrowed NativeToolInspection, supplied only during
-  original Agent Prompt preparation. Extension keeps one on_hook callback and
+- HookContext has an optional borrowed NativeToolInspection, supplied during
+  original Agent Prompt preparation and the Tool callbacks described below. Extension keeps one on_hook callback and
   defaults tool_scope to None; trusted host capture selects the exact metadata
   subset from the original ToolBindingAuthority.
 - Registered/callable/visible reads distinguish scoped cached schemas, current
@@ -1559,7 +1559,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   publication and again before callback entry. Public context identity cannot
   retarget the private view. Native scopes preserve original ToolSelection custody
   without a new registry/token owner; no port can escape as a static capability.
-- Generic/direct/auxiliary/other-stage/observation paths expose None. Fixed and
+- Generic/direct/auxiliary/Step/observation dispatch exposes None. Fixed and
   selected Hooks retain original order; only explicitly scoped implementations
   receive metadata. InstructionHook retains absent scope by default; typed opt-in
   is described below.
@@ -1585,7 +1585,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   General visibility replacement/call, wider roles, auxiliary selection, overlap,
   retirement and HP-1–3 remain open.
 
-### Implemented native Prompt Tool visibility restriction (uncommitted)
+### Implemented native Prompt Tool visibility restriction (`cf510a2`)
 
 - ToolBindingAuthority explicitly mints a distinct ToolVisibilityScope; metadata
   captures cannot construct it. Original preflight and callback checks retain
@@ -1604,6 +1604,25 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   checks pass within 17 distinct focused tests. Exact strict cuts/results are in
   TODO. General replacement, Tool invocation, wider roles, auxiliary selection,
   admitted overlap, retirement and HP-1–3 remain open.
+
+### Implemented scoped native Tool callback inspection (uncommitted)
+
+- Original ToolCall and serial/parallel ToolResult callbacks reuse optional
+  NativeToolInspection. A private borrowed declaration enum distinguishes Prompt
+  selection/mask from actual originating invocation specs; no public DTO or owner
+  is added. Explicit empty remains empty.
+- visible intersects those declarations, explicit scope and current allows_bound;
+  registered/callable retain their independent semantics. Original segment
+  reprojection supplies later specs before later model work.
+- The dispatcher validates actual event kind. Tool callbacks never probe the
+  Prompt mutation getter and receive no mutation port; unsupported dispatch
+  remains absent. Exact owner/registration and original callback custody remain.
+- Companion-policy refusal is proved before any intent/effect. Serial and real
+  two-read-wave redaction retain original receipts, result budgets and live
+  publication authority. Every parallel receipt precedes result projection.
+- Nineteen distinct focused tests and strict feature/dependency cuts pass as
+  recorded in TODO. Tool invocation, general replacement, wider roles, independent
+  auxiliary selection, admitted overlap, retirement and HP-1–3 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 
