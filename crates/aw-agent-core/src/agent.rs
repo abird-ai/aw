@@ -526,7 +526,7 @@ impl Agent {
         self.frozen_harness.as_ref().map(|harness| &harness.pin)
     }
 
-    /// Retain the current Hook chain and its native custody across installation.
+    /// Retain current Hook/Context selections and native custody across installation.
     /// Hosts release this opaque lifetime guard after leaving admission locks so
     /// final native cleanup cannot reenter a locked owner. It grants no access to
     /// the retained components and changes no execution or retirement policy.
@@ -535,6 +535,7 @@ impl Agent {
             (
                 harness.effective_extensions.clone(),
                 harness._hook_custody.clone(),
+                harness.context.clone(),
             )
         })
     }
@@ -612,6 +613,7 @@ impl Agent {
                 selection,
                 limits,
                 effective_extensions,
+                context: None,
                 _custody: custody.clone(),
                 _hook_custody: custody,
             },
@@ -658,6 +660,7 @@ impl Agent {
             selection: current.selection.clone(),
             limits,
             effective_extensions: current.effective_extensions.clone(),
+            context: current.context.clone(),
             _custody: current._custody.clone(),
             _hook_custody: current._hook_custody.clone(),
         };
@@ -713,6 +716,14 @@ impl Agent {
             || self.extensions.as_slice(),
             |harness| harness.effective_extensions.as_slice(),
         )
+    }
+
+    fn turn_context_program(&self) -> Option<&Arc<dyn ContextProgram>> {
+        self.frozen_harness
+            .as_ref()
+            .and_then(|harness| harness.context.as_ref())
+            .map(|context| &context.program)
+            .or(self.context_program.as_ref())
     }
 
     fn validate_frozen_harness_preparation(
@@ -794,7 +805,7 @@ impl Agent {
     /// Allocate a fresh Agent execution identity while preserving only the
     /// embedding host's provider/tool and fixed Hook/Context configuration. Conversation, journal,
     /// Session binding, causal execution scope, reconciliation state and
-    /// provider-private continuation and selected harness hooks are not carried across.
+    /// provider-private continuation and selected harness Hooks/Context are not carried across.
     pub fn fresh_execution_identity(&self) -> Result<Self> {
         self.options.validate()?;
         self.tool_policy.validate()?;
@@ -1588,7 +1599,7 @@ impl Agent {
         // A program selects only initial pending attachments. Later authority
         // segments keep their existing rebuild behavior and create no admission.
         let context_projection = if current_turn.is_none() {
-            if let Some(program) = &self.context_program {
+            if let Some(program) = self.turn_context_program() {
                 if prepared_context.capture.is_none() {
                     return Err(Error::Denied(
                         "context program requires captured owner context",
@@ -4056,5 +4067,148 @@ mod output_projection_tests {
         let bounded = bounded_tool_output(ToolOutput::text("snow 雪 works"), 7);
         assert!(bounded.truncated);
         assert_eq!(bounded.content, "snow ");
+    }
+}
+
+#[cfg(test)]
+mod native_context_tests {
+    use super::*;
+
+    struct Program;
+    impl ContextProgram for Program {
+        fn project<'a>(&'a self, _: ContextInput<'a>) -> ContextFuture<'a> {
+            panic!("native preparation must not invoke Context")
+        }
+    }
+
+    struct InertProvider;
+    impl Provider for InertProvider {
+        fn stream<'a>(
+            &'a self,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a mut DeltaSink<'_>,
+        ) -> CompletionFuture<'a> {
+            panic!("native preparation must not invoke the provider")
+        }
+    }
+
+    struct Journal;
+    impl TurnJournal for Journal {
+        fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
+            panic!("native preparation must not admit a Turn")
+        }
+        fn append<'a>(&'a self, _: u64, _: JournalEntry) -> JournalFuture<'a, ()> {
+            panic!("native preparation must not append journal evidence")
+        }
+        fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+            panic!("native preparation must not finish a Turn")
+        }
+        fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {
+            panic!("native preparation must not acknowledge effects")
+        }
+    }
+
+    fn pin(revision: u64) -> HarnessExecutionPin {
+        HarnessExecutionPin {
+            revision: format!("native:{revision}"),
+            digest: "a".repeat(64),
+            binding_revision: revision,
+        }
+    }
+
+    #[test]
+    fn native_context_selection_is_staged_retained_and_released_with_exact_scope() {
+        let fixed: Arc<dyn ContextProgram> = Arc::new(Program);
+        let mut agent = Agent::builder(
+            Arc::new(InertProvider),
+            AgentOptions::new("fixture", "model"),
+        )
+        .shared_context_program(fixed.clone())
+        .build()
+        .unwrap();
+        agent.journal = Some(Arc::new(Journal));
+        let limits = aw_agent_kernel::envelope::Budget {
+            max_model_rounds: 1,
+            max_tool_calls: 0,
+            max_children: 0,
+            max_depth: 0,
+            max_output_bytes: 1024,
+        };
+        let selected: Arc<dyn ContextProgram> = Arc::new(Program);
+        let selected_weak = Arc::downgrade(&selected);
+        let custody = Arc::new(());
+        let custody_weak = Arc::downgrade(&custody);
+
+        // A rejected adoption leaves both the fixed program and pin untouched.
+        drop(
+            agent
+                .prepare_frozen_harness(pin(1), "one".into(), limits, ())
+                .unwrap()
+                .with_context_program(selected.clone(), custody.clone()),
+        );
+        assert!(agent.harness_execution_pin().is_none());
+        assert!(Arc::ptr_eq(agent.turn_context_program().unwrap(), &fixed));
+        agent
+            .prepare_frozen_harness(pin(1), "one".into(), limits, ())
+            .unwrap()
+            .with_context_program(selected.clone(), custody.clone())
+            .install();
+        assert!(Arc::ptr_eq(
+            agent.turn_context_program().unwrap(),
+            &selected
+        ));
+        drop(selected);
+        drop(custody);
+
+        // Instructions-only replacement retains the exact selected allocation.
+        agent
+            .prepare_frozen_harness_replacement(&pin(1), pin(2), "two".into(), limits)
+            .unwrap()
+            .install();
+        assert!(Arc::ptr_eq(
+            agent.turn_context_program().unwrap(),
+            &selected_weak.upgrade().unwrap()
+        ));
+        let retiring = agent.retain_harness_hook_custody().unwrap();
+        let binding =
+            AgentExecutionBinding::from_trusted_host("/d:fixture/a:agent", "session", "branch")
+                .unwrap();
+        let capture = crate::harness::HarnessExecutionCapture::new(
+            agent.frozen_harness.as_ref().unwrap(),
+            &binding,
+        );
+        assert_eq!(capture.scope.pin(), &pin(2));
+
+        let next: Arc<dyn ContextProgram> = Arc::new(Program);
+        drop(
+            agent
+                .prepare_frozen_harness_replacement(&pin(2), pin(3), "three".into(), limits)
+                .unwrap()
+                .with_context_program(next.clone(), Arc::new(())),
+        );
+        assert_eq!(agent.harness_execution_pin(), Some(&pin(2)));
+        assert!(Arc::ptr_eq(
+            agent.turn_context_program().unwrap(),
+            &selected_weak.upgrade().unwrap()
+        ));
+        agent
+            .prepare_frozen_harness_replacement(&pin(2), pin(3), "three".into(), limits)
+            .unwrap()
+            .with_context_program(next.clone(), Arc::new(()))
+            .install();
+        assert!(Arc::ptr_eq(agent.turn_context_program().unwrap(), &next));
+        assert!(selected_weak.upgrade().is_some());
+        assert!(custody_weak.upgrade().is_some());
+        drop(retiring);
+        assert!(selected_weak.upgrade().is_some());
+        assert!(custody_weak.upgrade().is_some());
+        drop(capture);
+        assert!(selected_weak.upgrade().is_none());
+        assert!(custody_weak.upgrade().is_none());
+
+        let fresh = agent.fresh_execution_identity().unwrap();
+        assert!(fresh.harness_execution_pin().is_none());
+        assert!(Arc::ptr_eq(fresh.turn_context_program().unwrap(), &fixed));
     }
 }

@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Signed checkpoint `f1ad21c` composes checked native State declarations and typed owner handles through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Signed checkpoint `d0b1fd5` adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter. Signed checkpoint `ac016eb` binds pending-context captures to original admission; signed `dc7dce8` preserves durable order, repetitions and empty evidence through ContextFlow, archive and replication (Store schema 69). Signed checkpoint `5ee840e` adds native ContextProgram ordering; signed `51ce053` adds explicit selected/discarded partitions under original full-set authority and admission. The next uncommitted slice adds exact bounded UTF-8 prefixes with per-occurrence evidence through Store schema 70, archive v4 and replica v5, retaining legacy full-text representations. Live Context-role replacement, broader source selection and later-segment semantics remain open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Signed checkpoint `f1ad21c` composes checked native State declarations and typed owner handles through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Signed checkpoint `d0b1fd5` adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter. Signed checkpoint `ac016eb` binds pending-context captures to original admission; signed `dc7dce8` preserves durable order, repetitions and empty evidence through ContextFlow, archive and replication (Store schema 69). Signed checkpoint `5ee840e` adds native ContextProgram ordering; signed `51ce053` adds explicit selected/discarded partitions under original full-set authority and admission. Signed checkpoint `1a6063b` adds exact bounded UTF-8 prefixes with per-occurrence evidence through Store schema 70, archive v4 and replica v5, retaining legacy full-text representations. The uncommitted slice registers native Context implementations through the original ExtensionRegistry, retains checked snapshot selections, and replaces selected Context roots through the original Agent and adopted driver. Unchanged handles and component dependencies remain exact; original CAS/replay, current authority and self-MCP busy refusal remain. Broader source selection and later-segment semantics remain open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -1476,20 +1476,21 @@ resolution and native bundle construction.
 | `event_type(&component, &key)` | `EventKey<T>` | `Event` |
 | `event_handler(&component, &key)` | `Arc<H>` | `EventHandler` |
 | `hook(&component, &key)` | `Arc<H>` | `Hook` |
+| `context(&component, &key)` | `Arc<P>` | `Context` |
 | `view(&component, &handle)` | `Arc<V>` | `View` |
 | `state(&component, &key, &expected_contract)` | Original `Arc<T>` | `State` |
 
 Each method checks the exact declared `ComponentRef`, role, owner namespace,
 local ID and contract version against its original typed registration. For Event,
 EventHandler, Hook and View, `contract_version` is the registered `schema_version`.
-State instead uses its descriptor's independent native `contract_version`; the
+Context and State use their descriptor's native `contract_version`; State's
 stored-value `StateContract::schema_version` belongs to the expected owner contract. Private
 registration identity is validated through the supplied snapshot, so a foreign,
 aborted or later registration cannot satisfy an older snapshot by matching
 public metadata. View owner/ID comparison preserves the original namespace
 split; dots in an owner cannot be reinterpreted as part of the local ID.
 
-All declared Event, EventHandler, Hook, View and State bindings must be resolved
+All declared Event, EventHandler, Hook, Context, View and State bindings must be resolved
 before construction succeeds. Repeated successful resolution is allowed. Any rejected
 lookup poisons construction even if the callback catches its error. Other roles
 keep the existing trusted native attestation contract; their implementations
@@ -1520,7 +1521,7 @@ snapshot definitions and participates in the original conservative View removal
 fence. Native invocation still uses `&T` and its original typed handles, without
 per-call resolution or wire conversion.
 
-For Hooks and States, resolution checks the implementation token recorded with
+For Hooks, Contexts and States, resolution checks the implementation token recorded with
 the native registration. State also checks exact equality with the caller's
 expected `StateContract`; catching a mismatch still rejects construction. Event, EventHandler and View implementation tokens still use the
 trusted host's existing attestation boundary. Complete dependency declarations
@@ -2274,7 +2275,7 @@ per-occurrence evidence extension below; provider-only filtering would have
 misdescribed what was supplied. No implicit carry-forward/rebase, new source
 lookup or later-segment retention is introduced by subset selection.
 
-### Implemented exact native Context prefixes (uncommitted)
+### Implemented exact native Context prefixes (`1a6063b`)
 
 `ContextPrefix::new(bytes)` validates a positive byte bound no greater than
 `MAX_SUMMARY_OUTPUT`; `text(&str)` requires an exact UTF-8 boundary, length within
@@ -2317,6 +2318,63 @@ This delivers exact prefix truncation for captured pending artifacts, with
 existing explicit discard and selected-only provenance. It adds no new source
 lookup, arbitrary editing/range selection, paid compression, live Context-role
 activation or later-segment retention guarantee.
+
+### Implemented checked native Context selection (uncommitted)
+
+`ExtensionRegistry::contexts()` exposes native Context definitions through the
+existing atomic publication root. `ExtensionRegistration::context(id, revision,
+contract_version, program)` returns `ContextProgramKey<P>`; its descriptor
+records the exact namespace, local ID, implementation token, interface version
+and leaf registration revision. Keys carry private registration identity and the
+concrete Rust type. Stable implementation tokens remain trusted declarations;
+publication counters, matching portable metadata and possession grant no authority.
+
+Registration invokes no Context program. Root publication, rejected-contribution
+poisoning, exact snapshot lookup and conservative withdrawal reuse the existing
+`StagedRegistry` / `NativeDefinition` owners. Foreign or aborted equal-looking
+keys and entries published after a retained snapshot cannot satisfy that snapshot.
+Native Arc/Weak handles, readers, snapshots and shared root facades retain the
+original withdrawal fence; application state and generalized retirement remain
+with their original owners.
+
+`SnapshotResolver::context(&component, &key)` checks the declared Context role,
+namespace, local ID, interface version and implementation token, then retains the
+exact `Arc<P>`. Every declared Context in `from_snapshot` must resolve, even
+when not selected by a particular definition; caught lookup errors poison the
+bundle. `PreparedHarness` selects the handle named by the existing
+`HarnessDefinition.context` root. `FrozenComponents::new` retains its legacy
+trusted fixed-composition contract, but metadata-only preparation cannot replace
+a Context implementation.
+
+Original native adoption/restoration stages that checked program through
+`FrozenHarnessInstallation::with_context_program` before the existing Store
+binding commit. The installed managed program takes precedence over the builder's
+fixed fallback and runs once in original pending-context preparation. Dropping an
+installation changes nothing. Full capture, current source authority, bounded
+projection, original journal admission and immutable ContextFlow evidence remain
+unchanged; no new invocation, grant or persistence owner is added.
+
+Live replacement permits the changed selected Context root and selected Hook
+bindings while retaining strategy, route and toolset. Every exact ComponentRef
+present in both definitions keeps its complete dependency list, including unchanged
+Hooks and Contexts. Other bindings stay exact. A changed selection requires its
+checked native preparation; an unchanged Context or Hook selection retains the
+actual installed handle and custody, including instructions-only updates.
+
+The existing adopted driver resolves a changed Context root even when the entire
+component set is identical. Resolution stays outside admission; Store authority,
+quiescence and expected-binding CAS stay authoritative. Replay returns its original
+receipt without reinstalling handles. Self-MCP during an active Turn refuses before
+resolution/enqueue, rather than waiting on that Turn. Original execution captures
+and the driver's out-of-lock retention guard now retain selected Context custody;
+ordinary Turn execution adds no registry lookup.
+
+This is native Context replacement over the existing shared Control/attached
+Rust/MCP activation method. Definition schema 1/2, Store schema 70, archive v4,
+replica v5 and JSONL v1 are unchanged by this slice. It does not implement arbitrary
+source lookup, editing/ranges, paid compression, later authority-segment retention,
+independent guardian/delegated selection, live State value migration or admitted
+old/new overlap.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 
@@ -2418,14 +2476,15 @@ together, using existing tables and clocks. A competing same-key commit returns
 `Replayed`; the host drops its prepared installation. A fresh `Applied` result
 installs synchronously while the same Agent remains exclusively borrowed.
 
-This adapter changes ordered instructions and supported execution ceilings over
-the same installed context/strategy/route/toolset. Explicit native preparation can
-also replace the schema-2 selected Hook suffix as described above, preserving all
-nonselected bindings and their full dependencies. Both definitions require empty
-settings. Native replacement retains original provider selection and component
-custody alongside current selected-Hook custody. History, tool registrations,
-grants, journal and execution identity stay with their original owners. Child/depth
-ceilings still require a compatible original Actor Envelope at execution.
+This adapter changes ordered instructions and supported execution ceilings while
+retaining installed strategy/route/toolset. Exact native preparation can replace
+the selected Context root and schema-2 Hook suffix as described above. Every
+unchanged reference retains its complete dependencies and actual selected handle;
+remaining bindings stay exact. Both definitions require empty settings. Original
+provider and base component custody stay retained beside current selected Hook
+and Context custody. History, tools, grants, journal and execution identity retain
+their original owners. Child/depth ceilings still require a compatible original
+Actor Envelope at execution.
 
 The eligible boundary excludes active/claimed/uncertain execution and original
 workflow/retry work that still owns its previous selection. Pending unclaimed
@@ -2444,9 +2503,9 @@ as `OperationView::HarnessesActivate`, including attached Rust and MCP lookup.
 `Harnesses::activate_installed(context, key, request, &mut agent)` shares the
 same validation and commit path without requiring a second `PreparedHarness`:
 initial trusted native adoption already retained the actual executable custody.
-Installed-only activation requires unchanged definition schema, ordered Hooks
-and complete graph. The generic `activate_native` entry checks its supplied
-preparation and may perform the explicitly bounded selected-Hook replacement.
+Installed-only activation requires unchanged definition schema, Context root,
+ordered Hooks and complete graph. The generic `activate_native` entry checks its
+supplied preparation and may perform the bounded Context/Hook replacement.
 `activate_installed` and the shared installer capability require `aw-host/service`
 alone. The `PreparedHarness`-based `bind_native` and `activate_native` methods
 require both `harness` and `service`.

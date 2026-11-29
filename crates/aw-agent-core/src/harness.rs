@@ -1,7 +1,9 @@
 //! Adoption and bounded updates of an exact native Agent composition.
 //! This module owns no component registry or execution authority.
 
-use crate::{Agent, AgentExecutionBinding, Error, Extension, ProviderSelection, Result};
+use crate::{
+    Agent, AgentExecutionBinding, ContextProgram, Error, Extension, ProviderSelection, Result,
+};
 use aw_agent_kernel::envelope::Budget;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -60,6 +62,7 @@ pub(crate) struct HarnessExecutionCapture {
     pub scope: HarnessExecutionScope,
     _custody: Arc<dyn Send + Sync>,
     _hook_custody: Arc<dyn Send + Sync>,
+    _context: Option<HarnessContext>,
 }
 
 impl HarnessExecutionCapture {
@@ -68,8 +71,15 @@ impl HarnessExecutionCapture {
             scope: HarnessExecutionScope::new(binding.clone(), harness.pin.clone()),
             _custody: harness._custody.clone(),
             _hook_custody: harness._hook_custody.clone(),
+            _context: harness.context.clone(),
         }
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct HarnessContext {
+    pub program: Arc<dyn ContextProgram>,
+    _custody: Arc<dyn Send + Sync>,
 }
 
 pub(crate) struct FrozenHarness {
@@ -80,6 +90,7 @@ pub(crate) struct FrozenHarness {
     // selected harness segment. Scoped auxiliary executors capture this chain;
     // other auxiliary owners keep their fixed chain.
     pub effective_extensions: Vec<Arc<dyn Extension>>,
+    pub context: Option<HarnessContext>,
     // Lifetime custody only. Invocation stays on the original typed owners.
     pub _custody: Arc<dyn Send + Sync>,
     // Current selected-hook custody can change without replacing original
@@ -108,7 +119,8 @@ impl FrozenHarness {
 /// owners. Replacement preserves original provider selection and custody.
 /// Explicitly selected hooks form a replaceable suffix of the original Turn
 /// chain. Scoped auxiliary executors capture it with its original Agent scope;
-/// other auxiliary executors retain their fixed host configuration.
+/// other auxiliary executors retain their fixed host configuration. A selected
+/// Context program uses original captured ContextFlow preparation and admission.
 #[must_use = "commit the matching host binding, then install; dropping leaves the Agent unchanged"]
 pub struct FrozenHarnessInstallation<'a> {
     pub(crate) agent: &'a mut Agent,
@@ -117,6 +129,21 @@ pub struct FrozenHarnessInstallation<'a> {
 }
 
 impl FrozenHarnessInstallation<'_> {
+    /// Stage the trusted host's exact checked Context selection before binding CAS.
+    /// It replaces the managed program while retaining the fixed host fallback.
+    /// This invokes no program and changes no Agent state until installation.
+    pub fn with_context_program(
+        mut self,
+        program: Arc<dyn ContextProgram>,
+        custody: Arc<dyn Send + Sync>,
+    ) -> Self {
+        self.harness.context = Some(HarnessContext {
+            program,
+            _custody: custody,
+        });
+        self
+    }
+
     pub fn install(self) {
         self.agent
             .install_frozen_harness(self.harness, self.system_prompt);

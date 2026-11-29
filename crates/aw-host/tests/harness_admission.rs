@@ -2,17 +2,21 @@
 
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
-    Agent, AgentOptions, CompletionMeta, Extension, ExtensionRegistry, HookContext, HookEvent,
-    HookFlow, HookFuture, HookKey, HookStage, InstructionFuture, InstructionHook, InstructionInput,
-    InstructionProgram, InstructionProjection, Message, PrincipalId, Role, View, ViewFailure,
-    ViewHandle,
+    Agent, AgentOptions, CompletionMeta, ContextFuture, ContextInput, ContextPrefix,
+    ContextProgram, ContextProgramKey, ContextProjection, Extension, ExtensionRegistry,
+    HookContext, HookEvent, HookFlow, HookFuture, HookKey, HookStage, InstructionFuture,
+    InstructionHook, InstructionInput, InstructionProgram, InstructionProjection, Message,
+    PrincipalId, Role, View, ViewFailure, ViewHandle,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
     HarnessActivationBoundary, HarnessDefinition, HarnessLimits,
 };
 use aw_host::{CallContext, FrozenComponents, Service};
-use aw_store::{SessionBinding, SessionStore};
+use aw_store::{
+    ApplyContext, ApplyMode, PlanKind, PrepareContext, Selection, SessionBinding, SessionStore,
+    SourceSelection,
+};
 use aw_store_api::SessionBackend as _;
 use std::{
     collections::BTreeMap,
@@ -111,11 +115,39 @@ impl InstructionProgram for NativeInstructionProgram {
     }
 }
 
+struct NativeContextProgram {
+    name: &'static str,
+    prefix_bytes: Option<usize>,
+    order: Arc<Mutex<Vec<&'static str>>>,
+}
+impl ContextProgram for NativeContextProgram {
+    fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
+        Box::pin(async move {
+            self.order.lock().unwrap().push(self.name);
+            let mut projection = ContextProjection::new(
+                input
+                    .blocks()
+                    .iter()
+                    .map(|block| block.node_id.clone())
+                    .collect(),
+            )?;
+            if let Some(bytes) = self.prefix_bytes {
+                for block in input.blocks() {
+                    projection =
+                        projection.with_prefix(&block.node_id, ContextPrefix::new(bytes)?)?;
+                }
+            }
+            Ok(projection)
+        })
+    }
+}
+
 struct NativeComponents {
     _provider: Arc<RecordingProvider>,
     _hook: Arc<InstructionHook<NativeInstructionProgram>>,
     view_key: ViewHandle<NativeContextView>,
     audit_key: HookKey<NativePromptHook>,
+    context_key: ContextProgramKey<NativeContextProgram>,
     retired: Arc<AtomicUsize>,
 }
 impl Drop for NativeComponents {
@@ -178,8 +210,18 @@ fn frozen_components(
     order: Arc<Mutex<Vec<&'static str>>>,
 ) -> (FrozenComponents<NativeComponents>, ExtensionRegistry) {
     let registry = ExtensionRegistry::new();
-    let (view, hook, audit) = registry
+    let (context, view, hook, audit) = registry
         .register("fixture.native", Some(0), |registration| {
+            let context = registration.context(
+                "original",
+                "native-v1",
+                1,
+                NativeContextProgram {
+                    name: "context-v1",
+                    prefix_bytes: None,
+                    order: order.clone(),
+                },
+            )?;
             let view = registration.view(
                 "context",
                 1,
@@ -211,7 +253,7 @@ fn frozen_components(
                     order,
                 },
             )?;
-            Ok((view, hook, audit))
+            Ok((context, view, hook, audit))
         })
         .unwrap();
     let installed = FrozenComponents::from_snapshot(
@@ -220,6 +262,7 @@ fn frozen_components(
         |resolver| {
             // Resolve exact native membership, then release the returned Arc.
             // Registry/snapshot custody carries the View, with no extra Arc in T.
+            drop(resolver.context(&definition.context, &context)?);
             drop(resolver.view(&context_view_reference(), &view)?);
             drop(resolver.hook(&audit_hook_reference(), &audit)?);
             Ok(NativeComponents {
@@ -227,6 +270,7 @@ fn frozen_components(
                 _hook: resolver.hook(&context_hook_reference(), &hook)?,
                 view_key: view.clone(),
                 audit_key: audit.clone(),
+                context_key: context.clone(),
                 retired,
             })
         },
@@ -522,7 +566,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .iter()
         .all(|message| message.content != ORIGINAL_PREFIX));
     assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(*order.lock().unwrap(), vec!["host", "context", "audit"]);
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["context-v1", "host", "context", "audit"]
+    );
     order.lock().unwrap().clear();
     let prompts = provider.prompts.lock().unwrap();
     assert_eq!(prompts[0][0].content, ORIGINAL_PREFIX);
@@ -544,9 +591,19 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     // Publishing another implementation leaves the exact installed R1 handle
     // and the original shared Prompt pipeline unchanged.
     let next_hook_calls = Arc::new(AtomicUsize::new(0));
-    let next_hook = registry
+    let (next_context, next_hook) = registry
         .register("fixture.native", Some(1), |registration| {
-            registration.hook(
+            let context = registration.context(
+                "original",
+                "native-v2",
+                1,
+                NativeContextProgram {
+                    name: "context-v2",
+                    prefix_bytes: Some(15),
+                    order: order.clone(),
+                },
+            )?;
+            let hook = registration.hook(
                 "context-prefix",
                 "hook-v2",
                 1,
@@ -558,7 +615,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                         order: order.clone(),
                     },
                 ),
-            )
+            )?;
+            Ok((context, hook))
         })
         .unwrap();
     assert_eq!(next_hook.descriptor().implementation_revision, "hook-v2");
@@ -647,7 +705,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(second.id, 2);
     assert_eq!(second.answer, "original loop result");
     assert_eq!(second.prompt, "second exact turn");
-    assert_eq!(*order.lock().unwrap(), vec!["host", "context", "audit"]);
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["context-v1", "host", "context", "audit"]
+    );
     order.lock().unwrap().clear();
     assert_eq!(hook_calls.load(Ordering::Relaxed), 2);
     assert_eq!(replacement_hook_calls.load(Ordering::Relaxed), 0);
@@ -694,10 +755,19 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     // Metadata-only activation cannot manufacture R2. Native preparation uses
     // the exact registered implementation and reverses the selected order.
     let mut changed_graph = replacement.clone();
+    let old_context = changed_graph.context.clone();
+    let new_context = ComponentRef {
+        revision: "native-v2".into(),
+        ..old_context.clone()
+    };
+    changed_graph.context = new_context.clone();
     let old_hook = context_hook_reference();
     let mut new_hook = old_hook.clone();
     new_hook.revision = "hook-v2".into();
     for binding in &mut changed_graph.components {
+        if binding.component == old_context {
+            binding.component = new_context.clone();
+        }
         if binding.component == old_hook {
             binding.component = new_hook.clone();
         }
@@ -713,6 +783,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         changed_graph.components.clone(),
         changed_snapshot.clone(),
         |resolver| {
+            drop(resolver.context(&new_context, &next_context)?);
             drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
             drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
             resolver.hook(&new_hook, &next_hook)
@@ -751,14 +822,26 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(hook_calls.load(Ordering::Relaxed), 2);
     assert_eq!(next_hook_calls.load(Ordering::Relaxed), 0);
 
-    // A changed dependency on an unchanged native Context is not a Hook-only
-    // replacement, even when every selected Hook has an exact native handle.
-    {
+    // Unchanged Context and Hook references retain their exact dependencies,
+    // even when both selected executable roles have checked replacement handles.
+    for unchanged_context in [true, false] {
         let mut incompatible = changed_prepared.definition().clone();
+        let dependency_owner = if unchanged_context {
+            incompatible.context = old_context.clone();
+            incompatible
+                .components
+                .iter_mut()
+                .find(|binding| binding.component == new_context)
+                .unwrap()
+                .component = old_context.clone();
+            old_context.clone()
+        } else {
+            audit_hook_reference()
+        };
         incompatible
             .components
             .iter_mut()
-            .find(|binding| binding.component.role == ComponentRole::Context)
+            .find(|binding| binding.component == dependency_owner)
             .unwrap()
             .dependencies
             .push(new_hook.clone());
@@ -766,6 +849,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             incompatible.components.clone(),
             changed_snapshot.clone(),
             |resolver| {
+                let key = if unchanged_context {
+                    &prepared.components().context_key
+                } else {
+                    &next_context
+                };
+                drop(resolver.context(&incompatible.context, key)?);
                 drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
                 drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
                 resolver.hook(&new_hook, &next_hook)
@@ -779,7 +868,15 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             .unwrap();
         let bad_candidate = service
             .harnesses()
-            .prepare(&context, "changed-base-dependency", incompatible)
+            .prepare(
+                &context,
+                if unchanged_context {
+                    "changed-base-dependency"
+                } else {
+                    "changed-hook-dependency"
+                },
+                incompatible,
+            )
             .unwrap();
         let bad_request = ActivateHarnessRequest {
             revision: bad_candidate.revision,
@@ -789,7 +886,11 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             .harnesses()
             .activate_native(
                 &context,
-                "reject-base-dependency",
+                if unchanged_context {
+                    "reject-base-dependency"
+                } else {
+                    "reject-hook-dependency"
+                },
                 &bad_request,
                 &bad_prepared,
                 &mut agent,
@@ -814,6 +915,49 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .unwrap();
     assert_eq!(hook_activation.binding.binding_revision.get(), 3);
     let idle_r2 = agent.auxiliary_executor().unwrap();
+    let target = store
+        .context_target(&caller, &session.id, &branch.id)
+        .unwrap();
+    let plan = store
+        .context_prepare(
+            &caller,
+            PrepareContext {
+                target: target.clone(),
+                sources: vec![SourceSelection {
+                    session_id: session.id.clone(),
+                    branch: branch.id.clone(),
+                    head: None,
+                    selection: Selection::Standalone,
+                }],
+                kind: PlanKind::Import,
+                focus: "Retain selected native context evidence".into(),
+                max_input_bytes: 32 * 1024,
+                max_output_bytes: 1024,
+                timeout_seconds: 10,
+            },
+        )
+        .unwrap();
+    let artifact = store
+        .context_manual(
+            &caller,
+            &plan.id,
+            "native-context",
+            "Selected native context evidence.",
+            None,
+        )
+        .unwrap();
+    store
+        .context_apply(
+            &caller,
+            ApplyContext {
+                artifact_id: artifact.id.clone(),
+                target,
+                mode: ApplyMode::NextPrompt,
+                request_id: "native-context-attach".into(),
+                confirmed_disclosure: true,
+            },
+        )
+        .unwrap();
     let third = agent
         .prompt(
             "third revised hook turn",
@@ -824,12 +968,40 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .unwrap();
     assert_eq!(third.id, 3);
     assert_eq!(third.prompt, "third revised hook turn");
-    assert_eq!(*order.lock().unwrap(), vec!["host", "audit", "context"]);
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["context-v2", "host", "audit", "context"]
+    );
     order.lock().unwrap().clear();
     assert_eq!(fixed_calls.load(Ordering::Relaxed), 3);
     assert_eq!(hook_calls.load(Ordering::Relaxed), 2);
     assert_eq!(next_hook_calls.load(Ordering::Relaxed), 1);
     assert_eq!(provider.prompts.lock().unwrap()[2][0].content, NEXT_PREFIX);
+    assert!(provider.prompts.lock().unwrap()[2]
+        .iter()
+        .any(|message| message.content.contains("Selected native")));
+    assert!(provider.prompts.lock().unwrap()[2]
+        .iter()
+        .all(|message| !message
+            .content
+            .contains("Selected native context evidence.")));
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            temp.0.join("sessions.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (artifacts, prefixes): (String, String) = db.query_row(
+            "SELECT artifact_ids_json,prefix_bytes_json FROM context_prompt_projections WHERE prefix_bytes_json IS NOT NULL",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(artifacts, format!("[\"{}\"]", artifact.id));
+        assert_eq!(prefixes, "[15]");
+    }
+    assert!(store
+        .context_pending(&caller, &session.id, &branch.id)
+        .unwrap()
+        .is_empty());
     assert!(third
         .context_messages
         .iter()
@@ -880,7 +1052,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .await
         .unwrap();
     assert_eq!(fourth.id, 4);
-    assert_eq!(*order.lock().unwrap(), vec!["host"]);
+    assert_eq!(*order.lock().unwrap(), vec!["context-v2", "host"]);
     order.lock().unwrap().clear();
     assert_eq!(fixed_calls.load(Ordering::Relaxed), 4);
     assert_eq!(hook_calls.load(Ordering::Relaxed), 2);
@@ -1062,7 +1234,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .content
         .contains("Be concise."));
     assert_eq!(fifth.prompt, "fifth exact turn");
-    assert_eq!(*order.lock().unwrap(), vec!["host", "context", "audit"]);
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["context-v1", "host", "context", "audit"]
+    );
     assert_eq!(fixed_calls.load(Ordering::Relaxed), 5);
     assert_eq!(restored_hook_calls.load(Ordering::Relaxed), 1);
 

@@ -639,11 +639,11 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
 
 - `FrozenComponents::from_snapshot` validates the existing complete graph, then
   supplies one `SnapshotResolver` over an owned `ExtensionRegistrySnapshot`.
-  Typed Event, EventHandler, Hook, View and State methods check declared references,
-  exact original registration membership, owner/ID and component contract. Every
-  declared binding in those five roles must resolve; caught resolution failures also
+  Typed Event, EventHandler, Hook, Context, View and State methods check declared
+  references, exact registration membership, owner/ID and component contract. Every
+  declared binding in those six roles must resolve; caught resolution failures also
   reject construction.
-- Hooks and States additionally match the implementation revision recorded with
+- Hooks, Contexts and States additionally match the implementation revision recorded with
   their native registration. State also requires the expected native owner contract,
   independent of the binding interface version. Other revisions and dependencies
   retain their explicit trusted-host assertions. Root/leaf publication counters
@@ -1370,7 +1370,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   through those owners before shortening provider text. Live Context-role
   replacement, broader source selection and later-segment semantics remain open.
 
-### Implemented exact native Context prefixes (uncommitted)
+### Implemented exact native Context prefixes (`1a6063b`)
 
 - `ContextPrefix` defines a positive bounded exact UTF-8 byte prefix; no clamping,
   rounding or blank output. `with_prefix` targets one selected attachment occurrence.
@@ -1389,6 +1389,32 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   This is fixed native pending-prefix execution; arbitrary edits/ranges, new source
   lookup, paid compression, live Context-role replacement and later-segment
   semantics remain open.
+
+### Implemented checked native Context selection (uncommitted)
+
+- Native `ContextProgramKey<P>` / descriptor / registry facade publish inert
+  definitions under the original ExtensionRegistry root. Exact private registration
+  identity, independent contract version and stable implementation token reuse
+  original staged publication, snapshot and conservative withdrawal mechanics.
+- `SnapshotResolver::context` checks every declared Context role and retains its
+  exact native allocation. Checked preparation selects the existing definition's
+  Context root; legacy trusted fixed bundles remain supported but cannot replace
+  a Context from metadata alone.
+- Original Agent installation stages the selected program before binding CAS.
+  Managed Context takes precedence over fixed fallback; full captured input,
+  source/current authority, bounded projection and ContextFlow admission remain.
+  Dropped preparation is inert; fresh Agent identities retain only fixed config.
+- Native activation permits changed selected Context/Hook implementations while
+  preserving strategy/route/toolset and every unchanged reference's complete
+  dependencies. Unchanged Context/Hook selections retain original handles/custody.
+- The adopted driver's resolution shortcut includes Context-root equality, so
+  selecting another already-installed root resolves correctly. Replay, current
+  authority and quiescent CAS remain original. Self-MCP busy refusal precedes
+  resolution/enqueue; captured Context custody and retired native handles release
+  through the existing out-of-lock lifetime boundary.
+- No Store/wire schema, method, runtime owner or dependency change. Broader source
+  selection, later segments, State values/CAS/migration, independent auxiliary
+  selection, admitted overlap and generalized retirement remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

@@ -1,8 +1,9 @@
 #![cfg(feature = "harness")]
 
 use aw_agent_core::{
-    EventKey, Extension, ExtensionRegistry, StateContract, StateScope, View, ViewFailure,
-    ViewHandle, ViewOutcome, ViewRegistry,
+    ContextFuture, ContextInput, ContextProgram, ContextProjection, EventKey, Extension,
+    ExtensionRegistry, StateContract, StateScope, View, ViewFailure, ViewHandle, ViewOutcome,
+    ViewRegistry,
 };
 use aw_control::{
     ComponentBinding, ComponentRef, ComponentRole, DecimalU64, HarnessDefinition, HarnessField,
@@ -130,6 +131,22 @@ impl Extension for NativeHook {
     }
 }
 
+struct NativeContext(Arc<AtomicUsize>);
+impl ContextProgram for NativeContext {
+    fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            ContextProjection::new(
+                input
+                    .blocks()
+                    .iter()
+                    .map(|block| block.node_id.clone())
+                    .collect(),
+            )
+        })
+    }
+}
+
 struct NativeMemory {
     value: Mutex<(u64, Vec<String>)>,
     reads: Arc<AtomicUsize>,
@@ -142,6 +159,7 @@ impl NativeMemory {
 }
 
 struct SnapshotComponents {
+    context: Arc<NativeContext>,
     event: EventKey<String>,
     indexer: Arc<NativeIndexer>,
     view: Arc<ProjectSummary>,
@@ -314,6 +332,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let view_calls = Arc::new(AtomicUsize::new(0));
     let handler_calls = Arc::new(AtomicUsize::new(0));
     let state_reads = Arc::new(AtomicUsize::new(0));
+    let context_calls = Arc::new(AtomicUsize::new(0));
     let original_state = Arc::new(NativeMemory {
         value: Mutex::new((11, vec!["retain the accepted decision".into()])),
         reads: state_reads.clone(),
@@ -326,8 +345,14 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         schema_version: 7,
         semantic_contract: "accepted-decisions-v1".into(),
     };
-    let (event, handler, snapshot_view, hook, format_hook, state) = root
+    let (context_key, event, handler, snapshot_view, hook, format_hook, state) = root
         .register("example.native", Some(0), |registration| {
+            let context = registration.context(
+                "context",
+                "context-v1",
+                1,
+                NativeContext(context_calls.clone()),
+            )?;
             let event = registration.event_type::<String>("accepted", 1)?;
             let subject = aw_tools::event_subject::EventSubject::from_resource_ref(
                 "/d:fixture/i:host/p:example/a:assistant",
@@ -368,10 +393,11 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                 state_contract.clone(),
                 original_state.clone(),
             )?;
-            Ok((event, handler, view, hook, format_hook, state))
+            Ok((context, event, handler, view, hook, format_hook, state))
         })
         .unwrap();
     let snapshot = root.snapshot().unwrap();
+    let context_ref = component(ComponentRole::Context, "context", "context-v1");
     let event_ref = component(ComponentRole::Event, "accepted", "event-v1");
     let handler_ref = component(ComponentRole::EventHandler, "indexer", "indexer-v1");
     let view_ref = component(ComponentRole::View, "project-summary", "projection-v1");
@@ -414,6 +440,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         .push(state_ref.clone());
     let resolve = |resolver: &mut SnapshotResolver<'_>| {
         let components = SnapshotComponents {
+            context: resolver.context(&context_ref, &context_key)?,
             event: resolver.event_type(&event_ref, &event)?,
             indexer: resolver.event_handler(&handler_ref, &handler)?,
             view: resolver.view(&view_ref, &snapshot_view)?,
@@ -426,6 +453,10 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         ));
         assert!(Arc::ptr_eq(&components.state, &original_state));
         assert!(Arc::ptr_eq(
+            &components.context,
+            &snapshot.context(&context_key)?
+        ));
+        assert!(Arc::ptr_eq(
             &components.state,
             &resolver.state(&state_ref, &state, &state_contract)?
         ));
@@ -436,6 +467,49 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let installed =
         FrozenComponents::from_snapshot(graph.components.clone(), snapshot.clone(), resolve)
             .unwrap();
+
+    // A Context is checked independently of its View dependencies.
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: context_ref.clone(),
+            dependencies: vec![]
+        }],
+        snapshot.clone(),
+        |_| Ok(()),
+    )
+    .is_err());
+    let mut wrong_context = context_ref.clone();
+    wrong_context.revision = "context-v2".into();
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: wrong_context.clone(),
+            dependencies: vec![]
+        }],
+        snapshot.clone(),
+        |resolver| resolver.context(&wrong_context, &context_key),
+    )
+    .is_err());
+    let foreign_context = ExtensionRegistry::new()
+        .register("example.native", Some(0), |registration| {
+            registration.context(
+                "context",
+                "context-v1",
+                1,
+                NativeContext(context_calls.clone()),
+            )
+        })
+        .unwrap();
+    assert_eq!(foreign_context.descriptor(), context_key.descriptor());
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            assert!(resolver.context(&context_ref, &foreign_context).is_err());
+            resolve(resolver)
+        }
+    )
+    .is_err());
+    assert!(root.contexts().remove(&context_key, Some(1)).is_err());
 
     // The value schema is independent of the native component contract. Equal
     // schemas do not make another semantic meaning or sharing scope acceptable.
@@ -554,6 +628,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         graph.components.clone(),
         snapshot.clone(),
         |resolver| {
+            resolver.context(&context_ref, &context_key)?;
             resolver.event_type(&event_ref, &event)?;
             resolver.event_handler(&handler_ref, &handler)?;
             resolver.view(&view_ref, &snapshot_view)?;
@@ -720,6 +795,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             |resolver| {
                 drop(resolver.hook(&format_ref, &format_hook)?);
                 Ok(SnapshotComponents {
+                    context: resolver.context(&context_ref, &context_key)?,
                     event: resolver.event_type(&event_ref, &event)?,
                     indexer: resolver.event_handler(&handler_ref, &handler)?,
                     view: resolver.view(&view_ref, &snapshot_view)?,
@@ -805,6 +881,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     assert_eq!(view_calls.load(Ordering::Relaxed), 0);
     assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
     assert_eq!(state_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(context_calls.load(Ordering::Relaxed), 0);
     assert_eq!(
         *original_state.value.lock().unwrap(),
         (11, vec!["retain the accepted decision".into()])

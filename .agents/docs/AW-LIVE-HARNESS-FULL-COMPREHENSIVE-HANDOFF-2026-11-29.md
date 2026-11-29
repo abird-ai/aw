@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`51ce053729da8b50e1f6f09a9dd0e90f88f7df95`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes.
+- Current signed checkpoint HEAD: **`1a6063bfa57fb7ba786e6b29b0c893e471ce9d0c`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -36,7 +36,7 @@ This is the current synthesis and continuation record. It preserves the design, 
 > exactly ten owned paths and the SSH signature verified. Residual custody preserves
 > Closing/Held and the live route until original cleanup and current-revision retry.
 > Its five focused tests and strict default/durable and CLI checks remain recorded.
-> `main` is now 10 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
+> `main` is now 11 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
 >
 > Native State declarations are now signed as
 > `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`, exact parent `044d82d`;
@@ -118,28 +118,40 @@ This is the current synthesis and continuation record. It preserves the design, 
 > were corrected; full owned outputs were inspected and ACKed.
 > Exact results and corrected failures are retained in the dated TODO checkpoint.
 >
-> The **uncommitted exact Context prefix slice** adds bounded native UTF-8 prefix
-> requests per selected attachment occurrence, validating all bounds before mutation.
-> Original full-set authority/capture, identity and provenance remain. Normal schema
-> 70 evolution adds nullable bounds to the existing immutable projection row without
-> legacy backfill. Readback retains exact supplied text and explicit prefix metadata.
-> Actual prefixes use archive v4 and replica v5; full data retains previous archive
-> v1–v3 / replica v3/v4 bytes and signing transcripts. Original imports validate
-> canonical bounds and preserve exact metadata through remapping and collision checks.
-> **57 distinct tests pass:** 9 core, 11 migration/views, 32 ContextFlow,
-> 3 replica, 1 identity continuity and 1 native harness. Three strict core/Store
-> cuts are warning-free; default/minimal CLI builds pass with two known minimal
-> warnings. Ten-file formatting and migration/scoped whitespace pass; full owned
-> output was inspected and ACKed. A fixture listing-method compile error was
-> corrected before successful validation; exact results are in the latest TODO.
-> Eighteen owned paths remain unstaged: ten Rust, one new migration, seven existing
-> docs (seventeen tracked, one new); scoped index empty.
-> Product 0.15.0, ContextBlock/HistoryState/JSONL v1 and shared Control/MCP methods
-> remain unchanged. No dependency or live Context-role replacement is added.
-> The next boundary is checked Context-role preparation/activation through the original
-> registry and adopted Agent driver. State values/CAS/migration, retirement,
-> later-segment semantics, admitted old/new overlap and
-> independent auxiliary selection remain open; HP-1–3 is not complete.
+> Exact Context prefixes are signed as
+> `1a6063bfa57fb7ba786e6b29b0c893e471ce9d0c`, exact parent `51ce053`;
+> all eighteen owned paths and the SSH signature verified. Bounded UTF-8 prefixes
+> retain full-set authority/capture and provenance. Normal Store schema70 adds
+> nullable exact evidence without legacy backfill; readback, archive v4 and replica
+> v5 preserve actual prefixes, while full data retains previous representations.
+> Its **57 distinct tests**, three strict core/Store cuts and default/minimal CLI
+> checks remain recorded. The test-only listing-method correction is historical.
+>
+> The **uncommitted checked native Context selection slice** publishes typed
+> ContextProgram keys and definitions under the original ExtensionRegistry root.
+> Checked snapshot preparation resolves exact role/registration/contract/revision
+> and selects the existing Context root. Original Agent installation stages that
+> managed program before binding CAS; fixed builder Context remains the legacy fallback.
+> Activation preserves every unchanged reference's complete dependencies and exact
+> installed Context/Hook handles. The adopted driver resolves a Context-root switch
+> even with identical component bindings; original replay, authority, quiescence and
+> self-MCP refusal remain. Captured and retired Context custody releases outside
+> original admission locks. No Store/schema/wire/dependency change is needed.
+> **46 distinct tests pass:** 11 core, 32 ContextFlow, 1 native composition,
+> 1 native admission/restart and 1 configured driver with MCP/attached Rust.
+> Two strict core Clippy cuts and three strict host checks pass warning-free;
+> default/minimal CLI and kernel alloc builds pass with two known minimal warnings.
+> Eleven-file formatting, scoped whitespace and three normal dependency cuts pass.
+> Two fixture-only mistakes were corrected without production changes; exact results
+> and the corrected dependency-name diagnostic are recorded in the latest TODO.
+> Full owned job output was inspected and ACKed.
+> Eighteen paths remain unstaged: eleven Rust (one new registry leaf) and seven
+> existing docs; seventeen tracked, one new, scoped index empty.
+> Product 0.15.0 / Store schema70 / conditional archive v4 and replica v5 / JSONL v1
+> remain. Next is a concrete original State value consumer/owner and its declared
+> value/CAS/recovery contract; broader context, migration, Strategy/Toolset,
+> later segments, admitted overlap, auxiliary selection and generalized retirement
+> remain open. HP-1–3 is not complete.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md)
 > for exact checks and next work. The recovery narrative and historical map below
@@ -1209,3 +1221,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `dc7dce8db1887997fd617de75c443ce0fdb3124f` | 2026-11-29 20:22:29 +08:00 | feat(context): preserve original prompt projection order |
 | `5ee840e123c73789c845aba665c86ca2ce4c80ba` | 2026-11-29 20:49:03 +08:00 | feat(context): execute native pending context ordering |
 | `51ce053729da8b50e1f6f09a9dd0e90f88f7df95` | 2026-11-29 21:07:06 +08:00 | feat(context): admit explicit context selection and discard |
+| `1a6063bfa57fb7ba786e6b29b0c893e471ce9d0c` | 2026-11-29 21:44:56 +08:00 | feat(context): preserve exact native context prefixes |

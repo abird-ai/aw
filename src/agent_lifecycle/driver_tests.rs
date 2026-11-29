@@ -1,8 +1,9 @@
 use super::*;
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
-    AccountDescriptor, CompletionMeta, Extension, ExtensionRegistry, HookContext, HookEvent,
-    HookFlow, HookFuture, HookStage, Message, Role, Usage,
+    AccountDescriptor, CompletionMeta, ContextFuture, ContextInput, ContextProgram,
+    ContextProjection, Extension, ExtensionRegistry, HookContext, HookEvent, HookFlow, HookFuture,
+    HookStage, Message, Role, Usage,
 };
 use aw_agent_kernel::hook_contract::Continuation;
 use rmcp::{
@@ -12,6 +13,25 @@ use rmcp::{
     ClientLifecycleMode, ClientServiceExt,
 };
 use std::{sync::atomic::AtomicUsize, time::Duration};
+
+struct NativeContextProgram {
+    name: &'static str,
+    order: Arc<Mutex<Vec<&'static str>>>,
+}
+impl ContextProgram for NativeContextProgram {
+    fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
+        Box::pin(async move {
+            self.order.lock().unwrap().push(self.name);
+            ContextProjection::new(
+                input
+                    .blocks()
+                    .iter()
+                    .map(|block| block.node_id.clone())
+                    .collect(),
+            )
+        })
+    }
+}
 
 struct NativePromptHook {
     name: &'static str,
@@ -332,6 +352,16 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             })
             .collect(),
     };
+    let context_ref = definition.context.clone();
+    let next_context_ref = ComponentRef {
+        id: "alternative".into(),
+        revision: "native-v2".into(),
+        ..context_ref.clone()
+    };
+    definition.components.push(ComponentBinding {
+        component: next_context_ref.clone(),
+        dependencies: vec![],
+    });
     let hook_ref = ComponentRef {
         role: ComponentRole::Hook,
         owner: "fixture.driver".into(),
@@ -345,9 +375,27 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         dependencies: vec![],
     });
     let registry = ExtensionRegistry::new();
-    let hook_key = registry
+    let (context_key, next_context_key, hook_key) = registry
         .register("fixture.driver", None, |registration| {
-            registration.hook(
+            let context = registration.context(
+                "original",
+                "native-v1",
+                1,
+                NativeContextProgram {
+                    name: "context-v1",
+                    order: hook_order.clone(),
+                },
+            )?;
+            let next_context = registration.context(
+                "alternative",
+                "native-v2",
+                1,
+                NativeContextProgram {
+                    name: "context-v2",
+                    order: hook_order.clone(),
+                },
+            )?;
+            let hook = registration.hook(
                 "context-prefix",
                 "hook-v1",
                 1,
@@ -357,13 +405,21 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                     order: hook_order.clone(),
                     defer: Some((AtomicBool::new(true), deferred_tx)),
                 },
-            )
+            )?;
+            Ok((context, next_context, hook))
         })
         .unwrap();
     let installed = aw_host::FrozenComponents::from_snapshot(
         definition.components.clone(),
         registry.snapshot().unwrap(),
-        |resolver| Ok((provider.clone(), resolver.hook(&hook_ref, &hook_key)?)),
+        |resolver| {
+            Ok((
+                provider.clone(),
+                resolver.context(&context_ref, &context_key)?,
+                resolver.context(&next_context_ref, &next_context_key)?,
+                resolver.hook(&hook_ref, &hook_key)?,
+            ))
+        },
     )
     .unwrap();
     let prepared = installed
@@ -387,6 +443,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap();
 
     definition.instructions = vec!["Updated driver instructions.".into()];
+    definition.context = next_context_ref.clone();
     let next_hook_ref = ComponentRef {
         revision: "hook-v2".into(),
         ..hook_ref.clone()
@@ -404,6 +461,11 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap()
         .definition;
     compatible_definition.instructions = vec!["Compatible driver instructions.".into()];
+    compatible_definition.context = next_context_ref.clone();
+    assert_eq!(
+        compatible_definition.components,
+        prepared.definition().components
+    );
     let compatible_harness = service
         .harnesses()
         .prepare(
@@ -654,7 +716,10 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             .await
             .unwrap()
             .expect("the selected native R1 Hook must park its original Prompt");
-    assert_eq!(*hook_order.lock().unwrap(), ["host", "selected-v1"]);
+    assert_eq!(
+        *hook_order.lock().unwrap(),
+        ["context-v1", "host", "selected-v1"]
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(store.usage(&actor, &session.id).unwrap().model_calls, 0);
     assert!(store
@@ -692,6 +757,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         |resolver| {
             Ok((
                 provider.clone(),
+                resolver.context(&context_ref, &context_key)?,
+                resolver.context(&next_context_ref, &next_context_key)?,
                 resolver.hook(&next_hook_ref, &next_hook_key)?,
             ))
         },
@@ -1036,8 +1103,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(compatible.binding.binding_revision.get(), 4);
     assert_eq!(
         resolver_calls.load(Ordering::SeqCst),
-        5,
-        "instructions-only changes retain the already installed native instances"
+        6,
+        "a changed primary Context resolves native preparation even with identical component bindings"
     );
 
     activation_request.expected_binding = DecimalU64::new(4);
@@ -1053,7 +1120,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     .unwrap();
     assert_eq!(activated.binding.binding_revision.get(), 5);
     assert_eq!(activated.binding.revision, next_harness.revision);
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 6);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 7);
     let mut stale_request = activation_request.clone();
     stale_request.expected_binding = DecimalU64::new(1);
     stale_request.revision = original_harness.revision.clone();
@@ -1061,7 +1128,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         activator.activate("driver-native-stale", &stale_request),
         Err(Error::Conflict(_))
     ));
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 6);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 7);
     assert!(prompts.lock().unwrap().iter().all(|prompt| {
         prompt[0].content == "Resolved native hook v1."
             && prompt
@@ -1091,12 +1158,16 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(
         *hook_order.lock().unwrap(),
         [
+            "context-v1",
             "host",
             "selected-v1",
+            "context-v1",
             "host",
             "selected-v1",
+            "context-v1",
             "host",
             "selected-v1",
+            "context-v2",
             "host",
             "selected-v2",
         ]
@@ -1208,7 +1279,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             .binding_revision,
         5
     );
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 6);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 7);
     assert!(service
         .operations()
         .get(&context, "root-five")

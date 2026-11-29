@@ -88,6 +88,7 @@ impl DriverHarnessActivator {
         // resolver is temporarily unavailable. Final compatibility stays with
         // the original activation service; this only avoids unnecessary work.
         if before.definition_schema == after.definition_schema
+            && before.context == after.context
             && before.hooks == after.hooks
             && before.components == after.components
         {
@@ -512,7 +513,7 @@ fn drive(
                 }
                 break;
             }
-            // Cold activation may release the last native Hook or bundle owner.
+            // Cold activation may release the last native Hook, Context or bundle owner.
             // Retain both installed and candidate custody outside the fence;
             // these vectors stay empty on ordinary Queue/Turn work.
             let mut retired_harnesses = Vec::new();

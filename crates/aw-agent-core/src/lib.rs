@@ -11,6 +11,7 @@ pub mod cancellation;
 pub mod compaction;
 pub mod completion;
 pub mod context_program;
+pub mod context_registry;
 /// Host-only control adapter over one Agent; no independent executor.
 pub mod control;
 pub mod conversation;
@@ -64,6 +65,10 @@ pub use compaction::{
 pub use completion::{CompletionMeta, Usage};
 pub use context_program::{
     ContextFuture, ContextInput, ContextPrefix, ContextProgram, ContextProjection,
+};
+pub use context_registry::{
+    ContextProgramDescriptor, ContextProgramKey, ContextProgramRegistry,
+    ContextProgramRegistryReader,
 };
 pub use conversation::{
     usage_for, Conversation, InvocationRecord, Message, Outcome, Role, Turn, UsageSummary,

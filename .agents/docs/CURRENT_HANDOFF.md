@@ -6,7 +6,60 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current exact Context prefix checkpoint — 2026-11-29
+## Current checked native Context selection checkpoint — 2026-11-29
+
+The authorized exact-prefix slice is signed as
+`1a6063bfa57fb7ba786e6b29b0c893e471ce9d0c`
+(`feat(context): preserve exact native context prefixes`), exact parent
+`51ce053729da8b50e1f6f09a9dd0e90f88f7df95`. Exactly eighteen owned paths and
+the SSH signature verified; unrelated index entries preserved. Existing `main`
+is 11 ahead / 0 behind locally recorded `origin/main`
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The following native Context selection slice is **uncommitted**.
+
+- Typed ContextProgram keys/descriptors/facades reuse the original ExtensionRegistry
+  atomic publication and snapshot lifecycle. Exact registration, interface and
+  implementation identity are checked; definitions confer no grants or execution.
+- Checked snapshot preparation resolves every declared Context and retains the
+  selected native program. Original Agent installation stages it before Store CAS;
+  managed selection takes precedence over fixed builder fallback. Full capture,
+  source/current authority, bounded projection and original admission remain.
+- Changed Context roots and selected Hooks use exact native preparation. Every
+  unchanged reference retains its complete dependencies; unchanged Context and
+  Hook selections retain their actual handles/custody. Strategy/route/toolset stay exact.
+- The original adopted driver resolves a changed Context root even with identical
+  component bindings. Original replay, quiescence, CAS and self-MCP busy refusal
+  remain. Captured and retiring Context custody stays alive beyond admission locks.
+
+**46 distinct tests pass:** 11 core, 32 ContextFlow, 1 native composition,
+1 native admission/restart and 1 original-driver scenario with MCP and attached Rust.
+Two strict core Clippy cuts and three strict host feature checks pass warning-free.
+Default/minimal CLI and kernel alloc builds pass; minimal retains two known warnings.
+Normal dependency graphs preserve host-harness and minimal without Store/SQLite,
+and kernel alloc without Store/SQLite/Tokio/core. Eleven-file formatting and scoped
+whitespace pass. Full owned job output was inspected and ACKed.
+Two test-only assertions were corrected: ephemeral context belongs in provider/Store
+evidence, and simultaneous logical Context revisions need distinct graph identities
+for the same-component-set root-switch fixture. No production correction was needed.
+An initial dependency diagnostic matched `aw-store-jsonl` by substring; exact package
+comparison passes. Exact commands and limits are in the latest TODO checkpoint.
+
+Eighteen owned paths remain unstaged: eleven Rust files (one new Context registry
+leaf) and seven existing docs; seventeen tracked modifications and one untracked
+file, scoped index empty. No Store/schema/wire/manifest/lockfile/dependency change.
+Product 0.15.0 / Store schema70 / existing conditional archive v4 and replica v5 /
+JSONL v1 remain. Rust/Cargo 1.95.0 tested; pinned 1.98.1 remains unqualified.
+
+Next: select a concrete original State value consumer and owner before implementing
+the declared native value/CAS/recovery contract. Keep NativeStateKey owner handles
+distinct from StateKey/StateSnapshot values, and inspect DL-200's State contract.
+Broader source selection, arbitrary editing/ranges, paid compression, later-segment
+semantics, State migration, original Strategy/Toolset composition, remaining auxiliary
+selection, admitted old/new overlap, generalized retirement and full HP-1–3/V1–V7
+remain open. No second commit/push; UX/staging, unrelated work and the frozen physical
+Sandbox remain preserved.
+
+## Prior exact Context prefix checkpoint — 2026-11-29
 
 The authorized selection/discard slice is signed as
 `51ce053729da8b50e1f6f09a9dd0e90f88f7df95`

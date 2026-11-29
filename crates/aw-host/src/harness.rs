@@ -6,8 +6,8 @@
 //! No registration, Store mutation, process startup or model call occurs here.
 
 use aw_agent_core::{
-    Error, EventHandlerKey, EventKey, EventPayload, Extension, ExtensionRegistrySnapshot, HookKey,
-    NativeStateKey, Result, StateContract, View, ViewHandle,
+    ContextProgram, ContextProgramKey, Error, EventHandlerKey, EventKey, EventPayload, Extension,
+    ExtensionRegistrySnapshot, HookKey, NativeStateKey, Result, StateContract, View, ViewHandle,
 };
 use aw_control::ComponentRole;
 pub use aw_control::{
@@ -16,10 +16,16 @@ pub use aw_control::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+#[derive(Default)]
+struct NativeSelections {
+    hooks: BTreeMap<ComponentRef, Arc<dyn Extension>>,
+    contexts: BTreeMap<ComponentRef, Arc<dyn ContextProgram>>,
+}
+
 struct Frozen<T> {
     bindings: Vec<ComponentBinding>,
     components: T,
-    hooks: BTreeMap<ComponentRef, Arc<dyn Extension>>,
+    selections: NativeSelections,
     // Retain coherent definition custody, including the original View retirement
     // fence. Native invocation still uses the concrete bundle and its owners.
     _snapshot: Option<ExtensionRegistrySnapshot>,
@@ -56,7 +62,7 @@ impl<T> FrozenComponents<T> {
             inner: Arc::new(Frozen {
                 bindings,
                 components,
-                hooks: BTreeMap::new(),
+                selections: NativeSelections::default(),
                 _snapshot: None,
             }),
         })
@@ -65,14 +71,15 @@ impl<T> FrozenComponents<T> {
     /// Resolve a native bundle against one owned coherent definition snapshot.
     ///
     /// The graph is validated before the trusted host callback runs. Every
-    /// declared Event, EventHandler, View, Hook and State must resolve through its
-    /// exact typed key with matching role, namespace, local ID and contract version.
+    /// declared Event, EventHandler, View, Hook, Context and State must resolve
+    /// through its exact typed key with matching role, namespace, local ID and
+    /// contract version.
     /// Errors abort construction even when the callback catches them. Other
     /// roles retain the trusted host attestation contract of [`Self::new`].
     ///
-    /// Hook and State revisions must match the stable token recorded with the
-    /// native entry. State additionally requires an exact expected owner contract;
-    /// its value schema is independent of the component contract version.
+    /// Hook, Context and State revisions must match the stable token recorded
+    /// with the native entry. State additionally requires an exact expected owner
+    /// contract; its value schema is independent of the component contract version.
     /// Other implementation revisions and all dependency declarations remain host
     /// assertions. Registration does not authenticate code, and publication
     /// generations are never implementation revision tokens.
@@ -99,20 +106,21 @@ impl<T> FrozenComponents<T> {
                             | ComponentRole::EventHandler
                             | ComponentRole::View
                             | ComponentRole::Hook
+                            | ComponentRole::Context
                             | ComponentRole::State
                     )
                 })
                 .collect(),
-            hooks: BTreeMap::new(),
+            selections: NativeSelections::default(),
             failed: false,
         };
         let components = resolve(&mut resolver)?;
-        let hooks = resolver.finish()?;
+        let selections = resolver.finish()?;
         Ok(Self {
             inner: Arc::new(Frozen {
                 bindings,
                 components,
-                hooks,
+                selections,
                 _snapshot: Some(snapshot),
             }),
         })
@@ -158,15 +166,22 @@ impl<T> FrozenComponents<T> {
             .map(|order| {
                 order
                     .iter()
-                    .filter_map(|reference| match self.inner.hooks.get(reference) {
-                        Some(hook) => Some(hook.clone()),
-                        None => {
-                            missing.push(reference.clone());
-                            None
-                        }
-                    })
+                    .filter_map(
+                        |reference| match self.inner.selections.hooks.get(reference) {
+                            Some(hook) => Some(hook.clone()),
+                            None => {
+                                missing.push(reference.clone());
+                                None
+                            }
+                        },
+                    )
                     .collect()
             });
+        let context_ref = &metadata.definition.as_definition().context;
+        let context_program = self.inner.selections.contexts.get(context_ref).cloned();
+        if self.inner._snapshot.is_some() && context_program.is_none() {
+            missing.push(context_ref.clone());
+        }
         missing.sort_unstable();
         missing.dedup();
 
@@ -174,6 +189,7 @@ impl<T> FrozenComponents<T> {
             definition: metadata.clone(),
             installed: self.inner.clone(),
             ordered_hooks,
+            context_program,
         });
         Ok(HarnessResolution {
             summary: HarnessResolutionSummary {
@@ -194,15 +210,15 @@ fn invalid_definition(error: aw_control::ValidationError) -> Error {
 /// This transient facade owns no registry or execution authority. Each successful
 /// lookup covers one declared component; repeated lookup of the same exact
 /// component is allowed. Contract versions map to the original leaf's schema
-/// version for Event and View families. Hooks and States additionally check their
-/// recorded implementation revision; States compare the expected native owner
-/// contract independently of the component contract version. Other families retain
+/// version for Event and View families. Hooks, Contexts and States additionally
+/// check their recorded implementation revision; States compare the expected
+/// native owner contract independently of the component contract version. Other families retain
 /// explicitly host-attested implementation revisions.
 pub struct SnapshotResolver<'a> {
     bindings: &'a [ComponentBinding],
     snapshot: &'a ExtensionRegistrySnapshot,
     resolved: Vec<bool>,
-    hooks: BTreeMap<ComponentRef, Arc<dyn Extension>>,
+    selections: NativeSelections,
     failed: bool,
 }
 
@@ -250,7 +266,7 @@ impl SnapshotResolver<'_> {
         }
     }
 
-    fn finish(self) -> Result<BTreeMap<ComponentRef, Arc<dyn Extension>>> {
+    fn finish(self) -> Result<NativeSelections> {
         if self.failed {
             return Err(Error::Conflict(
                 "snapshot resolution contains a rejected component",
@@ -261,7 +277,7 @@ impl SnapshotResolver<'_> {
                 "snapshot resolution omitted a declared registered component",
             ));
         }
-        Ok(self.hooks)
+        Ok(self.selections)
     }
 
     pub fn event_type<T: EventPayload>(
@@ -322,10 +338,43 @@ impl SnapshotResolver<'_> {
             Ok((index, hook))
         })();
         let hook = self.record(result)?;
-        self.hooks
+        self.selections
+            .hooks
             .entry(reference.clone())
             .or_insert_with(|| hook.clone());
         Ok(hook)
+    }
+
+    /// Resolve and retain the exact registered Context program without invoking it.
+    /// Preparation selects the checked handle named by the definition's Context root.
+    pub fn context<P: ContextProgram + 'static>(
+        &mut self,
+        reference: &ComponentRef,
+        key: &ContextProgramKey<P>,
+    ) -> Result<Arc<P>> {
+        let result = (|| {
+            let index = self.declared(reference, ComponentRole::Context)?;
+            let program = self.snapshot.context(key)?;
+            let descriptor = key.descriptor();
+            Self::validate_contract(
+                reference,
+                &descriptor.extension,
+                &descriptor.id,
+                descriptor.contract_version,
+            )?;
+            if reference.revision != descriptor.implementation_revision {
+                return Err(Error::Conflict(
+                    "snapshot Context implementation revision differs from declared component",
+                ));
+            }
+            Ok((index, program))
+        })();
+        let program = self.record(result)?;
+        self.selections
+            .contexts
+            .entry(reference.clone())
+            .or_insert_with(|| program.clone());
+        Ok(program)
     }
 
     /// Resolve the original application's typed State owner without reading or
@@ -415,7 +464,8 @@ impl HarnessResolutionSummary {
     }
 
     /// Exact references absent from the frozen installation, in canonical order.
-    /// This includes schema-2 hooks without a checked native implementation.
+    /// This includes schema-2 hooks and snapshot Context roots without a checked
+    /// native implementation.
     pub fn missing(&self) -> &[ComponentRef] {
         &self.missing
     }
@@ -444,6 +494,7 @@ pub struct PreparedHarness<T> {
     definition: Arc<ResolvedDefinition>,
     installed: Arc<Frozen<T>>,
     ordered_hooks: Option<Vec<Arc<dyn Extension>>>,
+    context_program: Option<Arc<dyn ContextProgram>>,
 }
 
 impl<T> Clone for PreparedHarness<T> {
@@ -452,6 +503,7 @@ impl<T> Clone for PreparedHarness<T> {
             definition: self.definition.clone(),
             installed: self.installed.clone(),
             ordered_hooks: self.ordered_hooks.clone(),
+            context_program: self.context_program.clone(),
         }
     }
 }
@@ -470,6 +522,12 @@ impl<T> PreparedHarness<T> {
     #[cfg(feature = "service")]
     pub(crate) fn ordered_hooks(&self) -> Option<&[Arc<dyn Extension>]> {
         self.ordered_hooks.as_deref()
+    }
+
+    /// Legacy attested bundles leave the Agent's fixed Context program in place.
+    #[cfg(feature = "service")]
+    pub(crate) fn context_program(&self) -> Option<&Arc<dyn ContextProgram>> {
+        self.context_program.as_ref()
     }
 
     /// The trusted host's original concrete handles, with their normal contracts.
