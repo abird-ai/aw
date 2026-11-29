@@ -1585,7 +1585,7 @@ impl Agent {
             Some(_) => self.conversation.public_messages()?,
             None => self.conversation.messages_for(input)?,
         };
-        // A program orders only initial pending attachments. Later authority
+        // A program selects only initial pending attachments. Later authority
         // segments keep their existing rebuild behavior and create no admission.
         let context_projection = if current_turn.is_none() {
             if let Some(program) = &self.context_program {
@@ -1612,7 +1612,8 @@ impl Agent {
                     ContextInput::new(input, identity, &prepared_context.blocks),
                 )
                 .await?;
-                projection.reorder(&mut prepared_context.blocks)?;
+                // Original admission owns discard effects; this only projects input.
+                let _ = projection.apply(&mut prepared_context.blocks)?;
                 Some(projection)
             } else {
                 None

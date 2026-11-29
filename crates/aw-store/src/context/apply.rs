@@ -356,11 +356,16 @@ impl SessionStore {
     }
     pub fn context_discard_pending(&self, actor: &PrincipalId, id: &str) -> Result<()> {
         let c = self.connection()?;
-        let actor_user = user_for_principal(&c, actor)?;
-        db(c.execute("UPDATE context_pending SET state='discarded' WHERE id=?1 AND ((actor_user_id IS NULL AND actor=?2) OR (?3 IS NOT NULL AND actor_user_id=?3)) AND state='pending'",params![id,actor.as_str(),actor_user]))?;
+        discard_pending(&c, actor, id)?;
         Ok(())
     }
 }
+
+fn discard_pending(c: &Connection, actor: &PrincipalId, id: &str) -> Result<usize> {
+    let actor_user = user_for_principal(c, actor)?;
+    db(c.execute("UPDATE context_pending SET state='discarded' WHERE id=?1 AND ((actor_user_id IS NULL AND actor=?2) OR (?3 IS NOT NULL AND actor_user_id=?3)) AND state='pending'",params![id,actor.as_str(),actor_user]))
+}
+
 fn pending_rows(
     c: &Connection,
     actor: &PrincipalId,
@@ -440,12 +445,14 @@ pub(crate) fn pending_capture(
     ))
 }
 
-/// Consume the complete authorized set read in this same admission transaction.
+/// Consume selected blocks and explicitly discard the rest of the captured set
+/// within the original admission transaction. Only selected blocks become evidence.
 pub(crate) fn consume_pending(
     c: &Connection,
     actor: &PrincipalId,
     session: &str,
     blocks: &[ContextBlock],
+    discarded: &[ContextBlock],
     prompt: &str,
 ) -> Result<()> {
     for block in blocks {
@@ -468,6 +475,20 @@ pub(crate) fn consume_pending(
             session,
             actor,
             "context.prompt_attachment",
+            serde_json::json!({"prompt_node":prompt,"artifact_id":block.artifact_id,"attachment_id":block.node_id}),
+        )?;
+    }
+    for block in discarded {
+        if discard_pending(c, actor, &block.node_id)? != 1 {
+            return Err(Error::Conflict(
+                "pending context changed before explicit discard",
+            ));
+        }
+        audit(
+            c,
+            session,
+            actor,
+            "context.prompt_discard",
             serde_json::json!({"prompt_node":prompt,"artifact_id":block.artifact_id,"attachment_id":block.node_id}),
         )?;
     }

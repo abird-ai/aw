@@ -1325,7 +1325,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   remain. This is full-set evidence, not programmable omission/rebase, arbitrary
   selection/truncation, Context-role activation or a new execution ledger.
 
-### Implemented native Context ordering (uncommitted)
+### Implemented native Context ordering (`5ee840e`)
 
 - Public core `ContextProgram` receives borrowed original prompt, current
   InvocationIdentity and authorized pending ContextBlocks. Its bounded private
@@ -1348,6 +1348,27 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   is trusted, not an effect-free sandbox. This native pending-order port adds no
   registry, migration, wire method or live Context-role replacement. Omission,
   truncation, broader source selection and later segment semantics remain open.
+
+### Implemented explicit native Context selection/discard (uncommitted)
+
+- `with_discarded(selected, discarded)` explicitly partitions every captured
+  attachment once. Selected order is retained; omission without disposition,
+  overlap, duplicate/unknown IDs and over-bound proposals refuse before mutation.
+  Existing complete-order construction/reorder retain their narrower behavior.
+- Shared `apply` moves original blocks into selected/discarded vectors. Agent
+  preparation projects selected input while retaining the original full capture
+  and proposal. No text, provenance or accepted history is rewritten.
+- Original Store admission reauthorizes the full set, including omitted sources,
+  and compares its original capture before partitioning. Selected blocks alone
+  become prompt dependencies, membership and exact ordered evidence.
+- Explicit omissions reuse original pending `discarded` state plus original
+  `context.prompt_discard` audit facts inside that same transaction. A later
+  admission failure rolls back consumption, discard and audit together; no stale
+  omitted rows are silently rebased or carried forward.
+- Current schema 69/archive v3/replica v4 already express selected full artifacts.
+  Truncation needs exact per-occurrence content evidence through those owners
+  before shortening provider text. Live Context-role replacement, broader source
+  selection and later-segment semantics remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

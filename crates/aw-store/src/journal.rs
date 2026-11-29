@@ -1001,9 +1001,10 @@ impl SessionHandle {
                 ));
             }
         }
-        if let Some(projection) = projection {
-            projection.reorder(&mut pending)?;
-        }
+        let discarded = match projection {
+            Some(projection) => projection.apply(&mut pending)?,
+            None => Vec::new(),
+        };
         let node = id("n")?;
         let run = id("r")?;
         let txid = crate::durability::tx_id()?;
@@ -1021,6 +1022,7 @@ impl SessionHandle {
             &start.identity.actor,
             &self.session,
             &pending,
+            &discarded,
             &node,
         )?;
         let (operation, attempt_no, policy) = if let Some(existing) = retry_of {

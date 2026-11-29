@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`dc7dce8db1887997fd617de75c443ce0fdb3124f`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering.
+- Current signed checkpoint HEAD: **`5ee840e123c73789c845aba665c86ca2ce4c80ba`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -36,7 +36,7 @@ This is the current synthesis and continuation record. It preserves the design, 
 > exactly ten owned paths and the SSH signature verified. Residual custody preserves
 > Closing/Held and the live route until original cleanup and current-revision retry.
 > Its five focused tests and strict default/durable and CLI checks remain recorded.
-> `main` is now 8 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
+> `main` is now 9 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
 >
 > Native State declarations are now signed as
 > `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`, exact parent `044d82d`;
@@ -84,8 +84,10 @@ This is the current synthesis and continuation record. It preserves the design, 
 > no membership/admin grants, physical Sandbox edits or stored-body rewrites.
 > Exact checks and initial failures are in the dated TODO checkpoint.
 >
-> The **uncommitted native Context ordering slice** adds ContextProgram/Input/
-> Projection/Future on the original Agent. A fixed native program sees borrowed
+> Native Context ordering is signed as
+> `5ee840e123c73789c845aba665c86ca2ce4c80ba`, exact parent `dc7dce8`;
+> all fourteen owned paths and the SSH signature verified. It adds ContextProgram/
+> Input/Projection/Future on the original Agent. A fixed native program sees borrowed
 > authorized pending blocks and orders every attachment ID exactly once, including
 > empty. Original input/capture checks, Prompt, budgets, deadline/cancellation and
 > current authority remain. Store compares the original capture then applies the
@@ -96,11 +98,29 @@ This is the current synthesis and continuation record. It preserves the design, 
 > routing/planner/reviewer core plus strict routing/pipelines Store pass;
 > default/minimal CLI builds pass with minimal's two known warnings. Formatting
 > and scoped whitespace pass; owned outputs were fully inspected and ACKed.
-> Fourteen owned paths remain unstaged: seven Rust (one new), seven existing docs;
-> scoped index empty. Exact commands and limits are in the latest TODO. No new
-> migration, wire method, dependency or live Context-role replacement. Product
-> 0.15.0, Store schema 69 and JSONL TurnJournal v1 remain. General ContextProgram subset/
-> truncation, State values/CAS/migration, retirement, admitted old/new overlap and
+> Exact commands and limits are in that dated TODO checkpoint.
+>
+> The **uncommitted explicit selection/discard slice** extends ContextProjection
+> with a bounded complete partition of captured attachment IDs. Shared validation
+> moves selected original blocks into provider order and returns explicitly
+> discarded originals. Existing complete-order APIs remain compatible.
+> Original Store reauthorizes and compares the full captured set, including
+> omitted sources, before atomic selected consumption and original pending discard.
+> Only selected blocks become prompt dependencies and exact ordered evidence;
+> original discard audit retains prompt/artifact/attachment IDs. No implicit rebase
+> or carry-forward occurs, and late failure rolls all mutations back.
+> **41 distinct tests pass:** 8 core, 32 ContextFlow and 1 native harness.
+> Three strict core/Store cuts are warning-free; default/minimal CLI builds pass
+> with minimal's two known warnings. Six-file formatting and scoped whitespace
+> pass. Initial Store guard-coercion and rollback fixture expectation failures
+> were corrected; full owned outputs were inspected and ACKed.
+> Thirteen tracked owned paths remain unstaged: six Rust and seven existing docs;
+> scoped index empty. Exact results and limits are in the latest TODO.
+> No new files, migration, wire contract, dependency or live Context-role replacement.
+> Product 0.15.0, Store schema 69, archive v3, replica v4 and JSONL v1 remain.
+> Truncation first needs exact per-occurrence projection evidence because current
+> readback reconstructs full artifact text. State values/CAS/migration, retirement,
+> later-segment semantics, admitted old/new overlap and
 > independent auxiliary selection remain open; HP-1–3 is not complete.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md)
@@ -1169,3 +1189,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `d0b1fd5a25843b7bf2970bdd6652c7adb06f912e` | 2026-11-29 19:28:33 +08:00 | feat(harness): add typed native instruction programs |
 | `ac016eb867112b4249c229fafc6a59b581e552b6` | 2026-11-29 20:00:11 +08:00 | feat(context): bind pending blocks to original turn admission |
 | `dc7dce8db1887997fd617de75c443ce0fdb3124f` | 2026-11-29 20:22:29 +08:00 | feat(context): preserve original prompt projection order |
+| `5ee840e123c73789c845aba665c86ca2ce4c80ba` | 2026-11-29 20:49:03 +08:00 | feat(context): execute native pending context ordering |

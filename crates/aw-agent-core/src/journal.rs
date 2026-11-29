@@ -379,8 +379,8 @@ pub trait TurnJournal: Send + Sync {
         })
     }
 
-    /// Admit an explicit complete permutation of the captured pending set.
-    /// Legacy journals cannot silently consume or record a different order.
+    /// Admit an explicit selection/discard partition of the captured pending set.
+    /// Legacy journals cannot silently consume or record a different selection.
     fn begin_with_context_projection<'a>(
         &'a self,
         start: TurnStart,

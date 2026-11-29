@@ -1,6 +1,6 @@
-//! Native ordering of the original owner's captured pending context.
+//! Native selection of the original owner's captured pending context.
 //!
-//! Programs may permute complete blocks, never omit, duplicate or edit them.
+//! Programs order complete blocks and explicitly discard others, never edit them.
 //! They receive current authorized evidence, not an independent source-read,
 //! View, history or paid-work port. Native code remains trusted; this contract
 //! does not promise effect-freedom. The original Agent owns admission and limits.
@@ -44,49 +44,89 @@ impl<'a> ContextInput<'a> {
     }
 }
 
-/// Complete ordered attachment selection. Possession confers no authority.
-/// The original owner compares its capture before applying this permutation.
+/// Ordered selection and explicit disposition of the complete pending set.
+/// Possession confers no authority; the original owner first compares its capture.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContextProjection {
     attachment_ids: Vec<String>,
+    discarded_attachment_ids: Vec<String>,
 }
 
 impl ContextProjection {
+    /// Order every pending attachment without implicitly discarding any.
     pub fn new(attachment_ids: Vec<String>) -> Result<Self> {
-        if attachment_ids.len() > 8 {
+        Self::with_discarded(attachment_ids, Vec::new())
+    }
+
+    /// Every captured attachment must be selected or explicitly discarded once.
+    pub fn with_discarded(
+        attachment_ids: Vec<String>,
+        discarded_attachment_ids: Vec<String>,
+    ) -> Result<Self> {
+        if attachment_ids
+            .len()
+            .saturating_add(discarded_attachment_ids.len())
+            > 8
+        {
             return Err(Error::Limit("at most eight pending context attachments"));
         }
-        for (index, id) in attachment_ids.iter().enumerate() {
+        let ids = attachment_ids.iter().chain(&discarded_attachment_ids);
+        for (index, id) in ids.clone().enumerate() {
             if id.is_empty() || id.len() > 128 {
                 return Err(Error::Protocol("invalid context attachment identity"));
             }
-            if attachment_ids[..index].contains(id) {
+            if ids.clone().take(index).any(|earlier| earlier == id) {
                 return Err(Error::Conflict(
-                    "context attachment selected more than once",
+                    "context attachment selected or discarded more than once",
                 ));
             }
         }
-        Ok(Self { attachment_ids })
+        Ok(Self {
+            attachment_ids,
+            discarded_attachment_ids,
+        })
     }
 
     pub fn attachment_ids(&self) -> &[String] {
         &self.attachment_ids
     }
 
-    /// Validate the complete set before moving any original block. Text and
-    /// source evidence stay unchanged; repeated artifact IDs remain distinct.
+    pub fn discarded_attachment_ids(&self) -> &[String] {
+        &self.discarded_attachment_ids
+    }
+
+    /// Complete ordering only; explicit discards require owner admission.
     pub fn reorder(&self, blocks: &mut [ContextBlock]) -> Result<()> {
-        if self.attachment_ids.len() != blocks.len()
-            || self
-                .attachment_ids
-                .iter()
+        if !self.discarded_attachment_ids.is_empty() {
+            return Err(Error::Conflict(
+                "context projection requires explicit discard admission",
+            ));
+        }
+        self.arrange(blocks)
+    }
+
+    /// Keep selected originals in order and return explicitly discarded originals.
+    /// Validation finishes before any move; no text or source evidence changes.
+    pub fn apply(&self, blocks: &mut Vec<ContextBlock>) -> Result<Vec<ContextBlock>> {
+        self.arrange(blocks)?;
+        Ok(blocks.split_off(self.attachment_ids.len()))
+    }
+
+    fn arrange(&self, blocks: &mut [ContextBlock]) -> Result<()> {
+        let ids = self
+            .attachment_ids
+            .iter()
+            .chain(&self.discarded_attachment_ids);
+        if self.attachment_ids.len() + self.discarded_attachment_ids.len() != blocks.len()
+            || ids
+                .clone()
                 .any(|id| !blocks.iter().any(|block| &block.node_id == id))
         {
             return Err(Error::Conflict(
-                "context projection must select every pending attachment exactly once",
+                "context projection must select or discard every pending attachment exactly once",
             ));
         }
-        for (index, id) in self.attachment_ids.iter().enumerate() {
+        for (index, id) in ids.enumerate() {
             let position = blocks[index..]
                 .iter()
                 .position(|block| &block.node_id == id)
@@ -159,6 +199,75 @@ mod tests {
         assert_eq!(blocks[1].text, "text for first");
         assert_eq!(blocks[0].artifact_id, blocks[1].artifact_id);
         ContextProjection::default().reorder(&mut []).unwrap();
+    }
+
+    #[test]
+    fn explicit_partition_preserves_selected_and_discarded_blocks() {
+        let mut original = vec![block("first"), block("second"), block("third")];
+        original[0].sources.push(crate::EvidenceRef {
+            authority: "source".into(),
+            session_id: "session".into(),
+            node_id: "node".into(),
+            sha256: "a".repeat(64),
+        });
+        let before = serde_json::to_value(&original).unwrap();
+        let mut blocks = original.clone();
+        for projection in [
+            ContextProjection::with_discarded(vec!["first".into()], vec!["second".into()]).unwrap(),
+            ContextProjection::with_discarded(
+                vec!["first".into(), "third".into()],
+                vec!["unknown".into()],
+            )
+            .unwrap(),
+        ] {
+            assert!(projection.apply(&mut blocks).is_err());
+            assert_eq!(serde_json::to_value(&blocks).unwrap(), before);
+        }
+        for (selected, discarded) in [
+            (vec!["first".into()], vec!["first".into()]),
+            (Vec::new(), vec!["first".into(), "first".into()]),
+            (Vec::new(), vec![String::new()]),
+            (Vec::new(), vec!["x".repeat(129)]),
+            (
+                (0..4).map(|n| n.to_string()).collect(),
+                (4..9).map(|n| n.to_string()).collect(),
+            ),
+        ] {
+            assert!(ContextProjection::with_discarded(selected, discarded).is_err());
+        }
+
+        let projection = ContextProjection::with_discarded(
+            vec!["third".into(), "first".into()],
+            vec!["second".into()],
+        )
+        .unwrap();
+        assert_eq!(projection.attachment_ids(), ["third", "first"]);
+        assert_eq!(projection.discarded_attachment_ids(), ["second"]);
+        assert!(projection.reorder(&mut blocks).is_err());
+        assert_eq!(serde_json::to_value(&blocks).unwrap(), before);
+        let discarded = projection.apply(&mut blocks).unwrap();
+        assert_eq!(
+            serde_json::to_value(&blocks).unwrap(),
+            serde_json::to_value([&original[2], &original[0]]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&discarded).unwrap(),
+            serde_json::to_value([&original[1]]).unwrap()
+        );
+
+        let discard_all =
+            ContextProjection::with_discarded(Vec::new(), vec!["first".into(), "third".into()])
+                .unwrap();
+        let discarded = discard_all.apply(&mut blocks).unwrap();
+        assert!(blocks.is_empty());
+        assert_eq!(
+            serde_json::to_value(&discarded).unwrap(),
+            serde_json::to_value([&original[0], &original[2]]).unwrap()
+        );
+        assert!(ContextProjection::default()
+            .apply(&mut blocks)
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

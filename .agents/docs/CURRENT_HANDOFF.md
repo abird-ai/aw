@@ -6,7 +6,57 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current native Context ordering checkpoint — 2026-11-29
+## Current explicit Context selection/discard checkpoint — 2026-11-29
+
+The authorized native ordering slice is signed as
+`5ee840e123c73789c845aba665c86ca2ce4c80ba`
+(`feat(context): execute native pending context ordering`), exact parent
+`dc7dce8db1887997fd617de75c443ce0fdb3124f`. Exactly fourteen owned paths and
+the SSH signature verified; unrelated index entries preserved. Existing `main`
+is 9 ahead / 0 behind locally recorded `origin/main`
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The following explicit selection/discard slice is **uncommitted**.
+
+- `ContextProjection::with_discarded(selected, discarded)` partitions the complete
+  captured set. At most eight distinct valid attachment IDs; omission without
+  disposition, overlap, duplicates and unknown IDs refuse before moving originals.
+  Existing `new`/`Default`/`reorder` retain complete-order behavior.
+- Shared `apply` selects original blocks and returns explicit discarded originals.
+  Agent preparation changes only provider input copies; the original full capture
+  and proposal enter existing admission. Full-set pre-callback limits and current
+  authority remain, including sources proposed for discard.
+- Original Store reauthorizes and compares that full capture, then consumes selected
+  blocks and transitions explicit omissions to existing pending `discarded` state.
+  Original audit records `context.prompt_discard` with prompt/artifact/attachment IDs.
+  Selected-only membership, dependencies and exact order remain atomic with discard;
+  later admission failure rolls the transaction back.
+- Manual discard remains idempotent through the shared original transition.
+  No schema, wire, dependency, registry or live Context-role replacement is added.
+  Product 0.15.0, Store schema 69, archive v3, replica v4 and JSONL v1 remain.
+
+**41 distinct tests pass:** 4 ContextProgram, 4 journal capture/admission,
+32 ContextFlow and 1 original native harness activation/restart. Three strict
+core/Store feature cuts are warning-free; default/minimal CLI builds pass with
+minimal's two known warnings. Six-file formatting and scoped whitespace pass.
+All owned outputs were inspected and ACKed. Initial Store guard-coercion and test
+error-variant failures were corrected; exact commands/results are in the latest TODO.
+
+Thirteen owned tracked paths remain unstaged: six Rust files and seven existing
+plan/handoff docs; scoped index empty. No new files, schema/wire/manifest/lockfile
+or dependency change. No second commit or push. Rust/Cargo 1.95.0 was tested;
+pinned 1.98.1 remains unqualified.
+
+Next: exact per-occurrence projection evidence before bounded truncation. Existing
+readback reconstructs full immutable artifact text from IDs, so provider-only
+shortening would misdescribe durable evidence. Keep full source provenance while
+versioning exact selected bounds through Store, archive and replica owners.
+Checked Context-role registration/preparation/live replacement and later-segment
+semantics remain open, alongside concrete State values/CAS/migration, Strategy/
+Toolset composition, independent auxiliary selection, admitted old/new overlap,
+generalized retirement and full HP-1–3/V1–V7. UX/staging, unrelated work and the
+frozen physical Sandbox remain preserved.
+
+## Prior native Context ordering checkpoint — 2026-11-29
 
 The authorized durable-order slice is signed as
 `dc7dce8db1887997fd617de75c443ce0fdb3124f`
