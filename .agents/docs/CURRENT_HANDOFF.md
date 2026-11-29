@@ -6,7 +6,61 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current typed native instruction checkpoint — 2026-11-29
+## Current exact pending-context checkpoint — 2026-11-29
+
+The authorized typed instruction slice is signed as
+`d0b1fd5a25843b7bf2970bdd6652c7adb06f912e`
+(`feat(harness): add typed native instruction programs`), exact parent
+`c36009d031015c3aa643f92ebe0982fe274a0149`. Exactly ten owned paths and the
+SSH signature verified; unrelated index entries were preserved. Existing `main`
+is 6 ahead / 0 behind locally recorded `origin/main`
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The following exact pending-context slice is **uncommitted**.
+
+- Native `PreparedContextBlocks` carries ordered original blocks and optional
+  fixed-size `PendingContextCapture`. Explicit empty capture differs from legacy
+  absence. Serialized TurnStart stays unchanged.
+- Original Agent preparation retains the initial capture across awaited Prompt
+  Hooks and submits it once with the optional native harness pin. Unsupported
+  captures fail closed; uncaptured journals retain existing begin behavior.
+  BudgetJournal forwards both preparation and combined admission.
+- Store reads blocks and capture in one authorized transaction. Its fingerprint
+  binds Store identity/restore generation, actor/current user mapping, exact
+  Session/branch/head/revision and the complete ordered block data.
+- Original admission reauthorizes, compares before prompt insertion, then consumes
+  that same fresh set. Add/discard and empty-to-nonempty mutations are detected
+  despite an unchanged branch revision. Conflict preserves pending/history state
+  and permits deliberate fresh preparation on the same Agent.
+- Current source, release, audience/model-account, writer, branch and harness gates
+  remain authoritative. Capture equality grants nothing. Existing all-block
+  consumption and artifact/dependency/derivation ownership remain intact.
+
+**39 distinct focused tests pass:** core capture compatibility 3, full Store
+ContextFlow 29, JSONL compaction/recovery 5, retained native R1/R2 admission 1 and
+real stable child-Agent/BudgetJournal lifecycle 1. The expanded Store fixture
+proves no provider/Run/usage/history/consumption on capture conflict, exact fresh
+retry order and once-only consumption. Awaited source revocation and renewal of
+an old release remain refused. The wrapper scenario retains original budget,
+child identity, continuation and lifecycle behavior. Strict core/Store/affected
+libraries and default/minimal CLI builds pass; minimal retains its two existing
+unused-function warnings. All eight Rust roots and scoped whitespace pass.
+Owned jobs are complete with full output inspected/ACKed; exact commands are in TODO.
+
+Pending scope: **15 tracked owned paths**, eight Rust and seven existing docs,
+all unstaged with scoped index empty. No new file, Store/wire schema, manifest,
+lockfile or dependency change. Product 0.15.0 / Store schema 68 remain.
+UX/staging, unrelated work and frozen physical Sandbox stay untouched.
+
+General ContextProgram subset disposition, durable selected order/truncation
+and later authority-segment projection semantics remain open. Omitted pending
+rows cannot silently rebase or disappear; current durable associations retain
+membership rather than selected projection order. Native Context-role execution,
+concrete State values/CAS/migration, original Strategy/Toolset composition,
+independent guardian/delegated selection, admitted old/new overlap, generalized
+continuation/state retirement and full HP-1–3/V1–V7 remain open. Rust/Cargo
+1.95.0 is the tested toolchain; pinned 1.98.1 and broad qualification remain open.
+
+## Prior typed native instruction checkpoint — 2026-11-29
 
 The authorized selected auxiliary Prompt slice is signed as
 `c36009d031015c3aa643f92ebe0982fe274a0149`

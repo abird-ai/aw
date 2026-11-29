@@ -793,6 +793,7 @@ impl SessionHandle {
         &self,
         start: TurnStart,
         harness: Option<aw_agent_core::HarnessExecutionPin>,
+        capture: Option<aw_agent_core::PendingContextCapture>,
         bindings: TurnAdmissionBindings,
     ) -> Result<()> {
         let source =
@@ -983,6 +984,22 @@ impl SessionHandle {
                 "session tree limit reached; export and start another session",
             ));
         }
+        let pending =
+            context::apply::pending_context(&tx, &start.identity.actor, &self.session, &b)?;
+        if let Some(expected) = capture {
+            let current = context::apply::pending_capture(
+                &tx,
+                &start.identity.actor,
+                &self.session,
+                &b,
+                &pending,
+            )?;
+            if current != expected {
+                return Err(Error::Conflict(
+                    "pending context changed; prepare again before submitting",
+                ));
+            }
+        }
         let node = id("n")?;
         let run = id("r")?;
         let txid = crate::durability::tx_id()?;
@@ -995,7 +1012,13 @@ impl SessionHandle {
             &start.identity.actor,
             serde_json::json!({"turn_id":start.turn_id,"prompt":start.prompt,"identity":start.identity}),
         )?;
-        context::apply::consume_pending(&tx, &start.identity.actor, &self.session, &b, &node)?;
+        context::apply::consume_pending(
+            &tx,
+            &start.identity.actor,
+            &self.session,
+            &pending,
+            &node,
+        )?;
         let (operation, attempt_no, policy) = if let Some(existing) = retry_of {
             let (session,origin_head,identity,policy_json,state):(String,String,String,String,String)=db(tx.query_row("SELECT session_id,origin_head,identity_json,retry_policy_json,state FROM llm_operations WHERE id=?1",[&existing],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))))?;
             if session != self.session || origin_head != b.head {
@@ -2081,10 +2104,19 @@ impl TurnJournal for SessionHandle {
         start: TurnStart,
         harness: aw_agent_core::HarnessExecutionPin,
     ) -> JournalFuture<'a, ()> {
+        self.begin_with_context(start, Some(harness), None)
+    }
+
+    fn begin_with_context<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: Option<aw_agent_core::HarnessExecutionPin>,
+        capture: Option<aw_agent_core::PendingContextCapture>,
+    ) -> JournalFuture<'a, ()> {
         let this = self.clone();
         Box::pin(async move {
             let bindings = this.take_turn_bindings()?;
-            tokio::task::spawn_blocking(move || this.begin_sync(start, Some(harness), bindings))
+            tokio::task::spawn_blocking(move || this.begin_sync(start, harness, capture, bindings))
                 .await
                 .map_err(|_| Error::Storage("journal worker failed"))?
         })
@@ -2266,6 +2298,18 @@ impl TurnJournal for SessionHandle {
         identity: &'a aw_agent_core::InvocationIdentity,
         segment: Option<&'a aw_agent_core::AuthoritySegment>,
     ) -> JournalFuture<'a, Vec<aw_agent_core::ContextBlock>> {
+        Box::pin(async move {
+            self.prepare_context_for_segment(identity, segment)
+                .await
+                .map(|prepared| prepared.blocks)
+        })
+    }
+
+    fn prepare_context_for_segment<'a>(
+        &'a self,
+        identity: &'a aw_agent_core::InvocationIdentity,
+        segment: Option<&'a aw_agent_core::AuthoritySegment>,
+    ) -> JournalFuture<'a, aw_agent_core::PreparedContextBlocks> {
         let this = self.clone();
         let identity = identity.clone();
         let segment = segment.cloned();
@@ -2300,10 +2344,20 @@ impl TurnJournal for SessionHandle {
                     action,
                     source.as_ref(),
                 )?;
-                let context =
+                let blocks =
                     context::apply::pending_context(&tx, &identity.actor, &this.session, &b)?;
+                let capture = context::apply::pending_capture(
+                    &tx,
+                    &identity.actor,
+                    &this.session,
+                    &b,
+                    &blocks,
+                )?;
                 db(tx.commit())?;
-                Ok(context)
+                Ok(aw_agent_core::PreparedContextBlocks {
+                    blocks,
+                    capture: Some(capture),
+                })
             })
             .await
             .map_err(|_| Error::Storage("segment-aware attachment worker failed"))?
@@ -2333,13 +2387,7 @@ impl TurnJournal for SessionHandle {
     }
 
     fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
-        let this = self.clone();
-        Box::pin(async move {
-            let bindings = this.take_turn_bindings()?;
-            tokio::task::spawn_blocking(move || this.begin_sync(start, None, bindings))
-                .await
-                .map_err(|_| Error::Storage("journal worker failed"))?
-        })
+        self.begin_with_context(start, None, None)
     }
     fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
         let this = self.clone();

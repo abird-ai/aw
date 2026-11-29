@@ -73,6 +73,34 @@ pub struct ContextBlock {
     pub text: String,
     pub sources: Vec<EvidenceRef>,
 }
+
+/// Fixed-size comparison data issued by the original context owner. It binds
+/// that owner's exact target and ordered pending blocks, including an empty set.
+/// Possession grants no read, disclosure or execution authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingContextCapture {
+    fingerprint: [u8; 32],
+}
+
+impl PendingContextCapture {
+    pub const fn new(fingerprint: [u8; 32]) -> Self {
+        Self { fingerprint }
+    }
+
+    pub const fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
+    }
+}
+
+/// Authorized pending blocks in their original order, with optional admission
+/// comparison data. None is legacy behavior, not proof of an empty pending set.
+/// The Agent retains its existing block and combined-message validation.
+#[derive(Clone, Debug, Default)]
+pub struct PreparedContextBlocks {
+    pub blocks: Vec<ContextBlock>,
+    pub capture: Option<PendingContextCapture>,
+}
+
 #[derive(Clone, Debug, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextBlockKind {

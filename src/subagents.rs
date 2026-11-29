@@ -243,6 +243,14 @@ impl TurnJournal for BudgetJournal {
     ) -> JournalFuture<'a, ()> {
         self.inner.begin_with_harness(start, harness)
     }
+    fn begin_with_context<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: Option<aw_agent_core::HarnessExecutionPin>,
+        capture: Option<aw_agent_core::PendingContextCapture>,
+    ) -> JournalFuture<'a, ()> {
+        self.inner.begin_with_context(start, harness, capture)
+    }
     fn validate_context(&self) -> JournalFuture<'_, ()> {
         self.inner.validate_context()
     }
@@ -254,6 +262,13 @@ impl TurnJournal for BudgetJournal {
     }
     fn additional_context(&self) -> JournalFuture<'_, Vec<aw_agent_core::ContextBlock>> {
         self.inner.additional_context()
+    }
+    fn prepare_context_for_segment<'a>(
+        &'a self,
+        identity: &'a InvocationIdentity,
+        segment: Option<&'a aw_agent_core::AuthoritySegment>,
+    ) -> JournalFuture<'a, aw_agent_core::PreparedContextBlocks> {
+        self.inner.prepare_context_for_segment(identity, segment)
     }
     fn requires_output_gate(&self) -> JournalFuture<'_, bool> {
         self.inner.requires_output_gate()
@@ -6755,6 +6770,12 @@ mod tests {
             .validate_harness(&identity, "child continuation", None)
             .await
             .unwrap();
+        let prepared_context = child_journal
+            .prepare_context_for_segment(&identity, None)
+            .await
+            .unwrap();
+        assert!(prepared_context.blocks.is_empty());
+        assert!(prepared_context.capture.is_some());
         let inherited_pin = aw_agent_core::HarnessExecutionPin {
             revision: "hrev_parent".into(),
             digest: "0".repeat(64),
@@ -6768,13 +6789,14 @@ mod tests {
         ));
         assert!(matches!(
             child_journal
-                .begin_with_harness(
+                .begin_with_context(
                     TurnStart {
                         turn_id: 2,
                         prompt: "child continuation".into(),
                         identity: identity.clone(),
                     },
-                    inherited_pin,
+                    Some(inherited_pin),
+                    prepared_context.capture,
                 )
                 .await,
             Err(Error::Conflict(_))

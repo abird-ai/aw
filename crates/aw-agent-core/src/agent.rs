@@ -330,6 +330,13 @@ struct RevisionEvidence<'a> {
     source: &'a ToolSource,
     effect: &'a ToolEffect,
 }
+
+struct ProviderProjection {
+    messages: Vec<Message>,
+    specs: Vec<ToolSpec>,
+    context_capture: Option<PendingContextCapture>,
+}
+
 pub struct Agent {
     conversation: Conversation,
     provider: Arc<dyn Provider>,
@@ -1522,7 +1529,7 @@ impl Agent {
         current_turn: Option<&[Message]>,
         turn_id: u64,
         step_gate: Option<&dyn crate::control::AgentStepGate>,
-    ) -> Result<(Vec<Message>, Vec<ToolSpec>)> {
+    ) -> Result<ProviderProjection> {
         if self.persistence_fault {
             return Err(Error::Storage(
                 "journal failed; reload/recover the session before continuing",
@@ -1549,30 +1556,31 @@ impl Agent {
                 .await?;
         }
 
+        let prepared_context = match &self.journal {
+            Some(journal) => {
+                journal
+                    .prepare_context_for_segment(identity, authority_segment.as_ref())
+                    .await?
+            }
+            None => PreparedContextBlocks::default(),
+        };
+
         let mut messages = if let Some(current_turn) = current_turn {
             let mut messages = self.conversation.public_messages()?;
-            if let Some(journal) = &self.journal {
-                for block in journal
-                    .additional_context_for_segment(identity, authority_segment.as_ref())
-                    .await?
-                {
-                    block.validate(0)?;
-                    messages.push(block.message(2 + messages.len() as u64));
-                }
+            for block in prepared_context.blocks {
+                block.validate(0)?;
+                messages.push(block.message(2 + messages.len() as u64));
             }
             messages.extend(current_turn.iter().cloned());
             Conversation::check_message_budget(&messages)?;
             messages
         } else {
             let mut messages = self.conversation.messages_for(input)?;
-            if let Some(journal) = &self.journal {
+            if !prepared_context.blocks.is_empty() {
                 let current = messages
                     .pop()
                     .ok_or(Error::Protocol("missing user prompt"))?;
-                for block in journal
-                    .additional_context_for_segment(identity, authority_segment.as_ref())
-                    .await?
-                {
+                for block in prepared_context.blocks {
                     block.validate(0)?;
                     messages.push(block.message(2 + messages.len() as u64));
                 }
@@ -1634,7 +1642,11 @@ impl Agent {
                 .validate_context_for_segment(identity, authority_segment.as_ref())
                 .await?;
         }
-        Ok((messages, specs))
+        Ok(ProviderProjection {
+            messages,
+            specs,
+            context_capture: prepared_context.capture,
+        })
     }
 
     async fn prompt_as_inner<C, F>(
@@ -1677,7 +1689,11 @@ impl Agent {
         }
         let prepare =
             self.prepare_provider_projection(&active_selection, &prompt, None, id, step_gate);
-        let (mut messages, mut specs) = match controlled(prepare, cancel.as_mut(), deadline).await {
+        let ProviderProjection {
+            mut messages,
+            mut specs,
+            context_capture,
+        } = match controlled(prepare, cancel.as_mut(), deadline).await {
             Ok(v) => v,
             Err(e) => {
                 let _ = notify(
@@ -1725,10 +1741,7 @@ impl Agent {
                 prompt: prompt.clone(),
                 identity: identity.clone(),
             };
-            let admission = match harness_pin.as_ref() {
-                Some(pin) => journal.begin_with_harness(start, pin.clone()),
-                None => journal.begin(start),
-            };
+            let admission = journal.begin_with_context(start, harness_pin.clone(), context_capture);
             if let Err(e) = admission.await {
                 self.persistence_fault = matches!(e, Error::Storage(_));
                 return Err(e);
@@ -1865,8 +1878,8 @@ impl Agent {
                                             step_gate,
                                         )
                                         .await?;
-                                    messages = rebuilt.0;
-                                    specs = rebuilt.1;
+                                    messages = rebuilt.messages;
+                                    specs = rebuilt.specs;
                                 }
                                 Some(_) => evidence.validate_identity(&identity)?,
                                 None if evidence.actor != identity.actor => {

@@ -357,6 +357,28 @@ pub trait TurnJournal: Send + Sync {
         Box::pin(async { Err(Error::Denied("journal does not support harness admission")) })
     }
 
+    /// Compare an explicitly captured pending set in the original admission
+    /// transaction, together with any exact harness pin and current authority.
+    /// Unsupported captures fail closed, including captures of an empty set.
+    fn begin_with_context<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: Option<crate::HarnessExecutionPin>,
+        capture: Option<crate::PendingContextCapture>,
+    ) -> JournalFuture<'a, ()> {
+        Box::pin(async move {
+            if capture.is_some() {
+                return Err(Error::Denied(
+                    "journal does not support pending context admission",
+                ));
+            }
+            match harness {
+                Some(harness) => self.begin_with_harness(start, harness).await,
+                None => self.begin(start).await,
+            }
+        })
+    }
+
     /// Current access/dependency gate before any host hook sees restored context.
     fn validate_context(&self) -> JournalFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -394,6 +416,23 @@ pub trait TurnJournal: Send + Sync {
         _segment: Option<&'a AuthoritySegment>,
     ) -> JournalFuture<'a, Vec<crate::ContextBlock>> {
         self.additional_context_as(identity)
+    }
+
+    /// Read the original ordered pending blocks and their admission capture
+    /// under the same owner gate. Legacy journals supply no capture.
+    fn prepare_context_for_segment<'a>(
+        &'a self,
+        identity: &'a InvocationIdentity,
+        segment: Option<&'a AuthoritySegment>,
+    ) -> JournalFuture<'a, crate::PreparedContextBlocks> {
+        Box::pin(async move {
+            Ok(crate::PreparedContextBlocks {
+                blocks: self
+                    .additional_context_for_segment(identity, segment)
+                    .await?,
+                capture: None,
+            })
+        })
     }
     fn requires_output_gate(&self) -> JournalFuture<'_, bool> {
         Box::pin(async { Ok(false) })
@@ -478,5 +517,161 @@ mod r10_wire_tests {
         let restored: HistoryState = serde_json::from_value(value).unwrap();
         assert_eq!(restored.compacted_through, 12);
         assert_eq!(restored.summary_provenance_sha256, Some("a".repeat(64)));
+    }
+}
+
+#[cfg(test)]
+mod context_capture_tests {
+    use super::*;
+    use crate::{
+        AccountOwner, BillingOwner, ContextBlock, ContextBlockKind, CredentialCustody,
+        HarnessExecutionPin, PendingContextCapture, PrincipalId,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Recorder {
+        admissions: Mutex<Vec<(u64, Option<HarnessExecutionPin>)>>,
+        reads: Mutex<Vec<String>>,
+    }
+
+    fn block() -> ContextBlock {
+        ContextBlock {
+            before_turn: 0,
+            node_id: "pending-original".into(),
+            artifact_id: "artifact-original".into(),
+            kind: ContextBlockKind::Import,
+            text: "original attributed source".into(),
+            sources: Vec::new(),
+        }
+    }
+
+    impl TurnJournal for Recorder {
+        fn additional_context_for_segment<'a>(
+            &'a self,
+            identity: &'a InvocationIdentity,
+            _: Option<&'a AuthoritySegment>,
+        ) -> JournalFuture<'a, Vec<ContextBlock>> {
+            Box::pin(async move {
+                self.reads.lock().unwrap().push(identity.account_id.clone());
+                Ok(vec![block()])
+            })
+        }
+
+        fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
+            Box::pin(async move {
+                self.admissions.lock().unwrap().push((start.turn_id, None));
+                Ok(())
+            })
+        }
+
+        fn begin_with_harness<'a>(
+            &'a self,
+            start: TurnStart,
+            harness: HarnessExecutionPin,
+        ) -> JournalFuture<'a, ()> {
+            Box::pin(async move {
+                self.admissions
+                    .lock()
+                    .unwrap()
+                    .push((start.turn_id, Some(harness)));
+                Ok(())
+            })
+        }
+
+        fn append<'a>(&'a self, _: u64, _: JournalEntry) -> JournalFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn start(turn_id: u64) -> TurnStart {
+        let actor = PrincipalId::new("context-owner").unwrap();
+        TurnStart {
+            turn_id,
+            prompt: "original prompt".into(),
+            identity: InvocationIdentity {
+                actor: actor.clone(),
+                account_id: "original-account".into(),
+                account_owner: AccountOwner::User(actor.clone()),
+                payer: BillingOwner::User(actor),
+                credential_custody: CredentialCustody::UserDevice("local".into()),
+                credential_version: None,
+                inference_executor: "local".into(),
+                model: "model".into(),
+                grant_revision: 1,
+            },
+        }
+    }
+
+    fn harness() -> HarnessExecutionPin {
+        HarnessExecutionPin {
+            revision: "native-r1".into(),
+            digest: "a".repeat(64),
+            binding_revision: 3,
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_preparation_preserves_blocks_without_claiming_capture() {
+        let journal = Recorder::default();
+        let identity = start(1).identity;
+        let prepared = journal
+            .prepare_context_for_segment(&identity, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&prepared.blocks).unwrap(),
+            serde_json::to_value([block()]).unwrap()
+        );
+        assert!(prepared.capture.is_none());
+        assert_eq!(&*journal.reads.lock().unwrap(), &["original-account"]);
+    }
+
+    #[tokio::test]
+    async fn explicit_capture_refuses_before_any_legacy_admission() {
+        let journal = Recorder::default();
+        // Even an all-zero fingerprint is explicit comparison data, never a
+        // sentinel for legacy behavior or an empty-set admission exemption.
+        for fingerprint in [[0; 32], [7; 32]] {
+            let capture = PendingContextCapture::new(fingerprint);
+            assert_eq!(capture.fingerprint(), &fingerprint);
+            for harness in [None, Some(harness())] {
+                assert!(matches!(
+                    journal
+                        .begin_with_context(start(1), harness, Some(capture))
+                        .await,
+                    Err(Error::Denied(
+                        "journal does not support pending context admission"
+                    ))
+                ));
+            }
+        }
+        assert!(journal.admissions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn uncaptured_admission_composes_original_harness_path() {
+        let journal = Recorder::default();
+        let exact = harness();
+        journal
+            .begin_with_context(start(1), None, None)
+            .await
+            .unwrap();
+        journal
+            .begin_with_context(start(2), Some(exact.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            &*journal.admissions.lock().unwrap(),
+            &[(1, None), (2, Some(exact))]
+        );
     }
 }

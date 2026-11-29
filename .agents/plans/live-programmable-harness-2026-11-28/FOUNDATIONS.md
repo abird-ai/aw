@@ -1253,7 +1253,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - This qualifies a narrower existing Prompt seam, not general View disclosure,
   ContextProgram, independent guardian/delegated selection or older-writer overlap.
 
-### Implemented typed native instruction projection (uncommitted)
+### Implemented typed native instruction projection (`d0b1fd5`)
 
 - `InstructionProgram` receives only the original prompt and existing immutable
   HookContext provenance. Its ordered `InstructionProjection` contains owner-authored
@@ -1275,6 +1275,32 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - This is the owned-instruction subset. General ContextProgram/ContextProjection,
   source selectors, registered compaction, originating disclosure and Context-role
   activation remain open. It neither admits View output nor changes State owners.
+
+### Implemented exact pending-context admission (uncommitted)
+
+- `PreparedContextBlocks` retains the original ordered blocks and optional
+  fixed-size `PendingContextCapture`. Explicit empty capture differs from legacy
+  absence. These native comparison types add no serialized TurnStart field.
+- The Agent carries its initial capture across awaited Prompt work into
+  `TurnJournal::begin_with_context`, composing the optional native harness pin.
+  Unsupported explicit captures fail closed before either legacy admission path.
+  `BudgetJournal` forwards preparation and admission under its original owner.
+- Store obtains blocks and capture in one authorized transaction. The fingerprint
+  binds Store identity/restore generation, principal/current user mapping, exact
+  Session/branch/head/revision and the complete ordered block data.
+- Original begin reauthorizes, compares before prompt insertion, then consumes
+  that same fresh set. Empty-to-nonempty changes are caught without relying on
+  branch revision. Capture mismatch creates no Run/provider call or consumption;
+  deliberate fresh preparation/retry remains available.
+- Existing source, release, audience/model-account, writer, branch and harness
+  checks remain authoritative. A matching fingerprint does not retain permission.
+  Legacy uncaptured begin still reauthorizes without computing a capture hash.
+- The existing real ContextFlow fixture exercises add/discard/empty-set mutation
+  during Prompt, exact retry/once-only consumption and awaited source revocation.
+  Complete current validation and practical limits are in the newest TODO.
+- Subset disposition, selected order/truncation, general ContextProgram execution
+  and later authority-segment projection semantics remain open. Current all-block
+  behavior and original artifact/dependency/derivation owners are preserved.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

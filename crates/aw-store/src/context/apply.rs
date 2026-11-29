@@ -411,14 +411,44 @@ pub(crate) fn pending_context(
     }
     Ok(out)
 }
+/// Comparison evidence from the same authorized read as the provider blocks.
+/// This is not a grant: admission re-reads current authority and the full set.
+/// Empty sets are explicit, so later attachments cannot enter an unseen Turn.
+pub(crate) fn pending_capture(
+    c: &Connection,
+    actor: &PrincipalId,
+    session: &str,
+    branch: &BranchInfo,
+    blocks: &[ContextBlock],
+) -> Result<aw_agent_core::PendingContextCapture> {
+    let scope = crate::store_scope::StoreScope::load(c)?;
+    let actor_user = user_for_principal(c, actor)?;
+    let body = json(&(
+        "aw-pending-context-v1",
+        scope.id().as_str(),
+        scope.restore_generation(),
+        actor.as_str(),
+        actor_user,
+        session,
+        &branch.id,
+        &branch.head,
+        branch.revision,
+        blocks,
+    ))?;
+    Ok(aw_agent_core::PendingContextCapture::new(
+        Sha256::digest(body.as_bytes()).into(),
+    ))
+}
+
+/// Consume the complete authorized set read in this same admission transaction.
 pub(crate) fn consume_pending(
     c: &Connection,
     actor: &PrincipalId,
     session: &str,
-    b: &BranchInfo,
+    blocks: &[ContextBlock],
     prompt: &str,
 ) -> Result<()> {
-    for block in pending_context(c, actor, session, b)? {
+    for block in blocks {
         let refs = artifact_refs(c, &block.artifact_id)?;
         let a = artifact_in(c, &block.artifact_id)?;
         super::materialized::link_artifact_facts_to_node(c, &block.artifact_id, prompt)?;

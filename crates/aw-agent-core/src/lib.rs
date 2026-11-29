@@ -192,6 +192,7 @@ pub fn validate_messages(messages: &[Message]) -> Result<()> {
 pub mod context;
 pub use context::{
     summary_message_digest, valid_digest, validate_evidence_ref, ContextBlock, ContextBlockKind,
-    EvidenceRef, InvocationPurpose, SummaryExecutor, SummaryInput, SummaryJournal, SummaryResult,
-    MAX_CONTEXT_BLOCKS, MAX_SUMMARY_INPUT, MAX_SUMMARY_OUTPUT,
+    EvidenceRef, InvocationPurpose, PendingContextCapture, PreparedContextBlocks, SummaryExecutor,
+    SummaryInput, SummaryJournal, SummaryResult, MAX_CONTEXT_BLOCKS, MAX_SUMMARY_INPUT,
+    MAX_SUMMARY_OUTPUT,
 };

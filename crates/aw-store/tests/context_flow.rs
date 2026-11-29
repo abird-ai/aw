@@ -517,38 +517,345 @@ async fn fork_and_new_session_are_atomic_with_the_import() {
         b.head
     );
 }
+#[derive(Default)]
+struct PendingContextPrompt {
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    captured: Mutex<Vec<Message>>,
+}
+
+impl Extension for PendingContextPrompt {
+    fn name(&self) -> &str {
+        "pending-context-prompt"
+    }
+
+    fn wants_stage(&self, stage: HookStage) -> bool {
+        stage == HookStage::Prompt
+    }
+
+    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+        Box::pin(async move {
+            if let HookEvent::Prompt { messages, .. } = &event {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    *self.captured.lock().unwrap() = messages.clone();
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+            }
+            Ok(HookFlow::Next(Some(event)))
+        })
+    }
+}
+
 #[tokio::test]
 async fn next_prompt_attachment_is_consumed_once_and_not_repeated() {
+    use aw_store_api::SessionBackend as _;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Add,
+        Discard,
+        AddToEmpty,
+    }
+
     let store = SessionStore::in_memory().unwrap();
     let (s, b, a) = seed(&store, "alice", &["source"]).await;
-    let (t, tb, _) = seed(&store, "alice", &[]).await;
-    let p = store
-        .context_prepare(
+    for change in [Change::Add, Change::Discard, Change::AddToEmpty] {
+        let label = format!("{change:?}");
+        let (t, tb, _) = seed(&store, "alice", &[]).await;
+        let p = store
+            .context_prepare(
+                a.actor(),
+                request(&tb, vec![source(&s, &b, Selection::Standalone)]),
+            )
+            .unwrap();
+        let artifact_a = store
+            .context_manual(
+                a.actor(),
+                &p.id,
+                &format!("{label}-artifact-a"),
+                "Source observations A, not a claim about current files.",
+                None,
+            )
+            .unwrap();
+        let artifact_b = store
+            .context_manual(
+                a.actor(),
+                &p.id,
+                &format!("{label}-artifact-b"),
+                "Source observations B, not a claim about current files.",
+                None,
+            )
+            .unwrap();
+        let first = if matches!(change, Change::AddToEmpty) {
+            None
+        } else {
+            Some(
+                store
+                    .context_apply(
+                        a.actor(),
+                        apply(
+                            &artifact_a,
+                            &tb,
+                            ApplyMode::NextPrompt,
+                            &format!("{label}-initial"),
+                        ),
+                    )
+                    .unwrap(),
+            )
+        };
+        let (mut next, calls, seen) = agent("alice");
+        let gate = Arc::new(PendingContextPrompt::default());
+        next.register_host_extension(gate.clone()).unwrap();
+        load(&store, &mut next, &t.id, &tb.id);
+        let initial_view = store.read_branch_view(a.actor(), &t.id, &tb.id).unwrap();
+        let initial_tree = serde_json::to_value(store.tree(a.actor(), &t.id).unwrap()).unwrap();
+        let binding = store.agent_binding(a.actor(), &t.id, &tb.id).unwrap();
+        let agent_ref = format!(
+            "/d:{}/i:{}/p:{}/a:{}",
+            binding.domain_handle,
+            binding.identity_handle,
+            binding.project_handle,
+            binding.agent_handle
+        );
+        let turn_ref = format!("{agent_ref}/t:{}", initial_view.session.next_turn);
+        let expected_pending;
+        {
+            let attempt = next.prompt("first", pending::<()>(), |_| Ok(()));
+            tokio::pin!(attempt);
+            tokio::select! {
+                _ = gate.entered.notified() => {}
+                result = &mut attempt => panic!("Prompt did not pause: {result:?}"),
+            }
+            let captured = gate.captured.lock().unwrap().clone();
+            assert_eq!(captured.last().unwrap().content, "first");
+            assert_eq!(
+                captured
+                    .iter()
+                    .any(|message| message.content.contains(&artifact_a.id)),
+                first.is_some(),
+                "{change:?}: the paused Hook sees the original pending set",
+            );
+            assert!(!captured
+                .iter()
+                .any(|message| message.content.contains(&artifact_b.id)));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(store
+                .agent_turn_get(a.actor(), &agent_ref, &turn_ref)
+                .unwrap()
+                .is_none());
+
+            match change {
+                Change::Add | Change::AddToEmpty => {
+                    let artifact = if matches!(change, Change::Add) {
+                        &artifact_b
+                    } else {
+                        &artifact_a
+                    };
+                    store
+                        .context_apply(
+                            a.actor(),
+                            apply(
+                                artifact,
+                                &tb,
+                                ApplyMode::NextPrompt,
+                                &format!("{label}-during-prompt"),
+                            ),
+                        )
+                        .unwrap();
+                }
+                Change::Discard => store
+                    .context_discard_pending(
+                        a.actor(),
+                        first.as_ref().unwrap().pending_id.as_deref().unwrap(),
+                    )
+                    .unwrap(),
+            }
+            expected_pending = store.context_pending(a.actor(), &t.id, &tb.id).unwrap();
+            assert_eq!(
+                expected_pending.len(),
+                match change {
+                    Change::Add => 2,
+                    Change::Discard => 0,
+                    Change::AddToEmpty => 1,
+                },
+            );
+            let unchanged = store.read_branch_view(a.actor(), &t.id, &tb.id).unwrap();
+            assert_eq!(unchanged.branch.head, initial_view.branch.head);
+            assert_eq!(unchanged.branch.revision, initial_view.branch.revision);
+            assert_eq!(unchanged.session.next_turn, initial_view.session.next_turn);
+            gate.release.notify_one();
+            assert!(matches!(
+                attempt.await,
+                Err(Error::Conflict(
+                    "pending context changed; prepare again before submitting"
+                ))
+            ));
+        }
+
+        // The original admission transaction neither creates a Run nor consumes
+        // the newly current set when its earlier projection no longer matches.
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(store.usage(a.actor(), &t.id).unwrap().model_calls, 0);
+        assert!(store
+            .agent_turn_get(a.actor(), &agent_ref, &turn_ref)
+            .unwrap()
+            .is_none());
+        let unchanged = store.read_branch_view(a.actor(), &t.id, &tb.id).unwrap();
+        assert!(unchanged.branch.active_run.is_none());
+        assert_eq!(unchanged.branch.head, initial_view.branch.head);
+        assert_eq!(unchanged.branch.revision, initial_view.branch.revision);
+        assert_eq!(unchanged.session.next_turn, initial_view.session.next_turn);
+        assert_eq!(
+            serde_json::to_value(store.tree(a.actor(), &t.id).unwrap()).unwrap(),
+            initial_tree,
+        );
+        assert_eq!(
+            store.context_pending(a.actor(), &t.id, &tb.id).unwrap(),
+            expected_pending,
+        );
+
+        // An explicit retry on the same Agent obtains a fresh capture. No
+        // automatic retry, rebase or implicit attachment disposal is involved.
+        next.prompt("first", pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+        assert!(store
+            .context_pending(a.actor(), &t.id, &tb.id)
+            .unwrap()
+            .is_empty());
+        next.prompt("second", pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.usage(a.actor(), &t.id).unwrap().model_calls, 2);
+        let all = seen.lock().unwrap();
+        let supplied: Vec<_> = all[0]
+            .iter()
+            .filter_map(|message| {
+                [&artifact_a, &artifact_b]
+                    .into_iter()
+                    .find(|artifact| message.content.contains(&artifact.id))
+                    .map(|artifact| artifact.id.as_str())
+            })
+            .collect();
+        assert_eq!(
+            supplied,
+            expected_pending
+                .iter()
+                .map(|(_, artifact)| artifact.as_str())
+                .collect::<Vec<_>>(),
+            "{change:?}: provider order matches the newly admitted pending set",
+        );
+        assert_eq!(all[0].last().unwrap().content, "first");
+        assert!(!all[1].iter().any(|message| {
+            message.content.contains(&artifact_a.id) || message.content.contains(&artifact_b.id)
+        }));
+        let history = store.read_branch_view(a.actor(), &t.id, &tb.id).unwrap();
+        assert_eq!(
+            history
+                .history
+                .turns
+                .iter()
+                .map(|turn| turn.prompt.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"],
+        );
+        assert!(history.history.context_blocks.is_empty());
+    }
+
+    // An unchanged pending set is still subject to current source authority
+    // after the Hook awaits. The capture is evidence, not a retained grant.
+    let (t, tb, bob) = seed(&store, "bob", &[]).await;
+    store
+        .context_grant_read(
             a.actor(),
+            &s.id,
+            bob.actor(),
+            true,
+            vec!["bob-account".into()],
+        )
+        .unwrap();
+    let plan = store
+        .context_prepare(
+            bob.actor(),
             request(&tb, vec![source(&s, &b, Selection::Standalone)]),
         )
         .unwrap();
-    let ar = manual(&store, &a, &p, "human");
-    store
-        .context_apply(a.actor(), apply(&ar, &tb, ApplyMode::NextPrompt, "once"))
+    let artifact = manual(&store, &bob, &plan, "revocation-artifact");
+    let applied = store
+        .context_apply(
+            bob.actor(),
+            apply(&artifact, &tb, ApplyMode::NextPrompt, "revocation-pending"),
+        )
         .unwrap();
-    let (mut next, _, seen) = agent("alice");
+    let (mut next, calls, seen) = agent("bob");
+    let gate = Arc::new(PendingContextPrompt::default());
+    next.register_host_extension(gate.clone()).unwrap();
     load(&store, &mut next, &t.id, &tb.id);
-    next.prompt("first", pending::<()>(), |_| Ok(()))
-        .await
-        .unwrap();
-    next.prompt("second", pending::<()>(), |_| Ok(()))
-        .await
-        .unwrap();
-    let all = seen.lock().unwrap();
-    assert!(all[0]
-        .iter()
-        .any(|m| m.content.contains("Source observations")));
-    assert!(!all[1]
-        .iter()
-        .any(|m| m.content.contains("Source observations")));
+    let initial = store.read_branch_view(bob.actor(), &t.id, &tb.id).unwrap();
+    let binding = store.agent_binding(bob.actor(), &t.id, &tb.id).unwrap();
+    let agent_ref = format!(
+        "/d:{}/i:{}/p:{}/a:{}",
+        binding.domain_handle,
+        binding.identity_handle,
+        binding.project_handle,
+        binding.agent_handle
+    );
+    let turn_ref = format!("{agent_ref}/t:{}", initial.session.next_turn);
+    {
+        let attempt = next.prompt("source-qualified request", pending::<()>(), |_| Ok(()));
+        tokio::pin!(attempt);
+        tokio::select! {
+            _ = gate.entered.notified() => {}
+            result = &mut attempt => panic!("source-backed Prompt did not pause: {result:?}"),
+        }
+        assert!(gate
+            .captured
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|message| message.content.contains(&artifact.id)));
+        store
+            .context_grant_read(a.actor(), &s.id, bob.actor(), false, vec![])
+            .unwrap();
+        gate.release.notify_one();
+        assert!(matches!(attempt.await, Err(Error::Denied(_))));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(store.usage(bob.actor(), &t.id).unwrap().model_calls, 0);
     assert!(store
-        .context_pending(next.actor(), &t.id, &tb.id)
+        .agent_turn_get(bob.actor(), &agent_ref, &turn_ref)
+        .unwrap()
+        .is_none());
+    let unchanged = store.read_branch_view(bob.actor(), &t.id, &tb.id).unwrap();
+    assert_eq!(unchanged.branch.head, initial.branch.head);
+    assert_eq!(unchanged.branch.revision, initial.branch.revision);
+    assert_eq!(unchanged.session.next_turn, initial.session.next_turn);
+    assert!(unchanged.branch.active_run.is_none());
+    assert!(unchanged.history.turns.is_empty());
+    assert!(store.context_pending(bob.actor(), &t.id, &tb.id).is_err());
+
+    // Renewed authority does not revive this artifact's old release version.
+    // Explicitly discard it; no failed admission silently disposes of it.
+    store
+        .context_grant_read(
+            a.actor(),
+            &s.id,
+            bob.actor(),
+            true,
+            vec!["bob-account".into()],
+        )
+        .unwrap();
+    assert!(store.context_artifact(bob.actor(), &artifact.id).is_err());
+    store
+        .context_discard_pending(bob.actor(), applied.pending_id.as_deref().unwrap())
+        .unwrap();
+    assert!(store
+        .context_pending(bob.actor(), &t.id, &tb.id)
         .unwrap()
         .is_empty());
 }
