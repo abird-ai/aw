@@ -1232,7 +1232,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   guardian/delegated selection, general overlap, continuation/state retirement and
   full HP-1–3/V1–V7 remain open. Actual checks and limits are in TODO.
 
-### Implemented selected native auxiliary Prompt inheritance (uncommitted)
+### Implemented selected native auxiliary Prompt inheritance (`c36009d`)
 
 - Original Agent capture retains the selected suffix position in its existing Hook
   vector. Fixed Prompt Hooks stay in `auxiliary_messages` and run once; selected
@@ -1252,6 +1252,29 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   cuts and default/minimal CLI pass; exact commands and limits are in TODO.
 - This qualifies a narrower existing Prompt seam, not general View disclosure,
   ContextProgram, independent guardian/delegated selection or older-writer overlap.
+
+### Implemented typed native instruction projection (uncommitted)
+
+- `InstructionProgram` receives only the original prompt and existing immutable
+  HookContext provenance. Its ordered `InstructionProjection` contains owner-authored
+  strings, with no accepted-history, source, View or replacement-message input.
+- `InstructionHook<P>` adapts that typed program to the original Prompt-only
+  Extension path. Register and resolve its exact existing HookKey; registration,
+  snapshot preparation and native adoption do not evaluate the program.
+- Existing instruction/message/byte ceilings reject oversize output and joined
+  context before prefix-message allocation. There is no hidden truncation. The
+  original prompt and accepted tail move unchanged; empty output keeps the same
+  message vector. Other stages skip the program.
+- Original Hook dispatch retains deadline, cancellation, panic handling and final
+  authoritative-event validation. Agent/journal context authorization and native
+  admission remain their original owners; trusted native code is not effect-free
+  or isolated merely because its typed output is narrow.
+- Five core tests and the real independently authored native R1/R2 scenario qualify
+  bounded output, unchanged history, inert preparation, fixed/selected order and
+  original activation/recovery. Exact commands and feature checks are in TODO.
+- This is the owned-instruction subset. General ContextProgram/ContextProjection,
+  source selectors, registered compaction, originating disclosure and Context-role
+  activation remain open. It neither admits View output nor changes State owners.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

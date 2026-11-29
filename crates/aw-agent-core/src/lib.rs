@@ -22,6 +22,7 @@ pub mod harness;
 pub mod hook_registry;
 /// One typed nonblocking Next/Defer hook service; no alternate Agent engine.
 pub mod hooks;
+pub mod instructions;
 pub mod journal;
 pub mod limits;
 #[cfg(feature = "planner")]
@@ -75,6 +76,9 @@ pub use extension::{DecisionKind, DecisionPhase, Extension, HookContext, HookEve
 pub use extension_registry::{ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot};
 pub use harness::{FrozenHarnessInstallation, HarnessExecutionPin, HarnessExecutionScope};
 pub use hook_registry::{HookDescriptor, HookKey, HookRegistry, HookRegistryReader};
+pub use instructions::{
+    InstructionFuture, InstructionHook, InstructionInput, InstructionProgram, InstructionProjection,
+};
 pub use journal::{
     AuthorityBoundaryKind, AuthoritySegment, AuthoritySegmentEvidence, HistoryState, JournalEntry,
     JournalFuture, ModelInvocationAdmission, ToolSourceEvidence, TurnJournal, TurnStart,

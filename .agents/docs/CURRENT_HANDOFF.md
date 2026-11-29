@@ -6,7 +6,64 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current selected auxiliary Prompt checkpoint — 2026-11-29
+## Current typed native instruction checkpoint — 2026-11-29
+
+The authorized selected auxiliary Prompt slice is signed as
+`c36009d031015c3aa643f92ebe0982fe274a0149`
+(`feat(harness): inherit selected auxiliary prompt hooks`), exact parent
+`f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`. Exactly ten owned paths and the
+SSH signature verified; unrelated index entries were preserved. Existing `main`
+is 5 ahead / 0 behind locally recorded `origin/main`
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The following typed instruction slice is **uncommitted**.
+
+- `InstructionProgram` borrows only original prompt text and immutable HookContext
+  provenance. `InstructionProjection` contains private ordered owner-authored strings,
+  with existing count/per-prefix/total limits and no history or source/View handles.
+- `InstructionHook<P>` implements the existing Prompt-only Extension contract.
+  It checks the remaining joined context budget before message allocation and moves
+  the accepted tail unchanged. Empty output retains the original vector; other
+  stages skip the program. Original dispatch validates the authoritative event.
+- Exact HookKey, ExtensionRegistry, SnapshotResolver::hook and native activation
+  retain original custody. Registration/preparation/adoption do not invoke the
+  program. Deadline, cancellation, panic handling, native admission and current
+  journal/disclosure authority remain with their existing owners.
+- This establishes authored instructions, not general ContextProgram source
+  selection or Context-role activation. Native code remains trusted; typed output
+  does not prove effect-freedom or grant model disclosure for a View result.
+
+**Six distinct focused tests pass:** five core adapter tests and the real native
+R1/R2 admission/recovery scenario. They cover prefix order, accepted-tail identity,
+empty/non-Prompt behavior, contribution and residual context bounds, original
+deadline, inert preparation, exact provider output and durable-history preservation.
+The existing fixed-prefix, unchanged-dependency, empty-selection, rollback/replay,
+exact-restart, revocation and lifetime checks remain passing.
+Strict core no-feature/combined and host harness-only/service-only/combined cuts
+pass, as do strict affected CLI/host/Store libraries and default/minimal CLI builds.
+Minimal retains only its two existing unused-function warnings. All three Rust
+roots and scoped whitespace checks pass; all owned jobs completed/ACKed.
+
+Pending scope: **10 owned paths**, three Rust (one new) and seven existing docs,
+all unstaged with scoped index empty. Source: `crates/aw-agent-core/src/instructions.rs`,
+`crates/aw-agent-core/src/lib.rs` and `crates/aw-host/tests/harness_admission.rs`.
+No Store/wire schema, manifest, lockfile or dependency change. Product 0.15.0 /
+Store schema 68 remain. Host+harness has no normal Store/SQLite dependency;
+kernel alloc has no normal dependency. UX/staging and frozen Sandbox stay untouched.
+
+Next: capture the exact authorized pending-context set, including empty, during
+original preparation and validate it in the original Turn admission transaction.
+Pending add/discard does not advance branch revision; current admission re-reads
+and consumes all rows. Qualify that capture before adding subset/order/truncation
+semantics, and forward it through BudgetJournal. The latest TODO records the
+source audit and existing regression fixture; this capture is not yet implemented.
+General ContextProgram retains original ContextFlow provenance and disclosure. Concrete
+State values/CAS/migration, execution Strategy/Toolset contracts, independent
+guardian/delegated composition, admitted old/new overlap, continuation/state
+retirement and full HP-1–3/V1–V7 remain open. Installed Rust/Cargo 1.95.0 is
+qualified only for the recorded checks; pinned 1.98.1 and broad qualification
+remain open. See the newest TODO for exact commands and final Git/job state.
+
+## Prior selected auxiliary Prompt checkpoint — 2026-11-29
 
 The authorized native State declaration slice is signed as
 `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`

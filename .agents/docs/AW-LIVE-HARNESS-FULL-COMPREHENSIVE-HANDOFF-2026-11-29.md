@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection.
+- Current signed checkpoint HEAD: **`c36009d031015c3aa643f92ebe0982fe274a0149`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -36,7 +36,7 @@ This is the current synthesis and continuation record. It preserves the design, 
 > exactly ten owned paths and the SSH signature verified. Residual custody preserves
 > Closing/Held and the live route until original cleanup and current-revision retry.
 > Its five focused tests and strict default/durable and CLI checks remain recorded.
-> `main` is now 4 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
+> `main` is now 5 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
 >
 > Native State declarations are now signed as
 > `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`, exact parent `044d82d`;
@@ -45,14 +45,22 @@ This is the current synthesis and continuation record. It preserves the design, 
 > exact expected contracts, atomic publication and unchanged dependencies. Its five
 > focused scenarios and strict feature/CLI/dependency checks remain recorded.
 >
-> The **uncommitted selected auxiliary Prompt slice** runs only the captured native
-> suffix after original auxiliary intent and invocation proof. Fixed Prompt runs
-> once; admitted input/digest remain immutable while the provider receives a bounded
-> validated projection. Original authority, cancellation and settlement remain.
-> Nine focused tests, strict core/affected libraries and default/minimal CLI pass.
-> Pending scope is ten tracked paths: three Rust and seven docs, all unstaged.
-> Product 0.15.0 / Store schema 68 remain. Concrete State values/CAS/migration,
-> generalized state/implementation retirement, admitted old/new overlap and
+> Selected auxiliary Prompt inheritance is signed locally as
+> `c36009d031015c3aa643f92ebe0982fe274a0149`, exact parent `f1ad21c`;
+> all ten owned paths and the SSH signature verified. Only the captured native
+> suffix projects after original auxiliary intent; fixed Prompt runs once and the
+> admitted input/digest stay immutable. Its nine focused tests and strict/CLI
+> checks remain recorded.
+>
+> The **uncommitted typed instruction slice** adds InstructionProgram/Input/
+> Projection and the existing Prompt Hook adapter. Programs receive only borrowed
+> prompt/provenance and return bounded owner-authored prefixes. Accepted context
+> stays unchanged; original dispatch, exact Hook preparation, native activation
+> and journal/disclosure owners remain. Five core tests and the real R1/R2 native
+> scenario pass, including inert preparation and durable-history preservation.
+> Pending scope is ten owned paths: three Rust (one new) and seven existing docs.
+> Product 0.15.0 / Store schema 68 remain. General ContextProgram source selection,
+> State values/CAS/migration, generalized retirement, admitted old/new overlap and
 > independent auxiliary selection remain open; HP-1–3 is not complete.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md)
@@ -1117,3 +1125,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `dfa016aa9a70d592124dba0f7eb4c30a5e4a9cb9` | 2026-11-29 17:46:41 +08:00 | feat(harness): retain auxiliary admission and hook custody |
 | `044d82d575064e0e5b6a45b24578a2cf0a6a69f7` | 2026-11-29 18:08:08 +08:00 | fix(lifecycle): refuse close with retained hook custody |
 | `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c` | 2026-11-29 18:34:25 +08:00 | feat(harness): resolve checked native state owners |
+| `c36009d031015c3aa643f92ebe0982fe274a0149` | 2026-11-29 18:57:14 +08:00 | feat(harness): inherit selected auxiliary prompt hooks |

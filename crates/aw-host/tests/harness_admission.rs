@@ -3,7 +3,8 @@
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
     Agent, AgentOptions, CompletionMeta, Extension, ExtensionRegistry, HookContext, HookEvent,
-    HookFlow, HookFuture, HookKey, HookStage, Message, PrincipalId, Role, View, ViewFailure,
+    HookFlow, HookFuture, HookKey, HookStage, InstructionFuture, InstructionHook, InstructionInput,
+    InstructionProgram, InstructionProjection, Message, PrincipalId, Role, View, ViewFailure,
     ViewHandle,
 };
 use aw_control::{
@@ -91,9 +92,28 @@ impl Extension for NativePromptHook {
     }
 }
 
+// Independently authored typed instructions use the existing Hook adapter;
+// the fixed host and audit Hooks above keep their separate raw contracts.
+struct NativeInstructionProgram {
+    prefix: &'static str,
+    calls: Arc<AtomicUsize>,
+    order: Arc<Mutex<Vec<&'static str>>>,
+}
+impl InstructionProgram for NativeInstructionProgram {
+    fn project<'a>(&'a self, input: InstructionInput<'a>) -> InstructionFuture<'a> {
+        Box::pin(async move {
+            assert!(!input.prompt().is_empty());
+            assert_eq!(input.context().model, "model");
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.order.lock().unwrap().push("context");
+            InstructionProjection::new(vec![self.prefix.into()])
+        })
+    }
+}
+
 struct NativeComponents {
     _provider: Arc<RecordingProvider>,
-    _hook: Arc<NativePromptHook>,
+    _hook: Arc<InstructionHook<NativeInstructionProgram>>,
     view_key: ViewHandle<NativeContextView>,
     audit_key: HookKey<NativePromptHook>,
     retired: Arc<AtomicUsize>,
@@ -171,12 +191,14 @@ fn frozen_components(
                 "context-prefix",
                 "hook-v1",
                 1,
-                NativePromptHook {
-                    name: "context",
-                    prefix: ORIGINAL_PREFIX,
-                    calls: hook_calls,
-                    order: order.clone(),
-                },
+                InstructionHook::new(
+                    "context",
+                    NativeInstructionProgram {
+                        prefix: ORIGINAL_PREFIX,
+                        calls: hook_calls,
+                        order: order.clone(),
+                    },
+                ),
             )?;
             let audit = registration.hook(
                 "turn-audit",
@@ -478,6 +500,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         Some(binding.clone())
     );
     assert_eq!(retired.load(Ordering::Relaxed), 0);
+    assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(replacement_hook_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(fixed_calls.load(Ordering::Relaxed), 0);
+    assert!(provider.prompts.lock().unwrap().is_empty());
 
     let turn = agent
         .prompt_as(
@@ -524,26 +550,28 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                 "context-prefix",
                 "hook-v2",
                 1,
-                NativePromptHook {
-                    name: "context",
-                    prefix: NEXT_PREFIX,
-                    calls: next_hook_calls.clone(),
-                    order: order.clone(),
-                },
+                InstructionHook::new(
+                    "context",
+                    NativeInstructionProgram {
+                        prefix: NEXT_PREFIX,
+                        calls: next_hook_calls.clone(),
+                        order: order.clone(),
+                    },
+                ),
             )
         })
         .unwrap();
     assert_eq!(next_hook.descriptor().implementation_revision, "hook-v2");
     assert_eq!(registry.hooks().list().unwrap().len(), 3);
     let next_hook_weak = Arc::downgrade(&registry.hooks().get(&next_hook).unwrap());
+    assert!(Arc::ptr_eq(
+        &registry.snapshot().unwrap().hook(&next_hook).unwrap(),
+        &registry.hooks().get(&next_hook).unwrap(),
+    ));
     assert_eq!(
-        registry
-            .snapshot()
-            .unwrap()
-            .hook(&next_hook)
-            .unwrap()
-            .prefix,
-        NEXT_PREFIX
+        next_hook_calls.load(Ordering::Relaxed),
+        0,
+        "publication and exact typed resolution do not evaluate authored instructions",
     );
 
     let activation = ActivateHarnessRequest {
@@ -795,6 +823,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .await
         .unwrap();
     assert_eq!(third.id, 3);
+    assert_eq!(third.prompt, "third revised hook turn");
     assert_eq!(*order.lock().unwrap(), vec!["host", "audit", "context"]);
     order.lock().unwrap().clear();
     assert_eq!(fixed_calls.load(Ordering::Relaxed), 3);
@@ -859,6 +888,15 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert!(provider.prompts.lock().unwrap()[3]
         .iter()
         .all(|message| message.content != ORIGINAL_PREFIX && message.content != NEXT_PREFIX));
+    let accepted = store
+        .read_agent_branch_view(&caller, &session.id, &branch.id)
+        .unwrap();
+    assert_eq!(accepted.history.turns.len(), 4);
+    assert!(accepted.history.turns.iter().all(|turn| {
+        turn.context_messages
+            .iter()
+            .all(|message| message.content != ORIGINAL_PREFIX && message.content != NEXT_PREFIX)
+    }));
     drop(empty_prepared);
 
     let rollback = ActivateHarnessRequest {

@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Signed checkpoint `f1ad21c` composes checked native State declarations and typed owner handles through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Selected native side/title Prompt Hooks now run after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Signed checkpoint `f1ad21c` composes checked native State declarations and typed owner handles through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. The next uncommitted slice adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter, with bounded prefixes and unchanged accepted context; general ContextProgram source selection remains open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -2056,7 +2056,7 @@ Separate policy-guardian/delegated selection, continuation/state retirement and 
 full HP-1–3/V1–V7 exit remain independent.
 Actual validation and limitations are recorded in the latest TODO checkpoint.
 
-### Implemented selected native auxiliary Prompt inheritance (uncommitted)
+### Implemented selected native auxiliary Prompt inheritance (`c36009d`)
 
 The original Agent factory captures the fixed-prefix length alongside the existing
 Hook vector and native custody. Its auxiliary executor dispatches only the selected
@@ -2085,6 +2085,42 @@ Actual provider messages are a separately validated projection. No new auxiliary
 fact, schema, replay owner, input field or execution API is required; device
 inference retains its own complete-request digest and receipt checks. This does
 not introduce a general ContextProgram or authorize arbitrary View disclosure.
+
+### Implemented typed native instruction projection (uncommitted)
+
+The public core SDK exposes `InstructionProgram`, `InstructionInput`,
+`InstructionProjection`, `InstructionFuture` and `InstructionHook<P>`. This is a
+narrow owner-authored instruction contribution through the existing Prompt Hook;
+the broader ContextProgram/ContextProjection contract remains a target.
+
+`InstructionProgram::project` accepts borrowed original prompt text and the
+existing immutable HookContext provenance and returns an asynchronous typed
+projection. Input exposes no accepted history, source payload, resource locator,
+View handle or disclosure grant. The program has no new paid-work port. Native
+implementations remain trusted code; the API does not establish effect-freedom.
+
+`InstructionProjection::new(Vec<String>)` preserves contribution order and rejects
+more than 1,024 prefixes, any prefix over 128 KiB or total text over 1 MiB.
+The adapter separately checks the combined original-plus-prefix count and bytes
+against the existing context ceilings before constructing prefix messages.
+Outputs are rejected rather than truncated. Private fields prevent construction
+of other message roles, tools, provider-private fields or replaced history.
+
+`InstructionHook::new(name, program)` implements the existing Extension contract.
+It contributes only System text at Prompt, moves the original prompt and message
+tail unchanged, and reuses the existing message validator and final dispatch
+comparison against the original event. Empty projections preserve the original
+message vector; other stages do not invoke the program. Existing deadline,
+cancellation, panic and continuation cleanup semantics remain authoritative.
+
+Use the existing exact HookKey, ExtensionRegistry and SnapshotResolver::hook for
+publication/preparation/selection. No program evaluation runs during those steps.
+The real native R1/R2 fixture proves inert preparation, exact provider projection
+and durable-history preservation through the existing activation/restart path.
+No new registry, Store fact/schema, wire method or ComponentRole::Context
+installation is introduced. Source-backed context still needs original
+ContextFlow/journal provenance and current disclosure checks; a View result alone
+does not provide them.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 
