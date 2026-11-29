@@ -430,6 +430,12 @@ impl AgentSessionController {
     pub fn pending(&self) -> Result<usize> {
         self.with_runtime(|r| r.pending(&self.principal, self.actor, self.writer_epoch))
     }
+    /// Current owner-only Hook custody; no callback data, tokens or cleanup.
+    /// Counts are observations, not permission to retire native implementations.
+    pub fn hook_custody(&self) -> Result<crate::runtime::HookCustody> {
+        self.verify_writer_fence()?;
+        self.with_runtime(|r| r.hook_custody(&self.principal, self.actor, self.writer_epoch))
+    }
     pub fn reject_stale_senders(&self) -> Result<Vec<ActorMessage>> {
         let refused = self.with_runtime(|r| {
             r.reject_stale_senders(&self.principal, self.actor, self.writer_epoch)
@@ -2082,7 +2088,12 @@ mod tests {
             Ok(Delivery::Queued(_))
         ));
         assert_eq!(ctrl.pending().unwrap(), 1);
+        assert_eq!(
+            ctrl.hook_custody().unwrap(),
+            crate::runtime::HookCustody::default()
+        );
         allowed.store(false, Ordering::SeqCst);
+        assert!(ctrl.hook_custody().is_err());
         assert!(ctrl.send(input(actor, 2, 0, "later"), 1).is_err());
         assert!(ctrl
             .send(control(actor, 2, ControlKind::Freeze(Scope::Actor)), 1)
@@ -2462,6 +2473,13 @@ mod tests {
         let action = async move {
             let (token, event) = rx.recv().await.expect("hook must defer");
             assert_eq!(token.owner, actor);
+            assert_eq!(
+                resolving.hook_custody().unwrap(),
+                crate::runtime::HookCustody {
+                    unresolved_agent_hooks: 1,
+                    ..crate::runtime::HookCustody::default()
+                }
+            );
             let mut forged = token;
             forged.id = std::num::NonZeroU64::new(token.id.get() + 1).unwrap();
             assert!(resolving
@@ -2470,6 +2488,13 @@ mod tests {
             assert!(resolving
                 .resolve_hook(token, HookFlow::Next(Some(event.clone())))
                 .is_ok());
+            assert_eq!(
+                resolving.hook_custody().unwrap(),
+                crate::runtime::HookCustody {
+                    resolved_agent_hooks: 1,
+                    ..crate::runtime::HookCustody::default()
+                }
+            );
             assert!(resolving
                 .resolve_hook(token, HookFlow::Next(Some(event)))
                 .is_err());
@@ -2482,9 +2507,8 @@ mod tests {
         assert_eq!(settled.unwrap().unwrap().answer, "deferred-prompt");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            ctrl.with_runtime(|r| Ok(r.pending_agent_hook_count()))
-                .unwrap(),
-            0
+            ctrl.hook_custody().unwrap(),
+            crate::runtime::HookCustody::default()
         );
     }
     #[tokio::test]
@@ -2526,9 +2550,8 @@ mod tests {
         assert!(ctrl.active().unwrap().is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(
-            ctrl.with_runtime(|r| Ok(r.pending_agent_hook_count()))
-                .unwrap(),
-            0
+            ctrl.hook_custody().unwrap(),
+            crate::runtime::HookCustody::default()
         );
     }
 }

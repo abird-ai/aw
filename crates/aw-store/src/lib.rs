@@ -22,6 +22,7 @@ mod archive;
 mod auth_session;
 mod authority;
 mod authority_replica;
+mod auxiliary;
 mod checkpoint_owner;
 #[cfg(target_os = "linux")]
 mod cold_activation_consent;
@@ -141,10 +142,10 @@ pub use authority_replica::{
     DomainAuthorityReplicaMembership, DomainAuthorityReplicaSnapshotInfo,
     DomainAuthorityReplicaUser,
 };
+pub use auxiliary::{AuxiliaryHarnessAdmission, AuxiliaryJournalHandle};
 use aw_agent_core::{
-    AuxiliaryInput, AuxiliaryJournal, AuxiliaryResult, Conversation, Error, HistoryState,
-    InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Outcome, PrincipalId,
-    Result, Role, SourceDriverRegistry, SourceSetLimit,
+    Conversation, Error, HistoryState, InvocationContext, InvocationIdentity, JournalFuture,
+    Outcome, PrincipalId, Result, Role, SourceDriverRegistry, SourceSetLimit,
 };
 pub use checkpoint_owner::{
     CheckpointCaptureRequest, CheckpointCaptureSelection, CheckpointCreateScope,
@@ -156,7 +157,7 @@ pub use checkpoint_owner::{
 pub use context::{
     ApplyContext, ApplyMode, ContextApplied, ContextJournal, ContextNode, ContextPlan,
     MaterializedContextProjection, MaterializedContextRequest, PlanKind, PrepareContext, Selection,
-    SourceSelection, SummaryArtifact, SummaryOperation, TargetHead,
+    SourceSelection, SummaryArtifact, SummaryHarnessAdmission, SummaryOperation, TargetHead,
 };
 pub use coordination::{
     LocalCoordinationLease, LocalLeaseKind, LocalMaintenanceLease, LocalProcessInfo,
@@ -379,7 +380,11 @@ const PIPELINE_HARNESS_CONSTRAINT_SCHEMA: &str =
     include_str!("../migrations/065_pipeline_harness_constraints.sql");
 const ROUTING_HARNESS_CONSTRAINT_SCHEMA: &str =
     include_str!("../migrations/066_routing_harness_constraints.sql");
-const LATEST_SCHEMA_VERSION: i64 = 66;
+const CONTEXT_HARNESS_QUIESCENCE_SCHEMA: &str =
+    include_str!("../migrations/067_context_harness_quiescence.sql");
+const AUXILIARY_HARNESS_QUIESCENCE_SCHEMA: &str =
+    include_str!("../migrations/068_auxiliary_harness_quiescence.sql");
+const LATEST_SCHEMA_VERSION: i64 = 68;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -960,177 +965,6 @@ pub(crate) fn append_audit(
     ))?;
     db(conn.execute("INSERT INTO security_audit_events(audit_id,store_id,realm_id,actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at) SELECT ?1,?2,u.realm_id,?3,?4,?5,?6,'allowed',?7,?8 FROM users u WHERE u.user_id=?3",params![id("audit")?,store,user,action,kind,reference,security_data,created]))?;
     Ok(())
-}
-
-#[derive(Clone)]
-pub struct AuxiliaryJournalHandle {
-    store: SessionStore,
-    actor: PrincipalId,
-    session: String,
-    branch: String,
-    operation: Arc<Mutex<Option<String>>>,
-}
-
-impl AuxiliaryJournalHandle {
-    pub fn new(
-        store: SessionStore,
-        actor: PrincipalId,
-        session: impl Into<String>,
-        branch: impl Into<String>,
-    ) -> Self {
-        Self {
-            store,
-            actor,
-            session: session.into(),
-            branch: branch.into(),
-            operation: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    fn authorize_now(&self, identity: &InvocationIdentity) -> Result<String> {
-        if identity.actor != self.actor {
-            return Err(Error::Denied(
-                "auxiliary inference identity does not match the active Session actor",
-            ));
-        }
-        let connection = self.store.connection()?;
-        context::authorize_tree(&connection, &self.session, &self.actor)?;
-        let branch: Option<String> = db(connection
-            .query_row(
-                "SELECT id FROM branches WHERE session_id=?1 AND name=?2",
-                params![self.session, self.branch],
-                |row| row.get(0),
-            )
-            .optional())?;
-        branch.ok_or(Error::Denied(
-            "auxiliary inference branch is unavailable or not permitted",
-        ))
-    }
-}
-
-impl AuxiliaryJournal for AuxiliaryJournalHandle {
-    fn authorize<'a>(
-        &'a self,
-        input: &'a AuxiliaryInput,
-        identity: &'a InvocationIdentity,
-    ) -> JournalFuture<'a, ()> {
-        Box::pin(async move {
-            input.validate()?;
-            self.authorize_now(identity)?;
-            Ok(())
-        })
-    }
-
-    fn begin<'a>(
-        &'a self,
-        input: &'a AuxiliaryInput,
-        identity: &'a InvocationIdentity,
-    ) -> JournalFuture<'a, InvocationContext> {
-        Box::pin(async move {
-            input.validate()?;
-            let digest = input.digest()?;
-            let mut connection = self.store.connection()?;
-            context::authorize_tree(&connection, &self.session, &self.actor)?;
-            if identity.actor != self.actor {
-                return Err(Error::Denied(
-                    "auxiliary inference identity does not match the active Session actor",
-                ));
-            }
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let branch_id: Option<String> = db(tx
-                .query_row(
-                    "SELECT id FROM branches WHERE session_id=?1 AND name=?2",
-                    params![self.session, self.branch],
-                    |row| row.get(0),
-                )
-                .optional())?;
-            let branch_id = branch_id.ok_or(Error::Denied(
-                "auxiliary inference branch is unavailable or not permitted",
-            ))?;
-            let operation_id = id("aux")?;
-            let txid = durability::tx_id()?;
-            durability::commit_event(
-                &tx,
-                &txid,
-                "auxiliary.started",
-                "session",
-                &self.session,
-                Some(&self.actor),
-                serde_json::json!({
-                    "session_id": self.session,
-                    "operation_id": operation_id,
-                    "branch_id": branch_id,
-                    "kind": input.kind.label(),
-                    "input_sha256": digest,
-                    "identity": identity,
-                }),
-            )?;
-            db(tx.commit())?;
-            *self
-                .operation
-                .lock()
-                .map_err(|_| Error::Storage("auxiliary journal unavailable"))? =
-                Some(operation_id.clone());
-            Ok(InvocationContext {
-                purpose: InvocationPurpose::Auxiliary {
-                    operation_id,
-                    input_sha256: digest,
-                    auxiliary_kind: input.kind.label().into(),
-                },
-                scope: Some(aw_agent_core::InvocationScope {
-                    session_id: self.session.clone(),
-                    branch_id,
-                }),
-                turn_id: 0,
-                ordinal: 1,
-                identity: identity.clone(),
-            })
-        })
-    }
-
-    fn finish<'a>(&'a self, result: &'a AuxiliaryResult) -> JournalFuture<'a, ()> {
-        Box::pin(async move {
-            let expected = self
-                .operation
-                .lock()
-                .map_err(|_| Error::Storage("auxiliary journal unavailable"))?
-                .clone()
-                .ok_or(Error::Conflict("auxiliary operation was never started"))?;
-            if expected != result.operation_id {
-                return Err(Error::Conflict(
-                    "auxiliary settlement does not match the started operation",
-                ));
-            }
-            let mut connection = self.store.connection()?;
-            context::authorize_tree(&connection, &self.session, &self.actor)?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let txid = durability::tx_id()?;
-            let output_sha256 = if result.text.is_empty() {
-                None
-            } else {
-                Some(format!("{:x}", Sha256::digest(result.text.as_bytes())))
-            };
-            durability::commit_event(
-                &tx,
-                &txid,
-                "auxiliary.finished",
-                "session",
-                &self.session,
-                Some(&self.actor),
-                serde_json::json!({
-                    "session_id": self.session,
-                    "operation_id": result.operation_id,
-                    "kind": result.kind.label(),
-                    "outcome": result.outcome,
-                    "output_sha256": output_sha256,
-                    "metadata": result.meta,
-                    "error": result.error,
-                }),
-            )?;
-            db(tx.commit())?;
-            Ok(())
-        })
-    }
 }
 
 fn existing_private_state_directory(directory: &Path) -> Result<PathBuf> {
@@ -3257,6 +3091,24 @@ fn initialize(c: &mut Connection) -> Result<()> {
             66,
             "routing-harness-constraints",
             ROUTING_HARNESS_CONSTRAINT_SCHEMA,
+        )?;
+    }
+    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
+    if current == 66 {
+        migrate_source_schema(
+            c,
+            67,
+            "context-harness-quiescence",
+            CONTEXT_HARNESS_QUIESCENCE_SCHEMA,
+        )?;
+    }
+    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
+    if current == 67 {
+        migrate_source_schema(
+            c,
+            68,
+            "auxiliary-harness-quiescence",
+            AUXILIARY_HARNESS_QUIESCENCE_SCHEMA,
         )?;
     }
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
@@ -5474,6 +5326,236 @@ mod session_view_regressions {
         let actor = PrincipalId::new("view-owner").unwrap();
         let (session, branch) = store.create(&actor, "same title", binding()).unwrap();
         (store, actor, session, branch)
+    }
+
+    #[test]
+    fn auxiliary_quiescence_upgrade_preserves_original_facts_and_uses_owner_indexes() {
+        let (store, actor, session, branch) = read_fixture();
+        let mut c = store.connection().unwrap();
+        let original = serde_json::json!({
+            "session_id": session.id,
+            "branch_id": branch.id,
+            "operation_id": "aux_upgrade",
+            "kind": "side",
+            "input_sha256": "a".repeat(64),
+        });
+        durability::commit_event(
+            &c,
+            &durability::tx_id().unwrap(),
+            "auxiliary.started",
+            "session",
+            &session.id,
+            Some(&actor),
+            original.clone(),
+        )
+        .unwrap();
+        c.execute_batch(
+            "DROP INDEX commit_log_auxiliary_target;
+             DROP INDEX commit_log_auxiliary_operation;
+             PRAGMA user_version=67;
+             UPDATE store_meta SET value='67' WHERE key='schema_epoch';
+             UPDATE schema_meta SET schema_epoch=67,activation_epoch=67 WHERE singleton=1;
+             UPDATE migration_lease SET current_epoch=67 WHERE singleton=1;",
+        )
+        .unwrap();
+        initialize(&mut c).unwrap();
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            LATEST_SCHEMA_VERSION
+        );
+        let query = "SELECT EXISTS(
+            SELECT 1 FROM commit_log s
+            WHERE s.entity_type='session' AND s.kind='auxiliary.started'
+              AND s.entity_id=?1 AND json_extract(s.payload_json,'$.branch_id')=?2
+              AND NOT EXISTS(
+                SELECT 1 FROM commit_log f
+                WHERE f.entity_type='session'
+                  AND f.kind IN ('auxiliary.started','auxiliary.finished')
+                  AND f.kind='auxiliary.finished'
+                  AND json_extract(f.payload_json,'$.operation_id')=
+                      json_extract(s.payload_json,'$.operation_id')
+                  AND f.entity_id=s.entity_id
+                  AND f.store_id=s.store_id AND f.actor=s.actor))";
+        assert!(c
+            .query_row(query, params![session.id, branch.id], |row| row
+                .get::<_, bool>(0))
+            .unwrap());
+        assert!(!c
+            .query_row(query, params![session.id, "another-branch"], |row| row
+                .get::<_, bool>(0))
+            .unwrap());
+        let details: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap()
+            .query_map(params![session.id, branch.id], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for index in [
+            "commit_log_auxiliary_target",
+            "commit_log_auxiliary_operation",
+        ] {
+            assert!(
+                details.iter().any(|detail| detail.contains(index)),
+                "{details:?}"
+            );
+        }
+        initialize(&mut c).unwrap();
+        let retained: String = c
+            .query_row(
+                "SELECT payload_json FROM commit_log WHERE kind='auxiliary.started'
+                 AND json_extract(payload_json,'$.operation_id')='aux_upgrade'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(decode::<serde_json::Value>(&retained).unwrap(), original);
+        durability::commit_event(
+            &c,
+            &durability::tx_id().unwrap(),
+            "auxiliary.finished",
+            "session",
+            &session.id,
+            Some(&actor),
+            serde_json::json!({"operation_id": "aux_upgrade", "metadata": null}),
+        )
+        .unwrap();
+        assert!(!c
+            .query_row(query, params![session.id, branch.id], |row| row
+                .get::<_, bool>(0))
+            .unwrap());
+    }
+
+    #[test]
+    fn legacy_auxiliary_intent_requires_authoritative_recovery_without_replay() {
+        let (store, actor, session, branch) = read_fixture();
+        let c = store.connection().unwrap();
+        durability::commit_event(
+            &c,
+            &durability::tx_id().unwrap(),
+            "auxiliary.started",
+            "session",
+            &session.id,
+            Some(&actor),
+            serde_json::json!({
+                "session_id": session.id,
+                "branch_id": branch.id,
+                "operation_id": "aux_legacy",
+                "kind": "side",
+                "input_sha256": "b".repeat(64),
+            }),
+        )
+        .unwrap();
+        assert!(auxiliary::require_quiescence_in(&c, &session.id, &branch.id).is_err());
+        assert!(auxiliary::recover_in(&c, true).is_err());
+        assert!(auxiliary::require_quiescence_in(&c, &session.id, &branch.id).is_err());
+        auxiliary::recover_in(&c, false).unwrap();
+        auxiliary::require_quiescence_in(&c, &session.id, &branch.id).unwrap();
+        auxiliary::recover_in(&c, false).unwrap();
+        let (count, payload): (i64, String) = c
+            .query_row(
+                "SELECT count(*),payload_json FROM commit_log
+                 WHERE kind='auxiliary.finished'
+                   AND json_extract(payload_json,'$.operation_id')='aux_legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let payload: serde_json::Value = decode(&payload).unwrap();
+        assert_eq!(payload["interrupted"], true);
+        assert!(payload["metadata"].is_null());
+        assert!(payload["error"].as_str().unwrap().contains("no replay"));
+        drop(c);
+        assert!(store
+            .auxiliary_harness_admission(&actor, "aux_legacy")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn context_quiescence_upgrade_preserves_original_work_and_uses_target_indexes() {
+        let (store, actor, session, branch) = read_fixture();
+        let mut c = store.connection().unwrap();
+        let body = json(&serde_json::json!({
+            "target": {
+                "session_id": session.id,
+                "branch_id": branch.id,
+                "head": branch.head,
+                "revision": branch.revision,
+            }
+        }))
+        .unwrap();
+        c.execute(
+            "INSERT INTO context_plans(id,actor,target_session,body,digest,created_at)
+             VALUES('cp_upgrade',?1,?2,?3,?4,1)",
+            params![actor.as_str(), session.id, body, "a".repeat(64)],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO context_operations(id,actor,request_id,plan_id,fingerprint,turn_id,state,created_at)
+             VALUES('cs_upgrade',?1,'upgrade','cp_upgrade','original',1,'started',1)",
+            [actor.as_str()],
+        )
+        .unwrap();
+        // v67 changes only indexes; restore the exact prior layout/epochs.
+        c.execute_batch(
+            "DROP INDEX commit_log_auxiliary_target;
+             DROP INDEX commit_log_auxiliary_operation;
+             DROP INDEX context_plans_by_target;
+             DROP INDEX context_operations_by_plan_state;
+             PRAGMA user_version=66;
+             UPDATE store_meta SET value='66' WHERE key='schema_epoch';
+             UPDATE schema_meta SET schema_epoch=66,activation_epoch=66 WHERE singleton=1;
+             UPDATE migration_lease SET current_epoch=66 WHERE singleton=1;",
+        )
+        .unwrap();
+        initialize(&mut c).unwrap();
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            LATEST_SCHEMA_VERSION
+        );
+        let query = "SELECT EXISTS(
+            SELECT 1 FROM context_plans p
+            JOIN context_operations o ON o.plan_id=p.id
+            WHERE p.target_session=?1 AND json_extract(p.body,'$.target.branch_id')=?2
+              AND o.state='started')";
+        assert!(c
+            .query_row(query, params![session.id, branch.id], |row| row
+                .get::<_, bool>(0))
+            .unwrap());
+        assert!(!c
+            .query_row(query, params![session.id, "another-branch"], |row| row
+                .get::<_, bool>(0))
+            .unwrap());
+        let details: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap()
+            .query_map(params![session.id, branch.id], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for index in [
+            "context_plans_by_target",
+            "context_operations_by_plan_state",
+        ] {
+            assert!(
+                details.iter().any(|detail| detail.contains(index)),
+                "{details:?}"
+            );
+        }
+        initialize(&mut c).unwrap();
+        let retained: (String, String, String) = c
+            .query_row(
+                "SELECT p.body,o.fingerprint,o.state FROM context_operations o
+                 JOIN context_plans p ON p.id=o.plan_id WHERE o.id='cs_upgrade'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(retained, (body, "original".into(), "started".into()));
     }
 
     #[test]

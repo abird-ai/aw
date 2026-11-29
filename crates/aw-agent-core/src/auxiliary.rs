@@ -1,11 +1,12 @@
 //! Tool-free auxiliary inference for side questions and generated metadata.
 use crate::{
-    validate_messages, CompletionMeta, Error, InvocationContext, InvocationIdentity,
-    InvocationPurpose, JournalFuture, Message, Outcome, ProviderSelection, Result,
+    validate_messages, CompletionMeta, Error, Extension, HarnessExecutionScope, HookContext,
+    InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, Outcome,
+    ProviderSelection, Result, TurnJournal,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 pub const MAX_AUXILIARY_OUTPUT: usize = 64 * 1024;
 
@@ -93,13 +94,107 @@ pub trait AuxiliaryJournal: Send + Sync {
         input: &'a AuxiliaryInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, InvocationContext>;
+    /// Managed selection requires the original target and admission owner.
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a AuxiliaryInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, ()> {
+        match harness {
+            None => self.authorize(input, identity),
+            Some(_) => Box::pin(async {
+                Err(Error::Denied(
+                    "auxiliary journal does not support harness admission",
+                ))
+            }),
+        }
+    }
+    /// The original intent retains selected Hook custody before the first Step.
+    /// Admission does not prove a Hook or provider was invoked.
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a AuxiliaryInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, InvocationContext> {
+        match harness {
+            None => self.begin(input, identity),
+            Some(_) => Box::pin(async {
+                Err(Error::Denied(
+                    "auxiliary journal does not support harness admission",
+                ))
+            }),
+        }
+    }
     fn finish<'a>(&'a self, result: &'a AuxiliaryResult) -> JournalFuture<'a, ()>;
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AuxiliaryExecutor;
+/// Default execution has no Hooks or inherited Agent context.
+#[derive(Clone)]
+pub struct AuxiliaryExecutor {
+    extensions: Vec<Arc<dyn Extension>>,
+    hook_timeout: Duration,
+    harness: Option<crate::harness::HarnessExecutionCapture>,
+    context_journal: Option<Arc<dyn TurnJournal>>,
+}
+
+impl Default for AuxiliaryExecutor {
+    fn default() -> Self {
+        Self {
+            extensions: Vec::new(),
+            hook_timeout: Duration::from_secs(15),
+            harness: None,
+            context_journal: None,
+        }
+    }
+}
 
 impl AuxiliaryExecutor {
+    pub fn new(extensions: Vec<Arc<dyn Extension>>, hook_timeout: Duration) -> Result<Self> {
+        crate::extension::validate_extensions(&extensions)?;
+        if hook_timeout.is_zero() || hook_timeout > Duration::from_secs(60) {
+            return Err(Error::Limit("invalid auxiliary hook configuration"));
+        }
+        Ok(Self {
+            extensions,
+            hook_timeout,
+            harness: None,
+            context_journal: None,
+        })
+    }
+
+    pub(crate) fn from_harness(
+        harness: &crate::harness::FrozenHarness,
+        binding: &crate::AgentExecutionBinding,
+        hook_timeout: Duration,
+    ) -> Result<Self> {
+        let mut executor = Self::new(harness.effective_extensions.clone(), hook_timeout)?;
+        executor.harness = Some(crate::harness::HarnessExecutionCapture::new(
+            harness, binding,
+        ));
+        Ok(executor)
+    }
+
+    pub(crate) fn with_context_journal(mut self, journal: Option<Arc<dyn TurnJournal>>) -> Self {
+        self.context_journal = journal;
+        self
+    }
+
+    async fn authorize(
+        &self,
+        input: &AuxiliaryInput,
+        identity: &InvocationIdentity,
+        journal: &dyn AuxiliaryJournal,
+    ) -> Result<()> {
+        if let Some(source) = &self.context_journal {
+            source.validate_context_as(identity).await?;
+        }
+        journal
+            .authorize_with_harness(input, identity, self.harness.as_ref().map(|h| &h.scope))
+            .await
+    }
+
     pub async fn execute<C>(
         &self,
         selected: &ProviderSelection,
@@ -111,15 +206,30 @@ impl AuxiliaryExecutor {
         C: Future<Output = ()> + Send,
     {
         input.validate()?;
+        let digest = input.digest()?;
+        let harness = self.harness.as_ref().map(|h| &h.scope);
+        let configured =
+            harness.is_some() || self.context_journal.is_some() || !self.extensions.is_empty();
+        let context = HookContext {
+            turn_id: 0,
+            continuation: None,
+            profile: &selected.identity().account_id,
+            model: &selected.identity().model,
+            identity: selected.identity(),
+        };
+        let kind = match input.kind {
+            AuxiliaryKind::Side => crate::extension::DecisionKind::Side,
+            AuxiliaryKind::Title => crate::extension::DecisionKind::Title,
+        };
         let mut selection_reader = selected.reader()?;
         let mut sink_reader = selected.reader()?;
         selection_reader.revalidate()?;
         let deadline = tokio::time::Instant::now() + input.timeout;
         tokio::pin!(cancel);
         let prepare = async {
-            journal.authorize(input, selected.identity()).await?;
+            self.authorize(input, selected.identity(), journal).await?;
             selection_reader.revalidate()?;
-            journal.authorize(input, selected.identity()).await?;
+            self.authorize(input, selected.identity(), journal).await?;
             Ok::<(), Error>(())
         };
         tokio::select! {
@@ -131,8 +241,9 @@ impl AuxiliaryExecutor {
         // Once begin() is entered, never race/destroy that future: it may be
         // committing provider-dispatch intent. Cancellation applies only after
         // begin has returned a durable invocation context.
-        let invocation = journal.begin(input, selected.identity()).await?;
-        let digest = input.digest()?;
+        let invocation = journal
+            .begin_with_harness(input, selected.identity(), harness)
+            .await?;
         let mut text = String::new();
         let mut sink_fault = None;
         let reply = {
@@ -161,7 +272,7 @@ impl AuxiliaryExecutor {
                 _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout),
                 reply = async {
                     selection_reader.revalidate()?;
-                    journal.authorize(input, selected.identity()).await?;
+                    self.authorize(input, selected.identity(), journal).await?;
                     selection_reader.revalidate()?;
                     match &invocation.purpose {
                         InvocationPurpose::Auxiliary {
@@ -177,6 +288,22 @@ impl AuxiliaryExecutor {
                                 "journal supplied a mismatched auxiliary invocation",
                             ))
                         }
+                    }
+                    if configured {
+                        crate::hooks::dispatch_extension(
+                            &self.extensions,
+                            context,
+                            crate::extension::HookEvent::Step {
+                                kind,
+                                phase: crate::extension::DecisionPhase::Before,
+                                evidence: digest.clone(),
+                            },
+                            self.hook_timeout,
+                            None,
+                        ).await?;
+                        selection_reader.revalidate()?;
+                        self.authorize(input, selected.identity(), journal).await?;
+                        selection_reader.revalidate()?;
                     }
                     selected.provider().invoke(
                         &invocation,
@@ -240,12 +367,47 @@ impl AuxiliaryExecutor {
             }
         };
         if result.outcome == Outcome::Completed {
-            if let Err(error) = selection_reader
-                .revalidate()
-                .and_then(|()| input.validate())
-            {
+            let gate = if configured {
+                let validate = async {
+                    selection_reader.revalidate()?;
+                    input.validate()?;
+                    self.authorize(input, selected.identity(), journal).await?;
+                    selection_reader.revalidate()?;
+                    crate::hooks::dispatch_extension(
+                        &self.extensions,
+                        context,
+                        crate::extension::HookEvent::Step {
+                            kind,
+                            phase: crate::extension::DecisionPhase::After,
+                            evidence: result.text.clone(),
+                        },
+                        self.hook_timeout,
+                        None,
+                    )
+                    .await?;
+                    selection_reader.revalidate()?;
+                    self.authorize(input, selected.identity(), journal).await?;
+                    selection_reader.revalidate()?;
+                    Ok::<(), Error>(())
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel => Err(Error::Cancelled),
+                    _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout),
+                    result = validate => result,
+                }
+            } else {
+                selection_reader
+                    .revalidate()
+                    .and_then(|()| input.validate())
+            };
+            if let Err(error) = gate {
                 result.text.clear();
-                result.outcome = Outcome::Failed;
+                result.outcome = if matches!(error, Error::Cancelled) {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Failed
+                };
                 result.error = Some(error.to_string());
             }
         }

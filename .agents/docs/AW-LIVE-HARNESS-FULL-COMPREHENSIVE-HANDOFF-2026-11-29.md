@@ -19,7 +19,26 @@ This is the current synthesis and continuation record. It preserves the design, 
 > adds exact selected-Hook admission and private provenance to the original routing
 > classifier. Other auxiliary owners and overlapping closures remain open. This
 > work was signed and pushed as `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`.
-> Exact planner Hook admission is now validated in the uncommitted continuation.
+> Exact planner Hook admission is signed as local commit
+> `fa43de26c3f57bad5912e1d1059cd4555182ad02` (not pushed). The validated,
+> uncommitted Reviewer continuation adds exact parent-scope admission, private
+> historical inspection and unsettled-review quiescence after parent completion.
+> The next validated, uncommitted Summary slice binds original target admission
+> before Hooks, retains private ContextFlow custody and adds schema-67 indexes.
+> It preserves source release/application owners and original interrupted recovery.
+> The subsequent validated, uncommitted side/title slice adds exact native Step
+> admission with the original Agent validator and indexed auxiliary start/terminal
+> custody, private factual inspection and Process recovery (Store schema 68).
+> Fourteen focused side/title tests pass. The subsequent uncommitted continuation
+> checkpoint retains original Runtime Hook reservations through final receiver
+> verification/abandonment, adds trusted original-owner completion, and qualifies
+> parked R1 plus independently prepared R2 and retained idle captures. A fenced
+> HookCustody projection reports original per-Actor continuation blockers without
+> cleanup or release authority. Forty-four focused tests and strict affected-library/
+> default/minimal checks pass. Pending scope is 34 owned paths (25 Rust, two SQL,
+> seven docs), all unstaged. General
+> admitted old/new overlap, component state/retirement and independent auxiliary
+> selection remain open; no new commit or push was requested or performed.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md)
 > for current results and next work. The recovery narrative below, historical map

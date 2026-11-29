@@ -41,7 +41,6 @@ pub struct HarnessExecutionScope {
 }
 
 impl HarnessExecutionScope {
-    #[cfg(any(feature = "routing", feature = "planner"))]
     pub(crate) fn new(binding: AgentExecutionBinding, pin: HarnessExecutionPin) -> Self {
         Self { binding, pin }
     }
@@ -56,7 +55,6 @@ impl HarnessExecutionScope {
 }
 
 /// Captured native evidence and custody; each executor keeps its own Hook chain.
-#[cfg(any(feature = "routing", feature = "planner"))]
 #[derive(Clone)]
 pub(crate) struct HarnessExecutionCapture {
     pub scope: HarnessExecutionScope,
@@ -64,7 +62,6 @@ pub(crate) struct HarnessExecutionCapture {
     _hook_custody: Arc<dyn Send + Sync>,
 }
 
-#[cfg(any(feature = "routing", feature = "planner"))]
 impl HarnessExecutionCapture {
     pub fn new(harness: &FrozenHarness, binding: &AgentExecutionBinding) -> Self {
         Self {
@@ -80,7 +77,7 @@ pub(crate) struct FrozenHarness {
     pub selection: ProviderSelection,
     pub limits: Budget,
     // The original Turn dispatcher sees fixed host hooks followed by the
-    // selected harness segment. Routing and planning can capture this same chain;
+    // selected harness segment. Scoped auxiliary executors capture this chain;
     // other auxiliary owners keep their fixed chain.
     pub effective_extensions: Vec<Arc<dyn Extension>>,
     // Lifetime custody only. Invocation stays on the original typed owners.
@@ -110,7 +107,7 @@ impl FrozenHarness {
 /// Existing tools, fixed host hooks, grants, history and journal retain their
 /// owners. Replacement preserves original provider selection and custody.
 /// Explicitly selected hooks form a replaceable suffix of the original Turn
-/// chain. Routing and planning capture that chain with its original Agent scope;
+/// chain. Scoped auxiliary executors capture it with its original Agent scope;
 /// other auxiliary executors retain their fixed host configuration.
 #[must_use = "commit the matching host binding, then install; dropping leaves the Agent unchanged"]
 pub struct FrozenHarnessInstallation<'a> {

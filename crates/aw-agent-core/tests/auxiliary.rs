@@ -179,7 +179,7 @@ fn input(limit: usize) -> AuxiliaryInput {
 #[tokio::test]
 async fn auxiliary_is_tool_free_journaled_and_never_enters_chat_history() {
     let (agent, calls, contexts, journal) = setup(false, false, false);
-    let result = AuxiliaryExecutor
+    let result = AuxiliaryExecutor::default()
         .execute(&selected(&agent), &input(4096), &journal, pending())
         .await
         .unwrap();
@@ -200,7 +200,7 @@ async fn cancellation_before_start_is_not_a_paid_auxiliary_attempt() {
     let (agent, calls, _, journal) = setup(false, false, false);
     let cancel = CancellationToken::new();
     cancel.cancel();
-    assert!(AuxiliaryExecutor
+    assert!(AuxiliaryExecutor::default()
         .execute(
             &selected(&agent),
             &input(4096),
@@ -218,7 +218,7 @@ async fn cancellation_before_start_is_not_a_paid_auxiliary_attempt() {
 async fn denied_auxiliary_never_starts_or_polls_provider() {
     let (agent, calls, _, journal) = setup(false, false, false);
     journal.allowed.store(false, Ordering::SeqCst);
-    assert!(AuxiliaryExecutor
+    assert!(AuxiliaryExecutor::default()
         .execute(&selected(&agent), &input(4096), &journal, pending())
         .await
         .is_err());
@@ -229,7 +229,7 @@ async fn denied_auxiliary_never_starts_or_polls_provider() {
 #[tokio::test]
 async fn proposed_tool_is_never_accepted_as_auxiliary_answer() {
     let (agent, _, _, journal) = setup(true, false, false);
-    let result = AuxiliaryExecutor
+    let result = AuxiliaryExecutor::default()
         .execute(&selected(&agent), &input(4096), &journal, pending())
         .await
         .unwrap();
@@ -240,7 +240,7 @@ async fn proposed_tool_is_never_accepted_as_auxiliary_answer() {
 #[tokio::test]
 async fn output_limit_and_settlement_failure_never_publish_success() {
     let (agent, calls, _, journal) = setup(false, true, false);
-    let result = AuxiliaryExecutor
+    let result = AuxiliaryExecutor::default()
         .execute(&selected(&agent), &input(16), &journal, pending())
         .await
         .unwrap();
@@ -249,7 +249,7 @@ async fn output_limit_and_settlement_failure_never_publish_success() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let (agent, calls, _, journal) = setup(false, false, true);
-    assert!(AuxiliaryExecutor
+    assert!(AuxiliaryExecutor::default()
         .execute(&selected(&agent), &input(4096), &journal, pending())
         .await
         .is_err());
@@ -258,4 +258,205 @@ async fn output_limit_and_settlement_failure_never_publish_success() {
         1,
         "settlement failure must not cause automatic replay"
     );
+}
+
+struct SourceJournal(Arc<AtomicBool>);
+impl TurnJournal for SourceJournal {
+    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
+        Box::pin(async { panic!("auxiliary must not begin a Turn") })
+    }
+    fn append<'a>(&'a self, _: u64, _: JournalEntry) -> JournalFuture<'a, ()> {
+        Box::pin(async { panic!("auxiliary must not append Turn history") })
+    }
+    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+        Box::pin(async { panic!("auxiliary must not finish a Turn") })
+    }
+    fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {
+        Box::pin(async { panic!("auxiliary must not acknowledge a Turn") })
+    }
+    fn validate_context(&self) -> JournalFuture<'_, ()> {
+        Box::pin(async {
+            if self.0.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(Error::Denied("source context revoked"))
+            }
+        })
+    }
+}
+
+struct ManagedJournal<'a>(&'a Journal);
+impl AuxiliaryJournal for ManagedJournal<'_> {
+    fn authorize<'a>(
+        &'a self,
+        input: &'a AuxiliaryInput,
+        identity: &'a InvocationIdentity,
+    ) -> JournalFuture<'a, ()> {
+        self.0.authorize(input, identity)
+    }
+    fn begin<'a>(
+        &'a self,
+        input: &'a AuxiliaryInput,
+        identity: &'a InvocationIdentity,
+    ) -> JournalFuture<'a, InvocationContext> {
+        self.0.begin(input, identity)
+    }
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a AuxiliaryInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, ()> {
+        let scope = harness.expect("native auxiliary must retain its scope");
+        assert_eq!(scope.binding().session_id(), "s_fixture");
+        assert_eq!(scope.binding().branch_id(), "b_fixture");
+        assert_eq!(scope.pin().revision, "hrev_fixture");
+        self.0.authorize(input, identity)
+    }
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a AuxiliaryInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, InvocationContext> {
+        Box::pin(async move {
+            self.authorize_with_harness(input, identity, harness)
+                .await?;
+            self.0.begin(input, identity).await
+        })
+    }
+    fn finish<'a>(&'a self, result: &'a AuxiliaryResult) -> JournalFuture<'a, ()> {
+        self.0.finish(result)
+    }
+}
+
+struct RevokeContext {
+    allowed: Arc<AtomicBool>,
+    phase: DecisionPhase,
+    kind: DecisionKind,
+    seen: Arc<Mutex<Vec<DecisionPhase>>>,
+}
+impl Extension for RevokeContext {
+    fn name(&self) -> &str {
+        "revoke-auxiliary-context"
+    }
+    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+        Box::pin(async move {
+            if let HookEvent::Step {
+                kind,
+                phase,
+                evidence,
+            } = &event
+            {
+                assert_eq!(*kind, self.kind);
+                if *phase == DecisionPhase::Before {
+                    assert_eq!(evidence.len(), 64, "Before carries the original digest");
+                } else {
+                    assert_eq!(evidence, "auxiliary answer");
+                }
+                self.seen.lock().unwrap().push(*phase);
+                if *phase == self.phase {
+                    self.allowed.store(false, Ordering::SeqCst);
+                }
+            }
+            Ok(HookFlow::Next(Some(event)))
+        })
+    }
+}
+
+#[tokio::test]
+async fn native_auxiliary_requires_scoped_journal_and_retains_original_source_gates() {
+    for (kind, decision) in [
+        (AuxiliaryKind::Side, DecisionKind::Side),
+        (AuxiliaryKind::Title, DecisionKind::Title),
+    ] {
+        for phase in [DecisionPhase::Before, DecisionPhase::After] {
+            let (mut agent, calls, _, journal) = setup(false, false, false);
+            let allowed = Arc::new(AtomicBool::new(true));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            agent
+                .load_history(
+                    HistoryState::default(),
+                    Some(Arc::new(SourceJournal(allowed.clone()))),
+                )
+                .unwrap();
+            agent
+                .bind_execution_owner(
+                    AgentExecutionBinding::from_trusted_host(
+                        "/d:test/p:project/a:target",
+                        "s_fixture",
+                        "b_fixture",
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            agent
+                .prepare_frozen_harness_with_hooks(
+                    HarnessExecutionPin {
+                        revision: "hrev_fixture".into(),
+                        digest: "a".repeat(64),
+                        binding_revision: 1,
+                    },
+                    String::new(),
+                    aw_agent_kernel::envelope::Budget {
+                        max_model_rounds: 1,
+                        max_tool_calls: 0,
+                        max_children: 0,
+                        max_depth: 0,
+                        max_output_bytes: 4096,
+                    },
+                    vec![Arc::new(RevokeContext {
+                        allowed,
+                        phase,
+                        kind: decision,
+                        seen: seen.clone(),
+                    })],
+                    Arc::new(()),
+                )
+                .unwrap()
+                .install();
+            let executor = agent.auxiliary_executor().unwrap();
+            let selected = selected(&agent);
+            let mut input = input(4096);
+            input.kind = kind;
+            assert!(matches!(
+                executor
+                    .execute(&selected, &input, &journal, pending())
+                    .await,
+                Err(Error::Denied(
+                    "auxiliary journal does not support harness admission"
+                ))
+            ));
+            assert!(!journal.began.load(Ordering::SeqCst));
+            assert!(seen.lock().unwrap().is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            let result = executor
+                .execute(&selected, &input, &ManagedJournal(&journal), pending())
+                .await
+                .unwrap();
+            assert_eq!(result.outcome, Outcome::Failed);
+            assert!(result.text.is_empty());
+            assert!(result
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("source context revoked"));
+            assert!(journal.began.load(Ordering::SeqCst));
+            assert_eq!(journal.finished.lock().unwrap().len(), 1);
+            if phase == DecisionPhase::Before {
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(result.meta.is_none());
+                assert_eq!(*seen.lock().unwrap(), [DecisionPhase::Before]);
+            } else {
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(result.meta.unwrap().usage.output_tokens, Some(3));
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    [DecisionPhase::Before, DecisionPhase::After]
+                );
+            }
+            assert!(agent.turns().is_empty());
+        }
+    }
 }

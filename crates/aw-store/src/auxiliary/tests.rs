@@ -1,0 +1,856 @@
+use super::*;
+use crate::harness_binding::{
+    tests::{completed, create, definition, turn_start, PrivateTemp},
+    HarnessActivationStart,
+};
+use aw_agent_core::{
+    AccountDescriptor, Agent, AgentOptions, AuxiliaryExecutor, DecisionKind, DecisionPhase,
+    Extension, HookContext, HookEvent, HookFlow, HookFuture, HookStage, InvocationContext,
+    TurnJournal, Usage,
+};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+type HookOrder = Arc<Mutex<Vec<(&'static str, DecisionKind, DecisionPhase)>>>;
+
+struct AuxiliaryHookControl {
+    mode: AtomicU8,
+    entered: tokio::sync::Notify,
+    store: SessionStore,
+    owner: PrincipalId,
+}
+
+struct NativeAuxiliaryHook {
+    name: &'static str,
+    order: HookOrder,
+    control: Option<Arc<AuxiliaryHookControl>>,
+}
+
+impl Extension for NativeAuxiliaryHook {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn wants_stage(&self, stage: HookStage) -> bool {
+        stage == HookStage::Step
+    }
+    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+        Box::pin(async move {
+            if let HookEvent::Step { kind, phase, .. } = &event {
+                if matches!(kind, DecisionKind::Side | DecisionKind::Title) {
+                    self.order.lock().unwrap().push((self.name, *kind, *phase));
+                    if let Some(control) = &self.control {
+                        match (control.mode.load(Ordering::SeqCst), phase) {
+                            (1, DecisionPhase::Before) => {
+                                control.entered.notify_one();
+                                std::future::pending::<()>().await;
+                            }
+                            (2, DecisionPhase::After) => {
+                                tokio::task::yield_now().await;
+                                let connection = control.store.connection()?;
+                                let user = crate::user_for_principal(&connection, &control.owner)?
+                                    .unwrap();
+                                db(connection.execute(
+                                    "UPDATE domain_memberships SET status='revoked' WHERE user_id=?1",
+                                    [&user],
+                                ))?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(HookFlow::Next(Some(event)))
+        })
+    }
+}
+
+struct NativeAuxiliaryProvider {
+    invocations: Arc<Mutex<Vec<InvocationContext>>>,
+    gate: AtomicU8,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl aw_agent_core::Provider for NativeAuxiliaryProvider {
+    fn stream<'a>(
+        &'a self,
+        _: &'a [aw_agent_core::Message],
+        _: &'a str,
+        _: &'a mut aw_agent_core::DeltaSink<'_>,
+    ) -> aw_agent_core::CompletionFuture<'a> {
+        Box::pin(async {
+            Err(Error::Protocol(
+                "auxiliary fixture requires original invocation",
+            ))
+        })
+    }
+    fn invoke<'a>(
+        &'a self,
+        invocation: &'a InvocationContext,
+        messages: &'a [aw_agent_core::Message],
+        model: &'a str,
+        tools: &'a [aw_agent_core::ToolSpec],
+        sink: &'a mut aw_agent_core::DeltaSink<'_>,
+    ) -> aw_agent_core::ModelFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(model, "model");
+            assert!(tools.is_empty());
+            assert!(messages
+                .iter()
+                .all(|message| message.provider_context.is_none()));
+            self.invocations.lock().unwrap().push(invocation.clone());
+            if self.gate.load(Ordering::SeqCst) != 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            let InvocationPurpose::Auxiliary { auxiliary_kind, .. } = &invocation.purpose else {
+                panic!("auxiliary provider received another operation purpose");
+            };
+            sink(if auxiliary_kind == "title" {
+                "Concise native title"
+            } else {
+                "Private side answer"
+            })?;
+            Ok(aw_agent_core::ModelReply {
+                meta: CompletionMeta {
+                    finish_reason: "stop".into(),
+                    usage: Usage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(5),
+                    },
+                },
+                tool_calls: vec![],
+                provider_context: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn native_auxiliary_retains_original_target_source_and_factual_settlement() {
+    let temp = PrivateTemp::new();
+    let owner = PrincipalId::new("internal:fixture:auxiliary-native-owner").unwrap();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let (session, branch, reference) = create(&store, &owner, &temp.0);
+    let start = turn_start(&owner);
+    let mut original_definition = definition();
+    let hook = aw_control::ComponentRef {
+        role: aw_control::ComponentRole::Hook,
+        owner: "fixture.auxiliary".into(),
+        id: "selected".into(),
+        revision: "r1".into(),
+        contract_version: 1,
+    };
+    original_definition.definition_schema = 2;
+    original_definition.hooks = Some(vec![hook.clone()]);
+    original_definition
+        .components
+        .push(aw_control::ComponentBinding {
+            component: hook,
+            dependencies: vec![],
+        });
+    let candidate = store
+        .host_harness_prepare(
+            &owner,
+            &reference,
+            "auxiliary-source",
+            original_definition.clone(),
+        )
+        .unwrap();
+    let binding = store
+        .host_harness_bind_native(
+            &owner,
+            &reference,
+            &reference,
+            candidate.revision.as_str(),
+            &candidate.digest,
+        )
+        .unwrap();
+    let pin = HarnessExecutionPin {
+        revision: binding.revision.clone(),
+        digest: binding.digest.clone(),
+        binding_revision: binding.binding_revision,
+    };
+    let (_, seed_handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+    seed_handle
+        .begin_with_harness(start.clone(), pin.clone())
+        .await
+        .unwrap();
+    seed_handle.finish(completed(&start)).await.unwrap();
+    drop(seed_handle);
+    let mut future_definition = original_definition.clone();
+    future_definition.name = "future auxiliary target".into();
+    future_definition.hooks.as_mut().unwrap()[0].revision = "r2".into();
+    future_definition
+        .components
+        .last_mut()
+        .unwrap()
+        .component
+        .revision = "r2".into();
+    let future = store
+        .host_harness_prepare(&owner, &reference, "auxiliary-future", future_definition)
+        .unwrap();
+    let future_pin = HarnessExecutionPin {
+        revision: future.revision.as_str().into(),
+        digest: future.digest.clone(),
+        binding_revision: 2,
+    };
+    let activation = aw_control::ActivateHarnessRequest {
+        agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+        revision: future.revision.clone(),
+        expected_binding: aw_control::DecimalU64::new(1),
+        boundary: aw_control::HarnessActivationBoundary::NextTurn,
+    };
+    let order: HookOrder = Arc::new(Mutex::new(Vec::new()));
+    let invocations = Arc::new(Mutex::new(Vec::new()));
+    let control = Arc::new(AuxiliaryHookControl {
+        mode: AtomicU8::new(0),
+        entered: tokio::sync::Notify::new(),
+        store: store.clone(),
+        owner: owner.clone(),
+    });
+    let provider = Arc::new(NativeAuxiliaryProvider {
+        invocations: invocations.clone(),
+        gate: AtomicU8::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let make_agent = |reference: &str, history, journal: crate::SessionHandle| {
+        let mut agent = Agent::builder(
+            provider.clone(),
+            AgentOptions::new(&start.identity.account_id, &start.identity.model),
+        )
+        .account(
+            AccountDescriptor::personal(
+                &start.identity.account_id,
+                owner.clone(),
+                "fixture-local",
+                [start.identity.model.clone()],
+            ),
+            owner.clone(),
+            "fixture-local",
+        )
+        .extension(NativeAuxiliaryHook {
+            name: "host",
+            order: order.clone(),
+            control: None,
+        })
+        .build()
+        .unwrap();
+        agent
+            .load_history(history, Some(Arc::new(journal)))
+            .unwrap();
+        agent
+            .bind_execution_owner(store.agent_execution_binding(&owner, reference).unwrap())
+            .unwrap();
+        agent
+    };
+    let (view, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+    let mut native_agent = make_agent(&reference, view.history, handle);
+    native_agent
+        .prepare_frozen_harness_with_hooks(
+            pin.clone(),
+            original_definition.instructions.join("\n\n"),
+            original_definition.limits.try_into().unwrap(),
+            vec![Arc::new(NativeAuxiliaryHook {
+                name: "r1",
+                order: order.clone(),
+                control: Some(control.clone()),
+            })],
+            Arc::new(()),
+        )
+        .unwrap()
+        .install();
+    let selected = native_agent.frozen_provider_selection().unwrap().unwrap();
+    let side_input = AuxiliaryInput {
+        kind: AuxiliaryKind::Side,
+        messages: native_agent
+            .auxiliary_messages(&selected, "Answer a private side question.")
+            .await
+            .unwrap(),
+        max_output_bytes: 4096,
+        timeout: Duration::from_secs(30),
+    };
+    let title_input = AuxiliaryInput {
+        kind: AuxiliaryKind::Title,
+        messages: native_agent
+            .auxiliary_messages(&selected, "Return only a concise title.")
+            .await
+            .unwrap(),
+        max_output_bytes: 512,
+        timeout: Duration::from_secs(30),
+    };
+    let original_executor = native_agent.auxiliary_executor().unwrap();
+    assert_eq!(native_agent.turns().len(), 1);
+    let original_nodes = store.tree(&owner, &session.id).unwrap().len();
+    native_agent
+        .prepare_frozen_harness_replacement_with_hooks(
+            &pin,
+            future_pin.clone(),
+            original_definition.instructions.join("\n\n"),
+            original_definition.limits.try_into().unwrap(),
+            vec![Arc::new(NativeAuxiliaryHook {
+                name: "r2",
+                order: order.clone(),
+                control: None,
+            })],
+            Arc::new(()),
+        )
+        .unwrap()
+        .install();
+    let future_executor = native_agent.auxiliary_executor().unwrap();
+    let (other_session, other_branch, other_ref) = create(&store, &owner, &temp.0);
+    let other_binding = store
+        .host_harness_bind_native(
+            &owner,
+            &reference,
+            &other_ref,
+            candidate.revision.as_str(),
+            &candidate.digest,
+        )
+        .unwrap();
+    let other_pin = HarnessExecutionPin {
+        revision: other_binding.revision,
+        digest: other_binding.digest,
+        binding_revision: other_binding.binding_revision,
+    };
+    assert_eq!(
+        other_pin, pin,
+        "only the original canonical target Agent differs"
+    );
+    assert_ne!(other_ref, reference);
+    let (other_view, other_handle) = store
+        .activate(&owner, &other_session.id, &other_branch.id)
+        .unwrap();
+    let mut other_agent = make_agent(&other_ref, other_view.history, other_handle);
+    other_agent
+        .prepare_frozen_harness_with_hooks(
+            other_pin,
+            original_definition.instructions.join("\n\n"),
+            original_definition.limits.try_into().unwrap(),
+            vec![Arc::new(NativeAuxiliaryHook {
+                name: "other-target",
+                order: order.clone(),
+                control: None,
+            })],
+            Arc::new(()),
+        )
+        .unwrap()
+        .install();
+    let other_executor = other_agent.auxiliary_executor().unwrap();
+    let journal = AuxiliaryJournalHandle::new(
+        store.clone(),
+        owner.clone(),
+        session.id.clone(),
+        branch.name.clone(),
+    );
+    for executor in [&future_executor, &other_executor] {
+        assert!(executor
+            .execute(&selected, &side_input, &journal, std::future::pending())
+            .await
+            .is_err());
+    }
+    assert!(journal.operation.lock().unwrap().is_none());
+    assert!(order.lock().unwrap().is_empty());
+    assert!(invocations.lock().unwrap().is_empty());
+
+    control.mode.store(1, Ordering::SeqCst);
+    let cancel = tokio::sync::Notify::new();
+    let cancelled = {
+        let run = original_executor.execute(&selected, &side_input, &journal, cancel.notified());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("Before gate unexpectedly completed: {result:?}"),
+            _ = control.entered.notified() => {}
+        }
+        let operation = journal.operation.lock().unwrap().clone().unwrap();
+        let receipt = store
+            .auxiliary_harness_admission(&owner, &operation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.kind, AuxiliaryKind::Side);
+        assert_eq!(receipt.harness, Some(binding.clone()));
+        assert!(receipt.outcome.is_none());
+        let forged = AuxiliaryResult {
+            operation_id: operation.clone(),
+            kind: AuxiliaryKind::Title,
+            outcome: Outcome::Completed,
+            text: "Forged title settlement".into(),
+            meta: None,
+            error: None,
+        };
+        assert!(journal.finish(&forged).await.is_err());
+        assert!(store
+            .auxiliary_harness_admission(&owner, &operation)
+            .unwrap()
+            .unwrap()
+            .outcome
+            .is_none());
+        assert!(
+            branch_in(&store.connection().unwrap(), &session.id, &branch.id)
+                .unwrap()
+                .active_run
+                .is_none()
+        );
+        assert!(matches!(
+            store.host_harness_activate_prepare(
+                &owner,
+                &reference,
+                "auxiliary-before-busy",
+                &activation
+            ),
+            Err(Error::Conflict(_))
+        ));
+        cancel.notify_one();
+        run.await.unwrap()
+    };
+    assert_eq!(cancelled.outcome, Outcome::Cancelled);
+    assert!(cancelled.meta.is_none());
+    assert!(cancelled.text.is_empty());
+    assert!(invocations.lock().unwrap().is_empty());
+    assert!(journal.begin(&side_input, &start.identity).await.is_err());
+    assert!(journal.finish(&cancelled).await.is_err());
+    assert_eq!(
+        store
+            .auxiliary_harness_admission(&owner, &cancelled.operation_id)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        Some(Outcome::Cancelled),
+    );
+
+    control.mode.store(0, Ordering::SeqCst);
+    let title_journal = AuxiliaryJournalHandle::new(
+        store.clone(),
+        owner.clone(),
+        session.id.clone(),
+        branch.name.clone(),
+    );
+    let title = original_executor
+        .execute(
+            &selected,
+            &title_input,
+            &title_journal,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(title.outcome, Outcome::Completed);
+    assert_eq!(title.text, "Concise native title");
+    assert_eq!(
+        store.session(&owner, &session.id).unwrap().title,
+        session.title,
+        "title generation does not perform caller-owned title publication"
+    );
+    assert_eq!(
+        store.tree(&owner, &session.id).unwrap().len(),
+        original_nodes
+    );
+    let title_receipt = store
+        .auxiliary_harness_admission(&owner, &title.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(title_receipt.kind, AuxiliaryKind::Title);
+    assert_eq!(title_receipt.harness, Some(binding.clone()));
+    assert_eq!(title_receipt.outcome, Some(Outcome::Completed));
+    let paid_usage = Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(5),
+    };
+    assert_eq!(title_receipt.meta.as_ref().unwrap().usage, paid_usage);
+    assert!(original_executor
+        .execute(
+            &selected,
+            &title_input,
+            &title_journal,
+            std::future::pending(),
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        invocations.lock().unwrap().len(),
+        1,
+        "one original journal never rebills"
+    );
+
+    let denied_journal = AuxiliaryJournalHandle::new(
+        store.clone(),
+        owner.clone(),
+        session.id.clone(),
+        branch.name.clone(),
+    );
+    control.mode.store(2, Ordering::SeqCst);
+    let denied = original_executor
+        .execute(
+            &selected,
+            &side_input,
+            &denied_journal,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.outcome, Outcome::Failed);
+    assert!(denied.text.is_empty());
+    assert_eq!(denied.meta.as_ref().unwrap().usage, paid_usage);
+    assert!(store
+        .auxiliary_harness_admission(&owner, &denied.operation_id)
+        .is_err());
+    let user = crate::user_for_principal(&store.connection().unwrap(), &owner)
+        .unwrap()
+        .unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE domain_memberships SET status='active' WHERE user_id=?1",
+            [&user],
+        )
+        .unwrap();
+    control.mode.store(0, Ordering::SeqCst);
+    let denied_receipt = store
+        .auxiliary_harness_admission(&owner, &denied.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(denied_receipt.outcome, Some(Outcome::Failed));
+    assert_eq!(denied_receipt.meta.as_ref().unwrap().usage, paid_usage);
+    assert_eq!(denied_receipt.harness, Some(binding.clone()));
+
+    let fixed_journal = AuxiliaryJournalHandle::new(
+        store.clone(),
+        owner.clone(),
+        session.id.clone(),
+        branch.name.clone(),
+    );
+    let fixed_executor = AuxiliaryExecutor::default();
+    let before_fixed = order.lock().unwrap().len();
+    let fixed = fixed_executor
+        .execute(
+            &selected,
+            &side_input,
+            &fixed_journal,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fixed.outcome, Outcome::Completed);
+    assert_eq!(
+        order.lock().unwrap().len(),
+        before_fixed,
+        "default auxiliary remains fixed and hook-free"
+    );
+    let fixed_receipt = store
+        .auxiliary_harness_admission(&owner, &fixed.operation_id)
+        .unwrap()
+        .unwrap();
+    assert!(fixed_receipt.harness.is_none());
+    assert_eq!(fixed_receipt.kind, AuxiliaryKind::Side);
+    assert_eq!(fixed_receipt.meta.as_ref().unwrap().usage, paid_usage);
+    assert_eq!(
+        store.tree(&owner, &session.id).unwrap().len(),
+        original_nodes
+    );
+    assert_eq!(
+        store.session(&owner, &session.id).unwrap().next_turn,
+        2,
+        "auxiliary inference never invents a parent Turn"
+    );
+    {
+        let seen = order.lock().unwrap();
+        assert_eq!(seen.len(), 10);
+        for pair in seen.chunks_exact(2) {
+            assert_eq!(pair[0].0, "host");
+            assert_eq!(pair[1].0, "r1");
+            assert_eq!((pair[0].1, pair[0].2), (pair[1].1, pair[1].2));
+        }
+        assert_eq!(
+            (seen[2].1, seen[2].2),
+            (DecisionKind::Title, DecisionPhase::Before)
+        );
+        assert_eq!(
+            (seen[4].1, seen[4].2),
+            (DecisionKind::Title, DecisionPhase::After)
+        );
+        assert_eq!(
+            (seen[8].1, seen[8].2),
+            (DecisionKind::Side, DecisionPhase::After)
+        );
+    }
+
+    let stale_journal = AuxiliaryJournalHandle::new(
+        store.clone(),
+        owner.clone(),
+        session.id.clone(),
+        branch.name.clone(),
+    );
+    provider.gate.store(1, Ordering::SeqCst);
+    let stale = {
+        let run = original_executor.execute(
+            &selected,
+            &side_input,
+            &stale_journal,
+            std::future::pending(),
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("provider gate unexpectedly completed: {result:?}"),
+            _ = provider.entered.notified() => {}
+        }
+        // An independent handle changes durable history, leaving the original
+        // Agent and its source validator pinned to their previously loaded head.
+        let (_, advanced_handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        let mut advanced = start.clone();
+        advanced.turn_id = 2;
+        advanced.prompt = "Independent history advance.".into();
+        advanced_handle
+            .begin_with_harness(advanced.clone(), pin.clone())
+            .await
+            .unwrap();
+        advanced_handle.finish(completed(&advanced)).await.unwrap();
+        assert!(
+            branch_in(&store.connection().unwrap(), &session.id, &branch.id)
+                .unwrap()
+                .active_run
+                .is_none()
+        );
+        assert!(matches!(
+            store.host_harness_activate_prepare(
+                &owner,
+                &reference,
+                "auxiliary-provider-busy",
+                &activation
+            ),
+            Err(Error::Conflict(_))
+        ));
+        provider.release.notify_one();
+        run.await.unwrap()
+    };
+    provider.gate.store(0, Ordering::SeqCst);
+    assert_eq!(stale.outcome, Outcome::Failed);
+    assert!(stale.text.is_empty());
+    assert_eq!(stale.meta.as_ref().unwrap().usage, paid_usage);
+    assert!(stale
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("context changed")));
+    assert_eq!(native_agent.turns().len(), 1);
+    assert_eq!(
+        store.tree(&owner, &session.id).unwrap().len(),
+        original_nodes + 2
+    );
+    let stale_receipt = store
+        .auxiliary_harness_admission(&owner, &stale.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale_receipt.outcome, Some(Outcome::Failed));
+    assert_eq!(stale_receipt.meta.as_ref().unwrap().usage, paid_usage);
+    let activation = store
+        .host_harness_activate_prepare(&owner, &reference, "auxiliary-settled", &activation)
+        .unwrap();
+    let HarnessActivationStart::Prepared(activation) = activation else {
+        panic!("new activation unexpectedly replayed");
+    };
+    activation.commit().unwrap();
+    assert_eq!(
+        store
+            .auxiliary_harness_admission(&owner, &title.operation_id)
+            .unwrap()
+            .unwrap()
+            .harness,
+        Some(binding),
+        "historical admission retains exact R1 after history and desired selection move",
+    );
+
+    let reader = PrincipalId::new("internal:fixture:auxiliary-session-reader").unwrap();
+    store
+        .grant(&owner, &session.id, &reader, Some(false))
+        .unwrap();
+    assert!(store.tree(&reader, &session.id).is_ok());
+    assert!(store
+        .auxiliary_harness_admission(&reader, &title.operation_id)
+        .is_err());
+    let native_operations = [
+        &cancelled.operation_id,
+        &title.operation_id,
+        &denied.operation_id,
+        &stale.operation_id,
+    ];
+    for actor in [&owner, &reader] {
+        let events = store.commit_events_after(actor, 0, 512).unwrap();
+        assert!(events.iter().all(|event| {
+            !native_operations
+                .iter()
+                .any(|id| event.payload["operation_id"].as_str() == Some(id.as_str()))
+        }));
+        assert!(events.iter().any(|event| event.kind == "auxiliary.started"
+            && event.payload["operation_id"] == fixed.operation_id));
+        assert!(events.iter().any(|event| event.kind == "auxiliary.finished"
+            && event.payload["operation_id"] == fixed.operation_id));
+    }
+    {
+        let calls = invocations.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        for invocation in calls.iter() {
+            assert_eq!(invocation.identity, start.identity);
+            assert_eq!(invocation.turn_id, 0);
+            assert_eq!(invocation.ordinal, 1);
+            assert_eq!(invocation.scope.as_ref().unwrap().session_id, session.id);
+            assert_eq!(invocation.scope.as_ref().unwrap().branch_id, branch.id);
+        }
+    }
+
+    // Recover only through the original process owner; dropping a callback does
+    // not manufacture factual settlement or known zero usage.
+    let (fresh_view, fresh_handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+    let mut fresh_agent = make_agent(&reference, fresh_view.history, fresh_handle);
+    fresh_agent
+        .prepare_frozen_harness_with_hooks(
+            future_pin,
+            original_definition.instructions.join("\n\n"),
+            original_definition.limits.try_into().unwrap(),
+            vec![Arc::new(NativeAuxiliaryHook {
+                name: "r2",
+                order: order.clone(),
+                control: None,
+            })],
+            Arc::new(()),
+        )
+        .unwrap()
+        .install();
+    let fresh_selected = fresh_agent.frozen_provider_selection().unwrap().unwrap();
+    let fresh_input = AuxiliaryInput {
+        kind: AuxiliaryKind::Side,
+        messages: fresh_agent
+            .auxiliary_messages(&fresh_selected, "A fresh side question.")
+            .await
+            .unwrap(),
+        max_output_bytes: 4096,
+        timeout: Duration::from_secs(30),
+    };
+    let fresh_executor = fresh_agent.auxiliary_executor().unwrap();
+    let abandoned_journal = AuxiliaryJournalHandle::new(
+        store.clone(),
+        owner.clone(),
+        session.id.clone(),
+        branch.name.clone(),
+    );
+    let rollback = aw_control::ActivateHarnessRequest {
+        agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+        revision: candidate.revision.clone(),
+        expected_binding: aw_control::DecimalU64::new(2),
+        boundary: aw_control::HarnessActivationBoundary::NextTurn,
+    };
+    provider.gate.store(1, Ordering::SeqCst);
+    let abandoned = {
+        let run = fresh_executor.execute(
+            &fresh_selected,
+            &fresh_input,
+            &abandoned_journal,
+            std::future::pending(),
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("abandoned provider unexpectedly completed: {result:?}"),
+            _ = provider.entered.notified() => {}
+        }
+        let operation = abandoned_journal.operation.lock().unwrap().clone().unwrap();
+        let receipt = store
+            .auxiliary_harness_admission(&owner, &operation)
+            .unwrap()
+            .unwrap();
+        assert!(receipt.outcome.is_none());
+        assert!(receipt.meta.is_none());
+        assert_eq!(
+            receipt.harness.as_ref().unwrap().revision,
+            future.revision.as_str()
+        );
+        assert!(matches!(
+            store.host_harness_activate_prepare(
+                &owner,
+                &reference,
+                "auxiliary-abandoned-busy",
+                &rollback
+            ),
+            Err(Error::Conflict(_))
+        ));
+        operation
+    };
+    assert!(store
+        .auxiliary_harness_admission(&owner, &abandoned)
+        .unwrap()
+        .unwrap()
+        .outcome
+        .is_none());
+    assert_eq!(invocations.lock().unwrap().len(), 5);
+    drop((
+        journal,
+        title_journal,
+        denied_journal,
+        fixed_journal,
+        stale_journal,
+        abandoned_journal,
+    ));
+    drop((native_agent, other_agent, fresh_agent));
+    drop((
+        original_executor,
+        future_executor,
+        other_executor,
+        fresh_executor,
+        control,
+    ));
+    drop(store);
+    let reopened = SessionStore::open(&temp.0).unwrap();
+    let recovered = reopened
+        .auxiliary_harness_admission(&owner, &abandoned)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.outcome, Some(Outcome::Failed));
+    assert!(recovered.meta.is_none());
+    let error = recovered.error.as_deref().unwrap();
+    assert!(
+        error.contains("interrupted") && error.contains("unknown") && error.contains("no replay")
+    );
+    assert_eq!(
+        recovered.harness.as_ref().unwrap().revision,
+        future.revision.as_str()
+    );
+    assert!(
+        matches!(
+            reopened
+                .host_harness_activate_prepare(
+                    &owner,
+                    &reference,
+                    "auxiliary-owner-recovered",
+                    &rollback,
+                )
+                .unwrap(),
+            HarnessActivationStart::Prepared(_)
+        ),
+        "authoritative recovery releases admission without inventing completion"
+    );
+    let historical = reopened
+        .auxiliary_harness_admission(&owner, &title.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(historical.kind, AuxiliaryKind::Title);
+    assert_eq!(historical.harness, title_receipt.harness);
+    assert_eq!(historical.outcome, Some(Outcome::Completed));
+    assert_eq!(historical.meta.as_ref().unwrap().usage, paid_usage);
+    assert!(reopened
+        .auxiliary_harness_admission(&owner, &fixed.operation_id)
+        .unwrap()
+        .unwrap()
+        .harness
+        .is_none());
+    assert_eq!(
+        reopened.tree(&owner, &session.id).unwrap().len(),
+        original_nodes + 2
+    );
+    assert_eq!(
+        reopened.session(&owner, &session.id).unwrap().title,
+        session.title
+    );
+    assert_eq!(
+        invocations.lock().unwrap().len(),
+        5,
+        "inspection and recovery do not replay original operations"
+    );
+}

@@ -3015,6 +3015,7 @@ impl SessionStore {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let mut changed_agents = BTreeSet::<(String, String)>::new();
+        crate::auxiliary::recover_in(&tx, self.trusted_local_direct())?;
         self.recover_subagent_execution_bindings_after_owner_restart(&tx)?;
         self.recover_subagents_after_owner_restart(&tx)?;
         #[cfg(feature = "pipelines")]

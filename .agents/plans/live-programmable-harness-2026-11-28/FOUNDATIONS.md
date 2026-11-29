@@ -1052,8 +1052,8 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   `prepare_frozen_harness_replacement_with_hooks` guards take selected
   `Vec<Arc<dyn Extension>>` plus custody as `Arc<dyn Send + Sync>`.
 - The original Agent retains a fixed host prefix and a replaceable Turn suffix,
-  with at most 32 hooks in total. Routing and planning can capture this exact chain
-  under their own scoped admission below; other auxiliary factories retain fixed hooks.
+  with at most 32 hooks in total. Routing, planning and review can capture this
+  chain under their scoped admission below; other auxiliary factories remain fixed.
   Original provider/tool/native custody remains retained alongside current
   selected custody; this adds no immediate-retirement guarantee.
 - Explicit native activation can change selected Hook bindings while preserving
@@ -1073,9 +1073,10 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - Old Hook chains and native preparations remain retained until the activation
   admission guard is released. Ordinary Turns allocate no retention buffers or
   clone Hook chains. This is lifetime safety, not a new retirement owner or a
-  promise of immediate release. Routing and planner admission are described below;
-  remaining auxiliary selection, overlapping closures and state retirement stay open.
-  SQLite stays schema 66; HP-1–3 exit remains open.
+  promise of immediate release. Routing, planner, reviewer and Summary admission
+  are below; remaining auxiliary selection, overlapping closures and state retirement
+  stay open. This checkpoint retained schema 66; Summary's indexes advance it to 67.
+  HP-1–3 exit remains open.
 
 ### Implemented exact routing Hook admission
 
@@ -1104,7 +1105,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   known paid metadata. This qualifies one auxiliary owner, not overlapping old/new
   closures, general auxiliary inheritance or full retirement. No migration.
 
-### Implemented exact planner Hook admission (uncommitted)
+### Implemented exact planner Hook admission
 
 - An adopted `Agent::planner_executor()` captures fixed-prefix plus selected Hooks,
   original Agent scope and native custody. One private capture value is shared
@@ -1125,8 +1126,119 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   auxiliary Defer rules and known paid settlement retain their original owners.
   Active-parent and outstanding-planner activation blockers remain unchanged.
 - This extends the existing native SDK/Store path; it introduces no CLI workflow
-  or shared/MCP method. Reviewer, Summary/ContextFlow, side/title, overlapping
-  closures and continuation/state retirement remain open. Validation is in TODO.
+  or shared/MCP method. Reviewer, Summary and side/title admission are below.
+  Overlapping closures and continuation/state retirement remain open.
+  Validation is in TODO.
+
+### Implemented exact reviewer Hook admission (uncommitted)
+
+- The adopted parent Agent's reviewer factory reuses the exact native capture
+  value and ordered fixed-prefix plus selected chain. Scoped ReviewJournal ports
+  reach all original fences and paid begin; unsupported journals fail closed.
+- Original parent Agent/run identity is checked alongside existing guardian
+  policy, objective, joined team/planner evidence, root/deadline and provider
+  authority. Neither a reviewed child nor latest desired selection substitutes.
+- Original paid begin adds a private local `review.started` fact with retained
+  parent run and model ordinal. `review_harness_admission` checks original owner,
+  current Session/candidate access and exact historical coordinates; no generic
+  event/sync disclosure, policy/evidence copy, migration or new execution ledger.
+- Parent completion alone cannot release outstanding native review custody.
+  Original adoption/activation queries now include review operations in
+  `admitted`, `started` and `unknown`. Settled verdict/human states do not alone
+  block activation; existing parent/root/workflow blockers still apply.
+- Guardian messages, provider, tool-free bounds, cancellation/Defer, factual paid
+  settlement, explicit human decisions and release receipts are unchanged. This
+  is native SDK/Store review, not the separate PolicyGuardianJournal path.
+- Summary/ContextFlow and side/title Step admission are below. General overlap,
+  continuation/state retirement and full HP-1–3/V1–V7 remain open. Validation and limits are recorded in TODO.
+
+### Implemented exact Summary Hook admission (uncommitted)
+
+- The adopted Agent's Summary factory reuses native scope/custody capture and the
+  fixed-prefix plus selected Hook chain. Unsupported journals fail closed.
+- Scope is the immutable plan's target canonical Agent/Session/branch, not an
+  evidence source or invented parent run. Execution checks current target
+  selection; private history authorizes the retained selection. Existing
+  source/account/release/disclosure checks remain authoritative.
+- Managed execution commits original ContextFlow intent before its first Hook.
+  Begin and finish are not raced with cancellation; bounded initial/Before gates
+  still cancel or time out. Post-intent refusal settles empty output through the
+  original journal without fabricated provider metadata. Fixed execution keeps
+  its late begin. Intent accounting may record an unknown-usage attempt even
+  when the provider was never invoked.
+- Original paid/invocation allocation adds one private local admission fact.
+  Native inspection distinguishes missing, fixed and exact selection. Final
+  artifact publication requires original admission and current plan/candidate
+  authority inside the existing transaction, retaining factual paid settlement.
+- Both original harness predicates block target `started` ContextFlow work even
+  without a parent Turn. Schema 67 adds two indexes to the original plan/operation
+  tables. Original process recovery fences `interrupted` work; unknown usage/no
+  replay remain, and physical closure retirement is not inferred.
+- Generation keeps immutable evidence while destination history may advance.
+  Application still owns target CAS; no fake Turn, writer lock during inference,
+  new ledger, ContextProgram implementation or Control/MCP method is introduced.
+- Side/title Step admission is below. Older-closure overlap, continuation/state
+  retirement and full HP-1–3/V1–V7 remain open. Actual checks and limits are in TODO.
+
+### Implemented exact side/title Step admission (uncommitted)
+
+- The original Agent factory captures fixed-prefix plus selected Hooks, native
+  scope/custody and its read-only original TurnJournal context validator. The CLI
+  uses this factory; explicit empty Default keeps policy-guardian/delegated paths
+  independent. Fixed auxiliary Prompt preparation stays unchanged.
+- Side/Title Before and After use immutable Step events after original durable
+  auxiliary begin. Input digest and complete candidate are the respective evidence.
+  Original source/head/account, provider and exact current target/pin fences surround
+  awaits. Cancellation/refusal settles through the original owner with factual
+  paid metadata retained; no conversation Turn or title publication is introduced.
+- Versioned original start/terminal facts retain canonical target, stable actor,
+  input/provider identity, native pin and Process incarnation. Native facts are
+  private; the authorized admission getter exposes original settlement metadata.
+  It does not add auxiliary accounting to Session usage aggregates.
+- Both existing adoption/activation predicates include unmatched original target
+  starts. Schema 68 adds two indexes, with no table or competing operation owner.
+  One-shot handle settlement prevents overwrite/replay. Original Process recovery
+  marks dead/fenced work interrupted with unknown usage; direct mode refuses legacy
+  unowned intent until authoritative recovery. Physical callback retirement is
+  not inferred, and a fresh journal remains a distinct explicit attempt.
+- Selected auxiliary Prompt inheritance and independent policy-guardian/delegated
+  selection remain separate. General overlap, continuation/state retirement and
+  full HP-1–3/V1–V7 remain open. Actual checks and limits are in TODO.
+
+### Implemented original Hook reservation custody (uncommitted)
+
+- Resolving an Agent Hook consumes only its one-shot sender. Its original Runtime
+  reservation retains exact token, writer epoch, Turn and deadline until the
+  existing receiver guard abandons it. Final verification requires that original
+  record and active Turn; another Turn, expiration or cancellation cannot validate
+  a ready old response. Duplicate resolution and forged abandonment fail closed.
+- Actor release also requires all of its Hook reservations to be abandoned.
+  Expiration or terminal Actor state alone does not prove receiver release. This
+  reuses original Runtime/guard ownership and adds no ledger or lifetime manager.
+- Read-only `HookCustody` projects exact per-Actor deferred messages, unresolved
+  Agent Hook reservations and resolved-but-unabandoned reservations from existing
+  Runtime maps. The original controller checks its writer fence; Runtime checks
+  owner/generation/Session/epoch. Terminal retained custody stays inspectable.
+  Unresolved includes running callbacks, and resolved does not prove consumption.
+  Inspection neither expires nor releases anything; zero counts are not proof of
+  complete native/state retirement. No serialized/wire contract is introduced.
+- Trusted `actor_owner::Service::resolve_hook` checks the original current writer
+  and Runtime binding before forwarding to its original controller. No controller,
+  wire operation or model authority is exposed. Final receiver verification retains
+  the existing current-writer fence.
+- The native driver scenario parks R1 before any Store Run or provider call,
+  publishes/prepares R2 independently, and proves original Input/Queue custody
+  blocks activation. Self-MCP refuses without waiting or resolving. Authentic
+  one-shot resume admits R1; a subsequent original Turn uses activated R2.
+- Idle old executors retain native allocations after replacement/rollback, but
+  stale binding generations fail admission. Native allocations become collectible
+  after their last capture is dropped. Registry root/snapshot/Arc/Weak withdrawal,
+  shared-message HookPipeline version invalidation and all quiescence rules remain.
+- This qualifies in-process native custody, not overlapping admitted old/new work
+  or general state/checkpoint retirement. The supported driver already holds the
+  original Agent through dispatch; the retained-record change strengthens final
+  verification rather than demonstrating a supported driver Turn-substitution
+  exploit. Typed state compatibility and full HP-1–3/V1–V7 remain open.
 
 ### HP-3A — Complete the ExtensionRegistry root
 

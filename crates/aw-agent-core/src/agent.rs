@@ -397,8 +397,52 @@ impl Agent {
             selected_parent: Some(selection),
         }
     }
+    /// Tool-free side/title Steps retain this Agent's context validator.
+    /// Prompt preparation remains the separate fixed-host auxiliary_messages.
+    pub fn auxiliary_executor(&self) -> Result<crate::AuxiliaryExecutor> {
+        if self.persistence_fault {
+            return Err(Error::Storage(
+                "journal failed; reload/recover the session before continuing",
+            ));
+        }
+        if self.needs_reconciliation {
+            return Err(Error::Denied(
+                "interrupted tool effects require explicit host inspection/acknowledgement",
+            ));
+        }
+        let executor = match &self.frozen_harness {
+            Some(harness) => {
+                if self.journal.is_none() {
+                    return Err(Error::Denied(
+                        "harness auxiliary execution requires the original Agent journal",
+                    ));
+                }
+                crate::AuxiliaryExecutor::from_harness(
+                    harness,
+                    self.execution_binding.as_ref().ok_or(Error::Denied(
+                        "harness auxiliary execution requires the original Agent execution binding",
+                    ))?,
+                    self.options.hook_timeout,
+                )?
+            }
+            None => {
+                crate::AuxiliaryExecutor::new(self.extensions.clone(), self.options.hook_timeout)?
+            }
+        };
+        Ok(executor.with_context_journal(self.journal.clone()))
+    }
+
     pub fn summary_executor(&self) -> Result<crate::SummaryExecutor> {
-        crate::SummaryExecutor::new(self.extensions.clone(), self.options.hook_timeout)
+        match &self.frozen_harness {
+            Some(harness) => crate::SummaryExecutor::from_harness(
+                harness,
+                self.execution_binding.as_ref().ok_or(Error::Denied(
+                    "harness summary requires the original Agent execution binding",
+                ))?,
+                self.options.hook_timeout,
+            ),
+            None => crate::SummaryExecutor::new(self.extensions.clone(), self.options.hook_timeout),
+        }
     }
     #[cfg(feature = "routing")]
     pub fn routing_executor(&self) -> Result<crate::RoutingExecutor> {
@@ -428,7 +472,16 @@ impl Agent {
     }
     #[cfg(feature = "reviewer")]
     pub fn review_executor(&self) -> Result<crate::ReviewExecutor> {
-        crate::ReviewExecutor::new(self.extensions.clone(), self.options.hook_timeout)
+        match &self.frozen_harness {
+            Some(harness) => crate::ReviewExecutor::from_harness(
+                harness,
+                self.execution_binding.as_ref().ok_or(Error::Denied(
+                    "harness review requires the original Agent execution binding",
+                ))?,
+                self.options.hook_timeout,
+            ),
+            None => crate::ReviewExecutor::new(self.extensions.clone(), self.options.hook_timeout),
+        }
     }
     pub fn turns(&self) -> &[Turn] {
         self.conversation.turns()
@@ -504,9 +557,9 @@ impl Agent {
     ///
     /// Fixed host extensions run first and remain installed. Selected hooks run
     /// afterward through the original Turn dispatcher, with its validation,
-    /// cancellation and continuation gates. Routing and planner executors capture
-    /// this chain with its exact Agent scope; other auxiliary executors keep their
-    /// original fixed host extensions.
+    /// cancellation and continuation gates. Summary, routing, planner, review
+    /// and side/title Step executors capture this chain with its exact Agent
+    /// scope. Auxiliary Prompt preparation keeps its fixed host extensions.
     /// The trusted host resolves exact hooks and commits their matching durable
     /// binding before installing this guard. Custody is retained only for its
     /// lifetime; it is never downcast or invoked and conveys no authority.

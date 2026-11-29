@@ -428,6 +428,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(agent.options().max_output_bytes, 128);
     let selected = agent.frozen_provider_selection().unwrap().unwrap();
     assert_eq!(selected.identity(), &original_identity);
+    let idle_r1 = agent.auxiliary_executor().unwrap();
 
     // A rejected replacement leaves the actual Agent and original binding intact.
     let mut replacement = definition.clone();
@@ -534,6 +535,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .unwrap();
     assert_eq!(next_hook.descriptor().implementation_revision, "hook-v2");
     assert_eq!(registry.hooks().list().unwrap().len(), 3);
+    let next_hook_weak = Arc::downgrade(&registry.hooks().get(&next_hook).unwrap());
     assert_eq!(
         registry
             .snapshot()
@@ -783,6 +785,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(hook_activation.binding.binding_revision.get(), 3);
+    let idle_r2 = agent.auxiliary_executor().unwrap();
     let third = agent
         .prompt(
             "third revised hook turn",
@@ -901,8 +904,36 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         service.harnesses().binding(&context, &canonical).unwrap(),
         Some(binding3.clone())
     );
+    // Rollback selects R1 at a new binding generation; an idle old capture
+    // retains code but cannot use that new admission or start another effect.
+    let stale_input = aw_agent_core::AuxiliaryInput {
+        kind: aw_agent_core::AuxiliaryKind::Side,
+        messages: vec![Message::text(0, Role::User, "stale captured executor")],
+        max_output_bytes: 128,
+        timeout: std::time::Duration::from_secs(1),
+    };
+    let stale_journal = aw_store::AuxiliaryJournalHandle::new(
+        store.clone(),
+        caller.clone(),
+        &session.id,
+        &branch.name,
+    );
+    assert!(idle_r1
+        .execute(
+            &selected,
+            &stale_input,
+            &stale_journal,
+            std::future::pending()
+        )
+        .await
+        .is_err());
+    assert_eq!(provider.prompts.lock().unwrap().len(), 4);
+    drop(stale_journal);
     drop(changed_prepared);
     drop(changed_installed);
+    assert!(next_hook_weak.upgrade().is_some());
+    drop(idle_r2);
+    assert!(next_hook_weak.upgrade().is_none());
     drop(replacement_prepared);
     drop(replacement_installed);
     assert_eq!(replacement_retired.load(Ordering::Relaxed), 1);
@@ -912,6 +943,9 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(retired.load(Ordering::Relaxed), 0);
     assert_eq!(view_retired.load(Ordering::Relaxed), 0);
     drop(agent);
+    assert_eq!(retired.load(Ordering::Relaxed), 0);
+    assert_eq!(view_retired.load(Ordering::Relaxed), 0);
+    drop(idle_r1);
     assert_eq!(retired.load(Ordering::Relaxed), 1);
     assert_eq!(view_retired.load(Ordering::Relaxed), 1);
     drop(service);

@@ -5456,6 +5456,11 @@ impl Host {
                 .ok_or(Error::Storage("agent missing"))?
                 .auxiliary_messages(&selected, prompt),
         )?;
+        let executor = self
+            .agent
+            .as_ref()
+            .ok_or(Error::Storage("agent missing"))?
+            .auxiliary_executor()?;
         let branch = persistent.handle.branch()?.name;
         let journal = aw_store::AuxiliaryJournalHandle::new(
             persistent.store.clone(),
@@ -5475,12 +5480,8 @@ impl Host {
             },
             timeout: self.settings.request_timeout.min(Duration::from_secs(600)),
         };
-        let result = runtime.block_on(aw_agent_core::AuxiliaryExecutor.execute(
-            &selected,
-            &input,
-            &journal,
-            interrupt(),
-        ))?;
+        let result =
+            runtime.block_on(executor.execute(&selected, &input, &journal, interrupt()))?;
         if result.outcome != Outcome::Completed {
             return Err(Error::Config(
                 result

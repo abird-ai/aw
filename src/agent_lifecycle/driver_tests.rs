@@ -4,6 +4,7 @@ use aw_agent_core::{
     AccountDescriptor, CompletionMeta, Extension, ExtensionRegistry, HookContext, HookEvent,
     HookFlow, HookFuture, HookStage, Message, Role, Usage,
 };
+use aw_agent_kernel::hook_contract::Continuation;
 use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, ClientConfig, Implementation, ProtocolVersion,
@@ -16,6 +17,10 @@ struct NativePromptHook {
     name: &'static str,
     prefix: &'static str,
     order: Arc<Mutex<Vec<&'static str>>>,
+    defer: Option<(
+        AtomicBool,
+        tokio::sync::mpsc::UnboundedSender<(Continuation, HookEvent)>,
+    )>,
 }
 
 impl Extension for NativePromptHook {
@@ -27,7 +32,7 @@ impl Extension for NativePromptHook {
         stage == HookStage::Prompt
     }
 
-    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+    fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
         Box::pin(async move {
             match event {
                 HookEvent::Prompt {
@@ -38,7 +43,19 @@ impl Extension for NativePromptHook {
                     if !self.prefix.is_empty() {
                         messages.insert(0, Message::text(999, Role::System, self.prefix));
                     }
-                    Ok(HookFlow::Next(Some(HookEvent::Prompt { input, messages })))
+                    let event = HookEvent::Prompt { input, messages };
+                    if let Some((once, sender)) = &self.defer {
+                        if once.swap(false, Ordering::SeqCst) {
+                            let token = ctx.continuation.ok_or(Error::Denied(
+                                "native Prompt requires its original Runtime continuation",
+                            ))?;
+                            sender
+                                .send((token, event))
+                                .map_err(|_| Error::Conflict("deferred Prompt receiver closed"))?;
+                            return Ok(HookFlow::Defer(token));
+                        }
+                    }
+                    Ok(HookFlow::Next(Some(event)))
                 }
                 other => Ok(HookFlow::Next(Some(other))),
             }
@@ -236,6 +253,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     let release = Arc::new(tokio::sync::Notify::new());
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let hook_order = Arc::new(Mutex::new(Vec::new()));
+    let (deferred_tx, mut deferred_rx) = tokio::sync::mpsc::unbounded_channel();
     let provider = Arc::new(GatedProvider {
         calls: calls.clone(),
         entered: entered.clone(),
@@ -247,6 +265,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             name: "host",
             prefix: "",
             order: hook_order.clone(),
+            defer: None,
         })
         .account(
             AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
@@ -336,6 +355,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                     name: "selected-v1",
                     prefix: "Resolved native hook v1.",
                     order: hook_order.clone(),
+                    defer: Some((AtomicBool::new(true), deferred_tx)),
                 },
             )
         })
@@ -373,32 +393,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     };
     definition.hooks = Some(vec![next_hook_ref.clone()]);
     definition.components.last_mut().unwrap().component = next_hook_ref.clone();
-    let next_registry = ExtensionRegistry::new();
-    let next_hook_key = next_registry
-        .register("fixture.driver", None, |registration| {
-            registration.hook(
-                "context-prefix",
-                "hook-v2",
-                1,
-                NativePromptHook {
-                    name: "selected-v2",
-                    prefix: "Resolved native hook v2.",
-                    order: hook_order.clone(),
-                },
-            )
-        })
-        .unwrap();
-    let next_installed = aw_host::FrozenComponents::from_snapshot(
-        definition.components.clone(),
-        next_registry.snapshot().unwrap(),
-        |resolver| {
-            Ok((
-                provider.clone(),
-                resolver.hook(&next_hook_ref, &next_hook_key)?,
-            ))
-        },
-    )
-    .unwrap();
+    let next_installed = Arc::new(Mutex::new(None::<aw_host::FrozenComponents<_>>));
     let next_harness = service
         .harnesses()
         .prepare(&context, "driver-native-next", definition.clone())
@@ -438,6 +433,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     let resolver_entered = Arc::new(tokio::sync::Notify::new());
     let resolver_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let resolver = {
+        let next_installed = next_installed.clone();
         let resolver_calls = resolver_calls.clone();
         let pause_resolver = pause_resolver.clone();
         let resolver_entered = resolver_entered.clone();
@@ -467,13 +463,17 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                 "wrong native preparation" => return Ok(prepared.clone().into()),
                 _ => {}
             }
-            let installation = if candidate.definition.hooks == Some(vec![hook_ref.clone()]) {
-                &installed
+            let resolved = if candidate.definition.hooks == Some(vec![hook_ref.clone()]) {
+                installed.prepare(candidate.definition.clone())?
             } else {
-                &next_installed
+                next_installed
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .ok_or(Error::Unavailable("native R2 has not been prepared"))?
+                    .prepare(candidate.definition.clone())?
             };
-            Ok(installation
-                .prepare(candidate.definition.clone())?
+            Ok(resolved
                 .prepared
                 .expect("fixture has the exact selected native Hook")
                 .into())
@@ -649,6 +649,112 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         "replay remains observational"
     );
     send(&client, &canonical, "root-two", "second").await;
+    let (deferred_token, deferred_event) =
+        tokio::time::timeout(Duration::from_secs(3), deferred_rx.recv())
+            .await
+            .unwrap()
+            .expect("the selected native R1 Hook must park its original Prompt");
+    assert_eq!(*hook_order.lock().unwrap(), ["host", "selected-v1"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.usage(&actor, &session.id).unwrap().model_calls, 0);
+    assert!(store
+        .agent_turn_get(&actor, &canonical, &format!("{canonical}/t:1"))
+        .unwrap()
+        .is_none());
+    assert!(store
+        .active_turn_for_branch(&actor, &session.id, &branch.id)
+        .unwrap()
+        .is_none());
+    let claimed = owner.queue_fact(&first.request_id).unwrap();
+    assert_eq!(claimed.state, QueueState::Accepted);
+    assert_eq!(claimed.claim.unwrap().turn_id, 1);
+
+    // Publishing and preparing a future native revision does not mutate the
+    // old snapshot or approve the original Runtime's parked continuation.
+    let next_hook_key = registry
+        .register("fixture.driver", None, |registration| {
+            registration.hook(
+                "context-prefix",
+                "hook-v2",
+                1,
+                NativePromptHook {
+                    name: "selected-v2",
+                    prefix: "Resolved native hook v2.",
+                    order: hook_order.clone(),
+                    defer: None,
+                },
+            )
+        })
+        .unwrap();
+    let next_installation = aw_host::FrozenComponents::from_snapshot(
+        definition.components.clone(),
+        registry.snapshot().unwrap(),
+        |resolver| {
+            Ok((
+                provider.clone(),
+                resolver.hook(&next_hook_ref, &next_hook_key)?,
+            ))
+        },
+    )
+    .unwrap();
+    assert!(next_installation
+        .prepare(definition.clone())
+        .unwrap()
+        .prepared
+        .is_some());
+    *next_installed.lock().unwrap() = Some(next_installation);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        store.host_harness_activate_prepare(
+            &actor,
+            &canonical,
+            "driver-native-deferred-store",
+            &activation_request,
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert!(service
+        .operations()
+        .get(&context, "driver-native-deferred-store")
+        .unwrap()
+        .is_none());
+    let deferred_busy = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.call_tool_once(
+            CallToolRequestParams::new("aw_harnesses_activate")
+                .with_arguments(activation_arguments.as_object().unwrap().clone()),
+        ),
+    )
+    .await
+    .expect("self-MCP must refuse while the original Input owns a parked native Hook")
+    .unwrap();
+    let CallToolResponse::Complete(deferred_busy) = deferred_busy else {
+        panic!("parked activation rejects synchronously");
+    };
+    assert_eq!(deferred_busy.is_error, Some(true));
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        store
+            .host_harness_binding(&actor, &canonical, &canonical)
+            .unwrap()
+            .unwrap()
+            .binding_revision,
+        1
+    );
+
+    let forged = Continuation {
+        id: deferred_token.id.checked_add(1).unwrap(),
+        ..deferred_token
+    };
+    assert!(owner
+        .resolve_hook(forged, HookFlow::Next(Some(deferred_event.clone())))
+        .is_err());
+    owner
+        .resolve_hook(deferred_token, HookFlow::Next(Some(deferred_event.clone())))
+        .unwrap();
+    assert!(owner
+        .resolve_hook(deferred_token, HookFlow::Next(Some(deferred_event.clone())))
+        .is_err());
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
         .await
         .unwrap();
@@ -730,6 +836,15 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     .await
     .expect("one coalesced hint must drain every eligible original Queue item");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let first_pin = store
+        .host_harness_for_turn(&actor, &canonical, &format!("{canonical}/t:1"))
+        .unwrap()
+        .expect("resumed native R1 keeps its exact original admission");
+    assert_eq!(first_pin.revision, original_harness.revision.as_str());
+    assert_eq!(first_pin.binding_revision, 1);
+    assert!(owner
+        .resolve_hook(deferred_token, HookFlow::Next(Some(deferred_event.clone())))
+        .is_err());
     let completed_change: ObservationOutcome = serde_json::from_value(
         tokio::time::timeout(Duration::from_secs(3), completed_watch)
             .await
@@ -957,6 +1072,15 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
         .await
         .unwrap();
+    let fourth_pin = store
+        .host_harness_for_turn(&actor, &canonical, &format!("{canonical}/t:4"))
+        .unwrap()
+        .expect("the next original Turn admits the selected native R2");
+    assert_eq!(fourth_pin.revision, next_harness.revision.as_str());
+    assert_eq!(fourth_pin.binding_revision, 5);
+    assert!(owner
+        .resolve_hook(deferred_token, HookFlow::Next(Some(deferred_event)))
+        .is_err());
     {
         let prompts = prompts.lock().unwrap();
         assert_eq!(prompts[3][0].content, "Resolved native hook v2.");

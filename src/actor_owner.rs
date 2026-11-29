@@ -1555,6 +1555,18 @@ impl Service {
         self.controller.verify_current_binding()
     }
 
+    /// Complete a native Hook reservation through its original trusted owner.
+    /// The current SQLite writer and Runtime binding remain authoritative;
+    /// this host-only method does not expose a controller or RPC operation.
+    pub fn resolve_hook(
+        &self,
+        token: aw_agent_kernel::hook_contract::Continuation,
+        flow: aw_agent_core::HookFlow<aw_agent_core::HookEvent>,
+    ) -> Result<()> {
+        self.verify_rpc_state()?;
+        self.controller.resolve_hook(token, flow)
+    }
+
     /// AW-P6-9D1: an already installed trusted, READ-ONLY model management
     /// tool may inspect ONLY its exact currently journal-dispatching original
     /// Agent Turn. Source grants are checked again independently by the

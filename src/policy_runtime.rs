@@ -329,7 +329,7 @@ where
         claimed.request.session_id.clone(),
         claimed.id.clone(),
     );
-    let result = AuxiliaryExecutor
+    let result = AuxiliaryExecutor::default()
         .execute(selected, input, &journal, cancel)
         .await?;
     if result.outcome != Outcome::Completed {

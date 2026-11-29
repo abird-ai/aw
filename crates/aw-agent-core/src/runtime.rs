@@ -174,7 +174,20 @@ pub enum Delivery {
     Consumed,
     Deferred(Continuation),
 }
-/// One asynchronously deferred Agent hook under the SAME current Actor,
+/// Point-in-time Hook custody held by one original Actor owner.
+/// Counts include expired reservations until their owning cleanup runs.
+/// This is not a native implementation retirement or execution grant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HookCustody {
+    pub deferred_messages: usize,
+    /// Callback reservations whose sender remains available; running or parked.
+    pub unresolved_agent_hooks: usize,
+    /// Sender consumed, but the original guard has not abandoned custody.
+    /// This does not prove receiver acceptance or callback completion.
+    pub resolved_agent_hooks: usize,
+}
+
+/// One hosted Agent hook reservation under the SAME current Actor,
 /// Envelope revision and active Session Turn. This is in-memory coordination,
 /// not a separate journal or permission engine.
 struct PendingAgentHook {
@@ -183,7 +196,9 @@ struct PendingAgentHook {
     turn_id: u64,
     epoch: Option<NonZeroU64>,
     deadline: Instant,
-    tx: oneshot::Sender<HookFlow<HookEvent>>,
+    // Resolution consumes the sender, but the original reservation retains
+    // its exact Turn/deadline until the receiver's guard abandons custody.
+    tx: Option<oneshot::Sender<HookFlow<HookEvent>>>,
 }
 struct DeferredMessage {
     message: ActorMessage,
@@ -656,6 +671,32 @@ impl HostRuntime {
     pub fn deferred_count(&self) -> usize {
         self.deferred.len()
     }
+    /// Read only this exact Actor's original Hook reservations. Retirement
+    /// still checks its live owners; inspection consumes or expires nothing.
+    pub fn hook_custody(
+        &self,
+        principal: &PrincipalId,
+        key: ActorKey,
+        epoch: Option<NonZeroU64>,
+    ) -> Result<HookCustody> {
+        self.bound(principal, key, epoch)?;
+        let mut custody = HookCustody {
+            deferred_messages: self
+                .deferred
+                .values()
+                .filter(|d| d.message.to == key)
+                .count(),
+            ..HookCustody::default()
+        };
+        for hook in self.pending_hooks.values().filter(|h| h.token.owner == key) {
+            if hook.tx.is_some() {
+                custody.unresolved_agent_hooks += 1;
+            } else {
+                custody.resolved_agent_hooks += 1;
+            }
+        }
+        Ok(custody)
+    }
     /// Trusted host poll service: expire one-shot deferred admissions without
     /// silently treating them as delivered. The returned IDs must be reported
     /// as expired/denied by the owning host; no effects were performed.
@@ -807,7 +848,7 @@ impl HostRuntime {
                 turn_id: turn,
                 epoch,
                 deadline: Instant::now() + Duration::from_secs(60),
-                tx,
+                tx: Some(tx),
             },
         );
         Ok((token, rx))
@@ -834,14 +875,20 @@ impl HostRuntime {
             ));
         }
         let record = self.bound(principal, key, epoch)?;
-        if record.envelope.revision() != token.envelope_revision.get()
-            || record
-                .active
-                .as_ref()
-                .is_none_or(|active| active.uncertain || active.token.is_cancelled())
+        let entry = self
+            .pending_hooks
+            .get(&token.id.get())
+            .ok_or(Error::Denied("missing or abandoned Agent hook"))?;
+        if entry.token != token
+            || entry.epoch != epoch
+            || entry.deadline <= Instant::now()
+            || record.envelope.revision() != token.envelope_revision.get()
+            || record.active.as_ref().is_none_or(|active| {
+                active.turn_id != entry.turn_id || active.uncertain || active.token.is_cancelled()
+            })
         {
             return Err(Error::Denied(
-                "Runtime hook continuation Envelope/Turn invalidated",
+                "Runtime hook continuation expired or original Envelope/Turn invalidated",
             ));
         }
         Ok(())
@@ -860,23 +907,14 @@ impl HostRuntime {
         }
         let entry = self
             .pending_hooks
-            .get(&token.id.get())
+            .get_mut(&token.id.get())
             .ok_or(Error::Denied("missing or already resolved Agent hook"))?;
-        if entry.token != token
-            || entry.epoch != epoch
-            || entry.deadline <= Instant::now()
-            || self
-                .bound(principal, key, epoch)?
-                .active
-                .as_ref()
-                .is_none_or(|active| active.turn_id != entry.turn_id)
-        {
-            return Err(Error::Denied("stale or expired Agent hook continuation"));
-        }
         let _stage = entry.stage;
-        let entry = self.pending_hooks.remove(&token.id.get()).expect("checked");
-        entry
+        let sender = entry
             .tx
+            .take()
+            .ok_or(Error::Denied("Agent hook already resolved"))?;
+        sender
             .send(flow)
             .map_err(|_| Error::Denied("Agent hook receiver disconnected"))
     }
@@ -1833,6 +1871,7 @@ impl HostRuntime {
             || !a.state.terminal()
             || self.pending(principal, key, epoch)? != 0
             || self.deferred.values().any(|d| d.message.to == key)
+            || self.pending_hooks.values().any(|h| h.token.owner == key)
             || self.bound(principal, key, epoch)?.active.is_some()
         {
             return Err(Error::Conflict("live/unknown Actor or accepted input"));
@@ -1911,6 +1950,213 @@ mod tests {
             content_type: aw_agent_kernel::message::ContentType::Text,
         }
     }
+    fn runtime_with_claimed_input() -> (HostRuntime, ActorKey) {
+        let mut runtime = runtime();
+        let actor = runtime
+            .bind_agent(&user(), session("hook-owner"), None, env(), "hook-owner")
+            .unwrap();
+        runtime
+            .record_state(&user(), actor, Some(nz(1)), ActorState::Running)
+            .unwrap();
+        runtime
+            .send(&user(), Some(nz(1)), msg(actor, actor, 1, Kind::Input), 1)
+            .unwrap();
+        assert!(runtime
+            .claim_next_input(&user(), actor, Some(nz(1)), 1)
+            .unwrap()
+            .is_some());
+        (runtime, actor)
+    }
+
+    #[test]
+    fn resolved_agent_hook_retains_original_turn_until_abandoned() {
+        let (mut runtime, actor) = runtime_with_claimed_input();
+        let (token, mut receiver) = runtime
+            .reserve_agent_hook(&user(), actor, Some(nz(1)), 1, Stage::Prompt)
+            .unwrap();
+        runtime
+            .resolve_agent_hook(&user(), actor, Some(nz(1)), token, HookFlow::Next(None))
+            .unwrap();
+        assert_eq!(runtime.pending_agent_hook_count(), 1);
+        runtime
+            .verify_agent_hook(&user(), actor, Some(nz(1)), token)
+            .unwrap();
+        assert!(runtime
+            .resolve_agent_hook(&user(), actor, Some(nz(1)), token, HookFlow::Next(None))
+            .is_err());
+
+        // Exercise the original owner's settlement/claim boundary before the
+        // resolved receiver is polled. A new Turn cannot validate the old token.
+        runtime
+            .finish_claim(&user(), actor, Some(nz(1)), 1, true)
+            .unwrap();
+        runtime
+            .send(&user(), Some(nz(1)), msg(actor, actor, 2, Kind::Input), 2)
+            .unwrap();
+        assert!(runtime
+            .claim_next_input(&user(), actor, Some(nz(1)), 2)
+            .unwrap()
+            .is_some());
+        assert!(matches!(receiver.try_recv(), Ok(HookFlow::Next(None))));
+        assert!(runtime
+            .verify_agent_hook(&user(), actor, Some(nz(1)), token)
+            .is_err());
+        assert_eq!(runtime.pending_agent_hook_count(), 1);
+
+        let mut forged = token;
+        forged.id = nz(token.id.get() + 1);
+        runtime.abandon_agent_hook(forged);
+        assert_eq!(runtime.pending_agent_hook_count(), 1);
+        runtime.abandon_agent_hook(token);
+        assert_eq!(runtime.pending_agent_hook_count(), 0);
+        assert!(runtime
+            .verify_agent_hook(&user(), actor, Some(nz(1)), token)
+            .is_err());
+    }
+
+    #[test]
+    fn agent_hook_verification_expires_and_retirement_waits_for_abandonment() {
+        for resolved in [false, true] {
+            let (mut runtime, actor) = runtime_with_claimed_input();
+            let (token, _receiver) = runtime
+                .reserve_agent_hook(&user(), actor, Some(nz(1)), 1, Stage::Prompt)
+                .unwrap();
+            if resolved {
+                runtime
+                    .resolve_agent_hook(&user(), actor, Some(nz(1)), token, HookFlow::Next(None))
+                    .unwrap();
+            }
+            runtime
+                .pending_hooks
+                .get_mut(&token.id.get())
+                .unwrap()
+                .deadline = Instant::now() - Duration::from_secs(1);
+            assert!(runtime
+                .verify_agent_hook(&user(), actor, Some(nz(1)), token)
+                .is_err());
+            assert_eq!(runtime.pending_agent_hook_count(), 1);
+
+            runtime
+                .finish_claim(&user(), actor, Some(nz(1)), 1, true)
+                .unwrap();
+            runtime
+                .record_state(&user(), actor, Some(nz(1)), ActorState::Settled)
+                .unwrap();
+            assert_eq!(
+                runtime.hook_custody(&user(), actor, Some(nz(1))).unwrap(),
+                HookCustody {
+                    deferred_messages: 0,
+                    unresolved_agent_hooks: usize::from(!resolved),
+                    resolved_agent_hooks: usize::from(resolved),
+                }
+            );
+            // Expiration/terminal state is not proof that the old native
+            // receiver has released custody. Its original guard must abandon.
+            assert!(runtime.release(&user(), actor, Some(nz(1))).is_err());
+            assert_eq!(runtime.actor_count(), 1);
+            runtime.abandon_agent_hook(token);
+            assert_eq!(runtime.pending_agent_hook_count(), 0);
+            runtime.release(&user(), actor, Some(nz(1))).unwrap();
+            assert_eq!(runtime.actor_count(), 0);
+        }
+    }
+
+    #[test]
+    fn hook_custody_is_exact_actor_scoped_and_observes_original_cleanup() {
+        use aw_agent_kernel::hook_contract::Capability;
+        use std::sync::Arc;
+
+        let (mut runtime, actor) = runtime_with_claimed_input();
+        let sibling = runtime
+            .bind_agent(&user(), session("sibling"), None, env(), "sibling")
+            .unwrap();
+        let (token, _receiver) = runtime
+            .reserve_agent_hook(&user(), actor, Some(nz(1)), 1, Stage::Prompt)
+            .unwrap();
+        runtime
+            .add_hook(
+                &user(),
+                Registration {
+                    owner: "custody-fixture".into(),
+                    stage: Stage::Input,
+                    capability: Capability::Gate,
+                    priority: 0,
+                    handler: Arc::new(DeferredHook),
+                },
+            )
+            .unwrap();
+        let Delivery::Deferred(message_token) = runtime
+            .send(
+                &user(),
+                Some(nz(1)),
+                msg(sibling, sibling, 1, Kind::Input),
+                1,
+            )
+            .unwrap()
+        else {
+            panic!("sibling Message must retain its original deferred admission");
+        };
+        let unresolved = HookCustody {
+            unresolved_agent_hooks: 1,
+            ..HookCustody::default()
+        };
+        let deferred = HookCustody {
+            deferred_messages: 1,
+            ..HookCustody::default()
+        };
+        assert_eq!(
+            runtime.hook_custody(&user(), actor, Some(nz(1))).unwrap(),
+            unresolved
+        );
+        assert_eq!(
+            runtime.hook_custody(&user(), sibling, Some(nz(1))).unwrap(),
+            deferred
+        );
+        assert!(runtime.hook_custody(&other(), actor, Some(nz(1))).is_err());
+        assert!(runtime.hook_custody(&user(), actor, Some(nz(2))).is_err());
+        let mut stale = actor;
+        stale.generation = nz(actor.generation.get() + 1);
+        assert!(runtime.hook_custody(&user(), stale, Some(nz(1))).is_err());
+
+        runtime
+            .resolve_agent_hook(&user(), actor, Some(nz(1)), token, HookFlow::Next(None))
+            .unwrap();
+        assert_eq!(
+            runtime.hook_custody(&user(), actor, Some(nz(1))).unwrap(),
+            HookCustody {
+                resolved_agent_hooks: 1,
+                ..HookCustody::default()
+            }
+        );
+        assert_eq!(
+            runtime.hook_custody(&user(), sibling, Some(nz(1))).unwrap(),
+            deferred
+        );
+        runtime.abandon_agent_hook(token);
+        assert_eq!(
+            runtime.hook_custody(&user(), actor, Some(nz(1))).unwrap(),
+            HookCustody::default()
+        );
+        assert_eq!(
+            runtime.hook_custody(&user(), sibling, Some(nz(1))).unwrap(),
+            deferred
+        );
+        assert!(matches!(
+            runtime
+                .resume(&user(), Some(nz(1)), message_token, None)
+                .unwrap(),
+            Delivery::Consumed
+        ));
+        assert_eq!(
+            runtime.hook_custody(&user(), sibling, Some(nz(1))).unwrap(),
+            HookCustody::default()
+        );
+        assert_eq!(runtime.pending(&user(), sibling, Some(nz(1))).unwrap(), 0);
+        assert!(runtime
+            .has_active_turn(&user(), actor, Some(nz(1)), 1)
+            .unwrap());
+    }
+
     #[test]
     fn child_agent_never_widens_parent_site_generation_or_lifecycle() {
         let mut r = runtime();

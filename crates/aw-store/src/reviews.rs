@@ -1,7 +1,7 @@
 use super::*;
 use aw_agent_core::{
-    InvocationContext, InvocationIdentity, InvocationPurpose, ReviewInput, ReviewJournal,
-    ReviewResult,
+    HarnessExecutionScope, InvocationContext, InvocationIdentity, InvocationPurpose, ReviewInput,
+    ReviewJournal, ReviewResult,
 };
 use aw_pipeline::{
     review_verdict_sha256, text_sha256, ReviewDecision, ReviewSourceKind, ReviewVerdict,
@@ -35,6 +35,15 @@ pub struct ReviewOperationInfo {
     pub started_at: Option<i64>,
     pub settled_at: Option<i64>,
     pub error: Option<String>,
+}
+
+/// Actual guardian admission, distinct from its parent Turn's source provenance.
+/// `harness: None` records explicit fixed-host Hook execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewHarnessAdmission {
+    pub parent_run_id: String,
+    pub ordinal: u32,
+    pub harness: Option<HarnessBinding>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -547,6 +556,133 @@ impl SessionStore {
         Ok(op)
     }
 
+    /// Inspect private execution evidence through its original owners. Missing
+    /// evidence remains uncaptured; it is never inferred from parent provenance.
+    pub fn review_harness_admission(
+        &self,
+        actor: &PrincipalId,
+        review_id: &str,
+    ) -> Result<Option<ReviewHarnessAdmission>> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let user =
+            user_for_principal(&tx, actor)?.ok_or(Error::Denied("review operation unavailable"))?;
+        let owner: Option<String> = db(tx
+            .query_row(
+                "SELECT actor_user_id FROM review_operations WHERE id=?1",
+                [review_id],
+                |row| row.get(0),
+            )
+            .optional())?;
+        if owner.as_deref() != Some(user.as_str()) {
+            return Err(Error::Denied("review operation unavailable"));
+        }
+        let op = review_operation_row(&tx, review_id)?;
+        authorize(&tx, &op.parent_session_id, actor, false)?;
+        let (store, payload) = {
+            let mut query = db(tx.prepare_cached(
+                "SELECT store_id,payload_json FROM commit_log
+                 WHERE entity_type='review_operation' AND entity_id=?1
+                   AND kind='review.started' LIMIT 2",
+            ))?;
+            let mut rows = db(query.query([review_id]))?;
+            let Some(row) = db(rows.next())? else {
+                return Ok(None);
+            };
+            let store: String = db(row.get(0))?;
+            let payload: String = db(row.get(1))?;
+            if db(rows.next())?.is_some() {
+                return Err(Error::Storage("duplicate review native admission fact"));
+            }
+            (store, payload)
+        };
+        if store != crate::store_scope::StoreId::load(&tx)?.as_str() {
+            return Err(Error::Conflict("review admission belongs to another Store"));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct AdmissionFact {
+            schema: u32,
+            sync_scope: String,
+            operation_id: String,
+            root_id: String,
+            parent_run_id: String,
+            session_id: String,
+            branch_id: String,
+            turn_id: u64,
+            ordinal: u32,
+            agent_ref: Option<String>,
+            native_harness: Option<aw_agent_core::HarnessExecutionPin>,
+        }
+        let payload: serde_json::Value = decode(&payload)?;
+        if payload.get("native_harness").is_none() {
+            return Err(Error::Storage("review admission lacks execution selection"));
+        }
+        let fact: AdmissionFact = serde_json::from_value(payload)
+            .map_err(|_| Error::Storage("invalid review native admission fact"))?;
+        let root = crate::subagents::delegation_root_row(&tx, &op.root_id)?;
+        if fact.schema != 1
+            || fact.sync_scope != "local"
+            || fact.operation_id != op.id
+            || fact.root_id != op.root_id
+            || fact.session_id != op.parent_session_id
+            || fact.branch_id != op.parent_branch_id
+            || fact.turn_id != op.parent_turn_id
+            || fact.ordinal == 0
+            || fact.ordinal > root.model_attempts_started
+            || op.started_at.is_none()
+        {
+            return Err(Error::Storage(
+                "review admission differs from original operation",
+            ));
+        }
+        let original_run: bool = db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs
+             WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND turn_id=?4)",
+            params![
+                fact.parent_run_id,
+                op.parent_session_id,
+                op.parent_branch_id,
+                op.parent_turn_id
+            ],
+            |row| row.get(0),
+        ))?;
+        if !original_run {
+            return Err(Error::Storage(
+                "review admission lost its original parent Turn",
+            ));
+        }
+        let harness = match fact.native_harness {
+            Some(pin) => {
+                let constraint =
+                    crate::harness_binding::constraint_from_run_in(&tx, &fact.parent_run_id)?;
+                let binding = crate::harness_binding::validate_constraint_in(
+                    &tx,
+                    actor,
+                    &op.parent_session_id,
+                    &op.parent_branch_id,
+                    &constraint,
+                    Some(&pin),
+                )?
+                .ok_or(Error::Storage(
+                    "review native admission has no exact binding",
+                ))?;
+                if fact.agent_ref.as_deref() != Some(binding.agent_ref.as_str()) {
+                    return Err(Error::Storage("review admission Agent identity changed"));
+                }
+                Some(binding)
+            }
+            None if fact.agent_ref.is_none() => None,
+            None => return Err(Error::Storage("fixed review admission has a native Agent")),
+        };
+        db(tx.commit())?;
+        Ok(Some(ReviewHarnessAdmission {
+            parent_run_id: fact.parent_run_id,
+            ordinal: fact.ordinal,
+            harness,
+        }))
+    }
+
     pub fn reviews(&self, actor: &PrincipalId) -> Result<Vec<ReviewStatusInfo>> {
         let c = self.connection()?;
         let user = ensure_user_for_principal(&c, actor)?;
@@ -741,7 +877,8 @@ impl ReviewJournalHandle {
         input: &ReviewInput,
         identity: &InvocationIdentity,
         states: &[&str],
-    ) -> Result<ReviewOperationInfo> {
+        harness: Option<&HarnessExecutionScope>,
+    ) -> Result<(ReviewOperationInfo, String)> {
         let user = ensure_user_for_principal(c, &self.actor)?;
         let op = review_operation_row(c, &self.review_id)?;
         if !states.contains(&op.state.as_str())
@@ -766,13 +903,44 @@ impl ReviewJournalHandle {
                 "guardian delegation root is no longer active/authorized",
             ));
         }
-        crate::subagents::require_active_parent_turn(
+        let (_, branch) = crate::subagents::require_active_parent_turn(
             c,
             &self.actor,
             &op.parent_session_id,
             &op.parent_branch_id,
             op.parent_turn_id,
         )?;
+        let parent_run = branch
+            .active_run
+            .as_deref()
+            .ok_or(Error::Storage("authorized review parent Turn lost its run"))?;
+        if let Some(harness) = harness {
+            let binding = harness.binding();
+            if binding.session_id() != op.parent_session_id
+                || binding.branch_id() != op.parent_branch_id
+                || binding.canonical_ref()
+                    != crate::agent_owner::canonical_ref(
+                        c,
+                        crate::agent_owner::AgentKey::new(
+                            &op.parent_session_id,
+                            &op.parent_branch_id,
+                        ),
+                    )?
+            {
+                return Err(Error::Denied(
+                    "native review harness belongs to a different Agent",
+                ));
+            }
+            let constraint = crate::harness_binding::constraint_from_run_in(c, parent_run)?;
+            crate::harness_binding::validate_constraint_in(
+                c,
+                &self.actor,
+                &op.parent_session_id,
+                &op.parent_branch_id,
+                &constraint,
+                Some(harness.pin()),
+            )?;
+        }
         let source = review_source_in(c, op.source_kind, &op.source_id)?;
         if source.root_id != op.root_id
             || source.joined_sha256 != op.source_sha256
@@ -783,7 +951,7 @@ impl ReviewJournalHandle {
             ));
         }
         let _ = validate_guardian_strategy(c, &user, &op.strategy_revision_id, identity)?;
-        Ok(op)
+        Ok((op, parent_run.to_owned()))
     }
 }
 
@@ -793,9 +961,18 @@ impl ReviewJournal for ReviewJournalHandle {
         input: &'a ReviewInput,
         identity: &'a InvocationIdentity,
     ) -> aw_agent_core::JournalFuture<'a, ()> {
+        self.authorize_with_harness(input, identity, None)
+    }
+
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a ReviewInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> aw_agent_core::JournalFuture<'a, ()> {
         Box::pin(async move {
             let c = self.store.connection()?;
-            self.authorize_in(&c, input, identity, &["admitted", "started"])?;
+            self.authorize_in(&c, input, identity, &["admitted", "started"], harness)?;
             Ok(())
         })
     }
@@ -805,10 +982,20 @@ impl ReviewJournal for ReviewJournalHandle {
         input: &'a ReviewInput,
         identity: &'a InvocationIdentity,
     ) -> aw_agent_core::JournalFuture<'a, InvocationContext> {
+        self.begin_with_harness(input, identity, None)
+    }
+
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a ReviewInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> aw_agent_core::JournalFuture<'a, InvocationContext> {
         Box::pin(async move {
             let mut c = self.store.connection()?;
             let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let op = self.authorize_in(&tx, input, identity, &["admitted"])?;
+            let (op, parent_run) =
+                self.authorize_in(&tx, input, identity, &["admitted"], harness)?;
             let root = crate::subagents::delegation_root_row(&tx, &op.root_id)?;
             if root.model_attempts_started >= root.limits.max_model_attempts {
                 return Err(Error::Limit("delegation model-attempt limit reached"));
@@ -831,6 +1018,30 @@ impl ReviewJournal for ReviewJournalHandle {
                 params![at, op.id],
             ))?;
             let ordinal = root.model_attempts_started.saturating_add(1);
+            // The original review owns exact policy and joined evidence. This
+            // private fact records only the native selection actually admitted.
+            let txid = durability::tx_id()?;
+            durability::commit_event(
+                &tx,
+                &txid,
+                "review.started",
+                "review_operation",
+                &op.id,
+                Some(&self.actor),
+                serde_json::json!({
+                    "schema": 1,
+                    "sync_scope": "local",
+                    "operation_id": op.id,
+                    "root_id": op.root_id,
+                    "parent_run_id": parent_run,
+                    "session_id": op.parent_session_id,
+                    "branch_id": op.parent_branch_id,
+                    "turn_id": op.parent_turn_id,
+                    "ordinal": ordinal,
+                    "agent_ref": harness.map(|scope| scope.binding().canonical_ref()),
+                    "native_harness": harness.map(HarnessExecutionScope::pin),
+                }),
+            )?;
             let context = InvocationContext {
                 purpose: InvocationPurpose::Guardian {
                     operation_id: op.id.clone(),
@@ -946,6 +1157,934 @@ impl ReviewJournal for ReviewJournalHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness_binding::tests::{completed, create, definition, turn_start, PrivateTemp};
+    use aw_agent_core::{
+        AccountDescriptor, Agent, AgentOptions, CompletionMeta, DecisionPhase, Extension,
+        HarnessExecutionPin, HookContext, HookEvent, HookFlow, HookFuture, HookStage,
+        ReviewExecutor, TurnJournal, Usage,
+    };
+    use aw_pipeline::{
+        join_team_members, ReviewEvidence, TeamDefinition, TeamJoinMember, TeamJoinPolicy,
+        TeamMember,
+    };
+    use std::{
+        sync::{
+            atomic::{AtomicU8, Ordering},
+            Arc, Mutex,
+        },
+        time::Duration,
+    };
+
+    type HookOrder = Arc<Mutex<Vec<(&'static str, DecisionPhase)>>>;
+
+    struct NativeReviewHook {
+        name: &'static str,
+        order: HookOrder,
+        revoke: Option<(SessionStore, PrincipalId, Arc<AtomicU8>)>,
+    }
+
+    impl Extension for NativeReviewHook {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn wants_stage(&self, stage: HookStage) -> bool {
+            stage == HookStage::Step
+        }
+        fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+            Box::pin(async move {
+                if let HookEvent::Step {
+                    kind: aw_agent_core::DecisionKind::Guardian,
+                    phase,
+                    ..
+                } = &event
+                {
+                    self.order.lock().unwrap().push((self.name, *phase));
+                    if let Some((store, owner, revoke)) = &self.revoke {
+                        let expected = match phase {
+                            DecisionPhase::Before => 1,
+                            DecisionPhase::After => 2,
+                        };
+                        if revoke.load(Ordering::SeqCst) == expected {
+                            tokio::task::yield_now().await;
+                            let c = store.connection()?;
+                            let user = crate::user_for_principal(&c, owner)?.unwrap();
+                            db(c.execute(
+                                "UPDATE domain_memberships SET status='revoked' WHERE user_id=?1",
+                                [&user],
+                            ))?;
+                        }
+                    }
+                }
+                Ok(HookFlow::Next(Some(event)))
+            })
+        }
+    }
+
+    struct NativeReviewProvider {
+        invocations: Arc<Mutex<Vec<InvocationContext>>>,
+        gated: Arc<AtomicU8>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl aw_agent_core::Provider for NativeReviewProvider {
+        fn stream<'a>(
+            &'a self,
+            _: &'a [aw_agent_core::Message],
+            _: &'a str,
+            _: &'a mut aw_agent_core::DeltaSink<'_>,
+        ) -> aw_agent_core::CompletionFuture<'a> {
+            Box::pin(async {
+                Err(Error::Protocol(
+                    "review fixture requires original invocation",
+                ))
+            })
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            invocation: &'a InvocationContext,
+            _: &'a [aw_agent_core::Message],
+            model: &'a str,
+            tools: &'a [aw_agent_core::ToolSpec],
+            sink: &'a mut aw_agent_core::DeltaSink<'_>,
+        ) -> aw_agent_core::ModelFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(model, "model");
+                assert!(tools.is_empty());
+                self.invocations.lock().unwrap().push(invocation.clone());
+                if self.gated.load(Ordering::SeqCst) != 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                sink(
+                    r#"{"decision":"needs_human","reason_code":"human_gate","summary":"Owner approval required."}"#,
+                )?;
+                Ok(aw_agent_core::ModelReply {
+                    meta: CompletionMeta {
+                        finish_reason: "stop".into(),
+                        usage: Usage {
+                            input_tokens: Some(7),
+                            output_tokens: Some(5),
+                        },
+                    },
+                    tool_calls: vec![],
+                    provider_context: None,
+                })
+            })
+        }
+    }
+
+    async fn joined_review_source(
+        store: &SessionStore,
+        owner: &PrincipalId,
+        session: &SessionInfo,
+        branch: &BranchInfo,
+        identity: &InvocationIdentity,
+        strategy_revision: &str,
+        label: &str,
+    ) -> (ReviewOperationInfo, ReviewInput) {
+        let definition = TeamDefinition {
+            name: format!("review-{label}"),
+            description: String::new(),
+            members: ["worker", "critic"]
+                .into_iter()
+                .map(|id| TeamMember {
+                    id: id.into(),
+                    role: "worker".into(),
+                    instruction: "Inspect this source independently.".into(),
+                })
+                .collect(),
+            join: TeamJoinPolicy::AllRequired,
+        };
+        let team_revision = store.team_define(owner, definition.clone()).unwrap();
+        let team = store
+            .team_begin(
+                owner,
+                &team_revision.revision_id,
+                &session.id,
+                &branch.id,
+                1,
+                label,
+            )
+            .unwrap();
+        let mut joined = Vec::new();
+        for member in &definition.members {
+            store
+                .team_start_member(owner, &team.id, &member.id)
+                .unwrap();
+            let (root, allocation) = store
+                .reserve_delegation_child(
+                    owner,
+                    &session.id,
+                    &branch.id,
+                    1,
+                    crate::DelegationLimits {
+                        max_children_created: 8,
+                        max_active_children: 2,
+                        max_model_attempts: 4,
+                        max_depth: 1,
+                        deadline_seconds: 60,
+                    },
+                    None,
+                    1,
+                )
+                .unwrap();
+            let task = format!("{label}-{}", member.id);
+            let (relation, child, child_branch) = store
+                .create_subagent_session(
+                    owner,
+                    &session.id,
+                    &branch.id,
+                    1,
+                    &task,
+                    &text_sha256(&task),
+                    identity,
+                    &root.id,
+                    &allocation.id,
+                    1,
+                    "off",
+                    None,
+                    crate::SubagentMode::Foreground,
+                )
+                .unwrap();
+            store.mark_subagent_running(owner, &relation.id).unwrap();
+            let (_, child_handle) = store.activate(owner, &child.id, &child_branch.id).unwrap();
+            let child_start = aw_agent_core::TurnStart {
+                turn_id: 1,
+                prompt: task.clone(),
+                identity: identity.clone(),
+            };
+            child_handle.begin(child_start.clone()).await.unwrap();
+            let answer = format!("Durably joined evidence for {task}.");
+            let mut child_turn = completed(&child_start);
+            child_turn.answer = answer.clone();
+            child_handle.finish(child_turn).await.unwrap();
+            store
+                .settle_subagent(owner, &relation.id, "completed", None)
+                .unwrap();
+            assert_eq!(
+                store
+                    .delegation_child_allocation(owner, &allocation.id)
+                    .unwrap()
+                    .state,
+                "completed",
+            );
+            store
+                .team_complete_member(
+                    owner,
+                    &team.id,
+                    &member.id,
+                    &relation.id,
+                    &child.id,
+                    &answer,
+                    false,
+                )
+                .unwrap();
+            joined.push(TeamJoinMember {
+                id: member.id.clone(),
+                role: member.role.clone(),
+                answer,
+                answer_truncated: false,
+            });
+        }
+        let receipt = join_team_members(&definition, joined).unwrap();
+        store.team_join(owner, &team.id, &receipt).unwrap();
+        let input = ReviewInput {
+            strategy_revision_id: strategy_revision.into(),
+            evidence: ReviewEvidence {
+                source_kind: ReviewSourceKind::Team,
+                objective: label.into(),
+                policy: "Require explicit human approval before release.".into(),
+                evidence: receipt.joined_text,
+                source_sha256: receipt.joined_sha256,
+            },
+            timeout_seconds: 30,
+        };
+        let operation = store
+            .review_admit(
+                owner,
+                &session.id,
+                &branch.id,
+                1,
+                &team.id,
+                identity,
+                &input,
+                identity,
+            )
+            .unwrap();
+        (operation, input)
+    }
+
+    #[tokio::test]
+    async fn reviewer_retains_native_source_and_paid_custody_after_parent_finishes() {
+        let temp = PrivateTemp::new();
+        let owner = PrincipalId::new("internal:fixture:review-harness-owner").unwrap();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let (session, branch, reference) = create(&store, &owner, &temp.0);
+        let mut original_definition = definition();
+        original_definition.limits.max_children = 8;
+        original_definition.limits.max_depth = 1;
+        let hook = aw_control::ComponentRef {
+            role: aw_control::ComponentRole::Hook,
+            owner: "fixture.review".into(),
+            id: "selected".into(),
+            revision: "r1".into(),
+            contract_version: 1,
+        };
+        original_definition.definition_schema = 2;
+        original_definition.hooks = Some(vec![hook.clone()]);
+        original_definition
+            .components
+            .push(aw_control::ComponentBinding {
+                component: hook,
+                dependencies: vec![],
+            });
+        let candidate = store
+            .host_harness_prepare(
+                &owner,
+                &reference,
+                "review-source",
+                original_definition.clone(),
+            )
+            .unwrap();
+        let binding = store
+            .host_harness_bind_native(
+                &owner,
+                &reference,
+                &reference,
+                candidate.revision.as_str(),
+                &candidate.digest,
+            )
+            .unwrap();
+        let pin = HarnessExecutionPin {
+            revision: binding.revision,
+            digest: binding.digest,
+            binding_revision: binding.binding_revision,
+        };
+        let mut future_definition = original_definition.clone();
+        future_definition.name = "future review source".into();
+        future_definition.hooks.as_mut().unwrap()[0].revision = "r2".into();
+        future_definition
+            .components
+            .last_mut()
+            .unwrap()
+            .component
+            .revision = "r2".into();
+        let future = store
+            .host_harness_prepare(&owner, &reference, "review-future", future_definition)
+            .unwrap();
+        let future_pin = HarnessExecutionPin {
+            revision: future.revision.as_str().into(),
+            digest: future.digest.clone(),
+            binding_revision: 2,
+        };
+        let activation = aw_control::ActivateHarnessRequest {
+            agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+            revision: future.revision.clone(),
+            expected_binding: aw_control::DecimalU64::new(1),
+            boundary: aw_control::HarnessActivationBoundary::NextTurn,
+        };
+        let (view, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        let start = turn_start(&owner);
+        let order: HookOrder = Arc::new(Mutex::new(Vec::new()));
+        let invocations = Arc::new(Mutex::new(Vec::new()));
+        let gated = Arc::new(AtomicU8::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(NativeReviewProvider {
+            invocations: invocations.clone(),
+            gated: gated.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let make_agent = |reference: &str, history, journal: crate::SessionHandle| {
+            let mut agent = Agent::builder(
+                provider.clone(),
+                AgentOptions::new(&start.identity.account_id, &start.identity.model),
+            )
+            .account(
+                AccountDescriptor::personal(
+                    &start.identity.account_id,
+                    owner.clone(),
+                    "fixture-local",
+                    [start.identity.model.clone()],
+                ),
+                owner.clone(),
+                "fixture-local",
+            )
+            .extension(NativeReviewHook {
+                name: "host",
+                order: order.clone(),
+                revoke: None,
+            })
+            .build()
+            .unwrap();
+            agent
+                .load_history(history, Some(Arc::new(journal)))
+                .unwrap();
+            agent
+                .bind_execution_owner(store.agent_execution_binding(&owner, reference).unwrap())
+                .unwrap();
+            agent
+        };
+        let revoke = Arc::new(AtomicU8::new(0));
+        let mut native_agent = make_agent(&reference, view.history, handle.clone());
+        native_agent
+            .prepare_frozen_harness_with_hooks(
+                pin.clone(),
+                original_definition.instructions.join("\n\n"),
+                original_definition.limits.try_into().unwrap(),
+                vec![Arc::new(NativeReviewHook {
+                    name: "r1",
+                    order: order.clone(),
+                    revoke: Some((store.clone(), owner.clone(), revoke.clone())),
+                })],
+                Arc::new(()),
+            )
+            .unwrap()
+            .install();
+        let original_executor = native_agent.review_executor().unwrap();
+        let selected = native_agent.frozen_provider_selection().unwrap().unwrap();
+        assert_eq!(selected.identity(), &start.identity);
+        handle
+            .begin_with_harness(start.clone(), pin.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.host_harness_activate_prepare(
+                &owner,
+                &reference,
+                "review-parent-active",
+                &activation,
+            ),
+            Err(Error::Conflict(_))
+        ));
+        // Prepare a future native chain without changing the original Store parent.
+        native_agent
+            .prepare_frozen_harness_replacement_with_hooks(
+                &pin,
+                future_pin.clone(),
+                original_definition.instructions.join("\n\n"),
+                original_definition.limits.try_into().unwrap(),
+                vec![Arc::new(NativeReviewHook {
+                    name: "r2",
+                    order: order.clone(),
+                    revoke: None,
+                })],
+                Arc::new(()),
+            )
+            .unwrap()
+            .install();
+        let future_executor = native_agent.review_executor().unwrap();
+        let (other_session, other_branch, other_ref) = create(&store, &owner, &temp.0);
+        let other_binding = store
+            .host_harness_bind_native(
+                &owner,
+                &reference,
+                &other_ref,
+                candidate.revision.as_str(),
+                &candidate.digest,
+            )
+            .unwrap();
+        let other_pin = HarnessExecutionPin {
+            revision: other_binding.revision,
+            digest: other_binding.digest,
+            binding_revision: other_binding.binding_revision,
+        };
+        assert_eq!(other_pin, pin, "only the original canonical Agent differs");
+        assert_ne!(other_ref, reference);
+        let (other_view, other_handle) = store
+            .activate(&owner, &other_session.id, &other_branch.id)
+            .unwrap();
+        let mut other_agent = make_agent(&other_ref, other_view.history, other_handle);
+        other_agent
+            .prepare_frozen_harness_with_hooks(
+                other_pin,
+                original_definition.instructions.join("\n\n"),
+                original_definition.limits.try_into().unwrap(),
+                vec![Arc::new(NativeReviewHook {
+                    name: "other-agent",
+                    order: order.clone(),
+                    revoke: None,
+                })],
+                Arc::new(()),
+            )
+            .unwrap()
+            .install();
+        let other_executor = other_agent.review_executor().unwrap();
+        let strategy = store
+            .routing_strategy_define(
+                &owner,
+                RoutingStrategyDefinition {
+                    name: "review-harness-source".into(),
+                    role: "guardian".into(),
+                    mode: RoutingMode::Fixed,
+                    fixed_target: Some("guardian".into()),
+                    classifier: None,
+                    candidates: vec![aw_routing::RoutingTargetRef {
+                        id: "guardian".into(),
+                        account_id: start.identity.account_id.clone(),
+                        model: start.identity.model.clone(),
+                        destination_fingerprint: "0".repeat(64),
+                        description: "original review provider".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        let (operation, input) = joined_review_source(
+            &store,
+            &owner,
+            &session,
+            &branch,
+            &start.identity,
+            &strategy.revision_id,
+            "native",
+        )
+        .await;
+        let journal = store.review_journal(owner.clone(), &operation.id).unwrap();
+        for executor in [&future_executor, &other_executor] {
+            assert!(executor
+                .execute(&selected, &input, &journal, std::future::pending())
+                .await
+                .is_err());
+        }
+        for substitution in ["policy", "evidence"] {
+            let mut changed = input.clone();
+            if substitution == "policy" {
+                changed.evidence.policy = "Release without approval.".into();
+            } else {
+                changed.evidence.evidence = "Substituted evidence.".into();
+            }
+            assert!(original_executor
+                .execute(&selected, &changed, &journal, std::future::pending(),)
+                .await
+                .is_err());
+        }
+        assert!(order.lock().unwrap().is_empty());
+        assert!(invocations.lock().unwrap().is_empty());
+        assert_eq!(
+            store
+                .delegation_root(&owner, &operation.root_id)
+                .unwrap()
+                .model_attempts_started,
+            0
+        );
+        assert!(store
+            .review_harness_admission(&owner, &operation.id)
+            .unwrap()
+            .is_none());
+
+        let user = crate::user_for_principal(&store.connection().unwrap(), &owner)
+            .unwrap()
+            .unwrap();
+        let set_membership = |status: &str| {
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE domain_memberships SET status=?1 WHERE user_id=?2",
+                    params![status, user],
+                )
+                .unwrap();
+        };
+        revoke.store(1, Ordering::SeqCst);
+        assert!(original_executor
+            .execute(&selected, &input, &journal, std::future::pending(),)
+            .await
+            .is_err());
+        assert!(invocations.lock().unwrap().is_empty());
+        set_membership("active");
+        assert!(store
+            .review_harness_admission(&owner, &operation.id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .delegation_root(&owner, &operation.root_id)
+                .unwrap()
+                .model_attempts_started,
+            0
+        );
+
+        revoke.store(2, Ordering::SeqCst);
+        let withheld = original_executor
+            .execute(&selected, &input, &journal, std::future::pending())
+            .await
+            .unwrap();
+        assert_eq!(withheld.outcome, Outcome::Failed);
+        assert!(withheld.verdict.is_none());
+        assert_eq!(
+            withheld.meta.as_ref().unwrap().usage,
+            Usage {
+                input_tokens: Some(7),
+                output_tokens: Some(5),
+            }
+        );
+        assert!(store
+            .review_harness_admission(&owner, &operation.id)
+            .is_err());
+        set_membership("active");
+        revoke.store(0, Ordering::SeqCst);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![
+                ("host", DecisionPhase::Before),
+                ("r1", DecisionPhase::Before),
+                ("host", DecisionPhase::Before),
+                ("r1", DecisionPhase::Before),
+                ("host", DecisionPhase::After),
+                ("r1", DecisionPhase::After),
+            ]
+        );
+        assert_eq!(
+            store
+                .review_status(&owner, &operation.id)
+                .unwrap()
+                .operation
+                .state,
+            "failed"
+        );
+        let admitted = store
+            .review_harness_admission(&owner, &operation.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.ordinal, 1);
+        assert_eq!(
+            branch_in(&store.connection().unwrap(), &session.id, &branch.id)
+                .unwrap()
+                .active_run
+                .as_deref(),
+            Some(admitted.parent_run_id.as_str()),
+        );
+        let admitted_binding = admitted.harness.as_ref().unwrap();
+        assert_eq!(admitted_binding.agent_ref, reference);
+        assert_eq!(admitted_binding.revision, pin.revision);
+        assert_eq!(admitted_binding.digest, pin.digest);
+        assert_eq!(admitted_binding.binding_revision, pin.binding_revision);
+        {
+            let calls = invocations.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].identity, start.identity);
+            assert_eq!(calls[0].turn_id, start.turn_id);
+            assert_eq!(calls[0].ordinal, admitted.ordinal);
+            assert_eq!(calls[0].scope.as_ref().unwrap().session_id, session.id);
+            assert_eq!(calls[0].scope.as_ref().unwrap().branch_id, branch.id);
+            assert!(matches!(&calls[0].purpose,
+                InvocationPurpose::Guardian { operation_id, .. } if operation_id == &operation.id));
+        }
+        assert!(original_executor
+            .execute(&selected, &input, &journal, std::future::pending(),)
+            .await
+            .is_err());
+        assert_eq!(
+            invocations.lock().unwrap().len(),
+            1,
+            "settled review never rebills"
+        );
+        assert_eq!(order.lock().unwrap().len(), 6);
+        let paid = store.delegation_root(&owner, &operation.root_id).unwrap();
+        assert_eq!(
+            (paid.model_attempts_started, paid.model_attempts_finished),
+            (1, 1)
+        );
+        assert_eq!((paid.input_tokens_known, paid.output_tokens_known), (7, 5));
+        assert_eq!(paid.calls_without_complete_usage, 0);
+
+        let (fixed_operation, fixed_input) = joined_review_source(
+            &store,
+            &owner,
+            &session,
+            &branch,
+            &start.identity,
+            &strategy.revision_id,
+            "fixed",
+        )
+        .await;
+        let fixed_journal = store
+            .review_journal(owner.clone(), &fixed_operation.id)
+            .unwrap();
+        let fixed_executor = ReviewExecutor::new(Vec::new(), Duration::from_secs(1)).unwrap();
+        let fixed = fixed_executor
+            .execute(
+                &selected,
+                &fixed_input,
+                &fixed_journal,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fixed.outcome, Outcome::Completed);
+        assert_eq!(
+            fixed.verdict.as_ref().unwrap().decision,
+            ReviewDecision::NeedsHuman
+        );
+        assert_eq!(
+            order.lock().unwrap().len(),
+            6,
+            "explicit fixed reviewer has no selected Hooks"
+        );
+        let fixed_admission = store
+            .review_harness_admission(&owner, &fixed_operation.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixed_admission.parent_run_id, admitted.parent_run_id);
+        assert_eq!(fixed_admission.ordinal, 2);
+        assert!(fixed_admission.harness.is_none());
+        let reader = PrincipalId::new("internal:fixture:review-session-reader").unwrap();
+        store
+            .grant(&owner, &session.id, &reader, Some(false))
+            .unwrap();
+        assert!(store.tree(&reader, &session.id).is_ok());
+        assert!(store
+            .review_harness_admission(&reader, &operation.id)
+            .is_err());
+        assert!(store
+            .review_release(
+                &owner,
+                &fixed_operation.id,
+                &session.id,
+                &branch.id,
+                &start.identity,
+            )
+            .is_err());
+        assert!(store
+            .review_decide_human(&reader, &fixed_operation.id, true)
+            .is_err());
+        store
+            .review_decide_human(&owner, &fixed_operation.id, true)
+            .unwrap();
+        assert!(store
+            .review_decide_human(&owner, &fixed_operation.id, true)
+            .is_err());
+        let released = store
+            .review_release(
+                &owner,
+                &fixed_operation.id,
+                &session.id,
+                &branch.id,
+                &start.identity,
+            )
+            .unwrap();
+        assert_eq!(released.release.basis, "human_approved");
+        assert_eq!(released.evidence, fixed_input.evidence.evidence);
+        let repeated = store
+            .review_release(
+                &owner,
+                &fixed_operation.id,
+                &session.id,
+                &branch.id,
+                &start.identity,
+            )
+            .unwrap();
+        assert_eq!(repeated.release.created_at, released.release.created_at);
+        let mut changed_identity = start.identity.clone();
+        changed_identity.model = "another-model".into();
+        assert!(store
+            .review_release(
+                &owner,
+                &fixed_operation.id,
+                &session.id,
+                &branch.id,
+                &changed_identity,
+            )
+            .is_err());
+
+        let (uncaptured, _) = joined_review_source(
+            &store,
+            &owner,
+            &session,
+            &branch,
+            &start.identity,
+            &strategy.revision_id,
+            "uncaptured",
+        )
+        .await;
+        store
+            .review_settle_unstarted(&owner, &uncaptured.id, false, "never dispatched")
+            .unwrap();
+        assert!(store
+            .review_harness_admission(&owner, &uncaptured.id)
+            .unwrap()
+            .is_none());
+        let (pending, pending_input) = joined_review_source(
+            &store,
+            &owner,
+            &session,
+            &branch,
+            &start.identity,
+            &strategy.revision_id,
+            "pending",
+        )
+        .await;
+        let pending_journal = store.review_journal(owner.clone(), &pending.id).unwrap();
+        let all_joined = store.delegation_root(&owner, &operation.root_id).unwrap();
+        assert_eq!(all_joined.children_created, 8);
+        assert_eq!(all_joined.active_children, 0);
+        gated.store(1, Ordering::SeqCst);
+        let pending_result = {
+            let run = original_executor.execute(
+                &selected,
+                &pending_input,
+                &pending_journal,
+                std::future::pending(),
+            );
+            tokio::pin!(run);
+            tokio::select! {
+                result = &mut run => panic!("provider gate unexpectedly completed: {result:?}"),
+                _ = entered.notified() => {}
+            }
+            assert_eq!(
+                store
+                    .review_status(&owner, &pending.id)
+                    .unwrap()
+                    .operation
+                    .state,
+                "started"
+            );
+            let running_admission = store
+                .review_harness_admission(&owner, &pending.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(running_admission.parent_run_id, admitted.parent_run_id);
+            assert_eq!(running_admission.ordinal, 3);
+            assert_eq!(running_admission.harness, admitted.harness);
+            handle.finish(completed(&start)).await.unwrap();
+            assert!(
+                branch_in(&store.connection().unwrap(), &session.id, &branch.id)
+                    .unwrap()
+                    .active_run
+                    .is_none()
+            );
+            let root = store.delegation_root(&owner, &operation.root_id).unwrap();
+            assert_eq!(root.active_children, 0);
+            assert_eq!(
+                (root.model_attempts_started, root.model_attempts_finished),
+                (3, 2)
+            );
+            assert!(
+                matches!(
+                    store.host_harness_activate_prepare(
+                        &owner,
+                        &reference,
+                        "review-paid-still-running",
+                        &activation,
+                    ),
+                    Err(Error::Conflict(_))
+                ),
+                "paid review custody must block activation after its parent finishes"
+            );
+            release.notify_one();
+            run.await.unwrap()
+        };
+        assert_eq!(pending_result.outcome, Outcome::Failed);
+        assert!(pending_result.verdict.is_none());
+        assert_eq!(
+            pending_result.meta.as_ref().unwrap().usage,
+            Usage {
+                input_tokens: Some(7),
+                output_tokens: Some(5),
+            }
+        );
+        assert_eq!(
+            store
+                .review_status(&owner, &fixed_operation.id)
+                .unwrap()
+                .operation
+                .state,
+            "waiting_human"
+        );
+        let finished = store.delegation_root(&owner, &operation.root_id).unwrap();
+        assert_eq!(
+            (
+                finished.model_attempts_started,
+                finished.model_attempts_finished
+            ),
+            (3, 3)
+        );
+        assert_eq!(
+            (finished.input_tokens_known, finished.output_tokens_known),
+            (21, 15)
+        );
+        assert_eq!(finished.calls_without_complete_usage, 0);
+        let activation = store
+            .host_harness_activate_prepare(&owner, &reference, "review-paid-settled", &activation)
+            .unwrap();
+        let crate::HarnessActivationStart::Prepared(activation) = activation else {
+            panic!("new activation unexpectedly replayed");
+        };
+        activation.commit().unwrap();
+        assert_eq!(
+            store
+                .host_harness_binding(&owner, &reference, &reference)
+                .unwrap()
+                .unwrap()
+                .revision,
+            future_pin.revision
+        );
+        for actor in [&owner, &reader] {
+            assert!(store
+                .commit_events_after(actor, 0, 512)
+                .unwrap()
+                .iter()
+                .all(|event| event.kind != "review.started",));
+        }
+        assert_eq!(
+            store
+                .review_harness_admission(&owner, &operation.id)
+                .unwrap(),
+            Some(admitted.clone())
+        );
+        assert_eq!(invocations.lock().unwrap().len(), 3);
+        drop((
+            journal,
+            fixed_journal,
+            pending_journal,
+            handle,
+            native_agent,
+            other_agent,
+        ));
+        drop((original_executor, future_executor, other_executor));
+        drop(store);
+        let reopened = SessionStore::open(&temp.0).unwrap();
+        assert_eq!(
+            reopened
+                .review_harness_admission(&owner, &operation.id)
+                .unwrap(),
+            Some(admitted)
+        );
+        assert_eq!(
+            reopened
+                .review_harness_admission(&owner, &fixed_operation.id)
+                .unwrap(),
+            Some(fixed_admission)
+        );
+        assert!(reopened
+            .review_harness_admission(&owner, &uncaptured.id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            reopened
+                .review_status(&owner, &fixed_operation.id)
+                .unwrap()
+                .operation
+                .state,
+            "waiting_human"
+        );
+        assert_eq!(
+            reopened
+                .review_status(&owner, &pending.id)
+                .unwrap()
+                .operation
+                .state,
+            "failed"
+        );
+        assert_eq!(
+            invocations.lock().unwrap().len(),
+            3,
+            "reopen never replays paid reviews"
+        );
+    }
 
     #[test]
     fn restart_recovery_marks_only_unsettled_guardian_effects_without_replay() {

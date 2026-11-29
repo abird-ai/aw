@@ -140,6 +140,7 @@ fn require_activation_quiescence_in(
     session: &str,
     branch: &str,
 ) -> Result<()> {
+    crate::auxiliary::require_quiescence_in(connection, session, branch)?;
     // Original outstanding work owns its own selection. Historical budgets and
     // retained settled worktrees do not imply a running native implementation.
     let outstanding: bool = db(connection.query_row(
@@ -164,6 +165,13 @@ fn require_activation_quiescence_in(
          OR EXISTS(SELECT 1 FROM planner_operations
            WHERE parent_session_id=?1 AND parent_branch_id=?2
              AND state IN ('admitted','started','planned','running','unknown'))
+         OR EXISTS(SELECT 1 FROM review_operations
+           WHERE parent_session_id=?1 AND parent_branch_id=?2
+             AND state IN ('admitted','started','unknown'))
+         OR EXISTS(SELECT 1 FROM context_plans p
+           JOIN context_operations o ON o.plan_id=p.id
+           WHERE p.target_session=?1 AND json_extract(p.body,'$.target.branch_id')=?2
+             AND o.state='started')
          OR EXISTS(SELECT 1 FROM planner_task_runs WHERE child_session_id=?1 AND state='running')
          OR EXISTS(SELECT 1 FROM delegation_child_allocations a JOIN delegation_roots r ON r.id=a.root_id
            WHERE ((a.parent_session_id=?1 AND a.parent_branch_id=?2) OR a.child_session_id=?1
@@ -510,6 +518,7 @@ fn require_workflow_quiescence_in(
     session: &str,
     branch: &str,
 ) -> Result<()> {
+    crate::auxiliary::require_quiescence_in(connection, session, branch)?;
     // These original owner tables exist independently of compiled adapters.
     // Pending work without an exact target does not own every Agent.
     let outstanding: bool = db(connection.query_row(
@@ -530,6 +539,13 @@ fn require_workflow_quiescence_in(
          OR EXISTS(SELECT 1 FROM planner_operations
            WHERE parent_session_id=?1 AND parent_branch_id=?2
              AND state IN ('admitted','started','planned','running','unknown'))
+         OR EXISTS(SELECT 1 FROM review_operations
+           WHERE parent_session_id=?1 AND parent_branch_id=?2
+             AND state IN ('admitted','started','unknown'))
+         OR EXISTS(SELECT 1 FROM context_plans p
+           JOIN context_operations o ON o.plan_id=p.id
+           WHERE p.target_session=?1 AND json_extract(p.body,'$.target.branch_id')=?2
+             AND o.state='started')
          OR EXISTS(SELECT 1 FROM planner_task_runs
            WHERE child_session_id=?1 AND state='running')
          OR EXISTS(SELECT 1 FROM delegation_roots

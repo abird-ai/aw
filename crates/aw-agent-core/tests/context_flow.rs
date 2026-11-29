@@ -140,6 +140,80 @@ impl SummaryJournal for Journal {
         })
     }
 }
+// Native summary preparation requires its original Turn journal. These calls
+// must remain unreachable: summary admission belongs to SummaryJournal.
+impl TurnJournal for Journal {
+    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
+        Box::pin(async { panic!("summary must not begin a Turn") })
+    }
+    fn append<'a>(&'a self, _: u64, _: JournalEntry) -> JournalFuture<'a, ()> {
+        Box::pin(async { panic!("summary must not append Turn history") })
+    }
+    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+        Box::pin(async { panic!("summary must not finish a Turn") })
+    }
+    fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {
+        Box::pin(async { panic!("summary must not acknowledge a Turn") })
+    }
+}
+
+struct ManagedJournal<'a> {
+    inner: &'a Journal,
+    cancel_in_begin: Option<&'a CancellationToken>,
+    begin_returned: AtomicBool,
+}
+impl SummaryJournal for ManagedJournal<'_> {
+    fn authorize<'a>(
+        &'a self,
+        input: &'a SummaryInput,
+        identity: &'a InvocationIdentity,
+    ) -> JournalFuture<'a, ()> {
+        SummaryJournal::authorize(self.inner, input, identity)
+    }
+    fn begin<'a>(
+        &'a self,
+        input: &'a SummaryInput,
+        identity: &'a InvocationIdentity,
+    ) -> JournalFuture<'a, InvocationContext> {
+        SummaryJournal::begin(self.inner, input, identity)
+    }
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a SummaryInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, ()> {
+        let scope = harness.expect("native summary must retain its scope");
+        assert_eq!(scope.binding().session_id(), "s_target");
+        assert_eq!(scope.binding().branch_id(), "b_target");
+        assert_eq!(scope.pin().revision, "hrev_fixture");
+        self.authorize(input, identity)
+    }
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a SummaryInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, InvocationContext> {
+        Box::pin(async move {
+            self.authorize_with_harness(input, identity, harness)
+                .await?;
+            let invocation = SummaryJournal::begin(self.inner, input, identity).await?;
+            if let Some(cancel) = self.cancel_in_begin {
+                cancel.cancel();
+                // Cancellation becomes ready after intent exists but before
+                // begin returns. The executor must not drop this future.
+                tokio::task::yield_now().await;
+            }
+            self.begin_returned.store(true, Ordering::SeqCst);
+            Ok(invocation)
+        })
+    }
+    fn finish<'a>(&'a self, result: &'a SummaryResult) -> JournalFuture<'a, ()> {
+        SummaryJournal::finish(self.inner, result)
+    }
+}
+
 fn setup(
     empty: bool,
     incomplete: bool,
@@ -377,6 +451,93 @@ async fn ordinary_prompt_gate_applies_to_default_summary_hook() {
         .is_err());
     assert_eq!(c.load(Ordering::SeqCst), 0);
 }
+#[tokio::test]
+async fn native_summary_settles_pre_provider_intent_and_never_cancels_begin() {
+    for cancel_during_begin in [false, true] {
+        let (mut agent, calls, _, journal) = setup(false, false, false, false);
+        let journal = Arc::new(journal);
+        agent
+            .load_history(HistoryState::default(), Some(journal.clone()))
+            .unwrap();
+        agent
+            .bind_execution_owner(
+                AgentExecutionBinding::from_trusted_host(
+                    "/d:test/p:project/a:target",
+                    "s_target",
+                    "b_target",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        agent
+            .prepare_frozen_harness_with_hooks(
+                HarnessExecutionPin {
+                    revision: "hrev_fixture".into(),
+                    digest: "a".repeat(64),
+                    binding_revision: 1,
+                },
+                String::new(),
+                aw_agent_kernel::envelope::Budget {
+                    max_model_rounds: 1,
+                    max_tool_calls: 0,
+                    max_children: 0,
+                    max_depth: 0,
+                    max_output_bytes: 4096,
+                },
+                vec![Arc::new(DenyBefore)],
+                Arc::new(()),
+            )
+            .unwrap()
+            .install();
+        let executor = agent.summary_executor().unwrap();
+        let selected = selection(&agent);
+        let input = input();
+        assert!(matches!(
+            executor
+                .execute(&selected, &input, journal.as_ref(), pending())
+                .await,
+            Err(Error::Denied(_))
+        ));
+        assert!(!journal.began.load(Ordering::SeqCst));
+        assert!(journal.finished.lock().unwrap().is_empty());
+
+        let cancel = CancellationToken::new();
+        let managed = ManagedJournal {
+            inner: journal.as_ref(),
+            cancel_in_begin: cancel_during_begin.then_some(&cancel),
+            begin_returned: AtomicBool::new(false),
+        };
+        let result = executor
+            .execute(&selected, &input, &managed, cancel.cancelled())
+            .await;
+        if cancel_during_begin {
+            assert!(matches!(result, Err(Error::Cancelled)));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Denied("summary admission gate"))
+            ));
+        }
+        assert!(journal.began.load(Ordering::SeqCst));
+        assert!(managed.begin_returned.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let finished = journal.finished.lock().unwrap();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(
+            finished[0].outcome,
+            if cancel_during_begin {
+                Outcome::Cancelled
+            } else {
+                Outcome::Failed
+            }
+        );
+        assert!(finished[0].text.is_empty());
+        // An admitted intent is not a provider call; its usage remains absent.
+        assert!(finished[0].meta.is_none());
+        assert!(agent.turns().is_empty());
+    }
+}
+
 #[test]
 fn input_digest_changes_when_focus_or_exact_evidence_changes() {
     let a = input();

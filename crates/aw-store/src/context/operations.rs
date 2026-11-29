@@ -1,7 +1,7 @@
 use super::*;
 use aw_agent_core::{
-    InvocationContext, InvocationIdentity, InvocationPurpose, InvocationScope, JournalFuture,
-    SummaryInput, SummaryJournal, SummaryResult,
+    HarnessExecutionScope, InvocationContext, InvocationIdentity, InvocationPurpose,
+    InvocationScope, JournalFuture, SummaryInput, SummaryJournal, SummaryResult,
 };
 use std::sync::{Arc, Mutex};
 
@@ -120,6 +120,33 @@ impl SessionStore {
             active: Arc::new(Mutex::new(None)),
         })
     }
+    /// Read the original summary's private native admission under current plan,
+    /// source-release and candidate authority, independent of later activation.
+    pub fn summary_harness_admission(
+        &self,
+        actor: &PrincipalId,
+        operation_id: &str,
+    ) -> Result<Option<SummaryHarnessAdmission>> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let actor_user = user_for_principal(&tx, actor)?;
+        let owned: bool = db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM context_operations WHERE id=?1
+             AND ((actor_user_id IS NULL AND actor=?2)
+               OR (?3 IS NOT NULL AND actor_user_id=?3)))",
+            params![operation_id, actor.as_str(), actor_user],
+            |row| row.get(0),
+        ))?;
+        if !owned {
+            return Err(Error::Denied("summary operation unavailable"));
+        }
+        let operation = operation_in(&tx, operation_id)?;
+        let plan = plan_in(&tx, actor, &operation.plan_id)?;
+        let admission = harness_admission_in(&tx, actor, &operation, &plan)?;
+        db(tx.commit())?;
+        Ok(admission)
+    }
+
     /// Human/manual generation is explicitly attributed and idempotent; it does
     /// not fabricate model usage. Editing produces another immutable artifact.
     pub fn context_manual(
@@ -252,33 +279,214 @@ pub(crate) fn operation_in(c: &Connection, id: &str) -> Result<SummaryOperation>
         error: row.7,
     })
 }
+fn harness_admission_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    operation: &SummaryOperation,
+    plan: &ContextPlan,
+) -> Result<Option<SummaryHarnessAdmission>> {
+    let (store, payload) = {
+        let mut query = db(c.prepare_cached(
+            "SELECT store_id,payload_json FROM commit_log
+             WHERE entity_type='context_operation' AND entity_id=?1
+               AND kind='context.generation_started' LIMIT 2",
+        ))?;
+        let mut rows = db(query.query([&operation.id]))?;
+        let Some(row) = db(rows.next())? else {
+            return Ok(None);
+        };
+        let store: String = db(row.get(0))?;
+        let payload: String = db(row.get(1))?;
+        if db(rows.next())?.is_some() {
+            return Err(Error::Storage("duplicate summary native admission fact"));
+        }
+        (store, payload)
+    };
+    if store != crate::store_scope::StoreId::load(c)?.as_str() {
+        return Err(Error::Conflict(
+            "summary admission belongs to another Store",
+        ));
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AdmissionFact {
+        schema: u32,
+        sync_scope: String,
+        operation_id: String,
+        plan_id: String,
+        session_id: String,
+        branch_id: String,
+        turn_id: u64,
+        ordinal: u32,
+        agent_ref: Option<String>,
+        native_harness: Option<aw_agent_core::HarnessExecutionPin>,
+    }
+    let payload: serde_json::Value = decode(&payload)?;
+    if payload.get("native_harness").is_none() {
+        return Err(Error::Storage(
+            "summary admission lacks execution selection",
+        ));
+    }
+    let fact: AdmissionFact = serde_json::from_value(payload)
+        .map_err(|_| Error::Storage("invalid summary native admission fact"))?;
+    let turn: Option<u64> = db(c
+        .query_row(
+            "SELECT turn_id FROM context_operations
+         WHERE id=?1 AND plan_id=?2 AND identity_json IS NOT NULL",
+            params![operation.id, operation.plan_id],
+            |row| row.get(0),
+        )
+        .optional())?;
+    if fact.schema != 1
+        || fact.sync_scope != "local"
+        || fact.operation_id != operation.id
+        || fact.plan_id != operation.plan_id
+        || fact.plan_id != plan.id
+        || fact.session_id != plan.target.session_id
+        || fact.branch_id != plan.target.branch_id
+        || Some(fact.turn_id) != turn
+        || fact.turn_id == 0
+        || fact.ordinal != 1
+    {
+        return Err(Error::Storage(
+            "summary admission differs from original operation",
+        ));
+    }
+    let harness = match fact.native_harness {
+        Some(pin) => {
+            let constraint = crate::harness_binding::HarnessConstraint::Exact(pin);
+            let binding = crate::harness_binding::authorize_constraint_in(
+                c,
+                actor,
+                &plan.target.session_id,
+                &plan.target.branch_id,
+                &constraint,
+            )?
+            .ok_or(Error::Storage(
+                "summary native admission has no exact binding",
+            ))?;
+            if fact.agent_ref.as_deref() != Some(binding.agent_ref.as_str()) {
+                return Err(Error::Storage("summary admission Agent identity changed"));
+            }
+            Some(binding)
+        }
+        None if fact.agent_ref.is_none() => None,
+        None => return Err(Error::Storage("fixed summary admission has a native Agent")),
+    };
+    Ok(Some(SummaryHarnessAdmission {
+        turn_id: fact.turn_id,
+        ordinal: fact.ordinal,
+        harness,
+    }))
+}
+
 impl ContextJournal {
-    fn authorized(
+    fn authorized_in(
         &self,
+        c: &Connection,
         input: &SummaryInput,
         identity: &InvocationIdentity,
+        harness: Option<&HarnessExecutionScope>,
     ) -> Result<ContextPlan> {
-        let c = self.store.connection()?;
-        if !same_user(&c, &identity.actor, &self.actor)? || input.plan_id != self.plan_id {
+        if !same_user(c, &identity.actor, &self.actor)? || input.plan_id != self.plan_id {
             return Err(Error::Denied("summary caller/plan mismatch"));
         }
-        let p = plan_in(&c, &self.actor, &self.plan_id)?;
-        require_summary_dispatch(&c, &p)?;
-        source_use(&c, &self.actor, &p.dependencies, Some(&identity.account_id))?;
-        ensure_reviewed_sources(&c, &p.dependencies)?;
+        let p = plan_in(c, &self.actor, &self.plan_id)?;
+        require_summary_dispatch(c, &p)?;
+        source_use(c, &self.actor, &p.dependencies, Some(&identity.account_id))?;
+        ensure_reviewed_sources(c, &p.dependencies)?;
         if json(&p.input()?)? != json(input)? {
             return Err(Error::Denied(
                 "exact authorized evidence cannot be replaced by the host request",
             ));
         }
+        if let Some(harness) = harness {
+            let binding = harness.binding();
+            if binding.session_id() != p.target.session_id
+                || binding.branch_id() != p.target.branch_id
+                || binding.canonical_ref()
+                    != crate::agent_owner::canonical_ref(
+                        c,
+                        crate::agent_owner::AgentKey::new(
+                            &p.target.session_id,
+                            &p.target.branch_id,
+                        ),
+                    )?
+            {
+                return Err(Error::Denied(
+                    "native summary harness belongs to a different Agent",
+                ));
+            }
+            crate::harness_binding::require_open_admission_in(
+                c,
+                &p.target.session_id,
+                &p.target.branch_id,
+            )?;
+            let constraint = crate::harness_binding::current_constraint_in(
+                c,
+                &self.actor,
+                &p.target.session_id,
+                &p.target.branch_id,
+            )?;
+            crate::harness_binding::validate_constraint_in(
+                c,
+                &self.actor,
+                &p.target.session_id,
+                &p.target.branch_id,
+                &constraint,
+                Some(harness.pin()),
+            )?;
+        }
         Ok(p)
+    }
+    fn authorized(
+        &self,
+        input: &SummaryInput,
+        identity: &InvocationIdentity,
+        harness: Option<&HarnessExecutionScope>,
+    ) -> Result<()> {
+        // Keep the original active-before-connection lock order used by begin.
+        let active = self
+            .active
+            .lock()
+            .map_err(|_| Error::Storage("summary operation lock poisoned"))?
+            .clone();
+        let mut c = self.store.connection()?;
+        let tx = db(c.transaction())?;
+        let plan = self.authorized_in(&tx, input, identity, harness)?;
+        if let (Some(harness), Some(operation)) = (harness, active.as_deref()) {
+            let prior = operation_in(&tx, operation)?;
+            if prior.state != "started"
+                || prior.identity.as_ref() != Some(identity)
+                || prior.plan_id != self.plan_id
+                || prior.request_id != self.request_id
+            {
+                return Err(Error::Conflict(
+                    "native summary admission is no longer active",
+                ));
+            }
+            let binding = harness_admission_in(&tx, &self.actor, &prior, &plan)?
+                .and_then(|admission| admission.harness)
+                .ok_or(Error::Storage("native summary lost its admission fact"))?;
+            if binding.agent_ref != harness.binding().canonical_ref()
+                || binding.revision != harness.pin().revision
+                || binding.digest != harness.pin().digest
+                || binding.binding_revision != harness.pin().binding_revision
+            {
+                return Err(Error::Conflict(
+                    "native summary differs from its original admission",
+                ));
+            }
+        }
+        db(tx.commit())?;
+        Ok(())
     }
     fn begin_sync(
         &self,
         input: &SummaryInput,
         identity: &InvocationIdentity,
+        harness: Option<&HarnessExecutionScope>,
     ) -> Result<InvocationContext> {
-        self.authorized(input, identity)?;
         let mut active = self
             .active
             .lock()
@@ -289,15 +497,7 @@ impl ContextJournal {
         let process = self.store.process_identity()?;
         let mut c = self.store.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let p = plan_in(&tx, &self.actor, &self.plan_id)?;
-        require_summary_dispatch(&tx, &p)?;
-        source_use(
-            &tx,
-            &self.actor,
-            &p.dependencies,
-            Some(&identity.account_id),
-        )?;
-        ensure_reviewed_sources(&tx, &p.dependencies)?;
+        let p = self.authorized_in(&tx, input, identity, harness)?;
         if operation_for_request(&tx, &self.actor, &self.request_id)?.is_some() {
             return Err(Error::Conflict(
                 "summary request already recorded; query status, never automatically regenerate",
@@ -335,6 +535,27 @@ impl ContextJournal {
             "UPDATE sessions SET next_turn=next_turn+1 WHERE id=?1",
             [&s.id],
         ))?;
+        let txid = crate::durability::tx_id()?;
+        crate::durability::commit_event(
+            &tx,
+            &txid,
+            "context.generation_started",
+            "context_operation",
+            &operation,
+            Some(&self.actor),
+            serde_json::json!({
+                "schema": 1,
+                "sync_scope": "local",
+                "operation_id": operation,
+                "plan_id": p.id,
+                "session_id": s.id,
+                "branch_id": p.target.branch_id,
+                "turn_id": s.next_turn,
+                "ordinal": 1,
+                "agent_ref": harness.map(|scope| scope.binding().canonical_ref()),
+                "native_harness": harness.map(HarnessExecutionScope::pin),
+            }),
+        )?;
         db(tx.commit())?;
         *active = Some(operation.clone());
         Ok(InvocationContext {
@@ -369,7 +590,12 @@ impl ContextJournal {
         let mut artifact = None;
         let mut error = result.error.clone();
         if result.outcome == Outcome::Completed {
-            match plan_in(&tx, &self.actor, &self.plan_id) {
+            let current = plan_in(&tx, &self.actor, &self.plan_id).and_then(|plan| {
+                harness_admission_in(&tx, &self.actor, &prior, &plan)?
+                    .ok_or(Error::Storage("summary admission fact is missing"))?;
+                Ok(plan)
+            });
+            match current {
                 Ok(p) => {
                     let a = insert_artifact(
                         &tx,
@@ -386,7 +612,8 @@ impl ContextJournal {
                 }
                 Err(_) => {
                     outcome = "failed";
-                    error = Some("source/destination access changed; output withheld".into());
+                    error =
+                        Some("source/destination/harness access changed; output withheld".into());
                 }
             }
         }
@@ -423,13 +650,24 @@ impl SummaryJournal for ContextJournal {
         input: &'a SummaryInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, ()> {
+        self.authorize_with_harness(input, identity, None)
+    }
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a SummaryInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, ()> {
         let this = self.clone();
         let input = input.clone();
         let identity = identity.clone();
+        let harness = harness.cloned();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.authorized(&input, &identity).map(|_| ()))
-                .await
-                .map_err(|_| Error::Storage("summary authorization worker failed"))?
+            tokio::task::spawn_blocking(move || {
+                this.authorized(&input, &identity, harness.as_ref())
+            })
+            .await
+            .map_err(|_| Error::Storage("summary authorization worker failed"))?
         })
     }
     fn begin<'a>(
@@ -437,13 +675,24 @@ impl SummaryJournal for ContextJournal {
         input: &'a SummaryInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, InvocationContext> {
+        self.begin_with_harness(input, identity, None)
+    }
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a SummaryInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, InvocationContext> {
         let this = self.clone();
         let input = input.clone();
         let identity = identity.clone();
+        let harness = harness.cloned();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.begin_sync(&input, &identity))
-                .await
-                .map_err(|_| Error::Storage("summary begin worker failed"))?
+            tokio::task::spawn_blocking(move || {
+                this.begin_sync(&input, &identity, harness.as_ref())
+            })
+            .await
+            .map_err(|_| Error::Storage("summary begin worker failed"))?
         })
     }
     fn finish<'a>(&'a self, result: &'a SummaryResult) -> JournalFuture<'a, ()> {
@@ -456,3 +705,6 @@ impl SummaryJournal for ContextJournal {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

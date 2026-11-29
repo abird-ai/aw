@@ -1,4 +1,4 @@
-use super::super::{BranchInfo, SessionInfo};
+use super::super::{BranchInfo, HarnessBinding, SessionInfo};
 use aw_agent_core::{CompletionMeta, EvidenceRef, InvocationIdentity, PrincipalId, SummaryInput};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -215,6 +215,15 @@ pub struct ContextApplied {
     pub pending_id: Option<String>,
     pub reused: bool,
 }
+/// Actual summary admission. An absent harness records explicit fixed-host
+/// Hooks; an absent admission record remains historical or uncaptured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryHarnessAdmission {
+    pub turn_id: u64,
+    pub ordinal: u32,
+    pub harness: Option<HarnessBinding>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SummaryOperation {
     pub id: String,

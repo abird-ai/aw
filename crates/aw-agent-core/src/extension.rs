@@ -29,6 +29,8 @@ pub struct HookContext<'a> {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionKind {
+    Side,
+    Title,
     Summary,
     Routing,
     Planner,

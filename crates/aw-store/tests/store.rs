@@ -2658,7 +2658,7 @@ async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced(
         session.id.clone(),
         executor_claim.id.clone(),
     );
-    let result = AuxiliaryExecutor
+    let result = AuxiliaryExecutor::default()
         .execute(&selected, &input, &journal, pending::<()>())
         .await
         .unwrap();

@@ -4,8 +4,8 @@
 //! A trusted host journal supplies authorization, exact source evidence and a
 //! durable invocation identity. This module owns no store, HTTP or filesystem.
 use crate::{
-    CompletionMeta, Error, Extension, HookContext, InvocationContext, InvocationIdentity,
-    JournalFuture, Message, Outcome, ProviderSelection, Result, Role,
+    CompletionMeta, Error, Extension, HarnessExecutionScope, HookContext, InvocationContext,
+    InvocationIdentity, JournalFuture, Message, Outcome, ProviderSelection, Result, Role,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -226,12 +226,49 @@ pub trait SummaryJournal: Send + Sync {
         input: &'a SummaryInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, InvocationContext>;
+    /// Recheck the exact target Agent scope before selected Hooks or provider
+    /// entry. Unsupported journals reject managed execution before admission.
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a SummaryInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, ()> {
+        match harness {
+            None => self.authorize(input, identity),
+            Some(_) => Box::pin(async {
+                Err(Error::Denied(
+                    "summary journal does not support harness admission",
+                ))
+            }),
+        }
+    }
+
+    /// Retain exact native custody in the original operation before its first
+    /// Hook. This records admitted selection, not proof a Hook or provider ran.
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a SummaryInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, InvocationContext> {
+        match harness {
+            None => self.begin(input, identity),
+            Some(_) => Box::pin(async {
+                Err(Error::Denied(
+                    "summary journal does not support harness admission",
+                ))
+            }),
+        }
+    }
+
     fn finish<'a>(&'a self, result: &'a SummaryResult) -> JournalFuture<'a, ()>;
 }
 #[derive(Clone)]
 pub struct SummaryExecutor {
     extensions: Vec<Arc<dyn Extension>>,
     hook_timeout: Duration,
+    harness: Option<crate::harness::HarnessExecutionCapture>,
 }
 impl SummaryExecutor {
     pub fn new(extensions: Vec<Arc<dyn Extension>>, hook_timeout: Duration) -> Result<Self> {
@@ -242,8 +279,22 @@ impl SummaryExecutor {
         Ok(Self {
             extensions,
             hook_timeout,
+            harness: None,
         })
     }
+
+    pub(crate) fn from_harness(
+        harness: &crate::harness::FrozenHarness,
+        binding: &crate::AgentExecutionBinding,
+        hook_timeout: Duration,
+    ) -> Result<Self> {
+        let mut executor = Self::new(harness.effective_extensions.clone(), hook_timeout)?;
+        executor.harness = Some(crate::harness::HarnessExecutionCapture::new(
+            harness, binding,
+        ));
+        Ok(executor)
+    }
+
     /// No visible text is released until the candidate/result gate succeeds.
     /// Cancelled/failed candidates store status/usage, never partial success.
     pub async fn execute<C>(
@@ -269,11 +320,34 @@ impl SummaryExecutor {
             identity: selected.identity(),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(input.timeout_seconds);
+        let harness = self.harness.as_ref().map(|harness| &harness.scope);
         tokio::pin!(cancel);
+        let managed_invocation = if harness.is_some() {
+            tokio::select! { biased;
+                _=&mut cancel=>return Err(Error::Cancelled),
+                _=tokio::time::sleep_until(deadline)=>return Err(Error::Timeout),
+                authorized=journal.authorize_with_harness(input, selected.identity(), harness)=>authorized?,
+            }
+            // Summary has no active parent Turn or earlier admitted operation.
+            // Establish original durable custody before any selected Hook can
+            // await. Never cancel a future that may be committing that intent.
+            Some(
+                journal
+                    .begin_with_harness(input, selected.identity(), harness)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let prepare = async {
             // Even the initial source gate is cooperative and deadline-bound.
             // Cancellation must not wait forever on a pending host read gate.
-            journal.authorize(input, selected.identity()).await?;
+            journal
+                .authorize_with_harness(input, selected.identity(), harness)
+                .await?;
+            if managed_invocation.is_some() {
+                selection_reader.revalidate()?;
+            }
             crate::hooks::dispatch_extension(
                 &self.extensions,
                 context,
@@ -287,12 +361,40 @@ impl SummaryExecutor {
             )
             .await?;
             selection_reader.revalidate()?;
-            journal.authorize(input, selected.identity()).await?;
+            journal
+                .authorize_with_harness(input, selected.identity(), harness)
+                .await?;
             Ok::<(), Error>(())
         };
-        tokio::select! { biased; _=&mut cancel=>return Err(Error::Cancelled),
-        _=tokio::time::sleep_until(deadline)=>return Err(Error::Timeout), r=prepare=>r? }
-        let invocation = journal.begin(input, selected.identity()).await?;
+        let prepared = tokio::select! { biased; _=&mut cancel=>Err(Error::Cancelled),
+        _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout), r=prepare=>r };
+        if let Err(error) = prepared {
+            if managed_invocation.is_some() {
+                // Intent may exist without a provider call. Preserve that fact
+                // and settle it without inventing zero usage or racing cancellation.
+                journal
+                    .finish(&SummaryResult {
+                        outcome: if matches!(error, Error::Cancelled) {
+                            Outcome::Cancelled
+                        } else {
+                            Outcome::Failed
+                        },
+                        text: String::new(),
+                        meta: None,
+                        error: Some(error.to_string()),
+                    })
+                    .await?;
+            }
+            return Err(error);
+        }
+        let invocation = match managed_invocation {
+            Some(invocation) => invocation,
+            None => {
+                journal
+                    .begin_with_harness(input, selected.identity(), None)
+                    .await?
+            }
+        };
         let mut text = String::new();
         let mut sink_fault = None;
         let result = {
@@ -322,7 +424,7 @@ impl SummaryExecutor {
                     // begin() may yield while committing intent. Never treat a
                     // lease checked before that await as a perpetual grant.
                     selection_reader.revalidate()?;
-                    journal.authorize(input, selected.identity()).await?;
+                    journal.authorize_with_harness(input, selected.identity(), harness).await?;
                     selection_reader.revalidate()?;
                     match &invocation.purpose {
                         InvocationPurpose::Summary { input_sha256, sources, .. }
@@ -380,7 +482,9 @@ impl SummaryExecutor {
         if result.outcome == Outcome::Completed {
             let validate = async {
                 selection_reader.revalidate()?;
-                journal.authorize(input, selected.identity()).await?;
+                journal
+                    .authorize_with_harness(input, selected.identity(), harness)
+                    .await?;
                 crate::hooks::dispatch_extension(
                     &self.extensions,
                     context,
@@ -395,7 +499,9 @@ impl SummaryExecutor {
                 .await?;
                 // Hooks can await while source/account policy changes.
                 selection_reader.revalidate()?;
-                journal.authorize(input, selected.identity()).await?;
+                journal
+                    .authorize_with_harness(input, selected.identity(), harness)
+                    .await?;
                 selection_reader.revalidate()?;
                 Ok::<(), Error>(())
             };

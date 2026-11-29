@@ -6,13 +6,217 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current planner Hook admission checkpoint — 2026-11-29
+## Current original Hook continuation checkpoint — 2026-11-29
+
+Signed local `main` remains `fa43de26c3f57bad5912e1d1059cd4555182ad02`;
+locally recorded `origin/main` remains `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`
+(1 ahead / 0 behind). No fetch, commit or push this turn. Preserved Reviewer,
+Summary and side/title work plus this continuation slice remain **uncommitted**.
+
+The original Runtime now retains each Agent Hook reservation after one-shot
+resolution until the existing receiver guard abandons it. Final verification
+checks the retained exact token, writer epoch, original Turn and deadline, plus
+current Envelope/cancellation. Another active Turn cannot validate an old ready
+response. Actor release also refuses pending or resolved-but-unabandoned Hook
+custody; expiry or terminal state alone cannot prove receiver release.
+
+Read-only `HookCustody` now projects deferred messages, unresolved native Hook
+reservations and resolved-but-unabandoned reservations from the original maps.
+`AgentSessionController::hook_custody()` verifies its writer fence; Runtime checks
+owner/Actor generation/Session/epoch. Terminal retained records stay inspectable.
+Unresolved includes running callbacks, and resolved does not prove consumption.
+Inspection neither cleans up nor grants release; it adds no serialized/wire method.
+
+Trusted `actor_owner::Service::resolve_hook` checks its current SQLite writer and
+original Runtime binding before forwarding to the original controller. It exposes
+no controller or new wire operation. Existing final consumer authority checks,
+cancellation/error cleanup and shared-message pipeline invalidation remain intact.
+The supported driver already borrows the original Agent through dispatch; this
+strengthens final verification without claiming a demonstrated driver exploit.
+
+The real native driver scenario parks R1 Prompt before any Run/provider call,
+publishes/prepares R2 on the same registry, and observes original Input/Queue
+custody refusing Store activation and bounded self-MCP activation without resolver
+entry. Authentic one-shot resume preserves R1; a later original Turn records R2.
+The native activation/recovery scenario proves idle R1/R2 captures retain their
+allocations, stale rollback generations cannot execute, and last-capture release
+allows collection. General admitted old/new overlap and state retirement are not
+qualified by these assertions; existing drain and registry withdrawal rules remain.
+
+**44 distinct tests pass:** original Runtime 18, original controller 24, native
+activation/capture/recovery 1 and original-driver attached/MCP scenario 1. Strict
+core no-feature/combined cuts, affected libraries and default/minimal CLI pass.
+Minimal retains the same two unused-function warnings. All 25 pending Rust roots
+pass formatting; tracked and all five new paths pass whitespace checks. Installed
+Rust/Cargo 1.95.0 was used; pinned 1.98.1 and broad platform/workspace gates remain
+unqualified. Product 0.15.0 and Store schema 68 are unchanged by this slice.
+
+Combined pending scope is **34 owned paths**: 25 Rust, two SQL migrations and seven
+docs; 29 tracked modifications and five new files, all unstaged with scoped index
+empty. No manifest/lockfile/dependency changes. Owned jobs are complete and ACKed.
+Next connect this owner-derived custody view to original lifecycle/close diagnostics
+where appropriate. Other retirement blockers retain their original owners; zero
+counts do not authorize native unload. Typed component state identity/sharing still
+needs a qualified semantic contract before admitted old/new writer overlap; existing
+presentation settings are not that owner.
+Independent auxiliary selection, selected auxiliary Prompt inheritance, broader
+ContextProgram/Strategy and full HP-1–3/V1–V7 remain open. Exact commands and limits
+are in the newest live-plan TODO checkpoint.
+
+## Prior side/title Step-admission checkpoint — 2026-11-29
+
+Signed local `main` remains `fa43de26c3f57bad5912e1d1059cd4555182ad02`;
+locally recorded `origin/main` remains `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`
+(1 ahead / 0 behind). No commit or push this turn. Reviewer, Summary and this
+side/title continuation remain validated and **uncommitted**.
+
+`Agent::auxiliary_executor()` captures exact native scope/custody, fixed-host
+prefix plus selected Hooks and its original read-only TurnJournal context
+validator. Side/Title Before and After are immutable Step gates after original
+durable begin. Original source/head/account/provider checks surround awaited work;
+cancellation/refusal settles through the original owner with known paid metadata
+retained. Fixed auxiliary Prompt preparation stays unchanged. The CLI uses the
+factory; empty Default preserves independent policy-guardian/delegated execution.
+Title inference changes neither history nor the caller-owned stored title.
+
+The original AuxiliaryJournalHandle now lives in `aw-store/src/auxiliary.rs`.
+Original start/terminal facts retain exact target/input/provider/stable actor and
+Process incarnation; native facts are local/private. A bounded authorized getter
+exposes retained selection and factual settlement. One-shot handles cannot replace
+or replay original settlement; a new journal is a separate explicit attempt.
+Session usage aggregates do not include auxiliary attempts.
+
+Both harness quiescence predicates retain unfinished target auxiliary intent
+without an active parent Turn. **Schema 68** adds two indexes on original facts,
+with no new table or execution owner. Original Process recovery appends interrupted
+unknown settlement only for dead/fenced owners. Direct mode refuses legacy unowned
+intent until authoritative recovery. Admission release does not prove physical
+callback retirement.
+
+**14 distinct tests pass:** core auxiliary 6; real native side/title 1; fixed Store
+compatibility 1; both index migrations 2; legacy recovery 1; retained native
+Summary/Reviewer 2; original native activation/recovery 1. Strict core cuts,
+Store/affected libraries and default/minimal CLI pass. Minimal CLI retains two
+existing unused-function warnings. Formatting covers all 20 pending Rust roots;
+tracked/new whitespace checks pass. Rust/Cargo 1.95.0 is qualified here; pinned
+1.98.1 and broad platform/workspace qualification remain open.
+
+Combined pending scope is **29 owned paths** (20 Rust, two SQL migrations, seven
+docs): 24 tracked modifications and five new files, all unstaged; scoped index
+empty. No manifest/lockfile/dependency changes. Next address overlapping old/new
+native closures and continuation/state retirement through original owners.
+Independent policy-guardian/delegated selection, selected auxiliary Prompt
+inheritance, broader ContextProgram/Strategy and full HP-1–3/V1–V7 remain open.
+Exact commands and limits are in the newest live-plan TODO checkpoint.
+
+## Prior Summary target-admission checkpoint — 2026-11-29
+
+Signed local `main` remains `fa43de26c3f57bad5912e1d1059cd4555182ad02`;
+`origin/main` remains `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`
+(1 ahead / 0 behind). No commit or push this turn. The prior Reviewer slice is
+preserved; both Reviewer and the new Summary continuation remain uncommitted.
+
+Managed `Agent::summary_executor()` captures exact native scope/custody and
+fixed-prefix plus selected Hooks. Scope belongs to immutable `ContextPlan.target`
+Agent/Session/branch, not evidence-source Agents or a parent run. Original source,
+release-version, account, disclosure and provider checks remain authoritative.
+Generation may still outlive target head movement; application owns its separate
+head/revision CAS.
+
+Summary has no earlier admitted parent operation, so managed execution commits
+original ContextFlow intent before its first Hook. Begin and settlement are
+awaited outside cancellation races. Early Hook failure/cancellation settles empty
+output without fabricated provider metadata. Fixed execution retains late begin.
+Existing usage counts admitted intent: zero provider calls can still leave an
+attempt with unknown usage.
+
+A private local `context.generation_started` fact and
+`summary_harness_admission` retain original target/invocation/pin identity under
+current plan/source/candidate authority. Final artifact publication requires the
+fact and rechecks authority inside its original transaction, preserving factual
+paid metadata when output is withheld. Generic events and semantic export omit
+the local fact.
+
+Both original harness predicates block target `started` ContextFlow operations
+without needing an active Turn. **Store schema 67** adds only two indexes on the
+original plan/operation tables; product remains 0.15.0. Authoritative process
+recovery fences abandoned work as `interrupted`, releasing this admission hold
+while retaining unknown usage and no replay. Physical callback retirement is
+not inferred.
+
+**62 distinct tests pass:** core ContextFlow 21, summary hardening 3, Store
+ContextFlow 29, native Summary 1, migration/query-plan preservation 1, retained
+Reviewer 1, JSONL compaction 5 and native admission/recovery 1. The native scenario
+covers same-pin wrong target, early intent/cancellation, source revocation, paid
+settlement, target history advancement, stale application, private R1 history
+after R2, fixed/manual distinction and interrupted recovery without replay.
+Strict core/Store/affected-library checks, default/minimal CLI, owned formatting
+and scoped whitespace checks pass. Installed Rust/Cargo 1.95.0; pinned 1.98.1
+remains unqualified.
+
+Combined checkpoint: 19 owned paths (11 Rust, one SQL migration, seven docs):
+17 tracked modifications and two new files, all unstaged; scoped index empty.
+No manifest/lockfile or normal dependency expansion. Next inspect side/title
+exact admission through original auxiliary and target owners. General older
+closure overlap, continuation/state retirement, broader ContextProgram/Strategy
+and full HP-1–3/V1–V7 remain open. Exact commands and limitations are in
+[the latest TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md).
+
+## Prior reviewer Hook admission checkpoint — 2026-11-29
+
+Signed local `main`: `fa43de26c3f57bad5912e1d1059cd4555182ad02`
+(`feat(harness): capture exact planner hook admission`), on exact parent
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. The Planner commit contains exactly
+12 owned paths and its signature was verified. It has not been pushed:
+`origin/main` remains `f33c8c2` (1 ahead / 0 behind). The Reviewer continuation
+below is validated and remains uncommitted.
+
+`Agent::review_executor()` captures the original parent Agent's exact native
+scope, fixed-host prefix plus selected Hooks and retained native custody. All
+five existing authority fences and paid begin carry that scope through the
+original ReviewJournal. Store validates the exact active parent run alongside
+the original policy, objective, joined team/planner evidence, root/deadline and
+guardian strategy; a child Agent or latest desired binding cannot substitute.
+
+The original paid transaction adds a private local `review.started` fact.
+`review_harness_admission` distinguishes uncaptured, explicit fixed and exact
+native execution, checks current original-owner/Session/candidate access, and
+retains original parent run/ordinal history after completion. Generic event
+pages and semantic export omit this fact. Existing human decisions, immutable
+release receipts and factual paid settlement remain on their original owners.
+
+Both original harness quiescence predicates now include review operations in
+`admitted`, `started` or `unknown` state. A paid review can outlive its parent
+Turn, so parent completion alone cannot release that custody. Settled verdict
+and human states do not alone block activation; all other blockers still apply.
+
+Seven distinct focused tests pass: core reviewer 2, real Store native reviewer 1,
+Store review recovery 1, existing team review 1, existing planner review 1 and
+native admission/recovery 1. The new scenario uses four genuine two-member Team
+joins and eight settled children. It isolates same-pin wrong-Agent and R2
+refusals, policy/evidence substitution, awaited Before/After revocation, private
+history, human approval/release and paid review after parent completion. Final
+known usage is 21 input / 15 output over three paid calls, with no replay.
+Strict core feature cuts and affected libraries, default/minimal CLI, owned
+formatting and scoped diff checks pass. Installed Rust/Cargo 1.95.0; pinned 1.98.1
+remains unqualified. Product 0.15.0 and Store schema 66 are unchanged.
+
+Five Rust paths and seven documentation paths are modified and unstaged; no new
+files, migration, manifest or dependency changes. This is native SDK/Store review;
+the separate PolicyGuardianJournal and CLI/Control/MCP workflows are unchanged.
+Next define Summary/ContextFlow's exact target, durable custody and activation
+blocker through its original owner. Side/title needs an owned Hook admission seam.
+General overlap, continuation/state retirement and the full HP-1–3/V1–V7 exit
+remain open. Exact commands and limits are in
+[the latest TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md).
+
+## Signed planner Hook admission checkpoint — 2026-11-29
 
 Signed/pushed `main`: `f33c8c29219836ad76092e8ccc7b71d10bfed8f7` on exact parent
 `484c75ccfd0423397211f28f6edbddc17f3053f8`. Remote `main` was verified at that commit.
 It contains the preserved ordered-Hook slice, original-driver native resolver,
-exact routing admission and their documentation. The next planner slice is
-validated but remains uncommitted.
+exact routing admission and their documentation. The planner slice below was
+subsequently signed as local commit `fa43de2`; its original validation is retained.
 
 `Agent::planner_executor()` captures the exact native chain, original Agent scope
 and custody. Routing and planner share only a small internal capture value.
@@ -33,7 +237,7 @@ Installed Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified.
 
 The planner path is native SDK/Store; no new CLI workflow or Control/MCP method.
 Existing active-parent/planner quiescence and auxiliary Defer rules remain intact.
-Next inspect reviewer admission through its original parent/root/evidence owners.
+Reviewer admission is now qualified in the current checkpoint above.
 Summary/ContextFlow still needs an exact target/custody contract and activation
 blocker; side/title needs an owned Hook admission seam. Overlap, continuation/state
 retirement and full HP-1–3/V1–V7 exits stay open. Exact commands and limits are in
