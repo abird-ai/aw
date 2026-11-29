@@ -1349,7 +1349,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   registry, migration, wire method or live Context-role replacement. Omission,
   truncation, broader source selection and later segment semantics remain open.
 
-### Implemented explicit native Context selection/discard (uncommitted)
+### Implemented explicit native Context selection/discard (`51ce053`)
 
 - `with_discarded(selected, discarded)` explicitly partitions every captured
   attachment once. Selected order is retained; omission without disposition,
@@ -1365,10 +1365,30 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   `context.prompt_discard` audit facts inside that same transaction. A later
   admission failure rolls back consumption, discard and audit together; no stale
   omitted rows are silently rebased or carried forward.
-- Current schema 69/archive v3/replica v4 already express selected full artifacts.
-  Truncation needs exact per-occurrence content evidence through those owners
-  before shortening provider text. Live Context-role replacement, broader source
-  selection and later-segment semantics remain open.
+- That checkpoint's schema 69/archive v3/replica v4 expressed selected full
+  artifacts. Truncation still required exact per-occurrence content evidence
+  through those owners before shortening provider text. Live Context-role
+  replacement, broader source selection and later-segment semantics remain open.
+
+### Implemented exact native Context prefixes (uncommitted)
+
+- `ContextPrefix` defines a positive bounded exact UTF-8 byte prefix; no clamping,
+  rounding or blank output. `with_prefix` targets one selected attachment occurrence.
+  Full partition and all bounds validate before any block movement/truncation.
+  Identity, full source evidence and discarded originals stay unchanged.
+- Native full-length requests are no-ops; actual shortened content is represented
+  canonically per occurrence. Original Agent/capture/current-authority/Store
+  admission owners remain, including full-set validation before selection.
+- Normal schema 70 evolution adds nullable prefix bounds to the existing immutable
+  projection row. No legacy backfill; full rows retain original bytes. Readback
+  uses exact prefix text with original sources and optional explicit byte metadata.
+- Archive v4 and replica v5 carry actual prefixes through original validation,
+  remapping, signing and collision checks. Full-text representations retain
+  existing archive v1–v3 and replica v3/v4 serialization and signing domains.
+- ContextBlock/HistoryState/JSONL and shared Control/MCP wire contracts are unchanged.
+  This is fixed native pending-prefix execution; arbitrary edits/ranges, new source
+  lookup, paid compression, live Context-role replacement and later-segment
+  semantics remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

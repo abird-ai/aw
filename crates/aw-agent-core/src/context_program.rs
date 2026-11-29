@@ -1,6 +1,6 @@
 //! Native selection of the original owner's captured pending context.
 //!
-//! Programs order complete blocks and explicitly discard others, never edit them.
+//! Programs select exact text prefixes and explicitly discard other blocks.
 //! They receive current authorized evidence, not an independent source-read,
 //! View, history or paid-work port. Native code remains trusted; this contract
 //! does not promise effect-freedom. The original Agent owns admission and limits.
@@ -44,12 +44,43 @@ impl<'a> ContextInput<'a> {
     }
 }
 
+/// Exact, nonempty UTF-8 byte prefix; no rounding or implicit clamping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextPrefix {
+    bytes: usize,
+}
+
+impl ContextPrefix {
+    pub fn new(bytes: usize) -> Result<Self> {
+        if bytes == 0 || bytes > crate::context::MAX_SUMMARY_OUTPUT {
+            return Err(Error::Limit("context prefix size is outside block bounds"));
+        }
+        Ok(Self { bytes })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Validate the retained prefix without allocating or altering the original.
+    pub fn text<'a>(&self, text: &'a str) -> Result<&'a str> {
+        let prefix = text
+            .get(..self.bytes)
+            .ok_or(Error::Limit("context prefix is outside exact UTF-8 bounds"))?;
+        if prefix.trim().is_empty() {
+            return Err(Error::Limit("context prefix must contain text"));
+        }
+        Ok(prefix)
+    }
+}
+
 /// Ordered selection and explicit disposition of the complete pending set.
 /// Possession confers no authority; the original owner first compares its capture.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContextProjection {
     attachment_ids: Vec<String>,
     discarded_attachment_ids: Vec<String>,
+    prefixes: Vec<Option<ContextPrefix>>,
 }
 
 impl ContextProjection {
@@ -82,9 +113,33 @@ impl ContextProjection {
             }
         }
         Ok(Self {
+            prefixes: vec![None; attachment_ids.len()],
             attachment_ids,
             discarded_attachment_ids,
         })
+    }
+
+    /// Request one exact prefix for a selected attachment occurrence.
+    pub fn with_prefix(mut self, attachment_id: &str, prefix: ContextPrefix) -> Result<Self> {
+        let index = self
+            .attachment_ids
+            .iter()
+            .position(|id| id == attachment_id)
+            .ok_or(Error::Conflict(
+                "context prefix requires a selected attachment",
+            ))?;
+        if self.prefixes[index].is_some() {
+            return Err(Error::Conflict(
+                "context attachment prefix already selected",
+            ));
+        }
+        self.prefixes[index] = Some(prefix);
+        Ok(self)
+    }
+
+    /// Bounds align with attachment_ids; None preserves the full original text.
+    pub fn prefixes(&self) -> &[Option<ContextPrefix>] {
+        &self.prefixes
     }
 
     pub fn attachment_ids(&self) -> &[String] {
@@ -102,14 +157,25 @@ impl ContextProjection {
                 "context projection requires explicit discard admission",
             ));
         }
+        if self.prefixes.iter().any(Option::is_some) {
+            return Err(Error::Conflict(
+                "context projection requires prefix admission",
+            ));
+        }
         self.arrange(blocks)
     }
 
-    /// Keep selected originals in order and return explicitly discarded originals.
-    /// Validation finishes before any move; no text or source evidence changes.
+    /// Keep selected blocks in order with exact prefixes; return discarded originals.
+    /// Every bound validates before any move or text change. Source evidence remains.
     pub fn apply(&self, blocks: &mut Vec<ContextBlock>) -> Result<Vec<ContextBlock>> {
         self.arrange(blocks)?;
-        Ok(blocks.split_off(self.attachment_ids.len()))
+        let discarded = blocks.split_off(self.attachment_ids.len());
+        for (block, prefix) in blocks.iter_mut().zip(&self.prefixes) {
+            if let Some(prefix) = prefix {
+                block.text.truncate(prefix.bytes());
+            }
+        }
+        Ok(discarded)
     }
 
     fn arrange(&self, blocks: &mut [ContextBlock]) -> Result<()> {
@@ -125,6 +191,18 @@ impl ContextProjection {
             return Err(Error::Conflict(
                 "context projection must select or discard every pending attachment exactly once",
             ));
+        }
+        for (id, prefix) in self.attachment_ids.iter().zip(&self.prefixes) {
+            if let Some(prefix) = prefix {
+                let block =
+                    blocks
+                        .iter()
+                        .find(|block| &block.node_id == id)
+                        .ok_or(Error::Conflict(
+                            "context projection attachment identity changed",
+                        ))?;
+                prefix.text(&block.text)?;
+            }
         }
         for (index, id) in ids.enumerate() {
             let position = blocks[index..]
@@ -268,6 +346,92 @@ mod tests {
             .apply(&mut blocks)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn exact_prefixes_validate_before_mutation_and_retain_original_evidence() {
+        let mut original = vec![block("first"), block("second"), block("omitted")];
+        for block in &mut original {
+            block.text = "é🦀tail".into();
+        }
+        original[0].sources.push(crate::EvidenceRef {
+            authority: "source".into(),
+            session_id: "session".into(),
+            node_id: "node".into(),
+            sha256: "a".repeat(64),
+        });
+        let partition = ContextProjection::with_discarded(
+            vec!["second".into(), "first".into()],
+            vec!["omitted".into()],
+        )
+        .unwrap();
+        let short = ContextPrefix::new(2).unwrap();
+        let long = ContextPrefix::new(6).unwrap();
+        assert_eq!(short.text(&original[0].text).unwrap(), "é");
+        assert!(ContextPrefix::new(0).is_err());
+        assert!(ContextPrefix::new(crate::context::MAX_SUMMARY_OUTPUT + 1).is_err());
+        for id in ["unknown", "omitted"] {
+            assert!(partition.clone().with_prefix(id, short).is_err());
+        }
+        assert!(partition
+            .clone()
+            .with_prefix("first", short)
+            .unwrap()
+            .with_prefix("first", long)
+            .is_err());
+
+        // A valid earlier bound cannot mutate input before a later bound refuses.
+        for (text, bytes) in [("é🦀tail", 3), ("é🦀tail", 25), ("  x", 2)] {
+            let mut blocks = original.clone();
+            blocks[0].text = text.into();
+            let before = serde_json::to_value(&blocks).unwrap();
+            let projection = partition
+                .clone()
+                .with_prefix("second", short)
+                .unwrap()
+                .with_prefix("first", ContextPrefix::new(bytes).unwrap())
+                .unwrap();
+            assert!(projection.apply(&mut blocks).is_err());
+            assert_eq!(serde_json::to_value(&blocks).unwrap(), before);
+        }
+
+        let projection = partition
+            .with_prefix("first", short)
+            .unwrap()
+            .with_prefix("second", long)
+            .unwrap();
+        assert_eq!(projection.prefixes(), [Some(long), Some(short)]);
+        let mut blocks = original.clone();
+        let discarded = projection.apply(&mut blocks).unwrap();
+        let mut expected = vec![original[1].clone(), original[0].clone()];
+        expected[0].text = "é🦀".into();
+        expected[1].text = "é".into();
+        assert_eq!(
+            serde_json::to_value(&blocks).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&discarded).unwrap(),
+            serde_json::to_value([&original[2]]).unwrap()
+        );
+
+        // A full-length request is valid; durable owners may canonicalize it to full.
+        let full =
+            ContextProjection::new(original.iter().map(|block| block.node_id.clone()).collect())
+                .unwrap()
+                .with_prefix("first", ContextPrefix::new(original[0].text.len()).unwrap())
+                .unwrap();
+        let mut blocks = original.clone();
+        assert!(full.reorder(&mut blocks).is_err());
+        assert_eq!(
+            serde_json::to_value(&blocks).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        assert!(full.apply(&mut blocks).unwrap().is_empty());
+        assert_eq!(
+            serde_json::to_value(&blocks).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
     }
 
     #[tokio::test]

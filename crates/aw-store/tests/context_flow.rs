@@ -887,7 +887,10 @@ fn encode_archive(records: &[serde_json::Value]) -> Vec<u8> {
     bytes
 }
 
-fn archived_projection(records: &[serde_json::Value], prompt: &str) -> Option<Vec<String>> {
+fn archived_projection_record<'a>(
+    records: &'a [serde_json::Value],
+    prompt: &str,
+) -> Option<&'a serde_json::Value> {
     let node = records
         .iter()
         .find(|record| {
@@ -896,11 +899,13 @@ fn archived_projection(records: &[serde_json::Value], prompt: &str) -> Option<Ve
                 && record["node"]["payload"]["prompt"] == prompt
         })
         .unwrap();
-    records
-        .iter()
-        .find(|record| {
-            record["type"] == "prompt_projection" && record["prompt_node"] == node["node"]["id"]
-        })
+    records.iter().find(|record| {
+        record["type"] == "prompt_projection" && record["prompt_node"] == node["node"]["id"]
+    })
+}
+
+fn archived_projection(records: &[serde_json::Value], prompt: &str) -> Option<Vec<String>> {
+    archived_projection_record(records, prompt)
         .map(|record| serde_json::from_value(record["artifact_ids"].clone()).unwrap())
 }
 
@@ -1212,6 +1217,7 @@ async fn context_program_admission_rejects_invalid_or_changed_pending_selection(
 
 struct SubsetContext {
     omitted_artifact: String,
+    with_prefixes: bool,
 }
 impl ContextProgram for SubsetContext {
     fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
@@ -1221,29 +1227,39 @@ impl ContextProgram for SubsetContext {
                     input.prompt() == "discard all" || block.artifact_id == self.omitted_artifact
                 });
             selected.reverse();
-            ContextProjection::with_discarded(
-                selected
-                    .into_iter()
-                    .map(|block| block.node_id.clone())
-                    .collect(),
+            let mut projection = ContextProjection::with_discarded(
+                selected.iter().map(|block| block.node_id.clone()).collect(),
                 discarded
                     .into_iter()
                     .map(|block| block.node_id.clone())
                     .collect(),
-            )
+            )?;
+            if self.with_prefixes {
+                for (index, block) in selected.iter().enumerate() {
+                    let bytes = match index {
+                        0 => 4,
+                        1 => 6,
+                        _ => block.text.len(), // Full-length requests retain canonical full evidence.
+                    };
+                    projection =
+                        projection.with_prefix(&block.node_id, ContextPrefix::new(bytes)?)?;
+                }
+            }
+            Ok(projection)
         })
     }
 }
 
 #[tokio::test]
 async fn context_subset_disposal_is_atomic_and_preserves_selected_evidence() {
-    struct Directory(PathBuf);
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+    for with_prefixes in [false, true] {
+        struct Directory(PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
-    }
-    let directory = Directory(std::env::temp_dir().join(format!(
+        let directory = Directory(std::env::temp_dir().join(format!(
         "aw-context-subset-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -1251,334 +1267,454 @@ async fn context_subset_disposal_is_atomic_and_preserves_selected_evidence() {
             .unwrap()
             .as_nanos(),
     )));
-    let actor = PrincipalId::new("alice").unwrap();
-    let (target, branch, expected, expected_texts, discarded_ids, omitted_artifact) = {
-        let store = SessionStore::open(&directory.0).unwrap();
-        let (source_session, source_branch, owner) = seed(&store, "alice", &["source"]).await;
-        let (target, branch, _) = seed(&store, "alice", &[]).await;
-        let plan = store
-            .context_prepare(
-                &actor,
-                request(
-                    &branch,
-                    vec![source(
-                        &source_session,
-                        &source_branch,
-                        Selection::Standalone,
-                    )],
-                ),
-            )
-            .unwrap();
-        let mut artifacts = Vec::new();
-        for (key, text) in [
-            ("subset-a", "Selected source observation A."),
-            ("subset-b", "Omitted source observation B."),
-            ("subset-c", "Selected source observation C."),
-        ] {
-            artifacts.push(
-                store
-                    .context_manual(&actor, &plan.id, key, text, None)
-                    .unwrap(),
-            );
-        }
-        for (index, artifact) in [&artifacts[0], &artifacts[1], &artifacts[0], &artifacts[2]]
-            .into_iter()
-            .enumerate()
-        {
-            store
-                .context_apply(
+        let actor = PrincipalId::new("alice").unwrap();
+        let (target, branch, expected, expected_texts, discarded_ids, omitted_artifact) = {
+            let store = SessionStore::open(&directory.0).unwrap();
+            let (source_session, source_branch, owner) = seed(&store, "alice", &["source"]).await;
+            let (target, branch, _) = seed(&store, "alice", &[]).await;
+            let plan = store
+                .context_prepare(
                     &actor,
-                    apply(
-                        artifact,
+                    request(
                         &branch,
-                        ApplyMode::NextPrompt,
-                        &format!("subset-{index}"),
+                        vec![source(
+                            &source_session,
+                            &source_branch,
+                            Selection::Standalone,
+                        )],
                     ),
                 )
                 .unwrap();
-        }
-        let original = store
-            .context_pending(&actor, &target.id, &branch.id)
-            .unwrap();
-        let selected: Vec<_> = original
-            .iter()
-            .rev()
-            .filter(|(_, artifact)| artifact != &artifacts[1].id)
-            .map(|(id, _)| id.clone())
-            .collect();
-        let discarded: Vec<_> = original
-            .iter()
-            .filter(|(_, artifact)| artifact == &artifacts[1].id)
-            .map(|(id, _)| id.clone())
-            .collect();
-        let expected: Vec<_> = original
-            .iter()
-            .rev()
-            .filter(|(_, artifact)| artifact != &artifacts[1].id)
-            .map(|(_, artifact)| artifact.clone())
-            .collect();
-        assert_eq!(expected.len(), 3);
-        let expected_texts: Vec<_> = expected
-            .iter()
-            .map(|id| {
-                artifacts
-                    .iter()
-                    .find(|artifact| &artifact.id == id)
-                    .unwrap()
-                    .text
-                    .clone()
-            })
-            .collect();
+            let mut artifacts = Vec::new();
+            for (key, text) in [
+                ("subset-a", "🙂é Selected source observation A."),
+                ("subset-b", "Omitted source observation B."),
+                ("subset-c", "🙂é Selected source observation C."),
+            ] {
+                artifacts.push(
+                    store
+                        .context_manual(&actor, &plan.id, key, text, None)
+                        .unwrap(),
+                );
+            }
+            for (index, artifact) in [&artifacts[0], &artifacts[1], &artifacts[0], &artifacts[2]]
+                .into_iter()
+                .enumerate()
+            {
+                store
+                    .context_apply(
+                        &actor,
+                        apply(
+                            artifact,
+                            &branch,
+                            ApplyMode::NextPrompt,
+                            &format!("subset-{index}"),
+                        ),
+                    )
+                    .unwrap();
+            }
+            let original = store
+                .context_pending(&actor, &target.id, &branch.id)
+                .unwrap();
+            let selected: Vec<_> = original
+                .iter()
+                .rev()
+                .filter(|(_, artifact)| artifact != &artifacts[1].id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let discarded: Vec<_> = original
+                .iter()
+                .filter(|(_, artifact)| artifact == &artifacts[1].id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let expected: Vec<_> = original
+                .iter()
+                .rev()
+                .filter(|(_, artifact)| artifact != &artifacts[1].id)
+                .map(|(_, artifact)| artifact.clone())
+                .collect();
+            assert_eq!(expected.len(), 3);
+            let expected_texts: Vec<_> = expected
+                .iter()
+                .map(|id| {
+                    artifacts
+                        .iter()
+                        .find(|artifact| &artifact.id == id)
+                        .unwrap()
+                        .text
+                        .clone()
+                })
+                .collect();
 
-        // Fail after consumption/discard, inside original admission. Both must roll back.
-        let db = rusqlite::Connection::open(directory.0.join("sessions.sqlite3")).unwrap();
-        db.execute_batch(
+            // Fail after consumption/discard, inside original admission. Both must roll back.
+            let db = rusqlite::Connection::open(directory.0.join("sessions.sqlite3")).unwrap();
+            db.execute_batch(
             "CREATE TRIGGER fixture_fail_context_projection BEFORE INSERT ON context_prompt_projections
              BEGIN SELECT RAISE(ABORT, 'fixture late context projection failure'); END;"
         ).unwrap();
-        let (initial, journal) = store.activate(&actor, &target.id, &branch.id).unwrap();
-        let identity = owner.default_identity().unwrap();
-        let prepared = journal
-            .prepare_context_for_segment(&identity, None)
-            .await
-            .unwrap();
-        let failed_admission = journal
-            .begin_with_context_projection(
-                TurnStart {
-                    turn_id: initial.session.next_turn,
-                    prompt: "select subset".into(),
-                    identity,
-                },
-                None,
-                prepared.capture,
-                Some(ContextProjection::with_discarded(selected, discarded.clone()).unwrap()),
-            )
-            .await;
-        assert!(
-            matches!(failed_admission, Err(Error::StorageDetail(ref detail))
+            let (initial, journal) = store.activate(&actor, &target.id, &branch.id).unwrap();
+            let identity = owner.default_identity().unwrap();
+            let prepared = journal
+                .prepare_context_for_segment(&identity, None)
+                .await
+                .unwrap();
+            let mut projection =
+                ContextProjection::with_discarded(selected.clone(), discarded.clone()).unwrap();
+            if with_prefixes {
+                let invalid = projection
+                    .clone()
+                    .with_prefix(&selected[0], ContextPrefix::new(1).unwrap())
+                    .unwrap();
+                assert!(matches!(
+                    journal
+                        .begin_with_context_projection(
+                            TurnStart {
+                                turn_id: initial.session.next_turn,
+                                prompt: "select subset".into(),
+                                identity: identity.clone()
+                            },
+                            None,
+                            prepared.capture,
+                            Some(invalid),
+                        )
+                        .await,
+                    Err(Error::Limit(_))
+                ));
+                assert_eq!(
+                    store
+                        .context_pending(&actor, &target.id, &branch.id)
+                        .unwrap(),
+                    original
+                );
+                projection = projection
+                    .with_prefix(&selected[0], ContextPrefix::new(4).unwrap())
+                    .unwrap()
+                    .with_prefix(&selected[1], ContextPrefix::new(6).unwrap())
+                    .unwrap();
+            }
+            let failed_admission = journal
+                .begin_with_context_projection(
+                    TurnStart {
+                        turn_id: initial.session.next_turn,
+                        prompt: "select subset".into(),
+                        identity,
+                    },
+                    None,
+                    prepared.capture,
+                    Some(projection),
+                )
+                .await;
+            assert!(
+                matches!(failed_admission, Err(Error::StorageDetail(ref detail))
                 if detail.contains("fixture late context projection failure")),
-            "{failed_admission:?}"
-        );
-        let unchanged = store
-            .read_branch_view(&actor, &target.id, &branch.id)
-            .unwrap();
-        assert_eq!(unchanged.branch.head, initial.branch.head);
-        assert_eq!(unchanged.branch.revision, initial.branch.revision);
-        assert_eq!(unchanged.session.next_turn, initial.session.next_turn);
-        assert!(unchanged.branch.active_run.is_none());
-        assert!(unchanged.history.turns.is_empty());
-        assert_eq!(store.usage(&actor, &target.id).unwrap().model_calls, 0);
-        assert_eq!(
-            store
-                .context_pending(&actor, &target.id, &branch.id)
-                .unwrap(),
-            original
-        );
-        let disposal_audits: i64 = db.query_row(
+                "{failed_admission:?}"
+            );
+            let unchanged = store
+                .read_branch_view(&actor, &target.id, &branch.id)
+                .unwrap();
+            assert_eq!(unchanged.branch.head, initial.branch.head);
+            assert_eq!(unchanged.branch.revision, initial.branch.revision);
+            assert_eq!(unchanged.session.next_turn, initial.session.next_turn);
+            assert!(unchanged.branch.active_run.is_none());
+            assert!(unchanged.history.turns.is_empty());
+            assert_eq!(store.usage(&actor, &target.id).unwrap().model_calls, 0);
+            assert_eq!(
+                store
+                    .context_pending(&actor, &target.id, &branch.id)
+                    .unwrap(),
+                original
+            );
+            let disposal_audits: i64 = db.query_row(
             "SELECT count(*) FROM audit WHERE session_id=?1 AND action='context.prompt_discard'",
             [&target.id], |row| row.get(0),
         ).unwrap();
-        assert_eq!(disposal_audits, 0);
-        db.execute_batch("DROP TRIGGER fixture_fail_context_projection")
-            .unwrap();
+            assert_eq!(disposal_audits, 0);
+            db.execute_batch("DROP TRIGGER fixture_fail_context_projection")
+                .unwrap();
 
-        let (mut next, calls, seen) = agent_with_context_program(
-            "alice",
-            Some(Arc::new(SubsetContext {
-                omitted_artifact: artifacts[1].id.clone(),
-            })),
-        );
-        load(&store, &mut next, &target.id, &branch.id);
-        next.prompt("select subset", pending::<()>(), |_| Ok(()))
-            .await
-            .unwrap();
-        let supplied: Vec<_> = seen.lock().unwrap()[0]
-            .iter()
-            .filter_map(|message| {
-                artifacts
-                    .iter()
-                    .find(|artifact| message.content.contains(&artifact.id))
-                    .map(|artifact| artifact.id.clone())
-            })
-            .collect();
-        assert_eq!(supplied, expected);
-        assert!(store
-            .context_pending(&actor, &target.id, &branch.id)
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            store
-                .context_artifact(&actor, &artifacts[1].id)
+            let (mut next, calls, seen) = agent_with_context_program(
+                "alice",
+                Some(Arc::new(SubsetContext {
+                    omitted_artifact: artifacts[1].id.clone(),
+                    with_prefixes,
+                })),
+            );
+            load(&store, &mut next, &target.id, &branch.id);
+            next.prompt("select subset", pending::<()>(), |_| Ok(()))
+                .await
+                .unwrap();
+            let supplied: Vec<_> = seen.lock().unwrap()[0]
+                .iter()
+                .filter_map(|message| {
+                    artifacts
+                        .iter()
+                        .find(|artifact| message.content.contains(&artifact.id))
+                        .map(|artifact| artifact.id.clone())
+                })
+                .collect();
+            assert_eq!(supplied, expected);
+            let supplied_texts: Vec<_> = seen.lock().unwrap()[0]
+                .iter()
+                .filter_map(|message| {
+                    artifacts
+                        .iter()
+                        .any(|artifact| message.content.contains(&artifact.id))
+                        .then(|| message.content.split_once('\n').unwrap().1.to_owned())
+                })
+                .collect();
+            let projected: Vec<_> = expected_texts
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    if with_prefixes && index < 2 {
+                        text[..[4, 6][index]].to_owned()
+                    } else {
+                        text.clone()
+                    }
+                })
+                .collect();
+            assert_eq!(supplied_texts, projected);
+            assert!(store
+                .context_pending(&actor, &target.id, &branch.id)
                 .unwrap()
-                .text,
-            artifacts[1].text
-        );
+                .is_empty());
+            assert_eq!(
+                store
+                    .context_artifact(&actor, &artifacts[1].id)
+                    .unwrap()
+                    .text,
+                artifacts[1].text
+            );
 
-        // A fresh explicit attachment is disposed with an empty selected projection.
-        let current = store
-            .read_branch_view(&actor, &target.id, &branch.id)
-            .unwrap();
-        let all_discarded = store
-            .context_apply(
-                &actor,
-                apply(
-                    &artifacts[1],
-                    &current.branch,
-                    ApplyMode::NextPrompt,
-                    "subset-discard-all",
-                ),
+            // A fresh explicit attachment is disposed with an empty selected projection.
+            let current = store
+                .read_branch_view(&actor, &target.id, &branch.id)
+                .unwrap();
+            let all_discarded = store
+                .context_apply(
+                    &actor,
+                    apply(
+                        &artifacts[1],
+                        &current.branch,
+                        ApplyMode::NextPrompt,
+                        "subset-discard-all",
+                    ),
+                )
+                .unwrap()
+                .pending_id
+                .unwrap();
+            next.prompt("discard all", pending::<()>(), |_| Ok(()))
+                .await
+                .unwrap();
+            next.prompt("after disposal", pending::<()>(), |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert!(seen.lock().unwrap()[1..].iter().all(|messages| {
+                !messages.iter().any(|message| {
+                    artifacts
+                        .iter()
+                        .any(|artifact| message.content.contains(&artifact.id))
+                })
+            }));
+            assert!(store
+                .context_pending(&actor, &target.id, &branch.id)
+                .unwrap()
+                .is_empty());
+            let mut discarded_ids = discarded;
+            discarded_ids.push(all_discarded);
+            (
+                target,
+                branch,
+                expected,
+                expected_texts,
+                discarded_ids,
+                artifacts[1].id.clone(),
             )
-            .unwrap()
-            .pending_id
-            .unwrap();
-        next.prompt("discard all", pending::<()>(), |_| Ok(()))
-            .await
-            .unwrap();
-        next.prompt("after disposal", pending::<()>(), |_| Ok(()))
-            .await
-            .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert!(seen.lock().unwrap()[1..].iter().all(|messages| {
-            !messages.iter().any(|message| {
-                artifacts
-                    .iter()
-                    .any(|artifact| message.content.contains(&artifact.id))
-            })
-        }));
-        assert!(store
-            .context_pending(&actor, &target.id, &branch.id)
-            .unwrap()
-            .is_empty());
-        let mut discarded_ids = discarded;
-        discarded_ids.push(all_discarded);
-        (
-            target,
-            branch,
-            expected,
-            expected_texts,
-            discarded_ids,
-            artifacts[1].id.clone(),
-        )
-    };
+        };
 
-    let store = SessionStore::open(&directory.0).unwrap();
-    let db = rusqlite::Connection::open_with_flags(
-        directory.0.join("sessions.sqlite3"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    let mut rows = db
-        .prepare("SELECT id,state FROM context_pending WHERE session_id=?1")
+        let store = SessionStore::open(&directory.0).unwrap();
+        let db = rusqlite::Connection::open_with_flags(
+            directory.0.join("sessions.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
         .unwrap();
-    let states = rows
-        .query_map([&target.id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert_eq!(states.len(), 5);
-    for (id, state) in states {
-        assert_eq!(
-            state,
-            if discarded_ids.contains(&id) {
-                "discarded"
-            } else {
-                "consumed"
-            }
-        );
-    }
-    let mut rows = db
+        let mut rows = db
+            .prepare("SELECT id,state FROM context_pending WHERE session_id=?1")
+            .unwrap();
+        let states = rows
+            .query_map([&target.id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(states.len(), 5);
+        for (id, state) in states {
+            assert_eq!(
+                state,
+                if discarded_ids.contains(&id) {
+                    "discarded"
+                } else {
+                    "consumed"
+                }
+            );
+        }
+        let mut rows = db
         .prepare(
             "SELECT data_json FROM audit WHERE session_id=?1 AND action='context.prompt_discard'",
         )
         .unwrap();
-    let audits: Vec<serde_json::Value> = rows
-        .query_map([&target.id], |row| row.get::<_, String>(0))
-        .unwrap()
-        .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
-        .collect();
-    assert_eq!(audits.len(), 2);
-    for audit in &audits {
-        assert_eq!(audit["artifact_id"], omitted_artifact);
-        assert!(discarded_ids.iter().any(|id| audit["attachment_id"] == *id));
-    }
+        let audits: Vec<serde_json::Value> = rows
+            .query_map([&target.id], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+            .collect();
+        assert_eq!(audits.len(), 2);
+        for audit in &audits {
+            assert_eq!(audit["artifact_id"], omitted_artifact);
+            assert!(discarded_ids.iter().any(|id| audit["attachment_id"] == *id));
+        }
 
-    let bytes = store.export_jsonl(&actor, &target.id).unwrap();
-    let records = archive_records(&bytes);
-    assert_eq!(records[0]["version"], 3);
-    assert_eq!(
-        archived_projection(&records, "select subset"),
-        Some(expected.clone())
-    );
-    assert_eq!(
-        archived_projection(&records, "discard all"),
-        Some(Vec::new())
-    );
-    assert!(!records.iter().any(|record| {
-        record["type"] == "artifact" && record["artifact"]["id"] == omitted_artifact
-    }));
-    for audit in &audits {
-        assert!(records.iter().any(|record| {
-            record["type"] == "node"
-                && record["node"]["kind"] == "prompt"
-                && record["node"]["id"] == audit["prompt_node"]
+        let bytes = store.export_jsonl(&actor, &target.id).unwrap();
+        let records = archive_records(&bytes);
+        assert_eq!(records[0]["version"], if with_prefixes { 4 } else { 3 });
+        let projection_record = archived_projection_record(&records, "select subset").unwrap();
+        if with_prefixes {
+            assert_eq!(
+                projection_record["prefix_bytes"],
+                serde_json::json!([4, 6, null])
+            );
+        } else {
+            assert!(projection_record.get("prefix_bytes").is_none());
+        }
+        assert_eq!(
+            archived_projection(&records, "select subset"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            archived_projection(&records, "discard all"),
+            Some(Vec::new())
+        );
+        assert!(!records.iter().any(|record| {
+            record["type"] == "artifact" && record["artifact"]["id"] == omitted_artifact
         }));
-    }
-    let view = store
-        .read_branch_view(&actor, &target.id, &branch.id)
-        .unwrap();
-    let evidence = store
-        .context_prepare(
-            &actor,
-            request(
-                &view.branch,
-                vec![source(&target, &view.branch, Selection::Standalone)],
-            ),
-        )
-        .unwrap();
-    let attached = evidence
-        .evidence
-        .iter()
-        .find(|item| item.content["prompt"] == "select subset")
-        .unwrap();
-    let evidence_ids: Vec<_> = attached.content["one_prompt_context"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| item["artifact_id"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(evidence_ids, expected);
-    let empty = evidence
-        .evidence
-        .iter()
-        .find(|item| item.content["prompt"] == "discard all")
-        .unwrap();
-    assert_eq!(empty.content["one_prompt_context"], serde_json::json!([]));
+        for audit in &audits {
+            assert!(records.iter().any(|record| {
+                record["type"] == "node"
+                    && record["node"]["kind"] == "prompt"
+                    && record["node"]["id"] == audit["prompt_node"]
+            }));
+        }
+        let view = store
+            .read_branch_view(&actor, &target.id, &branch.id)
+            .unwrap();
+        let evidence = store
+            .context_prepare(
+                &actor,
+                request(
+                    &view.branch,
+                    vec![source(&target, &view.branch, Selection::Standalone)],
+                ),
+            )
+            .unwrap();
+        let attached = evidence
+            .evidence
+            .iter()
+            .find(|item| item.content["prompt"] == "select subset")
+            .unwrap();
+        let evidence_ids: Vec<_> = attached.content["one_prompt_context"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["artifact_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(evidence_ids, expected);
+        let evidence_items = attached.content["one_prompt_context"].as_array().unwrap();
+        for (index, (item, full)) in evidence_items.iter().zip(&expected_texts).enumerate() {
+            if with_prefixes && index < 2 {
+                let bytes = [4, 6][index];
+                assert_eq!(item["text"], &full[..bytes]);
+                assert_eq!(item["prefix_bytes"], bytes);
+            } else {
+                assert_eq!(item["text"], *full);
+                assert!(item.get("prefix_bytes").is_none());
+            }
+            assert!(!item["sources"].as_array().unwrap().is_empty());
+        }
+        let empty = evidence
+            .evidence
+            .iter()
+            .find(|item| item.content["prompt"] == "discard all")
+            .unwrap();
+        assert_eq!(empty.content["one_prompt_context"], serde_json::json!([]));
 
-    let (imported, _) = store
-        .import_jsonl(&actor, &bytes, binding("/fixture"))
-        .unwrap();
-    let imported_records = archive_records(&store.export_jsonl(&actor, &imported.id).unwrap());
-    let imported_ids = archived_projection(&imported_records, "select subset").unwrap();
-    let imported_texts: Vec<_> = imported_ids
-        .iter()
-        .map(|id| {
-            imported_records
-                .iter()
-                .find(|record| record["type"] == "artifact" && record["artifact"]["id"] == *id)
-                .unwrap()["artifact"]["text"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
-    assert_eq!(imported_texts, expected_texts);
-    assert_eq!(
-        archived_projection(&imported_records, "discard all"),
-        Some(Vec::new())
-    );
-    assert_eq!(store.usage(&actor, &imported.id).unwrap().model_calls, 0);
+        let (imported, _) = store
+            .import_jsonl(&actor, &bytes, binding("/fixture"))
+            .unwrap();
+        let imported_records = archive_records(&store.export_jsonl(&actor, &imported.id).unwrap());
+        assert_eq!(
+            imported_records[0]["version"],
+            if with_prefixes { 4 } else { 3 }
+        );
+        let imported_projection =
+            archived_projection_record(&imported_records, "select subset").unwrap();
+        assert_eq!(
+            imported_projection.get("prefix_bytes"),
+            projection_record.get("prefix_bytes")
+        );
+        let imported_ids = archived_projection(&imported_records, "select subset").unwrap();
+        let imported_texts: Vec<_> = imported_ids
+            .iter()
+            .map(|id| {
+                imported_records
+                    .iter()
+                    .find(|record| record["type"] == "artifact" && record["artifact"]["id"] == *id)
+                    .unwrap()["artifact"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(imported_texts, expected_texts);
+        assert_eq!(
+            archived_projection(&imported_records, "discard all"),
+            Some(Vec::new())
+        );
+        assert_eq!(store.usage(&actor, &imported.id).unwrap().model_calls, 0);
+        if with_prefixes {
+            // Correct checksums cannot legitimize malformed or downgraded prefix evidence.
+            let count = store.list(&actor).unwrap().len();
+            for invalid in [
+                serde_json::json!([1, 6, null]), // split UTF-8
+                serde_json::json!([0, 6, null]),
+                serde_json::json!([65536, 6, null]),
+                serde_json::json!([null, null, null]),
+                serde_json::json!([4, 6]),
+                serde_json::json!([expected_texts[0].len(), 6, null]), // noncanonical full bound
+            ] {
+                let mut malformed = records.clone();
+                let row = malformed
+                    .iter_mut()
+                    .find(|row| {
+                        row["type"] == "prompt_projection"
+                            && row["prompt_node"] == projection_record["prompt_node"]
+                    })
+                    .unwrap();
+                row["prefix_bytes"] = invalid;
+                assert!(store
+                    .import_jsonl(&actor, &encode_archive(&malformed), binding("/fixture"))
+                    .is_err());
+                assert_eq!(store.list(&actor).unwrap().len(), count);
+            }
+            let mut downgraded = records.clone();
+            downgraded[0]["version"] = serde_json::json!(3);
+            assert!(store
+                .import_jsonl(&actor, &encode_archive(&downgraded), binding("/fixture"))
+                .is_err());
+            assert_eq!(store.list(&actor).unwrap().len(), count);
+        }
+    }
 }
 
 struct ReverseContext {

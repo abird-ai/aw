@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Signed checkpoint `f1ad21c` composes checked native State declarations and typed owner handles through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Signed checkpoint `d0b1fd5` adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter. Signed checkpoint `ac016eb` binds pending-context captures to original admission; signed `dc7dce8` preserves durable order, repetitions and empty evidence through ContextFlow, archive and replication (Store schema 69). Signed checkpoint `5ee840e` adds typed native ContextProgram ordering on the original Agent. The next uncommitted slice adds explicit selected/discarded attachment partitions through that same preparation and admission path, preserving full-set authority/capture and selected-only evidence. Live Context-role replacement, truncation and later-segment semantics remain open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Signed checkpoint `f1ad21c` composes checked native State declarations and typed owner handles through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Signed checkpoint `d0b1fd5` adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter. Signed checkpoint `ac016eb` binds pending-context captures to original admission; signed `dc7dce8` preserves durable order, repetitions and empty evidence through ContextFlow, archive and replication (Store schema 69). Signed checkpoint `5ee840e` adds native ContextProgram ordering; signed `51ce053` adds explicit selected/discarded partitions under original full-set authority and admission. The next uncommitted slice adds exact bounded UTF-8 prefixes with per-occurrence evidence through Store schema 70, archive v4 and replica v5, retaining legacy full-text representations. Live Context-role replacement, broader source selection and later-segment semantics remain open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -2238,7 +2238,7 @@ Context registration/live replacement is introduced. The existing host-attested
 Context component remains unchanged. This is executable native pending ordering;
 general selection/disposition/truncation and later-segment semantics remain targets.
 
-### Implemented explicit native Context selection/discard (uncommitted)
+### Implemented explicit native Context selection/discard (`51ce053`)
 
 `ContextProjection::with_discarded(selected, discarded)` explicitly partitions
 the entire original captured set. Selected IDs carry provider order; discarded
@@ -2268,12 +2268,55 @@ Discarded pending application facts stay with the local original Store; they do
 not become prompt evidence or a new portable application ledger. Existing archive
 and replica formats carry selected full-artifact evidence unchanged.
 
-**Truncation remains a separate evidence boundary.** Current prompt readback
-reconstructs full immutable artifact text from selected artifact IDs. A provider
-prefix therefore needs exact per-occurrence bounds/content semantics through
-Store readback, archive and replica contracts before execution; filtering text
-alone would misdescribe what was supplied. No implicit carry-forward/rebase,
-partial text, new source lookup or later-segment retention is implemented here.
+**That checkpoint retained full text.** Its prompt readback reconstructed full
+immutable artifacts from selected IDs. Prefix execution required the exact
+per-occurrence evidence extension below; provider-only filtering would have
+misdescribed what was supplied. No implicit carry-forward/rebase, new source
+lookup or later-segment retention is introduced by subset selection.
+
+### Implemented exact native Context prefixes (uncommitted)
+
+`ContextPrefix::new(bytes)` validates a positive byte bound no greater than
+`MAX_SUMMARY_OUTPUT`; `text(&str)` requires an exact UTF-8 boundary, length within
+the original text and nonblank output. No rounding or clamping. The native value
+has no serde/authority semantics. `ContextProjection::with_prefix(id, prefix)`
+targets an already selected attachment occurrence; duplicate, discarded or unknown
+targets refuse. Bounds align with selected IDs, so repeated artifacts may have
+different prefixes. Existing ordering and discard constructors retain full text.
+
+`apply` validates the entire partition and every requested prefix before moving
+or truncating any block. Selected text becomes the exact prefix; identity and full
+source evidence remain. Discarded originals remain complete. `reorder` refuses
+prefix intent. Native full-length requests are valid no-ops; Store canonicalizes
+their unchanged result to absent bounds. Original Agent integration, full-set
+capture, pre-callback budgets and current-authority checks are unchanged.
+
+Store schema 70 adds nullable `prefix_bytes_json` to the original immutable
+`context_prompt_projections` row. Existing rows retain NULL and byte-identical
+artifact-ID JSON; no backfill or second fact table. An optional vector aligns with
+ordered artifact occurrences: each None is full content, each Some is a strict
+prefix. A present vector must have equal length and at least one strict prefix.
+Admission compares selected text to immutable artifact text, rejects arbitrary
+edits and derives canonical bounds. Shared Store validation/readback reuses the
+core UTF-8 rules. Prompt evidence includes exact text and optional `prefix_bytes`
+only for shortened occurrences, while retaining full source references.
+
+The provider receives that exact prefix inside the original derived-context
+wrapper. ContextBlock/HistoryState and JSONL v1 serialization remain unchanged;
+no synthetic marker is appended to artifact text.
+
+Archive PromptProjection and WorkspaceReplicaPromptProjection gain optional
+`prefix_bytes`, omitted for full content. Actual prefixes require archive v4 or
+replica v5; legacy full exports retain v1–v3/v3–v4 bytes and semantics respectively.
+Replica v5 has a distinct signing transcript. Import checks canonical bounds
+against immutable artifact text before mutation, retains per-occurrence alignment
+during ID remapping, and compares both order and prefix metadata for existing
+prompts. Downgrade, retrofit or changed bounds refuse through original owners.
+
+This delivers exact prefix truncation for captured pending artifacts, with
+existing explicit discard and selected-only provenance. It adds no new source
+lookup, arbitrary editing/range selection, paid compression, live Context-role
+activation or later-segment retention guarantee.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

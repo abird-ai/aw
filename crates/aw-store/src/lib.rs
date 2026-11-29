@@ -386,7 +386,9 @@ const AUXILIARY_HARNESS_QUIESCENCE_SCHEMA: &str =
     include_str!("../migrations/068_auxiliary_harness_quiescence.sql");
 const PROMPT_CONTEXT_PROJECTION_SCHEMA: &str =
     include_str!("../migrations/069_prompt_context_projections.sql");
-const LATEST_SCHEMA_VERSION: i64 = 69;
+const PROMPT_CONTEXT_PREFIX_SCHEMA: &str =
+    include_str!("../migrations/070_prompt_context_prefixes.sql");
+const LATEST_SCHEMA_VERSION: i64 = 70;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -3123,6 +3125,15 @@ fn initialize(c: &mut Connection) -> Result<()> {
         )?;
     }
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
+    if current == 69 {
+        migrate_source_schema(
+            c,
+            70,
+            "prompt-context-prefixes",
+            PROMPT_CONTEXT_PREFIX_SCHEMA,
+        )?;
+    }
+    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     if current >= 38 {
         job_exposure::normalize_agent_exposures(c)?;
     }
@@ -5341,6 +5352,10 @@ mod session_view_regressions {
 
     #[test]
     fn prompt_projection_upgrade_preserves_legacy_membership_and_exact_order() {
+        let full = |artifact_ids| context::PromptContextProjection {
+            artifact_ids,
+            prefix_bytes: None,
+        };
         let (store, actor, session, branch) = read_fixture();
         let mut c = store.connection().unwrap();
         for prompt in ["n_projection", "n_empty_projection"] {
@@ -5399,47 +5414,51 @@ mod session_view_regressions {
             "ca_projection_a".into(),
             "ca_projection_b".into(),
         ];
-        context::record_prompt_projection(&c, "n_projection", &exact).unwrap();
-        context::record_prompt_projection(&c, "n_projection", &exact).unwrap();
+        context::record_prompt_projection(&c, "n_projection", &full(exact.clone())).unwrap();
+        context::record_prompt_projection(&c, "n_projection", &full(exact.clone())).unwrap();
         assert_eq!(
             context::prompt_projection(&c, "n_projection").unwrap(),
-            Some(exact.clone())
+            Some(full(exact.clone()))
         );
         assert_eq!(
             context::prompt_artifacts(&c, "n_projection").unwrap(),
             exact
         );
-        assert!(
-            context::record_prompt_projection(&c, "n_projection", &["ca_projection_a".into()])
-                .is_err()
-        );
+        assert!(context::record_prompt_projection(
+            &c,
+            "n_projection",
+            &full(vec!["ca_projection_a".into()])
+        )
+        .is_err());
         assert!(matches!(
             context::record_prompt_projection(
                 &c,
                 "n_projection",
-                &[
+                &full(vec![
                     "ca_projection_a".into(),
                     "ca_projection_b".into(),
                     "ca_projection_b".into()
-                ]
+                ])
             ),
             Err(Error::Conflict(_))
         ));
         assert!(context::record_prompt_projection(
             &c,
             "n_projection",
-            &vec!["ca_projection_a".into(); 9]
+            &full(vec!["ca_projection_a".into(); 9])
         )
         .is_err());
-        assert!(context::record_prompt_projection(&c, &session.root_node, &[]).is_err());
+        assert!(
+            context::record_prompt_projection(&c, &session.root_node, &full(Vec::new())).is_err()
+        );
         assert_eq!(
             context::prompt_projection(&c, "n_empty_projection").unwrap(),
             None
         );
-        context::record_prompt_projection(&c, "n_empty_projection", &[]).unwrap();
+        context::record_prompt_projection(&c, "n_empty_projection", &full(Vec::new())).unwrap();
         assert_eq!(
             context::prompt_projection(&c, "n_empty_projection").unwrap(),
-            Some(Vec::new())
+            Some(full(Vec::new()))
         );
         assert!(c.execute("UPDATE context_prompt_projections SET artifact_ids_json='[]' WHERE prompt_node='n_projection'", []).is_err());
         assert!(c
@@ -5448,11 +5467,70 @@ mod session_view_regressions {
                 []
             )
             .is_err());
+        // Exercise the actual 69 -> 70 migration with retained exact full rows.
+        let old_bytes: String = c.query_row(
+            "SELECT artifact_ids_json FROM context_prompt_projections WHERE prompt_node='n_projection'",
+            [], |row| row.get(0),
+        ).unwrap();
+        c.execute_batch(
+            "ALTER TABLE context_prompt_projections DROP COLUMN prefix_bytes_json;
+             PRAGMA user_version=69;
+             UPDATE store_meta SET value='69' WHERE key='schema_epoch';
+             UPDATE schema_meta SET schema_epoch=69,activation_epoch=69 WHERE singleton=1;
+             UPDATE migration_lease SET current_epoch=69 WHERE singleton=1;",
+        )
+        .unwrap();
         initialize(&mut c).unwrap();
+        let upgraded: (String, Option<String>) = c.query_row(
+            "SELECT artifact_ids_json,prefix_bytes_json FROM context_prompt_projections WHERE prompt_node='n_projection'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(upgraded, (old_bytes, None));
         assert_eq!(
             context::prompt_projection(&c, "n_projection").unwrap(),
-            Some(exact)
+            Some(full(exact))
         );
+        assert!(c.execute("UPDATE context_prompt_projections SET prefix_bytes_json='[1,null,null]' WHERE prompt_node='n_projection'", []).is_err());
+        assert!(c
+            .execute(
+                "DELETE FROM context_prompt_projections WHERE prompt_node='n_projection'",
+                []
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn prompt_prefix_evidence_requires_canonical_strict_utf8_bounds() {
+        let projection = context::PromptContextProjection {
+            artifact_ids: vec!["ca_same".into(), "ca_same".into()],
+            prefix_bytes: Some(vec![Some(2), None]),
+        };
+        assert_eq!(projection.text_at(0, "évidence").unwrap(), "é");
+        assert_eq!(projection.text_at(1, "évidence").unwrap(), "évidence");
+        for prefixes in [
+            vec![],
+            vec![None, None],
+            vec![Some(0), None],
+            vec![Some(1), None],
+            vec![Some("évidence".len()), None],
+            vec![Some(100), None],
+        ] {
+            let invalid = context::PromptContextProjection {
+                artifact_ids: projection.artifact_ids.clone(),
+                prefix_bytes: Some(prefixes),
+            };
+            assert!(invalid.text_at(0, "évidence").is_err());
+        }
+        let whitespace = context::PromptContextProjection {
+            artifact_ids: vec!["ca_space".into()],
+            prefix_bytes: Some(vec![Some(2)]),
+        };
+        assert!(whitespace.text_at(0, "  evidence").is_err());
+        let full = context::PromptContextProjection {
+            artifact_ids: projection.artifact_ids,
+            prefix_bytes: None,
+        };
+        assert_eq!(full.text_at(0, "évidence").unwrap(), "évidence");
     }
 
     #[test]

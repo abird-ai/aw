@@ -6,7 +6,58 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current explicit Context selection/discard checkpoint — 2026-11-29
+## Current exact Context prefix checkpoint — 2026-11-29
+
+The authorized selection/discard slice is signed as
+`51ce053729da8b50e1f6f09a9dd0e90f88f7df95`
+(`feat(context): admit explicit context selection and discard`), exact parent
+`5ee840e123c73789c845aba665c86ca2ce4c80ba`. Exactly thirteen owned paths and
+the SSH signature verified; unrelated index entries preserved. Existing `main`
+is 10 ahead / 0 behind locally recorded `origin/main`
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The following exact prefix slice is **uncommitted**.
+
+- `ContextPrefix` and `ContextProjection::with_prefix` select exact bounded
+  nonblank UTF-8 prefixes for selected attachment occurrences. All bounds and
+  the full selected/discarded partition validate before any movement/truncation.
+  Full-length native requests are no-ops; original text identity/source evidence
+  and full capture/current authority remain.
+- Store schema 70 adds nullable per-occurrence bounds to the existing immutable
+  prompt projection row. Legacy full rows keep NULL and original bytes. Admission
+  derives bounds from actual prefix text against immutable artifacts, canonicalizes
+  full text to absent bounds, and preserves original atomic discard/consumption.
+- Readback returns exact supplied text plus optional prefix_bytes for shortened
+  occurrences and full original source references. Artifact bodies remain intact.
+  ContextBlock/HistoryState/JSONL v1 and the provider wrapper are unchanged.
+- Archive v4 and replica v5 carry actual prefix evidence through original
+  validation, remapping, signature and immutable collision owners. Full-text
+  data retains existing archive v1–v3 and replica v3/v4 serialization/transcripts.
+  Changed prefixes, malformed bounds, downgrade and retrofit refuse.
+
+**57 distinct tests pass:** 9 core, 11 Store migration/views, 32 ContextFlow,
+3 replica, 1 identity continuity and 1 native harness activation/restart. Three
+strict core/Store feature cuts are warning-free; default/minimal CLI builds pass
+with minimal's two known warnings. All ten Rust files and the new migration pass
+formatting/whitespace checks. Full owned outputs were inspected and ACKed.
+A test-only Store listing-method compile error was corrected before the successful
+ContextFlow run; no production correction was needed. Exact commands are in TODO.
+
+Eighteen owned paths remain unstaged: ten Rust files, new migration 070 and seven
+existing docs (seventeen tracked, one new); scoped index empty. No manifest,
+lockfile or dependency change. Rust/Cargo 1.95.0 tested; pinned 1.98.1 remains
+unqualified. No second commit or push.
+
+Next: checked native Context-role registration, preparation and live replacement
+through the existing registry/resolver and original adopted Agent driver. Preserve
+exact unchanged dependencies, fixed host composition, CAS/replay/admission and
+current authority. The current program remains fixed native Agent configuration.
+Broader source selection, arbitrary editing/ranges, paid compression, later-segment
+semantics, concrete State values/CAS/migration, Strategy/Toolset composition,
+remaining auxiliary selection, admitted old/new overlap, generalized retirement
+and full HP-1–3/V1–V7 remain open. UX/staging, unrelated work and the frozen physical
+Sandbox remain preserved.
+
+## Prior explicit Context selection/discard checkpoint — 2026-11-29
 
 The authorized native ordering slice is signed as
 `5ee840e123c73789c845aba665c86ca2ce4c80ba`

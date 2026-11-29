@@ -455,9 +455,22 @@ pub(crate) fn consume_pending(
     discarded: &[ContextBlock],
     prompt: &str,
 ) -> Result<()> {
+    let mut prefixes = Vec::with_capacity(blocks.len());
     for block in blocks {
         let refs = artifact_refs(c, &block.artifact_id)?;
         let a = artifact_in(c, &block.artifact_id)?;
+        if !a.text.starts_with(&block.text) {
+            return Err(Error::Conflict(
+                "context projection changed original artifact text",
+            ));
+        }
+        let prefix = if block.text.len() == a.text.len() {
+            None
+        } else {
+            aw_agent_core::ContextPrefix::new(block.text.len())?.text(&a.text)?;
+            Some(block.text.len())
+        };
+        prefixes.push(prefix);
         super::materialized::link_artifact_facts_to_node(c, &block.artifact_id, prompt)?;
         add_dependencies(c, prompt, &refs)?;
         add_derivations(c, prompt, actor, &refs, &a.plan.release_versions)?;
@@ -496,7 +509,11 @@ pub(crate) fn consume_pending(
         .iter()
         .map(|block| block.artifact_id.clone())
         .collect();
-    super::record_prompt_projection(c, prompt, &artifacts)
+    let projection = super::PromptContextProjection {
+        artifact_ids: artifacts,
+        prefix_bytes: prefixes.iter().any(Option::is_some).then_some(prefixes),
+    };
+    super::record_prompt_projection(c, prompt, &projection)
 }
 
 fn add_derivations(

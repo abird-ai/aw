@@ -1194,10 +1194,66 @@ fn prompt_membership(c: &Connection, prompt: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn validate_prompt_projection(c: &Connection, prompt: &str, artifacts: &[String]) -> Result<()> {
-    if artifacts.len() > 8 {
-        return Err(Error::Limit("prompt context projection bound"));
+/// Exact per-occurrence content bounds. None preserves original full-artifact
+/// representation; present bounds contain at least one strict UTF-8 prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PromptContextProjection {
+    pub artifact_ids: Vec<String>,
+    pub prefix_bytes: Option<Vec<Option<usize>>>,
+}
+
+impl PromptContextProjection {
+    pub(crate) fn validate_shape(&self) -> Result<()> {
+        if self.artifact_ids.len() > 8 {
+            return Err(Error::Limit("prompt context projection bound"));
+        }
+        if self
+            .artifact_ids
+            .iter()
+            .any(|id| id.is_empty() || id.len() > 128)
+        {
+            return Err(Error::Protocol("invalid prompt context artifact identity"));
+        }
+        if let Some(prefixes) = &self.prefix_bytes {
+            if prefixes.len() != self.artifact_ids.len() || prefixes.iter().all(Option::is_none) {
+                return Err(Error::Protocol("noncanonical prompt context prefix bounds"));
+            }
+            for bytes in prefixes.iter().flatten() {
+                aw_agent_core::ContextPrefix::new(*bytes)?;
+            }
+        }
+        Ok(())
     }
+
+    pub(crate) fn text_at<'a>(&self, index: usize, text: &'a str) -> Result<&'a str> {
+        self.validate_shape()?;
+        if index >= self.artifact_ids.len() {
+            return Err(Error::Protocol("prompt context occurrence unavailable"));
+        }
+        match self
+            .prefix_bytes
+            .as_ref()
+            .and_then(|prefixes| prefixes[index])
+        {
+            Some(bytes) => {
+                if bytes >= text.len() {
+                    return Err(Error::Protocol(
+                        "prompt context bound must be a strict prefix",
+                    ));
+                }
+                aw_agent_core::ContextPrefix::new(bytes)?.text(text)
+            }
+            None => Ok(text),
+        }
+    }
+}
+
+fn validate_prompt_projection(
+    c: &Connection,
+    prompt: &str,
+    projection: &PromptContextProjection,
+) -> Result<()> {
+    projection.validate_shape()?;
     let is_prompt: bool = db(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?1 AND kind='prompt')",
         [prompt],
@@ -1209,28 +1265,46 @@ fn validate_prompt_projection(c: &Connection, prompt: &str, artifacts: &[String]
         ));
     }
     let membership: BTreeSet<_> = prompt_membership(c, prompt)?.into_iter().collect();
-    if artifacts.iter().cloned().collect::<BTreeSet<_>>() != membership {
+    if projection
+        .artifact_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        != membership
+    {
         return Err(Error::Conflict(
             "prompt context projection differs from attachment membership",
         ));
     }
+    if projection.prefix_bytes.is_some() {
+        for (index, id) in projection.artifact_ids.iter().enumerate() {
+            let artifact = artifact_in(c, id)?;
+            projection.text_at(index, &artifact.text)?;
+        }
+    }
     Ok(())
 }
 
-/// Exact admitted order, including repeated artifacts and an explicit empty set.
-/// Legacy absence carries no order evidence; membership still owns provenance.
-pub(crate) fn prompt_projection(c: &Connection, prompt: &str) -> Result<Option<Vec<String>>> {
-    let body: Option<String> = db(c
+/// Exact admitted order/content, including repeated artifacts and explicit empty.
+/// Legacy absence carries no projection evidence; membership owns provenance.
+pub(crate) fn prompt_projection(
+    c: &Connection,
+    prompt: &str,
+) -> Result<Option<PromptContextProjection>> {
+    let body: Option<(String, Option<String>)> = db(c
         .query_row(
-            "SELECT artifact_ids_json FROM context_prompt_projections WHERE prompt_node=?1",
+            "SELECT artifact_ids_json,prefix_bytes_json FROM context_prompt_projections WHERE prompt_node=?1",
             [prompt],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional())?;
-    body.map(|body| {
-        let artifacts: Vec<String> = decode(&body)?;
-        validate_prompt_projection(c, prompt, &artifacts)?;
-        Ok(artifacts)
+    body.map(|(artifacts, prefixes)| {
+        let projection = PromptContextProjection {
+            artifact_ids: decode(&artifacts)?,
+            prefix_bytes: prefixes.map(|body| decode(&body)).transpose()?,
+        };
+        validate_prompt_projection(c, prompt, &projection)?;
+        Ok(projection)
     })
     .transpose()
 }
@@ -1239,14 +1313,14 @@ pub(crate) fn prompt_projection(c: &Connection, prompt: &str) -> Result<Option<V
 pub(crate) fn record_prompt_projection(
     c: &Connection,
     prompt: &str,
-    artifacts: &[String],
+    projection: &PromptContextProjection,
 ) -> Result<()> {
-    validate_prompt_projection(c, prompt, artifacts)?;
+    validate_prompt_projection(c, prompt, projection)?;
     db(c.execute(
-        "INSERT OR IGNORE INTO context_prompt_projections(prompt_node,artifact_ids_json) VALUES(?1,?2)",
-        params![prompt, json(&artifacts)?],
+        "INSERT OR IGNORE INTO context_prompt_projections(prompt_node,artifact_ids_json,prefix_bytes_json) VALUES(?1,?2,?3)",
+        params![prompt, json(&projection.artifact_ids)?, projection.prefix_bytes.as_ref().map(json).transpose()?],
     ))?;
-    if prompt_projection(c, prompt)?.as_deref() != Some(artifacts) {
+    if prompt_projection(c, prompt)?.as_ref() != Some(projection) {
         return Err(Error::Conflict("prompt context projection is immutable"));
     }
     Ok(())
@@ -1254,12 +1328,27 @@ pub(crate) fn record_prompt_projection(
 
 pub(crate) fn prompt_artifacts(c: &Connection, prompt: &str) -> Result<Vec<String>> {
     match prompt_projection(c, prompt)? {
-        Some(artifacts) => Ok(artifacts),
+        Some(projection) => Ok(projection.artifact_ids),
         None => prompt_membership(c, prompt),
     }
 }
 fn prompt_evidence(c: &Connection, prompt: &str) -> Result<Vec<serde_json::Value>> {
-    prompt_artifacts(c,prompt)?.into_iter().map(|id|{let a=artifact_in(c,&id)?;Ok(serde_json::json!({"artifact_id":id,"text":a.text,"sources":a.plan.dependencies,"unverified":a.imported_unverified}))}).collect()
+    let projection = match prompt_projection(c, prompt)? {
+        Some(projection) => projection,
+        None => PromptContextProjection {
+            artifact_ids: prompt_membership(c, prompt)?,
+            prefix_bytes: None,
+        },
+    };
+    projection.artifact_ids.iter().enumerate().map(|(index, id)| {
+        let artifact = artifact_in(c, id)?;
+        let text = projection.text_at(index, &artifact.text)?;
+        let mut evidence = serde_json::json!({"artifact_id":id,"text":text,"sources":artifact.plan.dependencies,"unverified":artifact.imported_unverified});
+        if let Some(bytes) = projection.prefix_bytes.as_ref().and_then(|prefixes| prefixes[index]) {
+            evidence["prefix_bytes"] = serde_json::json!(bytes);
+        }
+        Ok(evidence)
+    }).collect()
 }
 
 /// A read grant is not permission to send derived facts to an arbitrary model.

@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`5ee840e123c73789c845aba665c86ca2ce4c80ba`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard.
+- Current signed checkpoint HEAD: **`51ce053729da8b50e1f6f09a9dd0e90f88f7df95`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -36,7 +36,7 @@ This is the current synthesis and continuation record. It preserves the design, 
 > exactly ten owned paths and the SSH signature verified. Residual custody preserves
 > Closing/Held and the live route until original cleanup and current-revision retry.
 > Its five focused tests and strict default/durable and CLI checks remain recorded.
-> `main` is now 9 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
+> `main` is now 10 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
 >
 > Native State declarations are now signed as
 > `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`, exact parent `044d82d`;
@@ -100,7 +100,9 @@ This is the current synthesis and continuation record. It preserves the design, 
 > and scoped whitespace pass; owned outputs were fully inspected and ACKed.
 > Exact commands and limits are in that dated TODO checkpoint.
 >
-> The **uncommitted explicit selection/discard slice** extends ContextProjection
+> Explicit selection/discard is signed as
+> `51ce053729da8b50e1f6f09a9dd0e90f88f7df95`, exact parent `5ee840e`;
+> all thirteen owned paths and the SSH signature verified. It extends ContextProjection
 > with a bounded complete partition of captured attachment IDs. Shared validation
 > moves selected original blocks into provider order and returns explicitly
 > discarded originals. Existing complete-order APIs remain compatible.
@@ -114,12 +116,28 @@ This is the current synthesis and continuation record. It preserves the design, 
 > with minimal's two known warnings. Six-file formatting and scoped whitespace
 > pass. Initial Store guard-coercion and rollback fixture expectation failures
 > were corrected; full owned outputs were inspected and ACKed.
-> Thirteen tracked owned paths remain unstaged: six Rust and seven existing docs;
-> scoped index empty. Exact results and limits are in the latest TODO.
-> No new files, migration, wire contract, dependency or live Context-role replacement.
-> Product 0.15.0, Store schema 69, archive v3, replica v4 and JSONL v1 remain.
-> Truncation first needs exact per-occurrence projection evidence because current
-> readback reconstructs full artifact text. State values/CAS/migration, retirement,
+> Exact results and corrected failures are retained in the dated TODO checkpoint.
+>
+> The **uncommitted exact Context prefix slice** adds bounded native UTF-8 prefix
+> requests per selected attachment occurrence, validating all bounds before mutation.
+> Original full-set authority/capture, identity and provenance remain. Normal schema
+> 70 evolution adds nullable bounds to the existing immutable projection row without
+> legacy backfill. Readback retains exact supplied text and explicit prefix metadata.
+> Actual prefixes use archive v4 and replica v5; full data retains previous archive
+> v1–v3 / replica v3/v4 bytes and signing transcripts. Original imports validate
+> canonical bounds and preserve exact metadata through remapping and collision checks.
+> **57 distinct tests pass:** 9 core, 11 migration/views, 32 ContextFlow,
+> 3 replica, 1 identity continuity and 1 native harness. Three strict core/Store
+> cuts are warning-free; default/minimal CLI builds pass with two known minimal
+> warnings. Ten-file formatting and migration/scoped whitespace pass; full owned
+> output was inspected and ACKed. A fixture listing-method compile error was
+> corrected before successful validation; exact results are in the latest TODO.
+> Eighteen owned paths remain unstaged: ten Rust, one new migration, seven existing
+> docs (seventeen tracked, one new); scoped index empty.
+> Product 0.15.0, ContextBlock/HistoryState/JSONL v1 and shared Control/MCP methods
+> remain unchanged. No dependency or live Context-role replacement is added.
+> The next boundary is checked Context-role preparation/activation through the original
+> registry and adopted Agent driver. State values/CAS/migration, retirement,
 > later-segment semantics, admitted old/new overlap and
 > independent auxiliary selection remain open; HP-1–3 is not complete.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
@@ -1190,3 +1208,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `ac016eb867112b4249c229fafc6a59b581e552b6` | 2026-11-29 20:00:11 +08:00 | feat(context): bind pending blocks to original turn admission |
 | `dc7dce8db1887997fd617de75c443ce0fdb3124f` | 2026-11-29 20:22:29 +08:00 | feat(context): preserve original prompt projection order |
 | `5ee840e123c73789c845aba665c86ca2ce4c80ba` | 2026-11-29 20:49:03 +08:00 | feat(context): execute native pending context ordering |
+| `51ce053729da8b50e1f6f09a9dd0e90f88f7df95` | 2026-11-29 21:07:06 +08:00 | feat(context): admit explicit context selection and discard |

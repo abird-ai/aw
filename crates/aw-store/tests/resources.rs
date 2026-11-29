@@ -1419,8 +1419,9 @@ fn workspace_writer_failover_is_quorum_fenced_and_epoch_cas_guarded() {
 #[tokio::test]
 async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on_failback() {
     use aw_agent_core::{
-        AccountDescriptor, Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink,
-        Message, Provider, Usage,
+        AccountDescriptor, Agent, AgentOptions, CompletionFuture, CompletionMeta, ContextFuture,
+        ContextInput, ContextPrefix, ContextProgram, ContextProjection, DeltaSink, Message,
+        Provider, Usage,
     };
     use std::{future::pending, sync::Arc};
 
@@ -1444,8 +1445,33 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
             })
         }
     }
-    fn agent(actor: &PrincipalId) -> Agent {
-        Agent::builder(Arc::new(Echo), AgentOptions::new("replica-account", "m"))
+    struct PrefixContext(String);
+    impl ContextProgram for PrefixContext {
+        fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
+            Box::pin(async move {
+                let mut projection = ContextProjection::new(
+                    input
+                        .blocks()
+                        .iter()
+                        .map(|block| block.node_id.clone())
+                        .collect(),
+                )?;
+                let mut bytes = 3;
+                for block in input
+                    .blocks()
+                    .iter()
+                    .filter(|block| block.artifact_id == self.0)
+                {
+                    projection =
+                        projection.with_prefix(&block.node_id, ContextPrefix::new(bytes)?)?;
+                    bytes += 6;
+                }
+                Ok(projection)
+            })
+        }
+    }
+    fn agent(actor: &PrincipalId, program: Option<Arc<dyn ContextProgram>>) -> Agent {
+        let builder = Agent::builder(Arc::new(Echo), AgentOptions::new("replica-account", "m"))
             .account(
                 AccountDescriptor::personal(
                     "replica-account",
@@ -1455,9 +1481,13 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
                 ),
                 actor.clone(),
                 "local",
-            )
-            .build()
-            .unwrap()
+            );
+        match program {
+            Some(program) => builder.shared_context_program(program),
+            None => builder,
+        }
+        .build()
+        .unwrap()
     }
     fn sign(snapshot: &mut aw_store::WorkspaceReplicaSnapshot) -> String {
         snapshot.snapshot_sha256.clear();
@@ -1518,7 +1548,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
             None,
         )
         .unwrap();
-    let mut evidence_agent = agent(&actor);
+    let mut evidence_agent = agent(&actor, None);
     let (view, journal) = source
         .activate(&actor, &evidence.id, &evidence_branch.id)
         .unwrap();
@@ -1553,7 +1583,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
             &actor,
             &plan.id,
             "replica-a",
-            "First source observation",
+            "évidence first observation",
             None,
         )
         .unwrap();
@@ -1587,7 +1617,20 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
         .map(|(_, artifact)| artifact)
         .collect();
     assert_eq!(expected_projection.len(), 3);
-    let mut target_agent = agent(&actor);
+    let mut prefix = 3;
+    let expected_prefixes: Vec<_> = expected_projection
+        .iter()
+        .map(|id| {
+            if id == &first.id {
+                let bytes = prefix;
+                prefix += 6;
+                Some(bytes)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut target_agent = agent(&actor, Some(Arc::new(PrefixContext(first.id.clone()))));
     let (view, journal) = source.activate(&actor, &session.id, &branch.id).unwrap();
     target_agent
         .load_history(view.history, Some(Arc::new(journal)))
@@ -1640,12 +1683,18 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
     assert_eq!(snapshot.writer.writer_epoch, 2);
     assert_eq!(snapshot.writer.writer_node_id, target_node);
     assert_eq!(snapshot.sessions.len(), 2);
-    assert_eq!(snapshot.version, 4);
+    assert_eq!(snapshot.version, 5);
+    assert!(aw_store::workspace_replica_snapshot_transcript(&snapshot)
+        .starts_with(b"aw-workspace-replica-v5\0"));
     let projection_index = snapshot
         .prompt_projections
         .iter()
         .position(|row| row.artifact_ids == expected_projection)
         .unwrap();
+    assert_eq!(
+        snapshot.prompt_projections[projection_index].prefix_bytes,
+        Some(expected_prefixes)
+    );
     assert!(snapshot
         .prompt_projections
         .iter()
@@ -1705,6 +1754,26 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
         ))
     ));
 
+    let prefix_index = snapshot.prompt_projections[projection_index]
+        .prefix_bytes
+        .as_ref()
+        .unwrap()
+        .iter()
+        .position(Option::is_some)
+        .unwrap();
+    let mut changed_prefix = snapshot.clone();
+    changed_prefix.prompt_projections[projection_index]
+        .prefix_bytes
+        .as_mut()
+        .unwrap()[prefix_index] = Some(5);
+    let signature = sign(&mut changed_prefix);
+    assert!(matches!(
+        target.import_workspace_replica_snapshot(&actor, &source_node, &changed_prefix, &signature),
+        Err(aw_agent_core::Error::Conflict(
+            "Workspace replica exact prompt projection collision"
+        ))
+    ));
+
     let mut changed_artifact = snapshot.clone();
     let artifact = &mut changed_artifact.artifacts[0];
     artifact.body["text"] = serde_json::json!("changed immutable observation");
@@ -1729,6 +1798,59 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
         ),
         Err(aw_agent_core::Error::Conflict(
             "context artifact ID collision during Workspace replica import"
+        ))
+    ));
+
+    // Full-text v4 bytes and signatures stay compatible; prefix evidence is immutable.
+    let mut full = snapshot.clone();
+    full.version = 4;
+    for row in &mut full.prompt_projections {
+        row.prefix_bytes = None;
+    }
+    let full_signature = sign(&mut full);
+    let full_json = serde_json::to_string(&full).unwrap();
+    let full_value = serde_json::to_value(&full).unwrap();
+    assert!(full_value["prompt_projections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row.get("prefix_bytes").is_none()));
+    let decoded: aw_store::WorkspaceReplicaSnapshot = serde_json::from_str(&full_json).unwrap();
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), full_json);
+    assert!(aw_store::workspace_replica_snapshot_transcript(&full)
+        .starts_with(b"aw-workspace-replica-v4\0"));
+    assert!(matches!(
+        target.import_workspace_replica_snapshot(&actor, &source_node, &full, &full_signature),
+        Err(aw_agent_core::Error::Conflict(
+            "Workspace replica exact prompt projection collision"
+        ))
+    ));
+    let full_target = SessionStore::in_memory().unwrap();
+    assert_eq!(bind_fixture_node(&full_target, 82), target_node);
+    assert_eq!(
+        trust_fixture_peer(&full_target, 81, "workspace-source"),
+        source_node
+    );
+    full_target
+        .import_workspace_replica_snapshot(&actor, &source_node, &full, &full_signature)
+        .unwrap();
+    let full_roundtrip = full_target
+        .export_workspace_replica_snapshot(&actor, &workspace.id, &source_node)
+        .unwrap();
+    assert_eq!(full_roundtrip.version, 4);
+    assert_eq!(
+        serde_json::to_value(&full_roundtrip.prompt_projections).unwrap(),
+        serde_json::to_value(&full.prompt_projections).unwrap()
+    );
+    assert!(matches!(
+        full_target.import_workspace_replica_snapshot(
+            &actor,
+            &source_node,
+            &snapshot,
+            &source_signature
+        ),
+        Err(aw_agent_core::Error::Conflict(
+            "Workspace replica exact prompt projection collision"
         ))
     ));
 
@@ -1779,7 +1901,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
         .prompt_projections
         .is_empty());
 
-    for invalid in 0..4 {
+    for invalid in 0..11 {
         let mut malformed = snapshot.clone();
         match invalid {
             0 => malformed.version = 3,
@@ -1789,9 +1911,24 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
             2 => malformed.prompt_projections[projection_index]
                 .artifact_ids
                 .clear(),
-            _ => {
+            3 => {
                 malformed.prompt_projections[projection_index].prompt_node =
                     session.root_node.clone()
+            }
+            4 => malformed.version = 4,
+            5 => malformed.prompt_projections[projection_index].prefix_bytes = Some(vec![Some(3)]),
+            6 => malformed.prompt_projections[projection_index].prefix_bytes = Some(vec![None; 3]),
+            _ => {
+                let bytes = match invalid {
+                    7 => 0,
+                    8 => 1, // Split the original leading multibyte character.
+                    9 => first.text.len() + 1,
+                    _ => first.text.len(), // Full text has canonical absent prefix metadata.
+                };
+                malformed.prompt_projections[projection_index]
+                    .prefix_bytes
+                    .as_mut()
+                    .unwrap()[prefix_index] = Some(bytes);
             }
         }
         let signature = sign(&mut malformed);

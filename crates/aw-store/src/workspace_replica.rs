@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 const LEGACY_WORKSPACE_REPLICA_VERSION: u16 = 3;
-const WORKSPACE_REPLICA_VERSION: u16 = 4;
+const ORDERED_WORKSPACE_REPLICA_VERSION: u16 = 4;
+const WORKSPACE_REPLICA_VERSION: u16 = 5;
 const MAX_REPLICA_BYTES: usize = 3 * 1024 * 1024;
 const MAX_REPLICA_SESSIONS: usize = 512;
 const MAX_REPLICA_WRITER_EVENTS: usize = 2048;
@@ -160,6 +161,8 @@ pub struct WorkspaceReplicaPromptAttachment {
 pub struct WorkspaceReplicaPromptProjection {
     pub prompt_node: String,
     pub artifact_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_bytes: Option<Vec<Option<usize>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -315,10 +318,10 @@ pub fn workspace_replica_snapshot_transcript(snapshot: &WorkspaceReplicaSnapshot
         snapshot.snapshot_sha256.as_bytes().to_vec(),
     ];
     let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(if snapshot.version == LEGACY_WORKSPACE_REPLICA_VERSION {
-        b"aw-workspace-replica-v3\0"
-    } else {
-        b"aw-workspace-replica-v4\0"
+    out.extend_from_slice(match snapshot.version {
+        LEGACY_WORKSPACE_REPLICA_VERSION => b"aw-workspace-replica-v3\0",
+        ORDERED_WORKSPACE_REPLICA_VERSION => b"aw-workspace-replica-v4\0",
+        _ => b"aw-workspace-replica-v5\0",
     });
     for field in fields {
         let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
@@ -976,11 +979,12 @@ fn load_context(
         let prompts = db(db(q.query_map([workspace_id], |r| r.get::<_, String>(0)))?
             .collect::<rusqlite::Result<Vec<_>>>())?;
         for prompt_node in prompts {
-            let artifact_ids = crate::context::prompt_projection(c, &prompt_node)?
+            let projection = crate::context::prompt_projection(c, &prompt_node)?
                 .ok_or(Error::Storage("missing exact prompt projection"))?;
             prompt_projections.push(WorkspaceReplicaPromptProjection {
                 prompt_node,
-                artifact_ids,
+                artifact_ids: projection.artifact_ids,
+                prefix_bytes: projection.prefix_bytes,
             });
         }
     }
@@ -1036,9 +1040,16 @@ fn load_context(
 fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
     if !matches!(
         snapshot.version,
-        LEGACY_WORKSPACE_REPLICA_VERSION | WORKSPACE_REPLICA_VERSION
+        LEGACY_WORKSPACE_REPLICA_VERSION
+            | ORDERED_WORKSPACE_REPLICA_VERSION
+            | WORKSPACE_REPLICA_VERSION
     ) || (snapshot.version == LEGACY_WORKSPACE_REPLICA_VERSION
         && !snapshot.prompt_projections.is_empty())
+        || (snapshot.version < WORKSPACE_REPLICA_VERSION
+            && snapshot
+                .prompt_projections
+                .iter()
+                .any(|row| row.prefix_bytes.is_some()))
         || snapshot.workspace.workspace_id != snapshot.writer.workspace_id
         || snapshot.workspace.domain_id != snapshot.domain.domain_id
         || snapshot.writer.domain_id != snapshot.domain.domain_id
@@ -1148,6 +1159,26 @@ fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
             return Err(Error::Conflict(
                 "Workspace replica exact prompt projection mismatch",
             ));
+        }
+        let projection = crate::context::PromptContextProjection {
+            artifact_ids: row.artifact_ids.clone(),
+            prefix_bytes: row.prefix_bytes.clone(),
+        };
+        projection.validate_shape()?;
+        if let Some(prefixes) = &projection.prefix_bytes {
+            for (index, id) in projection.artifact_ids.iter().enumerate() {
+                if prefixes[index].is_some() {
+                    let text = snapshot
+                        .artifacts
+                        .iter()
+                        .find(|artifact| &artifact.artifact_id == id)
+                        .and_then(|artifact| artifact.body["text"].as_str())
+                        .ok_or(Error::Protocol(
+                            "replica prefix requires immutable artifact text",
+                        ))?;
+                    projection.text_at(index, text)?;
+                }
+            }
         }
     }
     let mut fact_links = BTreeSet::new();
@@ -1421,10 +1452,15 @@ impl SessionStore {
             .max()
             .unwrap_or(0);
         let mut snapshot = WorkspaceReplicaSnapshot {
-            version: if prompt_projections.is_empty() {
+            version: if prompt_projections
+                .iter()
+                .any(|row| row.prefix_bytes.is_some())
+            {
+                WORKSPACE_REPLICA_VERSION
+            } else if prompt_projections.is_empty() {
                 LEGACY_WORKSPACE_REPLICA_VERSION
             } else {
-                WORKSPACE_REPLICA_VERSION
+                ORDERED_WORKSPACE_REPLICA_VERSION
             },
             source_store_id,
             source_node_id,
@@ -1628,7 +1664,7 @@ impl SessionStore {
         let prompt_projections: std::collections::BTreeMap<_, _> = snapshot
             .prompt_projections
             .iter()
-            .map(|row| (row.prompt_node.as_str(), &row.artifact_ids))
+            .map(|row| (row.prompt_node.as_str(), row))
             .collect();
         for session in &snapshot.sessions {
             for object in &session.nodes {
@@ -1642,7 +1678,12 @@ impl SessionStore {
                 ))?;
                 if exists {
                     let current = crate::context::prompt_projection(&tx, &object.node.id)?;
-                    if current.as_ref() != prompt_projections.get(object.node.id.as_str()).copied()
+                    if current
+                        .as_ref()
+                        .map(|value| (&value.artifact_ids, &value.prefix_bytes))
+                        != prompt_projections
+                            .get(object.node.id.as_str())
+                            .map(|value| (&value.artifact_ids, &value.prefix_bytes))
                     {
                         return Err(Error::Conflict(
                             "Workspace replica exact prompt projection collision",
@@ -1807,7 +1848,14 @@ impl SessionStore {
             db(tx.execute("INSERT OR IGNORE INTO context_prompt_attachments(prompt_node,artifact_id) VALUES(?1,?2)",params![row.prompt_node,row.artifact_id]))?;
         }
         for row in &snapshot.prompt_projections {
-            crate::context::record_prompt_projection(&tx, &row.prompt_node, &row.artifact_ids)?;
+            crate::context::record_prompt_projection(
+                &tx,
+                &row.prompt_node,
+                &crate::context::PromptContextProjection {
+                    artifact_ids: row.artifact_ids.clone(),
+                    prefix_bytes: row.prefix_bytes.clone(),
+                },
+            )?;
         }
         for session in &snapshot.sessions {
             db(tx.execute(

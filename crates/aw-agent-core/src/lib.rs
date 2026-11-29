@@ -62,7 +62,9 @@ pub use compaction::{
     CompactionPlan, CompactionPolicy, Decision as CompactionDecision, Mode as CompactionMode,
 };
 pub use completion::{CompletionMeta, Usage};
-pub use context_program::{ContextFuture, ContextInput, ContextProgram, ContextProjection};
+pub use context_program::{
+    ContextFuture, ContextInput, ContextPrefix, ContextProgram, ContextProjection,
+};
 pub use conversation::{
     usage_for, Conversation, InvocationRecord, Message, Outcome, Role, Turn, UsageSummary,
 };

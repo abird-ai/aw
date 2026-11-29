@@ -47,6 +47,8 @@ pub enum ExportLine {
     PromptProjection {
         prompt_node: String,
         artifact_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix_bytes: Option<Vec<Option<usize>>>,
     },
     Node {
         node: Node,
