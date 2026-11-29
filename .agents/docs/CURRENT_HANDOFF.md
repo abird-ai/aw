@@ -6,7 +6,40 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current routing Hook admission checkpoint — 2026-11-29
+## Current planner Hook admission checkpoint — 2026-11-29
+
+Signed/pushed `main`: `f33c8c29219836ad76092e8ccc7b71d10bfed8f7` on exact parent
+`484c75ccfd0423397211f28f6edbddc17f3053f8`. Remote `main` was verified at that commit.
+It contains the preserved ordered-Hook slice, original-driver native resolver,
+exact routing admission and their documentation. The next planner slice is
+validated but remains uncommitted.
+
+`Agent::planner_executor()` captures the exact native chain, original Agent scope
+and custody. Routing and planner share only a small internal capture value.
+Scoped PlannerJournal ports check the original active parent run at all existing
+fences and paid begin. Current desired selection cannot retarget that source.
+The original begin transaction retains budget/state ownership and adds a private
+local `planner.started` fact with original parent run and model ordinal.
+`planner_harness_admission` checks current original-owner/Session/candidate access
+and exact historical coordinates, including after the parent finishes.
+
+Seven distinct focused tests pass: core planner 2, core routing 2, expanded Store
+planner 1, retained Store routing 1 and native admission/recovery 1. The planner
+fixture isolates wrong-Agent rejection using the same candidate/digest/generation,
+proves fixed-prefix order, awaited Before/After revocation, known 7/5 usage,
+private inspection and reopen. Strict core feature cuts and affected libraries,
+default/minimal CLI checks, owned formatting and scoped diff checks pass.
+Installed Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified.
+
+The planner path is native SDK/Store; no new CLI workflow or Control/MCP method.
+Existing active-parent/planner quiescence and auxiliary Defer rules remain intact.
+Next inspect reviewer admission through its original parent/root/evidence owners.
+Summary/ContextFlow still needs an exact target/custody contract and activation
+blocker; side/title needs an owned Hook admission seam. Overlap, continuation/state
+retirement and full HP-1–3/V1–V7 exits stay open. Exact commands and limits are in
+[the latest TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md).
+
+## Prior routing Hook admission checkpoint — 2026-11-29
 
 Same `main` HEAD: `484c75ccfd0423397211f28f6edbddc17f3053f8`; all continuation work
 remains uncommitted. Routing is now the first auxiliary owner with exact selected

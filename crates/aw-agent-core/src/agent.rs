@@ -415,7 +415,16 @@ impl Agent {
     }
     #[cfg(feature = "planner")]
     pub fn planner_executor(&self) -> Result<crate::PlannerExecutor> {
-        crate::PlannerExecutor::new(self.extensions.clone(), self.options.hook_timeout)
+        match &self.frozen_harness {
+            Some(harness) => crate::PlannerExecutor::from_harness(
+                harness,
+                self.execution_binding.as_ref().ok_or(Error::Denied(
+                    "harness planning requires the original Agent execution binding",
+                ))?,
+                self.options.hook_timeout,
+            ),
+            None => crate::PlannerExecutor::new(self.extensions.clone(), self.options.hook_timeout),
+        }
     }
     #[cfg(feature = "reviewer")]
     pub fn review_executor(&self) -> Result<crate::ReviewExecutor> {
@@ -495,8 +504,8 @@ impl Agent {
     ///
     /// Fixed host extensions run first and remain installed. Selected hooks run
     /// afterward through the original Turn dispatcher, with its validation,
-    /// cancellation and continuation gates. Routing executors capture this
-    /// chain with its exact Agent scope; other auxiliary executors keep their
+    /// cancellation and continuation gates. Routing and planner executors capture
+    /// this chain with its exact Agent scope; other auxiliary executors keep their
     /// original fixed host extensions.
     /// The trusted host resolves exact hooks and commits their matching durable
     /// binding before installing this guard. Custody is retained only for its

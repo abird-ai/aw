@@ -1,7 +1,7 @@
 use super::*;
 use aw_agent_core::{
-    InvocationContext, InvocationIdentity, InvocationPurpose, PlannerInput, PlannerJournal,
-    PlannerResult,
+    HarnessExecutionScope, InvocationContext, InvocationIdentity, InvocationPurpose, PlannerInput,
+    PlannerJournal, PlannerResult,
 };
 use aw_pipeline::{
     join_planner_results, planner_topological_order, PlannerEvidence, PlannerJoinReceipt,
@@ -31,6 +31,15 @@ pub struct PlannerOperationInfo {
     pub planned_at: Option<i64>,
     pub settled_at: Option<i64>,
     pub error: Option<String>,
+}
+
+/// Actual planner admission, distinct from its parent Turn's source provenance.
+/// `harness: None` records explicit fixed-host Hook execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannerHarnessAdmission {
+    pub parent_run_id: String,
+    pub ordinal: u32,
+    pub harness: Option<HarnessBinding>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -494,6 +503,137 @@ impl SessionStore {
         Ok(op)
     }
 
+    /// Inspect private execution evidence through its original owners. Missing
+    /// evidence remains uncaptured; it is never inferred from parent provenance.
+    pub fn planner_harness_admission(
+        &self,
+        actor: &PrincipalId,
+        operation_id: &str,
+    ) -> Result<Option<PlannerHarnessAdmission>> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let user = user_for_principal(&tx, actor)?
+            .ok_or(Error::Denied("planner operation unavailable"))?;
+        let owner: Option<String> = db(tx
+            .query_row(
+                "SELECT actor_user_id FROM planner_operations WHERE id=?1",
+                [operation_id],
+                |row| row.get(0),
+            )
+            .optional())?;
+        if owner.as_deref() != Some(user.as_str()) {
+            return Err(Error::Denied("planner operation unavailable"));
+        }
+        let (op, _) = planner_operation_row(&tx, operation_id)?;
+        authorize(&tx, &op.parent_session_id, actor, false)?;
+        let (store, payload) = {
+            let mut query = db(tx.prepare_cached(
+                "SELECT store_id,payload_json FROM commit_log
+                 WHERE entity_type='planner_operation' AND entity_id=?1
+                   AND kind='planner.started' LIMIT 2",
+            ))?;
+            let mut rows = db(query.query([operation_id]))?;
+            let Some(row) = db(rows.next())? else {
+                return Ok(None);
+            };
+            let store: String = db(row.get(0))?;
+            let payload: String = db(row.get(1))?;
+            if db(rows.next())?.is_some() {
+                return Err(Error::Storage("duplicate planner native admission fact"));
+            }
+            (store, payload)
+        };
+        if store != crate::store_scope::StoreId::load(&tx)?.as_str() {
+            return Err(Error::Conflict(
+                "planner admission belongs to another Store",
+            ));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct AdmissionFact {
+            schema: u32,
+            sync_scope: String,
+            operation_id: String,
+            root_id: String,
+            parent_run_id: String,
+            session_id: String,
+            branch_id: String,
+            turn_id: u64,
+            ordinal: u32,
+            agent_ref: Option<String>,
+            native_harness: Option<aw_agent_core::HarnessExecutionPin>,
+        }
+        let payload: serde_json::Value = decode(&payload)?;
+        if payload.get("native_harness").is_none() {
+            return Err(Error::Storage(
+                "planner admission lacks execution selection",
+            ));
+        }
+        let fact: AdmissionFact = serde_json::from_value(payload)
+            .map_err(|_| Error::Storage("invalid planner native admission fact"))?;
+        let root = crate::subagents::delegation_root_row(&tx, &op.root_id)?;
+        if fact.schema != 1
+            || fact.sync_scope != "local"
+            || fact.operation_id != op.id
+            || fact.root_id != op.root_id
+            || fact.session_id != op.parent_session_id
+            || fact.branch_id != op.parent_branch_id
+            || fact.turn_id != op.parent_turn_id
+            || fact.ordinal == 0
+            || fact.ordinal > root.model_attempts_started
+            || op.started_at.is_none()
+        {
+            return Err(Error::Storage(
+                "planner admission differs from original operation",
+            ));
+        }
+        let original_run: bool = db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs
+             WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND turn_id=?4)",
+            params![
+                fact.parent_run_id,
+                op.parent_session_id,
+                op.parent_branch_id,
+                op.parent_turn_id
+            ],
+            |row| row.get(0),
+        ))?;
+        if !original_run {
+            return Err(Error::Storage(
+                "planner admission lost its original parent Turn",
+            ));
+        }
+        let harness = match fact.native_harness {
+            Some(pin) => {
+                let constraint =
+                    crate::harness_binding::constraint_from_run_in(&tx, &fact.parent_run_id)?;
+                let binding = crate::harness_binding::validate_constraint_in(
+                    &tx,
+                    actor,
+                    &op.parent_session_id,
+                    &op.parent_branch_id,
+                    &constraint,
+                    Some(&pin),
+                )?
+                .ok_or(Error::Storage(
+                    "planner native admission has no exact binding",
+                ))?;
+                if fact.agent_ref.as_deref() != Some(binding.agent_ref.as_str()) {
+                    return Err(Error::Storage("planner admission Agent identity changed"));
+                }
+                Some(binding)
+            }
+            None if fact.agent_ref.is_none() => None,
+            None => return Err(Error::Storage("fixed planner admission has a native Agent")),
+        };
+        db(tx.commit())?;
+        Ok(Some(PlannerHarnessAdmission {
+            parent_run_id: fact.parent_run_id,
+            ordinal: fact.ordinal,
+            harness,
+        }))
+    }
+
     pub fn planner_tasks(
         &self,
         actor: &PrincipalId,
@@ -933,7 +1073,8 @@ impl PlannerJournalHandle {
         input: &PlannerInput,
         identity: &InvocationIdentity,
         states: &[&str],
-    ) -> Result<(PlannerOperationInfo, PlannerEvidence)> {
+        harness: Option<&HarnessExecutionScope>,
+    ) -> Result<(PlannerOperationInfo, PlannerEvidence, String)> {
         let user = ensure_user_for_principal(c, &self.actor)?;
         let (op, evidence) = planner_operation_row(c, &self.operation_id)?;
         if !states.contains(&op.state.as_str())
@@ -960,6 +1101,36 @@ impl PlannerJournalHandle {
             &op.parent_branch_id,
             op.parent_turn_id,
         )?;
+        let parent_run = branch.active_run.as_deref().ok_or(Error::Storage(
+            "authorized planner parent Turn lost its run",
+        ))?;
+        if let Some(harness) = harness {
+            let binding = harness.binding();
+            if binding.session_id() != op.parent_session_id
+                || binding.branch_id() != op.parent_branch_id
+                || binding.canonical_ref()
+                    != crate::agent_owner::canonical_ref(
+                        c,
+                        crate::agent_owner::AgentKey::new(
+                            &op.parent_session_id,
+                            &op.parent_branch_id,
+                        ),
+                    )?
+            {
+                return Err(Error::Denied(
+                    "native planner harness belongs to a different Agent",
+                ));
+            }
+            let constraint = crate::harness_binding::constraint_from_run_in(c, parent_run)?;
+            crate::harness_binding::validate_constraint_in(
+                c,
+                &self.actor,
+                &op.parent_session_id,
+                &op.parent_branch_id,
+                &constraint,
+                Some(harness.pin()),
+            )?;
+        }
         let stored: Option<(String, u64)> = db(c
             .query_row(
                 "SELECT parent_branch_head,parent_branch_revision FROM planner_operations
@@ -977,7 +1148,7 @@ impl PlannerJournalHandle {
             ));
         }
         let _ = validate_planner_strategy(c, &user, &op.strategy_revision_id, identity)?;
-        Ok((op, evidence))
+        Ok((op, evidence, parent_run.to_owned()))
     }
 }
 
@@ -987,9 +1158,18 @@ impl PlannerJournal for PlannerJournalHandle {
         input: &'a PlannerInput,
         identity: &'a InvocationIdentity,
     ) -> aw_agent_core::JournalFuture<'a, ()> {
+        self.authorize_with_harness(input, identity, None)
+    }
+
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a PlannerInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> aw_agent_core::JournalFuture<'a, ()> {
         Box::pin(async move {
             let c = self.store.connection()?;
-            self.authorize_in(&c, input, identity, &["admitted", "started"])?;
+            self.authorize_in(&c, input, identity, &["admitted", "started"], harness)?;
             Ok(())
         })
     }
@@ -999,10 +1179,20 @@ impl PlannerJournal for PlannerJournalHandle {
         input: &'a PlannerInput,
         identity: &'a InvocationIdentity,
     ) -> aw_agent_core::JournalFuture<'a, InvocationContext> {
+        self.begin_with_harness(input, identity, None)
+    }
+
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a PlannerInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> aw_agent_core::JournalFuture<'a, InvocationContext> {
         Box::pin(async move {
             let mut c = self.store.connection()?;
             let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let (op, _) = self.authorize_in(&tx, input, identity, &["admitted"])?;
+            let (op, _, parent_run) =
+                self.authorize_in(&tx, input, identity, &["admitted"], harness)?;
             let root = crate::subagents::delegation_root_row(&tx, &op.root_id)?;
             if root.model_attempts_started >= root.limits.max_model_attempts {
                 return Err(Error::Limit("delegation model-attempt limit reached"));
@@ -1023,6 +1213,30 @@ impl PlannerJournal for PlannerJournalHandle {
                 params![at, op.id],
             ))?;
             let ordinal = root.model_attempts_started.saturating_add(1);
+            // Parent source provenance does not imply selected Hook execution.
+            // Keep actual admission private beside the original paid intent.
+            let txid = durability::tx_id()?;
+            durability::commit_event(
+                &tx,
+                &txid,
+                "planner.started",
+                "planner_operation",
+                &op.id,
+                Some(&self.actor),
+                serde_json::json!({
+                    "schema": 1,
+                    "sync_scope": "local",
+                    "operation_id": op.id,
+                    "root_id": op.root_id,
+                    "parent_run_id": parent_run,
+                    "session_id": op.parent_session_id,
+                    "branch_id": op.parent_branch_id,
+                    "turn_id": op.parent_turn_id,
+                    "ordinal": ordinal,
+                    "agent_ref": harness.map(|scope| scope.binding().canonical_ref()),
+                    "native_harness": harness.map(HarnessExecutionScope::pin),
+                }),
+            )?;
             let context = InvocationContext {
                 purpose: InvocationPurpose::Planner {
                     operation_id: op.id.clone(),
@@ -1139,7 +1353,111 @@ mod tests {
         tests::{completed, create, definition, turn_start, PrivateTemp},
         HarnessConstraint,
     };
-    use aw_agent_core::{CompletionMeta, HarnessExecutionPin, TurnJournal, Usage};
+    use aw_agent_core::{
+        AccountDescriptor, Agent, AgentOptions, CompletionMeta, DecisionPhase, Extension,
+        HarnessExecutionPin, HookContext, HookEvent, HookFlow, HookFuture, HookStage,
+        PlannerExecutor, TurnJournal, Usage,
+    };
+    use std::{
+        sync::{
+            atomic::{AtomicU8, Ordering},
+            Arc, Mutex,
+        },
+        time::Duration,
+    };
+
+    type HookOrder = Arc<Mutex<Vec<(&'static str, DecisionPhase)>>>;
+
+    struct NativePlannerHook {
+        name: &'static str,
+        order: HookOrder,
+        revoke: Option<(SessionStore, PrincipalId, Arc<AtomicU8>)>,
+    }
+
+    impl Extension for NativePlannerHook {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn wants_stage(&self, stage: HookStage) -> bool {
+            stage == HookStage::Step
+        }
+        fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+            Box::pin(async move {
+                if let HookEvent::Step {
+                    kind: aw_agent_core::DecisionKind::Planner,
+                    phase,
+                    ..
+                } = &event
+                {
+                    self.order.lock().unwrap().push((self.name, *phase));
+                    if let Some((store, owner, revoke)) = &self.revoke {
+                        let expected = match phase {
+                            DecisionPhase::Before => 1,
+                            DecisionPhase::After => 2,
+                        };
+                        if revoke.load(Ordering::SeqCst) == expected {
+                            tokio::task::yield_now().await;
+                            let c = store.connection()?;
+                            let user = crate::user_for_principal(&c, owner)?.unwrap();
+                            db(c.execute(
+                                "UPDATE domain_memberships SET status='revoked' WHERE user_id=?1",
+                                [&user],
+                            ))?;
+                        }
+                    }
+                }
+                Ok(HookFlow::Next(Some(event)))
+            })
+        }
+    }
+
+    struct NativePlannerProvider {
+        invocations: Arc<Mutex<Vec<InvocationContext>>>,
+    }
+
+    impl aw_agent_core::Provider for NativePlannerProvider {
+        fn stream<'a>(
+            &'a self,
+            _: &'a [aw_agent_core::Message],
+            _: &'a str,
+            _: &'a mut aw_agent_core::DeltaSink<'_>,
+        ) -> aw_agent_core::CompletionFuture<'a> {
+            Box::pin(async {
+                Err(Error::Protocol(
+                    "planner fixture requires original invocation",
+                ))
+            })
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            invocation: &'a InvocationContext,
+            _: &'a [aw_agent_core::Message],
+            model: &'a str,
+            tools: &'a [aw_agent_core::ToolSpec],
+            sink: &'a mut aw_agent_core::DeltaSink<'_>,
+        ) -> aw_agent_core::ModelFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(model, "model");
+                assert!(tools.is_empty());
+                self.invocations.lock().unwrap().push(invocation.clone());
+                sink(
+                    r#"{"tasks":[{"id":"inspect","role":"worker","task":"Inspect the retained source","depends_on":[]}]}"#,
+                )?;
+                Ok(aw_agent_core::ModelReply {
+                    meta: CompletionMeta {
+                        finish_reason: "stop".into(),
+                        usage: Usage {
+                            input_tokens: Some(7),
+                            output_tokens: Some(5),
+                        },
+                    },
+                    tool_calls: vec![],
+                    provider_context: None,
+                })
+            })
+        }
+    }
 
     #[tokio::test]
     async fn planner_retains_parent_harness_and_settles_usage_after_revocation() {
@@ -1150,6 +1468,21 @@ mod tests {
         let mut original_definition = definition();
         original_definition.limits.max_children = 4;
         original_definition.limits.max_depth = 1;
+        let hook = aw_control::ComponentRef {
+            role: aw_control::ComponentRole::Hook,
+            owner: "fixture.planner".into(),
+            id: "selected".into(),
+            revision: "r1".into(),
+            contract_version: 1,
+        };
+        original_definition.definition_schema = 2;
+        original_definition.hooks = Some(vec![hook.clone()]);
+        original_definition
+            .components
+            .push(aw_control::ComponentBinding {
+                component: hook,
+                dependencies: vec![],
+            });
         let candidate = store
             .host_harness_prepare(
                 &owner,
@@ -1172,16 +1505,97 @@ mod tests {
             digest: binding.digest,
             binding_revision: binding.binding_revision,
         };
-        original_definition.name = "future planner source".into();
+        let mut future_definition = original_definition.clone();
+        future_definition.name = "future planner source".into();
+        future_definition.hooks.as_mut().unwrap()[0].revision = "r2".into();
+        future_definition
+            .components
+            .last_mut()
+            .unwrap()
+            .component
+            .revision = "r2".into();
         let future = store
-            .host_harness_prepare(&owner, &reference, "planner-future", original_definition)
+            .host_harness_prepare(&owner, &reference, "planner-future", future_definition)
             .unwrap();
-        let (_, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        let future_pin = HarnessExecutionPin {
+            revision: future.revision.as_str().into(),
+            digest: future.digest.clone(),
+            binding_revision: 2,
+        };
+        let (view, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
         let start = turn_start(&owner);
+        let order: HookOrder = Arc::new(Mutex::new(Vec::new()));
+        let invocations = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(NativePlannerProvider {
+            invocations: invocations.clone(),
+        });
+        let make_agent = |reference: &str, history, journal: crate::SessionHandle| {
+            let mut agent = Agent::builder(
+                provider.clone(),
+                AgentOptions::new(&start.identity.account_id, &start.identity.model),
+            )
+            .account(
+                AccountDescriptor::personal(
+                    &start.identity.account_id,
+                    owner.clone(),
+                    "fixture-local",
+                    [start.identity.model.clone()],
+                ),
+                owner.clone(),
+                "fixture-local",
+            )
+            .extension(NativePlannerHook {
+                name: "host",
+                order: order.clone(),
+                revoke: None,
+            })
+            .build()
+            .unwrap();
+            agent
+                .load_history(history, Some(Arc::new(journal)))
+                .unwrap();
+            agent
+                .bind_execution_owner(store.agent_execution_binding(&owner, reference).unwrap())
+                .unwrap();
+            agent
+        };
+        let revoke = Arc::new(AtomicU8::new(0));
+        let mut native_agent = make_agent(&reference, view.history, handle.clone());
+        native_agent
+            .prepare_frozen_harness_with_hooks(
+                pin.clone(),
+                original_definition.instructions.join("\n\n"),
+                original_definition.limits.try_into().unwrap(),
+                vec![Arc::new(NativePlannerHook {
+                    name: "r1",
+                    order: order.clone(),
+                    revoke: Some((store.clone(), owner.clone(), revoke.clone())),
+                })],
+                Arc::new(()),
+            )
+            .unwrap()
+            .install();
+        let original_executor = native_agent.planner_executor().unwrap();
+        let selected = native_agent.frozen_provider_selection().unwrap().unwrap();
+        assert_eq!(selected.identity(), &start.identity);
         handle
             .begin_with_harness(start.clone(), pin.clone())
             .await
             .unwrap();
+        assert!(matches!(
+            store.host_harness_activate_prepare(
+                &owner,
+                &reference,
+                "parent-must-settle",
+                &aw_control::ActivateHarnessRequest {
+                    agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+                    revision: future.revision.clone(),
+                    expected_binding: aw_control::DecimalU64::new(1),
+                    boundary: aw_control::HarnessActivationBoundary::NextTurn,
+                },
+            ),
+            Err(Error::Conflict(_))
+        ));
         {
             let connection = store.connection().unwrap();
             // Fixture-only future activation must not replace the source Turn.
@@ -1194,11 +1608,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 current_constraint_in(&connection, &owner, &session.id, &branch.id).unwrap(),
-                HarnessConstraint::Exact(HarnessExecutionPin {
-                    revision: future.revision.as_str().to_owned(),
-                    digest: future.digest,
-                    binding_revision: 2,
-                })
+                HarnessConstraint::Exact(future_pin.clone())
             );
             let active = branch_in(&connection, &session.id, &branch.id)
                 .unwrap()
@@ -1206,9 +1616,61 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 constraint_from_run_in(&connection, &active).unwrap(),
-                HarnessConstraint::Exact(pin),
+                HarnessConstraint::Exact(pin.clone()),
             );
         }
+        native_agent
+            .prepare_frozen_harness_replacement_with_hooks(
+                &pin,
+                future_pin.clone(),
+                original_definition.instructions.join("\n\n"),
+                original_definition.limits.try_into().unwrap(),
+                vec![Arc::new(NativePlannerHook {
+                    name: "r2",
+                    order: order.clone(),
+                    revoke: None,
+                })],
+                Arc::new(()),
+            )
+            .unwrap()
+            .install();
+        let current_executor = native_agent.planner_executor().unwrap();
+        let (other_session, other_branch, other_ref) = create(&store, &owner, &temp.0);
+        let other_binding = store
+            .host_harness_bind_native(
+                &owner,
+                &reference,
+                &other_ref,
+                candidate.revision.as_str(),
+                &candidate.digest,
+            )
+            .unwrap();
+        let other_pin = HarnessExecutionPin {
+            revision: other_binding.revision,
+            digest: other_binding.digest,
+            binding_revision: other_binding.binding_revision,
+        };
+        assert_eq!(other_pin, pin, "only the original Agent owner differs");
+        assert_ne!(other_ref, reference);
+        let (other_view, other_handle) = store
+            .activate(&owner, &other_session.id, &other_branch.id)
+            .unwrap();
+        let mut other_agent = make_agent(&other_ref, other_view.history, other_handle);
+        other_agent
+            .prepare_frozen_harness_with_hooks(
+                other_pin,
+                original_definition.instructions.join("\n\n"),
+                original_definition.limits.try_into().unwrap(),
+                vec![Arc::new(NativePlannerHook {
+                    name: "other-agent",
+                    order: order.clone(),
+                    revoke: None,
+                })],
+                Arc::new(()),
+            )
+            .unwrap()
+            .install();
+        let other_executor = other_agent.planner_executor().unwrap();
         let strategy = store
             .routing_strategy_define(
                 &owner,
@@ -1273,6 +1735,35 @@ mod tests {
             )
             .unwrap();
         let journal = store.planner_journal(owner.clone(), &operation.id).unwrap();
+        for executor in [&current_executor, &other_executor] {
+            assert!(executor
+                .execute(&selected, &input, &journal, std::future::pending())
+                .await
+                .is_err());
+            assert!(
+                order.lock().unwrap().is_empty(),
+                "scope rejects before any Hook"
+            );
+            assert!(invocations.lock().unwrap().is_empty());
+            assert_eq!(
+                store
+                    .planner_operation(&owner, &operation.id)
+                    .unwrap()
+                    .state,
+                "admitted"
+            );
+            assert_eq!(
+                store
+                    .delegation_root(&owner, &operation.root_id)
+                    .unwrap()
+                    .model_attempts_started,
+                0
+            );
+            assert!(store
+                .planner_harness_admission(&owner, &operation.id)
+                .unwrap()
+                .is_none());
+        }
         journal.authorize(&input, &start.identity).await.unwrap();
         let (_, allocation) = store
             .reserve_delegation_child(
@@ -1318,27 +1809,101 @@ mod tests {
         assert_eq!(root.children_created, 1);
         assert_eq!(root.model_attempts_started, 0);
 
-        journal.begin(&input, &start.identity).await.unwrap();
-        set_membership("revoked");
-        assert!(journal.authorize(&input, &start.identity).await.is_err());
-        // A failed release gate must still preserve the original paid attempt's
-        // usage. Settlement does not grant permission to dispatch again.
-        journal
-            .finish(&PlannerResult {
-                outcome: Outcome::Failed,
-                proposal: None,
-                meta: Some(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(7),
-                        output_tokens: Some(5),
-                    },
-                }),
-                error: Some("source authority revoked after planner intent".into()),
-            })
+        revoke.store(1, Ordering::SeqCst);
+        assert!(original_executor
+            .execute(&selected, &input, &journal, std::future::pending(),)
+            .await
+            .is_err());
+        assert!(invocations.lock().unwrap().is_empty());
+        assert_eq!(
+            store
+                .delegation_root(&owner, &operation.root_id)
+                .unwrap()
+                .model_attempts_started,
+            0
+        );
+        set_membership("active");
+        assert!(store
+            .planner_harness_admission(&owner, &operation.id)
+            .unwrap()
+            .is_none());
+
+        // A failed release gate preserves the original paid attempt's usage.
+        revoke.store(2, Ordering::SeqCst);
+        let withheld = original_executor
+            .execute(&selected, &input, &journal, std::future::pending())
             .await
             .unwrap();
+        assert_eq!(withheld.outcome, Outcome::Failed);
+        assert!(withheld.proposal.is_none());
+        assert_eq!(
+            withheld.meta.as_ref().unwrap().usage,
+            Usage {
+                input_tokens: Some(7),
+                output_tokens: Some(5),
+            }
+        );
+        assert!(journal.authorize(&input, &start.identity).await.is_err());
+        assert!(store
+            .planner_harness_admission(&owner, &operation.id)
+            .is_err());
         set_membership("active");
+        revoke.store(0, Ordering::SeqCst);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![
+                ("host", DecisionPhase::Before),
+                ("r1", DecisionPhase::Before),
+                ("host", DecisionPhase::Before),
+                ("r1", DecisionPhase::Before),
+                ("host", DecisionPhase::After),
+                ("r1", DecisionPhase::After),
+            ]
+        );
+        {
+            let invocations = invocations.lock().unwrap();
+            assert_eq!(invocations.len(), 1);
+            let invocation = &invocations[0];
+            assert_eq!(invocation.identity, start.identity);
+            assert_eq!(invocation.turn_id, start.turn_id);
+            let scope = invocation.scope.as_ref().unwrap();
+            assert_eq!(scope.session_id, session.id);
+            assert_eq!(scope.branch_id, branch.id);
+            assert!(matches!(&invocation.purpose,
+                InvocationPurpose::Planner { operation_id, .. } if operation_id == &operation.id));
+        }
+        let admitted = store
+            .planner_harness_admission(&owner, &operation.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.ordinal, 1);
+        assert_eq!(
+            branch_in(&store.connection().unwrap(), &session.id, &branch.id)
+                .unwrap()
+                .active_run
+                .as_deref(),
+            Some(admitted.parent_run_id.as_str())
+        );
+        let admitted_binding = admitted.harness.as_ref().unwrap();
+        assert_eq!(admitted_binding.agent_ref, reference);
+        assert_eq!(admitted_binding.revision, pin.revision);
+        assert_eq!(admitted_binding.digest, pin.digest);
+        assert_eq!(admitted_binding.binding_revision, pin.binding_revision);
+        assert!(original_executor
+            .execute(&selected, &input, &journal, std::future::pending(),)
+            .await
+            .is_err());
+        assert_eq!(
+            invocations.lock().unwrap().len(),
+            1,
+            "settled planner never rebills"
+        );
+        assert_eq!(order.lock().unwrap().len(), 6);
+        assert!(store
+            .commit_events_after(&owner, 0, 512)
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "planner.started"));
         let root = store.delegation_root(&owner, &operation.root_id).unwrap();
         assert_eq!(root.model_attempts_started, 1);
         assert_eq!(root.model_attempts_finished, 1);
@@ -1356,6 +1921,74 @@ mod tests {
             .planner_tasks(&owner, &operation.id)
             .unwrap()
             .is_empty());
+        let mut fixed_input = input.clone();
+        fixed_input.evidence.task = "independent fixed planner".into();
+        let fixed_operation = store
+            .planner_admit(
+                &owner,
+                &session.id,
+                &branch.id,
+                start.turn_id,
+                limits,
+                Some(&worker.revision_id),
+                &fixed_input,
+                &start.identity,
+            )
+            .unwrap();
+        let fixed_journal = store
+            .planner_journal(owner.clone(), &fixed_operation.id)
+            .unwrap();
+        let fixed_executor = PlannerExecutor::new(Vec::new(), Duration::from_secs(1)).unwrap();
+        let fixed = fixed_executor
+            .execute(
+                &selected,
+                &fixed_input,
+                &fixed_journal,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fixed.outcome, Outcome::Completed);
+        assert_eq!(invocations.lock().unwrap().len(), 2);
+        assert_eq!(
+            order.lock().unwrap().len(),
+            6,
+            "fixed execution does not inherit selected Hooks"
+        );
+        let fixed_admission = store
+            .planner_harness_admission(&owner, &fixed_operation.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixed_admission.parent_run_id, admitted.parent_run_id);
+        assert_eq!(fixed_admission.ordinal, 2);
+        assert!(fixed_admission.harness.is_none());
+        store
+            .planner_cancel(
+                &owner,
+                &fixed_operation.id,
+                "fixture does not dispatch planned children",
+            )
+            .unwrap();
+        let uncaptured = store
+            .planner_admit(
+                &owner,
+                &session.id,
+                &branch.id,
+                start.turn_id,
+                limits,
+                Some(&worker.revision_id),
+                &input,
+                &start.identity,
+            )
+            .unwrap();
+        store
+            .planner_settle_unstarted(&owner, &uncaptured.id, false, "fixture never dispatched")
+            .unwrap();
+        assert!(store
+            .planner_harness_admission(&owner, &uncaptured.id)
+            .unwrap()
+            .is_none());
+
         let route = store
             .routing_admit_classifier(
                 &owner,
@@ -1389,10 +2022,59 @@ mod tests {
                 .delegation_root(&owner, &operation.root_id)
                 .unwrap()
                 .model_attempts_started,
-            1,
+            2,
         );
         store
             .fail_delegation_child_allocation(&owner, &allocation.id, "fixture complete")
             .unwrap();
+        let reader = PrincipalId::new("internal:fixture:planner-session-reader").unwrap();
+        store
+            .grant(&owner, &session.id, &reader, Some(false))
+            .unwrap();
+        assert!(store.tree(&reader, &session.id).is_ok());
+        assert!(store
+            .planner_harness_admission(&reader, &operation.id)
+            .is_err());
+        assert!(store
+            .commit_events_after(&reader, 0, 512)
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "planner.started"));
+        assert!(store
+            .commit_events_after(&owner, 0, 512)
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "planner.started"));
+        assert_eq!(
+            store
+                .planner_harness_admission(&owner, &operation.id)
+                .unwrap(),
+            Some(admitted.clone())
+        );
+        drop((journal, fixed_journal, handle, native_agent, other_agent));
+        drop((original_executor, current_executor, other_executor));
+        drop(store);
+        let reopened = SessionStore::open(&temp.0).unwrap();
+        assert_eq!(
+            reopened
+                .planner_harness_admission(&owner, &operation.id)
+                .unwrap(),
+            Some(admitted)
+        );
+        assert_eq!(
+            reopened
+                .planner_harness_admission(&owner, &fixed_operation.id)
+                .unwrap(),
+            Some(fixed_admission)
+        );
+        assert!(reopened
+            .planner_harness_admission(&owner, &uncaptured.id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            invocations.lock().unwrap().len(),
+            2,
+            "inspection and restart never replay planner work"
+        );
     }
 }

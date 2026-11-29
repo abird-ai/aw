@@ -120,17 +120,10 @@ pub trait RoutingJournal: Send + Sync {
 }
 
 #[derive(Clone)]
-struct RoutingHarness {
-    scope: HarnessExecutionScope,
-    _custody: Arc<dyn Send + Sync>,
-    _hook_custody: Arc<dyn Send + Sync>,
-}
-
-#[derive(Clone)]
 pub struct RoutingExecutor {
     extensions: Vec<Arc<dyn Extension>>,
     hook_timeout: Duration,
-    harness: Option<RoutingHarness>,
+    harness: Option<crate::harness::HarnessExecutionCapture>,
 }
 
 impl RoutingExecutor {
@@ -152,11 +145,9 @@ impl RoutingExecutor {
         hook_timeout: Duration,
     ) -> Result<Self> {
         let mut executor = Self::new(harness.effective_extensions.clone(), hook_timeout)?;
-        executor.harness = Some(RoutingHarness {
-            scope: HarnessExecutionScope::new(binding.clone(), harness.pin.clone()),
-            _custody: harness._custody.clone(),
-            _hook_custody: harness._hook_custody.clone(),
-        });
+        executor.harness = Some(crate::harness::HarnessExecutionCapture::new(
+            harness, binding,
+        ));
         Ok(executor)
     }
 

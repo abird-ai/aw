@@ -18,21 +18,22 @@ Read in order, relative to AW:
 3. `.agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md` — §§0–11 first; §12 and Appendix A preserve the complete historical reading map, and Appendix B has full commit identities.
 4. `.agents/plans/live-programmable-harness-2026-11-28/README.md`.
 5. The same plan's `DESIGN.md`, `IMPLEMENTATION.md`, `FOUNDATIONS.md` and `API_AND_PROTOCOLS.md`.
-6. The same plan's `TODO.md`, including the uncommitted ordered-Hook section and every relevant dated checkpoint.
+6. The same plan's `TODO.md`, including signed `f33c8c2`, the uncommitted planner section and every relevant dated checkpoint.
 7. The same plan's `AUTHORING.md` and `LEARNING_AND_DELIVERY.md` for the complete shared contract and later independent phases.
 8. Relevant DL-200 `README.md`, `SPEC.md`, `IMPLEMENTATION.md` and `TODO.md` under `.agents/plans/dl200-unified-jobs-agent-events-2026-11-20/`.
 9. Actual affected source, tests, scoped worktree diff and current jobs.
 
 Live source, Git and executed tests outrank dated prose. The new handoff preserves original AW history, all 143 archived design records, the complete DL-200 cumulative chain, the three bridge commits and all 25 live-harness checkpoints. Use its exact historical paths; do not reconstruct architecture from memory.
 
-## 2. Resume the uncommitted native resolver and routing checkpoint
+## 2. Resume the uncommitted planner checkpoint
 
-Last verified HEAD:
+Last verified signed and pushed HEAD:
 
-`484c75ccfd0423397211f28f6edbddc17f3053f8`
-(`feat(hooks): register exact native revisions for harness composition`), branch `main`.
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`
+(`feat(harness): activate ordered native hooks and capture routing admission`), branch `main`.
+Exact parent: `484c75ccfd0423397211f28f6edbddc17f3053f8`.
 
-The ordered-Hook slice, trusted original-driver native resolver and exact routing Hook admission are **uncommitted**. Revalidate the current scoped Git paths rather than relying on the older path count. The initial handoff turn changed documentation only; later continuations completed validation, resolver support and routing admission. Read the newest live-plan TODO checkpoint before following historical pending-work notes.
+The ordered-Hook slice, trusted original-driver native resolver and exact routing Hook admission are committed and pushed. The next exact planner admission slice is validated but **uncommitted**. Revalidate the current scoped Git paths rather than relying on older path counts. The initial handoff turn changed documentation only; later continuations completed validation, resolver, routing and planner support. Read the newest live-plan TODO checkpoint before following historical pending-work notes.
 
 Current implementation:
 
@@ -47,11 +48,15 @@ Current implementation:
 - Cold activation retains old Hook Arcs and native candidate custody until after the admission mutex is released. Ordinary Turns allocate no retention buffer and clone no Hook chain.
 - Routing now captures the adopted Agent's exact Hook chain, original binding and native custody. Its original journal validates the scope before Hooks and at paid admission; unsupported journals fail closed. Explicit fixed executors remain supported.
 - Routing admission provenance is a private local fact, read through `routing_harness_admission` under current original-owner/candidate authority. It is excluded from generic event pages and semantic sync; historical source constraints are not backfilled as execution evidence.
-- Other auxiliary executors retain fixed host Hooks until their own exact admission contract exists.
+- Planner now captures exact native Hooks and custody through scoped PlannerJournal ports; Store validates the original active parent run, including when a test-only future desired binding differs. Existing parent/planner activation blockers stay intact.
+- Planner paid begin records private local evidence with original parent run and model ordinal; `planner_harness_admission` preserves uncaptured/fixed/native distinctions and current authority through historical inspection.
+- Remaining auxiliary executors retain fixed host Hooks until their own exact admission contract exists.
 
 The prior resolver continuation passed the **30-test** native preparation/admission, control/schema and core SDK suite. The preserved slice's adapter/Store checks passed 25 executions covering 24 distinct tests. The expanded original-driver scenario passed with actual attached Rust plus MCP and with MCP alone, including competing activation during paused resolution, missing/wrong native preparation, rollback, replay and compatible updates.
 
-The latest routing continuation passed **21 distinct tests** across core routing (2), Store routing (9), Store pipelines (8), native admission/recovery (1) and the delegated-routing CLI binary scenario (1). The original-driver scenario also passed as the entry baseline. Strict core cuts with/without routing, affected libraries, the CLI binary and default/minimal checks passed. Formatting covers all 27 scoped dirty Rust roots; Cargo.lock is unchanged and the scoped index is empty. See the latest TODO checkpoint for exact commands and limits.
+The committed routing continuation passed **21 distinct tests** across core routing (2), Store routing (9), Store pipelines (8), native admission/recovery (1) and the delegated-routing CLI binary scenario (1). The original-driver scenario also passed as the entry baseline. Strict core cuts with/without routing, affected libraries, the CLI binary and default/minimal checks passed. Formatting covers all 27 scoped dirty Rust roots; Cargo.lock is unchanged and the scoped index is empty. See the latest TODO checkpoint for exact commands and limits.
+
+The latest planner continuation passed **7 distinct focused tests**: core planner 2, core routing 2, expanded Store planner 1, retained Store routing 1 and native admission/recovery 1. Strict core no-feature/planner/routing/combined cuts, affected libraries and default/minimal CLI checks pass. Five Rust paths change; no migration, manifest or dependency changes. The planner path is native SDK/Store, with no new CLI workflow or Control/MCP method.
 
 **The previous empty-suffix rollback conflict does not reproduce.** The scenario now passes revised order/R2, empty selected suffix, rollback, replay and restart. Do not repeat a speculative fix or weaken guards.
 
@@ -63,7 +68,7 @@ Installed Rust/Cargo 1.95.0 was tested; repository pin 1.98.1 remains unqualifie
 
 First inspect the latest scoped diff, tests and jobs, preserving the completed resolver boundary and its passing scenarios. Do not repeat the former warning fix or empty-suffix rollback investigation.
 
-Next define and implement one **remaining auxiliary exact-admission / older-closure custody boundary** through its original owner. Routing is qualified as recorded in the latest TODO checkpoint; do not repeat that slice. Summary/ContextFlow, side/title, planner and reviewer still use fixed host Hooks. Supporting selected behavior requires exact admission, original durable custody, current authority and private factual inspection. Overlapping old/new closures and continuation/state retirement need their own rules. Preserve the full HP-1–3 queue; choose one focused original-owner slice.
+Next inspect **reviewer exact-admission** through its original parent Turn, delegation root and completed evidence/policy owners. Routing and planner are qualified as recorded in the latest TODO checkpoints; do not repeat those slices. Summary/ContextFlow and side/title remain later boundaries: Summary needs exact target/custody and activation-blocker work; side/title needs an owned Hook admission seam. Supporting selected behavior requires exact admission, original durable custody, current authority and private factual inspection. Overlapping old/new closures and continuation/state retirement need their own rules. Preserve the full HP-1–3 queue; choose one focused original-owner slice.
 
 Use the existing owner, conditional capability, entered-mutation custody, Queue/admission mutex, CAS/replay and current-authority checks. A wire reference or user-supplied implementation is not a grant. Do not create another resolver registry, Agent, journal, dispatcher or execution ledger.
 

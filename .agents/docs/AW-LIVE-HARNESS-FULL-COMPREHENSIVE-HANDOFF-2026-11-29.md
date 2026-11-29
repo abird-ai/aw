@@ -18,7 +18,9 @@ This is the current synthesis and continuation record. It preserves the design, 
 > through configured shared Control, attached Rust and MCP. A later continuation
 > adds exact selected-Hook admission and private provenance to the original routing
 > classifier. Other auxiliary owners and overlapping closures remain open. This
-> work remains uncommitted at the same HEAD. Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
+> work was signed and pushed as `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`.
+> Exact planner Hook admission is now validated in the uncommitted continuation.
+> Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md)
 > for current results and next work. The recovery narrative below, historical map
 > and exact commit appendix remain preserved as dated evidence.

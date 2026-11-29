@@ -1036,7 +1036,7 @@ Committed and signed as `484c75ccfd0423397211f28f6edbddc17f3053f8`.
   Broader ContextProgram recipes and Strategy dispatch retain their separate
   original-owner integration work.
 
-### Implemented ordered native Hook selection and driver resolution (uncommitted)
+### Implemented ordered native Hook selection and driver resolution
 
 The November 29 recovery's 30 focused tests remain passing. The continuation
 completed the harness-only accessor gate, adapter/Store regressions, strict feature
@@ -1052,8 +1052,8 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   `prepare_frozen_harness_replacement_with_hooks` guards take selected
   `Vec<Arc<dyn Extension>>` plus custody as `Arc<dyn Send + Sync>`.
 - The original Agent retains a fixed host prefix and a replaceable Turn suffix,
-  with at most 32 hooks in total. Routing can capture this exact chain under its
-  own scoped admission below; other auxiliary factories retain fixed hooks.
+  with at most 32 hooks in total. Routing and planning can capture this exact chain
+  under their own scoped admission below; other auxiliary factories retain fixed hooks.
   Original provider/tool/native custody remains retained alongside current
   selected custody; this adds no immediate-retirement guarantee.
 - Explicit native activation can change selected Hook bindings while preserving
@@ -1073,11 +1073,11 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - Old Hook chains and native preparations remain retained until the activation
   admission guard is released. Ordinary Turns allocate no retention buffers or
   clone Hook chains. This is lifetime safety, not a new retirement owner or a
-  promise of immediate release. Routing's exact admission is described below;
-  other auxiliary selection, overlapping closures and state retirement stay open.
+  promise of immediate release. Routing and planner admission are described below;
+  remaining auxiliary selection, overlapping closures and state retirement stay open.
   SQLite stays schema 66; HP-1–3 exit remains open.
 
-### Implemented exact routing Hook admission (uncommitted)
+### Implemented exact routing Hook admission
 
 - An adopted `Agent::routing_executor()` captures the effective fixed-prefix plus
   selected chain, original/current custody, and read-only `HarnessExecutionScope`
@@ -1103,6 +1103,30 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   Outstanding routing still blocks activation, and failed output release retains
   known paid metadata. This qualifies one auxiliary owner, not overlapping old/new
   closures, general auxiliary inheritance or full retirement. No migration.
+
+### Implemented exact planner Hook admission (uncommitted)
+
+- An adopted `Agent::planner_executor()` captures fixed-prefix plus selected Hooks,
+  original Agent scope and native custody. One private capture value is shared
+  with routing; each original executor keeps its own protocol and Hook chain.
+- Scoped PlannerJournal ports carry that same evidence at all existing fences
+  and paid begin. Unsupported journals reject managed admission. Store validates
+  canonical parent Agent and exact original active run constraint, retaining
+  original actor/root/deadline/strategy/source/provider checks. A later desired
+  binding cannot replace the parent Turn's captured selection.
+- The original begin transaction reserves its existing model budget, starts the
+  same operation and records a local `planner.started` fact with the original
+  parent run and model ordinal. No second attempt, schema or execution owner.
+- `planner_harness_admission` distinguishes uncaptured, explicit fixed-host and
+  exact native admission. Current original-owner/Session/candidate authority and
+  original run identity protect inspection after parent completion. Generic
+  event pages and semantic export omit the private fact.
+- Planner messages, allowed roles, provider, tool-free bounds, cancellation,
+  auxiliary Defer rules and known paid settlement retain their original owners.
+  Active-parent and outstanding-planner activation blockers remain unchanged.
+- This extends the existing native SDK/Store path; it introduces no CLI workflow
+  or shared/MCP method. Reviewer, Summary/ContextFlow, side/title, overlapping
+  closures and continuation/state retirement remain open. Validation is in TODO.
 
 ### HP-3A — Complete the ExtensionRegistry root
 

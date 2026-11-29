@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. The uncommitted continuation completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Other auxiliary admission, older-closure resolution and continuation/state retirement remain targets.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. The uncommitted planner slice captures the same native scope against its original parent Turn, with private paid-admission evidence. Remaining auxiliary admission, older-closure resolution and continuation/state retirement remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -1051,7 +1051,7 @@ Publishing R2 alone leaves an Agent's installed R1 unchanged. Explicit native
 selection and replacement are described below; the shared installed-only path
 still rejects a changed executable hook graph or order.
 
-### Implemented ordered native Hook selection and driver resolution (uncommitted)
+### Implemented ordered native Hook selection and driver resolution
 
 The November 29 continuation completes the preserved slice's feature cleanup,
 adapter/Store, dependency and strict checks. The original native scenario still
@@ -1080,9 +1080,9 @@ prepare_frozen_harness_replacement_with_hooks(
 
 The original Agent dispatches its fixed host prefix followed by the selected
 suffix for journaled Turns. Its original chain validator bounds the combined
-prefix and suffix to 32. Routing can capture that exact chain with its original
-Agent scope under the separate admission contract below. Other auxiliary
-execution and factory paths retain their fixed hooks.
+prefix and suffix to 32. Routing and planning can capture that exact chain with
+its original Agent scope under their separate admission contracts below. Other
+auxiliary execution and factory paths retain their fixed hooks.
 Registration and preparation execute no Hook callback. Initial provider/tool and
 native custody stay retained; current selected custody changes with successful
 installation. Existing Arc/Weak ownership governs release, without an immediate
@@ -1738,7 +1738,7 @@ selection, or absence for an unbound Agent. Frozen routing uses that handle
 without registering a replacement or selecting a fallback. Child routes also
 avoid replacing a provider account already held by their parent.
 
-### Implemented exact routing Hook admission (uncommitted)
+### Implemented exact routing Hook admission
 
 `Agent::routing_executor()` captures an adopted Agent's exact effective Hook chain
 and native custody. Its read-only `HarnessExecutionScope` pairs the original
@@ -1783,6 +1783,49 @@ inspection does not require the branch head to remain unchanged. Source constrai
 remain separate; old rows are not backfilled. Existing routing quiescence still
 blocks activation while work or an unconsumed selection is outstanding. No Store
 migration, wire/MCP operation, continuation owner or general retirement change.
+
+### Implemented exact planner Hook admission (uncommitted)
+
+`Agent::planner_executor()` captures the adopted Agent's ordered fixed-host plus
+selected Hooks, original execution binding, exact pin and native custody. Routing
+and planning share one small private capture value; their executors, protocols and
+journals remain separate. Unbound factories and explicit `PlannerExecutor::new`
+retain fixed-host behavior. Unsupported journals reject a supplied native scope.
+
+`PlannerJournal::authorize_with_harness` and `begin_with_harness` use the same
+read-only `HarnessExecutionScope` contract as routing. All five existing fences
+and original paid begin receive the captured scope. Store checks canonical parent
+Agent/Session/branch, then validates the exact run already established by
+`require_active_parent_turn`. Its immutable run constraint takes precedence over
+a later desired selection. Existing actor, root, deadline, evidence, strategy,
+branch and provider checks remain authoritative.
+
+The planner retains its own tool-free messages, allowed roles, bounds, provider,
+parsing and cancellation. Only its existing Planner Before/After Step Hook chain
+changes. Begin still reserves the original delegation-model budget and starts the
+same planner operation in one transaction. That transaction appends a private
+local `planner.started` fact with original operation/root/run/Session/branch/Turn
+identity, paid ordinal and explicit fixed/native selection. No second attempt
+owner, table or migration is introduced; paid settlement remains unchanged.
+
+```rust
+store.planner_harness_admission(&actor, &operation_id)
+// Result<Option<PlannerHarnessAdmission>>
+// PlannerHarnessAdmission { parent_run_id, ordinal, harness: Option<HarnessBinding> }
+```
+
+Outer absence is uncaptured/historical; inner absence is explicit fixed-host
+admission; a binding records exact managed admission. The read requires original
+operation ownership and current Session access. Native evidence additionally
+requires current private-candidate authority and the exact original run pin. It
+checks local Store/fact/operation/root/run coordinates and the original ordinal,
+without requiring the old parent Turn or branch head to remain current. Generic
+event pages and semantic export omit the local fact.
+
+Existing active-parent and outstanding-planner activation blockers remain intact.
+This qualifies the existing native SDK/Store path; it adds no CLI workflow or
+shared Control/MCP operation. Reviewer, Summary/ContextFlow, side/title, general
+older-closure overlap and continuation/state retirement remain separate work.
 
 ### Implemented expected-binding activation
 

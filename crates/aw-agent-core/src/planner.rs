@@ -5,9 +5,9 @@
 //! mutates a pipeline definition at runtime.
 
 use crate::{
-    extension::validate_extensions, CompletionMeta, Error, Extension, HookContext,
-    InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, Outcome,
-    ProviderSelection, Result, Role,
+    extension::validate_extensions, CompletionMeta, Error, Extension, HarnessExecutionScope,
+    HookContext, InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message,
+    Outcome, ProviderSelection, Result, Role,
 };
 use aw_pipeline::{
     parse_planner_proposal, planner_evidence_sha256, PlannerEvidence, PlannerProposal,
@@ -81,6 +81,42 @@ pub trait PlannerJournal: Send + Sync {
         input: &'a PlannerInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, InvocationContext>;
+    /// Recheck the original Agent scope before exposing planner evidence to
+    /// selected Hooks or entering the provider. Unsupported journals fail closed.
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a PlannerInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, ()> {
+        match harness {
+            None => self.authorize(input, identity),
+            Some(_) => Box::pin(async {
+                Err(Error::Denied(
+                    "planner journal does not support harness admission",
+                ))
+            }),
+        }
+    }
+
+    /// Persist exact native execution evidence with the original paid attempt.
+    /// Parent Turn provenance alone does not prove selected Hooks executed.
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a PlannerInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, InvocationContext> {
+        match harness {
+            None => self.begin(input, identity),
+            Some(_) => Box::pin(async {
+                Err(Error::Denied(
+                    "planner journal does not support harness admission",
+                ))
+            }),
+        }
+    }
+
     fn finish<'a>(&'a self, result: &'a PlannerResult) -> JournalFuture<'a, ()>;
 }
 
@@ -88,6 +124,7 @@ pub trait PlannerJournal: Send + Sync {
 pub struct PlannerExecutor {
     extensions: Vec<Arc<dyn Extension>>,
     hook_timeout: Duration,
+    harness: Option<crate::harness::HarnessExecutionCapture>,
 }
 
 impl PlannerExecutor {
@@ -99,7 +136,20 @@ impl PlannerExecutor {
         Ok(Self {
             extensions,
             hook_timeout,
+            harness: None,
         })
+    }
+
+    pub(crate) fn from_harness(
+        harness: &crate::harness::FrozenHarness,
+        binding: &crate::AgentExecutionBinding,
+        hook_timeout: Duration,
+    ) -> Result<Self> {
+        let mut executor = Self::new(harness.effective_extensions.clone(), hook_timeout)?;
+        executor.harness = Some(crate::harness::HarnessExecutionCapture::new(
+            harness, binding,
+        ));
+        Ok(executor)
     }
 
     pub async fn execute<C>(
@@ -125,9 +175,12 @@ impl PlannerExecutor {
             identity: selected.identity(),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(input.timeout_seconds);
+        let harness = self.harness.as_ref().map(|harness| &harness.scope);
         tokio::pin!(cancel);
         let prepare = async {
-            journal.authorize(input, selected.identity()).await?;
+            journal
+                .authorize_with_harness(input, selected.identity(), harness)
+                .await?;
             crate::hooks::dispatch_extension(
                 &self.extensions,
                 context,
@@ -141,7 +194,9 @@ impl PlannerExecutor {
             )
             .await?;
             selection_reader.revalidate()?;
-            journal.authorize(input, selected.identity()).await?;
+            journal
+                .authorize_with_harness(input, selected.identity(), harness)
+                .await?;
             Ok::<(), Error>(())
         };
         tokio::select! { biased;
@@ -150,7 +205,9 @@ impl PlannerExecutor {
             result=prepare=>result?,
         }
 
-        let invocation = journal.begin(input, selected.identity()).await?;
+        let invocation = journal
+            .begin_with_harness(input, selected.identity(), harness)
+            .await?;
         let mut text = String::new();
         let mut sink_fault = None;
         let provider_result = {
@@ -178,7 +235,7 @@ impl PlannerExecutor {
                 _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
                 reply=async {
                     selection_reader.revalidate()?;
-                    journal.authorize(input, selected.identity()).await?;
+                    journal.authorize_with_harness(input, selected.identity(), harness).await?;
                     selection_reader.revalidate()?;
                     match &invocation.purpose {
                         InvocationPurpose::Planner {
@@ -257,7 +314,9 @@ impl PlannerExecutor {
                 .ok_or(Error::Protocol("completed planner result has no proposal"))?;
             let validate = async {
                 selection_reader.revalidate()?;
-                journal.authorize(input, selected.identity()).await?;
+                journal
+                    .authorize_with_harness(input, selected.identity(), harness)
+                    .await?;
                 crate::hooks::dispatch_extension(
                     &self.extensions,
                     context,
@@ -272,7 +331,9 @@ impl PlannerExecutor {
                 )
                 .await?;
                 selection_reader.revalidate()?;
-                journal.authorize(input, selected.identity()).await?;
+                journal
+                    .authorize_with_harness(input, selected.identity(), harness)
+                    .await?;
                 selection_reader.revalidate()?;
                 Ok::<(), Error>(())
             };
@@ -403,6 +464,34 @@ mod tests {
             revision: input.strategy_revision_id.clone(),
             identity: selection.identity().clone(),
         };
+        let scope = HarnessExecutionScope::new(
+            crate::AgentExecutionBinding::from_trusted_host(
+                "/d:test/p:project/a:planner",
+                "session",
+                "planner",
+            )
+            .unwrap(),
+            crate::HarnessExecutionPin {
+                revision: "hrev_1".into(),
+                digest: "a".repeat(64),
+                binding_revision: 1,
+            },
+        );
+        assert!(matches!(
+            journal
+                .authorize_with_harness(&input, selection.identity(), Some(&scope))
+                .await,
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            journal
+                .begin_with_harness(&input, selection.identity(), Some(&scope))
+                .await,
+            Err(Error::Denied(_))
+        ));
+        assert!(!*journal.begun.lock().unwrap());
+        assert_eq!(*journal.finished.lock().unwrap(), None);
+
         let result = PlannerExecutor::new(Vec::new(), Duration::from_secs(1))
             .unwrap()
             .execute(&selection, &input, &journal, std::future::pending())
