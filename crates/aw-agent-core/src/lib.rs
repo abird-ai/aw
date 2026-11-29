@@ -39,6 +39,7 @@ pub mod routing;
 pub mod runtime;
 pub mod sandbox_driver;
 pub mod source_driver;
+pub mod state_registry;
 pub mod tool;
 pub mod vault_provider;
 pub mod view;
@@ -106,6 +107,9 @@ pub use source_driver::{
     SourceIdentityField, SourceIdentityFieldKind, SourceName, SourceOperationKind,
     SourcePublicationFence, SourcePublicationProof, SourceRecoveryInput, SourceSet, SourceSetLimit,
     DEFAULT_MAX_SOURCES_PER_SANDBOX, HARD_MAX_SOURCES_PER_SANDBOX, MAX_SOURCE_ANCHOR_FIELDS_BYTES,
+};
+pub use state_registry::{
+    NativeStateKey, StateContract, StateDescriptor, StateRegistry, StateRegistryReader, StateScope,
 };
 pub use tool::{
     ExecutionOwnershipLease, ExecutionOwnershipScope, Tool, ToolCall, ToolContext, ToolEffect,

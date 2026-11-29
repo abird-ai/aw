@@ -1,8 +1,8 @@
 #![cfg(feature = "harness")]
 
 use aw_agent_core::{
-    EventKey, Extension, ExtensionRegistry, View, ViewFailure, ViewHandle, ViewOutcome,
-    ViewRegistry,
+    EventKey, Extension, ExtensionRegistry, StateContract, StateScope, View, ViewFailure,
+    ViewHandle, ViewOutcome, ViewRegistry,
 };
 use aw_control::{
     ComponentBinding, ComponentRef, ComponentRole, DecimalU64, HarnessDefinition, HarnessField,
@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -130,11 +130,23 @@ impl Extension for NativeHook {
     }
 }
 
+struct NativeMemory {
+    value: Mutex<(u64, Vec<String>)>,
+    reads: Arc<AtomicUsize>,
+}
+impl NativeMemory {
+    fn snapshot(&self) -> (u64, Vec<String>) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.value.lock().unwrap().clone()
+    }
+}
+
 struct SnapshotComponents {
     event: EventKey<String>,
     indexer: Arc<NativeIndexer>,
     view: Arc<ProjectSummary>,
     hook: Arc<NativeHook>,
+    state: Arc<NativeMemory>,
 }
 
 #[test]
@@ -301,7 +313,20 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let root = ExtensionRegistry::new();
     let view_calls = Arc::new(AtomicUsize::new(0));
     let handler_calls = Arc::new(AtomicUsize::new(0));
-    let (event, handler, snapshot_view, hook, format_hook) = root
+    let state_reads = Arc::new(AtomicUsize::new(0));
+    let original_state = Arc::new(NativeMemory {
+        value: Mutex::new((11, vec!["retain the accepted decision".into()])),
+        reads: state_reads.clone(),
+    });
+    let state_contract = StateContract {
+        owner: "example.memory-owner".into(),
+        namespace: "project-decisions".into(),
+        key: "accepted".into(),
+        scope: StateScope::Agent,
+        schema_version: 7,
+        semantic_contract: "accepted-decisions-v1".into(),
+    };
+    let (event, handler, snapshot_view, hook, format_hook, state) = root
         .register("example.native", Some(0), |registration| {
             let event = registration.event_type::<String>("accepted", 1)?;
             let subject = aw_tools::event_subject::EventSubject::from_resource_ref(
@@ -336,7 +361,14 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                 1,
                 NativeHook("format implementation"),
             )?;
-            Ok((event, handler, view, hook, format_hook))
+            let state = registration.state(
+                "decision-memory",
+                "memory-v1",
+                1,
+                state_contract.clone(),
+                original_state.clone(),
+            )?;
+            Ok((event, handler, view, hook, format_hook, state))
         })
         .unwrap();
     let snapshot = root.snapshot().unwrap();
@@ -345,6 +377,9 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let view_ref = component(ComponentRole::View, "project-summary", "projection-v1");
     let hook_ref = component(ComponentRole::Hook, "instructions", "instructions-v1");
     let format_ref = component(ComponentRole::Hook, "format", "format-v1");
+    let state_ref = component(ComponentRole::State, "decision-memory", "memory-v1");
+    assert_eq!(state.descriptor().contract_version, 1);
+    assert_eq!(state.contract().schema_version, 7);
     let mut graph = definition();
     graph.definition_schema = 2;
     graph.hooks = Some(vec![format_ref.clone(), hook_ref.clone()]);
@@ -365,17 +400,34 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             component: format_ref.clone(),
             dependencies: vec![],
         },
+        ComponentBinding {
+            component: state_ref.clone(),
+            dependencies: vec![],
+        },
     ]);
+    graph
+        .components
+        .iter_mut()
+        .find(|binding| binding.component == graph.context)
+        .unwrap()
+        .dependencies
+        .push(state_ref.clone());
     let resolve = |resolver: &mut SnapshotResolver<'_>| {
         let components = SnapshotComponents {
             event: resolver.event_type(&event_ref, &event)?,
             indexer: resolver.event_handler(&handler_ref, &handler)?,
             view: resolver.view(&view_ref, &snapshot_view)?,
             hook: resolver.hook(&hook_ref, &hook)?,
+            state: resolver.state(&state_ref, &state, &state_contract)?,
         };
         assert!(Arc::ptr_eq(
             &components.hook,
             &resolver.hook(&hook_ref, &hook)?
+        ));
+        assert!(Arc::ptr_eq(&components.state, &original_state));
+        assert!(Arc::ptr_eq(
+            &components.state,
+            &resolver.state(&state_ref, &state, &state_contract)?
         ));
         // Resolution order is deliberately different from the declared order.
         drop(resolver.hook(&format_ref, &format_hook)?);
@@ -384,6 +436,76 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let installed =
         FrozenComponents::from_snapshot(graph.components.clone(), snapshot.clone(), resolve)
             .unwrap();
+
+    // The value schema is independent of the native component contract. Equal
+    // schemas do not make another semantic meaning or sharing scope acceptable.
+    let mut semantic_mismatch = state_contract.clone();
+    semantic_mismatch.semantic_contract = "accepted-decisions-v2".into();
+    let mut scope_mismatch = state_contract.clone();
+    scope_mismatch.scope = StateScope::Revision;
+    let mut owner_mismatch = state_contract.clone();
+    owner_mismatch.owner = "another.memory-owner".into();
+    let mut schema_mismatch = state_contract.clone();
+    schema_mismatch.schema_version = 8;
+    for expected in [
+        semantic_mismatch,
+        scope_mismatch,
+        owner_mismatch,
+        schema_mismatch,
+    ] {
+        assert!(
+            FrozenComponents::from_snapshot(
+                graph.components.clone(),
+                snapshot.clone(),
+                |resolver| {
+                    assert!(resolver.state(&state_ref, &state, &expected).is_err());
+                    resolve(resolver)
+                },
+            )
+            .is_err(),
+            "a caught contract mismatch must poison complete resolution"
+        );
+    }
+    let mut wrong_state_version = state_ref.clone();
+    wrong_state_version.contract_version = state_contract.schema_version;
+    let mut wrong_state_revision = state_ref.clone();
+    wrong_state_revision.revision = "memory-v2".into();
+    let mut wrong_state_role = state_ref.clone();
+    wrong_state_role.role = ComponentRole::View;
+    for mismatch in [wrong_state_version, wrong_state_revision, wrong_state_role] {
+        assert!(FrozenComponents::from_snapshot(
+            vec![ComponentBinding {
+                component: mismatch.clone(),
+                dependencies: vec![],
+            }],
+            snapshot.clone(),
+            |resolver| resolver.state(&mismatch, &state, &state_contract),
+        )
+        .is_err());
+    }
+    let foreign_state = ExtensionRegistry::new()
+        .register("example.native", Some(0), |registration| {
+            registration.state(
+                "decision-memory",
+                "memory-v1",
+                1,
+                state_contract.clone(),
+                original_state.clone(),
+            )
+        })
+        .unwrap();
+    assert_eq!(state.descriptor(), foreign_state.descriptor());
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            assert!(resolver
+                .state(&state_ref, &foreign_state, &state_contract)
+                .is_err());
+            resolve(resolver)
+        },
+    )
+    .is_err());
 
     // Portable metadata cannot attest executable managed hooks, even when the
     // complete dependency graph matches. Missing references stay canonical.
@@ -427,7 +549,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         assert!(std::ptr::eq(first.components(), reversed.components()));
     }
 
-    // A successful callback must cover every declared registry-backed role.
+    // State is checked even when every other registry-backed role resolved.
     assert!(FrozenComponents::from_snapshot(
         graph.components.clone(),
         snapshot.clone(),
@@ -435,6 +557,8 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             resolver.event_type(&event_ref, &event)?;
             resolver.event_handler(&handler_ref, &handler)?;
             resolver.view(&view_ref, &snapshot_view)?;
+            resolver.hook(&hook_ref, &hook)?;
+            resolver.hook(&format_ref, &format_hook)?;
             Ok(())
         },
     )
@@ -516,16 +640,57 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     )
     .is_err());
 
-    let next_hook = root
+    let next_state_ref = component(ComponentRole::State, "decision-memory", "memory-v2");
+    let next_state_contract = StateContract {
+        semantic_contract: "accepted-decisions-v2".into(),
+        ..state_contract.clone()
+    };
+    let next_state_owner = Arc::new(NativeMemory {
+        value: Mutex::new((11, vec!["retain the accepted decision".into()])),
+        reads: state_reads.clone(),
+    });
+    let (next_hook, next_state) = root
         .register("example.native", Some(1), |registration| {
-            registration.hook(
+            let hook = registration.hook(
                 "instructions",
                 "instructions-v2",
                 1,
                 NativeHook("second implementation"),
-            )
+            )?;
+            let state = registration.state(
+                "decision-memory",
+                "memory-v2",
+                1,
+                next_state_contract.clone(),
+                next_state_owner.clone(),
+            )?;
+            Ok((hook, state))
         })
         .unwrap();
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: next_state_ref.clone(),
+            dependencies: vec![],
+        }],
+        snapshot.clone(),
+        |resolver| resolver.state(&next_state_ref, &next_state, &next_state_contract),
+    )
+    .is_err());
+    let native_state_revision = FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: next_state_ref.clone(),
+            dependencies: vec![],
+        }],
+        root.snapshot().unwrap(),
+        |resolver| {
+            let owner = resolver.state(&next_state_ref, &next_state, &next_state_contract)?;
+            assert!(Arc::ptr_eq(&owner, &next_state_owner));
+            assert!(!Arc::ptr_eq(&owner, &original_state));
+            Ok(owner)
+        },
+    )
+    .unwrap();
+    drop(native_state_revision);
     assert!(FrozenComponents::from_snapshot(
         vec![ComponentBinding {
             component: next_hook_ref.clone(),
@@ -559,6 +724,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                     indexer: resolver.event_handler(&handler_ref, &handler)?,
                     view: resolver.view(&view_ref, &snapshot_view)?,
                     hook: resolver.hook(&next_hook_ref, &next_hook)?,
+                    state: resolver.state(&state_ref, &state, &state_contract)?,
                 })
             },
         )
@@ -574,6 +740,11 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             &first.components().hook,
             &next.components().hook
         ));
+        assert!(Arc::ptr_eq(
+            &first.components().state,
+            &next.components().state
+        ));
+        assert!(Arc::ptr_eq(&next.components().state, &original_state));
         let unavailable = installed.prepare(next_graph).unwrap();
         assert_eq!(unavailable.summary.missing(), &[next_hook_ref]);
         assert!(unavailable.prepared.is_none());
@@ -613,6 +784,15 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     assert_eq!(root.revision().unwrap(), 3);
 
     let prepared = installed.prepare(graph.clone()).unwrap().prepared.unwrap();
+    let mut hidden_state = graph.clone();
+    hidden_state
+        .components
+        .iter_mut()
+        .find(|binding| binding.component == hidden_state.context)
+        .unwrap()
+        .dependencies
+        .retain(|dependency| dependency != &state_ref);
+    assert!(installed.prepare(hidden_state).is_err());
     let mut hidden_dependency = graph;
     hidden_dependency
         .components
@@ -624,10 +804,20 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     assert!(installed.prepare(hidden_dependency).is_err());
     assert_eq!(view_calls.load(Ordering::Relaxed), 0);
     assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(state_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        *original_state.value.lock().unwrap(),
+        (11, vec!["retain the accepted decision".into()])
+    );
 
     // Native use is explicit, after preparation, through the original typed
     // interfaces. The View consumes an already-authorized host projection.
     let native = prepared.components();
+    assert_eq!(
+        native.state.snapshot(),
+        (11, vec!["retain the accepted decision".into()])
+    );
+    assert_eq!(state_reads.load(Ordering::Relaxed), 1);
     let decision = root
         .event_types()
         .reader()

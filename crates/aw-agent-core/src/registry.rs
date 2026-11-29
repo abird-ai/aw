@@ -17,7 +17,12 @@ pub(crate) struct NativeDefinition(Arc<Mutex<Arc<dyn Any + Send + Sync>>>);
 
 impl NativeDefinition {
     pub(crate) fn new<T: Send + Sync + 'static>(value: T) -> Self {
-        Self(Arc::new(Mutex::new(Arc::new(value))))
+        Self::from_arc(Arc::new(value))
+    }
+
+    /// Preserve a native owner's existing allocation and its Arc/Weak custody.
+    pub(crate) fn from_arc<T: Send + Sync + 'static>(value: Arc<T>) -> Self {
+        Self(Arc::new(Mutex::new(value)))
     }
 
     pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Result<Arc<T>> {

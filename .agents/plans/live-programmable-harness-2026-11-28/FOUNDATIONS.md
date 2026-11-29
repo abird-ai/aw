@@ -639,12 +639,13 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
 
 - `FrozenComponents::from_snapshot` validates the existing complete graph, then
   supplies one `SnapshotResolver` over an owned `ExtensionRegistrySnapshot`.
-  Typed Event, EventHandler, Hook and View methods check declared references,
-  exact original registration membership, owner/ID and schema contract. Every
-  declared binding in those four roles must resolve; caught resolution failures also
+  Typed Event, EventHandler, Hook, View and State methods check declared references,
+  exact original registration membership, owner/ID and component contract. Every
+  declared binding in those five roles must resolve; caught resolution failures also
   reject construction.
-- Hooks additionally match the implementation revision recorded with their
-  native registration. Other implementation revisions and dependency declarations
+- Hooks and States additionally match the implementation revision recorded with
+  their native registration. State also requires the expected native owner contract,
+  independent of the binding interface version. Other revisions and dependencies
   retain their explicit trusted-host assertions. Root/leaf publication counters
   are not portable code identities, and arbitrary concrete `T` is not introspected.
   Other families retain the original `FrozenComponents::new` attestation boundary.
@@ -657,6 +658,32 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   existing journaled Agent scenario carries snapshot custody through adoption,
   activation, rollback and exact restoration. This does not make optional Views
   part of the fixed Agent loop or implement executable component replacement.
+
+### Implemented checked native State declarations (uncommitted)
+
+- `StateContract` declares logical owner/namespace/key, allocation/sharing scope,
+  stored-value schema and semantic contract. `StateDescriptor::contract_version`
+  separately describes the native binding interface. Scope and exact contract
+  equality do not establish instance isolation or safe concurrent writers.
+- `NativeStateKey<T>` identifies an original application owner handle, preserving
+  the future DL-200 `StateKey<Value>` / `StateSnapshot<Value>` contract. State joins
+  the existing atomic ExtensionRegistry root, typed snapshots and native custody.
+  `NativeDefinition::from_arc` retains the caller's exact Arc and preexisting Weak
+  custody; registration and lookup invoke no owner methods or value operations.
+- SnapshotResolver requires every declared State, exact registration/type/revision
+  and the host's expected contract. Caught errors poison the whole preparation.
+  The frozen bundle retains the original owner alongside original snapshot custody.
+- Mixed atomic publication, rejected-stage/foreign identities, old snapshots,
+  semantic mismatch despite equal schema, exact Arc retention and conservative
+  withdrawal are qualified in two public/core scenarios. Existing Hook/extension
+  registry and native activation/recovery scenarios also remain green.
+- Existing non-Hook references and complete dependencies stay exact across Hook
+  replacement. No live State replacement, new wire/schema, Store, authority or
+  retirement owner is introduced. Logical users, nested aliases and checkpoints
+  retain their original owners; registered-handle withdrawal cannot certify them.
+- A concrete scoped value owner, expected-sequence CAS, current authorization,
+  recovery/migration and admitted old/new writer compatibility remain open. Do not
+  infer these from native declarations or reuse presentation settings as that owner.
 
 ### Implemented durable private candidates
 
@@ -1240,7 +1267,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   verification rather than demonstrating a supported driver Turn-substitution
   exploit. Typed state compatibility and full HP-1–3/V1–V7 remain open.
 
-### Implemented original close custody diagnostics (uncommitted)
+### Implemented original close custody diagnostics (`044d82d`)
 
 - The live `actor_owner::Service` forwards HookCustody through its original
   controller's current durable writer and exact Runtime binding checks. Terminal

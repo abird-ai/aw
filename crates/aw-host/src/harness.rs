@@ -7,7 +7,7 @@
 
 use aw_agent_core::{
     Error, EventHandlerKey, EventKey, EventPayload, Extension, ExtensionRegistrySnapshot, HookKey,
-    Result, View, ViewHandle,
+    NativeStateKey, Result, StateContract, View, ViewHandle,
 };
 use aw_control::ComponentRole;
 pub use aw_control::{
@@ -65,12 +65,14 @@ impl<T> FrozenComponents<T> {
     /// Resolve a native bundle against one owned coherent definition snapshot.
     ///
     /// The graph is validated before the trusted host callback runs. Every
-    /// declared Event, EventHandler, View and Hook must resolve through its exact
-    /// typed key with matching role, namespace, local ID and schema/contract version.
+    /// declared Event, EventHandler, View, Hook and State must resolve through its
+    /// exact typed key with matching role, namespace, local ID and contract version.
     /// Errors abort construction even when the callback catches them. Other
     /// roles retain the trusted host attestation contract of [`Self::new`].
     ///
-    /// Hook revisions must match the stable token recorded with the native entry.
+    /// Hook and State revisions must match the stable token recorded with the
+    /// native entry. State additionally requires an exact expected owner contract;
+    /// its value schema is independent of the component contract version.
     /// Other implementation revisions and all dependency declarations remain host
     /// assertions. Registration does not authenticate code, and publication
     /// generations are never implementation revision tokens.
@@ -97,6 +99,7 @@ impl<T> FrozenComponents<T> {
                             | ComponentRole::EventHandler
                             | ComponentRole::View
                             | ComponentRole::Hook
+                            | ComponentRole::State
                     )
                 })
                 .collect(),
@@ -191,8 +194,10 @@ fn invalid_definition(error: aw_control::ValidationError) -> Error {
 /// This transient facade owns no registry or execution authority. Each successful
 /// lookup covers one declared component; repeated lookup of the same exact
 /// component is allowed. Contract versions map to the original leaf's schema
-/// version. Hooks additionally check their recorded implementation revision;
-/// other families retain explicitly host-attested implementation revisions.
+/// version for Event and View families. Hooks and States additionally check their
+/// recorded implementation revision; States compare the expected native owner
+/// contract independently of the component contract version. Other families retain
+/// explicitly host-attested implementation revisions.
 pub struct SnapshotResolver<'a> {
     bindings: &'a [ComponentBinding],
     snapshot: &'a ExtensionRegistrySnapshot,
@@ -321,6 +326,39 @@ impl SnapshotResolver<'_> {
             .entry(reference.clone())
             .or_insert_with(|| hook.clone());
         Ok(hook)
+    }
+
+    /// Resolve the original application's typed State owner without reading or
+    /// writing its value. Exact declaration equality does not prove allocation
+    /// isolation, safe concurrent writers, current authority or migration safety.
+    pub fn state<T: Send + Sync + 'static>(
+        &mut self,
+        reference: &ComponentRef,
+        key: &NativeStateKey<T>,
+        expected_contract: &StateContract,
+    ) -> Result<Arc<T>> {
+        let result = (|| {
+            let index = self.declared(reference, ComponentRole::State)?;
+            let descriptor = self.snapshot.state_descriptor(key)?;
+            Self::validate_contract(
+                reference,
+                &descriptor.extension,
+                &descriptor.id,
+                descriptor.contract_version,
+            )?;
+            if reference.revision != descriptor.implementation_revision {
+                return Err(Error::Conflict(
+                    "snapshot State implementation revision differs from declared component",
+                ));
+            }
+            if &descriptor.contract != expected_contract {
+                return Err(Error::Conflict(
+                    "snapshot State owner contract differs from expected declaration",
+                ));
+            }
+            Ok((index, self.snapshot.state(key)?))
+        })();
+        self.record(result)
     }
 
     pub fn view<V: View>(

@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. The original live close owner now exposes that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Checked native State declarations and typed owner handles now compose through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -1477,17 +1477,20 @@ resolution and native bundle construction.
 | `event_handler(&component, &key)` | `Arc<H>` | `EventHandler` |
 | `hook(&component, &key)` | `Arc<H>` | `Hook` |
 | `view(&component, &handle)` | `Arc<V>` | `View` |
+| `state(&component, &key, &expected_contract)` | Original `Arc<T>` | `State` |
 
 Each method checks the exact declared `ComponentRef`, role, owner namespace,
-local ID and contract version against its original typed registration. For these
-four leaves, `contract_version` is the registered `schema_version`. Private
+local ID and contract version against its original typed registration. For Event,
+EventHandler, Hook and View, `contract_version` is the registered `schema_version`.
+State instead uses its descriptor's independent native `contract_version`; the
+stored-value `StateContract::schema_version` belongs to the expected owner contract. Private
 registration identity is validated through the supplied snapshot, so a foreign,
 aborted or later registration cannot satisfy an older snapshot by matching
 public metadata. View owner/ID comparison preserves the original namespace
 split; dots in an owner cannot be reinterpreted as part of the local ID.
 
-All declared Event, EventHandler, Hook and View bindings must be resolved before
-construction succeeds. Repeated successful resolution is allowed. Any rejected
+All declared Event, EventHandler, Hook, View and State bindings must be resolved
+before construction succeeds. Repeated successful resolution is allowed. Any rejected
 lookup poisons construction even if the callback catches its error. Other roles
 keep the existing trusted native attestation contract; their implementations
 remain with their original owners.
@@ -1503,6 +1506,7 @@ let installed = aw_host::FrozenComponents::from_snapshot(
             resolve.event_handler(&handler_ref, &handler_key)?,
             resolve.hook(&hook_ref, &hook_key)?,
             resolve.view(&view_ref, &view_handle)?,
+            resolve.state(&state_ref, &native_state_key, &state_contract)?,
         ))
     },
 )?;
@@ -1516,14 +1520,58 @@ snapshot definitions and participates in the original conservative View removal
 fence. Native invocation still uses `&T` and its original typed handles, without
 per-call resolution or wire conversion.
 
-For Hooks, resolution checks the implementation token recorded with the native
-registration. Event, EventHandler and View implementation tokens still use the
+For Hooks and States, resolution checks the implementation token recorded with
+the native registration. State also checks exact equality with the caller's
+expected `StateContract`; catching a mismatch still rejects construction. Event, EventHandler and View implementation tokens still use the
 trusted host's existing attestation boundary. Complete dependency declarations
 and arbitrary fields of `T` remain host assertions; the resolver does not inspect
 native implementations. Neither root generations nor leaf registration revisions
 become portable implementation identities.
 Snapshot retention supplies no grants or runtime readiness; it does not install
 code over MCP or replace an Agent's actual component implementations.
+
+### Implemented native State declarations and original owner handles
+
+`ExtensionRegistry::states()` composes native State declarations into the original
+atomic publication root. `ExtensionRegistration::state` accepts the application's
+original `Arc<T>` and returns `NativeStateKey<T>`. The key types an owner/service
+handle, keeping the future DL-200 `StateKey<Value>` and `StateSnapshot<Value>` names
+and value/sequence semantics distinct.
+
+| Declaration | Meaning |
+|---|---|
+| `StateContract::{owner, namespace, key}` | Original logical state identity, separately attested by the trusted host |
+| `StateScope::{Agent, Run, Revision, SharedService(name)}` | Intended allocation/sharing scope; actual instance binding stays with the original owner |
+| `StateContract::{schema_version, semantic_contract}` | Stored-value schema and declared semantics; equality does not establish safe mutable sharing |
+| `StateDescriptor::{extension, id, implementation_revision, contract_version}` | Exact native component identity and binding interface version |
+| `NativeStateKey<T>` plus registration revision | Private exact registration identity and concrete Rust owner type |
+
+```rust
+let key = registry.register("example.native", Some(expected_root_revision), |entry| {
+    entry.state("memory", "native:1", 1, contract.clone(), owner.clone())
+})?;
+let original_owner = registry.snapshot()?.state(&key)?;
+```
+
+The declaration validates bounded identifiers and positive independent versions.
+Rejected contributions abort the complete root transaction even when caught.
+Foreign or abandoned equal-looking keys cannot alias current registration; an old
+snapshot cannot resolve a later entry. Lookup retains the original allocation via
+`NativeDefinition::from_arc`, without invoking owner methods or serializing values.
+The existing State facade offers exact typed lookup, descriptors/readers and
+conservative withdrawal. Explicit expected-publication registration uses the
+original root CAS, with no separate State publication owner.
+
+Withdrawal requires original root/facade/reader/snapshot release and uniqueness of
+the registered owner's actual Arc, including preexisting Weak handles. Nested
+application aliases, logical users and checkpoints remain the original owner's
+responsibility; handle withdrawal does not prove physical state retirement.
+
+This native slice adds no value port, state sequence/CAS, migration, authority grant
+or wire schema. Actual per-Agent isolation, current authorized reads/writes and
+compatibility of overlapping writers still need a concrete original owner. Native
+Hook activation retains unchanged non-Hook references/dependencies and existing
+drain rules; this does not enable live State replacement.
 
 ### Implemented durable candidate metadata
 

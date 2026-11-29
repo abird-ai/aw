@@ -6,7 +6,60 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current original close custody checkpoint — 2026-11-29
+## Current checked native State checkpoint — 2026-11-29
+
+The authorized ten-path close-custody slice is committed as
+`044d82d575064e0e5b6a45b24578a2cf0a6a69f7`
+(`fix(lifecycle): refuse close with retained hook custody`), exact parent
+`dfa016aa9a70d592124dba0f7eb4c30a5e4a9cb9`. The SSH signature and exact owned
+scope verified; unrelated index entries were preserved. Existing `main` is
+3 ahead / 0 behind locally recorded `origin/main`
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The following State continuation is validated and **uncommitted**.
+
+- Native State declarations now compose through the original ExtensionRegistry
+  root. `StateContract` identifies logical owner/namespace/key, intended scope,
+  stored-value schema and semantic contract; native binding `contract_version`
+  remains independent. `NativeStateKey<T>` types the original owner handle,
+  preserving future DL-200 value-key/snapshot names and semantics.
+- `NativeDefinition::from_arc` retains the application's exact original allocation
+  and preexisting Weak custody. Atomic staging, caught-error poisoning, exact
+  private registration identity, concrete type and immutable snapshot rules use
+  the original root. Registration and resolution invoke no owner/value methods.
+- `SnapshotResolver::state` checks exact declared State/reference/revision and
+  the host's expected contract. Every declared State must resolve; caught mismatch
+  errors reject the whole construction. FrozenComponents retains the original Arc.
+- Existing non-Hook references and complete dependencies remain unchanged across
+  Hook preparation. Registered-handle withdrawal still requires original
+  root/facade/reader/snapshot and Arc/Weak release. Nested state aliases, logical
+  users and checkpoints remain the application's responsibility.
+
+**Five distinct focused scenarios pass:** new core State, existing extension root,
+existing Hook registry, expanded public frozen preparation and retained native
+activation/recovery. Strict core no-feature/combined and host harness-only/
+service-only/combined library cuts pass, as does default CLI library Clippy.
+Default/minimal CLI builds pass; minimal retains its two existing unused-function
+warnings. Six-file formatting and scoped whitespace checks pass. Host+harness has
+no normal Store/SQLite dependency; alloc-only kernel remains dependency-free.
+All owned job outputs are inspected/ACKed. Rust/Cargo 1.95.0; pinned 1.98.1 and broad
+workspace/platform/performance qualification remain open.
+
+Pending scope: **13 owned paths**, six Rust and seven existing docs; twelve tracked
+modifications and one new `crates/aw-agent-core/src/state_registry.rs`, all unstaged
+with scoped index empty. No wire/schema, manifest, lockfile or dependency change.
+Product 0.15.0 / Store schema 68. UX/staging and physical Sandbox remain untouched.
+
+Native declaration equality does not prove actual per-Agent isolation, compatible
+mutable writers, current authority or migration safety. No State value port,
+expected-sequence CAS, state persistence/recovery, migration or live State replacement
+is delivered. Next select and bind the first concrete original value owner through
+the existing typed composition and journal/Store authority. Do not repurpose Agent
+configuration/presentation settings or invent a generic state/lifetime manager.
+Admitted old/new overlap, generalized state/checkpoint retirement, independent
+auxiliary selection and full HP-1–3/V1–V7 remain open. Exact commands and next-source
+anchors are in the newest live-plan TODO.
+
+## Prior original close custody checkpoint — 2026-11-29
 
 The authorized 34-path auxiliary/continuation baseline is committed as
 `dfa016aa9a70d592124dba0f7eb4c30a5e4a9cb9`

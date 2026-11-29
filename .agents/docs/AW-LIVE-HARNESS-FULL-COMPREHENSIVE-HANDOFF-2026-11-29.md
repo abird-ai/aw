@@ -5,8 +5,9 @@
 - Co-author: ChatGPT GPT-6 Astra Pro
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
-- Verified implementation HEAD: **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → interrupted ordered native Hook slice.
+- Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
+- Current signed checkpoint HEAD: **`044d82d575064e0e5b6a45b24578a2cf0a6a69f7`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -21,7 +22,7 @@ This is the current synthesis and continuation record. It preserves the design, 
 > Reviewer, Summary, side/title and original Hook custody are now signed locally
 > as `dfa016aa9a70d592124dba0f7eb4c30a5e4a9cb9`, exact parent `fa43de2`.
 > That authorized commit contains exactly 34 owned paths and its SSH signature
-> was verified; neither local commit was pushed. Reviewer retains original
+> was verified; the later local commits have not been pushed. Reviewer retains original
 > parent/policy/evidence and unsettled-review custody. Summary retains exact target
 > intent before Hooks and ContextFlow authority/recovery (schema-67 indexes).
 > Side/title retains original auxiliary intent/settlement and Process recovery
@@ -30,12 +31,23 @@ This is the current synthesis and continuation record. It preserves the design, 
 > per-Actor custody projection. The 44-test continuation checkpoint also qualifies
 > parked R1, independent R2 preparation and retained idle native allocations.
 >
-> The subsequent **uncommitted close-custody slice** connects that projection to
-> the original live close owner. Residual custody preserves Closing/Held and the
-> live route until original cleanup and a current-revision retry. Five focused
-> tests, strict default/durable libraries and default/minimal CLI checks pass.
-> Pending scope is ten tracked paths: three Rust and seven docs, all unstaged.
-> Product 0.15.0 / Store schema 68 remain. Typed State declarations/resolution,
+> Close custody is now signed locally as
+> `044d82d575064e0e5b6a45b24578a2cf0a6a69f7`, exact parent `dfa016a`;
+> exactly ten owned paths and the SSH signature verified. Residual custody preserves
+> Closing/Held and the live route until original cleanup and current-revision retry.
+> Its five focused tests and strict default/durable and CLI checks remain recorded.
+> `main` is 3 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
+>
+> The **uncommitted native State continuation** adds checked logical declarations
+> and `NativeStateKey<T>` owner handles through the original ExtensionRegistry and
+> SnapshotResolver. It preserves the actual application Arc/Weak custody, distinct
+> component contract/stored schema versions, exact expected semantic/scope contract,
+> atomic publication, required resolution and unchanged component dependencies.
+> Five focused scenarios, strict core/host feature cuts, default CLI Clippy and
+> default/minimal CLI builds pass. Host+harness remains free of normal Store/SQLite
+> dependencies; kernel alloc remains dependency-free. Pending scope is thirteen
+> paths: six Rust and seven docs (twelve tracked, one new), all unstaged.
+> Product 0.15.0 / Store schema 68 remain. Concrete State values/CAS/migration,
 > generalized state/implementation retirement, admitted old/new overlap and
 > independent auxiliary selection remain open; HP-1–3 is not complete.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
@@ -1099,3 +1111,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `f33c8c29219836ad76092e8ccc7b71d10bfed8f7` | 2026-11-29 12:12:25 +08:00 | feat(harness): activate ordered native hooks and capture routing admission |
 | `fa43de26c3f57bad5912e1d1059cd4555182ad02` | 2026-11-29 12:33:35 +08:00 | feat(harness): capture exact planner hook admission |
 | `dfa016aa9a70d592124dba0f7eb4c30a5e4a9cb9` | 2026-11-29 17:46:41 +08:00 | feat(harness): retain auxiliary admission and hook custody |
+| `044d82d575064e0e5b6a45b24578a2cf0a6a69f7` | 2026-11-29 18:08:08 +08:00 | fix(lifecycle): refuse close with retained hook custody |
