@@ -6,7 +6,60 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current exact pending-context checkpoint — 2026-11-29
+## Current durable prompt-context checkpoint — 2026-11-29
+
+The authorized pending-context capture slice is signed as
+`ac016eb867112b4249c229fafc6a59b581e552b6`
+(`feat(context): bind pending blocks to original turn admission`), exact parent
+`d0b1fd5a25843b7bf2970bdd6652c7adb06f912e`. Exactly fifteen owned paths and the
+SSH signature verified; unrelated index entries were preserved. Existing `main`
+is 7 ahead / 0 behind locally recorded `origin/main`
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The following durable original-order slice is **uncommitted**.
+
+- Original ContextFlow now records at most eight ordered artifact IDs, including
+  repeated occurrences and explicit empty, in immutable per-prompt evidence.
+  Existing membership remains the dependency/release owner; the distinct sets
+  must agree. Original admission writes both in its existing transaction.
+- Store schema 69 uses the normal migration lease/epoch path and does not backfill
+  legacy order. Existing evidence readers preserve exact order when present;
+  old prompts retain unknown order and their original sorted membership.
+- Session-tree archive v3 carries a separate PromptProjection record alongside
+  unique membership. Import validates and remaps IDs without losing repetitions
+  or empty evidence; original private/unverified/reconciliation rules remain.
+- Workspace replica v4 carries exact records under original snapshot hashing,
+  signed transcript, current authority and writer fencing. Existing prompt
+  evidence must agree in both order and presence. Legacy v3 bytes/hash/signatures
+  remain when the optional collection is absent. Older readers refuse new versions.
+- Original prompt payloads, accepted history, HistoryBase and source disclosure
+  remain unchanged. No new execution owner, ledger, component registry or grant.
+
+**51 distinct focused tests pass:** migration/views 10, ContextFlow 30,
+archive/export 5, backup 1, replica 3, identity continuity 1 and original native
+R1/R2 admission/recovery 1. Strict Store and default/minimal CLI checks pass;
+minimal retains its two existing warnings. Eight-file formatting and whitespace
+pass. All owned jobs completed with full output inspected and ACKed.
+
+Replica checks exposed two original import prerequisites, both now repaired:
+known-user Domain namespace registration before original Agent creation, and
+semantic immutable artifact JSON equality on failback. Existing identity owner
+handles the first without membership/admin grants; the second retains owner/time/
+digest checks and original bytes. Initial failures and exact commands are in TODO.
+
+Current scope: **16 owned paths**, fifteen tracked and one new migration, all
+unstaged with scoped index empty. Eight Rust files and seven existing docs plus
+schema-69 SQL. Product 0.15.0, JSONL TurnJournal v1, shared Control/MCP, manifests
+and dependency graph remain unchanged. No second commit or push.
+
+General ContextProgram still needs explicit omitted-attachment disposition,
+selected truncation and later authority-segment projection semantics. Native
+Context-role execution, concrete State values/CAS/migration, original Strategy/
+Toolset composition, independent guardian/delegated selection, admitted old/new
+overlap, generalized continuation/state retirement and full HP-1–3/V1–V7 remain
+open. Installed Rust/Cargo 1.95.0 is tested; pinned 1.98.1 remains unqualified.
+UX/staging, unrelated work and frozen physical Sandbox remain untouched.
+
+## Prior exact pending-context checkpoint — 2026-11-29
 
 The authorized typed instruction slice is signed as
 `d0b1fd5a25843b7bf2970bdd6652c7adb06f912e`

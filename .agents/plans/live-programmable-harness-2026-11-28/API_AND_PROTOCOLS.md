@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Signed checkpoint `f1ad21c` composes checked native State declarations and typed owner handles through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Signed checkpoint `d0b1fd5` adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter. The next uncommitted slice carries exact pending-context captures through original preparation and Turn admission, preserving current authority and all-attachment consumption; general ContextProgram source selection remains open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Signed checkpoint `044d82d` connects the original live close owner to that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Signed checkpoint `f1ad21c` composes checked native State declarations and typed owner handles through the original registry and snapshot resolver, with exact expected contracts and separate interface/schema versions. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Signed checkpoint `d0b1fd5` adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter. Signed checkpoint `ac016eb` binds exact pending-context captures to original preparation and Turn admission. The next uncommitted slice records durable original prompt-context order, repeated artifacts and explicit empty projections through ContextFlow, archive and Workspace replication (Store schema 69). General ContextProgram source selection remains open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -2122,7 +2122,7 @@ installation is introduced. Source-backed context still needs original
 ContextFlow/journal provenance and current disclosure checks; a View result alone
 does not provide them.
 
-### Implemented exact pending-context preparation and admission (uncommitted)
+### Implemented exact pending-context preparation and admission (`ac016eb`)
 
 `PendingContextCapture` is a native fixed 32-byte owner-issued fingerprint,
 with no serde or permission semantics. `PreparedContextBlocks` contains the
@@ -2156,6 +2156,43 @@ Pending insertion/discard need no branch revision change to be detected. This
 adds no table, operation ledger, new execution owner or cached disclosure grant.
 General omission/rebase policy, selected order/truncation and Context-role
 activation remain separate contracts.
+
+### Implemented durable original prompt-context order (uncommitted)
+
+Store schema 69 adds original ContextFlow-owned `context_prompt_projections`,
+keyed by the original prompt node. Its immutable JSON vector contains at most
+8 artifact IDs in admitted order, including repeated occurrences and explicit
+empty. Existing `context_prompt_attachments` remains the distinct provenance
+membership. Recording and reading require exact set agreement with that owner;
+repeated identical recording is idempotent, different order is Conflict.
+
+Original admission records the vector in the same transaction as prompt insertion
+and consumption. Original evidence reads use it when present; legacy absence
+retains prior membership order without claiming exact historical projection.
+Migration performs no backfill and does not modify accepted prompt payloads.
+
+Session-tree archive v3 adds `prompt_projection {prompt_node, artifact_ids}`
+alongside existing unique `prompt_context` membership. The importer checks bounds,
+known artifacts, prompt kind and membership before mutation, then remaps IDs
+without sorting/deduplicating the projection. Empty records survive. Original
+private/unverified-history and reconciliation semantics remain; archive import
+creates no grants, paid receipts or native execution claims. Archives without
+exact records retain v1/v2 and remain readable.
+
+Workspace replica v4 adds optional `prompt_projections` records under the original
+snapshot hash and a v4 signed transcript domain. An absent/empty collection is
+omitted from serialization, retaining v3 bytes/hashes/signatures for legacy
+snapshots. V3 cannot carry exact records. Shape checks include prompt/artifact
+membership, duplicate prompt rows and the eight-occurrence bound. Original
+transactional import compares evidence for every existing incoming prompt before
+node insertion: exact order and presence must match, so neither downgrade nor
+legacy retrofit can alter prior accepted evidence. New prompt rows record the
+incoming vector under original writer/current-authority admission.
+
+Exporters select the new version only when exact records exist. Older readers
+refuse that version. JSONL TurnJournal v1 and shared Control/MCP contracts remain
+unchanged. This establishes durable all-attachment order, not a general Context
+program, omitted-row disposition, arbitrary truncation or new authority.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

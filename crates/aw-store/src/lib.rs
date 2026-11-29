@@ -384,7 +384,9 @@ const CONTEXT_HARNESS_QUIESCENCE_SCHEMA: &str =
     include_str!("../migrations/067_context_harness_quiescence.sql");
 const AUXILIARY_HARNESS_QUIESCENCE_SCHEMA: &str =
     include_str!("../migrations/068_auxiliary_harness_quiescence.sql");
-const LATEST_SCHEMA_VERSION: i64 = 68;
+const PROMPT_CONTEXT_PROJECTION_SCHEMA: &str =
+    include_str!("../migrations/069_prompt_context_projections.sql");
+const LATEST_SCHEMA_VERSION: i64 = 69;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -3112,6 +3114,15 @@ fn initialize(c: &mut Connection) -> Result<()> {
         )?;
     }
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
+    if current == 68 {
+        migrate_source_schema(
+            c,
+            69,
+            "prompt-context-projections",
+            PROMPT_CONTEXT_PROJECTION_SCHEMA,
+        )?;
+    }
+    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     if current >= 38 {
         job_exposure::normalize_agent_exposures(c)?;
     }
@@ -5329,6 +5340,122 @@ mod session_view_regressions {
     }
 
     #[test]
+    fn prompt_projection_upgrade_preserves_legacy_membership_and_exact_order() {
+        let (store, actor, session, branch) = read_fixture();
+        let mut c = store.connection().unwrap();
+        for prompt in ["n_projection", "n_empty_projection"] {
+            insert_node(
+                &c,
+                &session.id,
+                prompt,
+                Some(&branch.head),
+                "prompt",
+                &actor,
+                serde_json::json!({"prompt": "original"}),
+            )
+            .unwrap();
+        }
+        for artifact in ["ca_projection_a", "ca_projection_b"] {
+            c.execute(
+                "INSERT INTO context_artifacts(id,owner,plan_id,operation_id,body,created_at)
+                 VALUES(?1,?2,NULL,NULL,'{}',1)",
+                params![artifact, actor.as_str()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO context_prompt_attachments(prompt_node,artifact_id) VALUES('n_projection',?1)",
+                [artifact],
+            ).unwrap();
+        }
+        let before = node_in(&c, &session.id, "n_projection").unwrap();
+        c.execute_batch(
+            "DROP TABLE context_prompt_projections;
+             PRAGMA user_version=68;
+             UPDATE store_meta SET value='68' WHERE key='schema_epoch';
+             UPDATE schema_meta SET schema_epoch=68,activation_epoch=68 WHERE singleton=1;
+             UPDATE migration_lease SET current_epoch=68 WHERE singleton=1;",
+        )
+        .unwrap();
+        initialize(&mut c).unwrap();
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            LATEST_SCHEMA_VERSION,
+        );
+        assert_eq!(
+            node_in(&c, &session.id, "n_projection").unwrap().payload,
+            before.payload
+        );
+        assert_eq!(
+            context::prompt_projection(&c, "n_projection").unwrap(),
+            None
+        );
+        assert_eq!(
+            context::prompt_artifacts(&c, "n_projection").unwrap(),
+            ["ca_projection_a", "ca_projection_b"]
+        );
+        let exact = vec![
+            "ca_projection_b".into(),
+            "ca_projection_a".into(),
+            "ca_projection_b".into(),
+        ];
+        context::record_prompt_projection(&c, "n_projection", &exact).unwrap();
+        context::record_prompt_projection(&c, "n_projection", &exact).unwrap();
+        assert_eq!(
+            context::prompt_projection(&c, "n_projection").unwrap(),
+            Some(exact.clone())
+        );
+        assert_eq!(
+            context::prompt_artifacts(&c, "n_projection").unwrap(),
+            exact
+        );
+        assert!(
+            context::record_prompt_projection(&c, "n_projection", &["ca_projection_a".into()])
+                .is_err()
+        );
+        assert!(matches!(
+            context::record_prompt_projection(
+                &c,
+                "n_projection",
+                &[
+                    "ca_projection_a".into(),
+                    "ca_projection_b".into(),
+                    "ca_projection_b".into()
+                ]
+            ),
+            Err(Error::Conflict(_))
+        ));
+        assert!(context::record_prompt_projection(
+            &c,
+            "n_projection",
+            &vec!["ca_projection_a".into(); 9]
+        )
+        .is_err());
+        assert!(context::record_prompt_projection(&c, &session.root_node, &[]).is_err());
+        assert_eq!(
+            context::prompt_projection(&c, "n_empty_projection").unwrap(),
+            None
+        );
+        context::record_prompt_projection(&c, "n_empty_projection", &[]).unwrap();
+        assert_eq!(
+            context::prompt_projection(&c, "n_empty_projection").unwrap(),
+            Some(Vec::new())
+        );
+        assert!(c.execute("UPDATE context_prompt_projections SET artifact_ids_json='[]' WHERE prompt_node='n_projection'", []).is_err());
+        assert!(c
+            .execute(
+                "DELETE FROM context_prompt_projections WHERE prompt_node='n_projection'",
+                []
+            )
+            .is_err());
+        initialize(&mut c).unwrap();
+        assert_eq!(
+            context::prompt_projection(&c, "n_projection").unwrap(),
+            Some(exact)
+        );
+    }
+
+    #[test]
     fn auxiliary_quiescence_upgrade_preserves_original_facts_and_uses_owner_indexes() {
         let (store, actor, session, branch) = read_fixture();
         let mut c = store.connection().unwrap();
@@ -5350,7 +5477,8 @@ mod session_view_regressions {
         )
         .unwrap();
         c.execute_batch(
-            "DROP INDEX commit_log_auxiliary_target;
+            "DROP TABLE context_prompt_projections;
+             DROP INDEX commit_log_auxiliary_target;
              DROP INDEX commit_log_auxiliary_operation;
              PRAGMA user_version=67;
              UPDATE store_meta SET value='67' WHERE key='schema_epoch';
@@ -5501,7 +5629,8 @@ mod session_view_regressions {
         .unwrap();
         // v67 changes only indexes; restore the exact prior layout/epochs.
         c.execute_batch(
-            "DROP INDEX commit_log_auxiliary_target;
+            "DROP TABLE context_prompt_projections;
+             DROP INDEX commit_log_auxiliary_target;
              DROP INDEX commit_log_auxiliary_operation;
              DROP INDEX context_plans_by_target;
              DROP INDEX context_operations_by_plan_state;

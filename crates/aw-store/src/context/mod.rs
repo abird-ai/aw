@@ -1183,7 +1183,7 @@ fn check_release_versions(
     Ok(())
 }
 
-pub(crate) fn prompt_artifacts(c: &Connection, prompt: &str) -> Result<Vec<String>> {
+fn prompt_membership(c: &Connection, prompt: &str) -> Result<Vec<String>> {
     let mut q=db(c.prepare("SELECT artifact_id FROM context_prompt_attachments WHERE prompt_node=?1 ORDER BY artifact_id LIMIT 9"))?;
     let out =
         db(db(q.query_map([prompt], |r| r.get::<_, String>(0)))?
@@ -1192,6 +1192,71 @@ pub(crate) fn prompt_artifacts(c: &Connection, prompt: &str) -> Result<Vec<Strin
         return Err(Error::Limit("prompt context attachment bound"));
     }
     Ok(out)
+}
+
+fn validate_prompt_projection(c: &Connection, prompt: &str, artifacts: &[String]) -> Result<()> {
+    if artifacts.len() > 8 {
+        return Err(Error::Limit("prompt context projection bound"));
+    }
+    let is_prompt: bool = db(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?1 AND kind='prompt')",
+        [prompt],
+        |r| r.get(0),
+    ))?;
+    if !is_prompt {
+        return Err(Error::Protocol(
+            "context projection requires an original prompt",
+        ));
+    }
+    let membership: BTreeSet<_> = prompt_membership(c, prompt)?.into_iter().collect();
+    if artifacts.iter().cloned().collect::<BTreeSet<_>>() != membership {
+        return Err(Error::Conflict(
+            "prompt context projection differs from attachment membership",
+        ));
+    }
+    Ok(())
+}
+
+/// Exact admitted order, including repeated artifacts and an explicit empty set.
+/// Legacy absence carries no order evidence; membership still owns provenance.
+pub(crate) fn prompt_projection(c: &Connection, prompt: &str) -> Result<Option<Vec<String>>> {
+    let body: Option<String> = db(c
+        .query_row(
+            "SELECT artifact_ids_json FROM context_prompt_projections WHERE prompt_node=?1",
+            [prompt],
+            |r| r.get(0),
+        )
+        .optional())?;
+    body.map(|body| {
+        let artifacts: Vec<String> = decode(&body)?;
+        validate_prompt_projection(c, prompt, &artifacts)?;
+        Ok(artifacts)
+    })
+    .transpose()
+}
+
+/// Original admission/import transaction only; never replaces an existing fact.
+pub(crate) fn record_prompt_projection(
+    c: &Connection,
+    prompt: &str,
+    artifacts: &[String],
+) -> Result<()> {
+    validate_prompt_projection(c, prompt, artifacts)?;
+    db(c.execute(
+        "INSERT OR IGNORE INTO context_prompt_projections(prompt_node,artifact_ids_json) VALUES(?1,?2)",
+        params![prompt, json(&artifacts)?],
+    ))?;
+    if prompt_projection(c, prompt)?.as_deref() != Some(artifacts) {
+        return Err(Error::Conflict("prompt context projection is immutable"));
+    }
+    Ok(())
+}
+
+pub(crate) fn prompt_artifacts(c: &Connection, prompt: &str) -> Result<Vec<String>> {
+    match prompt_projection(c, prompt)? {
+        Some(artifacts) => Ok(artifacts),
+        None => prompt_membership(c, prompt),
+    }
 }
 fn prompt_evidence(c: &Connection, prompt: &str) -> Result<Vec<serde_json::Value>> {
     prompt_artifacts(c,prompt)?.into_iter().map(|id|{let a=artifact_in(c,&id)?;Ok(serde_json::json!({"artifact_id":id,"text":a.text,"sources":a.plan.dependencies,"unverified":a.imported_unverified}))}).collect()

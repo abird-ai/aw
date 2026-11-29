@@ -1276,7 +1276,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   source selectors, registered compaction, originating disclosure and Context-role
   activation remain open. It neither admits View output nor changes State owners.
 
-### Implemented exact pending-context admission (uncommitted)
+### Implemented exact pending-context admission (`ac016eb`)
 
 - `PreparedContextBlocks` retains the original ordered blocks and optional
   fixed-size `PendingContextCapture`. Explicit empty capture differs from legacy
@@ -1301,6 +1301,29 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - Subset disposition, selected order/truncation, general ContextProgram execution
   and later authority-segment projection semantics remain open. Current all-block
   behavior and original artifact/dependency/derivation owners are preserved.
+
+### Implemented durable original prompt-context order (uncommitted)
+
+- Store schema 69 adds immutable, bounded `context_prompt_projections` beneath
+  original ContextFlow. Admission records the exact ordered artifact IDs after
+  its existing links/consumption, including repetitions and an explicit empty
+  vector. Original membership still owns dependencies and release provenance.
+- Recorded order must have the same distinct artifact set as original membership;
+  repeated identical recording succeeds and replacement refuses. Existing readers
+  use exact order when present. Migration leaves legacy absence unknown, retaining
+  its original sorted membership without inventing execution evidence.
+- Archive v3 adds a separate PromptProjection record. Original membership stays
+  unique, while projection order/repeats/empty survive explicit ID remapping.
+  Imported history stays unverified and requires original reconciliation; it
+  creates no invocation, billing or permission. Legacy v1/v2 remain supported.
+- Workspace replica v4 carries exact records under its original snapshot digest,
+  signed transcript and writer/authority transaction. Existing prompt evidence
+  must match, including Some/None; no downgrade or legacy retrofit. Missing new
+  records retain v3 serialization, hash and signature semantics. Older readers
+  refuse versions carrying required evidence.
+- Original prompt payloads, HistoryBase, current disclosure and source owners
+  remain. This is full-set evidence, not programmable omission/rebase, arbitrary
+  selection/truncation, Context-role activation or a new execution ledger.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

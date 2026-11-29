@@ -4,7 +4,8 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-const WORKSPACE_REPLICA_VERSION: u16 = 3;
+const LEGACY_WORKSPACE_REPLICA_VERSION: u16 = 3;
+const WORKSPACE_REPLICA_VERSION: u16 = 4;
 const MAX_REPLICA_BYTES: usize = 3 * 1024 * 1024;
 const MAX_REPLICA_SESSIONS: usize = 512;
 const MAX_REPLICA_WRITER_EVENTS: usize = 2048;
@@ -156,6 +157,13 @@ pub struct WorkspaceReplicaPromptAttachment {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct WorkspaceReplicaPromptProjection {
+    pub prompt_node: String,
+    pub artifact_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceReplicaSourceGrant {
     pub session_id: String,
     pub principal: String,
@@ -202,6 +210,8 @@ pub struct WorkspaceReplicaSnapshot {
     pub node_dependencies: Vec<WorkspaceReplicaNodeDependency>,
     pub derivations: Vec<WorkspaceReplicaDerivation>,
     pub prompt_attachments: Vec<WorkspaceReplicaPromptAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_projections: Vec<WorkspaceReplicaPromptProjection>,
     pub source_grants: Vec<WorkspaceReplicaSourceGrant>,
     pub private_sessions: Vec<String>,
     pub branch_ref_events: Vec<WorkspaceReplicaBranchRefEvent>,
@@ -305,7 +315,11 @@ pub fn workspace_replica_snapshot_transcript(snapshot: &WorkspaceReplicaSnapshot
         snapshot.snapshot_sha256.as_bytes().to_vec(),
     ];
     let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(b"aw-workspace-replica-v3\0");
+    out.extend_from_slice(if snapshot.version == LEGACY_WORKSPACE_REPLICA_VERSION {
+        b"aw-workspace-replica-v3\0"
+    } else {
+        b"aw-workspace-replica-v4\0"
+    });
     for field in fields {
         let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
         out.extend_from_slice(&len.to_be_bytes());
@@ -749,6 +763,7 @@ fn load_context(
     Vec<WorkspaceReplicaNodeDependency>,
     Vec<WorkspaceReplicaDerivation>,
     Vec<WorkspaceReplicaPromptAttachment>,
+    Vec<WorkspaceReplicaPromptProjection>,
     Vec<WorkspaceReplicaSourceGrant>,
     Vec<String>,
 )> {
@@ -953,6 +968,23 @@ fn load_context(
         }
     }
 
+    let mut prompt_projections = Vec::new();
+    {
+        let mut q = db(c.prepare(
+            "SELECT p.prompt_node FROM context_prompt_projections p JOIN nodes n ON n.id=p.prompt_node JOIN sessions s ON s.id=n.session_id WHERE s.workspace_id=?1 ORDER BY p.prompt_node",
+        ))?;
+        let prompts = db(db(q.query_map([workspace_id], |r| r.get::<_, String>(0)))?
+            .collect::<rusqlite::Result<Vec<_>>>())?;
+        for prompt_node in prompts {
+            let artifact_ids = crate::context::prompt_projection(c, &prompt_node)?
+                .ok_or(Error::Storage("missing exact prompt projection"))?;
+            prompt_projections.push(WorkspaceReplicaPromptProjection {
+                prompt_node,
+                artifact_ids,
+            });
+        }
+    }
+
     let mut source_grants = Vec::new();
     {
         let mut q = db(c.prepare(
@@ -995,13 +1027,18 @@ fn load_context(
         dependencies,
         derivations,
         prompt_attachments,
+        prompt_projections,
         source_grants,
         private_sessions,
     ))
 }
 
 fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
-    if snapshot.version != WORKSPACE_REPLICA_VERSION
+    if !matches!(
+        snapshot.version,
+        LEGACY_WORKSPACE_REPLICA_VERSION | WORKSPACE_REPLICA_VERSION
+    ) || (snapshot.version == LEGACY_WORKSPACE_REPLICA_VERSION
+        && !snapshot.prompt_projections.is_empty())
         || snapshot.workspace.workspace_id != snapshot.writer.workspace_id
         || snapshot.workspace.domain_id != snapshot.domain.domain_id
         || snapshot.writer.domain_id != snapshot.domain.domain_id
@@ -1020,6 +1057,7 @@ fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
     }
     let mut sessions = BTreeSet::new();
     let mut nodes = BTreeSet::new();
+    let mut prompts = BTreeSet::new();
     let mut branches = BTreeSet::new();
     for session in &snapshot.sessions {
         if !sessions.insert(session.session_id.clone()) {
@@ -1033,6 +1071,9 @@ fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
             ));
         }
         for n in &session.nodes {
+            if n.node.kind == "prompt" {
+                prompts.insert(n.node.id.as_str());
+            }
             if n.node.id.is_empty()
                 || !nodes.insert(n.node.id.clone())
                 || node_digest(&n.node)? != n.sha256
@@ -1074,6 +1115,38 @@ fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
         {
             return Err(Error::Conflict(
                 "Workspace replica context artifact digest mismatch",
+            ));
+        }
+    }
+    let mut prompt_membership = std::collections::BTreeMap::<&str, BTreeSet<&str>>::new();
+    for row in &snapshot.prompt_attachments {
+        if !prompts.contains(row.prompt_node.as_str())
+            || !artifact_ids.contains(row.artifact_id.as_str())
+        {
+            return Err(Error::Conflict(
+                "Workspace replica prompt attachment is outside its immutable graph",
+            ));
+        }
+        prompt_membership
+            .entry(&row.prompt_node)
+            .or_default()
+            .insert(&row.artifact_id);
+    }
+    let mut projected = BTreeSet::new();
+    for row in &snapshot.prompt_projections {
+        let selected: BTreeSet<_> = row.artifact_ids.iter().map(String::as_str).collect();
+        let membership = prompt_membership
+            .get(row.prompt_node.as_str())
+            .cloned()
+            .unwrap_or_default();
+        if !prompts.contains(row.prompt_node.as_str())
+            || !projected.insert(row.prompt_node.as_str())
+            || row.artifact_ids.len() > 8
+            || selected != membership
+            || selected.iter().any(|id| !artifact_ids.contains(id))
+        {
+            return Err(Error::Conflict(
+                "Workspace replica exact prompt projection mismatch",
             ));
         }
     }
@@ -1335,6 +1408,7 @@ impl SessionStore {
             node_dependencies,
             derivations,
             prompt_attachments,
+            prompt_projections,
             source_grants,
             private_sessions,
         ) = load_context(&c, workspace_id, &session_ids, &artifact_ids)?;
@@ -1347,7 +1421,11 @@ impl SessionStore {
             .max()
             .unwrap_or(0);
         let mut snapshot = WorkspaceReplicaSnapshot {
-            version: WORKSPACE_REPLICA_VERSION,
+            version: if prompt_projections.is_empty() {
+                LEGACY_WORKSPACE_REPLICA_VERSION
+            } else {
+                WORKSPACE_REPLICA_VERSION
+            },
             source_store_id,
             source_node_id,
             domain,
@@ -1364,6 +1442,7 @@ impl SessionStore {
             node_dependencies,
             derivations,
             prompt_attachments,
+            prompt_projections,
             source_grants,
             private_sessions,
             branch_ref_events,
@@ -1546,6 +1625,32 @@ impl SessionStore {
         for event in &snapshot.writer_events {
             insert_or_verify_writer_event(&tx, event)?;
         }
+        let prompt_projections: std::collections::BTreeMap<_, _> = snapshot
+            .prompt_projections
+            .iter()
+            .map(|row| (row.prompt_node.as_str(), &row.artifact_ids))
+            .collect();
+        for session in &snapshot.sessions {
+            for object in &session.nodes {
+                if object.node.kind != "prompt" {
+                    continue;
+                }
+                let exists: bool = db(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?1)",
+                    [&object.node.id],
+                    |r| r.get(0),
+                ))?;
+                if exists {
+                    let current = crate::context::prompt_projection(&tx, &object.node.id)?;
+                    if current.as_ref() != prompt_projections.get(object.node.id.as_str()).copied()
+                    {
+                        return Err(Error::Conflict(
+                            "Workspace replica exact prompt projection collision",
+                        ));
+                    }
+                }
+            }
+        }
         let mut sessions_imported = 0usize;
         let mut nodes_imported = 0usize;
         for session in &snapshot.sessions {
@@ -1619,8 +1724,9 @@ impl SessionStore {
                 )
                 .optional())?;
             if let Some(old) = existing {
-                if (old.0, old.1, old.2)
-                    != (artifact.owner.clone(), body.clone(), artifact.created_at)
+                if old.0 != artifact.owner
+                    || decode::<serde_json::Value>(&old.1)? != artifact.body
+                    || old.2 != artifact.created_at
                     || old
                         .3
                         .as_ref()
@@ -1699,6 +1805,9 @@ impl SessionStore {
         }
         for row in &snapshot.prompt_attachments {
             db(tx.execute("INSERT OR IGNORE INTO context_prompt_attachments(prompt_node,artifact_id) VALUES(?1,?2)",params![row.prompt_node,row.artifact_id]))?;
+        }
+        for row in &snapshot.prompt_projections {
+            crate::context::record_prompt_projection(&tx, &row.prompt_node, &row.artifact_ids)?;
         }
         for session in &snapshot.sessions {
             db(tx.execute(
@@ -1815,6 +1924,11 @@ impl SessionStore {
                         &incoming.id,
                         &incoming.head,
                         &incoming.name,
+                    )?;
+                    crate::principal_groups::ensure_user_principal(
+                        &tx,
+                        &snapshot.domain.domain_id,
+                        &session.owner_user_id,
                     )?;
                     crate::agent_owner::created(
                         &tx,

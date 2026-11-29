@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`d0b1fd5a25843b7bf2970bdd6652c7adb06f912e`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission.
+- Current signed checkpoint HEAD: **`ac016eb867112b4249c229fafc6a59b581e552b6`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -36,7 +36,7 @@ This is the current synthesis and continuation record. It preserves the design, 
 > exactly ten owned paths and the SSH signature verified. Residual custody preserves
 > Closing/Held and the live route until original cleanup and current-revision retry.
 > Its five focused tests and strict default/durable and CLI checks remain recorded.
-> `main` is now 6 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
+> `main` is now 7 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
 >
 > Native State declarations are now signed as
 > `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`, exact parent `044d82d`;
@@ -58,7 +58,9 @@ This is the current synthesis and continuation record. It preserves the design, 
 > Projection and the existing Hook adapter retain bounded prefixes, accepted
 > history and original native activation. Its six focused tests remain recorded.
 >
-> The **uncommitted pending-context capture slice** carries the original ordered
+> Pending-context capture is signed as
+> `ac016eb867112b4249c229fafc6a59b581e552b6`, exact parent `d0b1fd5`;
+> all fifteen owned paths and the SSH signature verified. It carries the original ordered
 > attachment observation, including empty, across Prompt into original admission.
 > Store reauthorizes and compares before prompt insertion, then consumes that same
 > fresh set. Captures bind Store generation, caller, exact target and complete
@@ -66,8 +68,21 @@ This is the current synthesis and continuation record. It preserves the design, 
 > All 39 focused core/Store/JSONL/native/child tests pass, including actual
 > mutation/revocation and wrapper behavior. Strict libraries, default/minimal CLI
 > and eight-file formatting pass; exact checks and limits are in the latest TODO.
-> Pending scope is fifteen tracked paths: eight Rust and seven existing docs.
-> Product 0.15.0 / Store schema 68 remain. General ContextProgram subset/order/
+>
+> The **uncommitted durable original-order slice** records bounded immutable
+> per-prompt ContextFlow evidence, including repeated artifact occurrences and
+> explicit empty. Membership retains original provenance. Normal Store schema 69
+> migration performs no legacy backfill. Archive v3 preserves exact evidence with
+> ID remapping and original unverified/reconciliation rules; replica v4 retains
+> signed evidence and refuses existing-prompt order/presence replacement. Legacy
+> formats remain readable without fabricated order; older readers refuse new ones.
+> All 51 focused migration/ContextFlow/archive/replica/identity/native tests pass,
+> plus strict Store, CLI cuts and formatting. Replica validation also repaired its
+> original known-user principal prerequisite and semantic artifact JSON comparison;
+> no membership/admin grants, physical Sandbox edits or stored-body rewrites.
+> Sixteen owned paths (eight Rust, one migration, seven docs) remain unstaged;
+> scoped index empty. Exact checks and initial failures are in the latest TODO.
+> Product 0.15.0 and JSONL TurnJournal v1 remain. General ContextProgram subset/
 > truncation, State values/CAS/migration, retirement, admitted old/new overlap and
 > independent auxiliary selection remain open; HP-1–3 is not complete.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
@@ -1135,3 +1150,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c` | 2026-11-29 18:34:25 +08:00 | feat(harness): resolve checked native state owners |
 | `c36009d031015c3aa643f92ebe0982fe274a0149` | 2026-11-29 18:57:14 +08:00 | feat(harness): inherit selected auxiliary prompt hooks |
 | `d0b1fd5a25843b7bf2970bdd6652c7adb06f912e` | 2026-11-29 19:28:33 +08:00 | feat(harness): add typed native instruction programs |
+| `ac016eb867112b4249c229fafc6a59b581e552b6` | 2026-11-29 20:00:11 +08:00 | feat(context): bind pending blocks to original turn admission |

@@ -44,6 +44,10 @@ pub enum ExportLine {
         prompt_node: String,
         artifact_ids: Vec<String>,
     },
+    PromptProjection {
+        prompt_node: String,
+        artifact_ids: Vec<String>,
+    },
     Node {
         node: Node,
     },

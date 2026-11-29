@@ -859,6 +859,293 @@ async fn next_prompt_attachment_is_consumed_once_and_not_repeated() {
         .unwrap()
         .is_empty());
 }
+fn archive_records(bytes: &[u8]) -> Vec<serde_json::Value> {
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn encode_archive(records: &[serde_json::Value]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+
+    let mut bytes = Vec::new();
+    for record in records.iter().filter(|record| record["type"] != "footer") {
+        serde_json::to_writer(&mut bytes, record).unwrap();
+        bytes.push(b'\n');
+    }
+    let footer =
+        serde_json::json!({"type":"footer","sha256":format!("{:x}", Sha256::digest(&bytes))});
+    serde_json::to_writer(&mut bytes, &footer).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+fn archived_projection(records: &[serde_json::Value], prompt: &str) -> Option<Vec<String>> {
+    let node = records
+        .iter()
+        .find(|record| {
+            record["type"] == "node"
+                && record["node"]["kind"] == "prompt"
+                && record["node"]["payload"]["prompt"] == prompt
+        })
+        .unwrap();
+    records
+        .iter()
+        .find(|record| {
+            record["type"] == "prompt_projection" && record["prompt_node"] == node["node"]["id"]
+        })
+        .map(|record| serde_json::from_value(record["artifact_ids"].clone()).unwrap())
+}
+
+#[tokio::test]
+async fn pending_context_order_survives_reopen_and_archive_with_repeats_and_empty() {
+    struct Directory(PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let directory = Directory(std::env::temp_dir().join(format!(
+        "aw-prompt-projection-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )));
+    let actor = PrincipalId::new("alice").unwrap();
+    let (target, branch, expected, expected_texts, empty_archive) = {
+        let store = SessionStore::open(&directory.0).unwrap();
+        let (source_session, source_branch, owner) = seed(&store, "alice", &["source"]).await;
+        let (target, branch, _) = seed(&store, "alice", &[]).await;
+        let plan = store
+            .context_prepare(
+                &actor,
+                request(
+                    &branch,
+                    vec![source(
+                        &source_session,
+                        &source_branch,
+                        Selection::Standalone,
+                    )],
+                ),
+            )
+            .unwrap();
+        let mut artifacts = Vec::new();
+        for (key, text) in [
+            ("order-a", "Source observation A."),
+            ("order-b", "Source observation B."),
+        ] {
+            artifacts.push(
+                store
+                    .context_manual(&actor, &plan.id, key, text, None)
+                    .unwrap(),
+            );
+        }
+        for (index, artifact) in [&artifacts[0], &artifacts[1], &artifacts[0]]
+            .into_iter()
+            .enumerate()
+        {
+            store
+                .context_apply(
+                    &actor,
+                    apply(
+                        artifact,
+                        &branch,
+                        ApplyMode::NextPrompt,
+                        &format!("order-{index}"),
+                    ),
+                )
+                .unwrap();
+        }
+        let expected: Vec<String> = store
+            .context_pending(&actor, &target.id, &branch.id)
+            .unwrap()
+            .into_iter()
+            .map(|(_, artifact)| artifact)
+            .collect();
+        assert_eq!(expected.len(), 3);
+        assert_eq!(
+            expected.iter().filter(|id| **id == artifacts[0].id).count(),
+            2
+        );
+        let expected_texts: Vec<_> = expected
+            .iter()
+            .map(|id| {
+                artifacts
+                    .iter()
+                    .find(|artifact| &artifact.id == id)
+                    .unwrap()
+                    .text
+                    .clone()
+            })
+            .collect();
+        let (mut next, calls, seen) = agent("alice");
+        load(&store, &mut next, &target.id, &branch.id);
+        next.prompt("with attachments", pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+        next.prompt("without attachments", pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let seen = seen.lock().unwrap();
+        let supplied: Vec<_> = seen[0]
+            .iter()
+            .filter_map(|message| {
+                artifacts
+                    .iter()
+                    .find(|artifact| message.content.contains(&artifact.id))
+                    .map(|artifact| artifact.id.clone())
+            })
+            .collect();
+        assert_eq!(supplied, expected);
+        assert!(!seen[1].iter().any(|message| artifacts
+            .iter()
+            .any(|artifact| message.content.contains(&artifact.id))));
+        let records = archive_records(&store.export_jsonl(&actor, &target.id).unwrap());
+        assert_eq!(records[0]["version"], 3);
+        assert_eq!(
+            archived_projection(&records, "with attachments"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            archived_projection(&records, "without attachments"),
+            Some(vec![])
+        );
+        let empty_archive = store
+            .export_jsonl(owner.actor(), &source_session.id)
+            .unwrap();
+        (target, branch, expected, expected_texts, empty_archive)
+    };
+
+    let store = SessionStore::open(&directory.0).unwrap();
+    let bytes = store.export_jsonl(&actor, &target.id).unwrap();
+    let records = archive_records(&bytes);
+    assert_eq!(
+        archived_projection(&records, "with attachments"),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        archived_projection(&records, "without attachments"),
+        Some(vec![])
+    );
+    let view = store
+        .read_branch_view(&actor, &target.id, &branch.id)
+        .unwrap();
+    assert_eq!(
+        view.history
+            .turns
+            .iter()
+            .map(|turn| turn.prompt.as_str())
+            .collect::<Vec<_>>(),
+        ["with attachments", "without attachments"]
+    );
+    assert!(view.history.context_blocks.is_empty());
+    let evidence = store
+        .context_prepare(
+            &actor,
+            request(
+                &view.branch,
+                vec![source(&target, &view.branch, Selection::Standalone)],
+            ),
+        )
+        .unwrap();
+    let attached_turn = evidence
+        .evidence
+        .iter()
+        .find(|item| item.content["prompt"] == "with attachments")
+        .unwrap();
+    let evidence_ids: Vec<_> = attached_turn.content["one_prompt_context"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["artifact_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(evidence_ids, expected);
+
+    let (imported, imported_branch) = store
+        .import_jsonl(&actor, &bytes, binding("/fixture"))
+        .unwrap();
+    let imported_records = archive_records(&store.export_jsonl(&actor, &imported.id).unwrap());
+    let imported_ids = archived_projection(&imported_records, "with attachments").unwrap();
+    let imported_texts: Vec<String> = imported_ids
+        .iter()
+        .map(|id| {
+            imported_records
+                .iter()
+                .find(|record| record["type"] == "artifact" && record["artifact"]["id"] == *id)
+                .unwrap()["artifact"]["text"]
+                .as_str()
+                .unwrap()
+                .into()
+        })
+        .collect();
+    assert_eq!(imported_texts, expected_texts);
+    assert_eq!(
+        archived_projection(&imported_records, "without attachments"),
+        Some(vec![])
+    );
+    assert!(
+        store
+            .read_branch_view(&actor, &imported.id, &imported_branch.id)
+            .unwrap()
+            .history
+            .needs_reconciliation
+    );
+    assert_eq!(store.usage(&actor, &imported.id).unwrap().model_calls, 0);
+
+    // Valid checksums cannot turn malformed projection evidence into an import.
+    let projection = records
+        .iter()
+        .position(|record| {
+            record["type"] == "prompt_projection"
+                && !record["artifact_ids"].as_array().unwrap().is_empty()
+        })
+        .unwrap();
+    let initial_count = store.list(&actor).unwrap().len();
+    for invalid in 0..5 {
+        let mut bad = records.clone();
+        match invalid {
+            0 => bad[0]["version"] = serde_json::json!(2),
+            1 => bad[projection]["artifact_ids"] = serde_json::json!([]),
+            2 => bad[projection]["prompt_node"] = serde_json::json!(target.root_node),
+            3 => {
+                bad[projection]["artifact_ids"] =
+                    serde_json::json!(vec![bad[projection]["artifact_ids"][0].clone(); 9])
+            }
+            _ => {
+                let repeated = bad[projection].clone();
+                bad.insert(projection, repeated);
+            }
+        }
+        assert!(
+            store
+                .import_jsonl(&actor, &encode_archive(&bad), binding("/fixture"))
+                .is_err(),
+            "malformed projection {invalid}"
+        );
+        assert_eq!(store.list(&actor).unwrap().len(), initial_count);
+    }
+
+    // Legacy archives retain unknown order; an importer never backfills proof.
+    for (data, version) in [(&bytes, 2), (&empty_archive, 1)] {
+        let mut legacy = archive_records(data);
+        legacy.retain(|record| record["type"] != "prompt_projection");
+        legacy[0]["version"] = serde_json::json!(version);
+        let (session, _) = store
+            .import_jsonl(&actor, &encode_archive(&legacy), binding("/fixture"))
+            .unwrap();
+        let exported = archive_records(&store.export_jsonl(&actor, &session.id).unwrap());
+        assert_eq!(exported[0]["version"], version);
+        assert!(!exported
+            .iter()
+            .any(|record| record["type"] == "prompt_projection"));
+    }
+}
+
 #[tokio::test]
 async fn read_permission_alone_cannot_dispatch_a_summary() {
     let store = SessionStore::in_memory().unwrap();
@@ -1090,12 +1377,10 @@ async fn version_two_export_import_is_private_unverified_and_nonbillable() {
     store
         .context_apply(a.actor(), apply(&ar, &b, ApplyMode::Append, "apply"))
         .unwrap();
-    let bytes = store.export_jsonl(a.actor(), &s.id).unwrap();
-    let first = bytes.split(|b| *b == b'\n').next().unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(first).unwrap()["version"],
-        2
-    );
+    let mut records = archive_records(&store.export_jsonl(a.actor(), &s.id).unwrap());
+    records.retain(|record| record["type"] != "prompt_projection");
+    records[0]["version"] = serde_json::json!(2);
+    let bytes = encode_archive(&records);
     let (other, branch) = store
         .import_jsonl(a.actor(), &bytes, binding("/fixture"))
         .unwrap();

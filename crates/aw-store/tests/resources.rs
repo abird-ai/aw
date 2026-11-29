@@ -1416,8 +1416,62 @@ fn workspace_writer_failover_is_quorum_fenced_and_epoch_cas_guarded() {
     assert_eq!(events[2].new_writer_epoch, 3);
 }
 
-#[test]
-fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on_failback() {
+#[tokio::test]
+async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on_failback() {
+    use aw_agent_core::{
+        AccountDescriptor, Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink,
+        Message, Provider, Usage,
+    };
+    use std::{future::pending, sync::Arc};
+
+    struct Echo;
+    impl Provider for Echo {
+        fn stream<'a>(
+            &'a self,
+            _: &'a [Message],
+            _: &'a str,
+            sink: &'a mut DeltaSink<'_>,
+        ) -> CompletionFuture<'a> {
+            Box::pin(async move {
+                sink("replicated source observation")?;
+                Ok(CompletionMeta {
+                    finish_reason: "stop".into(),
+                    usage: Usage {
+                        input_tokens: Some(1),
+                        output_tokens: Some(1),
+                    },
+                })
+            })
+        }
+    }
+    fn agent(actor: &PrincipalId) -> Agent {
+        Agent::builder(Arc::new(Echo), AgentOptions::new("replica-account", "m"))
+            .account(
+                AccountDescriptor::personal(
+                    "replica-account",
+                    actor.clone(),
+                    "local",
+                    ["m".into()],
+                ),
+                actor.clone(),
+                "local",
+            )
+            .build()
+            .unwrap()
+    }
+    fn sign(snapshot: &mut aw_store::WorkspaceReplicaSnapshot) -> String {
+        snapshot.snapshot_sha256.clear();
+        let value = serde_json::to_value(&*snapshot).unwrap();
+        snapshot.snapshot_sha256 = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_string(&value).unwrap().as_bytes())
+        );
+        STANDARD.encode(
+            fixture_authority_key(81)
+                .sign(&aw_store::workspace_replica_snapshot_transcript(snapshot))
+                .to_bytes(),
+        )
+    }
     let source = SessionStore::in_memory().unwrap();
     let target = SessionStore::in_memory().unwrap();
     let actor = actor();
@@ -1453,6 +1507,100 @@ fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on_failb
             Some(&workspace.id),
             None,
         )
+        .unwrap();
+    let (evidence, evidence_branch) = source
+        .create_in_workspace(
+            &actor,
+            "replicated evidence",
+            binding(),
+            Some(&domain.id),
+            Some(&workspace.id),
+            None,
+        )
+        .unwrap();
+    let mut evidence_agent = agent(&actor);
+    let (view, journal) = source
+        .activate(&actor, &evidence.id, &evidence_branch.id)
+        .unwrap();
+    evidence_agent
+        .load_history(view.history, Some(Arc::new(journal)))
+        .unwrap();
+    evidence_agent
+        .prompt("evidence", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let plan = source
+        .context_prepare(
+            &actor,
+            aw_store::PrepareContext {
+                target: aw_store::TargetHead::from(&branch),
+                sources: vec![aw_store::SourceSelection {
+                    session_id: evidence.id.clone(),
+                    branch: evidence_branch.id.clone(),
+                    head: None,
+                    selection: aw_store::Selection::Standalone,
+                }],
+                kind: aw_store::PlanKind::Import,
+                focus: "original order".into(),
+                max_input_bytes: 65536,
+                max_output_bytes: 4096,
+                timeout_seconds: 10,
+            },
+        )
+        .unwrap();
+    let first = source
+        .context_manual(
+            &actor,
+            &plan.id,
+            "replica-a",
+            "First source observation",
+            None,
+        )
+        .unwrap();
+    let second = source
+        .context_manual(
+            &actor,
+            &plan.id,
+            "replica-b",
+            "Second source observation",
+            None,
+        )
+        .unwrap();
+    for (index, artifact) in [&first, &second, &first].into_iter().enumerate() {
+        source
+            .context_apply(
+                &actor,
+                ApplyContext {
+                    artifact_id: artifact.id.clone(),
+                    target: aw_store::TargetHead::from(&branch),
+                    mode: ApplyMode::NextPrompt,
+                    request_id: format!("replica-pending-{index}"),
+                    confirmed_disclosure: true,
+                },
+            )
+            .unwrap();
+    }
+    let expected_projection: Vec<_> = source
+        .context_pending(&actor, &session.id, &branch.id)
+        .unwrap()
+        .into_iter()
+        .map(|(_, artifact)| artifact)
+        .collect();
+    assert_eq!(expected_projection.len(), 3);
+    let mut target_agent = agent(&actor);
+    let (view, journal) = source.activate(&actor, &session.id, &branch.id).unwrap();
+    target_agent
+        .load_history(view.history, Some(Arc::new(journal)))
+        .unwrap();
+    target_agent
+        .prompt("consume ordered context", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let branch = source
+        .branches(&actor, &session.id)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == branch.id)
         .unwrap();
     let prepared = source
         .checkpoint(
@@ -1491,7 +1639,17 @@ fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on_failb
         .unwrap();
     assert_eq!(snapshot.writer.writer_epoch, 2);
     assert_eq!(snapshot.writer.writer_node_id, target_node);
-    assert_eq!(snapshot.sessions.len(), 1);
+    assert_eq!(snapshot.sessions.len(), 2);
+    assert_eq!(snapshot.version, 4);
+    let projection_index = snapshot
+        .prompt_projections
+        .iter()
+        .position(|row| row.artifact_ids == expected_projection)
+        .unwrap();
+    assert!(snapshot
+        .prompt_projections
+        .iter()
+        .any(|row| row.artifact_ids.is_empty()));
     let source_signature = STANDARD.encode(
         fixture_authority_key(81)
             .sign(&aw_store::workspace_replica_snapshot_transcript(&snapshot))
@@ -1505,8 +1663,149 @@ fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on_failb
     assert!(!applied.reused);
     assert_eq!(applied.writer.writer_epoch, 2);
     assert_eq!(applied.writer.writer_node_id, target_node);
-    assert_eq!(applied.sessions_imported, 1);
-    assert!(applied.nodes_imported >= 2);
+    assert_eq!(applied.sessions_imported, 2);
+    assert!(applied.nodes_imported >= 6);
+    // The imported namespace declares identity, not Domain membership/admin.
+    assert!(target.domain(&stable_actor, &domain.id).is_err());
+    assert!(target
+        .create_workspace(
+            &stable_actor,
+            Some(&domain.id),
+            "ungranted replica workspace"
+        )
+        .is_err());
+
+    // Signed exact retries retain order, repetitions and explicit empty records.
+    let mut equal = snapshot.clone();
+    equal.created_at += 1;
+    let equal_signature = sign(&mut equal);
+    assert!(
+        !target
+            .import_workspace_replica_snapshot(&actor, &source_node, &equal, &equal_signature)
+            .unwrap()
+            .reused
+    );
+    let roundtrip = target
+        .export_workspace_replica_snapshot(&actor, &workspace.id, &source_node)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&roundtrip.prompt_projections).unwrap(),
+        serde_json::to_value(&snapshot.prompt_projections).unwrap()
+    );
+
+    let mut reordered = snapshot.clone();
+    let original = &mut reordered.prompt_projections[projection_index].artifact_ids;
+    let different = original.iter().position(|id| id != &original[0]).unwrap();
+    original.swap(0, different);
+    let signature = sign(&mut reordered);
+    assert!(matches!(
+        target.import_workspace_replica_snapshot(&actor, &source_node, &reordered, &signature),
+        Err(aw_agent_core::Error::Conflict(
+            "Workspace replica exact prompt projection collision"
+        ))
+    ));
+
+    let mut changed_artifact = snapshot.clone();
+    let artifact = &mut changed_artifact.artifacts[0];
+    artifact.body["text"] = serde_json::json!("changed immutable observation");
+    let canonical = serde_json::json!({
+        "version": 1,
+        "artifact_id": artifact.artifact_id,
+        "owner": artifact.owner,
+        "body": artifact.body,
+        "created_at": artifact.created_at,
+    });
+    artifact.sha256 = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_string(&canonical).unwrap().as_bytes())
+    );
+    let signature = sign(&mut changed_artifact);
+    assert!(matches!(
+        target.import_workspace_replica_snapshot(
+            &actor,
+            &source_node,
+            &changed_artifact,
+            &signature
+        ),
+        Err(aw_agent_core::Error::Conflict(
+            "context artifact ID collision during Workspace replica import"
+        ))
+    ));
+
+    let mut legacy = snapshot.clone();
+    legacy.version = 3;
+    legacy.prompt_projections.clear();
+    let legacy_signature = sign(&mut legacy);
+    assert!(serde_json::to_value(&legacy)
+        .unwrap()
+        .get("prompt_projections")
+        .is_none());
+    let legacy_json = serde_json::to_string(&legacy).unwrap();
+    let decoded: aw_store::WorkspaceReplicaSnapshot = serde_json::from_str(&legacy_json).unwrap();
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), legacy_json);
+    assert!(aw_store::workspace_replica_snapshot_transcript(&legacy)
+        .starts_with(b"aw-workspace-replica-v3\0"));
+    assert!(matches!(
+        target.import_workspace_replica_snapshot(&actor, &source_node, &legacy, &legacy_signature),
+        Err(aw_agent_core::Error::Conflict(
+            "Workspace replica exact prompt projection collision"
+        ))
+    ));
+
+    // Legacy absence remains unknown; a later snapshot cannot retrofit order.
+    let legacy_target = SessionStore::in_memory().unwrap();
+    assert_eq!(bind_fixture_node(&legacy_target, 82), target_node);
+    assert_eq!(
+        trust_fixture_peer(&legacy_target, 81, "workspace-source"),
+        source_node
+    );
+    legacy_target
+        .import_workspace_replica_snapshot(&actor, &source_node, &legacy, &legacy_signature)
+        .unwrap();
+    assert!(matches!(
+        legacy_target.import_workspace_replica_snapshot(
+            &actor,
+            &source_node,
+            &snapshot,
+            &source_signature
+        ),
+        Err(aw_agent_core::Error::Conflict(
+            "Workspace replica exact prompt projection collision"
+        ))
+    ));
+    assert!(legacy_target
+        .export_workspace_replica_snapshot(&actor, &workspace.id, &source_node)
+        .unwrap()
+        .prompt_projections
+        .is_empty());
+
+    for invalid in 0..4 {
+        let mut malformed = snapshot.clone();
+        match invalid {
+            0 => malformed.version = 3,
+            1 => malformed
+                .prompt_projections
+                .push(malformed.prompt_projections[projection_index].clone()),
+            2 => malformed.prompt_projections[projection_index]
+                .artifact_ids
+                .clear(),
+            _ => {
+                malformed.prompt_projections[projection_index].prompt_node =
+                    session.root_node.clone()
+            }
+        }
+        let signature = sign(&mut malformed);
+        assert!(target
+            .import_workspace_replica_snapshot(&actor, &source_node, &malformed, &signature)
+            .is_err());
+    }
+    let unchanged = target
+        .export_workspace_replica_snapshot(&actor, &workspace.id, &source_node)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&unchanged.prompt_projections).unwrap(),
+        serde_json::to_value(&snapshot.prompt_projections).unwrap()
+    );
 
     let target_branches = target
         .replica_writer_branches(
@@ -1778,6 +2077,11 @@ fn workspace_replica_preserves_materialized_context_provenance_without_importing
         .export_workspace_replica_snapshot(&actor, &workspace.id, &target_node)
         .unwrap();
     assert_eq!(snapshot.version, 3);
+    assert!(snapshot.prompt_projections.is_empty());
+    assert!(serde_json::to_value(&snapshot)
+        .unwrap()
+        .get("prompt_projections")
+        .is_none());
     assert_eq!(snapshot.materialized_fact_links.len(), 1);
     assert_eq!(
         snapshot.materialized_fact_links[0].artifact_id,

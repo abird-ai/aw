@@ -75,6 +75,7 @@ impl SessionStore {
         let mut artifacts = BTreeMap::new();
         let mut release = BTreeMap::new();
         let mut prompt_contexts = Vec::new();
+        let mut prompt_projections = Vec::new();
         for n in &nodes {
             if n.kind == "prompt" {
                 let ids = super::context::prompt_artifacts(&c, &n.id)?;
@@ -83,7 +84,11 @@ impl SessionStore {
                     artifacts.insert(id.clone(), a);
                 }
                 if !ids.is_empty() {
-                    prompt_contexts.push((n.id.clone(), ids));
+                    let membership = ids.into_iter().collect::<BTreeSet<_>>();
+                    prompt_contexts.push((n.id.clone(), membership.into_iter().collect()));
+                }
+                if let Some(projection) = super::context::prompt_projection(&c, &n.id)? {
+                    prompt_projections.push((n.id.clone(), projection));
                 }
             }
             for source in super::context::dependencies(&c, &n.id)? {
@@ -112,7 +117,9 @@ impl SessionStore {
                 artifacts.insert(a.id.clone(), a);
             }
         }
-        let version = if artifacts.is_empty() && release.is_empty() {
+        let version = if !prompt_projections.is_empty() {
+            3
+        } else if artifacts.is_empty() && release.is_empty() {
             1
         } else {
             2
@@ -135,6 +142,12 @@ impl SessionStore {
         }
         for (prompt_node, artifact_ids) in prompt_contexts {
             out.extend(encoded_line(&ExportLine::PromptContext {
+                prompt_node,
+                artifact_ids,
+            })?);
+        }
+        for (prompt_node, artifact_ids) in prompt_projections {
+            out.extend(encoded_line(&ExportLine::PromptProjection {
                 prompt_node,
                 artifact_ids,
             })?);
@@ -200,6 +213,7 @@ impl SessionStore {
         let text =
             std::str::from_utf8(data).map_err(|_| Error::Config("import must be UTF-8".into()))?;
         let mut prompt_contexts = BTreeMap::<String, Vec<String>>::new();
+        let mut prompt_projections = BTreeMap::<String, Vec<String>>::new();
         let mut version = 0;
         let mut artifacts = BTreeMap::<String, crate::SummaryArtifact>::new();
         let mut release = None;
@@ -223,14 +237,14 @@ impl SessionStore {
                     version: v,
                     session,
                 } => {
-                    if n != 0 || format != "aw.session-tree" || !(1..=2).contains(&v) {
+                    if n != 0 || format != "aw.session-tree" || !(1..=3).contains(&v) {
                         return Err(Error::Protocol("unsupported export header"));
                     }
                     version = v;
                     header = Some(session);
                 }
                 ExportLine::PrivateRelease { sources } => {
-                    if version != 2
+                    if !(2..=3).contains(&version)
                         || header.is_none()
                         || !nodes.is_empty()
                         || release.is_some()
@@ -244,7 +258,7 @@ impl SessionStore {
                     release = Some(sources);
                 }
                 ExportLine::Artifact { artifact } => {
-                    if version != 2
+                    if !(2..=3).contains(&version)
                         || header.is_none()
                         || !nodes.is_empty()
                         || artifacts.len() >= aw_agent_core::MAX_CONTEXT_BLOCKS
@@ -271,18 +285,35 @@ impl SessionStore {
                     prompt_node,
                     artifact_ids,
                 } => {
-                    if version != 2
+                    if !(2..=3).contains(&version)
                         || header.is_none()
                         || !nodes.is_empty()
                         || artifact_ids.is_empty()
                         || artifact_ids.len() > 8
                         || prompt_contexts.len() >= MAX_SESSION_NODES
                         || prompt_contexts.contains_key(&prompt_node)
+                        || artifact_ids.iter().collect::<BTreeSet<_>>().len() != artifact_ids.len()
                         || artifact_ids.iter().any(|id| !artifacts.contains_key(id))
                     {
                         return Err(Error::Protocol("invalid prompt context references"));
                     }
                     prompt_contexts.insert(prompt_node, artifact_ids);
+                }
+                ExportLine::PromptProjection {
+                    prompt_node,
+                    artifact_ids,
+                } => {
+                    if version != 3
+                        || header.is_none()
+                        || !nodes.is_empty()
+                        || artifact_ids.len() > 8
+                        || prompt_projections.len() >= MAX_SESSION_NODES
+                        || prompt_projections.contains_key(&prompt_node)
+                        || artifact_ids.iter().any(|id| !artifacts.contains_key(id))
+                    {
+                        return Err(Error::Protocol("invalid prompt projection references"));
+                    }
+                    prompt_projections.insert(prompt_node, artifact_ids);
                 }
                 ExportLine::Node { node } => {
                     if header.is_none() || !branches.is_empty() || nodes.len() >= MAX_SESSION_NODES
@@ -465,6 +496,19 @@ impl SessionStore {
                 return Err(Error::Protocol("attachment needs an imported prompt"));
             }
         }
+        for (prompt, ids) in &prompt_projections {
+            if seen.get(prompt).is_none_or(|n| n.kind != "prompt") {
+                return Err(Error::Protocol("projection needs an imported prompt"));
+            }
+            let membership = prompt_contexts
+                .get(prompt)
+                .into_iter()
+                .flatten()
+                .collect::<BTreeSet<_>>();
+            if ids.iter().collect::<BTreeSet<_>>() != membership {
+                return Err(Error::Protocol("prompt projection membership mismatch"));
+            }
+        }
         let mut names = BTreeSet::new();
         let mut branch_ids = BTreeSet::new();
         for b in &branches {
@@ -548,6 +592,21 @@ impl SessionStore {
                     ],
                 ))?;
             }
+        }
+        for (prompt, ids) in prompt_projections {
+            let prompt = mapped
+                .get(&prompt)
+                .ok_or(Error::Protocol("missing projection prompt"))?;
+            let ids = ids
+                .iter()
+                .map(|id| {
+                    artifact_map
+                        .get(id)
+                        .cloned()
+                        .ok_or(Error::Protocol("missing projection artifact"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            super::context::record_prompt_projection(&tx, prompt, &ids)?;
         }
         let txid = crate::durability::tx_id()?;
         let mut selected = None;

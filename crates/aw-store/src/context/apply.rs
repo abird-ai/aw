@@ -471,7 +471,11 @@ pub(crate) fn consume_pending(
             serde_json::json!({"prompt_node":prompt,"artifact_id":block.artifact_id,"attachment_id":block.node_id}),
         )?;
     }
-    Ok(())
+    let artifacts: Vec<_> = blocks
+        .iter()
+        .map(|block| block.artifact_id.clone())
+        .collect();
+    super::record_prompt_projection(c, prompt, &artifacts)
 }
 
 fn add_derivations(
