@@ -7,8 +7,8 @@
 
 use aw_agent_core::{
     ContextProgram, ContextProgramKey, Error, EventHandlerKey, EventKey, EventPayload, Extension,
-    ExtensionRegistrySnapshot, HookKey, LoopStrategy, LoopStrategyKey, NativeStateKey, Result,
-    StateContract, ToolSelection, View, ViewHandle,
+    ExtensionRegistrySnapshot, HookKey, LoopStrategy, LoopStrategyKey, NativeStateKey,
+    ProviderSelection, Result, StateContract, ToolSelection, View, ViewHandle,
 };
 use aw_control::ComponentRole;
 pub use aw_control::{
@@ -23,6 +23,7 @@ struct NativeSelections {
     contexts: BTreeMap<ComponentRef, Arc<dyn ContextProgram>>,
     strategies: BTreeMap<ComponentRef, Arc<LoopStrategy>>,
     toolsets: BTreeMap<ComponentRef, Arc<ToolSelection>>,
+    routes: BTreeMap<ComponentRef, ProviderSelection>,
 }
 
 struct Frozen<T> {
@@ -79,8 +80,8 @@ impl<T> FrozenComponents<T> {
     /// contract version.
     /// Errors abort construction even when the callback catches them. Other
     /// roles retain the trusted host attestation contract of [`Self::new`].
-    /// Toolsets additionally require an exact original ToolRegistry selection;
-    /// their reference-to-selection mapping remains trusted host attestation.
+    /// Toolsets and Routes additionally require exact selections from the original
+    /// ToolRegistry and ProviderAccounts; reference mappings remain host attestation.
     ///
     /// Hook, Context, Strategy and State revisions must match the stable token recorded
     /// with the native entry. State additionally requires an exact expected owner
@@ -114,6 +115,7 @@ impl<T> FrozenComponents<T> {
                             | ComponentRole::Context
                             | ComponentRole::Strategy
                             | ComponentRole::Toolset
+                            | ComponentRole::Route
                             | ComponentRole::State
                     )
                 })
@@ -199,6 +201,11 @@ impl<T> FrozenComponents<T> {
         if self.inner._snapshot.is_some() && toolset.is_none() {
             missing.push(toolset_ref.clone());
         }
+        let route_ref = &metadata.definition.as_definition().route;
+        let route = self.inner.selections.routes.get(route_ref).cloned();
+        if self.inner._snapshot.is_some() && route.is_none() {
+            missing.push(route_ref.clone());
+        }
         missing.sort_unstable();
         missing.dedup();
 
@@ -209,6 +216,7 @@ impl<T> FrozenComponents<T> {
             context_program,
             loop_strategy,
             toolset,
+            route,
         });
         Ok(HarnessResolution {
             summary: HarnessResolutionSummary {
@@ -233,7 +241,8 @@ fn invalid_definition(error: aw_control::ValidationError) -> Error {
 /// check their recorded implementation revision; States compare the expected
 /// native owner contract independently of the component contract version. Other families retain
 /// explicitly host-attested implementation revisions. Toolsets map declared refs
-/// to cached selections from the original ToolRegistry, not a second catalog.
+/// to cached selections from the original ToolRegistry; Routes retain original
+/// ProviderAccounts selections. Neither introduces a second registry.
 pub struct SnapshotResolver<'a> {
     bindings: &'a [ComponentBinding],
     snapshot: &'a ExtensionRegistrySnapshot,
@@ -458,6 +467,39 @@ impl SnapshotResolver<'_> {
         Ok(selected)
     }
 
+    /// Bind a trusted Route reference to an authorized original-account selection.
+    /// Resolution invokes no provider and publishes no model permission.
+    pub fn route(
+        &mut self,
+        reference: &ComponentRef,
+        selection: &ProviderSelection,
+    ) -> Result<ProviderSelection> {
+        let result = (|| {
+            let index = self.declared(reference, ComponentRole::Route)?;
+            selection.revalidate()?;
+            if self
+                .selections
+                .routes
+                .get(reference)
+                .is_some_and(|previous| {
+                    !previous.same_account_registration(selection)
+                        || previous.identity() != selection.identity()
+                })
+            {
+                return Err(Error::Conflict(
+                    "Route reference resolved to different native selections",
+                ));
+            }
+            Ok((index, selection.clone()))
+        })();
+        let selected = self.record(result)?;
+        self.selections
+            .routes
+            .entry(reference.clone())
+            .or_insert_with(|| selected.clone());
+        Ok(selected)
+    }
+
     /// Resolve the original application's typed State owner without reading or
     /// writing its value. Exact declaration equality does not prove allocation
     /// isolation, safe concurrent writers, current authority or migration safety.
@@ -545,7 +587,7 @@ impl HarnessResolutionSummary {
     }
 
     /// Exact references absent from the frozen installation, in canonical order.
-    /// This includes schema-2 hooks and snapshot Context/Strategy/Toolset roots without a checked
+    /// This includes schema-2 hooks and snapshot Context/Strategy/Toolset/Route roots without a checked
     /// native implementation.
     pub fn missing(&self) -> &[ComponentRef] {
         &self.missing
@@ -578,6 +620,7 @@ pub struct PreparedHarness<T> {
     context_program: Option<Arc<dyn ContextProgram>>,
     loop_strategy: Option<Arc<LoopStrategy>>,
     toolset: Option<Arc<ToolSelection>>,
+    route: Option<ProviderSelection>,
 }
 
 impl<T> Clone for PreparedHarness<T> {
@@ -589,6 +632,7 @@ impl<T> Clone for PreparedHarness<T> {
             context_program: self.context_program.clone(),
             loop_strategy: self.loop_strategy.clone(),
             toolset: self.toolset.clone(),
+            route: self.route.clone(),
         }
     }
 }
@@ -623,6 +667,11 @@ impl<T> PreparedHarness<T> {
     #[cfg(feature = "service")]
     pub(crate) fn toolset(&self) -> Option<&Arc<ToolSelection>> {
         self.toolset.as_ref()
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn route(&self) -> Option<&ProviderSelection> {
+        self.route.as_ref()
     }
 
     /// The trusted host's original concrete handles, with their normal contracts.

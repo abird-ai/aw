@@ -6,7 +6,86 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current checked native Toolset checkpoint — 2026-11-30
+## Current same-account native Route checkpoint — 2026-11-30
+
+`d3cc03a42a24c44316e7c0451acb62d376182cb5`
+(`feat(harness): activate checked native toolset selections`), exact parent
+`8e8afc447f08fca3fd04a7fe2d8cd37d2e1a7637`, author time **00:30:22 +08:00**.
+Exactly nineteen owned paths and SSH signature verified; unrelated index entries
+preserved opaque. Existing `main` is **15 ahead / 0 behind** locally recorded
+`origin/main` at `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+Prior Toolset's 39-test qualification is signed, not added to this turn's count.
+
+The **uncommitted same-account native Route slice** selects an already-authorized
+model through original ProviderAccounts/ProviderSelection. Exact pool/provider
+allocations and complete identity except model must agree; both leases validate
+against one current owner snapshot. Preparation invokes no provider and publishes
+no permission. Wrong/foreign/revoked registration refuses before binding CAS.
+
+SnapshotResolver requires exact declared Route lookup with sticky duplicate/model
+conflicts. Metadata remains trusted host attestation. with_route validates existing
+AgentOptions before CAS; install alone updates the original frozen selection and
+effective model. Unchanged Route refs retain selection/custody/dependencies.
+Execution captures and out-of-lock retention hold Route custody. Fresh execution
+retains current model configuration without managed Route evidence.
+
+Effective default identity/prompt/step-gated prompt now follow installed Route.
+The adopted driver resolves it after activation commands and before the next
+Queue claim; explicit participant Input captures remain exact. Native/shared/
+attached/MCP activation, replay/rollback and fresh-owner restart reuse original
+owners. Fixed host Hooks, current authority and self-MCP busy refusal remain.
+
+**33 distinct tests pass:** 22 core/account/custody, 2 native host, 1 original
+driver, 4 participant-authority and 4 Store routing/custody cases. The host records
+actual provider/journal models A,A,B,B,A; the driver proves startup A does not
+persist into the next B Turn. The new Store case refuses both staged commit and
+fresh preparation while a selected routing receipt is unconsumed, then succeeds
+after original journal consumption. Existing paid source-revocation and settlement
+remain qualified. Five strict core/host cuts, default/minimal CLI, kernel alloc
+and three normal dependency cuts pass. Minimal retains only its two known warnings.
+Ten-file formatting and scoped whitespace pass; owned output is fully read/ACKed.
+
+Validation corrected one crate-private validator visibility error and an existing
+paid-routing fixture that rewound epoch65 without removing schema67–70 additions.
+The fixture now removes exact later indexes/projection storage and checks current
+LATEST_SCHEMA_VERSION with its matching integer type. Production migrations stay
+unchanged. No production Store/schema/wire/manifest/lockfile/normal dependency change.
+
+Seventeen tracked owned paths remain unstaged: ten Rust and seven existing docs;
+scoped index empty, no new files. Product0.15.0 / Store70 / existing conditional
+archive4 and replica5 / JSONL1 remain. Exact commands and initial failures are in TODO.
+
+**Next bounded executable boundary:** exact per-attempt Tool declaration evidence
+through the original invocation journal. DL-200's Typed ToolRegistry/ctx.tools
+contract makes visible schema part of model-visible invocation evidence.
+The actual producer already exists: the bounded prepared ToolSpec vector passed
+to Provider::invoke. Agent currently bounds its JSON serialization to 128 KiB;
+ModelInvocationAdmission and InvocationStarted carry identity/ordinal without a
+Tool declaration digest. Preserve original registration/grant ownership.
+
+Audit provider schema normalization before choosing the representation. A versioned
+digest of the exact typed declaration vector is not automatically exact provider
+wire/request bytes. Capture it once from the actual selected vector, carry it
+through original per-attempt admission/settlement/readback, and validate immutable
+ordinal/identity association. Preserve legacy unknown separately from an explicit
+empty-list digest; never reconstruct history from today's registry or grants.
+Qualify retries, authority-segment changes, pre-dispatch failures and original
+factual charge settlement. Audit Store/JSONL and archive/replica byte/hash/signature
+compatibility before evolving persisted evidence. No concrete PrefixContentKey or
+request-cache implementation exists in current Rust source; do not invent one or
+claim it complete. Broader Extension-scoped Tool facets still need a real consumer.
+
+Cross-account/payer/executor Route replacement, aliases, classifier policy,
+participant Route replacement, pipeline/controller Strategy, broader Context/new
+mid-Turn admission, State values/CAS/recovery/migration, independent auxiliary
+selection, admitted overlap, generalized retirement and full HP-1–3/V1–V7 remain
+open. Pinned Rust 1.98.1 and broader workspace/platform/performance qualification
+remain untested.
+
+No second commit/push. UX/staging, unrelated work and frozen physical Sandbox
+remain preserved. Dated sections below retain prior-turn evidence.
+
+## Prior checked native Toolset checkpoint — 2026-11-30
 
 `8e8afc447f08fca3fd04a7fe2d8cd37d2e1a7637`
 (`feat(harness): activate native loop scheduling strategies`), exact parent

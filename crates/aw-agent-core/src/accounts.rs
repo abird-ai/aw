@@ -420,6 +420,34 @@ impl ProviderSelection {
     pub fn identity(&self) -> &InvocationIdentity {
         &self.identity
     }
+    /// Compare the exact original account registration, allowing only model to differ.
+    /// This is native identity evidence, not a current grant or provider invocation.
+    pub fn same_account_registration(&self, other: &Self) -> bool {
+        if !Arc::ptr_eq(&self.pool.state, &other.pool.state)
+            || !Arc::ptr_eq(&self.provider, &other.provider)
+        {
+            return false;
+        }
+        let mut identity = self.identity.clone();
+        identity.model.clone_from(&other.identity.model);
+        identity == other.identity
+    }
+
+    /// Validate a model-only change within the original account registration.
+    /// Both leases must remain authorized in one current owner snapshot. This
+    /// publishes no permissions and invokes no provider method.
+    pub fn validate_model_change_from(&self, original: &Self) -> Result<()> {
+        if !self.same_account_registration(original) {
+            return Err(Error::Denied(
+                "native route requires the original account registration",
+            ));
+        }
+        let current = original.pool.state.current().map_err(registry_error)?;
+        validate_selection(&current.value, &original.identity)?;
+        validate_selection(&current.value, &self.identity)?;
+        Ok(())
+    }
+
     pub(crate) fn provider_arc(&self) -> Arc<dyn Provider> {
         self.provider.clone()
     }
@@ -530,6 +558,139 @@ mod publication_tests {
         pool.register(descriptor.clone(), Arc::new(Unused)).unwrap();
         let selected = pool.select(&actor, "main", "m").unwrap();
         (pool, descriptor, actor, selected)
+    }
+
+    #[test]
+    fn native_route_requires_exact_registration_and_only_changes_model() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Probe(AtomicUsize);
+        impl Provider for Probe {
+            fn delegated_binding(&self) -> Option<crate::DelegatedBinding> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            fn supports_tools(&self) -> bool {
+                panic!("route preparation must not query provider capabilities")
+            }
+            fn stream<'a>(
+                &'a self,
+                _: &'a [crate::Message],
+                _: &'a str,
+                _: &'a mut crate::DeltaSink<'_>,
+            ) -> crate::CompletionFuture<'a> {
+                panic!("route preparation must not invoke the provider")
+            }
+        }
+        let actor = PrincipalId::new("alice").unwrap();
+        let descriptor =
+            AccountDescriptor::personal("main", actor.clone(), "local", ["m".into(), "n".into()]);
+        let provider = Arc::new(Probe(AtomicUsize::new(0)));
+        let pool = ProviderAccounts::new("local").unwrap();
+        pool.register(descriptor.clone(), provider.clone()).unwrap();
+        let generation = pool.state.current().unwrap().generation;
+        let callbacks = provider.0.load(Ordering::Relaxed);
+        let original = pool.select(&actor, "main", "m").unwrap();
+        let next = pool.select(&actor, "main", "n").unwrap();
+        assert!(next.same_account_registration(&original));
+        next.validate_model_change_from(&original).unwrap();
+        original.validate_model_change_from(&next).unwrap();
+        assert_eq!(pool.state.current().unwrap().generation, generation);
+        assert_eq!(provider.0.load(Ordering::Relaxed), callbacks);
+
+        // Equal metadata and even the same provider allocation cannot substitute
+        // another owner. Ordinary revalidation alone accepts both genuine leases.
+        let foreign = ProviderAccounts::new("local").unwrap();
+        foreign.register(descriptor, provider.clone()).unwrap();
+        let foreign = foreign.select(&actor, "main", "n").unwrap();
+        assert_eq!(foreign.identity(), next.identity());
+        foreign.revalidate().unwrap();
+        assert!(!foreign.same_account_registration(&next));
+        assert!(foreign.validate_model_change_from(&original).is_err());
+
+        let identity = next.identity().clone();
+        let changed = [
+            InvocationIdentity {
+                actor: PrincipalId::new("bob").unwrap(),
+                ..identity.clone()
+            },
+            InvocationIdentity {
+                account_id: "other".into(),
+                ..identity.clone()
+            },
+            InvocationIdentity {
+                account_owner: AccountOwner::Server("server".into()),
+                ..identity.clone()
+            },
+            InvocationIdentity {
+                payer: BillingOwner::Shared("team".into()),
+                ..identity.clone()
+            },
+            InvocationIdentity {
+                credential_custody: CredentialCustody::BrowserMemory("local".into()),
+                ..identity.clone()
+            },
+            InvocationIdentity {
+                credential_version: Some(1),
+                ..identity.clone()
+            },
+            InvocationIdentity {
+                inference_executor: "other".into(),
+                ..identity.clone()
+            },
+            InvocationIdentity {
+                grant_revision: identity.grant_revision + 1,
+                ..identity.clone()
+            },
+        ];
+        for identity in changed {
+            let changed = ProviderSelection {
+                identity,
+                ..next.clone()
+            };
+            assert!(!changed.same_account_registration(&original));
+            assert!(changed.validate_model_change_from(&original).is_err());
+        }
+        let other_provider = ProviderSelection {
+            provider: Arc::new(Unused),
+            ..next
+        };
+        assert!(!other_provider.same_account_registration(&original));
+        assert!(other_provider
+            .validate_model_change_from(&original)
+            .is_err());
+    }
+
+    #[test]
+    fn native_route_requires_both_current_model_leases_without_publishing_grants() {
+        let actor = PrincipalId::new("alice").unwrap();
+        let descriptor =
+            AccountDescriptor::personal("main", actor.clone(), "local", ["m".into(), "n".into()]);
+        let provider: Arc<dyn Provider> = Arc::new(Unused);
+        let pool = ProviderAccounts::new("local").unwrap();
+        pool.register(descriptor.clone(), provider.clone()).unwrap();
+        let original = pool.select(&actor, "main", "m").unwrap();
+        let next = pool.select(&actor, "main", "n").unwrap();
+        let generation = pool.state.current().unwrap().generation;
+        let mut unauthorized = next.clone();
+        unauthorized.identity.model = "not-authorized".into();
+        assert!(unauthorized.same_account_registration(&original));
+        assert!(unauthorized.validate_model_change_from(&original).is_err());
+        assert!(next.validate_model_change_from(&unauthorized).is_err());
+        assert_eq!(pool.state.current().unwrap().generation, generation);
+        assert!(pool.select(&actor, "main", "not-authorized").is_err());
+
+        pool.revoke("main").unwrap();
+        assert!(next.validate_model_change_from(&original).is_err());
+        pool.register(descriptor, provider).unwrap();
+        let fresh_original = pool.select(&actor, "main", "m").unwrap();
+        let fresh_next = pool.select(&actor, "main", "n").unwrap();
+        assert!(next.validate_model_change_from(&original).is_err());
+        assert!(next.validate_model_change_from(&fresh_original).is_err());
+        assert!(fresh_next.validate_model_change_from(&original).is_err());
+        fresh_next
+            .validate_model_change_from(&fresh_original)
+            .unwrap();
     }
 
     // Preserve the original owned Entry map in the RwLock reference, including

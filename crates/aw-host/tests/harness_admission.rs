@@ -2,13 +2,13 @@
 
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
-    Agent, AgentOptions, CompletionMeta, ContextFuture, ContextInput, ContextPrefix,
-    ContextProgram, ContextProgramKey, ContextProjection, Extension, ExtensionRegistry,
-    HookContext, HookEvent, HookFlow, HookFuture, HookKey, HookStage, InstructionFuture,
-    InstructionHook, InstructionInput, InstructionProgram, InstructionProjection, LoopStrategy,
-    LoopStrategyKey, Message, PrincipalId, Role, Tool, ToolContext, ToolEffect, ToolFuture,
-    ToolOutput, ToolParallelism, ToolPolicyLifecycle, ToolSelection, ToolSpec, View, ViewFailure,
-    ViewHandle,
+    AccountDescriptor, Agent, AgentOptions, CompletionMeta, ContextFuture, ContextInput,
+    ContextPrefix, ContextProgram, ContextProgramKey, ContextProjection, Extension,
+    ExtensionRegistry, HookContext, HookEvent, HookFlow, HookFuture, HookKey, HookStage,
+    InstructionFuture, InstructionHook, InstructionInput, InstructionProgram,
+    InstructionProjection, LoopStrategy, LoopStrategyKey, Message, PrincipalId, ProviderAccounts,
+    ProviderSelection, Role, Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput,
+    ToolParallelism, ToolPolicyLifecycle, ToolSelection, ToolSpec, View, ViewFailure, ViewHandle,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
@@ -41,16 +41,18 @@ impl Drop for Temp {
 #[derive(Default)]
 struct RecordingProvider {
     prompts: Mutex<Vec<Vec<Message>>>,
+    models: Mutex<Vec<String>>,
 }
 impl Provider for RecordingProvider {
     fn stream<'a>(
         &'a self,
         messages: &'a [Message],
-        _: &'a str,
+        model: &'a str,
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
         Box::pin(async move {
             self.prompts.lock().unwrap().push(messages.to_vec());
+            self.models.lock().unwrap().push(model.to_owned());
             sink("original loop result")?;
             Ok(CompletionMeta {
                 finish_reason: "stop".into(),
@@ -102,6 +104,7 @@ impl Extension for NativePromptHook {
 // the fixed host and audit Hooks above keep their separate raw contracts.
 struct NativeInstructionProgram {
     prefix: &'static str,
+    model: &'static str,
     calls: Arc<AtomicUsize>,
     order: Arc<Mutex<Vec<&'static str>>>,
 }
@@ -109,7 +112,7 @@ impl InstructionProgram for NativeInstructionProgram {
     fn project<'a>(&'a self, input: InstructionInput<'a>) -> InstructionFuture<'a> {
         Box::pin(async move {
             assert!(!input.prompt().is_empty());
-            assert_eq!(input.context().model, "model");
+            assert_eq!(input.context().model, self.model);
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.order.lock().unwrap().push("context");
             InstructionProjection::new(vec![self.prefix.into()])
@@ -228,6 +231,7 @@ struct NativeComponents {
     context_key: ContextProgramKey<NativeContextProgram>,
     strategy_key: LoopStrategyKey,
     toolset: Arc<ToolSelection>,
+    route: ProviderSelection,
     retired: Arc<AtomicUsize>,
 }
 impl Drop for NativeComponents {
@@ -284,6 +288,7 @@ fn audit_hook_reference() -> ComponentRef {
 fn frozen_components(
     definition: &HarnessDefinition,
     toolset: Arc<ToolSelection>,
+    route: ProviderSelection,
     provider: Arc<RecordingProvider>,
     retired: Arc<AtomicUsize>,
     view_retired: Arc<AtomicUsize>,
@@ -324,6 +329,7 @@ fn frozen_components(
                     "context",
                     NativeInstructionProgram {
                         prefix: ORIGINAL_PREFIX,
+                        model: "model",
                         calls: hook_calls,
                         order: order.clone(),
                     },
@@ -361,6 +367,7 @@ fn frozen_components(
                 context_key: context.clone(),
                 strategy_key: strategy.clone(),
                 toolset: resolver.toolset(&definition.toolset, &toolset)?,
+                route: resolver.route(&definition.route, &route)?,
                 retired,
             })
         },
@@ -447,6 +454,16 @@ fn load_agent(
     let mut options = AgentOptions::new("fixture", "model");
     options.system_prompt = "legacy instructions".into();
     let mut builder = Agent::builder(provider, options)
+        .account(
+            AccountDescriptor::personal(
+                "fixture",
+                caller.clone(),
+                "local",
+                ["model".into(), "model-next".into()],
+            ),
+            caller.clone(),
+            "local",
+        )
         .tool_policy_lifecycle(lifecycle)
         .tool(NativeProbeTool(tool_calls));
     if let Some(hook) = hook {
@@ -526,6 +543,11 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let original_tool_bindings = tool_authority.permitted_bindings(&caller).unwrap();
     assert!(original_tool_bindings.is_empty());
     assert_eq!(tool_calls.spec.load(Ordering::Relaxed), 1);
+    let accounts = agent.provider_accounts();
+    let original_accounts = accounts.visible_accounts(&caller).unwrap();
+    let initial_route = accounts.select(&caller, "fixture", "model").unwrap();
+    let next_route = accounts.select(&caller, "fixture", "model-next").unwrap();
+    assert!(accounts.select(&caller, "fixture", "unauthorized").is_err());
     let before_preparation = tool_calls.snapshot();
     let selected_tools = Arc::new(tool_authority.select_tools(&[PROBE_TOOL]).unwrap());
     let empty_tools = Arc::new(tool_authority.select_tools(&[]).unwrap());
@@ -535,6 +557,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let (installed, registry) = frozen_components(
         &definition,
         selected_tools.clone(),
+        initial_route.clone(),
         provider.clone(),
         retired.clone(),
         view_retired.clone(),
@@ -597,6 +620,18 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(binding.binding_revision, 1);
     assert_eq!(tool_calls.snapshot(), before_preparation);
     assert!(Arc::ptr_eq(&prepared.components().toolset, &selected_tools));
+    assert_eq!(
+        prepared.components().route.identity(),
+        initial_route.identity()
+    );
+    assert!(prepared
+        .components()
+        .route
+        .same_account_registration(&initial_route));
+    assert_eq!(
+        accounts.visible_accounts(&caller).unwrap(),
+        original_accounts
+    );
     assert_eq!(binding.revision, receipt.revision.as_str());
     assert_eq!(binding.digest, receipt.digest);
     assert_eq!(
@@ -624,6 +659,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let (replacement_installed, replacement_registry) = frozen_components(
         &replacement,
         Arc::new(tool_authority.select_tools(&[]).unwrap()),
+        initial_route.clone(),
         replacement_provider.clone(),
         replacement_retired.clone(),
         replacement_view_retired.clone(),
@@ -732,6 +768,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                     "context",
                     NativeInstructionProgram {
                         prefix: NEXT_PREFIX,
+                        model: "model-next",
                         calls: next_hook_calls.clone(),
                         order: order.clone(),
                     },
@@ -900,6 +937,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         ..old_toolset.clone()
     };
     changed_graph.toolset = new_toolset.clone();
+    let old_route = changed_graph.route.clone();
+    let new_route = ComponentRef {
+        revision: "native-v2".into(),
+        ..old_route.clone()
+    };
+    changed_graph.route = new_route.clone();
     let old_hook = context_hook_reference();
     let mut new_hook = old_hook.clone();
     new_hook.revision = "hook-v2".into();
@@ -916,6 +959,9 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         if binding.component == old_toolset {
             binding.component = new_toolset.clone();
         }
+        if binding.component == old_route {
+            binding.component = new_route.clone();
+        }
         for dependency in &mut binding.dependencies {
             if *dependency == old_hook {
                 *dependency = new_hook.clone();
@@ -931,6 +977,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             drop(resolver.context(&new_context, &next_context)?);
             drop(resolver.loop_strategy(&new_strategy, &next_strategy)?);
             drop(resolver.toolset(&new_toolset, &empty_tools)?);
+            drop(resolver.route(&new_route, &next_route)?);
             drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
             drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
             resolver.hook(&new_hook, &next_hook)
@@ -971,11 +1018,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
 
     // Every unchanged selected reference keeps its exact dependencies, even
     // when other executable roles have checked replacement handles.
-    for (unchanged_context, unchanged_strategy, unchanged_toolset, kind) in [
-        (true, false, false, "base"),
-        (false, false, false, "hook"),
-        (false, true, false, "strategy"),
-        (false, false, true, "toolset"),
+    for (unchanged_context, unchanged_strategy, unchanged_toolset, unchanged_route, kind) in [
+        (true, false, false, false, "base"),
+        (false, false, false, false, "hook"),
+        (false, true, false, false, "strategy"),
+        (false, false, true, false, "toolset"),
+        (false, false, false, true, "route"),
     ] {
         let mut incompatible = changed_prepared.definition().clone();
         let dependency_owner = if unchanged_context {
@@ -1005,6 +1053,15 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                 .unwrap()
                 .component = old_toolset.clone();
             old_toolset.clone()
+        } else if unchanged_route {
+            incompatible.route = old_route.clone();
+            incompatible
+                .components
+                .iter_mut()
+                .find(|binding| binding.component == new_route)
+                .unwrap()
+                .component = old_route.clone();
+            old_route.clone()
         } else {
             audit_hook_reference()
         };
@@ -1037,6 +1094,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                     &empty_tools
                 };
                 drop(resolver.toolset(&incompatible.toolset, tools)?);
+                let route = if unchanged_route {
+                    &initial_route
+                } else {
+                    &next_route
+                };
+                drop(resolver.route(&incompatible.route, route)?);
                 drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
                 drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
                 resolver.hook(&new_hook, &next_hook)
@@ -1085,6 +1148,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             drop(resolver.context(&new_context, &next_context)?);
             drop(resolver.loop_strategy(&new_strategy, &next_strategy)?);
             drop(resolver.toolset(&new_toolset, &foreign_tools)?);
+            drop(resolver.route(&new_route, &next_route)?);
             drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
             drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
             resolver.hook(&new_hook, &next_hook)
@@ -1113,6 +1177,60 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         Some(binding2.clone())
     );
     assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
+    drop(foreign_prepared);
+    drop(foreign_installed);
+
+    // Equal account metadata and the same provider allocation do not transfer
+    // custody from a foreign original account pool into this Agent.
+    let foreign_accounts = ProviderAccounts::new("local").unwrap();
+    foreign_accounts
+        .register(original_accounts[0].clone(), provider.clone())
+        .unwrap();
+    let foreign_route = foreign_accounts
+        .select(&caller, "fixture", "model-next")
+        .unwrap();
+    assert_eq!(foreign_route.identity(), next_route.identity());
+    assert!(!foreign_route.same_account_registration(&next_route));
+    let foreign_installed = FrozenComponents::from_snapshot(
+        changed_prepared.definition().components.clone(),
+        changed_snapshot.clone(),
+        |resolver| {
+            drop(resolver.context(&new_context, &next_context)?);
+            drop(resolver.loop_strategy(&new_strategy, &next_strategy)?);
+            drop(resolver.toolset(&new_toolset, &empty_tools)?);
+            drop(resolver.route(&new_route, &foreign_route)?);
+            drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
+            drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
+            resolver.hook(&new_hook, &next_hook)
+        },
+    )
+    .unwrap();
+    let foreign_prepared = foreign_installed
+        .prepare(changed_prepared.definition().clone())
+        .unwrap()
+        .prepared
+        .unwrap();
+    assert!(service
+        .harnesses()
+        .activate_native(
+            &context,
+            "foreign-route-owner",
+            &changed_request,
+            &foreign_prepared,
+            &mut agent,
+        )
+        .is_err());
+    assert_eq!(
+        service.harnesses().binding(&context, &canonical).unwrap(),
+        Some(binding2.clone())
+    );
+    assert_eq!(agent.default_identity().unwrap(), original_identity);
+    assert_eq!(agent.options().model, "model");
+    assert_eq!(provider.models.lock().unwrap().len(), 2);
+    assert_eq!(
+        accounts.visible_accounts(&caller).unwrap(),
+        original_accounts
+    );
     drop(foreign_prepared);
     drop(foreign_installed);
     drop(changed_snapshot);
@@ -1155,6 +1273,17 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(hook_activation.binding.binding_revision.get(), 3);
+    assert_eq!(&agent.default_identity().unwrap(), next_route.identity());
+    assert_eq!(agent.options().model, "model-next");
+    assert!(agent
+        .frozen_provider_selection()
+        .unwrap()
+        .unwrap()
+        .same_account_registration(&initial_route));
+    assert_eq!(
+        accounts.visible_accounts(&caller).unwrap(),
+        original_accounts
+    );
     assert_eq!(tool_calls.snapshot(), before_activation);
     assert_eq!(agent.tool_parallelism(), PARALLEL_STRATEGY);
     assert_eq!(
@@ -1236,6 +1365,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .await
         .unwrap();
     assert_eq!(third.id, 3);
+    assert_eq!(third.invocations.len(), 1);
+    assert_eq!(&third.invocations[0].identity, next_route.identity());
+    assert_eq!(
+        provider.models.lock().unwrap().last().unwrap(),
+        "model-next"
+    );
     assert_eq!(third.prompt, "third revised hook turn");
     assert_eq!(
         *order.lock().unwrap(),
@@ -1322,6 +1457,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .await
         .unwrap();
     assert_eq!(fourth.id, 4);
+    assert_eq!(
+        *provider.models.lock().unwrap(),
+        vec!["model", "model", "model-next", "model-next"]
+    );
     assert_eq!(*order.lock().unwrap(), vec!["context-v2", "host"]);
     order.lock().unwrap().clear();
     assert_eq!(fixed_calls.load(Ordering::Relaxed), 4);
@@ -1334,6 +1473,16 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .read_agent_branch_view(&caller, &session.id, &branch.id)
         .unwrap();
     assert_eq!(accepted.history.turns.len(), 4);
+    assert_eq!(
+        accepted
+            .history
+            .turns
+            .iter()
+            .flat_map(|turn| &turn.invocations)
+            .map(|invocation| invocation.identity.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["model", "model", "model-next", "model-next"]
+    );
     assert!(accepted.history.turns.iter().all(|turn| {
         turn.context_messages
             .iter()
@@ -1358,6 +1507,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(rolled_back.binding.binding_revision.get(), 5);
+    assert_eq!(agent.default_identity().unwrap(), original_identity);
+    assert_eq!(agent.options().model, "model");
+    assert_eq!(
+        accounts.visible_accounts(&caller).unwrap(),
+        original_accounts
+    );
     let binding3 = service
         .harnesses()
         .binding(&context, &canonical)
@@ -1486,10 +1641,17 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         serde_json::to_value(restored_tools.specs()).unwrap(),
         serde_json::to_value(selected_tools.specs()).unwrap()
     );
+    let restored_route = missing
+        .provider_accounts()
+        .select(&caller, "fixture", "model")
+        .unwrap();
+    assert_eq!(restored_route.identity(), initial_route.identity());
+    assert!(!restored_route.same_account_registration(&initial_route));
     let before_restore = restored_tool_calls.snapshot();
     let (stale_installed, _) = frozen_components(
         &definition,
         selected_tools.clone(),
+        restored_route.clone(),
         provider.clone(),
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
@@ -1515,9 +1677,40 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(restored_tool_calls.snapshot(), before_restore);
     drop(stale_prepared);
     drop(stale_installed);
+    let (stale_installed, _) = frozen_components(
+        &definition,
+        restored_tools.clone(),
+        initial_route.clone(),
+        provider.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        order.clone(),
+    );
+    let stale_prepared = stale_installed
+        .prepare(definition.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
+    assert!(service
+        .harnesses()
+        .bind_native(
+            &context,
+            &canonical,
+            receipt.revision.as_str(),
+            &stale_prepared,
+            &mut missing,
+        )
+        .is_err());
+    assert!(missing.harness_execution_pin().is_none());
+    assert_eq!(restored_tool_calls.snapshot(), before_restore);
+    assert_eq!(provider.models.lock().unwrap().len(), 4);
+    drop(stale_prepared);
+    drop(stale_installed);
     let (installed, restored_registry) = frozen_components(
         &definition,
         restored_tools,
+        restored_route.clone(),
         provider.clone(),
         retired.clone(),
         view_retired.clone(),
@@ -1537,6 +1730,15 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(restored, binding3);
+    assert_eq!(missing.default_identity().unwrap(), original_identity);
+    assert_eq!(missing.options().model, "model");
+    assert_eq!(
+        missing
+            .provider_accounts()
+            .visible_accounts(&caller)
+            .unwrap(),
+        original_accounts
+    );
     assert_eq!(restored_tool_calls.snapshot(), before_restore);
     assert!(missing
         .tool_binding_authority()
@@ -1554,6 +1756,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .await
         .unwrap();
     assert_eq!(fifth.id, 5);
+    assert_eq!(fifth.invocations.len(), 1);
+    assert_eq!(fifth.invocations[0].identity, original_identity);
+    assert_eq!(
+        *provider.models.lock().unwrap(),
+        vec!["model", "model", "model-next", "model-next", "model"]
+    );
     assert_eq!(
         service
             .harnesses()

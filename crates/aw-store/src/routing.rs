@@ -2217,6 +2217,130 @@ mod tests {
         .is_err());
     }
 
+    #[tokio::test]
+    async fn selected_route_receipt_blocks_harness_activation_until_original_consumption() {
+        use crate::harness_binding::tests::{completed, create, definition, PrivateTemp};
+        use crate::{HarnessActivationCommit, HarnessActivationStart};
+        use aw_agent_core::HarnessExecutionPin;
+
+        let temp = PrivateTemp::new();
+        let actor = PrincipalId::new("internal:fixture:route-activation").unwrap();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let (session, branch, reference) = create(&store, &actor, &temp.0);
+        let original = store
+            .host_harness_prepare(&actor, &reference, "route-original", definition())
+            .unwrap();
+        let binding = store
+            .host_harness_bind_native(
+                &actor,
+                &reference,
+                &reference,
+                original.revision.as_str(),
+                &original.digest,
+            )
+            .unwrap();
+        let pin = HarnessExecutionPin {
+            revision: binding.revision.clone(),
+            digest: binding.digest.clone(),
+            binding_revision: binding.binding_revision,
+        };
+        let mut changed = definition();
+        let original_route = changed.route.clone();
+        changed.route.revision = "exact-v2".into();
+        changed
+            .components
+            .iter_mut()
+            .find(|binding| binding.component == original_route)
+            .unwrap()
+            .component = changed.route.clone();
+        let candidate = store
+            .host_harness_prepare(&actor, &reference, "route-successor", changed)
+            .unwrap();
+        let request = aw_control::ActivateHarnessRequest {
+            agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+            revision: candidate.revision.clone(),
+            expected_binding: binding.binding_revision.into(),
+            boundary: aw_control::HarnessActivationBoundary::NextTurn,
+        };
+        let HarnessActivationStart::Prepared(staged) = store
+            .host_harness_activate_prepare(&actor, &reference, "staged-route-change", &request)
+            .unwrap()
+        else {
+            panic!("first preparation must not replay");
+        };
+
+        let fixed = store
+            .routing_strategy_define(&actor, strategy(RoutingMode::Fixed))
+            .unwrap();
+        let input = input(&fixed, "consume the original route first");
+        let (view, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
+        let route = handle
+            .routing_admit_resolved(&input, RoutingSelectionSource::Fixed, "fast")
+            .unwrap();
+        assert_eq!(route.state, "selected");
+        assert!(route.consumed_at.is_none());
+        assert!(store.routing_attempt(&actor, &route.id).unwrap().is_none());
+        assert!(matches!(
+            staged.commit(),
+            Err(Error::Conflict(
+                "harness activation requires original workflow and retry custody to settle"
+            ))
+        ));
+        assert!(matches!(
+            store
+                .host_harness_activate_prepare(&actor, &reference, "fresh-route-change", &request,),
+            Err(Error::Conflict(
+                "harness activation requires original workflow and retry custody to settle"
+            ))
+        ));
+        assert_eq!(
+            store
+                .host_harness_binding(&actor, &reference, &reference)
+                .unwrap(),
+            Some(binding)
+        );
+        for key in ["staged-route-change", "fresh-route-change"] {
+            assert!(store
+                .host_operation_get(&actor, &reference, key)
+                .unwrap()
+                .is_none());
+        }
+
+        let guard = handle
+            .bind_routing_operation_scoped(route.id.clone())
+            .unwrap();
+        let start = TurnStart {
+            turn_id: view.session.next_turn,
+            prompt: input.evidence.prompt,
+            identity: identity(&actor, "fast", "fast-model"),
+        };
+        handle.begin_with_harness(start.clone(), pin).await.unwrap();
+        handle.finish(completed(&start)).await.unwrap();
+        drop(guard);
+        let consumed = store.routing_operation(&actor, &route.id).unwrap();
+        assert!(consumed.consumed_at.is_some());
+        assert_eq!(consumed.working_identity.as_ref(), Some(&start.identity));
+
+        let HarnessActivationStart::Prepared(ready) = store
+            .host_harness_activate_prepare(&actor, &reference, "settled-route-change", &request)
+            .unwrap()
+        else {
+            panic!("settled original receipt permits fresh preparation");
+        };
+        let HarnessActivationCommit::Applied(receipt) = ready.commit().unwrap() else {
+            panic!("first route change must apply");
+        };
+        assert_eq!(receipt.binding.revision, candidate.revision);
+        assert_eq!(receipt.binding.binding_revision.get(), 2);
+        assert_eq!(
+            store
+                .routing_operation(&actor, &route.id)
+                .unwrap()
+                .consumed_at,
+            consumed.consumed_at
+        );
+    }
+
     #[test]
     fn route_once_affinity_is_per_user_branch_lineage_and_cas() {
         let store = SessionStore::in_memory().unwrap();
@@ -2615,9 +2739,15 @@ mod tests {
         };
         {
             let c = store.connection().unwrap();
-            // Reconstruct schema65 with existing native run and routing receipt.
+            // Reconstruct schema65 with existing native run and routing receipt,
+            // removing later indexes and projection storage before migration.
             c.execute_batch(
                 "DROP TABLE routing_harness_constraints;
+                 DROP INDEX context_plans_by_target;
+                 DROP INDEX context_operations_by_plan_state;
+                 DROP INDEX commit_log_auxiliary_target;
+                 DROP INDEX commit_log_auxiliary_operation;
+                 DROP TABLE context_prompt_projections;
                  UPDATE store_meta SET value='65' WHERE key='schema_epoch';
                  UPDATE schema_meta SET schema_epoch=65,activation_epoch=65,migration_phase='ready' WHERE singleton=1;
                  UPDATE migration_lease SET holder_client_id=NULL,current_epoch=65,target_epoch=NULL,lease_expires_at=NULL WHERE singleton=1;
@@ -2629,9 +2759,9 @@ mod tests {
         {
             let c = store.connection().unwrap();
             assert_eq!(
-                c.pragma_query_value(None, "user_version", |row| row.get::<_, u64>(0))
+                c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
-                66
+                crate::LATEST_SCHEMA_VERSION
             );
             assert_eq!(
                 constraint_from_run_in(&c, &first_run).unwrap(),

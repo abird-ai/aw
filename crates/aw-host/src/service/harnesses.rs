@@ -20,6 +20,7 @@ pub struct NativeHarnessPreparation {
     context_program: Option<Arc<dyn aw_agent_core::ContextProgram>>,
     loop_strategy: Option<Arc<aw_agent_core::LoopStrategy>>,
     toolset: Option<Arc<aw_agent_core::ToolSelection>>,
+    route: Option<aw_agent_core::ProviderSelection>,
     custody: Arc<dyn Send + Sync>,
 }
 
@@ -35,6 +36,7 @@ impl<T: Send + Sync + 'static> From<crate::harness::PreparedHarness<T>>
             context_program: prepared.context_program().cloned(),
             loop_strategy: prepared.loop_strategy().cloned(),
             toolset: prepared.toolset().cloned(),
+            route: prepared.route().cloned(),
             custody: Arc::new(prepared),
         }
     }
@@ -68,6 +70,7 @@ struct NativePreparation<'a> {
     context_program: Option<&'a Arc<dyn aw_agent_core::ContextProgram>>,
     loop_strategy: Option<&'a Arc<aw_agent_core::LoopStrategy>>,
     toolset: Option<&'a Arc<aw_agent_core::ToolSelection>>,
+    route: Option<&'a aw_agent_core::ProviderSelection>,
     custody: Arc<dyn Send + Sync>,
 }
 
@@ -165,6 +168,9 @@ impl Harnesses<'_> {
             installation =
                 installation.with_toolset(toolset.clone(), Arc::new(prepared.clone()))?;
         }
+        if let Some(route) = prepared.route() {
+            installation = installation.with_route(route.clone(), Arc::new(prepared.clone()))?;
+        }
         let binding = self.store.host_harness_bind_native(
             context.caller,
             context.current_agent_ref,
@@ -187,7 +193,7 @@ impl Harnesses<'_> {
     }
 
     /// Commit a compatible next-Turn selection and replace this idle native
-    /// Agent's instructions, limits and selected Hook, Context, loop Strategy and Toolset.
+    /// Agent's instructions, limits and selected Hook, Context, loop Strategy, Toolset and Route.
     /// Fixed host hooks and unchanged native components retain their original custody.
     /// Historical or concurrent key replay returns the original receipt only.
     #[cfg(feature = "harness")]
@@ -210,6 +216,7 @@ impl Harnesses<'_> {
                 context_program: prepared.context_program(),
                 loop_strategy: prepared.loop_strategy(),
                 toolset: prepared.toolset(),
+                route: prepared.route(),
                 custody: Arc::new(prepared.clone()),
             }),
             agent,
@@ -238,6 +245,7 @@ impl Harnesses<'_> {
                 context_program: prepared.context_program.as_ref(),
                 loop_strategy: prepared.loop_strategy.as_ref(),
                 toolset: prepared.toolset.as_ref(),
+                route: prepared.route.as_ref(),
                 custody: prepared.custody.clone(),
             }),
             agent,
@@ -306,6 +314,7 @@ impl Harnesses<'_> {
         let replace_context = before.context != after.context;
         let replace_strategy = before.strategy != after.strategy;
         let replace_toolset = before.toolset != after.toolset;
+        let replace_route = before.route != after.route;
         let checked_hooks = prepared
             .as_ref()
             .is_some_and(|native| native.hooks.is_some());
@@ -318,16 +327,19 @@ impl Harnesses<'_> {
         let checked_toolset = prepared
             .as_ref()
             .is_some_and(|native| native.toolset.is_some());
-        if before.route != after.route
-            || !same_base_components(before, after)
+        let checked_route = prepared
+            .as_ref()
+            .is_some_and(|native| native.route.is_some());
+        if !same_base_components(before, after)
             || (replace_hooks && !checked_hooks)
             || (replace_context && !checked_context)
             || (replace_strategy && !checked_strategy)
             || (replace_toolset && !checked_toolset)
+            || (replace_route && !checked_route)
             || (before.definition_schema != after.definition_schema && !checked_hooks)
         {
             return Err(aw_agent_core::Error::Conflict(
-                "native activation requires unchanged base components and exact preparation for Hook, Context, Strategy or Toolset changes",
+                "native activation requires unchanged base components and exact preparation for Hook, Context, Strategy, Toolset or Route changes",
             ));
         }
         let instructions = after.instructions.join("\n\n");
@@ -380,6 +392,14 @@ impl Harnesses<'_> {
         }) = prepared.as_ref().filter(|_| replace_toolset)
         {
             installation = installation.with_toolset((*toolset).clone(), custody.clone())?;
+        }
+        if let Some(NativePreparation {
+            route: Some(route),
+            custody,
+            ..
+        }) = prepared.as_ref().filter(|_| replace_route)
+        {
+            installation = installation.with_route((*route).clone(), custody.clone())?;
         }
         match activation.commit()? {
             aw_store::HarnessActivationCommit::Applied(receipt) => {
@@ -459,7 +479,7 @@ impl Harnesses<'_> {
 
 // Exact references retain their complete dependency declarations, including
 // unchanged selected Hooks. Only selected Hook bindings and changed Context or
-// Strategy/Toolset roots may vary; other native components stay installed exactly.
+// Strategy/Toolset/Route roots may vary; other components stay installed exactly.
 fn same_base_components(before: &HarnessDefinition, after: &HarnessDefinition) -> bool {
     if before.components.iter().any(|binding| {
         after
@@ -476,6 +496,8 @@ fn same_base_components(before: &HarnessDefinition, after: &HarnessDefinition) -
                 && (component == &before.strategy || component == &after.strategy))
             || (before.toolset != after.toolset
                 && (component == &before.toolset || component == &after.toolset))
+            || (before.route != after.route
+                && (component == &before.route || component == &after.route))
             || before
                 .hooks
                 .as_deref()

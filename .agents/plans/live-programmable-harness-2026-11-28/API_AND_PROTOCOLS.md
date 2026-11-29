@@ -2455,10 +2455,10 @@ intent-before-effect and ordered-receipt behavior, inert rejection/drop and curr
 grant revocation before the next batch's intents/effects. Host fixtures qualify
 checked resolution, lifecycle refusal before CAS, unchanged dependencies, replay,
 rollback and exact restart. This slice changes no Store/schema, wire, manifest or
-dependency contract. Pipeline/controller Strategy, Toolset selection, independent
+dependency contract. Pipeline/controller Strategy, broader Tool facets, independent
 auxiliary selection, admitted old/new overlap and full foundation exit remain open.
 
-### Implemented checked native Toolset selection (uncommitted)
+### Implemented checked native Toolset selection (`d3cc03a`)
 
 `ToolBindingAuthority::select_tools(&[&str]) -> Result<ToolSelection>` captures
 cached registrations from the original ToolRegistry. Selection is bounded to 32
@@ -2504,7 +2504,8 @@ checks remain for admissible proposals.
 Changed selected Toolset/Strategy/Context/Hooks use existing native/shared
 Control/attached Rust/MCP activation. The driver shortcut compares Toolset roots,
 including identical component graphs. Replay is observational; fixed host Hooks,
-Route, CAS, drain/quiescence and self-MCP busy refusal retain original owners.
+CAS, drain/quiescence and self-MCP busy refusal retain original owners. The Route
+boundary below extends the same path without changing account registration.
 No Store/schema/wire/lockfile or normal dependency changes. The host fixture adds
 the already-existing workspace serde_json as a dev-dependency to implement the
 real Tool probe under harness/service without enabling source-effects.
@@ -2514,23 +2515,47 @@ Extension-scoped registered/callable/visible/set_visible/call facets, dynamic To
 registration/replacement, exact durable declaration/schema evidence and request-cache
 integration, grant changes, arbitrary retirement or overlapping admitted execution.
 
-#### Next bounded Route boundary
+### Implemented same-account native Route selection (uncommitted)
 
-Use an existing ProviderSelection from the original ProviderAccounts to select an
-already-authorized model on the same account/provider. Validate original pool and
-account registration, actor, payer, credential custody/version, executor, grant
-revision and provider allocation; permit only the model to differ. Native mapping
-and staging must create no grant or provider call. Do not call Agent::set_model:
-that host configuration method can add model permission and republish the account.
+`ProviderSelection::same_account_registration` compares the original
+ProviderAccounts and provider allocations plus the complete InvocationIdentity,
+allowing only model to differ. `validate_model_change_from` checks both selections
+against one current original account snapshot. No provider method, secret load,
+permission publication or new registry occurs. Account replacement/revocation,
+foreign pools, actor/payer/custody/version/executor/grant changes refuse.
 
-The effective default identity/prompt selection and the adopted driver's per-Turn
-selection must converge on the installed route; the driver currently retains its
-startup selection. Preserve exact participant Input authority captures and legacy
-Input identity checks. Existing Claimed/Accepted queue custody, unconsumed routing
-receipts, source/current account checks and paid routing/journal settlement remain.
-No ModelPool type exists in current source; use ProviderAccounts. Cross-account,
-payer/executor replacement, dynamic aliases, classifier-policy selection and
-participant route replacement remain later gates.
+`SnapshotResolver::route(&ComponentRef, &ProviderSelection)` resolves every
+declared Route, revalidates current permission and retains the original selection.
+Repeated lookup must identify the same original registration and exact model.
+Wrong role, missing lookup and conflicting selections poison construction even
+when caught. Namespace/id/contract/revision mapping remains trusted host attestation.
+
+`FrozenHarnessInstallation::with_route` validates the model-only change and
+existing AgentOptions before binding CAS. Dropped/rejected preparation is inert;
+install updates the original frozen selection and effective model only after CAS.
+Agent::set_model is not used: that configuration method can publish new permission.
+Unchanged Route refs retain original selection/custody and complete dependencies.
+Original execution capture and out-of-lock retirement retain Route custody;
+fresh execution inherits current model configuration without managed Route evidence.
+
+Default identity, prompt and step-gated prompt now select the installed Route.
+The original adopted driver resolves that selection after accepted activation
+commands and before the next Queue claim. Explicit prompt_as and participant
+Input authority captures remain exact; no captured Input is retargeted.
+Initial adoption, changed-root activation, replay/rollback and exact restart use
+the existing native path. Restart captures the restored Agent's actual account pool;
+equal-looking old-pool selections cannot substitute.
+
+Original Store Claimed/Accepted custody, unconsumed routing receipts, current
+source/account authority and paid RoutingExecutor/RoutingJournal settlement remain
+authoritative. Activation still drains admitted work. Fixed host Hooks, unchanged
+components, CAS/replay and self-MCP busy refusal retain their original behavior.
+No production Store/schema/wire, manifest, lockfile or normal dependency change.
+
+This boundary permits an already-authorized model on the same original account
+and provider. Cross-account/payer/executor replacement, dynamic aliases,
+classifier-policy selection and participant Route replacement remain open.
+No ModelPool exists in current source; ProviderAccounts is the original owner.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

@@ -2,9 +2,11 @@
 
 use aw_agent_core::tool::ToolBindingAuthority;
 use aw_agent_core::{
-    ContextFuture, ContextInput, ContextProgram, ContextProjection, EventKey, Extension,
-    ExtensionRegistry, LoopStrategy, StateContract, StateScope, ToolParallelism, ToolSelection,
-    View, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,
+    provider::{CompletionFuture, DeltaSink, Provider},
+    AccountDescriptor, ContextFuture, ContextInput, ContextProgram, ContextProjection, EventKey,
+    Extension, ExtensionRegistry, LoopStrategy, Message, PrincipalId, ProviderAccounts,
+    ProviderSelection, StateContract, StateScope, ToolParallelism, ToolSelection, View,
+    ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,
 };
 use aw_control::{
     ComponentBinding, ComponentRef, ComponentRole, DecimalU64, HarnessDefinition, HarnessField,
@@ -159,10 +161,28 @@ impl NativeMemory {
     }
 }
 
+struct NativeProvider(Arc<AtomicUsize>);
+impl Provider for NativeProvider {
+    fn stream<'a>(
+        &'a self,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a mut DeltaSink<'_>,
+    ) -> CompletionFuture<'a> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(aw_agent_core::Error::Protocol(
+                "preparation must not invoke a provider",
+            ))
+        })
+    }
+}
+
 struct SnapshotComponents {
     context: Arc<NativeContext>,
     strategy: Arc<LoopStrategy>,
     toolset: Arc<ToolSelection>,
+    route: ProviderSelection,
     event: EventKey<String>,
     indexer: Arc<NativeIndexer>,
     view: Arc<ProjectSummary>,
@@ -421,9 +441,26 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let snapshot = root.snapshot().unwrap();
     let tool_authority = ToolBindingAuthority::default();
     let selected_tools = Arc::new(tool_authority.select_tools(&[]).unwrap());
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(NativeProvider(provider_calls.clone()));
+    let actor = PrincipalId::new("local").unwrap();
+    let accounts = ProviderAccounts::new("local").unwrap();
+    let account = AccountDescriptor::personal(
+        "fixture",
+        actor.clone(),
+        "local",
+        ["model".into(), "model-next".into()],
+    );
+    accounts
+        .register(account.clone(), provider.clone())
+        .unwrap();
+    let route = accounts.select(&actor, "fixture", "model").unwrap();
+    let next_route = accounts.select(&actor, "fixture", "model-next").unwrap();
+    assert!(accounts.select(&actor, "fixture", "unauthorized").is_err());
     let context_ref = component(ComponentRole::Context, "context", "context-v1");
     let strategy_ref = component(ComponentRole::Strategy, "strategy", "strategy-v1");
     let toolset_ref = component(ComponentRole::Toolset, "toolset", "toolset-v1");
+    let route_ref = component(ComponentRole::Route, "route", "route-v1");
     let event_ref = component(ComponentRole::Event, "accepted", "event-v1");
     let handler_ref = component(ComponentRole::EventHandler, "indexer", "indexer-v1");
     let view_ref = component(ComponentRole::View, "project-summary", "projection-v1");
@@ -469,6 +506,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             context: resolver.context(&context_ref, &context_key)?,
             strategy: resolver.loop_strategy(&strategy_ref, &strategy_key)?,
             toolset: resolver.toolset(&toolset_ref, &selected_tools)?,
+            route: resolver.route(&route_ref, &route)?,
             event: resolver.event_type(&event_ref, &event)?,
             indexer: resolver.event_handler(&handler_ref, &handler)?,
             view: resolver.view(&view_ref, &snapshot_view)?,
@@ -487,6 +525,11 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         assert_eq!(components.strategy.parallelism().max_parallel_reads, 1);
         assert!(Arc::ptr_eq(&components.toolset, &selected_tools));
         assert!(components.toolset.specs().is_empty());
+        assert_eq!(components.route.identity(), route.identity());
+        assert!(components.route.same_account_registration(&route));
+        assert!(resolver
+            .route(&route_ref, &route)?
+            .same_account_registration(&route));
         assert!(Arc::ptr_eq(
             &components.toolset,
             &resolver.toolset(&toolset_ref, &selected_tools)?
@@ -641,6 +684,66 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     )
     .is_err());
 
+    // Route declarations use current original-pool selections, not matching
+    // identity strings from another account pool or an ungranted model name.
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: route_ref.clone(),
+            dependencies: vec![]
+        }],
+        snapshot.clone(),
+        |_| Ok(()),
+    )
+    .is_err());
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            resolver.route(&route_ref, &route)?;
+            assert!(resolver.route(&route_ref, &next_route).is_err());
+            resolve(resolver)
+        },
+    )
+    .is_err());
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            assert!(resolver.route(&toolset_ref, &route).is_err());
+            resolve(resolver)
+        },
+    )
+    .is_err());
+    let foreign_accounts = ProviderAccounts::new("local").unwrap();
+    foreign_accounts
+        .register(account.clone(), provider.clone())
+        .unwrap();
+    let foreign_route = foreign_accounts.select(&actor, "fixture", "model").unwrap();
+    assert_eq!(foreign_route.identity(), route.identity());
+    assert!(!foreign_route.same_account_registration(&route));
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            resolver.route(&route_ref, &route)?;
+            assert!(resolver.route(&route_ref, &foreign_route).is_err());
+            resolve(resolver)
+        },
+    )
+    .is_err());
+    foreign_accounts.revoke("fixture").unwrap();
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: route_ref.clone(),
+            dependencies: vec![]
+        }],
+        snapshot.clone(),
+        |resolver| resolver.route(&route_ref, &foreign_route),
+    )
+    .is_err());
+    assert_eq!(accounts.visible_accounts(&actor).unwrap(), vec![account]);
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 0);
+
     // The value schema is independent of the native component contract. Equal
     // schemas do not make another semantic meaning or sharing scope acceptable.
     let mut semantic_mismatch = state_contract.clone();
@@ -761,6 +864,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             resolver.context(&context_ref, &context_key)?;
             resolver.loop_strategy(&strategy_ref, &strategy_key)?;
             resolver.toolset(&toolset_ref, &selected_tools)?;
+            resolver.route(&route_ref, &route)?;
             resolver.event_type(&event_ref, &event)?;
             resolver.event_handler(&handler_ref, &handler)?;
             resolver.view(&view_ref, &snapshot_view)?;
@@ -930,6 +1034,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                     context: resolver.context(&context_ref, &context_key)?,
                     strategy: resolver.loop_strategy(&strategy_ref, &strategy_key)?,
                     toolset: resolver.toolset(&toolset_ref, &selected_tools)?,
+                    route: resolver.route(&route_ref, &route)?,
                     event: resolver.event_type(&event_ref, &event)?,
                     indexer: resolver.event_handler(&handler_ref, &handler)?,
                     view: resolver.view(&view_ref, &snapshot_view)?,
@@ -1013,6 +1118,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         .clear();
     assert!(installed.prepare(hidden_dependency).is_err());
     assert_eq!(view_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 0);
     assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
     assert_eq!(state_reads.load(Ordering::Relaxed), 0);
     assert_eq!(context_calls.load(Ordering::Relaxed), 0);

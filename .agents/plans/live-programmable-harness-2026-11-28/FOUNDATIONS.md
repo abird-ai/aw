@@ -1462,7 +1462,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   rejected/drop preparation, unchanged dependencies, replay, rollback and restart.
   No Store/wire/dependency change; pipeline/controller Strategy stays open.
 
-### Implemented checked native Toolset selection (uncommitted)
+### Implemented checked native Toolset selection (`d3cc03a`)
 
 - ToolBindingAuthority captures at most 32 canonical cached registrations with
   private per-registration identity and weak original-owner proof. Empty is explicit;
@@ -1480,21 +1480,44 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   before all Tool validation, ToolCall Hooks, intents and effects. Visibility does
   not revoke authority or retire registration; original invocation gates remain.
 - Existing native/shared/attached/MCP activation supports changed Toolset roots and
-  the driver's shortcut compares that root. Route remains fixed; CAS/replay,
-  quiescence, fixed host Hooks and self-MCP busy refusal remain original.
+  the driver's shortcut compares that root. CAS/replay, quiescence, fixed host
+  Hooks and self-MCP busy refusal remain original; the Route extension follows below.
 - The real same-Agent A→B test proves mixed undeclared-batch refusal, unchanged
   callable grants and later revocation. Native host tests prove nonempty→empty,
   callback-free preparation, foreign-owner rejection, rollback/replay and exact
   restart with a fresh owner capture. The only manifest addition is existing
   serde_json as an aw-host dev-dependency; no normal graph, lock, Store/wire change.
-- Next: same-account/provider selection of an already-authorized model through
-  original ProviderAccounts/ProviderSelection. Align effective Agent identity/prompt
-  and per-Turn driver selection; preserve participant Input identity and existing
-  routing/queue custody. Agent::set_model can grant model permission, so cannot be used
-  for inert preparation. Cross-account and classifier-policy Route remain open.
+- The following Route boundary extends activation to a model already authorized by
+  the same original account/provider. Cross-account and classifier-policy selection
+  remain open.
 - Extension-scoped Tool facets, exact durable declaration/schema evidence and request-cache
   integration, dynamic registration/replacement, independent auxiliary selection,
   admitted overlap and generalized retirement remain open.
+
+### Implemented same-account native Route selection (uncommitted)
+
+- ProviderSelection proves the original pool/provider allocations and full identity
+  except model; one current snapshot revalidates both original and candidate leases.
+  Equal metadata from a foreign pool, account replacement/revocation and changed
+  actor/payer/custody/version/executor/grant identity refuse. No provider calls/grants.
+- SnapshotResolver requires every declared Route and retains its exact selection.
+  Ref metadata is trusted host attestation; missing/wrong-role/conflicting lookups
+  fail complete construction. No separate Route registry or ModelPool is introduced.
+- with_route checks the model-only change and existing AgentOptions before Store
+  CAS. Rejected/drop preparation remains inert; install updates the original Agent.
+  Unchanged refs retain actual selection/custody/dependencies. Execution captures
+  and out-of-lock retention preserve Route custody; fresh identity drops its evidence.
+- Effective default identity/prompt/step-gated prompt use the installed Route.
+  The original driver resolves it after activation commands and before Queue claim,
+  eliminating startup-selection drift. Explicit participant captures remain exact.
+- Existing native/shared/attached/MCP activation supports Route-root changes,
+  including identical component graphs. Replay stays observational; restoration
+  recaptures from the restored Agent's actual account pool. Fixed host Hooks,
+  original queue/routing-receipt quiescence and self-MCP busy refusal remain.
+- Original provider/journal identity and paid routing/current-source authority
+  retain their owners. No production Store/schema/wire/manifest/lockfile/dependency change.
+  Cross-account/payer/executor replacement, aliases, classifier policy,
+  participant Route replacement, admitted overlap and HP-1–3 exit remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

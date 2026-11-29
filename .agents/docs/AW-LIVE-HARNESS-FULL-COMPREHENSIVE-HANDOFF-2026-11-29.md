@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`8e8afc447f08fca3fd04a7fe2d8cd37d2e1a7637`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection → admitted Context retention → native original-loop scheduling Strategy → checked native Toolset selection.
+- Current signed checkpoint HEAD: **`d3cc03a42a24c44316e7c0451acb62d376182cb5`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection → admitted Context retention → native original-loop scheduling Strategy → checked native Toolset selection → same-account native Route selection.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -36,7 +36,7 @@ This is the current synthesis and continuation record. It preserves the design, 
 > exactly ten owned paths and the SSH signature verified. Residual custody preserves
 > Closing/Held and the live route until original cleanup and current-revision retry.
 > Its five focused tests and strict default/durable and CLI checks remain recorded.
-> `main` is now 14 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
+> `main` is now 15 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
 >
 > Native State declarations are now signed as
 > `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`, exact parent `044d82d`;
@@ -173,34 +173,38 @@ This is the current synthesis and continuation record. It preserves the design, 
 > original grants/TurnMachine. Its **27 distinct tests** and strict feature/build/
 > dependency checks remain recorded; pipeline/controller Strategy stays open.
 >
-> The **uncommitted checked Toolset slice** captures canonical cached registrations
-> from the original ToolRegistry, with private registration nonce and weak original
-> authority proof. Capture/specs/revalidation call no Tool method or actor grants.
-> Exact declared refs map through trusted native host attestation; conflicting
-> captures fail. Original Agent/local/current registration checks precede CAS.
-> Unchanged Arc/custody/dependencies remain exact; restart requires a fresh capture
-> from the restored Agent's actual owner, rejecting equal-looking old evidence.
-> Provider declarations intersect current availability/grants/Envelope. Any undeclared
-> name refuses the complete proposal batch before Tool validation/ToolCall Hooks/
-> intents/effects through original paired denial receipts. Original callability,
-> grants, journal and TurnMachine remain; no ToolLoadout or parallel catalog.
-> Native/shared/attached/MCP activation and the original driver now handle Toolset
-> root switches, retaining fixed host Hooks, CAS/replay/quiescence and self-MCP refusal.
-> **39 distinct tests pass:** 9 core, 23 waves, 2 host, 1 driver, 4 participant.
-> Five strict core/host cuts, CLI/kernel/dependency checks and eleven-file formatting
-> pass; minimal retains two known warnings. The host fixture's compile-only missing
-> serde_json was fixed with the existing workspace package as a dev-dependency.
-> Its unchanged test logic passes; post-addition normal graphs and Cargo.lock remain
-> unchanged. All owned outputs were inspected and ACKed; no owned jobs remain.
-> Nineteen tracked owned paths are unstaged: eleven Rust, one test manifest and seven
-> docs, scoped index empty. No Store/schema/wire or normal dependency change.
-> Next: same-account/provider Route selection of an already-authorized model through
-> original ProviderAccounts/ProviderSelection, aligning default identity and the
-> driver's per-Turn selection without model grants or participant Input rewriting.
-> Broader Tool facets and exact durable declaration/schema evidence/request-cache
-> integration remain open; provider requests receive actual specs, but paid-invocation
-> receipts do not add a Tool schema vector/hash. Broader Route/Strategy, State values,
-> auxiliary selection, admitted overlap and HP-1–3/V1–V7 remain incomplete.
+> Checked native Toolset selection is signed as
+> `d3cc03a42a24c44316e7c0451acb62d376182cb5`, exact parent `8e8afc4`;
+> nineteen owned paths and SSH signature verified at **2026-11-30 00:30:22 +08:00**.
+> It captures original cached registrations, stages owner/registration proof before
+> CAS and denies complete undeclared provider batches before Tool callbacks/effects.
+> Its 39-test qualification and test-only serde_json dependency remain recorded.
+>
+> The **uncommitted same-account Route slice** selects an already-authorized model
+> through original ProviderAccounts/ProviderSelection. Exact pool/provider identity,
+> complete non-model invocation identity and both current model leases validate
+> before CAS. Snapshot lookup is mandatory/sticky; ref metadata remains trusted
+> host attestation. No provider call or grant publication occurs in preparation.
+> Default identity/prompt and original-driver next-Turn selection now use the
+> installed Route; participant Input captures remain exact. Unchanged selection,
+> dependencies and custody retain original owners. Replay/rollback/fresh restart,
+> fixed host Hooks, current authority and self-MCP busy refusal remain.
+> **33 distinct tests pass:** 22 core/account/custody, 2 host, 1 driver,
+> 4 participant and 4 Store routing/custody. Actual requests/journal identities
+> prove model changes; unconsumed original route receipts block prepare/commit
+> until original consumption. Paid source authority and settlement remain qualified.
+> Five strict core/host cuts, CLI/kernel/dependency checks and ten-file formatting
+> pass; minimal retains its two known warnings. Owned outputs are read/ACKed.
+> Initial validator visibility and stale epoch65 routing fixture errors were
+> corrected, including the fixture's current-epoch integer type. No production
+> migration, schema/wire, manifest/lockfile or normal dependency change.
+> Seventeen tracked owned paths are unstaged: ten Rust and seven docs; scoped
+> index empty, no new files. Next: bounded exact Tool declaration evidence through
+> the original per-attempt invocation journal, preserving legacy unknown/empty,
+> original grants and immutable factual settlement. Typed declaration evidence
+> must not claim exact provider wire bytes or a completed request cache.
+> Broader Route/Tool facets, pipeline/controller Strategy, State values, auxiliary
+> selection, admitted overlap, retirement and HP-1–3/V1–V7 remain incomplete.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md)
 > for exact checks and next work. The recovery narrative and historical map below
@@ -1274,3 +1278,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `ba2caacaf780c252dd297707d017601aacafbe85` | 2026-11-29 22:56:45 +08:00 | feat(harness): activate checked native context selections |
 | `bfcb44277c048c33077f0996fe457eb2cdfead7d` | 2026-11-29 23:34:26 +08:00 | fix(context): retain admitted selection across authority segments |
 | `8e8afc447f08fca3fd04a7fe2d8cd37d2e1a7637` | 2026-11-30 00:03:31 +08:00 | feat(harness): activate native loop scheduling strategies |
+| `d3cc03a42a24c44316e7c0451acb62d376182cb5` | 2026-11-30 00:30:22 +08:00 | feat(harness): activate checked native toolset selections |

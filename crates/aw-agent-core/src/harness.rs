@@ -66,6 +66,8 @@ pub(crate) struct HarnessExecutionCapture {
     _context: Option<HarnessContext>,
     _loop_strategy: Option<HarnessLoopStrategy>,
     _toolset: Option<HarnessToolset>,
+    _route: ProviderSelection,
+    _route_custody: Option<Arc<dyn Send + Sync>>,
 }
 
 impl HarnessExecutionCapture {
@@ -77,6 +79,8 @@ impl HarnessExecutionCapture {
             _context: harness.context.clone(),
             _loop_strategy: harness.loop_strategy.clone(),
             _toolset: harness.toolset.clone(),
+            _route: harness.selection.clone(),
+            _route_custody: harness._route_custody.clone(),
         }
     }
 }
@@ -110,6 +114,7 @@ pub(crate) struct FrozenHarness {
     pub context: Option<HarnessContext>,
     pub loop_strategy: Option<HarnessLoopStrategy>,
     pub toolset: Option<HarnessToolset>,
+    pub _route_custody: Option<Arc<dyn Send + Sync>>,
     // Lifetime custody only. Invocation stays on the original typed owners.
     pub _custody: Arc<dyn Send + Sync>,
     // Current selected-hook custody can change without replacing original
@@ -120,7 +125,7 @@ pub(crate) struct FrozenHarness {
 impl FrozenHarness {
     pub fn validate_selection(&self, selected: &ProviderSelection) -> Result<()> {
         if selected.identity() != self.selection.identity()
-            || !Arc::ptr_eq(&selected.provider_arc(), &self.selection.provider_arc())
+            || !selected.same_account_registration(&self.selection)
         {
             return Err(Error::Denied(
                 "frozen harness requires its original exact provider selection",
@@ -135,7 +140,8 @@ impl FrozenHarness {
 /// A trusted host can commit its durable binding while holding this guard, then
 /// install without another fallible runtime step. Dropping it changes nothing.
 /// Existing tools, fixed host hooks, grants, history and journal retain their
-/// owners. Replacement preserves original provider selection and custody.
+/// owners. Replacement preserves the original account registration and custody;
+/// an explicit Route may select another model already authorized by that account.
 /// Explicitly selected hooks form a replaceable suffix of the original Turn
 /// chain. Scoped auxiliary executors capture it with its original Agent scope;
 /// other auxiliary executors retain their fixed host configuration. A selected
@@ -193,6 +199,23 @@ impl FrozenHarnessInstallation<'_> {
             selection,
             _custody: custody,
         });
+        Ok(self)
+    }
+
+    /// Stage a model-only Route within the exact original account registration.
+    /// Both original and candidate leases are checked before binding CAS; no
+    /// provider method, permission publication or Agent mutation occurs here.
+    pub fn with_route(
+        mut self,
+        selection: ProviderSelection,
+        custody: Arc<dyn Send + Sync>,
+    ) -> Result<Self> {
+        selection.validate_model_change_from(&self.harness.selection)?;
+        let mut options = self.agent.options().clone();
+        options.model = selection.identity().model.clone();
+        options.validate()?;
+        self.harness.selection = selection;
+        self.harness._route_custody = Some(custody);
         Ok(self)
     }
 

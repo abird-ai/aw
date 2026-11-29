@@ -96,7 +96,7 @@ impl AgentOptions {
             retry: RetryPolicy::default(),
         }
     }
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         for value in [&self.profile, &self.model] {
             if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
                 return Err(Error::Config(
@@ -540,14 +540,15 @@ impl Agent {
                 harness.context.clone(),
                 harness.loop_strategy.clone(),
                 harness.toolset.clone(),
+                harness.selection.clone(),
+                harness._route_custody.clone(),
             )
         })
     }
 
-    /// Revalidate and retain the original provider of an adopted native harness.
-    /// This initial fixed composition supports only its exact account/model;
-    /// selecting another target requires explicit native component activation.
-    /// The original registry and provider handle remain authoritative.
+    /// Revalidate and retain the installed Route of an adopted native harness.
+    /// Selecting another authorized model requires explicit native activation;
+    /// the original account registry and provider handle remain authoritative.
     pub fn frozen_provider_selection(&self) -> Result<Option<ProviderSelection>> {
         self.frozen_harness
             .as_ref()
@@ -620,6 +621,7 @@ impl Agent {
                 context: None,
                 loop_strategy: None,
                 toolset: None,
+                _route_custody: None,
                 _custody: custody.clone(),
                 _hook_custody: custody,
             },
@@ -669,6 +671,7 @@ impl Agent {
             context: current.context.clone(),
             loop_strategy: current.loop_strategy.clone(),
             toolset: current.toolset.clone(),
+            _route_custody: current._route_custody.clone(),
             _custody: current._custody.clone(),
             _hook_custody: current._hook_custody.clone(),
         };
@@ -774,6 +777,7 @@ impl Agent {
         system_prompt: String,
     ) {
         self.options.system_prompt = system_prompt.clone();
+        self.options.model = harness.selection.identity().model.clone();
         self.conversation.install_system(system_prompt);
         self.options.max_output_bytes = harness.limits.max_output_bytes;
         self.tool_policy.max_model_rounds = harness.limits.max_model_rounds;
@@ -834,9 +838,9 @@ impl Agent {
     /// Allocate a fresh Agent execution identity while preserving only the
     /// embedding host's provider/tool and fixed Hook/Context configuration. Conversation, journal,
     /// Session binding, causal execution scope, reconciliation state and
-    /// provider-private continuation and managed Hook/Context/Strategy/Toolset handles are not carried across.
-    /// The current ToolPolicy resource snapshot and shared runtime lifecycles remain
-    /// host configuration; no selected Strategy identity or harness evidence is inherited.
+    /// provider-private continuation and managed Hook/Context/Strategy/Toolset/Route custody are not carried across.
+    /// The current model, ToolPolicy resource snapshot and shared runtime lifecycles
+    /// remain host configuration; no selected component identity or harness evidence is inherited.
     pub fn fresh_execution_identity(&self) -> Result<Self> {
         self.options.validate()?;
         self.tool_policy.validate()?;
@@ -1184,16 +1188,20 @@ impl Agent {
     pub fn tool_execution_site(&self) -> &str {
         &self.tool_policy.execution_site
     }
-    pub fn default_identity(&self) -> Result<InvocationIdentity> {
-        Ok(self
-            .default_pool
-            .select(
+    fn default_selection(&self) -> Result<ProviderSelection> {
+        if let Some(selection) = self.frozen_provider_selection()? {
+            Ok(selection)
+        } else {
+            self.default_pool.select(
                 &self.default_actor,
                 &self.default_account.id,
                 &self.options.model,
-            )?
-            .identity()
-            .clone())
+            )
+        }
+    }
+
+    pub fn default_identity(&self) -> Result<InvocationIdentity> {
+        Ok(self.default_selection()?.identity().clone())
     }
     /// Memory-only reset. Persistent owners must create/switch a stored branch
     /// through their store and then load_history; reset never deletes history.
@@ -1525,11 +1533,7 @@ impl Agent {
         C: Future<Output = ()> + Send,
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
-        let selected = self.default_pool.select(
-            &self.default_actor,
-            &self.default_account.id,
-            &self.options.model,
-        )?;
+        let selected = self.default_selection()?;
         self.prompt_as(&selected, prompt, cancel, on_event).await
     }
     /// The host establishes the authenticated user and session read/append ACL,
@@ -1564,11 +1568,7 @@ impl Agent {
         C: Future<Output = ()> + Send,
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
-        let selection = self.default_pool.select(
-            &self.default_actor,
-            &self.default_account.id,
-            &self.options.model,
-        )?;
+        let selection = self.default_selection()?;
         self.prompt_as_inner(&selection, prompt, cancel, on_event, Some(gate))
             .await
     }
@@ -4176,6 +4176,113 @@ mod native_context_tests {
             digest: "a".repeat(64),
             binding_revision: revision,
         }
+    }
+
+    #[test]
+    fn native_route_is_staged_retained_and_uses_exact_installed_default() {
+        let actor = PrincipalId::new("alice").unwrap();
+        let descriptor = AccountDescriptor::personal(
+            "main",
+            actor.clone(),
+            "local",
+            ["model".into(), "next".into(), " ".into()],
+        );
+        let provider: Arc<dyn Provider> = Arc::new(InertProvider);
+        let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
+            .account(descriptor.clone(), actor.clone(), "local")
+            .build()
+            .unwrap();
+        agent.journal = Some(Arc::new(Journal));
+        let pool = agent.provider_accounts();
+        let original = pool.select(&actor, "main", "model").unwrap();
+        let next = pool.select(&actor, "main", "next").unwrap();
+        let limits = aw_agent_kernel::envelope::Budget {
+            max_model_rounds: 1,
+            max_tool_calls: 0,
+            max_children: 0,
+            max_depth: 0,
+            max_output_bytes: 1024,
+        };
+        let foreign_pool = ProviderAccounts::new("local").unwrap();
+        foreign_pool.register(descriptor, provider).unwrap();
+        let foreign = foreign_pool.select(&actor, "main", "next").unwrap();
+        assert_eq!(foreign.identity(), next.identity());
+        assert!(agent
+            .prepare_frozen_harness(pin(1), "one".into(), limits, ())
+            .unwrap()
+            .with_route(foreign.clone(), Arc::new(()))
+            .is_err());
+        let invalid_model = pool.select(&actor, "main", " ").unwrap();
+        assert!(agent
+            .prepare_frozen_harness(pin(1), "one".into(), limits, ())
+            .unwrap()
+            .with_route(invalid_model, Arc::new(()))
+            .is_err());
+        let custody = Arc::new(());
+        let custody_weak = Arc::downgrade(&custody);
+        drop(
+            agent
+                .prepare_frozen_harness(pin(1), "one".into(), limits, ())
+                .unwrap()
+                .with_route(next.clone(), custody.clone())
+                .unwrap(),
+        );
+        assert!(agent.harness_execution_pin().is_none());
+        assert_eq!(agent.options().model, "model");
+        assert_eq!(agent.default_identity().unwrap(), *original.identity());
+        agent
+            .prepare_frozen_harness(pin(1), "one".into(), limits, ())
+            .unwrap()
+            .with_route(next.clone(), custody.clone())
+            .unwrap()
+            .install();
+        drop(custody);
+        assert_eq!(agent.options().model, "next");
+        assert_eq!(agent.default_identity().unwrap(), *next.identity());
+        assert!(agent
+            .default_selection()
+            .unwrap()
+            .same_account_registration(&next));
+        agent.validate_frozen_execution(&next, None).unwrap();
+        assert!(agent.validate_frozen_execution(&original, None).is_err());
+        assert!(agent.validate_frozen_execution(&foreign, None).is_err());
+        assert!(agent.set_model("ungranted").is_err());
+        assert!(pool.select(&actor, "main", "ungranted").is_err());
+
+        agent
+            .prepare_frozen_harness_replacement(&pin(1), pin(2), "two".into(), limits)
+            .unwrap()
+            .install();
+        assert_eq!(agent.default_identity().unwrap(), *next.identity());
+        let retiring = agent.retain_harness_hook_custody().unwrap();
+        let binding =
+            AgentExecutionBinding::from_trusted_host("/d:fixture/a:agent", "session", "branch")
+                .unwrap();
+        let capture = crate::harness::HarnessExecutionCapture::new(
+            agent.frozen_harness.as_ref().unwrap(),
+            &binding,
+        );
+        let fresh = agent.fresh_execution_identity().unwrap();
+        assert!(fresh.harness_execution_pin().is_none());
+        assert_eq!(fresh.options().model, "next");
+        assert_eq!(fresh.default_identity().unwrap(), *next.identity());
+        agent
+            .prepare_frozen_harness_replacement(&pin(2), pin(3), "three".into(), limits)
+            .unwrap()
+            .with_route(original.clone(), Arc::new(()))
+            .unwrap()
+            .install();
+        assert_eq!(agent.default_identity().unwrap(), *original.identity());
+        assert_eq!(agent.options().model, "model");
+        assert!(custody_weak.upgrade().is_some());
+        drop(retiring);
+        assert!(custody_weak.upgrade().is_some());
+        drop(capture);
+        assert!(custody_weak.upgrade().is_none());
+        pool.revoke("main").unwrap();
+        assert!(agent.default_identity().is_err());
+        assert!(agent.default_selection().is_err());
+        assert!(agent.frozen_provider_selection().is_err());
     }
 
     #[test]

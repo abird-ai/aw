@@ -91,6 +91,7 @@ impl DriverHarnessActivator {
             && before.context == after.context
             && before.strategy == after.strategy
             && before.toolset == after.toolset
+            && before.route == after.route
             && before.hooks == after.hooks
             && before.components == after.components
         {
@@ -520,6 +521,7 @@ fn drive(
             // these vectors stay empty on ordinary Queue/Turn work.
             let mut retired_harnesses = Vec::new();
             let mut processed_preparations = Vec::new();
+            let mut turn_selection = selection.clone();
             let claimed = {
                 let _admission = wake
                     .admission
@@ -588,7 +590,12 @@ fn drive(
                 if wake.stopping.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                close.owner.admit_next_queued(&agent)
+                agent.frozen_provider_selection().and_then(|installed| {
+                    if let Some(installed) = installed {
+                        turn_selection = installed;
+                    }
+                    close.owner.admit_next_queued(&agent)
+                })
             };
             drop(retired_harnesses);
             drop(processed_preparations);
@@ -602,7 +609,7 @@ fn drive(
             let guard = wake.control.begin_turn(token.clone())?;
             let ran = runtime.block_on(close.owner.run_once_selected_with_cancel(
                 &mut agent,
-                &selection,
+                &turn_selection,
                 token,
                 |_| Ok(()),
             ));

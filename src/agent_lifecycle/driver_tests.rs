@@ -123,17 +123,19 @@ struct GatedProvider {
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     prompts: Arc<Mutex<Vec<Vec<Message>>>>,
+    models: Arc<Mutex<Vec<String>>>,
 }
 
 impl Provider for GatedProvider {
     fn stream<'a>(
         &'a self,
         messages: &'a [Message],
-        _model: &'a str,
+        model: &'a str,
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
         Box::pin(async move {
             self.prompts.lock().unwrap().push(messages.to_vec());
+            self.models.lock().unwrap().push(model.to_owned());
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if matches!(call, 0 | 3) {
                 self.entered.notify_one();
@@ -272,6 +274,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let prompts = Arc::new(Mutex::new(Vec::new()));
+    let models = Arc::new(Mutex::new(Vec::new()));
     let hook_order = Arc::new(Mutex::new(Vec::new()));
     let (deferred_tx, mut deferred_rx) = tokio::sync::mpsc::unbounded_channel();
     let provider = Arc::new(GatedProvider {
@@ -279,6 +282,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         entered: entered.clone(),
         release: release.clone(),
         prompts: prompts.clone(),
+        models: models.clone(),
     });
     let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
         .extension(NativePromptHook {
@@ -288,7 +292,12 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             defer: None,
         })
         .account(
-            AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
+            AccountDescriptor::personal(
+                "fixture",
+                actor.clone(),
+                "local",
+                ["model".into(), "model-next".into()],
+            ),
             actor.clone(),
             "local",
         )
@@ -311,6 +320,10 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     let selection = agent
         .provider_accounts()
         .select(&actor, "fixture", "model")
+        .unwrap();
+    let next_selection = agent
+        .provider_accounts()
+        .select(&actor, "fixture", "model-next")
         .unwrap();
     let service = aw_host::Service::from_store(store.clone());
     let context = aw_host::CallContext::from_trusted_host(&actor, &canonical, &project).unwrap();
@@ -370,6 +383,16 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     };
     definition.components.push(ComponentBinding {
         component: next_strategy_ref.clone(),
+        dependencies: vec![],
+    });
+    let route_ref = definition.route.clone();
+    let next_route_ref = ComponentRef {
+        id: "next-model".into(),
+        revision: "native-v2".into(),
+        ..route_ref.clone()
+    };
+    definition.components.push(ComponentBinding {
+        component: next_route_ref.clone(),
         dependencies: vec![],
     });
     let toolset_ref = definition.toolset.clone();
@@ -463,6 +486,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                 resolver.loop_strategy(&next_strategy_ref, &next_strategy_key)?,
                 resolver.toolset(&toolset_ref, &toolset)?,
                 resolver.toolset(&next_toolset_ref, &next_toolset)?,
+                resolver.route(&route_ref, &selection)?,
+                resolver.route(&next_route_ref, &next_selection)?,
                 resolver.hook(&hook_ref, &hook_key)?,
             ))
         },
@@ -492,6 +517,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     definition.context = next_context_ref.clone();
     definition.strategy = next_strategy_ref.clone();
     definition.toolset = next_toolset_ref.clone();
+    definition.route = next_route_ref.clone();
     let next_hook_ref = ComponentRef {
         revision: "hook-v2".into(),
         ..hook_ref.clone()
@@ -518,6 +544,12 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     strategy_definition.strategy = next_strategy_ref.clone();
     let mut toolset_definition = strategy_definition.clone();
     toolset_definition.toolset = next_toolset_ref.clone();
+    let mut route_definition = toolset_definition.clone();
+    route_definition.route = next_route_ref.clone();
+    let route_harness = service
+        .harnesses()
+        .prepare(&context, "driver-native-route-candidate", route_definition)
+        .unwrap();
     let toolset_harness = service
         .harnesses()
         .prepare(
@@ -654,7 +686,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(original.state, QueueState::Pending);
 
     let driver = lifecycle
-        .start_driver_with_harness_resolver(agent, selection, resolver)
+        .start_driver_with_harness_resolver(agent, selection.clone(), resolver)
         .unwrap();
     let activator = driver
         .harness_activator()
@@ -831,6 +863,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                 resolver.loop_strategy(&next_strategy_ref, &next_strategy_key)?,
                 resolver.toolset(&toolset_ref, &toolset)?,
                 resolver.toolset(&next_toolset_ref, &next_toolset)?,
+                resolver.route(&route_ref, &selection)?,
+                resolver.route(&next_route_ref, &next_selection)?,
                 resolver.hook(&next_hook_ref, &next_hook_key)?,
             ))
         },
@@ -1209,8 +1243,23 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         "a changed Toolset root resolves even with identical component bindings"
     );
 
-    activation_request.expected_binding = DecimalU64::new(6);
-    activation_arguments["expected_binding"] = serde_json::json!("6");
+    let route_request = ActivateHarnessRequest {
+        revision: route_harness.revision,
+        expected_binding: DecimalU64::new(6),
+        ..activation_request.clone()
+    };
+    let route_activated = activator
+        .activate("driver-native-route", &route_request)
+        .unwrap();
+    assert_eq!(route_activated.binding.binding_revision.get(), 7);
+    assert_eq!(
+        resolver_calls.load(Ordering::SeqCst),
+        9,
+        "a changed Route root resolves even with identical component bindings"
+    );
+
+    activation_request.expected_binding = DecimalU64::new(7);
+    activation_arguments["expected_binding"] = serde_json::json!("7");
     let activated: aw_control::HarnessActivationReceipt = serde_json::from_value(
         control_result(
             client.peer(),
@@ -1220,9 +1269,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .await,
     )
     .unwrap();
-    assert_eq!(activated.binding.binding_revision.get(), 7);
+    assert_eq!(activated.binding.binding_revision.get(), 8);
     assert_eq!(activated.binding.revision, next_harness.revision);
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 9);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 10);
     let mut stale_request = activation_request.clone();
     stale_request.expected_binding = DecimalU64::new(1);
     stale_request.revision = original_harness.revision.clone();
@@ -1230,7 +1279,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         activator.activate("driver-native-stale", &stale_request),
         Err(Error::Conflict(_))
     ));
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 9);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 10);
     assert!(prompts.lock().unwrap().iter().all(|prompt| {
         prompt[0].content == "Resolved native hook v1."
             && prompt
@@ -1246,7 +1295,11 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap()
         .expect("the next original Turn admits the selected native R2");
     assert_eq!(fourth_pin.revision, next_harness.revision.as_str());
-    assert_eq!(fourth_pin.binding_revision, 7);
+    assert_eq!(fourth_pin.binding_revision, 8);
+    assert_eq!(
+        *models.lock().unwrap(),
+        ["model", "model", "model", "model-next"]
+    );
     assert!(owner
         .resolve_hook(deferred_token, HookFlow::Next(Some(deferred_event)))
         .is_err());
@@ -1368,7 +1421,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         activated
     );
     let mut stopped_request = activation_request.clone();
-    stopped_request.expected_binding = DecimalU64::new(7);
+    stopped_request.expected_binding = DecimalU64::new(8);
     stopped_request.revision = original_harness.revision.clone();
     assert!(activator
         .activate("driver-native-stopped", &stopped_request)
@@ -1379,9 +1432,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             .unwrap()
             .unwrap()
             .binding_revision,
-        7
+        8
     );
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 9);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 10);
     assert!(service
         .operations()
         .get(&context, "root-five")
