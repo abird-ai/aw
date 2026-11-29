@@ -70,6 +70,7 @@ struct NativePromptHook {
     prefix: &'static str,
     calls: Arc<AtomicUsize>,
     order: Arc<Mutex<Vec<&'static str>>>,
+    tool_scope: Option<Arc<ToolSelection>>,
 }
 impl Extension for NativePromptHook {
     fn name(&self) -> &str {
@@ -80,13 +81,29 @@ impl Extension for NativePromptHook {
         stage == HookStage::Prompt
     }
 
-    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+    fn tool_scope(&self) -> Option<&ToolSelection> {
+        self.tool_scope.as_deref()
+    }
+
+    fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
         Box::pin(async move {
             match event {
                 HookEvent::Prompt {
                     input,
                     mut messages,
                 } => {
+                    match (&self.tool_scope, ctx.tools) {
+                        (Some(scope), Some(tools)) => {
+                            let names = |specs: Vec<ToolSpec>| {
+                                specs.into_iter().map(|spec| spec.name).collect::<Vec<_>>()
+                            };
+                            assert_eq!(names(tools.registered()), names(scope.specs()));
+                            assert!(tools.callable().is_empty(), "registration is no grant");
+                            assert!(tools.visible().is_empty());
+                        }
+                        (None, None) => {}
+                        _ => panic!("native inspection must match explicit original-owner scope"),
+                    }
                     self.calls.fetch_add(1, Ordering::Relaxed);
                     self.order.lock().unwrap().push(self.name);
                     if !self.prefix.is_empty() {
@@ -344,6 +361,7 @@ fn frozen_components(
                     prefix: "",
                     calls: Arc::new(AtomicUsize::new(0)),
                     order,
+                    tool_scope: Some(toolset.clone()),
                 },
             )?;
             Ok((context, strategy, view, hook, audit))
@@ -525,6 +543,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         prefix: "",
         calls: fixed_calls.clone(),
         order: order.clone(),
+        tool_scope: None,
     });
     let lifecycle = Arc::new(SchedulingLifecycle::default());
     let tool_calls = Arc::new(ToolProbeCalls::default());

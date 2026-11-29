@@ -1157,6 +1157,90 @@ impl ToolSelection {
     }
 }
 
+/// Callback-borrowed metadata over an exact host-selected Tool scope.
+/// This cannot register, grant, execute or change model declarations.
+#[derive(Clone, Copy)]
+pub struct NativeToolInspection<'a> {
+    registry: &'a ToolRegistry,
+    scope: &'a ToolSelection,
+    actor: &'a PrincipalId,
+    policy: &'a ToolPolicy,
+    selected: Option<&'a ToolSelection>,
+    gate: Option<&'a dyn crate::control::AgentStepGate>,
+}
+
+impl std::fmt::Debug for NativeToolInspection<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeToolInspection")
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeToolInspection<'_> {
+    /// Cached registered schemas inside this callback's exact disclosure scope.
+    pub fn registered(&self) -> Vec<ToolSpec> {
+        self.scope.specs()
+    }
+
+    /// Scoped registrations allowed by current availability, policy and Envelope.
+    /// The returned metadata is an observation, never an invocation grant.
+    pub fn callable(&self) -> Vec<ToolSpec> {
+        self.inspect(false)
+    }
+
+    /// Currently callable scoped registrations selected for model declaration.
+    /// During Prompt this is prospective; final preparation repeats authority checks.
+    pub fn visible(&self) -> Vec<ToolSpec> {
+        self.inspect(true)
+    }
+
+    fn inspect(&self, selected_only: bool) -> Vec<ToolSpec> {
+        self.scope
+            .entries
+            .values()
+            .filter(|entry| {
+                !selected_only
+                    || self
+                        .selected
+                        .is_none_or(|selection| selection.entries.contains_key(&entry.spec.name))
+            })
+            .filter(|entry| {
+                self.registry
+                    .allows_bound(self.actor, self.policy, &entry.spec.name, self.gate)
+            })
+            .map(|entry| entry.spec.clone())
+            .collect()
+    }
+}
+
+/// Original Agent borrow supplied only to its Prompt dispatcher.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeToolInspectionHost<'a> {
+    pub registry: &'a ToolRegistry,
+    pub authority: &'a ToolBindingAuthority,
+    pub actor: &'a PrincipalId,
+    pub policy: &'a ToolPolicy,
+    pub selected: Option<&'a ToolSelection>,
+    pub gate: Option<&'a dyn crate::control::AgentStepGate>,
+}
+
+impl<'a> NativeToolInspectionHost<'a> {
+    pub fn scoped(self, scope: &'a ToolSelection) -> Result<NativeToolInspection<'a>> {
+        scope.validate_for(self.authority, self.registry)?;
+        if let Some(selected) = self.selected {
+            selected.validate_for(self.authority, self.registry)?;
+        }
+        Ok(NativeToolInspection {
+            registry: self.registry,
+            scope,
+            actor: self.actor,
+            policy: self.policy,
+            selected: self.selected,
+            gate: self.gate,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct BindingKey {
     actor: String,
@@ -1666,6 +1750,100 @@ mod binding_authority_tests {
         fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
             Box::pin(async { Ok(ToolOutput::text("ok")) })
         }
+    }
+
+    #[test]
+    fn native_tool_inspection_keeps_scope_grants_and_live_envelope_distinct() {
+        struct Gate(AtomicBool);
+        impl crate::control::AgentStepGate for Gate {
+            fn checkpoint<'a>(
+                &'a self,
+                _: u64,
+                _: u32,
+                _: crate::control::AgentGatePoint,
+            ) -> crate::journal::JournalFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn allow_tool(&self, _: &str, _: &ToolSource, _: &ToolEffect) -> Result<()> {
+                if self.0.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(Error::Denied("revoked fixture Envelope"))
+                }
+            }
+        }
+        let actor = PrincipalId::new("actor").unwrap();
+        let mut registry = ToolRegistry::default();
+        let mut policy = ToolPolicy::default();
+        for name in ["a", "b", "c", "hidden"] {
+            registry.register(Arc::new(ReadTool(name))).unwrap();
+        }
+        for name in ["a", "b"] {
+            policy
+                .permit_host(actor.clone(), name, &ToolEffect::Read)
+                .unwrap();
+        }
+        let authority = ToolBindingAuthority::default();
+        authority.publish(&registry, &policy).unwrap();
+        let scope = authority.select_tools(&["a", "b", "c"]).unwrap();
+        let selected = authority.select_tools(&["a"]).unwrap();
+        let gate = Gate(AtomicBool::new(true));
+        let host = NativeToolInspectionHost {
+            registry: &registry,
+            authority: &authority,
+            actor: &actor,
+            policy: &policy,
+            selected: Some(&selected),
+            gate: Some(&gate),
+        };
+        let view = host.scoped(&scope).unwrap();
+        let names =
+            |specs: Vec<ToolSpec>| specs.into_iter().map(|spec| spec.name).collect::<Vec<_>>();
+        assert_eq!(names(view.registered()), ["a", "b", "c"]);
+        assert_eq!(names(view.callable()), ["a", "b"]);
+        assert_eq!(names(view.visible()), ["a"]);
+        gate.0.store(false, Ordering::SeqCst);
+        assert_eq!(names(view.registered()), ["a", "b", "c"]);
+        assert!(view.callable().is_empty());
+        assert!(view.visible().is_empty());
+        gate.0.store(true, Ordering::SeqCst);
+        assert_eq!(names(view.visible()), ["a"]);
+        let identity = InvocationIdentity {
+            actor: actor.clone(),
+            account_id: "account".into(),
+            account_owner: crate::AccountOwner::User(actor.clone()),
+            payer: crate::BillingOwner::User(actor.clone()),
+            credential_custody: crate::CredentialCustody::UserDevice("local".into()),
+            credential_version: None,
+            inference_executor: "local".into(),
+            model: "model".into(),
+            grant_revision: 1,
+        };
+        let mut changed_identity = identity.clone();
+        changed_identity.actor = PrincipalId::new("ungranted").unwrap();
+        let mut context = crate::HookContext {
+            turn_id: 1,
+            continuation: None,
+            profile: "account",
+            model: "model",
+            identity: &identity,
+            tools: Some(view),
+        };
+        context.identity = &changed_identity;
+        assert_eq!(names(context.tools.unwrap().callable()), ["a", "b"]);
+
+        let foreign = ToolBindingAuthority::default();
+        foreign.publish(&registry, &policy).unwrap();
+        let foreign_scope = foreign.select_tools(&["a"]).unwrap();
+        assert!(host.scoped(&foreign_scope).is_err());
+        let empty = authority.select_tools(&[]).unwrap();
+        assert!(host.scoped(&empty).unwrap().registered().is_empty());
+        assert!(NativeToolInspectionHost {
+            selected: Some(&foreign_scope),
+            ..host
+        }
+        .scoped(&scope)
+        .is_err());
     }
 
     #[test]

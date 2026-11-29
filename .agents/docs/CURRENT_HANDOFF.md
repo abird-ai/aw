@@ -6,7 +6,99 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current per-invocation Tool declaration evidence checkpoint — 2026-11-30
+## Current scoped native Prompt Tool inspection checkpoint — 2026-11-30
+
+Signed entry HEAD: `09e28578038ca82dde1eab6493f304fdb2388fdb`
+(`feat(harness): retain typed tool declaration evidence`), exact parent
+`d9ee39dd8ce0b320247452573a79fc2403fa9b2d`, author time **02:08:33 +08:00**.
+All27 owned hashes matched the prior63-test checkpoint before publication;
+configured SSH signature and expected-parent publication verified. Unrelated
+index entries stayed opaque. Prior evidence qualification is signed, not
+recounted in this turn.
+
+The **uncommitted native inspection slice** adds optional
+HookContext.tools:NativeToolInspection and default Extension::tool_scope=None.
+A trusted host supplies an exact original ToolSelection disclosure subset.
+Registered reads return that cached subset; callable intersects current
+availability and original ToolPolicy/Envelope; visible also intersects the selected
+model Toolset. Callable/visible reads run original allows_bound each time.
+Scope and model declaration
+are distinct; Hook names and portable metadata confer no authority.
+
+Private borrowed fields retain original actor/registry/policy/live gate even if
+public context identity is edited. Builder, registration and native fixed/managed
+Hook preparation validate owner/registration proof before publication; dispatch
+checks again before callback. Foreign captures and scope-getter panics refuse.
+The existing panic/timeout wrapper now also covers synchronous callback creation.
+One original on_hook callback, continuation owner and fixed-first order remain.
+
+Only original Agent Prompt preparation provides this port. Its visibility is
+prospective; actual provider declarations/evidence still recompute after awaited
+Hooks. Generic/direct/auxiliary/other-stage/observation paths expose None.
+InstructionHook currently keeps that default. No mutable port, registry, token
+owner or Process protocol is added. Metadata reads retain the original32 and
+per-registration limits; provider128 KiB remains a separate final declaration gate.
+
+External HookContext literals add tools:None. Fresh execution shares original
+ToolBindingAuthority as before; a newly constructed Agent after Store restart
+needs fresh captures. Existing selected native Hook activation/restart proves it.
+
+**13 distinct focused tests pass:** core scope/dispatcher6, actual Toolset1,
+native activation/restart1 and original driver/participant5. Coverage includes
+scoped A/B/C while granted hidden remains excluded, callable A/B vs selected A→B,
+revoked-empty, availability and live Envelope rereads, actor pinning, explicit
+empty/foreign scopes, generic port clearing and panic handling. Default fixed Hook
+receives None; explicitly scoped selected Hook sees ungranted native_probe metadata
+without callability. Original provider/evidence/effect assertions remain.
+
+Both strict core cuts and all3 strict host cuts pass. Default/minimal CLI and
+kernel alloc pass; minimal retains only its2 known unused-function warnings.
+Normal dependencies remain host+harness94, CLI+minimal249 and kernel+alloc1 with
+the original exclusions. All14 Rust files and owned whitespace pass.
+Initial corrections were a type qualification, a borrowed fixture clone and a
+dispatcher fixture with invalid empty Prompt messages; the fixture now uses one
+User message without weakening production validation. All owned job output was
+fully read/ACKed; exact commands and job receipts are in the latest plan TODO.
+
+**Git checkpoint:** existing main,17 ahead/0 behind locally recorded origin/main
+at `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch or push.
+21 tracked owned paths remain unstaged:14 Rust and7 existing docs; owned index empty.
+No new files, dependencies, manifests/lockfile, storage or wire changes. Product0.15.0
+and Store71/conditional archive5/replica6/JSONL2/portableAW2 remain. Full handoff §12
+and AppendixA retain their historical bytes.
+
+**Next bounded executable consumer:** opt-in Tool scope forwarding through the
+existing typed InstructionProgram/InstructionHook adapter.
+
+InstructionInput already stores HookContext privately and exposes context(); no
+new input DTO or accessor is needed. InstructionProgram currently only defines
+project, and InstructionHook inherits tool_scope=None. Add an optional default
+tool_scope method to the program and forward it through the adapter's existing
+Extension implementation. Trusted host code supplies the program's exact original
+ToolSelection; original preflight, current checks, one on_hook/project call and
+auxiliary None behavior remain authoritative.
+
+Qualify a real capability-aware instruction program whose bounded authored prefix
+uses inspected visible Tool names across A→B→revoked-empty, checking actual provider
+messages and existing declaration evidence. A forwarding-only test is insufficient.
+Keep default programs unchanged and preserve instruction prefix/history bounds.
+
+set_visible/call, wider role ports, complete invocation scopes/causal budgets and
+Process ABI3 remain open. ABI2's single locked request/reply cannot accept nested
+ctx calls; retain separately selected ABI3 scope/correlation/re-entry contracts and
+HP-6 dispatcher/real-process qualification. No existing request-cache or mutable
+Extension State consumer was found; do not invent one to close those gates.
+
+Independent auxiliary selection, admitted old/new overlap, generalized continuation/
+State retirement, State values/CAS/migration, broader Route/Context, pipeline/
+controller Strategy and full HP-1–3/V1–V7 remain open. Pinned Rust1.98.1 and broad
+workspace/platform/performance qualification remain unrun. No second commit/push,
+new worktree, UX/staging inspection or physical Sandbox change. Dated sections
+below retain prior checkpoint evidence.
+
+## Prior per-invocation Tool declaration evidence checkpoint — 2026-11-30
+
+This prior pre-commit snapshot is now signed in09e2857 as recorded above.
 
 Signed entry HEAD: `d9ee39dd8ce0b320247452573a79fc2403fa9b2d`
 (`feat(harness): activate same-account native route selections`), exact parent

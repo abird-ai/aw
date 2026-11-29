@@ -259,12 +259,13 @@ impl HookPipeline {
 /// Async process callbacks return their *completed* verdict as Next/None;
 /// explicit Defer is ONLY managed by the owning Actor Runtime's one-shot
 /// continuation service, never by this stateless Agent evaluator.
-async fn dispatch_report(
-    extensions: &[Arc<dyn Extension>],
-    ctx: HookContext<'_>,
+async fn dispatch_report<'a>(
+    extensions: &'a [Arc<dyn Extension>],
+    ctx: HookContext<'a>,
     mut event: HookEvent,
     per_hook_timeout: Duration,
     port: Option<&dyn HookContinuationPort>,
+    tools: Option<crate::tool::NativeToolInspectionHost<'a>>,
 ) -> Result<(HookEvent, u64)> {
     if extensions.is_empty() {
         return Ok((event, 0));
@@ -301,6 +302,15 @@ async fn dispatch_report(
             }
             return Err(Error::Timeout);
         }
+        let inspection = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            tools.map_or(Ok(None), |host| {
+                extension
+                    .tool_scope()
+                    .map(|scope| host.scoped(scope))
+                    .transpose()
+            })
+        }))
+        .map_err(|_| Error::Denied("native Tool inspection scope panicked"))??;
         let mut reservation = if !observe {
             port.map(|owner| {
                 owner
@@ -317,9 +327,10 @@ async fn dispatch_report(
         };
         let mut handler_ctx = ctx;
         handler_ctx.continuation = reservation.as_ref().map(|r| r.token);
+        handler_ctx.tools = inspection;
         let response = AssertUnwindSafe(tokio::time::timeout(
             per_hook_timeout.min(remaining),
-            extension.on_hook(handler_ctx, event.clone()),
+            async { extension.on_hook(handler_ctx, event.clone()).await },
         ))
         .catch_unwind()
         .await;
@@ -392,7 +403,20 @@ pub(crate) async fn dispatch_extension(
     timeout: Duration,
     port: Option<&dyn HookContinuationPort>,
 ) -> Result<HookEvent> {
-    dispatch_report(extensions, ctx, event, timeout, port)
+    dispatch_report(extensions, ctx, event, timeout, port, None)
+        .await
+        .map(|(next, _)| next)
+}
+/// Original Agent Prompt supplies the owner; each callback supplies its exact scope.
+pub(crate) async fn dispatch_extension_with_tools<'a>(
+    extensions: &'a [Arc<dyn Extension>],
+    ctx: HookContext<'a>,
+    event: HookEvent,
+    timeout: Duration,
+    port: Option<&dyn HookContinuationPort>,
+    tools: crate::tool::NativeToolInspectionHost<'a>,
+) -> Result<HookEvent> {
+    dispatch_report(extensions, ctx, event, timeout, port, Some(tools))
         .await
         .map(|(next, _)| next)
 }
@@ -409,7 +433,7 @@ pub(crate) async fn observe_extension(
         return 0;
     }
     if let Ok(event) = HookEvent::observation(stage, label) {
-        return dispatch_report(extensions, ctx, event, timeout, None)
+        return dispatch_report(extensions, ctx, event, timeout, None, None)
             .await
             .map_or(1, |(_, failures)| failures);
     }
@@ -423,6 +447,122 @@ mod tests {
         message::{Kind, TurnTarget},
     };
     use std::num::NonZeroU64;
+
+    #[tokio::test]
+    async fn native_tool_scope_is_checked_before_callback_and_never_inherited() {
+        struct Probe {
+            scope: crate::ToolSelection,
+            calls: AtomicUsize,
+            panic_scope: bool,
+            panic_callback: bool,
+            expect_tools: bool,
+        }
+        impl Extension for Probe {
+            fn name(&self) -> &str {
+                "inspection"
+            }
+            fn tool_scope(&self) -> Option<&crate::ToolSelection> {
+                assert!(!self.panic_scope, "scope fixture panic");
+                Some(&self.scope)
+            }
+            fn on_hook<'a>(
+                &'a self,
+                ctx: HookContext<'a>,
+                event: HookEvent,
+            ) -> crate::HookFuture<'a> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                assert!(!self.panic_callback, "callback creation fixture panic");
+                assert_eq!(ctx.tools.is_some(), self.expect_tools);
+                Box::pin(async move { Ok(HookFlow::Next(Some(event))) })
+            }
+        }
+        let actor = crate::PrincipalId::new("actor").unwrap();
+        let identity = crate::InvocationIdentity {
+            actor: actor.clone(),
+            account_id: "account".into(),
+            account_owner: crate::AccountOwner::User(actor.clone()),
+            payer: crate::BillingOwner::User(actor.clone()),
+            credential_custody: crate::CredentialCustody::UserDevice("local".into()),
+            credential_version: None,
+            inference_executor: "local".into(),
+            model: "model".into(),
+            grant_revision: 1,
+        };
+        let registry = crate::ToolRegistry::default();
+        let policy = crate::ToolPolicy::default();
+        let authority = crate::tool::ToolBindingAuthority::default();
+        authority.publish(&registry, &policy).unwrap();
+        let scope = authority.select_tools(&[]).unwrap();
+        let host = crate::tool::NativeToolInspectionHost {
+            registry: &registry,
+            authority: &authority,
+            actor: &actor,
+            policy: &policy,
+            selected: None,
+            gate: None,
+        };
+        let ctx = HookContext {
+            turn_id: 1,
+            continuation: None,
+            profile: "account",
+            model: "model",
+            identity: &identity,
+            tools: Some(host.scoped(&scope).unwrap()),
+        };
+        let event = || HookEvent::Prompt {
+            input: "input".into(),
+            messages: vec![crate::Message::text(1, crate::Role::User, "input")],
+        };
+        let timeout = Duration::from_secs(1);
+        let probe = |scope, panic_scope, panic_callback, expect_tools| {
+            Arc::new(Probe {
+                scope,
+                calls: AtomicUsize::new(0),
+                panic_scope,
+                panic_callback,
+                expect_tools,
+            })
+        };
+        let generic = probe(scope.clone(), true, false, false);
+        let chain: Vec<Arc<dyn Extension>> = vec![generic.clone()];
+        dispatch_extension(&chain, ctx, event(), timeout, None)
+            .await
+            .unwrap();
+        assert_eq!(generic.calls.load(Ordering::SeqCst), 1);
+
+        let foreign = crate::tool::ToolBindingAuthority::default();
+        foreign.publish(&registry, &policy).unwrap();
+        for candidate in [
+            probe(foreign.select_tools(&[]).unwrap(), false, false, true),
+            probe(scope.clone(), true, false, true),
+        ] {
+            let chain: Vec<Arc<dyn Extension>> = vec![candidate.clone()];
+            assert!(crate::extension::validate_tool_scopes(&chain, &authority, &registry).is_err());
+            assert!(
+                dispatch_extension_with_tools(&chain, ctx, event(), timeout, None, host)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(candidate.calls.load(Ordering::SeqCst), 0);
+        }
+        let valid = probe(scope.clone(), false, false, true);
+        let chain: Vec<Arc<dyn Extension>> = vec![valid.clone()];
+        crate::extension::validate_tool_scopes(&chain, &authority, &registry).unwrap();
+        dispatch_extension_with_tools(&chain, ctx, event(), timeout, None, host)
+            .await
+            .unwrap();
+        assert_eq!(valid.calls.load(Ordering::SeqCst), 1);
+
+        let panicking = probe(scope.clone(), false, true, true);
+        let chain: Vec<Arc<dyn Extension>> = vec![panicking.clone()];
+        assert!(
+            dispatch_extension_with_tools(&chain, ctx, event(), timeout, None, host)
+                .await
+                .is_err()
+        );
+        assert_eq!(panicking.calls.load(Ordering::SeqCst), 1);
+    }
+
     fn nz(n: u64) -> NonZeroU64 {
         NonZeroU64::new(n).unwrap()
     }

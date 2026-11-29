@@ -130,10 +130,10 @@ pub use state_registry::{
     NativeStateKey, StateContract, StateDescriptor, StateRegistry, StateRegistryReader, StateScope,
 };
 pub use tool::{
-    ExecutionOwnershipLease, ExecutionOwnershipScope, Tool, ToolCall, ToolContext,
-    ToolDeclarationEvidence, ToolEffect, ToolFuture, ToolOutput, ToolParallelism, ToolPolicy,
-    ToolPolicyLifecycle, ToolRecord, ToolRegistry, ToolRevisionPolicy, ToolSelection, ToolSource,
-    ToolSpec, ToolStatus,
+    ExecutionOwnershipLease, ExecutionOwnershipScope, NativeToolInspection, Tool, ToolCall,
+    ToolContext, ToolDeclarationEvidence, ToolEffect, ToolFuture, ToolOutput, ToolParallelism,
+    ToolPolicy, ToolPolicyLifecycle, ToolRecord, ToolRegistry, ToolRevisionPolicy, ToolSelection,
+    ToolSource, ToolSpec, ToolStatus,
 };
 pub use view::{
     View, ViewDescriptor, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry, ViewRegistryReader,

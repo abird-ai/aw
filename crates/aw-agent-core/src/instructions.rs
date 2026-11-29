@@ -175,6 +175,7 @@ mod tests {
 
     fn context(identity: &InvocationIdentity) -> HookContext<'_> {
         HookContext {
+            tools: None,
             turn_id: 17,
             continuation: None,
             profile: "personal",

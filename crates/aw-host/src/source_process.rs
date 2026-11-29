@@ -3096,6 +3096,7 @@ mod tests {
                 route
                     .on_hook(
                         HookContext {
+                            tools: None,
                             turn_id: 1,
                             continuation: None,
                             profile: "fixture",

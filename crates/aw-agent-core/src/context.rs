@@ -340,6 +340,7 @@ impl SummaryExecutor {
         let mut sink_reader = selected.reader()?;
         selection_reader.revalidate()?;
         let context = HookContext {
+            tools: None,
             turn_id: 0,
 
             continuation: None,

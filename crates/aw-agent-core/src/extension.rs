@@ -26,6 +26,8 @@ pub struct HookContext<'a> {
     pub profile: &'a str,
     pub model: &'a str,
     pub identity: &'a InvocationIdentity,
+    /// Exact host-selected native inspection; currently available during Agent Prompt only.
+    pub tools: Option<crate::NativeToolInspection<'a>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionKind {
@@ -259,6 +261,11 @@ impl HookEvent {
 /// before_*/after_* methods are deliberately NOT part of this trait.
 pub trait Extension: Send + Sync {
     fn name(&self) -> &str;
+    /// Host-selected metadata disclosure scope over original registered Tools.
+    /// A selection creates no grant; an unsupported callback receives no port.
+    fn tool_scope(&self) -> Option<&crate::ToolSelection> {
+        None
+    }
     /// Cheap stage-interest hint for the shared dispatch hot path. This does
     /// not carry authority; mandatory ToolPolicy/journal gates always run.
     fn wants_stage(&self, _stage: Stage) -> bool {
@@ -268,6 +275,23 @@ pub trait Extension: Send + Sync {
         Box::pin(async move { Ok(HookFlow::Next(Some(event))) })
     }
 }
+
+pub(crate) fn validate_tool_scopes(
+    extensions: &[Arc<dyn Extension>],
+    authority: &crate::tool::ToolBindingAuthority,
+    registry: &crate::ToolRegistry,
+) -> Result<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for extension in extensions {
+            if let Some(scope) = extension.tool_scope() {
+                scope.validate_for(authority, registry)?;
+            }
+        }
+        Ok(())
+    }))
+    .map_err(|_| Error::Denied("native Tool inspection scope panicked"))?
+}
+
 pub(crate) fn validate_extensions(extensions: &[Arc<dyn Extension>]) -> Result<()> {
     if extensions.len() > crate::limits::MAX_EXTENSIONS {
         return Err(Error::Limit("too many extensions"));

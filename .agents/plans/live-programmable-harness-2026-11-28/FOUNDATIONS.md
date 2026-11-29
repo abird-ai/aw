@@ -1519,7 +1519,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   Cross-account/payer/executor replacement, aliases, classifier policy,
   participant Route replacement, admitted overlap and HP-1–3 exit remain open.
 
-### Implemented per-invocation typed Tool declaration evidence (uncommitted)
+### Implemented per-invocation typed Tool declaration evidence (`09e2857`)
 
 - The original Agent hashes its actual ordered typed ToolSpec vector once during
   projection preparation, with canonical object keys, significant list/array order,
@@ -1544,6 +1544,28 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   provider wire bytes or successful dispatch. It creates no authority, Tool
   registration identity, generic ledger or request cache. Broader Tool facets,
   dynamic registration, auxiliary selection, admitted overlap and HP-1–3 remain open.
+
+### Implemented scoped native Prompt Tool inspection (uncommitted)
+
+- HookContext has an optional borrowed NativeToolInspection, supplied only during
+  original Agent Prompt preparation. Extension keeps one on_hook callback and
+  defaults tool_scope to None; trusted host capture selects the exact metadata
+  subset from the original ToolBindingAuthority.
+- Registered/callable/visible reads distinguish scoped cached schemas, current
+  ToolPolicy/Envelope authority and prospective model declaration. Original
+  allows_bound runs for each callable/visible read; final preparation repeats authority
+  after awaited Hooks. Inspection neither changes selection nor grants execution.
+- Original owner/registration proof runs at builder/registration/preparation before
+  publication and again before callback entry. Public context identity cannot
+  retarget the private view. Native scopes preserve original ToolSelection custody
+  without a new registry/token owner; no port can escape as a static capability.
+- Generic/direct/auxiliary/other-stage/observation paths expose None. Fixed and
+  selected Hooks retain original order; only explicitly scoped implementations
+  receive metadata. InstructionHook keeps its current absent default.
+- External HookContext literals add tools:None. Store/wire/Process ABI2 remain
+  unchanged. Fresh execution shares original authority; a newly restored Agent
+  owner needs new captures. Full role ports, set_visible/call, dynamic callbacks,
+  independent auxiliary selection, overlap, retirement and HP-1–3 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

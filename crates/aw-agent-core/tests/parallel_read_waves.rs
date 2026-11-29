@@ -938,15 +938,55 @@ async fn native_loop_strategy_changes_original_read_waves_without_changing_grant
 async fn native_toolset_restricts_declarations_without_creating_or_revoking_grants() {
     struct Lifecycle;
     impl ToolPolicyLifecycle for Lifecycle {}
-    struct BeforeTool(Arc<Proof>);
+    #[derive(Debug, PartialEq, Eq)]
+    struct Inspection {
+        registered: Vec<String>,
+        callable: Vec<String>,
+        visible: Vec<String>,
+    }
+    impl Inspection {
+        fn read(tools: NativeToolInspection<'_>) -> Self {
+            let names = |specs: Vec<ToolSpec>| specs.into_iter().map(|spec| spec.name).collect();
+            Self {
+                registered: names(tools.registered()),
+                callable: names(tools.callable()),
+                visible: names(tools.visible()),
+            }
+        }
+    }
+    struct BeforeTool {
+        proof: Arc<Proof>,
+        scope: ToolSelection,
+        inspected: Arc<Mutex<Vec<Inspection>>>,
+    }
     impl Extension for BeforeTool {
         fn name(&self) -> &str {
             "native_toolset_before_tool"
         }
-        fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+        fn tool_scope(&self) -> Option<&ToolSelection> {
+            Some(&self.scope)
+        }
+        fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
             Box::pin(async move {
-                if matches!(event, HookEvent::ToolCall { .. }) {
-                    self.0.tool_hooks.fetch_add(1, Ordering::SeqCst);
+                if matches!(event, HookEvent::Prompt { .. }) {
+                    let tools = ctx.tools.expect("original scoped Prompt preparation");
+                    let snapshot = Inspection::read(tools);
+                    assert_eq!(snapshot.registered, vec!["a", "b", "c"]);
+                    // Cached registration survives an awaited availability change;
+                    // callability and visibility must consult the original owner again.
+                    self.proof.denied.store(true, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    let unavailable = Inspection::read(tools);
+                    assert_eq!(unavailable.registered, snapshot.registered);
+                    assert!(unavailable.callable.is_empty());
+                    assert!(unavailable.visible.is_empty());
+                    self.proof.denied.store(false, Ordering::SeqCst);
+                    self.inspected.lock().unwrap().push(snapshot);
+                } else {
+                    assert!(ctx.tools.is_none(), "only original Prompt has this port");
+                    if matches!(event, HookEvent::ToolCall { .. }) {
+                        self.proof.tool_hooks.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
                 Ok(HookFlow::Next(Some(event)))
             })
@@ -976,6 +1016,8 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
             names: vec![
                 ("a", ToolEffect::Read, Behavior::Immediate),
                 ("b", ToolEffect::Read, Behavior::Immediate),
+                ("c", ToolEffect::Read, Behavior::Immediate),
+                ("hidden", ToolEffect::Read, Behavior::Immediate),
             ],
             parallel: 1,
             timeout: Duration::from_secs(1),
@@ -987,16 +1029,25 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
             lifecycle: Arc::new(Lifecycle),
         }),
     );
-    agent
-        .register_host_extension(Arc::new(BeforeTool(proof.clone())))
-        .unwrap();
     let actor = PrincipalId::new("local").unwrap();
+    agent
+        .revoke_registered_source_tool(&actor, "c", &ToolSource::trusted_host())
+        .unwrap();
     let authority = agent.tool_binding_authority();
+    let inspected = Arc::new(Mutex::new(Vec::new()));
+    agent
+        .register_host_extension(Arc::new(BeforeTool {
+            proof: proof.clone(),
+            scope: authority.select_tools(&["a", "b", "c"]).unwrap(),
+            inspected: inspected.clone(),
+        }))
+        .unwrap();
+    *proof.proposed_tools.lock().unwrap() = Some(vec!["a".into(), "b".into()]);
     let binding_a = authority.permitted_binding(&actor, "a").unwrap();
     let binding_b = authority.permitted_binding(&actor, "b").unwrap();
     let callbacks = proof.tool_callbacks();
     assert_eq!(
-        callbacks[0], 2,
+        callbacks[0], 4,
         "each original registration cached one spec"
     );
     let selection_a = Arc::new(authority.select_tools(&["a"]).unwrap());
@@ -1103,7 +1154,30 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     assert_eq!(proof.tool_hooks.load(Ordering::SeqCst), 1);
     assert_eq!(proof.effects.load(Ordering::SeqCst), 1);
     assert!(!proof.entries().iter().any(|row| row.starts_with("intent:")));
-    assert_eq!(proof.spec_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(proof.spec_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        *inspected.lock().unwrap(),
+        vec![
+            Inspection {
+                registered: vec!["a".into(), "b".into(), "c".into()],
+                callable: vec!["a".into(), "b".into()],
+                visible: vec!["a".into()],
+            },
+            Inspection {
+                registered: vec!["a".into(), "b".into(), "c".into()],
+                callable: vec!["a".into(), "b".into()],
+                visible: vec!["b".into()],
+            },
+            Inspection {
+                registered: vec!["a".into(), "b".into(), "c".into()],
+                callable: vec!["a".into()],
+                visible: vec![],
+            },
+        ]
+    );
+    authority
+        .permitted_binding(&actor, "hidden")
+        .expect("omitted registration is still callable outside this Hook scope");
 }
 
 #[tokio::test]

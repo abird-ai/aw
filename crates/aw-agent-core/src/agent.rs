@@ -262,6 +262,7 @@ impl AgentBuilder {
         for t in self.tools {
             tools.register(t)?;
         }
+        crate::extension::validate_tool_scopes(&self.extensions, &self.binding_authority, &tools)?;
         let (provider, pool, descriptor, actor) = if let Some(selected) = self.selected_parent {
             selected.revalidate()?;
             if self.options.profile != selected.identity().account_id
@@ -718,6 +719,7 @@ impl Agent {
         effective.extend(self.extensions.iter().cloned());
         effective.extend(ordered_hooks);
         crate::extension::validate_extensions(&effective)?;
+        crate::extension::validate_tool_scopes(&effective, &self.binding_authority, &self.tools)?;
         Ok(effective)
     }
 
@@ -846,6 +848,11 @@ impl Agent {
         self.options.validate()?;
         self.tool_policy.validate()?;
         crate::extension::validate_extensions(&self.extensions)?;
+        crate::extension::validate_tool_scopes(
+            &self.extensions,
+            &self.binding_authority,
+            &self.tools,
+        )?;
         Ok(Self {
             conversation: Conversation::new(self.options.system_prompt.clone())?,
             provider: self.provider.clone(),
@@ -1034,6 +1041,7 @@ impl Agent {
         let mut next = self.extensions.clone();
         next.push(extension);
         crate::extension::validate_extensions(&next)?;
+        crate::extension::validate_tool_scopes(&next, &self.binding_authority, &self.tools)?;
         self.extensions = next;
         Ok(())
     }
@@ -1270,6 +1278,7 @@ impl Agent {
             profile: &identity.account_id,
             model: &identity.model,
             identity,
+            tools: None,
         };
         messages = crate::hooks::dispatch_extension(
             &self.extensions,
@@ -1707,8 +1716,9 @@ impl Agent {
             profile: &identity.account_id,
             model: &identity.model,
             identity,
+            tools: None,
         };
-        messages = crate::hooks::dispatch_extension(
+        messages = crate::hooks::dispatch_extension_with_tools(
             self.turn_extensions(),
             context,
             crate::extension::HookEvent::Prompt {
@@ -1717,6 +1727,14 @@ impl Agent {
             },
             self.options.hook_timeout,
             step_gate.and_then(|gate| gate.hook_continuation_port()),
+            crate::tool::NativeToolInspectionHost {
+                registry: &self.tools,
+                authority: &self.binding_authority,
+                actor: &identity.actor,
+                policy: &self.tool_policy,
+                selected: self.turn_toolset(),
+                gate: step_gate,
+            },
         )
         .await?
         .prompt()?;
@@ -1791,6 +1809,7 @@ impl Agent {
                     profile: &identity.account_id,
                     model: &identity.model,
                     identity: &identity,
+                    tools: None,
                 }
             };
         }
