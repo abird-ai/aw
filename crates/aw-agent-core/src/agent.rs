@@ -156,6 +156,7 @@ pub struct AgentBuilder {
     provider: Arc<dyn Provider>,
     options: AgentOptions,
     extensions: Vec<Arc<dyn Extension>>,
+    context_program: Option<Arc<dyn ContextProgram>>,
     tools: Vec<Arc<dyn Tool>>,
     tool_policy: ToolPolicy,
     binding_authority: crate::tool::ToolBindingAuthority,
@@ -167,6 +168,15 @@ pub struct AgentBuilder {
     selected_parent: Option<ProviderSelection>,
 }
 impl AgentBuilder {
+    /// Fix one trusted native pending-context program for this Agent lifetime.
+    /// No source read, program execution or new authority occurs at construction.
+    pub fn context_program(self, program: impl ContextProgram + 'static) -> Self {
+        self.shared_context_program(Arc::new(program))
+    }
+    pub fn shared_context_program(mut self, program: Arc<dyn ContextProgram>) -> Self {
+        self.context_program = Some(program);
+        self
+    }
     pub fn extension(mut self, extension: impl Extension + 'static) -> Self {
         self.extensions.push(Arc::new(extension));
         self
@@ -300,6 +310,7 @@ impl AgentBuilder {
             provider,
             options: self.options,
             extensions: self.extensions,
+            context_program: self.context_program,
             tools,
             tool_policy: self.tool_policy,
             binding_authority,
@@ -335,6 +346,7 @@ struct ProviderProjection {
     messages: Vec<Message>,
     specs: Vec<ToolSpec>,
     context_capture: Option<PendingContextCapture>,
+    context_projection: Option<ContextProjection>,
 }
 
 pub struct Agent {
@@ -342,6 +354,7 @@ pub struct Agent {
     provider: Arc<dyn Provider>,
     options: AgentOptions,
     extensions: Vec<Arc<dyn Extension>>,
+    context_program: Option<Arc<dyn ContextProgram>>,
     tools: ToolRegistry,
     tool_policy: ToolPolicy,
     binding_authority: crate::tool::ToolBindingAuthority,
@@ -369,6 +382,7 @@ impl Agent {
             provider,
             options,
             extensions: Vec::new(),
+            context_program: None,
             tools: Vec::new(),
             tool_policy: ToolPolicy::default(),
             binding_authority: crate::tool::ToolBindingAuthority::default(),
@@ -393,6 +407,7 @@ impl Agent {
             provider: selection.provider_arc(),
             options,
             extensions: Vec::new(),
+            context_program: None,
             tools: Vec::new(),
             tool_policy: ToolPolicy::default(),
             binding_authority: crate::tool::ToolBindingAuthority::default(),
@@ -777,7 +792,7 @@ impl Agent {
     }
 
     /// Allocate a fresh Agent execution identity while preserving only the
-    /// embedding host's provider/tool and fixed hook configuration. Conversation, journal,
+    /// embedding host's provider/tool and fixed Hook/Context configuration. Conversation, journal,
     /// Session binding, causal execution scope, reconciliation state and
     /// provider-private continuation and selected harness hooks are not carried across.
     pub fn fresh_execution_identity(&self) -> Result<Self> {
@@ -789,6 +804,7 @@ impl Agent {
             provider: self.provider.clone(),
             options: self.options.clone(),
             extensions: self.extensions.clone(),
+            context_program: self.context_program.clone(),
             tools: self.tools.clone(),
             tool_policy: self.tool_policy.clone(),
             binding_authority: self.binding_authority.clone(),
@@ -1556,7 +1572,7 @@ impl Agent {
                 .await?;
         }
 
-        let prepared_context = match &self.journal {
+        let mut prepared_context = match &self.journal {
             Some(journal) => {
                 journal
                     .prepare_context_for_segment(identity, authority_segment.as_ref())
@@ -1565,30 +1581,63 @@ impl Agent {
             None => PreparedContextBlocks::default(),
         };
 
-        let mut messages = if let Some(current_turn) = current_turn {
-            let mut messages = self.conversation.public_messages()?;
+        let mut messages = match current_turn {
+            Some(_) => self.conversation.public_messages()?,
+            None => self.conversation.messages_for(input)?,
+        };
+        // A program orders only initial pending attachments. Later authority
+        // segments keep their existing rebuild behavior and create no admission.
+        let context_projection = if current_turn.is_none() {
+            if let Some(program) = &self.context_program {
+                if prepared_context.capture.is_none() {
+                    return Err(Error::Denied(
+                        "context program requires captured owner context",
+                    ));
+                }
+                if prepared_context.blocks.len() > 8 {
+                    return Err(Error::Limit("at most eight pending context attachments"));
+                }
+                let mut bytes = 0usize;
+                for block in &prepared_context.blocks {
+                    block.validate(0)?;
+                    bytes = bytes
+                        .checked_add(block.text.len())
+                        .ok_or(Error::Limit("pending context size overflow"))?;
+                }
+                if bytes > limits::MAX_CONTEXT_BYTES {
+                    return Err(Error::Limit("pending context exceeds byte limit"));
+                }
+                let projection = crate::context_program::project(
+                    program.as_ref(),
+                    ContextInput::new(input, identity, &prepared_context.blocks),
+                )
+                .await?;
+                projection.reorder(&mut prepared_context.blocks)?;
+                Some(projection)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(current_turn) = current_turn {
             for block in prepared_context.blocks {
                 block.validate(0)?;
                 messages.push(block.message(2 + messages.len() as u64));
             }
             messages.extend(current_turn.iter().cloned());
             Conversation::check_message_budget(&messages)?;
-            messages
-        } else {
-            let mut messages = self.conversation.messages_for(input)?;
-            if !prepared_context.blocks.is_empty() {
-                let current = messages
-                    .pop()
-                    .ok_or(Error::Protocol("missing user prompt"))?;
-                for block in prepared_context.blocks {
-                    block.validate(0)?;
-                    messages.push(block.message(2 + messages.len() as u64));
-                }
-                messages.push(current);
-                Conversation::check_message_budget(&messages)?;
+        } else if !prepared_context.blocks.is_empty() {
+            let current = messages
+                .pop()
+                .ok_or(Error::Protocol("missing user prompt"))?;
+            for block in prepared_context.blocks {
+                block.validate(0)?;
+                messages.push(block.message(2 + messages.len() as u64));
             }
-            messages
-        };
+            messages.push(current);
+            Conversation::check_message_budget(&messages)?;
+        }
 
         for message in &mut messages {
             message.provider_context = None;
@@ -1646,6 +1695,7 @@ impl Agent {
             messages,
             specs,
             context_capture: prepared_context.capture,
+            context_projection,
         })
     }
 
@@ -1693,6 +1743,7 @@ impl Agent {
             mut messages,
             mut specs,
             context_capture,
+            context_projection,
         } = match controlled(prepare, cancel.as_mut(), deadline).await {
             Ok(v) => v,
             Err(e) => {
@@ -1741,7 +1792,12 @@ impl Agent {
                 prompt: prompt.clone(),
                 identity: identity.clone(),
             };
-            let admission = journal.begin_with_context(start, harness_pin.clone(), context_capture);
+            let admission = journal.begin_with_context_projection(
+                start,
+                harness_pin.clone(),
+                context_capture,
+                context_projection,
+            );
             if let Err(e) = admission.await {
                 self.persistence_fault = matches!(e, Error::Storage(_));
                 return Err(e);

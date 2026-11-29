@@ -379,6 +379,25 @@ pub trait TurnJournal: Send + Sync {
         })
     }
 
+    /// Admit an explicit complete permutation of the captured pending set.
+    /// Legacy journals cannot silently consume or record a different order.
+    fn begin_with_context_projection<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: Option<crate::HarnessExecutionPin>,
+        capture: Option<crate::PendingContextCapture>,
+        projection: Option<crate::ContextProjection>,
+    ) -> JournalFuture<'a, ()> {
+        Box::pin(async move {
+            if projection.is_some() {
+                return Err(Error::Denied(
+                    "journal does not support context projection admission",
+                ));
+            }
+            self.begin_with_context(start, harness, capture).await
+        })
+    }
+
     /// Current access/dependency gate before any host hook sees restored context.
     fn validate_context(&self) -> JournalFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -646,10 +665,41 @@ mod context_capture_tests {
             for harness in [None, Some(harness())] {
                 assert!(matches!(
                     journal
-                        .begin_with_context(start(1), harness, Some(capture))
+                        .begin_with_context(start(1), harness.clone(), Some(capture))
                         .await,
                     Err(Error::Denied(
                         "journal does not support pending context admission"
+                    ))
+                ));
+                assert!(matches!(
+                    journal
+                        .begin_with_context_projection(start(1), harness, Some(capture), None)
+                        .await,
+                    Err(Error::Denied(
+                        "journal does not support pending context admission"
+                    ))
+                ));
+            }
+        }
+        assert!(journal.admissions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_projection_refuses_before_any_legacy_admission() {
+        let journal = Recorder::default();
+        for capture in [None, Some(PendingContextCapture::new([7; 32]))] {
+            for harness in [None, Some(harness())] {
+                assert!(matches!(
+                    journal
+                        .begin_with_context_projection(
+                            start(1),
+                            harness,
+                            capture,
+                            Some(crate::ContextProjection::default()),
+                        )
+                        .await,
+                    Err(Error::Denied(
+                        "journal does not support context projection admission"
                     ))
                 ));
             }
@@ -666,7 +716,7 @@ mod context_capture_tests {
             .await
             .unwrap();
         journal
-            .begin_with_context(start(2), Some(exact.clone()), None)
+            .begin_with_context_projection(start(2), Some(exact.clone()), None, None)
             .await
             .unwrap();
         assert_eq!(

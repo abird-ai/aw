@@ -1302,7 +1302,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   and later authority-segment projection semantics remain open. Current all-block
   behavior and original artifact/dependency/derivation owners are preserved.
 
-### Implemented durable original prompt-context order (uncommitted)
+### Implemented durable original prompt-context order (`dc7dce8`)
 
 - Store schema 69 adds immutable, bounded `context_prompt_projections` beneath
   original ContextFlow. Admission records the exact ordered artifact IDs after
@@ -1324,6 +1324,30 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - Original prompt payloads, HistoryBase, current disclosure and source owners
   remain. This is full-set evidence, not programmable omission/rebase, arbitrary
   selection/truncation, Context-role activation or a new execution ledger.
+
+### Implemented native Context ordering (uncommitted)
+
+- Public core `ContextProgram` receives borrowed original prompt, current
+  InvocationIdentity and authorized pending ContextBlocks. Its bounded private
+  `ContextProjection` selects every attachment node ID exactly once, at most
+  eight. Repeated artifacts retain distinct attachment identities. It cannot
+  replace text, sources, accepted history or introduce/omit blocks.
+- AgentBuilder fixes the native program for the Agent lifetime, without executing
+  it. Initial preparation requires explicit owner capture, including empty, and
+  validates input before awaiting the program under original deadline/cancellation.
+  Callback panics refuse. Later authority-segment rebuilds skip the program.
+- Shared permutation validation finishes before moving any blocks; Agent and Store
+  reuse it. Original Prompt order, combined budgets and final current-authority
+  checks remain. The initial projection and original capture enter one admission.
+- `begin_with_context_projection` defaults to refusing explicit projections and
+  delegates absent ones to existing admission. Store requires capture, reauthorizes
+  and compares original pending order, then permutes that fresh vector before
+  prompt insertion/consumption. BudgetJournal forwards the complete contract.
+- Fixed program custody survives fresh execution identity with other fixed host
+  configuration; journal, conversation and source authority do not. Native code
+  is trusted, not an effect-free sandbox. This native pending-order port adds no
+  registry, migration, wire method or live Context-role replacement. Omission,
+  truncation, broader source selection and later segment semantics remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

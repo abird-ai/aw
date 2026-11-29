@@ -251,6 +251,16 @@ impl TurnJournal for BudgetJournal {
     ) -> JournalFuture<'a, ()> {
         self.inner.begin_with_context(start, harness, capture)
     }
+    fn begin_with_context_projection<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: Option<aw_agent_core::HarnessExecutionPin>,
+        capture: Option<aw_agent_core::PendingContextCapture>,
+        projection: Option<aw_agent_core::ContextProjection>,
+    ) -> JournalFuture<'a, ()> {
+        self.inner
+            .begin_with_context_projection(start, harness, capture, projection)
+    }
     fn validate_context(&self) -> JournalFuture<'_, ()> {
         self.inner.validate_context()
     }
@@ -6789,7 +6799,7 @@ mod tests {
         ));
         assert!(matches!(
             child_journal
-                .begin_with_context(
+                .begin_with_context_projection(
                     TurnStart {
                         turn_id: 2,
                         prompt: "child continuation".into(),
@@ -6797,6 +6807,7 @@ mod tests {
                     },
                     Some(inherited_pin),
                     prepared_context.capture,
+                    Some(aw_agent_core::ContextProjection::new(Vec::new()).unwrap()),
                 )
                 .await,
             Err(Error::Conflict(_))

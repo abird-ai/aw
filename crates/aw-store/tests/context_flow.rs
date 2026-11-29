@@ -47,11 +47,14 @@ fn binding(root: &str) -> SessionBinding {
     }
 }
 fn agent(who: &str) -> AgentFixture {
+    agent_with_context_program(who, None)
+}
+fn agent_with_context_program(who: &str, program: Option<Arc<dyn ContextProgram>>) -> AgentFixture {
     let who = PrincipalId::new(who).unwrap();
     let account = format!("{}-account", who.as_str());
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(Mutex::new(vec![]));
-    let a = Agent::builder(
+    let builder = Agent::builder(
         Arc::new(Echo {
             calls: calls.clone(),
             seen: seen.clone(),
@@ -62,10 +65,12 @@ fn agent(who: &str) -> AgentFixture {
         AccountDescriptor::personal(&account, who.clone(), "local", ["m".into()]),
         who,
         "local",
-    )
-    .build()
-    .unwrap();
-    (a, calls, seen)
+    );
+    let builder = match program {
+        Some(program) => builder.shared_context_program(program),
+        None => builder,
+    };
+    (builder.build().unwrap(), calls, seen)
 }
 fn load(store: &SessionStore, a: &mut Agent, s: &str, b: &str) {
     let (v, h) = store.activate(a.actor(), s, b).unwrap();
@@ -899,6 +904,230 @@ fn archived_projection(records: &[serde_json::Value], prompt: &str) -> Option<Ve
         .map(|record| serde_json::from_value(record["artifact_ids"].clone()).unwrap())
 }
 
+#[derive(Default)]
+struct PausedContext {
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+impl ContextProgram for PausedContext {
+    fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            ContextProjection::new(
+                input
+                    .blocks()
+                    .iter()
+                    .rev()
+                    .map(|block| block.node_id.clone())
+                    .collect(),
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn context_program_admission_rejects_invalid_or_changed_pending_selection() {
+    let store = SessionStore::in_memory().unwrap();
+    let (source_session, source_branch, owner) = seed(&store, "alice", &["source"]).await;
+    let (target, branch, _) = seed(&store, "alice", &[]).await;
+    let plan = store
+        .context_prepare(
+            owner.actor(),
+            request(
+                &branch,
+                vec![source(
+                    &source_session,
+                    &source_branch,
+                    Selection::Standalone,
+                )],
+            ),
+        )
+        .unwrap();
+    let first = store
+        .context_manual(owner.actor(), &plan.id, "program-a", "Observation A.", None)
+        .unwrap();
+    let second = store
+        .context_manual(owner.actor(), &plan.id, "program-b", "Observation B.", None)
+        .unwrap();
+    store
+        .context_apply(
+            owner.actor(),
+            apply(&first, &branch, ApplyMode::NextPrompt, "program-first"),
+        )
+        .unwrap();
+    let (initial, journal) = store
+        .activate(owner.actor(), &target.id, &branch.id)
+        .unwrap();
+    let identity = owner.default_identity().unwrap();
+    let prepared = journal
+        .prepare_context_for_segment(&identity, None)
+        .await
+        .unwrap();
+    let original = store
+        .context_pending(owner.actor(), &target.id, &branch.id)
+        .unwrap();
+    let exact = ContextProjection::new(
+        prepared
+            .blocks
+            .iter()
+            .map(|block| block.node_id.clone())
+            .collect(),
+    )
+    .unwrap();
+    let unchanged_tree =
+        serde_json::to_value(store.tree(owner.actor(), &target.id).unwrap()).unwrap();
+    for (capture, projection) in [
+        (None, exact),
+        (prepared.capture, ContextProjection::new(vec![]).unwrap()),
+        (
+            prepared.capture,
+            ContextProjection::new(vec!["cp_unknown".into()]).unwrap(),
+        ),
+    ] {
+        assert!(journal
+            .begin_with_context_projection(
+                TurnStart {
+                    turn_id: initial.session.next_turn,
+                    prompt: "invalid selection".into(),
+                    identity: identity.clone()
+                },
+                None,
+                capture,
+                Some(projection),
+            )
+            .await
+            .is_err());
+        let current = store
+            .read_branch_view(owner.actor(), &target.id, &branch.id)
+            .unwrap();
+        assert!(current.branch.active_run.is_none());
+        assert_eq!(current.branch.head, initial.branch.head);
+        assert_eq!(current.branch.revision, initial.branch.revision);
+        assert_eq!(current.session.next_turn, initial.session.next_turn);
+        assert_eq!(
+            store
+                .context_pending(owner.actor(), &target.id, &branch.id)
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            serde_json::to_value(store.tree(owner.actor(), &target.id).unwrap()).unwrap(),
+            unchanged_tree
+        );
+        assert_eq!(
+            store.usage(owner.actor(), &target.id).unwrap().model_calls,
+            0
+        );
+    }
+
+    // Awaited native selection must not retain permission to consume a newer set.
+    let program = Arc::new(PausedContext::default());
+    let (mut next, calls, seen) = agent_with_context_program("alice", Some(program.clone()));
+    load(&store, &mut next, &target.id, &branch.id);
+    {
+        let attempt = next.prompt("project pending", pending::<()>(), |_| Ok(()));
+        tokio::pin!(attempt);
+        tokio::select! {
+            _ = program.entered.notified() => {}
+            result = &mut attempt => panic!("ContextProgram did not pause: {result:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        store
+            .context_apply(
+                owner.actor(),
+                apply(
+                    &second,
+                    &branch,
+                    ApplyMode::NextPrompt,
+                    "program-during-projection",
+                ),
+            )
+            .unwrap();
+        program.release.notify_one();
+        assert!(matches!(
+            attempt.await,
+            Err(Error::Conflict(
+                "pending context changed; prepare again before submitting"
+            ))
+        ));
+    }
+    assert_eq!(program.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(seen.lock().unwrap().is_empty());
+    let current = store
+        .read_branch_view(owner.actor(), &target.id, &branch.id)
+        .unwrap();
+    assert!(current.branch.active_run.is_none());
+    assert_eq!(current.branch.head, initial.branch.head);
+    assert_eq!(current.branch.revision, initial.branch.revision);
+    assert_eq!(current.session.next_turn, initial.session.next_turn);
+    assert_eq!(
+        serde_json::to_value(store.tree(owner.actor(), &target.id).unwrap()).unwrap(),
+        unchanged_tree
+    );
+    assert_eq!(
+        store.usage(owner.actor(), &target.id).unwrap().model_calls,
+        0
+    );
+    let expected: Vec<_> = store
+        .context_pending(owner.actor(), &target.id, &branch.id)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .map(|(_, artifact)| artifact)
+        .collect();
+    assert_eq!(expected.len(), 2);
+    next.prompt("project pending", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(program.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let supplied: Vec<_> = seen.lock().unwrap()[0]
+        .iter()
+        .filter_map(|message| {
+            [&first, &second]
+                .into_iter()
+                .find(|artifact| message.content.contains(&artifact.id))
+                .map(|artifact| artifact.id.clone())
+        })
+        .collect();
+    assert_eq!(supplied, expected);
+    assert!(store
+        .context_pending(owner.actor(), &target.id, &branch.id)
+        .unwrap()
+        .is_empty());
+    let archive = archive_records(&store.export_jsonl(owner.actor(), &target.id).unwrap());
+    assert_eq!(
+        archived_projection(&archive, "project pending"),
+        Some(expected)
+    );
+}
+
+struct ReverseContext {
+    calls: Arc<AtomicUsize>,
+}
+impl ContextProgram for ReverseContext {
+    fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(input.identity().actor.as_str(), "alice");
+            assert!(!input.prompt().is_empty());
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ContextProjection::new(
+                input
+                    .blocks()
+                    .iter()
+                    .rev()
+                    .map(|block| block.node_id.clone())
+                    .collect(),
+            )
+        })
+    }
+}
+
 #[tokio::test]
 async fn pending_context_order_survives_reopen_and_archive_with_repeats_and_empty() {
     struct Directory(PathBuf);
@@ -937,6 +1166,7 @@ async fn pending_context_order_survives_reopen_and_archive_with_repeats_and_empt
         for (key, text) in [
             ("order-a", "Source observation A."),
             ("order-b", "Source observation B."),
+            ("order-c", "Source observation C."),
         ] {
             artifacts.push(
                 store
@@ -944,7 +1174,7 @@ async fn pending_context_order_survives_reopen_and_archive_with_repeats_and_empt
                     .unwrap(),
             );
         }
-        for (index, artifact) in [&artifacts[0], &artifacts[1], &artifacts[0]]
+        for (index, artifact) in [&artifacts[0], &artifacts[1], &artifacts[0], &artifacts[2]]
             .into_iter()
             .enumerate()
         {
@@ -960,17 +1190,19 @@ async fn pending_context_order_survives_reopen_and_archive_with_repeats_and_empt
                 )
                 .unwrap();
         }
-        let expected: Vec<String> = store
+        let original: Vec<String> = store
             .context_pending(&actor, &target.id, &branch.id)
             .unwrap()
             .into_iter()
             .map(|(_, artifact)| artifact)
             .collect();
-        assert_eq!(expected.len(), 3);
+        assert_eq!(original.len(), 4);
         assert_eq!(
-            expected.iter().filter(|id| **id == artifacts[0].id).count(),
+            original.iter().filter(|id| **id == artifacts[0].id).count(),
             2
         );
+        let expected: Vec<_> = original.iter().rev().cloned().collect();
+        assert_ne!(expected, original);
         let expected_texts: Vec<_> = expected
             .iter()
             .map(|id| {
@@ -982,8 +1214,15 @@ async fn pending_context_order_survives_reopen_and_archive_with_repeats_and_empt
                     .clone()
             })
             .collect();
-        let (mut next, calls, seen) = agent("alice");
+        let program_calls = Arc::new(AtomicUsize::new(0));
+        let (mut next, calls, seen) = agent_with_context_program(
+            "alice",
+            Some(Arc::new(ReverseContext {
+                calls: program_calls.clone(),
+            })),
+        );
         load(&store, &mut next, &target.id, &branch.id);
+        assert_eq!(program_calls.load(Ordering::SeqCst), 0);
         next.prompt("with attachments", pending::<()>(), |_| Ok(()))
             .await
             .unwrap();
@@ -991,6 +1230,7 @@ async fn pending_context_order_survives_reopen_and_archive_with_repeats_and_empt
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(program_calls.load(Ordering::SeqCst), 2);
         let seen = seen.lock().unwrap();
         let supplied: Vec<_> = seen[0]
             .iter()

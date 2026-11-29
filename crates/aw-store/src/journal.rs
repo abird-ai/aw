@@ -794,6 +794,7 @@ impl SessionHandle {
         start: TurnStart,
         harness: Option<aw_agent_core::HarnessExecutionPin>,
         capture: Option<aw_agent_core::PendingContextCapture>,
+        projection: Option<aw_agent_core::ContextProjection>,
         bindings: TurnAdmissionBindings,
     ) -> Result<()> {
         let source =
@@ -984,7 +985,7 @@ impl SessionHandle {
                 "session tree limit reached; export and start another session",
             ));
         }
-        let pending =
+        let mut pending =
             context::apply::pending_context(&tx, &start.identity.actor, &self.session, &b)?;
         if let Some(expected) = capture {
             let current = context::apply::pending_capture(
@@ -999,6 +1000,9 @@ impl SessionHandle {
                     "pending context changed; prepare again before submitting",
                 ));
             }
+        }
+        if let Some(projection) = projection {
+            projection.reorder(&mut pending)?;
         }
         let node = id("n")?;
         let run = id("r")?;
@@ -2113,12 +2117,29 @@ impl TurnJournal for SessionHandle {
         harness: Option<aw_agent_core::HarnessExecutionPin>,
         capture: Option<aw_agent_core::PendingContextCapture>,
     ) -> JournalFuture<'a, ()> {
+        self.begin_with_context_projection(start, harness, capture, None)
+    }
+
+    fn begin_with_context_projection<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: Option<aw_agent_core::HarnessExecutionPin>,
+        capture: Option<aw_agent_core::PendingContextCapture>,
+        projection: Option<aw_agent_core::ContextProjection>,
+    ) -> JournalFuture<'a, ()> {
         let this = self.clone();
         Box::pin(async move {
+            if projection.is_some() && capture.is_none() {
+                return Err(Error::Denied(
+                    "context projection requires an exact pending context capture",
+                ));
+            }
             let bindings = this.take_turn_bindings()?;
-            tokio::task::spawn_blocking(move || this.begin_sync(start, harness, capture, bindings))
-                .await
-                .map_err(|_| Error::Storage("journal worker failed"))?
+            tokio::task::spawn_blocking(move || {
+                this.begin_sync(start, harness, capture, projection, bindings)
+            })
+            .await
+            .map_err(|_| Error::Storage("journal worker failed"))?
         })
     }
 

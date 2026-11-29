@@ -6,7 +6,58 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current durable prompt-context checkpoint — 2026-11-29
+## Current native Context ordering checkpoint — 2026-11-29
+
+The authorized durable-order slice is signed as
+`dc7dce8db1887997fd617de75c443ce0fdb3124f`
+(`feat(context): preserve original prompt projection order`), exact parent
+`ac016eb867112b4249c229fafc6a59b581e552b6`. Exactly sixteen owned paths and the
+SSH signature verified; unrelated index entries were preserved. Existing `main`
+is 8 ahead / 0 behind locally recorded `origin/main`
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The following native ordering slice is **uncommitted**.
+
+- Public ContextProgram/Input/Projection/Future provide a fixed native Agent
+  program over borrowed original prompt, current identity and authorized pending
+  blocks. Construction/history loading are inert. A projection selects every
+  attachment node ID exactly once, at most eight; repeated artifacts stay distinct.
+- Agent initial preparation requires explicit capture, including empty, and
+  validates inputs before awaiting the callback. Shared complete-permutation
+  validation moves original blocks without changing text/evidence. Original
+  Prompt order, combined budgets and final authority checks remain. Deadline,
+  cancellation and panic refusal are covered; later segments skip this program.
+- Original Store admission requires capture, reauthorizes and compares original
+  pending order before applying the selected permutation to that same fresh
+  vector. Original prompt insertion/consumption/durable evidence remain atomic.
+  Unsupported journals refuse explicit projections; absent ones delegate legacy
+  admission. BudgetJournal forwards the complete native contract.
+- Fixed program custody remains with the Agent and its existing fresh-identity
+  configuration. Native code is trusted; no independent history/View/source/paid
+  port or effect-free sandbox is introduced. Registered Context-role execution
+  and live replacement are still separate unfinished integration.
+
+**45 distinct tests pass:** 3 ContextProgram, 4 journal capture/admission,
+31 ContextFlow, 1 stable child/BudgetJournal, 5 JSONL recovery and 1 native harness
+activation/restart. Strict minimal and routing/planner/reviewer core plus strict
+Store routing/pipelines pass warning-free; default/minimal CLI builds pass, with
+minimal's two known unused-function warnings. All seven Rust files pass formatting;
+scoped whitespace and new-file checks pass. Full owned job output was inspected
+and ACKed. Exact commands and limits are in the latest plan TODO checkpoint.
+
+Fourteen owned paths remain unstaged: seven Rust files (one new) and seven existing
+plan/handoff docs; scoped index empty. No Store/wire schema, manifest, lockfile or
+dependency change. Product 0.15.0, Store schema 69, archive v3 and replica v4 remain;
+JSONL TurnJournal v1 remains. No second commit or push.
+
+Next: explicit omitted-attachment disposition and bounded truncation through the
+same capture/admission/evidence owners, then checked Context-role registration,
+preparation and live replacement. Later authority-segment semantics, concrete
+State values/CAS/migration, Strategy/Toolset composition, independent auxiliary
+selection, admitted old/new overlap, generalized retirement and full HP-1–3/V1–V7
+remain open. Tested Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified.
+UX/staging, unrelated work and frozen physical Sandbox preserved.
+
+## Prior durable prompt-context checkpoint — 2026-11-29
 
 The authorized pending-context capture slice is signed as
 `ac016eb867112b4249c229fafc6a59b581e552b6`
