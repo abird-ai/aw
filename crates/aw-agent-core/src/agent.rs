@@ -169,7 +169,7 @@ pub struct AgentBuilder {
 }
 impl AgentBuilder {
     /// Fix one trusted native pending-context program for this Agent lifetime.
-    /// No source read, program execution or new authority occurs at construction.
+    /// Construction validates scope without evaluating project or creating authority.
     pub fn context_program(self, program: impl ContextProgram + 'static) -> Self {
         self.shared_context_program(Arc::new(program))
     }
@@ -263,6 +263,13 @@ impl AgentBuilder {
             tools.register(t)?;
         }
         crate::extension::validate_tool_scopes(&self.extensions, &self.binding_authority, &tools)?;
+        if let Some(program) = &self.context_program {
+            crate::context_program::validate_tool_scope(
+                program.as_ref(),
+                &self.binding_authority,
+                &tools,
+            )?;
+        }
         let (provider, pool, descriptor, actor) = if let Some(selected) = self.selected_parent {
             selected.revalidate()?;
             if self.options.profile != selected.identity().account_id
@@ -743,6 +750,10 @@ impl Agent {
         selection.validate_for(&self.binding_authority, &self.tools)
     }
 
+    pub(crate) fn validate_context_program(&self, program: &dyn ContextProgram) -> Result<()> {
+        crate::context_program::validate_tool_scope(program, &self.binding_authority, &self.tools)
+    }
+
     fn turn_context_program(&self) -> Option<&Arc<dyn ContextProgram>> {
         self.frozen_harness
             .as_ref()
@@ -771,7 +782,11 @@ impl Agent {
         }
         Conversation::validate_system(system_prompt)?;
         self.options.validate()?;
-        self.tool_policy.validate()
+        self.tool_policy.validate()?;
+        if let Some(program) = self.turn_context_program() {
+            self.validate_context_program(program.as_ref())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn install_frozen_harness(
@@ -853,6 +868,9 @@ impl Agent {
             &self.binding_authority,
             &self.tools,
         )?;
+        if let Some(program) = &self.context_program {
+            self.validate_context_program(program.as_ref())?;
+        }
         Ok(Self {
             conversation: Conversation::new(self.options.system_prompt.clone())?,
             provider: self.provider.clone(),
@@ -1676,6 +1694,17 @@ impl Agent {
                 let projection = crate::context_program::project(
                     program.as_ref(),
                     ContextInput::new(input, identity, &prepared_context.blocks),
+                    Some(crate::tool::NativeToolInspectionHost {
+                        registry: &self.tools,
+                        authority: &self.binding_authority,
+                        actor: &identity.actor,
+                        policy: &self.tool_policy,
+                        declarations: crate::tool::NativeToolDeclarations::Prompt {
+                            selected: self.turn_toolset(),
+                            visibility: None,
+                        },
+                        gate: step_gate,
+                    }),
                 )
                 .await?;
                 // Original admission owns discard effects; this only projects input.
@@ -4351,7 +4380,34 @@ mod native_context_tests {
 
     #[test]
     fn native_context_selection_is_staged_retained_and_released_with_exact_scope() {
-        let fixed: Arc<dyn ContextProgram> = Arc::new(Program);
+        struct ScopedProgram {
+            scope: Option<ToolSelection>,
+            foreign: ToolSelection,
+            invalid: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl ContextProgram for ScopedProgram {
+            fn tool_scope(&self) -> Option<&ToolSelection> {
+                if self.invalid.load(Ordering::SeqCst) {
+                    Some(&self.foreign)
+                } else {
+                    self.scope.as_ref()
+                }
+            }
+            fn project<'a>(&'a self, _: ContextInput<'a>) -> ContextFuture<'a> {
+                panic!("native preparation must not evaluate Context");
+            }
+        }
+        let foreign = crate::tool::ToolBindingAuthority::default();
+        foreign
+            .publish(&ToolRegistry::default(), &ToolPolicy::default())
+            .unwrap();
+        let foreign_scope = foreign.select_tools(&[]).unwrap();
+        let fixed_invalid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fixed: Arc<dyn ContextProgram> = Arc::new(ScopedProgram {
+            scope: None,
+            foreign: foreign_scope.clone(),
+            invalid: fixed_invalid.clone(),
+        });
         let mut agent = Agent::builder(
             Arc::new(InertProvider),
             AgentOptions::new("fixture", "model"),
@@ -4367,7 +4423,27 @@ mod native_context_tests {
             max_depth: 0,
             max_output_bytes: 1024,
         };
-        let selected: Arc<dyn ContextProgram> = Arc::new(Program);
+        let selected_invalid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let selected: Arc<dyn ContextProgram> = Arc::new(ScopedProgram {
+            scope: Some(agent.tool_binding_authority().select_tools(&[]).unwrap()),
+            foreign: foreign_scope,
+            invalid: selected_invalid.clone(),
+        });
+        assert!(Agent::builder(
+            Arc::new(InertProvider),
+            AgentOptions::new("fixture", "model"),
+        )
+        .shared_context_program(selected.clone())
+        .build()
+        .is_err());
+        selected_invalid.store(true, Ordering::SeqCst);
+        assert!(agent
+            .prepare_frozen_harness(pin(1), "one".into(), limits, ())
+            .unwrap()
+            .with_context_program(selected.clone(), Arc::new(()))
+            .is_err());
+        assert!(agent.harness_execution_pin().is_none());
+        selected_invalid.store(false, Ordering::SeqCst);
         let selected_weak = Arc::downgrade(&selected);
         let custody = Arc::new(());
         let custody_weak = Arc::downgrade(&custody);
@@ -4377,7 +4453,8 @@ mod native_context_tests {
             agent
                 .prepare_frozen_harness(pin(1), "one".into(), limits, ())
                 .unwrap()
-                .with_context_program(selected.clone(), custody.clone()),
+                .with_context_program(selected.clone(), custody.clone())
+                .unwrap(),
         );
         assert!(agent.harness_execution_pin().is_none());
         assert!(Arc::ptr_eq(agent.turn_context_program().unwrap(), &fixed));
@@ -4385,6 +4462,7 @@ mod native_context_tests {
             .prepare_frozen_harness(pin(1), "one".into(), limits, ())
             .unwrap()
             .with_context_program(selected.clone(), custody.clone())
+            .unwrap()
             .install();
         assert!(Arc::ptr_eq(
             agent.turn_context_program().unwrap(),
@@ -4392,6 +4470,14 @@ mod native_context_tests {
         ));
         drop(selected);
         drop(custody);
+
+        // Retained scope must still validate before any replacement is staged.
+        selected_invalid.store(true, Ordering::SeqCst);
+        assert!(agent
+            .prepare_frozen_harness_replacement(&pin(1), pin(2), "two".into(), limits)
+            .is_err());
+        assert_eq!(agent.harness_execution_pin(), Some(&pin(1)));
+        selected_invalid.store(false, Ordering::SeqCst);
 
         // Instructions-only replacement retains the exact selected allocation.
         agent
@@ -4417,7 +4503,8 @@ mod native_context_tests {
             agent
                 .prepare_frozen_harness_replacement(&pin(2), pin(3), "three".into(), limits)
                 .unwrap()
-                .with_context_program(next.clone(), Arc::new(())),
+                .with_context_program(next.clone(), Arc::new(()))
+                .unwrap(),
         );
         assert_eq!(agent.harness_execution_pin(), Some(&pin(2)));
         assert!(Arc::ptr_eq(
@@ -4428,6 +4515,7 @@ mod native_context_tests {
             .prepare_frozen_harness_replacement(&pin(2), pin(3), "three".into(), limits)
             .unwrap()
             .with_context_program(next.clone(), Arc::new(()))
+            .unwrap()
             .install();
         assert!(Arc::ptr_eq(agent.turn_context_program().unwrap(), &next));
         assert!(selected_weak.upgrade().is_some());
@@ -4439,6 +4527,9 @@ mod native_context_tests {
         assert!(selected_weak.upgrade().is_none());
         assert!(custody_weak.upgrade().is_none());
 
+        fixed_invalid.store(true, Ordering::SeqCst);
+        assert!(agent.fresh_execution_identity().is_err());
+        fixed_invalid.store(false, Ordering::SeqCst);
         let fresh = agent.fresh_execution_identity().unwrap();
         assert!(fresh.harness_execution_pin().is_none());
         assert!(Arc::ptr_eq(fresh.turn_context_program().unwrap(), &fixed));

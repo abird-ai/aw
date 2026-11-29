@@ -158,7 +158,7 @@ impl Harnesses<'_> {
         };
         if let Some(program) = prepared.context_program() {
             installation =
-                installation.with_context_program(program.clone(), Arc::new(prepared.clone()));
+                installation.with_context_program(program.clone(), Arc::new(prepared.clone()))?;
         }
         if let Some(strategy) = prepared.loop_strategy() {
             installation =
@@ -375,7 +375,8 @@ impl Harnesses<'_> {
             ..
         }) = prepared.as_ref().filter(|_| replace_context)
         {
-            installation = installation.with_context_program((*program).clone(), custody.clone());
+            installation =
+                installation.with_context_program((*program).clone(), custody.clone())?;
         }
         if let Some(NativePreparation {
             loop_strategy: Some(strategy),

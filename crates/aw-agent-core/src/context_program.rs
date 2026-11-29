@@ -5,7 +5,7 @@
 //! View, history or paid-work port. Native code remains trusted; this contract
 //! does not promise effect-freedom. The original Agent owns admission and limits.
 
-use crate::{ContextBlock, Error, InvocationIdentity, Result};
+use crate::{ContextBlock, Error, InvocationIdentity, NativeToolInspection, Result, ToolSelection};
 use futures_util::FutureExt;
 use std::{future::Future, panic::AssertUnwindSafe, pin::Pin};
 
@@ -18,6 +18,7 @@ pub struct ContextInput<'a> {
     prompt: &'a str,
     identity: &'a InvocationIdentity,
     blocks: &'a [ContextBlock],
+    tools: Option<NativeToolInspection<'a>>,
 }
 
 impl<'a> ContextInput<'a> {
@@ -30,6 +31,7 @@ impl<'a> ContextInput<'a> {
             prompt,
             identity,
             blocks,
+            tools: None,
         }
     }
 
@@ -41,6 +43,10 @@ impl<'a> ContextInput<'a> {
     }
     pub fn blocks(&self) -> &'a [ContextBlock] {
         self.blocks
+    }
+    /// Scoped current Tool metadata; visible is prospective before Prompt Hooks.
+    pub fn tools(&self) -> Option<NativeToolInspection<'a>> {
+        self.tools
     }
 }
 
@@ -217,16 +223,49 @@ impl ContextProjection {
     }
 }
 
-/// Fixed native Agent configuration; construction never evaluates the program.
+/// Fixed native Agent configuration; construction never evaluates project.
 /// The original request deadline/cancellation cover its asynchronous execution.
 pub trait ContextProgram: Send + Sync {
+    /// Exact host-captured disclosure scope; metadata grants no Tool execution.
+    fn tool_scope(&self) -> Option<&ToolSelection> {
+        None
+    }
     fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a>;
 }
 
-pub(crate) async fn project(
+fn tool_scope(program: &dyn ContextProgram) -> Result<Option<&ToolSelection>> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| program.tool_scope()))
+        .map_err(|_| Error::Denied("context Tool scope panicked"))
+}
+
+pub(crate) fn validate_tool_scope(
     program: &dyn ContextProgram,
-    input: ContextInput<'_>,
+    authority: &crate::tool::ToolBindingAuthority,
+    registry: &crate::ToolRegistry,
+) -> Result<()> {
+    if let Some(scope) = tool_scope(program)? {
+        scope.validate_for(authority, registry)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn project<'a>(
+    program: &'a dyn ContextProgram,
+    mut input: ContextInput<'a>,
+    host: Option<crate::tool::NativeToolInspectionHost<'a>>,
 ) -> Result<ContextProjection> {
+    input.tools = if let Some(host) = host {
+        if !host.is_prompt() {
+            return Err(Error::Denied(
+                "context Tool inspection requires Prompt preparation",
+            ));
+        }
+        tool_scope(program)?
+            .map(|scope| host.scoped(scope))
+            .transpose()?
+    } else {
+        None
+    };
     AssertUnwindSafe(async { program.project(input).await })
         .catch_unwind()
         .await
@@ -455,9 +494,217 @@ mod tests {
             grant_revision: 1,
         };
         assert!(matches!(
-            project(&Panics, ContextInput::new("original", &identity, &[])).await,
+            project(&Panics, ContextInput::new("original", &identity, &[]), None).await,
             Err(Error::Denied("context program panicked"))
         ));
+    }
+
+    #[tokio::test]
+    async fn scoped_context_recipe_keeps_original_tools_and_live_authority() {
+        use crate::tool::{NativeToolDeclarations, NativeToolInspectionHost, ToolBindingAuthority};
+        use crate::{
+            Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolPolicy, ToolRegistry,
+            ToolSpec,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct ReadTool(&'static str, Arc<AtomicBool>);
+        impl Tool for ReadTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: self.0.into(),
+                    description: "context guidance fixture".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                    effect: ToolEffect::Read,
+                }
+            }
+            fn is_available(&self) -> bool {
+                self.1.load(Ordering::SeqCst)
+            }
+            fn validate(&self, _: &serde_json::Value) -> Result<()> {
+                Ok(())
+            }
+            fn execute<'a>(&'a self, _: ToolContext, _: &'a serde_json::Value) -> ToolFuture<'a> {
+                Box::pin(async { Ok(ToolOutput::text("unused")) })
+            }
+        }
+        struct Recipe {
+            scope: Option<ToolSelection>,
+            calls: AtomicUsize,
+            available: Arc<AtomicBool>,
+            revoke: bool,
+            panic_scope: bool,
+        }
+        impl ContextProgram for Recipe {
+            fn tool_scope(&self) -> Option<&ToolSelection> {
+                assert!(!self.panic_scope, "scope fixture");
+                self.scope.as_ref()
+            }
+            fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    let Some(tools) = input.tools() else {
+                        return ContextProjection::new(
+                            input
+                                .blocks()
+                                .iter()
+                                .map(|block| block.node_id.clone())
+                                .collect(),
+                        );
+                    };
+                    let names = |specs: Vec<ToolSpec>| {
+                        specs.into_iter().map(|spec| spec.name).collect::<Vec<_>>()
+                    };
+                    assert_eq!(names(tools.registered()), ["a", "b"]);
+                    assert_eq!(names(tools.callable()), ["a", "b"]);
+                    if self.revoke {
+                        self.available.store(false, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        assert!(tools.callable().is_empty());
+                        assert!(tools.visible().is_empty());
+                    }
+                    let selected = names(tools.visible());
+                    let discarded = input
+                        .blocks()
+                        .iter()
+                        .filter(|block| !selected.contains(&block.node_id))
+                        .map(|block| block.node_id.clone())
+                        .collect();
+                    let mut projection =
+                        ContextProjection::with_discarded(selected.clone(), discarded)?;
+                    for id in &selected {
+                        projection = projection.with_prefix(id, ContextPrefix::new(7)?)?;
+                    }
+                    Ok(projection)
+                })
+            }
+        }
+
+        let actor = PrincipalId::new("author").unwrap();
+        let identity = InvocationIdentity {
+            actor: actor.clone(),
+            account_id: "personal".into(),
+            account_owner: AccountOwner::User(actor.clone()),
+            payer: BillingOwner::User(actor.clone()),
+            credential_custody: CredentialCustody::UserDevice("local".into()),
+            credential_version: None,
+            inference_executor: "local".into(),
+            model: "model".into(),
+            grant_revision: 1,
+        };
+        let available = Arc::new(AtomicBool::new(true));
+        let mut registry = ToolRegistry::default();
+        let mut policy = ToolPolicy::default();
+        for name in ["a", "b", "hidden"] {
+            registry
+                .register(Arc::new(ReadTool(name, available.clone())))
+                .unwrap();
+            policy
+                .permit_host(actor.clone(), name, &ToolEffect::Read)
+                .unwrap();
+        }
+        let authority = ToolBindingAuthority::default();
+        authority.publish(&registry, &policy).unwrap();
+        let scope = authority.select_tools(&["a", "b"]).unwrap();
+        let selected_a = authority.select_tools(&["a"]).unwrap();
+        let selected_b = authority.select_tools(&["b"]).unwrap();
+        let host = NativeToolInspectionHost {
+            registry: &registry,
+            authority: &authority,
+            actor: &actor,
+            policy: &policy,
+            declarations: NativeToolDeclarations::Prompt {
+                selected: Some(&selected_a),
+                visibility: None,
+            },
+            gate: None,
+        };
+        let blocks = ["a", "b", "hidden"].map(|name| {
+            let mut block = block(name);
+            block.text = format!("{name} brief; detailed original guidance");
+            block
+        });
+        let input = ContextInput::new("original", &identity, &blocks);
+        let recipe = |scope, revoke, panic_scope| Recipe {
+            scope,
+            calls: AtomicUsize::new(0),
+            available: available.clone(),
+            revoke,
+            panic_scope,
+        };
+
+        let plain = recipe(None, false, false);
+        validate_tool_scope(&plain, &authority, &registry).unwrap();
+        let unchanged = project(&plain, input, Some(host)).await.unwrap();
+        assert_eq!(unchanged.attachment_ids(), ["a", "b", "hidden"]);
+
+        let scoped = recipe(Some(scope.clone()), false, false);
+        validate_tool_scope(&scoped, &authority, &registry).unwrap();
+        assert_eq!(scoped.calls.load(Ordering::SeqCst), 0);
+        for (selected, expected) in [(&selected_a, "a"), (&selected_b, "b")] {
+            let host = NativeToolInspectionHost {
+                declarations: NativeToolDeclarations::Prompt {
+                    selected: Some(selected),
+                    visibility: None,
+                },
+                ..host
+            };
+            let projection = project(&scoped, input, Some(host)).await.unwrap();
+            let mut captured = blocks.to_vec();
+            let discarded = projection.apply(&mut captured).unwrap();
+            assert_eq!(projection.attachment_ids(), [expected]);
+            assert_eq!(projection.discarded_attachment_ids().len(), 2);
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].text, format!("{expected} brief"));
+            assert_eq!(captured[0].artifact_id, "same-artifact");
+            assert_eq!(discarded.len(), 2);
+        }
+        assert_eq!(scoped.calls.load(Ordering::SeqCst), 2);
+
+        let foreign = ToolBindingAuthority::default();
+        foreign.publish(&registry, &policy).unwrap();
+        for denied in [
+            recipe(Some(foreign.select_tools(&["a"]).unwrap()), false, false),
+            recipe(Some(scope.clone()), false, true),
+        ] {
+            assert!(validate_tool_scope(&denied, &authority, &registry).is_err());
+            assert!(project(&denied, input, Some(host)).await.is_err());
+            assert_eq!(denied.calls.load(Ordering::SeqCst), 0);
+        }
+        let no_probe = recipe(Some(scope.clone()), false, true);
+        let mut inherited = input;
+        inherited.tools = Some(host.scoped(&scope).unwrap());
+        assert_eq!(
+            project(&no_probe, inherited, None)
+                .await
+                .unwrap()
+                .attachment_ids(),
+            ["a", "b", "hidden"],
+        );
+        assert_eq!(no_probe.calls.load(Ordering::SeqCst), 1);
+        assert!(project(
+            &scoped,
+            input,
+            Some(NativeToolInspectionHost {
+                declarations: NativeToolDeclarations::Invocation(&[]),
+                ..host
+            })
+        )
+        .await
+        .is_err());
+        assert_eq!(scoped.calls.load(Ordering::SeqCst), 2);
+
+        let revoked = recipe(Some(scope), true, false);
+        let projection = project(&revoked, input, Some(host)).await.unwrap();
+        assert!(projection.attachment_ids().is_empty());
+        assert_eq!(projection.discarded_attachment_ids(), ["a", "b", "hidden"]);
+        assert_eq!(revoked.calls.load(Ordering::SeqCst), 1);
+        assert!(blocks
+            .iter()
+            .all(|block| block.text.ends_with("detailed original guidance")));
     }
 
     #[tokio::test]
@@ -547,6 +794,7 @@ mod tests {
                     assert_eq!(input.prompt(), "original");
                     assert_eq!(input.identity().account_id, "personal");
                     assert!(input.blocks().is_empty());
+                    assert!(input.tools().is_none());
                     if self.wait {
                         let _dropped = Dropped(self.dropped.clone());
                         self.entered.notify_one();

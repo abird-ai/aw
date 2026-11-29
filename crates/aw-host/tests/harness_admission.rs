@@ -175,12 +175,24 @@ impl InstructionProgram for NativeInstructionProgram {
 
 struct NativeContextProgram {
     name: &'static str,
-    prefix_bytes: Option<usize>,
+    prefix_bytes: usize,
+    tool_scope: Arc<ToolSelection>,
     order: Arc<Mutex<Vec<&'static str>>>,
 }
 impl ContextProgram for NativeContextProgram {
+    fn tool_scope(&self) -> Option<&ToolSelection> {
+        Some(&self.tool_scope)
+    }
+
     fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
         Box::pin(async move {
+            let tools = input.tools().expect("explicit native Context Tool scope");
+            let registered = tools.registered();
+            assert!(tools.callable().is_empty(), "registration is no grant");
+            // Keep compact guidance while this registered Tool is unavailable
+            // to the prospective model invocation.
+            let compact = registered.iter().any(|spec| spec.name == PROBE_TOOL)
+                && !tools.visible().iter().any(|spec| spec.name == PROBE_TOOL);
             self.order.lock().unwrap().push(self.name);
             let mut projection = ContextProjection::new(
                 input
@@ -189,10 +201,10 @@ impl ContextProgram for NativeContextProgram {
                     .map(|block| block.node_id.clone())
                     .collect(),
             )?;
-            if let Some(bytes) = self.prefix_bytes {
+            if compact {
                 for block in input.blocks() {
-                    projection =
-                        projection.with_prefix(&block.node_id, ContextPrefix::new(bytes)?)?;
+                    projection = projection
+                        .with_prefix(&block.node_id, ContextPrefix::new(self.prefix_bytes)?)?;
                 }
             }
             Ok(projection)
@@ -342,6 +354,7 @@ fn frozen_components(
     definition: &HarnessDefinition,
     toolset: Arc<ToolSelection>,
     tool_visibility: Arc<ToolVisibilityScope>,
+    context_tools: Arc<ToolSelection>,
     route: ProviderSelection,
     provider: Arc<RecordingProvider>,
     retired: Arc<AtomicUsize>,
@@ -358,7 +371,8 @@ fn frozen_components(
                 1,
                 NativeContextProgram {
                     name: "context-v1",
-                    prefix_bytes: None,
+                    prefix_bytes: 15,
+                    tool_scope: context_tools,
                     order: order.clone(),
                 },
             )?;
@@ -537,6 +551,57 @@ fn load_agent(
     agent
 }
 
+fn attach_native_context(
+    store: &SessionStore,
+    caller: &PrincipalId,
+    session: &str,
+    branch: &str,
+    request_id: &str,
+) -> String {
+    let target = store.context_target(caller, session, branch).unwrap();
+    let plan = store
+        .context_prepare(
+            caller,
+            PrepareContext {
+                target: target.clone(),
+                sources: vec![SourceSelection {
+                    session_id: session.into(),
+                    branch: branch.into(),
+                    head: None,
+                    selection: Selection::Standalone,
+                }],
+                kind: PlanKind::Import,
+                focus: "Retain selected native context evidence".into(),
+                max_input_bytes: 32 * 1024,
+                max_output_bytes: 1024,
+                timeout_seconds: 10,
+            },
+        )
+        .unwrap();
+    let artifact = store
+        .context_manual(
+            caller,
+            &plan.id,
+            &format!("{request_id}-artifact"),
+            "Selected native context evidence.",
+            None,
+        )
+        .unwrap();
+    store
+        .context_apply(
+            caller,
+            ApplyContext {
+                artifact_id: artifact.id.clone(),
+                target,
+                mode: ApplyMode::NextPrompt,
+                request_id: request_id.into(),
+                confirmed_disclosure: true,
+            },
+        )
+        .unwrap();
+    artifact.id
+}
+
 #[tokio::test]
 async fn frozen_native_activation_drives_original_turns_and_recovers_exact_provenance() {
     let temp = Temp(std::env::temp_dir().join(format!(
@@ -622,6 +687,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         &definition,
         selected_tools.clone(),
         selected_visibility.clone(),
+        empty_tools.clone(),
         initial_route.clone(),
         provider.clone(),
         retired.clone(),
@@ -725,6 +791,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         &replacement,
         Arc::new(tool_authority.select_tools(&[]).unwrap()),
         selected_visibility.clone(),
+        empty_tools.clone(),
         initial_route.clone(),
         replacement_provider.clone(),
         replacement_retired.clone(),
@@ -816,7 +883,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                 1,
                 NativeContextProgram {
                     name: "context-v2",
-                    prefix_bytes: Some(15),
+                    prefix_bytes: 15,
+                    tool_scope: selected_tools.clone(),
                     order: order.clone(),
                 },
             )?;
@@ -1380,49 +1448,13 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     );
     assert_eq!(lifecycle.applied.lock().unwrap().len(), applied_after);
     let idle_r2 = agent.auxiliary_executor().unwrap();
-    let target = store
-        .context_target(&caller, &session.id, &branch.id)
-        .unwrap();
-    let plan = store
-        .context_prepare(
-            &caller,
-            PrepareContext {
-                target: target.clone(),
-                sources: vec![SourceSelection {
-                    session_id: session.id.clone(),
-                    branch: branch.id.clone(),
-                    head: None,
-                    selection: Selection::Standalone,
-                }],
-                kind: PlanKind::Import,
-                focus: "Retain selected native context evidence".into(),
-                max_input_bytes: 32 * 1024,
-                max_output_bytes: 1024,
-                timeout_seconds: 10,
-            },
-        )
-        .unwrap();
-    let artifact = store
-        .context_manual(
-            &caller,
-            &plan.id,
-            "native-context",
-            "Selected native context evidence.",
-            None,
-        )
-        .unwrap();
-    store
-        .context_apply(
-            &caller,
-            ApplyContext {
-                artifact_id: artifact.id.clone(),
-                target,
-                mode: ApplyMode::NextPrompt,
-                request_id: "native-context-attach".into(),
-                confirmed_disclosure: true,
-            },
-        )
-        .unwrap();
+    let artifact = attach_native_context(
+        &store,
+        &caller,
+        &session.id,
+        &branch.id,
+        "native-context-attach",
+    );
     let third = agent
         .prompt(
             "third revised hook turn",
@@ -1466,7 +1498,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             "SELECT artifact_ids_json,prefix_bytes_json FROM context_prompt_projections WHERE prefix_bytes_json IS NOT NULL",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
-        assert_eq!(artifacts, format!("[\"{}\"]", artifact.id));
+        assert_eq!(artifacts, format!("[\"{}\"]", artifact));
         assert_eq!(prefixes, "[15]");
     }
     assert!(store
@@ -1724,22 +1756,33 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .unwrap();
     assert_eq!(restored_route.identity(), initial_route.identity());
     assert!(!restored_route.same_account_registration(&initial_route));
+    let restored_context_tools =
+        Arc::new(missing.tool_binding_authority().select_tools(&[]).unwrap());
     let before_restore = restored_tool_calls.snapshot();
-    // Restore validates Toolset, Route and visibility ownership independently.
-    for (tools, visibility, route) in [
+    // Restore validates Toolset, Route, visibility and Context scopes separately.
+    for (tools, visibility, context_tools, route) in [
         (
             selected_tools.clone(),
             restored_visibility.clone(),
+            restored_context_tools.clone(),
             restored_route.clone(),
         ),
         (
             restored_tools.clone(),
             restored_visibility.clone(),
+            restored_context_tools.clone(),
             initial_route.clone(),
         ),
         (
             restored_tools.clone(),
             selected_visibility.clone(),
+            restored_context_tools.clone(),
+            restored_route.clone(),
+        ),
+        (
+            restored_tools.clone(),
+            restored_visibility.clone(),
+            empty_tools.clone(),
             restored_route.clone(),
         ),
     ] {
@@ -1747,6 +1790,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             &definition,
             tools,
             visibility,
+            context_tools,
             route,
             provider.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -1777,6 +1821,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         &definition,
         restored_tools,
         restored_visibility,
+        restored_context_tools,
         restored_route.clone(),
         provider.clone(),
         retired.clone(),
@@ -1818,6 +1863,13 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         vec![SERIAL_STRATEGY]
     );
     assert_eq!(missing.harness_execution_pin().unwrap().binding_revision, 5);
+    let full_artifact = attach_native_context(
+        &store,
+        &caller,
+        &session.id,
+        &branch.id,
+        "restored-native-context-attach",
+    );
     let fifth = missing
         .prompt("fifth exact turn", std::future::pending(), |_| Ok(()))
         .await
@@ -1845,6 +1897,33 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .content
         .contains("Be concise."));
     assert_eq!(fifth.prompt, "fifth exact turn");
+    assert!(provider.prompts.lock().unwrap()[4]
+        .iter()
+        .any(|message| message
+            .content
+            .contains("Selected native context evidence.")));
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            temp.0.join("sessions.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let prefixes: Option<String> = db
+            .query_row(
+                "SELECT prefix_bytes_json FROM context_prompt_projections WHERE artifact_ids_json=?1",
+                [format!("[\"{}\"]", full_artifact)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            prefixes.is_none(),
+            "empty disclosure scope preserves full text"
+        );
+    }
+    assert!(store
+        .context_pending(&caller, &session.id, &branch.id)
+        .unwrap()
+        .is_empty());
     for (index, messages) in provider.prompts.lock().unwrap().iter().enumerate() {
         let guidance = messages
             .iter()

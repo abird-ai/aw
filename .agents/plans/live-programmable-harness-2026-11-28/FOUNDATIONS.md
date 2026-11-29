@@ -1605,7 +1605,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   TODO. General replacement, Tool invocation, wider roles, auxiliary selection,
   admitted overlap, retirement and HP-1–3 remain open.
 
-### Implemented scoped native Tool callback inspection (uncommitted)
+### Implemented scoped native Tool callback inspection (`9477781`)
 
 - Original ToolCall and serial/parallel ToolResult callbacks reuse optional
   NativeToolInspection. A private borrowed declaration enum distinguishes Prompt
@@ -1623,6 +1623,24 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - Nineteen distinct focused tests and strict feature/dependency cuts pass as
   recorded in TODO. Tool invocation, general replacement, wider roles, independent
   auxiliary selection, admitted overlap, retirement and HP-1–3 remain open.
+
+### Implemented scoped ContextProgram Tool inspection (uncommitted)
+
+- ContextProgram optionally declares its original ToolSelection; existing
+  ContextInput supplies only a borrowed read-only view. Default absence remains.
+- Fixed builder/fresh execution, selected with_context_program and retained
+  replacement validate exact scope before publication. Selected staging is
+  fallible; original host paths propagate its Result before binding CAS.
+  An invalid current getter also refuses replacement until restored.
+- Existing project dispatch repeats the panic-caught scope check. It borrows
+  original prospective Toolset/current authority before Prompt masks. Generic
+  dispatch clears the port without a getter probe; no mutation/call is added.
+- Real captured guidance changes under metadata while original selected/discarded/
+  prefix evidence, full-set admission and current source authority remain.
+  Later segments reuse admitted Context; no source lookup or new state is added.
+- Twelve distinct tests, strict feature/dependency checks and five-file formatting
+  pass as recorded in TODO. Native call, broader roles, independent auxiliary
+  selection, admitted overlap, retirement and HP-1–3 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

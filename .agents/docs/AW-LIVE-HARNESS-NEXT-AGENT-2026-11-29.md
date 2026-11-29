@@ -18,31 +18,31 @@ Read in order, relative to AW:
 3. `.agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md` — §§0–11 first; §12 and Appendix A preserve the complete historical reading map, and Appendix B has full commit identities.
 4. `.agents/plans/live-programmable-harness-2026-11-28/README.md`.
 5. The same plan's `DESIGN.md`, `IMPLEMENTATION.md`, `FOUNDATIONS.md` and `API_AND_PROTOCOLS.md`.
-6. The same plan's `TODO.md`, including signed `f33c8c2` / `fa43de2` / `dfa016a` / `044d82d` / `f1ad21c` / `c36009d` / `d0b1fd5`, preserved auxiliary/continuation/State/instruction sections, signed `ac016eb` pending-context admission, signed `dc7dce8` durable order, signed `5ee840e` native ordering, signed `51ce053` explicit selection/discard, signed `1a6063b` exact prefixes, signed `ba2caac` checked native Context selection, signed `bfcb442` admitted retention, signed `8e8afc4` native loop Strategy, signed `d3cc03a` checked Toolset selection, signed `d9ee39d` same-account Route, signed `09e2857` typed Tool evidence, signed `e5c25dd` native Prompt inspection, signed `0897070` typed instructions, signed `cf510a2` native Prompt visibility, the uncommitted Tool callback inspection slice and every relevant dated checkpoint.
+6. The same plan's `TODO.md`, including signed `f33c8c2` / `fa43de2` / `dfa016a` / `044d82d` / `f1ad21c` / `c36009d` / `d0b1fd5`, preserved auxiliary/continuation/State/instruction sections, signed `ac016eb` pending-context admission, signed `dc7dce8` durable order, signed `5ee840e` native ordering, signed `51ce053` explicit selection/discard, signed `1a6063b` exact prefixes, signed `ba2caac` checked native Context selection, signed `bfcb442` admitted retention, signed `8e8afc4` native loop Strategy, signed `d3cc03a` checked Toolset selection, signed `d9ee39d` same-account Route, signed `09e2857` typed Tool evidence, signed `e5c25dd` native Prompt inspection, signed `0897070` typed instructions, signed `cf510a2` native Prompt visibility, signed `9477781` Tool callback inspection, the uncommitted ContextProgram Tool consumer and every relevant dated checkpoint.
 7. The same plan's `AUTHORING.md` and `LEARNING_AND_DELIVERY.md` for the complete shared contract and later independent phases.
 8. Relevant DL-200 `README.md`, `SPEC.md`, `IMPLEMENTATION.md` and `TODO.md` under `.agents/plans/dl200-unified-jobs-agent-events-2026-11-20/`.
 9. Actual affected source, tests, scoped worktree diff and current jobs.
 
 Live source, Git and executed tests outrank dated prose. The new handoff preserves original AW history, all 143 archived design records, the complete DL-200 cumulative chain, the three bridge commits, the original 25 live-harness checkpoints and the later dated continuations. Use its exact historical paths; do not reconstruct architecture from memory.
 
-## 2. Resume scoped native Tool callback inspection
+## 2. Resume scoped ContextProgram Tool inspection
 
 Last verified signed local HEAD:
 
-`cf510a25f01dc11dc2587a932a051582eb5b7e4e`
-(`feat(harness): restrict native prompt tool visibility`), branch main.
-Exact parent: `08970703e95431b8c262431ffa5d11589de02976`.
-Author time: **2026-11-30 03:39:00 +08:00**.
+`9477781d702d843212f96758ccfbcc6ca8508109`
+(`feat(harness): inspect tools in native tool callbacks`), branch main.
+Exact parent: `cf510a25f01dc11dc2587a932a051582eb5b7e4e`.
+Author time: **2026-11-30 04:12:27 +08:00**.
 
-All 21 owned hashes matched the prior 17-test checkpoint before the signed
+All 13 owned hashes matched the prior 19-test checkpoint before the signed
 expected-parent commit; exact tree and SSH verification passed. Unrelated staging
-stayed opaque. Local main is 20 ahead / 0 behind recorded origin/main at
+stayed opaque. Main is 21 ahead / 0 behind recorded origin/main at
 `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
 
-Scoped native Tool callback inspection remains uncommitted across six Rust paths
-and seven existing docs; owned index empty. Nineteen distinct tests, strict
-feature/build/dependency checks and formatting pass. Current scope and remaining
-executable boundaries follow below and in the latest plan TODO.
+Scoped ContextProgram Tool inspection remains uncommitted across five Rust paths
+and seven existing docs; owned index empty. Twelve distinct tests, strict
+feature/build/dependency checks and formatting pass. Current scope and the
+remaining invocation design gate follow below and in the latest plan TODO.
 
 The ordered-Hook slice, trusted original-driver native resolver and exact routing Hook admission are committed and pushed; Planner is committed locally. Exact reviewer admission/custody, Summary target admission/ContextFlow custody, side/title Step admission/original auxiliary custody and original Hook reservation consumption are committed in signed `dfa016a`. Original close-custody integration is committed in signed `044d82d`, and checked native State declaration/resolution in signed `f1ad21c`. Selected native side/title Prompt inheritance is committed in signed `c36009d`; typed native instruction authoring is committed in signed `d0b1fd5`. Exact pending-context admission is committed in signed `ac016eb`. Durable original prompt-context order is committed in signed `dc7dce8`; executable native Context ordering is committed in signed `5ee840e`. Explicit selected/discarded attachment partitioning is committed in signed `51ce053`; exact native Context prefixes are committed in signed `1a6063b`. Checked native Context registration/selection is committed in signed `ba2caac`. Revalidate the current scoped Git paths rather than relying on older path counts. The initial handoff turn changed documentation only; later continuations completed validation, resolver, routing, planner, reviewer, Summary, side/title and original Hook continuation support. Read the newest live-plan TODO checkpoint before following historical pending-work notes.
 
@@ -447,88 +447,77 @@ retain their historical bytes. Exact paths, commands and job IDs are in the late
 See the next section for the remaining foundation boundary.
 
 
-### Signed native Prompt visibility and current Tool callback inspection
+### Signed Tool callback inspection and current ContextProgram consumer
 
-Native Prompt visibility is signed in cf510a2. Its distinct host-issued capability
-and preparation-local monotone restrictions remain unchanged. InstructionHook
-stays read-only; actual final declarations/evidence still use original authority.
+Tool callback inspection is signed in 9477781. It retains actual originating
+model declarations, current authority and Prompt-only visibility mutation.
 
-The uncommitted slice supplies optional NativeToolInspection at original ToolCall
-and serial/parallel ToolResult callbacks. A crate-private Copy enum separates
-prospective Prompt selection/mask from the actual originating invocation specs.
-No public field or API is added. Tool visible intersects those declarations,
-explicit scope and live original allows_bound; empty declarations stay empty.
-Original segment reprojection supplies later specs before later model work.
+The uncommitted ContextProgram consumer adds optional explicit tool_scope and
+read-only ContextInput::tools. Builder/fresh configuration, selected staging,
+retained replacement and callback entry validate original owner/registrations.
+with_context_program is now fallible before binding CAS; both original host paths
+propagate its Result. Invalid current getters also refuse replacement until
+restored. Scope probes are panic-caught; preparation never evaluates project.
 
-Dispatch checks actual event kind before callback entry. Tool callbacks neither
-probe the visibility getter nor receive mutation. Generic/auxiliary/Step/
-observation dispatch stays absent; original scope and callback custody remain.
+The original project wrapper lends prospective inspection before Prompt masks,
+clears incoming ports for generic dispatch and rejects invocation-mode misuse.
+Original ContextFlow capture/admission, selected/discarded/prefix evidence,
+current source authority and later-segment retention remain unchanged.
 
-The actual companion policy distinguishes a callable but Prompt-hidden companion
-from declared permission. Explicit branch markers prove both proposed work Tools
-are denied by that policy, with no intents/effects. Fresh preparation restores
-the companion. Serial and real two-read-wave results redact model content while
-original receipts stay factual. Oversized projection and awaited revocation stop
-publication before any later model invocation. Original budgets, settlement,
-whole-batch fences and current-authority checks remain in place.
+Both native Context revisions use one 15-byte policy. Probe disclosure produces
+compact actual context/[15] evidence; empty disclosure on restored R1 produces
+full actual context/NULL prefix evidence. Independent stale empty Context scope
+refuses with fresh Toolset/Hook/visibility/Route captures. Core tests also cover
+selected A/B guidance, unscoped defaults, panic/foreign refusal and live revocation.
 
-Nineteen distinct tests pass: scope/dispatcher 8, instruction 6, three original
-core scenarios, native activation/restart and the original shared/attached/MCP
-driver. Both strict core and all three strict host cuts, default/minimal CLI,
-kernel and dependency checks pass. Minimal retains its two known warnings.
-Six Rust files pass formatting. Independent review's panic-as-denial proof gap
-was corrected and the strengthened exact scenario rerun; no production failure
-or remaining review blocker was found. Exact commands/jobs are in plan TODO.
+Twelve distinct tests pass: Context 6, native staging 2, Store 2,
+activation 1 and original driver 1.
+Strict core/host cuts, default/minimal CLI, kernel alloc and dependency exclusions
+pass; counts 94/249/1 and the two known minimal warnings remain. Five Rust files
+pass formatting. A fixture request-ID collision was corrected without weakening
+ContextFlow; the final native scenario recompiled and passed. All job output was
+consumed/ACKed. Exact commands and limitations are in plan TODO.
 
-Thirteen tracked owned paths remain unstaged: six Rust and seven docs; owned
-index empty. No new files, dependencies, manifest/lockfile, Store/schema, wire or
-Process ABI changes. Product 0.15.0 and Store71/conditional archive5/replica6/
-JSONL2/portableAW2 remain. Full handoff §12 and Appendix A retain historical bytes.
+Twelve owned tracked paths remain unstaged: five Rust and seven docs; owned index
+empty. No new files/dependencies/manifest/lock/Store/wire/Process ABI changes.
+Product 0.15.0 and Store71/conditional archive5/replica6/JSONL2/portableAW2 remain.
+Full handoff §12 and Appendix A retain historical bytes.
 
 ## 3. Continue implementation in a coherent slice
 
 First inspect the latest scoped diff, tests and owned jobs. Preserve the validated
-Tool callback inspection slice and signed Prompt visibility/typed instructions/native inspection/Tool evidence. Commit only on request,
+ContextProgram consumer and signed Tool callback/Prompt visibility/typed instruction/native inspection work. Commit only on request,
 with exact owned paths and configured signing. Do not repeat the historical
 accessor/empty-suffix rollback investigation or resolved JSONL fixes.
 
-**Next bounded executable boundary:** scoped read-only Tool inspection for an
-existing native ContextProgram, with a capability-aware context recipe as the
-real consumer.
+**Next bounded step:** settle a native Tool operation capability against an
+existing owner-backed peer operation before exposing a generic call API.
 
-ContextInput already borrows the original prompt, identity and authorized
-pending ContextBlocks. Add a default-absent ContextProgram::tool_scope and a
-read-only tools accessor on that existing input. Reuse original
-NativeToolInspectionHost in Prompt mode with the retained Toolset and no mask;
-Context evaluation precedes Prompt Hooks, so visible is prospective, never a
-claim about final provider declarations. No mutation or invocation port belongs
-in this slice.
+Start with JobRuntime::payload_read_authorized/live_auxiliary_tool in
+crates/aw-tools-adapter/src/job_runtime.rs and ToolContext::authorize_peer_tool
+in core tool.rs. These already use the current exact ToolBindingAuthority binding
+and live Actor Envelope. Audit the real jobs_get optional-tail/jobs_read consumer
+and choose the narrow read capability, if its existing lifetime/authority contract
+can be retained. Then consider ACK/Finish only through existing
+with_control_commit, with_revalidated_binding and with_peer_tool_commit, original
+control replay/fingerprints and factual uncertainty handling.
 
-Validate exact owner/registrations at fixed builder/fresh-execution configuration,
-selected FrozenHarnessInstallation::with_context_program preparation before CAS,
-retained Context in unchanged replacement, and each callback. Scope-getter panic
-handling must be explicit; the existing context_program::project catch protects
-authored project construction/polling,
-not an earlier getter. Preserve original timeout/cancellation and current
-authority checks. Propagate selected preparation failure through original host
-initial/restoration and activation paths rather than publishing invalid custody.
+Resolve invocation identity, Session/branch and execution-owner binding, scope
+generation, cancellation/deadline and causal/resource limits against original
+current_host/current_host_for_admission, runner and JobManager custody. Metadata
+scope and a peer grant check alone do not authorize an arbitrary Tool execution.
+Original source-authority Graph admission provides another existing specialized
+pattern; it is not a generic nested-call permit.
 
-Extend an existing native Context scenario: choose/order/prefix already captured
-Tool-specific documentation according to current scoped callable/selected Tools.
-Assert actual model context and original selected/discarded/prefix evidence;
-cover default absence, foreign/stale scope refusal, revocation across await and
-fresh original-owner captures after restart. Retain original ContextFlow capture,
-admission and source authority; later authority segments reuse admitted Context
-without rerunning the recipe. No new source lookup, registry, cache or ledger.
-
-Native Tool invocation remains a separate open gate. Prompt preparation precedes
-journal admission and TurnMachine creation; ToolCall is inside original
-whole-batch validation, and ToolResult follows factual settlement. Adding a
-borrowed field to owned Clone ToolContext would require a separate audit of
-detached operation custody. An eventual call consumer must reuse original prepare_tool →
-acknowledged ToolStarted → intent_recorded → current authority → start_effect →
-factual settlement, with original causal limits, cancellation and execution
-ownership. Do not add a direct Tool::execute path or a second ledger.
+No safe generic ctx.tools.call admission seam has been established. Prompt
+precedes journal admission/TurnMachine; ToolCall is whole-batch preflight and
+ToolResult follows settlement. ToolContext is owned/Clone and retained by existing
+Process/Graph work; AuxiliaryExecutor has no original ToolRegistry/ToolPolicy
+borrow. Do not copy the borrowed inspection port into either, call Tool::execute
+directly, or create a second scope/execution ledger to bridge this gap. Any eventual
+call must retain original intent-before-effect, current authority, causal limits,
+cancellation and factual settlement. This is an explicit next design gate, not
+an implemented invocation capability.
 
 General visibility replacement, wider role ports, complete invocation scopes/
 causal budgets and Process ABI3 remain open. ABI2 cannot accept nested ctx calls.

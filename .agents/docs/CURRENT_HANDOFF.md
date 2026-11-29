@@ -6,7 +6,110 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current scoped native Tool callback inspection checkpoint — 2026-11-30
+## Current scoped ContextProgram Tool inspection checkpoint — 2026-11-30
+
+Signed entry HEAD: `9477781d702d843212f96758ccfbcc6ca8508109`
+(`feat(harness): inspect tools in native tool callbacks`), exact parent
+`cf510a25f01dc11dc2587a932a051582eb5b7e4e`, author time **04:12:27 +08:00**.
+All 13 owned hashes matched the prior 19-test checkpoint; exact tree, SSH
+signature and expected-parent publication verified. Unrelated staging stayed
+opaque. Prior Tool callback qualification is signed, not recounted below.
+
+The **uncommitted ContextProgram consumer** adds default-absent tool_scope and a
+read-only tools accessor on existing ContextInput. The original private input
+borrows NativeToolInspection; no mutation or invocation capability is supplied.
+The original project wrapper clears inspection when no native host is supplied
+and uses the same panic-caught getter for preflight and callback entry.
+
+Original builder/fresh execution validates fixed Context; selected
+with_context_program now returns Result<Self> before host binding CAS.
+Original initial/restoration and activation propagate refusal. Common preparation
+also validates the effective current Context before retaining its exact handle.
+A getter that changes to an invalid scope therefore refuses replacement too,
+until the host restores valid scope. Tests retain exact Arc/custody behavior;
+preparation never evaluates project.
+
+Original Context evaluation borrows registry/actor/policy/current gate and the
+selected Toolset in Prompt mode without a mask. visible is prospective because
+Context precedes Prompt Hooks. Later final declarations/evidence still recompute.
+Recipes select/order/prefix only originally captured authorized ContextBlocks;
+full-set capture comparison, selected/discarded/prefix evidence and current source
+checks remain original. Later segments reuse admitted Context without reevaluation.
+
+The real native consumer uses the same 15-byte policy for both revisions.
+R2's probe scope yields compact actual model context and [15] durable prefix
+evidence; restored R1's explicit empty scope yields full actual text and NULL
+prefix evidence. The registered probe stays ungranted. Restart independently
+rejects an old empty Context scope with all other captures fresh. Core recipes
+also qualify A/B selection, default absence, foreign/panicking scopes and
+availability revocation across an await.
+
+**12 distinct focused tests pass:** Context units 6, native Context/Route staging 2,
+original Store capture/disposal 2, native activation/restart 1 and original driver 1.
+Both strict core cuts, all three strict host cuts, default/minimal CLI and kernel
+alloc pass. Normal dependency counts/exclusions remain 94/249/1. Minimal retains
+only configured_agent_options/local_provider_account warnings. Rust/Cargo 1.95.0;
+all five Rust files and scoped whitespace pass.
+
+Independent source review found no remaining blocker. The refined host fixture
+initially reused a manual-summary request ID across two plans; original ContextFlow
+correctly refused it. The helper now derives distinct IDs from existing attachment
+requests; no validator changed. Final source explicitly recompiled and passed.
+All owned jobs' stdout/stderr were consumed/ACKed; exact commands are in plan TODO.
+
+**Git checkpoint:** main, **21 ahead / 0 behind** recorded origin/main at
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch or push.
+Twelve tracked owned paths remain unstaged: five Rust and seven existing docs;
+owned index empty. Rust: core src/{agent,context_program,harness}.rs, host
+src/service/harnesses.rs and tests/harness_admission.rs. No new files, dependencies,
+manifest/lockfile, Store schema, wire or Process ABI change. Product 0.15.0 and
+Store71/conditional archive5/replica6/JSONL2/portableAW2 remain. Full handoff §12 and
+Appendix A retain their historical bytes.
+
+**Next bounded step:** settle a native Tool operation capability against an
+existing owner-backed peer operation before exposing a generic call API.
+
+Start with JobRuntime::payload_read_authorized/live_auxiliary_tool in
+crates/aw-tools-adapter/src/job_runtime.rs and ToolContext::authorize_peer_tool
+in core tool.rs. These already use the current exact ToolBindingAuthority binding
+and live Actor Envelope. Audit the real jobs_get optional-tail/jobs_read consumer
+and choose the narrow read capability, if its existing lifetime/authority contract
+can be retained. Then consider ACK/Finish only through existing
+with_control_commit, with_revalidated_binding and with_peer_tool_commit, original
+control replay/fingerprints and factual uncertainty handling.
+
+Resolve invocation identity, Session/branch and execution-owner binding, scope
+generation, cancellation/deadline and causal/resource limits against original
+current_host/current_host_for_admission, runner and JobManager custody. Metadata
+scope and a peer grant check alone do not authorize an arbitrary Tool execution.
+Original source-authority Graph admission provides another existing specialized
+pattern; it is not a generic nested-call permit.
+
+No safe generic ctx.tools.call admission seam has been established. Prompt
+precedes journal admission/TurnMachine; ToolCall is whole-batch preflight and
+ToolResult follows settlement. ToolContext is owned/Clone and retained by existing
+Process/Graph work; AuxiliaryExecutor has no original ToolRegistry/ToolPolicy
+borrow. Do not copy the borrowed inspection port into either, call Tool::execute
+directly, or create a second scope/execution ledger to bridge this gap. Any eventual
+call must retain original intent-before-effect, current authority, causal limits,
+cancellation and factual settlement. This is an explicit next design gate, not
+an implemented invocation capability.
+
+General visibility replacement, wider role ports, complete invocation scopes/
+causal budgets and Process ABI3 remain open. ABI2 cannot accept nested ctx calls.
+No existing request-cache or mutable Extension State consumer was selected.
+
+Independent auxiliary selection, admitted old/new overlap, continuation/State
+retirement, State values/CAS/migration, broader Route/Context, pipeline/controller
+Strategy and full HP-1–3/V1–V7 remain open. Pinned Rust 1.98.1 and broader
+workspace/platform/performance qualification remain untested.
+
+No second commit/push, new worktree, UX/staging inspection or frozen physical
+Sandbox change.
+
+## Prior scoped native Tool callback inspection checkpoint — 2026-11-30
+
+This prior pre-commit snapshot is now signed in 9477781 as recorded above.
 
 Signed entry HEAD: `cf510a25f01dc11dc2587a932a051582eb5b7e4e`
 (`feat(harness): restrict native prompt tool visibility`), exact parent

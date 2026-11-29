@@ -158,17 +158,18 @@ pub struct FrozenHarnessInstallation<'a> {
 impl FrozenHarnessInstallation<'_> {
     /// Stage the trusted host's exact checked Context selection before binding CAS.
     /// It replaces the managed program while retaining the fixed host fallback.
-    /// This invokes no program and changes no Agent state until installation.
+    /// Scope is checked without evaluating project or changing Agent state.
     pub fn with_context_program(
         mut self,
         program: Arc<dyn ContextProgram>,
         custody: Arc<dyn Send + Sync>,
-    ) -> Self {
+    ) -> Result<Self> {
+        self.agent.validate_context_program(program.as_ref())?;
         self.harness.context = Some(HarnessContext {
             program,
             _custody: custody,
         });
-        self
+        Ok(self)
     }
 
     /// Stage exact original-loop scheduling; every lifecycle validates before CAS.
