@@ -1,8 +1,8 @@
 use super::*;
 use crate::harness_binding::HarnessConstraint;
 use aw_agent_core::{
-    InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, RoutingInput,
-    RoutingJournal, RoutingResult,
+    HarnessExecutionScope, InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture,
+    RoutingInput, RoutingJournal, RoutingResult,
 };
 use aw_routing::{
     strategy_sha256, target as strategy_target, validate_strategy, RoutingMode,
@@ -116,6 +116,14 @@ pub struct RoutingAttemptInfo {
     pub owner_store_generation: u64,
     pub started_at: i64,
     pub settled_at: Option<i64>,
+}
+
+/// Actual classifier admission, distinct from its source harness provenance.
+/// `harness: None` records explicit fixed-host Hook execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutingHarnessAdmission {
+    pub attempt_id: String,
+    pub harness: Option<HarnessBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1421,6 +1429,106 @@ impl SessionStore {
         attempt_row(&c, operation_id)
     }
 
+    /// Read private native admission evidence through its original owners.
+    /// No fact means historical/uncaptured admission, never inferred execution.
+    pub fn routing_harness_admission(
+        &self,
+        actor: &PrincipalId,
+        operation_id: &str,
+    ) -> Result<Option<RoutingHarnessAdmission>> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let user = user_for_principal(&tx, actor)?
+            .ok_or(Error::Denied("routing operation unavailable"))?;
+        let op = operation_row(&tx, operation_id)?;
+        if op.actor_user_id != user {
+            return Err(Error::Denied("routing operation unavailable"));
+        }
+        authorize(&tx, &op.session_id, actor, false)?;
+        let (store, payload) = {
+            let mut query = db(tx.prepare_cached(
+                "SELECT store_id,payload_json FROM commit_log
+                 WHERE entity_type='routing_operation' AND entity_id=?1
+                   AND kind='routing.classifier_started' LIMIT 2",
+            ))?;
+            let mut rows = db(query.query([operation_id]))?;
+            let Some(row) = db(rows.next())? else {
+                return Ok(None);
+            };
+            let store: String = db(row.get(0))?;
+            let payload: String = db(row.get(1))?;
+            if db(rows.next())?.is_some() {
+                return Err(Error::Storage("duplicate routing native admission fact"));
+            }
+            (store, payload)
+        };
+        if store != crate::store_scope::StoreId::load(&tx)?.as_str() {
+            return Err(Error::Conflict(
+                "routing admission belongs to another Store",
+            ));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct AdmissionFact {
+            schema: u32,
+            sync_scope: String,
+            operation_id: String,
+            attempt_id: String,
+            session_id: String,
+            branch_id: String,
+            agent_ref: Option<String>,
+            native_harness: Option<aw_agent_core::HarnessExecutionPin>,
+        }
+        let payload: serde_json::Value = decode(&payload)?;
+        if payload.get("native_harness").is_none() {
+            return Err(Error::Storage(
+                "routing admission lacks execution selection",
+            ));
+        }
+        let fact: AdmissionFact = serde_json::from_value(payload)
+            .map_err(|_| Error::Storage("invalid routing native admission fact"))?;
+        let attempt = attempt_row(&tx, operation_id)?
+            .ok_or(Error::Storage("routing admission has no original attempt"))?;
+        if fact.schema != 1
+            || fact.sync_scope != "local"
+            || fact.operation_id != op.id
+            || fact.attempt_id != attempt.id
+            || fact.session_id != op.session_id
+            || fact.branch_id != op.branch_id
+        {
+            return Err(Error::Storage(
+                "routing admission differs from original attempt",
+            ));
+        }
+        let harness = match fact.native_harness {
+            Some(pin) => {
+                let constraint = constraint_from_route_in(&tx, operation_id)?;
+                let binding = crate::harness_binding::validate_constraint_in(
+                    &tx,
+                    actor,
+                    &op.session_id,
+                    &op.branch_id,
+                    &constraint,
+                    Some(&pin),
+                )?
+                .ok_or(Error::Storage(
+                    "routing native admission has no exact binding",
+                ))?;
+                if fact.agent_ref.as_deref() != Some(binding.agent_ref.as_str()) {
+                    return Err(Error::Storage("routing admission Agent identity changed"));
+                }
+                Some(binding)
+            }
+            None if fact.agent_ref.is_none() => None,
+            None => return Err(Error::Storage("fixed routing admission has a native Agent")),
+        };
+        db(tx.commit())?;
+        Ok(Some(RoutingHarnessAdmission {
+            attempt_id: fact.attempt_id,
+            harness,
+        }))
+    }
+
     pub fn routing_classifier_journal(
         &self,
         actor: PrincipalId,
@@ -1538,6 +1646,7 @@ impl RoutingJournalHandle {
         input: &RoutingInput,
         identity: &InvocationIdentity,
         states: &[&str],
+        harness: Option<&HarnessExecutionScope>,
     ) -> Result<RoutingOperationInfo> {
         let user = ensure_user_for_principal(c, &self.actor)?;
         let op = operation_row(c, &self.operation_id)?;
@@ -1569,13 +1678,39 @@ impl RoutingJournalHandle {
             &op.candidate_ids_sha256,
         )?;
         let constraint = constraint_from_route_in(c, &op.id)?;
-        crate::harness_binding::authorize_constraint_in(
-            c,
-            &self.actor,
-            &op.session_id,
-            &op.branch_id,
-            &constraint,
-        )?;
+        if let Some(harness) = harness {
+            let binding = harness.binding();
+            if binding.session_id() != op.session_id
+                || binding.branch_id() != op.branch_id
+                || binding.canonical_ref()
+                    != crate::agent_owner::canonical_ref(
+                        c,
+                        crate::agent_owner::AgentKey::new(&op.session_id, &op.branch_id),
+                    )?
+            {
+                return Err(Error::Denied(
+                    "native routing harness belongs to a different Agent",
+                ));
+            }
+            crate::harness_binding::validate_constraint_in(
+                c,
+                &self.actor,
+                &op.session_id,
+                &op.branch_id,
+                &constraint,
+                Some(harness.pin()),
+            )?;
+        } else {
+            // Fixed host Hooks retain source provenance without claiming that
+            // the source Agent's selected native chain executes here.
+            crate::harness_binding::authorize_constraint_in(
+                c,
+                &self.actor,
+                &op.session_id,
+                &op.branch_id,
+                &constraint,
+            )?;
+        }
         let strategy = strategy_revision_row(c, &op.revision_id)?;
         let classifier = strategy
             .definition
@@ -1607,9 +1742,24 @@ impl RoutingJournal for RoutingJournalHandle {
         input: &'a RoutingInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, ()> {
+        self.authorize_with_harness(input, identity, None)
+    }
+
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a RoutingInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             let c = self.store.connection()?;
-            self.authorize_in(&c, input, identity, &["admitted", "classifier_started"])?;
+            self.authorize_in(
+                &c,
+                input,
+                identity,
+                &["admitted", "classifier_started"],
+                harness,
+            )?;
             Ok(())
         })
     }
@@ -1619,13 +1769,22 @@ impl RoutingJournal for RoutingJournalHandle {
         input: &'a RoutingInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, InvocationContext> {
+        self.begin_with_harness(input, identity, None)
+    }
+
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a RoutingInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, InvocationContext> {
         Box::pin(async move {
             let process = self.store.process_identity()?.ok_or(Error::Denied(
                 "paid routing classifier requires durable process ownership",
             ))?;
             let mut c = self.store.connection()?;
             let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let op = self.authorize_in(&tx, input, identity, &["admitted"])?;
+            let op = self.authorize_in(&tx, input, identity, &["admitted"], harness)?;
             let attempt = id("routeatt")?;
             let scope = format!("routing:{}", op.id);
             coordination::acquire_execution_lease_in(
@@ -1647,6 +1806,27 @@ impl RoutingJournal for RoutingJournalHandle {
             if changed != 1 {
                 return Err(Error::Conflict("routing classifier admission CAS lost"));
             }
+            // Source provenance predates managed auxiliary Hooks. Record actual
+            // native selection explicitly; an absent historical fact stays unknown.
+            let txid = durability::tx_id()?;
+            durability::commit_event(
+                &tx,
+                &txid,
+                "routing.classifier_started",
+                "routing_operation",
+                &op.id,
+                Some(&self.actor),
+                serde_json::json!({
+                    "schema": 1,
+                    "sync_scope": "local",
+                    "operation_id": op.id,
+                    "attempt_id": attempt,
+                    "session_id": op.session_id,
+                    "branch_id": op.branch_id,
+                    "agent_ref": harness.map(|scope| scope.binding().canonical_ref()),
+                    "native_harness": harness.map(HarnessExecutionScope::pin),
+                }),
+            )?;
             db(tx.commit())?;
             Ok(InvocationContext {
                 purpose: InvocationPurpose::Routing {
@@ -1735,7 +1915,7 @@ mod tests {
         TurnJournal, TurnStart,
     };
     use aw_routing::{RoutingStrategyDefinition, RoutingTargetRef};
-    use std::path::PathBuf;
+    use std::{path::PathBuf, sync::Arc};
 
     fn binding() -> SessionBinding {
         SessionBinding {
@@ -2256,20 +2436,135 @@ mod tests {
         assert_eq!(op.state, "selected");
         assert!(store.routing_attempt(&actor, &op.id).unwrap().is_none());
     }
+    struct NativeRoutingHook {
+        name: &'static str,
+        order: Arc<std::sync::Mutex<Vec<(&'static str, aw_agent_core::DecisionPhase)>>>,
+        revoke: Option<(SessionStore, PrincipalId, Arc<std::sync::atomic::AtomicU8>)>,
+    }
+
+    impl aw_agent_core::Extension for NativeRoutingHook {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn wants_stage(&self, stage: aw_agent_core::HookStage) -> bool {
+            stage == aw_agent_core::HookStage::Step
+        }
+
+        fn on_hook<'a>(
+            &'a self,
+            _: aw_agent_core::HookContext<'a>,
+            event: aw_agent_core::HookEvent,
+        ) -> aw_agent_core::HookFuture<'a> {
+            Box::pin(async move {
+                if let aw_agent_core::HookEvent::Step {
+                    kind: aw_agent_core::DecisionKind::Routing,
+                    phase,
+                    ..
+                } = &event
+                {
+                    self.order.lock().unwrap().push((self.name, *phase));
+                    if let Some((store, actor, revoke)) = &self.revoke {
+                        let expected = match phase {
+                            aw_agent_core::DecisionPhase::Before => 1,
+                            aw_agent_core::DecisionPhase::After => 2,
+                        };
+                        if revoke.load(std::sync::atomic::Ordering::SeqCst) == expected {
+                            tokio::task::yield_now().await;
+                            let c = store.connection()?;
+                            let user = crate::user_for_principal(&c, actor)?.unwrap();
+                            db(c.execute(
+                                "UPDATE domain_memberships SET status='revoked' WHERE user_id=?1",
+                                [&user],
+                            ))?;
+                        }
+                    }
+                }
+                Ok(aw_agent_core::HookFlow::Next(Some(event)))
+            })
+        }
+    }
+
+    struct NativeRoutingProvider {
+        invocations: Arc<std::sync::Mutex<Vec<InvocationContext>>>,
+    }
+
+    impl aw_agent_core::Provider for NativeRoutingProvider {
+        fn stream<'a>(
+            &'a self,
+            _: &'a [aw_agent_core::Message],
+            _: &'a str,
+            _: &'a mut aw_agent_core::DeltaSink<'_>,
+        ) -> aw_agent_core::CompletionFuture<'a> {
+            Box::pin(async {
+                Err(Error::Protocol(
+                    "routing fixture requires original invocation",
+                ))
+            })
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            invocation: &'a InvocationContext,
+            _: &'a [aw_agent_core::Message],
+            model: &'a str,
+            tools: &'a [aw_agent_core::ToolSpec],
+            sink: &'a mut aw_agent_core::DeltaSink<'_>,
+        ) -> aw_agent_core::ModelFuture<'a> {
+            Box::pin(async move {
+                assert!(tools.is_empty());
+                assert_eq!(model, "judge-model");
+                self.invocations.lock().unwrap().push(invocation.clone());
+                sink(r#"{"candidate_id":"fast"}"#)?;
+                Ok(aw_agent_core::ModelReply {
+                    meta: aw_agent_core::CompletionMeta {
+                        finish_reason: "stop".into(),
+                        usage: aw_agent_core::Usage {
+                            input_tokens: Some(7),
+                            output_tokens: Some(5),
+                        },
+                    },
+                    tool_calls: vec![],
+                    provider_context: None,
+                })
+            })
+        }
+    }
+
     #[tokio::test]
     async fn harness_routing_constraints_retain_source_and_working_identity() {
         use crate::harness_binding::{
             constraint_from_run_in,
             tests::{completed, create, definition, turn_start, PrivateTemp},
         };
-        use aw_agent_core::{HarnessExecutionPin, Outcome};
+        use aw_agent_core::{
+            AccountDescriptor, Agent, AgentOptions, DecisionPhase, HarnessExecutionPin, Outcome,
+            RoutingExecutor,
+        };
+        use std::sync::atomic::{AtomicU8, Ordering};
 
         let temp = PrivateTemp::new();
         let actor = PrincipalId::new("internal:fixture:routing-harness").unwrap();
         let store = SessionStore::open(&temp.0).unwrap();
         let (session, branch, reference) = create(&store, &actor, &temp.0);
+        let mut native_definition = definition();
+        let selected_hook = aw_control::ComponentRef {
+            role: aw_control::ComponentRole::Hook,
+            owner: "fixture.routing".into(),
+            id: "selected".into(),
+            revision: "r1".into(),
+            contract_version: 1,
+        };
+        native_definition.definition_schema = 2;
+        native_definition.hooks = Some(vec![selected_hook.clone()]);
+        native_definition
+            .components
+            .push(aw_control::ComponentBinding {
+                component: selected_hook,
+                dependencies: vec![],
+            });
         let first = store
-            .host_harness_prepare(&actor, &reference, "first", definition())
+            .host_harness_prepare(&actor, &reference, "first", native_definition.clone())
             .unwrap();
         let pin = HarnessExecutionPin {
             revision: first.revision.as_str().into(),
@@ -2347,8 +2642,15 @@ mod tests {
                 HarnessConstraint::Legacy
             );
         }
-        let mut future_definition = definition();
+        let mut future_definition = native_definition.clone();
         future_definition.name = "future".into();
+        future_definition.hooks.as_mut().unwrap()[0].revision = "r2".into();
+        future_definition
+            .components
+            .last_mut()
+            .unwrap()
+            .component
+            .revision = "r2".into();
         let future = store
             .host_harness_prepare(&actor, &reference, "future", future_definition)
             .unwrap();
@@ -2358,6 +2660,51 @@ mod tests {
             binding_revision: 2,
         };
         let (view, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let invocations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(NativeRoutingProvider {
+            invocations: invocations.clone(),
+        });
+        let mut native_agent = Agent::builder(provider, AgentOptions::new("router", "judge-model"))
+            .account(
+                AccountDescriptor::personal(
+                    "router",
+                    actor.clone(),
+                    "local",
+                    ["judge-model".into()],
+                ),
+                actor.clone(),
+                "local",
+            )
+            .extension(NativeRoutingHook {
+                name: "host",
+                order: order.clone(),
+                revoke: None,
+            })
+            .build()
+            .unwrap();
+        native_agent
+            .load_history(view.history.clone(), Some(Arc::new(handle.clone())))
+            .unwrap();
+        native_agent
+            .bind_execution_owner(store.agent_execution_binding(&actor, &reference).unwrap())
+            .unwrap();
+        native_agent
+            .prepare_frozen_harness_with_hooks(
+                pin.clone(),
+                String::new(),
+                native_definition.limits.try_into().unwrap(),
+                vec![Arc::new(NativeRoutingHook {
+                    name: "r1",
+                    order: order.clone(),
+                    revoke: None,
+                })],
+                Arc::new(()),
+            )
+            .unwrap()
+            .install();
+        let original_executor = native_agent.routing_executor().unwrap();
+        let selected = native_agent.frozen_provider_selection().unwrap().unwrap();
         let prompt = "template[original working prompt]";
         let classifier_input = input(&classifier, prompt);
         let route = handle.routing_admit_classifier(&classifier_input).unwrap();
@@ -2369,6 +2716,11 @@ mod tests {
         let (unbound_session, unbound_branch, _) = create(&store, &actor, &temp.0);
         let (_, unbound) = store
             .activate(&actor, &unbound_session.id, &unbound_branch.id)
+            .unwrap();
+        let raw_input = input(&classifier, "explicit fixed executor");
+        let raw_route = unbound.routing_admit_classifier(&raw_input).unwrap();
+        let raw_journal = store
+            .routing_classifier_journal(actor.clone(), &raw_route.id)
             .unwrap();
         let unbound_input = input(&fixed, "explicit unbound");
         let unbound_route = unbound
@@ -2405,6 +2757,20 @@ mod tests {
                 )
                 .unwrap()
         };
+        assert!(matches!(
+            store.host_harness_activate_prepare(
+                &actor,
+                &reference,
+                "routing-must-settle-first",
+                &aw_control::ActivateHarnessRequest {
+                    agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+                    revision: future.revision.clone(),
+                    expected_binding: aw_control::DecimalU64::new(1),
+                    boundary: aw_control::HarnessActivationBoundary::NextTurn,
+                },
+            ),
+            Err(Error::Conflict(_))
+        ));
         {
             let c = store.connection().unwrap();
             // Fixture-only future-default mutation; no activation API is introduced.
@@ -2431,6 +2797,39 @@ mod tests {
                 )
                 .is_err());
         }
+        let revoke = Arc::new(AtomicU8::new(0));
+        native_agent
+            .prepare_frozen_harness_replacement_with_hooks(
+                &pin,
+                future_pin.clone(),
+                String::new(),
+                native_definition.limits.try_into().unwrap(),
+                vec![Arc::new(NativeRoutingHook {
+                    name: "r2",
+                    order: order.clone(),
+                    revoke: Some((store.clone(), actor.clone(), revoke.clone())),
+                })],
+                Arc::new(()),
+            )
+            .unwrap()
+            .install();
+        let current_executor = native_agent.routing_executor().unwrap();
+        assert!(current_executor
+            .execute(
+                &selected,
+                &classifier_input,
+                &journal,
+                std::future::pending(),
+            )
+            .await
+            .is_err());
+        assert!(
+            order.lock().unwrap().is_empty(),
+            "mismatched native scope rejects before any Hook"
+        );
+        assert!(invocations.lock().unwrap().is_empty());
+        assert!(store.routing_attempt(&actor, &route.id).unwrap().is_none());
+
         #[cfg(feature = "pipelines")]
         {
             let attempt = match store.pipeline_next(&actor, &pipeline.id).unwrap() {
@@ -2512,24 +2911,182 @@ mod tests {
                 [&user],
             )
             .unwrap();
-        let invocation = journal
-            .begin(&classifier_input, &classifier_identity)
+        let classified = original_executor
+            .execute(
+                &selected,
+                &classifier_input,
+                &journal,
+                std::future::pending(),
+            )
             .await
             .unwrap();
-        assert!(
-            matches!(invocation.purpose, InvocationPurpose::Routing { ref operation_id, .. } if operation_id == &route.id)
+        assert_eq!(classified.outcome, Outcome::Completed);
+        assert_eq!(classified.proposal.as_ref().unwrap().candidate_id, "fast");
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![
+                ("host", DecisionPhase::Before),
+                ("r1", DecisionPhase::Before),
+                ("host", DecisionPhase::After),
+                ("r1", DecisionPhase::After),
+            ]
         );
-        journal
-            .finish(&RoutingResult {
-                outcome: Outcome::Completed,
-                proposal: Some(aw_routing::RoutingProposal {
-                    candidate_id: "fast".into(),
-                }),
-                meta: None,
-                error: None,
-            })
+        assert_eq!(invocations.lock().unwrap()[0].identity, classifier_identity);
+        assert!(matches!(
+            &invocations.lock().unwrap()[0].purpose,
+            InvocationPurpose::Routing { operation_id, .. } if operation_id == &route.id
+        ));
+        let attempt = store.routing_attempt(&actor, &route.id).unwrap().unwrap();
+        let admitted = store
+            .routing_harness_admission(&actor, &route.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.attempt_id, attempt.id);
+        let admitted_binding = admitted.harness.as_ref().unwrap();
+        assert_eq!(admitted_binding.agent_ref, reference);
+        assert_eq!(admitted_binding.revision, pin.revision);
+        assert_eq!(admitted_binding.digest, pin.digest);
+        assert_eq!(admitted_binding.binding_revision, pin.binding_revision);
+        assert!(store
+            .routing_harness_admission(&actor, &historical.id)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .commit_events_after(&actor, 0, 512)
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "routing.classifier_started"));
+
+        assert!(
+            original_executor
+                .execute(&selected, &raw_input, &raw_journal, std::future::pending(),)
+                .await
+                .is_err(),
+            "scoped execution cannot borrow another original Agent's operation"
+        );
+        assert_eq!(order.lock().unwrap().len(), 4);
+        assert_eq!(invocations.lock().unwrap().len(), 1);
+        assert!(store
+            .routing_attempt(&actor, &raw_route.id)
+            .unwrap()
+            .is_none());
+
+        // A deliberately independent fixed executor remains compatible. The
+        // original event records honest absence of native execution proof.
+        let raw = RoutingExecutor::new(Vec::new(), Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            raw.execute(&selected, &raw_input, &raw_journal, std::future::pending(),)
+                .await
+                .unwrap()
+                .outcome,
+            Outcome::Completed
+        );
+        let raw_fact = store
+            .routing_harness_admission(&actor, &raw_route.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            raw_fact.attempt_id,
+            store
+                .routing_attempt(&actor, &raw_route.id)
+                .unwrap()
+                .unwrap()
+                .id
+        );
+        assert!(raw_fact.harness.is_none());
+        assert!(store
+            .commit_events_after(&actor, 0, 512)
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "routing.classifier_started"));
+
+        let denied_input = input(&classifier, "native current authority");
+        let denied_route = handle.routing_admit_classifier(&denied_input).unwrap();
+        let denied_journal = store
+            .routing_classifier_journal(actor.clone(), &denied_route.id)
+            .unwrap();
+        revoke.store(1, Ordering::SeqCst);
+        assert!(current_executor
+            .execute(
+                &selected,
+                &denied_input,
+                &denied_journal,
+                std::future::pending(),
+            )
+            .await
+            .is_err());
+        assert_eq!(invocations.lock().unwrap().len(), 2);
+        assert!(store
+            .routing_attempt(&actor, &denied_route.id)
+            .unwrap()
+            .is_none());
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE domain_memberships SET status='active' WHERE user_id=?1",
+                [&user],
+            )
+            .unwrap();
+        revoke.store(2, Ordering::SeqCst);
+        let withheld = current_executor
+            .execute(
+                &selected,
+                &denied_input,
+                &denied_journal,
+                std::future::pending(),
+            )
             .await
             .unwrap();
+        assert_eq!(withheld.outcome, Outcome::Failed);
+        assert!(withheld.proposal.is_none());
+        assert_eq!(withheld.meta.as_ref().unwrap().usage.input_tokens, Some(7));
+        assert_eq!(withheld.meta.as_ref().unwrap().usage.output_tokens, Some(5));
+        assert!(
+            store
+                .routing_harness_admission(&actor, &denied_route.id)
+                .is_err(),
+            "current source authority gates private admission disclosure"
+        );
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE domain_memberships SET status='active' WHERE user_id=?1",
+                [&user],
+            )
+            .unwrap();
+        revoke.store(0, Ordering::SeqCst);
+        let paid = store
+            .routing_attempt(&actor, &denied_route.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(paid.state, "failed");
+        assert_eq!(paid.metadata, withheld.meta);
+        assert!(paid.selected_target_id.is_none());
+        let paid_admission = store
+            .routing_harness_admission(&actor, &denied_route.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(paid_admission.attempt_id, paid.id);
+        assert_eq!(
+            paid_admission.harness.unwrap().revision,
+            future_pin.revision
+        );
+        assert!(current_executor
+            .execute(
+                &selected,
+                &denied_input,
+                &denied_journal,
+                std::future::pending(),
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            invocations.lock().unwrap().len(),
+            3,
+            "failed release does not dispatch again"
+        );
 
         let guard = handle
             .bind_routing_operation_scoped(route.id.clone())
@@ -2643,7 +3200,20 @@ mod tests {
         unbound.begin(unbound_start.clone()).await.unwrap();
         unbound.finish(completed(&unbound_start)).await.unwrap();
         drop(guard);
-        drop((journal, handle, unbound, retry));
+        let reader = &other_actor.actor;
+        store
+            .grant(&actor, &session.id, reader, Some(false))
+            .unwrap();
+        assert!(store.tree(reader, &session.id).is_ok());
+        assert!(store.routing_harness_admission(reader, &route.id).is_err());
+        assert!(store
+            .commit_events_after(reader, 0, 512)
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "routing.classifier_started"));
+        store.grant(&actor, &session.id, reader, None).unwrap();
+        drop((journal, raw_journal, denied_journal, handle, unbound, retry));
+        drop((native_agent, original_executor, current_executor));
         drop(store);
         let reopened = SessionStore::open(&temp.0).unwrap();
         let c = reopened.connection().unwrap();
@@ -2664,6 +3234,18 @@ mod tests {
         assert_eq!(
             attempt_row(&c, &route.id).unwrap().unwrap().state,
             "completed"
+        );
+        drop(c);
+        assert_eq!(
+            reopened
+                .routing_harness_admission(&actor, &route.id)
+                .unwrap(),
+            Some(admitted)
+        );
+        assert_eq!(
+            invocations.lock().unwrap().len(),
+            3,
+            "inspection/restart never replays paid work"
         );
     }
 }

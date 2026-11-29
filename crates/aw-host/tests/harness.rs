@@ -35,6 +35,7 @@ fn definition() -> HarnessDefinition {
     let view = component(ComponentRole::View, "project-summary", "projection-v1");
     HarnessDefinition {
         definition_schema: 1,
+        hooks: None,
         name: "project-helper".into(),
         instructions: vec![
             "Preserve accepted decisions.".into(),
@@ -300,7 +301,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let root = ExtensionRegistry::new();
     let view_calls = Arc::new(AtomicUsize::new(0));
     let handler_calls = Arc::new(AtomicUsize::new(0));
-    let (event, handler, snapshot_view, hook) = root
+    let (event, handler, snapshot_view, hook, format_hook) = root
         .register("example.native", Some(0), |registration| {
             let event = registration.event_type::<String>("accepted", 1)?;
             let subject = aw_tools::event_subject::EventSubject::from_resource_ref(
@@ -329,7 +330,13 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                 1,
                 NativeHook("first implementation"),
             )?;
-            Ok((event, handler, view, hook))
+            let format_hook = registration.hook(
+                "format",
+                "format-v1",
+                1,
+                NativeHook("format implementation"),
+            )?;
+            Ok((event, handler, view, hook, format_hook))
         })
         .unwrap();
     let snapshot = root.snapshot().unwrap();
@@ -337,7 +344,10 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let handler_ref = component(ComponentRole::EventHandler, "indexer", "indexer-v1");
     let view_ref = component(ComponentRole::View, "project-summary", "projection-v1");
     let hook_ref = component(ComponentRole::Hook, "instructions", "instructions-v1");
+    let format_ref = component(ComponentRole::Hook, "format", "format-v1");
     let mut graph = definition();
+    graph.definition_schema = 2;
+    graph.hooks = Some(vec![format_ref.clone(), hook_ref.clone()]);
     graph.components.extend([
         ComponentBinding {
             component: event_ref.clone(),
@@ -351,18 +361,71 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             component: hook_ref.clone(),
             dependencies: vec![],
         },
+        ComponentBinding {
+            component: format_ref.clone(),
+            dependencies: vec![],
+        },
     ]);
     let resolve = |resolver: &mut SnapshotResolver<'_>| {
-        Ok(SnapshotComponents {
+        let components = SnapshotComponents {
             event: resolver.event_type(&event_ref, &event)?,
             indexer: resolver.event_handler(&handler_ref, &handler)?,
             view: resolver.view(&view_ref, &snapshot_view)?,
             hook: resolver.hook(&hook_ref, &hook)?,
-        })
+        };
+        assert!(Arc::ptr_eq(
+            &components.hook,
+            &resolver.hook(&hook_ref, &hook)?
+        ));
+        // Resolution order is deliberately different from the declared order.
+        drop(resolver.hook(&format_ref, &format_hook)?);
+        Ok(components)
     };
     let installed =
         FrozenComponents::from_snapshot(graph.components.clone(), snapshot.clone(), resolve)
             .unwrap();
+
+    // Portable metadata cannot attest executable managed hooks, even when the
+    // complete dependency graph matches. Missing references stay canonical.
+    let metadata_only = FrozenComponents::new(graph.components.clone(), ()).unwrap();
+    let unavailable = metadata_only.prepare(graph.clone()).unwrap();
+    assert_eq!(
+        unavailable.summary.readiness(),
+        HarnessReadiness::Unavailable
+    );
+    assert_eq!(
+        unavailable.summary.missing(),
+        &[format_ref.clone(), hook_ref.clone()]
+    );
+    assert!(unavailable.prepared.is_none());
+    let mut empty_segment = definition();
+    empty_segment.definition_schema = 2;
+    empty_segment.hooks = Some(vec![]);
+    assert!(FrozenComponents::new(empty_segment.components.clone(), ())
+        .unwrap()
+        .prepare(empty_segment)
+        .unwrap()
+        .prepared
+        .is_some());
+
+    // An explicit Hook sequence is semantic order, unlike component/dependency
+    // sets. Reordering it preserves the bundle while changing candidate identity.
+    {
+        let first = installed.prepare(graph.clone()).unwrap().prepared.unwrap();
+        assert_eq!(
+            first.definition().hooks.as_deref(),
+            Some([format_ref.clone(), hook_ref.clone()].as_slice())
+        );
+        let mut reversed = graph.clone();
+        reversed.hooks.as_mut().unwrap().reverse();
+        let reversed = installed.prepare(reversed).unwrap().prepared.unwrap();
+        assert_eq!(
+            reversed.definition().hooks.as_deref(),
+            Some([hook_ref.clone(), format_ref.clone()].as_slice())
+        );
+        assert_ne!(first.digest(), reversed.digest());
+        assert!(std::ptr::eq(first.components(), reversed.components()));
+    }
 
     // A successful callback must cover every declared registry-backed role.
     assert!(FrozenComponents::from_snapshot(
@@ -481,10 +544,16 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             .find(|binding| binding.component == hook_ref)
             .unwrap()
             .component = next_hook_ref.clone();
+        for reference in next_graph.hooks.as_mut().unwrap() {
+            if reference == &hook_ref {
+                *reference = next_hook_ref.clone();
+            }
+        }
         let next_installed = FrozenComponents::from_snapshot(
             next_graph.components.clone(),
             root.snapshot().unwrap(),
             |resolver| {
+                drop(resolver.hook(&format_ref, &format_hook)?);
                 Ok(SnapshotComponents {
                     event: resolver.event_type(&event_ref, &event)?,
                     indexer: resolver.event_handler(&handler_ref, &handler)?,

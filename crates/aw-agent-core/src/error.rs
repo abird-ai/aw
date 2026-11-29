@@ -29,6 +29,8 @@ pub enum Error {
     StorageDetail(String),
     #[error("session conflict: {0}")]
     Conflict(&'static str),
+    #[error("required resource unavailable: {0}")]
+    Unavailable(&'static str),
     #[error("request deadline exceeded; no automatic retry was made")]
     Timeout,
 }

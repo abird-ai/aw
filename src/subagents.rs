@@ -355,6 +355,15 @@ impl RoutingJournal for BudgetRoutingJournal {
         input: &'a RoutingInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, ()> {
+        self.authorize_with_harness(input, identity, None)
+    }
+
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a RoutingInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a aw_agent_core::HarnessExecutionScope>,
+    ) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             self.store.authorize_delegation_routing(
                 &self.actor,
@@ -362,7 +371,9 @@ impl RoutingJournal for BudgetRoutingJournal {
                 &self.allocation_id,
                 &self.operation_id,
             )?;
-            self.inner.authorize(input, identity).await
+            self.inner
+                .authorize_with_harness(input, identity, harness)
+                .await
         })
     }
 
@@ -370,6 +381,15 @@ impl RoutingJournal for BudgetRoutingJournal {
         &'a self,
         input: &'a RoutingInput,
         identity: &'a InvocationIdentity,
+    ) -> JournalFuture<'a, InvocationContext> {
+        self.begin_with_harness(input, identity, None)
+    }
+
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a RoutingInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a aw_agent_core::HarnessExecutionScope>,
     ) -> JournalFuture<'a, InvocationContext> {
         Box::pin(async move {
             if identity != &self.classifier_identity {
@@ -384,7 +404,11 @@ impl RoutingJournal for BudgetRoutingJournal {
                 &self.operation_id,
                 identity,
             )?;
-            match self.inner.begin(input, identity).await {
+            match self
+                .inner
+                .begin_with_harness(input, identity, harness)
+                .await
+            {
                 Ok(context) => Ok(context),
                 Err(error) => {
                     let detail = format!(

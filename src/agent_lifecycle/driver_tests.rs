@@ -1,7 +1,8 @@
 use super::*;
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
-    AccountDescriptor, CompletionMeta, Message, Usage,
+    AccountDescriptor, CompletionMeta, Extension, ExtensionRegistry, HookContext, HookEvent,
+    HookFlow, HookFuture, HookStage, Message, Role, Usage,
 };
 use rmcp::{
     model::{
@@ -10,6 +11,75 @@ use rmcp::{
     ClientLifecycleMode, ClientServiceExt,
 };
 use std::{sync::atomic::AtomicUsize, time::Duration};
+
+struct NativePromptHook {
+    name: &'static str,
+    prefix: &'static str,
+    order: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Extension for NativePromptHook {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn wants_stage(&self, stage: HookStage) -> bool {
+        stage == HookStage::Prompt
+    }
+
+    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+        Box::pin(async move {
+            match event {
+                HookEvent::Prompt {
+                    input,
+                    mut messages,
+                } => {
+                    self.order.lock().unwrap().push(self.name);
+                    if !self.prefix.is_empty() {
+                        messages.insert(0, Message::text(999, Role::System, self.prefix));
+                    }
+                    Ok(HookFlow::Next(Some(HookEvent::Prompt { input, messages })))
+                }
+                other => Ok(HookFlow::Next(Some(other))),
+            }
+        })
+    }
+}
+
+#[cfg(all(unix, feature = "client"))]
+struct AttachedDriver(Arc<aw_host::Control<agent_jobs::Router>>);
+
+#[cfg(all(unix, feature = "client"))]
+impl crate::headless::Driver for AttachedDriver {
+    fn prompt(
+        &mut self,
+        _: String,
+        _: CancellationToken,
+        _: &mut (dyn FnMut(&aw_agent_core::AgentEvent) -> Result<()> + Send),
+    ) -> Result<aw_agent_core::Turn> {
+        Err(Error::Denied("fixture exposes original typed control only"))
+    }
+
+    fn state(&self) -> crate::headless::State {
+        crate::headless::State {
+            profile: "fixture".into(),
+            model: None,
+            session: None,
+            next_turn: 1,
+            turn_count: 0,
+            needs_reconciliation: false,
+            tool_names: vec![],
+        }
+    }
+
+    fn turns(&self) -> &[aw_agent_core::Turn] {
+        &[]
+    }
+
+    fn control_port(&self) -> Option<Arc<dyn crate::headless::ControlPort>> {
+        Some(self.0.clone())
+    }
+}
 
 struct GatedProvider {
     calls: Arc<AtomicUsize>,
@@ -165,6 +235,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let prompts = Arc::new(Mutex::new(Vec::new()));
+    let hook_order = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(GatedProvider {
         calls: calls.clone(),
         entered: entered.clone(),
@@ -172,6 +243,11 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         prompts: prompts.clone(),
     });
     let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
+        .extension(NativePromptHook {
+            name: "host",
+            prefix: "",
+            order: hook_order.clone(),
+        })
         .account(
             AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
             actor.clone(),
@@ -213,7 +289,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         contract_version: 1,
     });
     let mut definition = HarnessDefinition {
-        definition_schema: 1,
+        definition_schema: 2,
+        hooks: Some(vec![]),
         name: "native root driver".into(),
         instructions: vec!["Original driver instructions.".into()],
         context: components[0].clone(),
@@ -236,40 +313,173 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             })
             .collect(),
     };
+    let hook_ref = ComponentRef {
+        role: ComponentRole::Hook,
+        owner: "fixture.driver".into(),
+        id: "context-prefix".into(),
+        revision: "hook-v1".into(),
+        contract_version: 1,
+    };
+    definition.hooks = Some(vec![hook_ref.clone()]);
+    definition.components.push(ComponentBinding {
+        component: hook_ref.clone(),
+        dependencies: vec![],
+    });
+    let registry = ExtensionRegistry::new();
+    let hook_key = registry
+        .register("fixture.driver", None, |registration| {
+            registration.hook(
+                "context-prefix",
+                "hook-v1",
+                1,
+                NativePromptHook {
+                    name: "selected-v1",
+                    prefix: "Resolved native hook v1.",
+                    order: hook_order.clone(),
+                },
+            )
+        })
+        .unwrap();
+    let installed = aw_host::FrozenComponents::from_snapshot(
+        definition.components.clone(),
+        registry.snapshot().unwrap(),
+        |resolver| Ok((provider.clone(), resolver.hook(&hook_ref, &hook_key)?)),
+    )
+    .unwrap();
+    let prepared = installed
+        .prepare(definition.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
     let original_harness = service
         .harnesses()
         .prepare(&context, "driver-native-original", definition.clone())
         .unwrap();
-    // Trusted host adoption retains the concrete provider already installed in
-    // this Agent. No transport request can create this native installation.
-    let installation = agent
-        .prepare_frozen_harness(
-            aw_agent_core::HarnessExecutionPin {
-                revision: original_harness.revision.as_str().to_owned(),
-                digest: original_harness.digest.clone(),
-                binding_revision: 1,
-            },
-            definition.instructions.join("\n\n"),
-            definition.limits.try_into().unwrap(),
-            provider.clone(),
-        )
-        .unwrap();
-    store
-        .host_harness_bind_native(
-            &actor,
-            &canonical,
+    service
+        .harnesses()
+        .bind_native(
+            &context,
             &canonical,
             original_harness.revision.as_str(),
-            &original_harness.digest,
+            &prepared,
+            &mut agent,
         )
         .unwrap();
-    installation.install();
+
     definition.instructions = vec!["Updated driver instructions.".into()];
+    let next_hook_ref = ComponentRef {
+        revision: "hook-v2".into(),
+        ..hook_ref.clone()
+    };
+    definition.hooks = Some(vec![next_hook_ref.clone()]);
+    definition.components.last_mut().unwrap().component = next_hook_ref.clone();
+    let next_registry = ExtensionRegistry::new();
+    let next_hook_key = next_registry
+        .register("fixture.driver", None, |registration| {
+            registration.hook(
+                "context-prefix",
+                "hook-v2",
+                1,
+                NativePromptHook {
+                    name: "selected-v2",
+                    prefix: "Resolved native hook v2.",
+                    order: hook_order.clone(),
+                },
+            )
+        })
+        .unwrap();
+    let next_installed = aw_host::FrozenComponents::from_snapshot(
+        definition.components.clone(),
+        next_registry.snapshot().unwrap(),
+        |resolver| {
+            Ok((
+                provider.clone(),
+                resolver.hook(&next_hook_ref, &next_hook_key)?,
+            ))
+        },
+    )
+    .unwrap();
     let next_harness = service
         .harnesses()
-        .prepare(&context, "driver-native-next", definition)
+        .prepare(&context, "driver-native-next", definition.clone())
         .unwrap();
-    let activation_request = ActivateHarnessRequest {
+    let mut compatible_definition = service
+        .harnesses()
+        .get(&context, original_harness.revision.as_str())
+        .unwrap()
+        .definition;
+    compatible_definition.instructions = vec!["Compatible driver instructions.".into()];
+    let compatible_harness = service
+        .harnesses()
+        .prepare(
+            &context,
+            "driver-native-compatible-candidate",
+            compatible_definition,
+        )
+        .unwrap();
+    let mut missing_definition = definition.clone();
+    missing_definition.name = "missing native preparation".into();
+    let missing_harness = service
+        .harnesses()
+        .prepare(
+            &context,
+            "driver-native-missing-candidate",
+            missing_definition,
+        )
+        .unwrap();
+    let mut wrong_definition = definition.clone();
+    wrong_definition.name = "wrong native preparation".into();
+    let wrong_harness = service
+        .harnesses()
+        .prepare(&context, "driver-native-wrong-candidate", wrong_definition)
+        .unwrap();
+    let resolver_calls = Arc::new(AtomicUsize::new(0));
+    let pause_resolver = Arc::new(AtomicBool::new(false));
+    let resolver_entered = Arc::new(tokio::sync::Notify::new());
+    let resolver_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let resolver = {
+        let resolver_calls = resolver_calls.clone();
+        let pause_resolver = pause_resolver.clone();
+        let resolver_entered = resolver_entered.clone();
+        let resolver_release = resolver_release.clone();
+        Arc::new(move |candidate: &aw_control::HarnessRevision| {
+            resolver_calls.fetch_add(1, Ordering::SeqCst);
+            if pause_resolver.swap(false, Ordering::SeqCst) {
+                resolver_entered.notify_one();
+                let (released, wake) = &*resolver_release;
+                if wake
+                    .wait_timeout_while(
+                        released.lock().unwrap(),
+                        Duration::from_secs(10),
+                        |released| !*released,
+                    )
+                    .unwrap()
+                    .1
+                    .timed_out()
+                {
+                    return Err(Error::Conflict("fixture preparation gate timed out"));
+                }
+            }
+            match candidate.definition.name.as_str() {
+                "missing native preparation" => {
+                    return Err(Error::Unavailable("fixture native preparation unavailable"));
+                }
+                "wrong native preparation" => return Ok(prepared.clone().into()),
+                _ => {}
+            }
+            let installation = if candidate.definition.hooks == Some(vec![hook_ref.clone()]) {
+                &installed
+            } else {
+                &next_installed
+            };
+            Ok(installation
+                .prepare(candidate.definition.clone())?
+                .prepared
+                .expect("fixture has the exact selected native Hook")
+                .into())
+        })
+    };
+    let mut activation_request = ActivateHarnessRequest {
         agent_ref: aw_control::AgentRef::new(canonical.clone()).unwrap(),
         revision: next_harness.revision.clone(),
         expected_binding: DecimalU64::new(1),
@@ -313,7 +523,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap();
     assert_eq!(original.state, QueueState::Pending);
 
-    let driver = lifecycle.start_driver(agent, selection).unwrap();
+    let driver = lifecycle
+        .start_driver_with_harness_resolver(agent, selection, resolver)
+        .unwrap();
     let activator = driver
         .harness_activator()
         .expect("actual adopted native Agent");
@@ -335,7 +547,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     );
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let (reader, writer) = tokio::io::split(server_io);
-    let server = aw_mcp::server::ControlServer::new(control).unwrap();
+    let server = aw_mcp::server::ControlServer::new(control.clone()).unwrap();
     let serving = tokio::spawn(server.serve(reader, writer));
     let client = ClientConfig::new(
         Default::default(),
@@ -455,6 +667,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         panic!("activation rejects synchronously");
     };
     assert_eq!(busy.is_error, Some(true));
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         store
             .host_harness_binding(&actor, &canonical, &canonical)
@@ -562,6 +775,158 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(replay.request_id, first.request_id);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
+    for (candidate, key, code) in [
+        (&missing_harness, "driver-native-missing", "unavailable"),
+        (&wrong_harness, "driver-native-wrong", "conflict"),
+    ] {
+        let mut arguments = activation_arguments.clone();
+        arguments["revision"] = serde_json::to_value(&candidate.revision).unwrap();
+        arguments["operation_key"] = serde_json::json!(key);
+        let response = client
+            .call_tool_once(
+                CallToolRequestParams::new("aw_harnesses_activate")
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(result) = response else {
+            panic!("failed preparation returns a complete error");
+        };
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(result.structured_content.unwrap()["code"], code);
+        assert!(service.operations().get(&context, key).unwrap().is_none());
+        assert_eq!(
+            store
+                .host_harness_binding(&actor, &canonical, &canonical)
+                .unwrap()
+                .unwrap()
+                .binding_revision,
+            1
+        );
+    }
+
+    // Effect-free preparation must not hold Queue/activation admission. A second
+    // caller can activate while the first resolves; the first must recheck CAS.
+    pause_resolver.store(true, Ordering::SeqCst);
+    let racing_activator = activator.clone();
+    let racing_request = activation_request.clone();
+    let racing = tokio::task::spawn_blocking(move || {
+        racing_activator.activate("driver-native-racing", &racing_request)
+    });
+    tokio::time::timeout(Duration::from_secs(3), resolver_entered.notified())
+        .await
+        .unwrap();
+    #[cfg(all(unix, feature = "client"))]
+    let attached = {
+        let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let attached_control = control.clone();
+        let server = std::thread::spawn(move || {
+            let input = peer.try_clone().unwrap();
+            let mut output = peer;
+            crate::headless::serve_stdio(
+                &mut AttachedDriver(attached_control),
+                input,
+                &mut output,
+                false,
+            )
+            .unwrap();
+        });
+        let transport = tokio::net::UnixStream::from_std(socket).unwrap();
+        let (reader, writer) = tokio::io::split(transport);
+        let mut attached =
+            aw_client::StdioClient::attach_to(reader, writer, &activation_request.agent_ref)
+                .await
+                .unwrap();
+        let receipt = tokio::time::timeout(
+            Duration::from_secs(3),
+            attached.harnesses_activate(
+                aw_control::OperationKey::new("driver-native-attached").unwrap(),
+                activation_request.clone(),
+            ),
+        )
+        .await
+        .expect("native preparation must release admission")
+        .unwrap();
+        drop(attached);
+        server.join().unwrap();
+        receipt
+    };
+    #[cfg(not(all(unix, feature = "client")))]
+    let attached = {
+        let competing_activator = activator.clone();
+        let competing_request = activation_request.clone();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                competing_activator.activate("driver-native-attached", &competing_request)
+            }),
+        )
+        .await
+        .expect("native preparation must release admission")
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(attached.binding.binding_revision.get(), 2);
+    {
+        let (released, wake) = &*resolver_release;
+        *released.lock().unwrap() = true;
+        wake.notify_one();
+    }
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), racing)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(Error::Conflict(_))
+    ));
+    assert!(service
+        .operations()
+        .get(&context, "driver-native-racing")
+        .unwrap()
+        .is_none());
+    let rollback_request = ActivateHarnessRequest {
+        revision: original_harness.revision.clone(),
+        expected_binding: DecimalU64::new(2),
+        ..activation_request.clone()
+    };
+    let rollback = activator
+        .activate("driver-native-rollback", &rollback_request)
+        .unwrap();
+    assert_eq!(rollback.binding.binding_revision.get(), 3);
+    assert_eq!(
+        activator
+            .activate("driver-native-attached", &activation_request)
+            .unwrap(),
+        attached,
+        "historical replay must not resolve or restore its old selected chain",
+    );
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        store
+            .host_harness_binding(&actor, &canonical, &canonical)
+            .unwrap()
+            .unwrap()
+            .binding_revision,
+        3
+    );
+    let compatible_request = ActivateHarnessRequest {
+        revision: compatible_harness.revision,
+        expected_binding: DecimalU64::new(3),
+        ..activation_request.clone()
+    };
+    let compatible = activator
+        .activate("driver-native-compatible", &compatible_request)
+        .unwrap();
+    assert_eq!(compatible.binding.binding_revision.get(), 4);
+    assert_eq!(
+        resolver_calls.load(Ordering::SeqCst),
+        5,
+        "instructions-only changes retain the already installed native instances"
+    );
+
+    activation_request.expected_binding = DecimalU64::new(4);
+    activation_arguments["expected_binding"] = serde_json::json!("4");
     let activated: aw_control::HarnessActivationReceipt = serde_json::from_value(
         control_result(
             client.peer(),
@@ -571,20 +936,47 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .await,
     )
     .unwrap();
-    assert_eq!(activated.binding.binding_revision.get(), 2);
+    assert_eq!(activated.binding.binding_revision.get(), 5);
     assert_eq!(activated.binding.revision, next_harness.revision);
-    assert!(prompts
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|prompt| prompt[0].content.contains("Original driver instructions.")));
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 6);
+    let mut stale_request = activation_request.clone();
+    stale_request.expected_binding = DecimalU64::new(1);
+    stale_request.revision = original_harness.revision.clone();
+    assert!(matches!(
+        activator.activate("driver-native-stale", &stale_request),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 6);
+    assert!(prompts.lock().unwrap().iter().all(|prompt| {
+        prompt[0].content == "Resolved native hook v1."
+            && prompt
+                .iter()
+                .any(|message| message.content.contains("Original driver instructions."))
+    }));
     let fourth = send(&client, &canonical, "root-four", "fourth").await;
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
         .await
         .unwrap();
-    assert!(prompts.lock().unwrap()[3][0]
-        .content
-        .contains("Updated driver instructions."));
+    {
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts[3][0].content, "Resolved native hook v2.");
+        assert!(prompts[3]
+            .iter()
+            .any(|message| message.content.contains("Updated driver instructions.")));
+    }
+    assert_eq!(
+        *hook_order.lock().unwrap(),
+        [
+            "host",
+            "selected-v1",
+            "host",
+            "selected-v1",
+            "host",
+            "selected-v1",
+            "host",
+            "selected-v2",
+        ]
+    );
     let replay: aw_control::HarnessActivationReceipt = serde_json::from_value(
         control_result(client.peer(), "aw_harnesses_activate", activation_arguments).await,
     )
@@ -679,7 +1071,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         activated
     );
     let mut stopped_request = activation_request.clone();
-    stopped_request.expected_binding = DecimalU64::new(2);
+    stopped_request.expected_binding = DecimalU64::new(5);
+    stopped_request.revision = original_harness.revision.clone();
     assert!(activator
         .activate("driver-native-stopped", &stopped_request)
         .is_err());
@@ -689,8 +1082,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             .unwrap()
             .unwrap()
             .binding_revision,
-        2
+        5
     );
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 6);
     assert!(service
         .operations()
         .get(&context, "root-five")

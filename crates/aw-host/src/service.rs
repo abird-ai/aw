@@ -36,7 +36,7 @@ pub use aw_store::{
 pub use aw_store::{ObservationOutcome, ObservationValue};
 pub use control::{Control, HarnessActivator};
 pub use execution::{AgentExecutionOwner, Jobs};
-pub use harnesses::Harnesses;
+pub use harnesses::{HarnessResolver, Harnesses, NativeHarnessPreparation};
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
 pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig, AgentCreator};
 pub use observations::Observations;

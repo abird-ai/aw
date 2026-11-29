@@ -826,6 +826,7 @@ pub(crate) mod tests {
         });
         HarnessDefinition {
             definition_schema: 1,
+            hooks: None,
             name: "native adoption".into(),
             instructions: vec!["private native instructions".into()],
             context: components[0].component.clone(),

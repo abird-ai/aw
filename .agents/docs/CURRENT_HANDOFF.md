@@ -1,12 +1,77 @@
-# CURRENT HANDOFF — AW live state + DL-200 R6
+# CURRENT HANDOFF — AW live programmable harness + DL-200 R6
 
-Canonical comprehensive handoff (**read this first after AGENTS.md**):
-[AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md](AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md).
+Canonical comprehensive handoff (after AGENTS.md and the plan index):
+[AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md).
 
 Copy-ready next-agent prompt:
-[AW-DL200-PHASE3-NEXT-AGENT-2026-11-27-LATE.md](AW-DL200-PHASE3-NEXT-AGENT-2026-11-27-LATE.md).
+[AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
+
+## Current routing Hook admission checkpoint — 2026-11-29
+
+Same `main` HEAD: `484c75ccfd0423397211f28f6edbddc17f3053f8`; all continuation work
+remains uncommitted. Routing is now the first auxiliary owner with exact selected
+Hook admission. `Agent::routing_executor()` captures its original binding, exact
+harness pin, effective ordered chain and native custody. The existing routing
+journal rechecks that scope before Hooks and inside original paid admission;
+unsupported journals reject managed execution. Fixed constructors remain fixed.
+
+Original routing begin records a private local admission fact. The typed
+`routing_harness_admission` read checks original ownership, current Session and
+private-candidate authority, and exact attempt/scope consistency. Generic event
+pages and semantic sync omit the fact. Historical source provenance remains
+separate from actual native admission; no migration or new execution owner.
+
+The real Store scenario passes stale-R2/wrong-Agent refusal before Hooks, retained
+R1 ordering, original activation refusal during outstanding routing, explicit fixed
+admission, awaited revocation before/after paid work, known usage settlement,
+private inspection and exact reopen. Final selected validation passed 21 distinct
+tests: core routing 2, Store routing 9, Store pipelines 8, native admission 1 and
+delegated routing 1. The original-driver entry baseline passed separately. Strict
+core/library/binary cuts, default/minimal checks, all 27 dirty Rust roots' formatting
+and scoped diff checks passed. Exact commands and limits are
+in the latest [live harness TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md).
+
+Next: other auxiliary owners need their own exact admission and durable custody.
+Summary/ContextFlow, side/title, planner/reviewer, overlapping older closures,
+continuation/state retirement and the full HP-1–3/V1–V7 exits remain open. Keep
+existing quiescence and Defer rules. L5 only; no commit/push or reserved UX/Sandbox work.
+
+## Prior native resolver checkpoint — 2026-11-29
+
+AW main remains `484c75ccfd0423397211f28f6edbddc17f3053f8` (registered native Hook revisions).
+The ordered schema-2 native Hook slice and its trusted original-driver resolver are
+uncommitted. The service-only `ordered_hooks` accessor is gated correctly. Focused
+adapter/Store tests, strict feature cuts and dependency checks passed before extending
+runtime behavior. The native preparation/admission, control/schema and core SDK suite
+passed again (30 tests), including empty-suffix rollback, replay, exact restart and
+current provider revocation; no speculative rollback correction was made.
+
+`HarnessResolver` produces opaque checked `NativeHarnessPreparation` values. The
+original adopted driver resolves changed composition outside admission, rechecks
+original replay/current authority/CAS/busy state, then installs through the existing
+native path. Unchanged composition and replay skip resolution. The existing driver
+scenario now covers real attached Rust and MCP changed-Hook activation, missing/wrong
+preparation, a paused resolver losing to a competing activation, rollback, compatible
+instructions, and busy/stale/stopped refusal. Fixed host Hooks remain first. Native
+Hook/candidate custody is released outside admission; ordinary Turns add no chain clone.
+
+Exact commands, toolchain, validation counts and limits are in the latest
+[live harness TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md).
+Installed Rust/Cargo 1.95.0 was tested; pinned 1.98.1 remains unqualified. Actual Store
+schema is 66 and product version is 0.15.0; no migration or normal dependency expansion.
+
+Next: define auxiliary exact-admission selection and older-closure/continuation custody
+through their original owners before changing those execution seams. HP-1–3/V1–V7,
+full retirement and remaining component/public contracts stay open.
+
+The comprehensive handoff preserves all 25 live-harness commits, the three preceding
+DL-200 bridge implementations, the cumulative handoff chain and all 143 original
+archived plan records. Its recovery sections retain their historical dated meaning;
+the current plan and this checkpoint supersede their pending-resolver instructions.
+No commit, push, release, reserved UX inspection or frozen Sandbox change in this turn.
 
 Previous Phase-3, Phase-1 and R6 comprehensive handoffs remain historical design/implementation provenance:
+- [November 27 late comprehensive](AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md)
 - [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27.md](AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27.md)
 - [November 27 earlier next-agent prompt](AW-DL200-PHASE3-NEXT-AGENT-2026-11-27.md)
 - [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-26.md](AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-26.md)

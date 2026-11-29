@@ -72,7 +72,7 @@ pub use event_type::{
 };
 pub use extension::{DecisionKind, DecisionPhase, Extension, HookContext, HookEvent, HookFuture};
 pub use extension_registry::{ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot};
-pub use harness::{FrozenHarnessInstallation, HarnessExecutionPin};
+pub use harness::{FrozenHarnessInstallation, HarnessExecutionPin, HarnessExecutionScope};
 pub use hook_registry::{HookDescriptor, HookKey, HookRegistry, HookRegistryReader};
 pub use journal::{
     AuthorityBoundaryKind, AuthoritySegment, AuthoritySegmentEvidence, HistoryState, JournalEntry,

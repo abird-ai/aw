@@ -14,11 +14,12 @@ pub use aw_control::{
     normalize_component_bindings, ComponentBinding, ComponentRef, HarnessDefinition,
     NormalizedHarness,
 };
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 struct Frozen<T> {
     bindings: Vec<ComponentBinding>,
     components: T,
+    hooks: BTreeMap<ComponentRef, Arc<dyn Extension>>,
     // Retain coherent definition custody, including the original View retirement
     // fence. Native invocation still uses the concrete bundle and its owners.
     _snapshot: Option<ExtensionRegistrySnapshot>,
@@ -46,13 +47,16 @@ impl<T> FrozenComponents<T> {
     /// Validate and freeze one complete installed dependency graph.
     ///
     /// Registration identity, schema and dependency declarations are exact.
-    /// The set may include components unused by a particular harness.
+    /// The set may include components unused by a particular harness. Schema-2
+    /// managed hooks require checked native resolution through [`Self::from_snapshot`];
+    /// metadata and arbitrary fields of `T` cannot substitute for those handles.
     pub fn new(bindings: Vec<ComponentBinding>, components: T) -> Result<Self> {
         let bindings = normalize_component_bindings(bindings).map_err(invalid_definition)?;
         Ok(Self {
             inner: Arc::new(Frozen {
                 bindings,
                 components,
+                hooks: BTreeMap::new(),
                 _snapshot: None,
             }),
         })
@@ -96,14 +100,16 @@ impl<T> FrozenComponents<T> {
                     )
                 })
                 .collect(),
+            hooks: BTreeMap::new(),
             failed: false,
         };
         let components = resolve(&mut resolver)?;
-        resolver.finish()?;
+        let hooks = resolver.finish()?;
         Ok(Self {
             inner: Arc::new(Frozen {
                 bindings,
                 components,
+                hooks,
                 _snapshot: Some(snapshot),
             }),
         })
@@ -141,9 +147,30 @@ impl<T> FrozenComponents<T> {
             }
         }
 
+        let ordered_hooks = metadata
+            .definition
+            .as_definition()
+            .hooks
+            .as_ref()
+            .map(|order| {
+                order
+                    .iter()
+                    .filter_map(|reference| match self.inner.hooks.get(reference) {
+                        Some(hook) => Some(hook.clone()),
+                        None => {
+                            missing.push(reference.clone());
+                            None
+                        }
+                    })
+                    .collect()
+            });
+        missing.sort_unstable();
+        missing.dedup();
+
         let prepared = missing.is_empty().then(|| PreparedHarness {
             definition: metadata.clone(),
             installed: self.inner.clone(),
+            ordered_hooks,
         });
         Ok(HarnessResolution {
             summary: HarnessResolutionSummary {
@@ -170,6 +197,7 @@ pub struct SnapshotResolver<'a> {
     bindings: &'a [ComponentBinding],
     snapshot: &'a ExtensionRegistrySnapshot,
     resolved: Vec<bool>,
+    hooks: BTreeMap<ComponentRef, Arc<dyn Extension>>,
     failed: bool,
 }
 
@@ -217,7 +245,7 @@ impl SnapshotResolver<'_> {
         }
     }
 
-    fn finish(self) -> Result<()> {
+    fn finish(self) -> Result<BTreeMap<ComponentRef, Arc<dyn Extension>>> {
         if self.failed {
             return Err(Error::Conflict(
                 "snapshot resolution contains a rejected component",
@@ -228,7 +256,7 @@ impl SnapshotResolver<'_> {
                 "snapshot resolution omitted a declared registered component",
             ));
         }
-        Ok(())
+        Ok(self.hooks)
     }
 
     pub fn event_type<T: EventPayload>(
@@ -264,7 +292,8 @@ impl SnapshotResolver<'_> {
         self.record(result)
     }
 
-    /// Resolve the exact registered native hook without invoking or installing it.
+    /// Resolve and retain the exact registered native hook without invoking it.
+    /// Schema-2 preparation selects these checked handles in its declared order.
     pub fn hook<H: Extension + 'static>(
         &mut self,
         reference: &ComponentRef,
@@ -287,7 +316,11 @@ impl SnapshotResolver<'_> {
             }
             Ok((index, hook))
         })();
-        self.record(result)
+        let hook = self.record(result)?;
+        self.hooks
+            .entry(reference.clone())
+            .or_insert_with(|| hook.clone());
+        Ok(hook)
     }
 
     pub fn view<V: View>(
@@ -344,6 +377,7 @@ impl HarnessResolutionSummary {
     }
 
     /// Exact references absent from the frozen installation, in canonical order.
+    /// This includes schema-2 hooks without a checked native implementation.
     pub fn missing(&self) -> &[ComponentRef] {
         &self.missing
     }
@@ -371,6 +405,7 @@ pub struct HarnessResolution<T> {
 pub struct PreparedHarness<T> {
     definition: Arc<ResolvedDefinition>,
     installed: Arc<Frozen<T>>,
+    ordered_hooks: Option<Vec<Arc<dyn Extension>>>,
 }
 
 impl<T> Clone for PreparedHarness<T> {
@@ -378,6 +413,7 @@ impl<T> Clone for PreparedHarness<T> {
         Self {
             definition: self.definition.clone(),
             installed: self.installed.clone(),
+            ordered_hooks: self.ordered_hooks.clone(),
         }
     }
 }
@@ -389,6 +425,13 @@ impl<T> PreparedHarness<T> {
 
     pub fn digest(&self) -> &str {
         &self.definition.digest
+    }
+
+    /// `None` preserves legacy adoption; an empty slice is an explicit managed
+    /// segment. The handles follow definition order and retain native identity.
+    #[cfg(feature = "service")]
+    pub(crate) fn ordered_hooks(&self) -> Option<&[Arc<dyn Extension>]> {
+        self.ordered_hooks.as_deref()
     }
 
     /// The trusted host's original concrete handles, with their normal contracts.

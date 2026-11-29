@@ -5,9 +5,9 @@
 //! or treats classifier text as executable configuration.
 
 use crate::{
-    extension::validate_extensions, CompletionMeta, Error, Extension, HookContext,
-    InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, Outcome,
-    ProviderSelection, Result, Role,
+    extension::validate_extensions, CompletionMeta, Error, Extension, HarnessExecutionScope,
+    HookContext, InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message,
+    Outcome, ProviderSelection, Result, Role,
 };
 use aw_routing::{parse_proposal, RoutingEvidence, RoutingProposal, MAX_ROUTING_OUTPUT_BYTES};
 use serde::{Deserialize, Serialize};
@@ -80,13 +80,57 @@ pub trait RoutingJournal: Send + Sync {
         input: &'a RoutingInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, InvocationContext>;
+    /// Recheck the original Agent scope before exposing routing evidence to
+    /// selected Hooks or entering the provider. Unsupported journals fail closed.
+    fn authorize_with_harness<'a>(
+        &'a self,
+        input: &'a RoutingInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, ()> {
+        match harness {
+            None => self.authorize(input, identity),
+            Some(_) => Box::pin(async {
+                Err(Error::Denied(
+                    "routing journal does not support harness admission",
+                ))
+            }),
+        }
+    }
+
+    /// Persist exact native execution evidence with the original paid attempt.
+    /// Source routing provenance alone does not prove selected Hooks executed.
+    fn begin_with_harness<'a>(
+        &'a self,
+        input: &'a RoutingInput,
+        identity: &'a InvocationIdentity,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, InvocationContext> {
+        match harness {
+            None => self.begin(input, identity),
+            Some(_) => Box::pin(async {
+                Err(Error::Denied(
+                    "routing journal does not support harness admission",
+                ))
+            }),
+        }
+    }
+
     fn finish<'a>(&'a self, result: &'a RoutingResult) -> JournalFuture<'a, ()>;
+}
+
+#[derive(Clone)]
+struct RoutingHarness {
+    scope: HarnessExecutionScope,
+    _custody: Arc<dyn Send + Sync>,
+    _hook_custody: Arc<dyn Send + Sync>,
 }
 
 #[derive(Clone)]
 pub struct RoutingExecutor {
     extensions: Vec<Arc<dyn Extension>>,
     hook_timeout: Duration,
+    harness: Option<RoutingHarness>,
 }
 
 impl RoutingExecutor {
@@ -98,7 +142,22 @@ impl RoutingExecutor {
         Ok(Self {
             extensions,
             hook_timeout,
+            harness: None,
         })
+    }
+
+    pub(crate) fn from_harness(
+        harness: &crate::harness::FrozenHarness,
+        binding: &crate::AgentExecutionBinding,
+        hook_timeout: Duration,
+    ) -> Result<Self> {
+        let mut executor = Self::new(harness.effective_extensions.clone(), hook_timeout)?;
+        executor.harness = Some(RoutingHarness {
+            scope: HarnessExecutionScope::new(binding.clone(), harness.pin.clone()),
+            _custody: harness._custody.clone(),
+            _hook_custody: harness._hook_custody.clone(),
+        });
+        Ok(executor)
     }
 
     pub async fn execute<C>(
@@ -124,9 +183,12 @@ impl RoutingExecutor {
             identity: selected.identity(),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(input.timeout_seconds);
+        let harness = self.harness.as_ref().map(|harness| &harness.scope);
         tokio::pin!(cancel);
         let prepare = async {
-            journal.authorize(input, selected.identity()).await?;
+            journal
+                .authorize_with_harness(input, selected.identity(), harness)
+                .await?;
             crate::hooks::dispatch_extension(
                 &self.extensions,
                 context,
@@ -140,7 +202,9 @@ impl RoutingExecutor {
             )
             .await?;
             selection_reader.revalidate()?;
-            journal.authorize(input, selected.identity()).await?;
+            journal
+                .authorize_with_harness(input, selected.identity(), harness)
+                .await?;
             Ok::<(), Error>(())
         };
         tokio::select! { biased;
@@ -149,7 +213,9 @@ impl RoutingExecutor {
             result=prepare=>result?,
         }
 
-        let invocation = journal.begin(input, selected.identity()).await?;
+        let invocation = journal
+            .begin_with_harness(input, selected.identity(), harness)
+            .await?;
         let mut text = String::new();
         let mut sink_fault = None;
         let provider_result = {
@@ -177,7 +243,7 @@ impl RoutingExecutor {
                 _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
                 reply=async {
                     selection_reader.revalidate()?;
-                    journal.authorize(input, selected.identity()).await?;
+                    journal.authorize_with_harness(input, selected.identity(), harness).await?;
                     selection_reader.revalidate()?;
                     match &invocation.purpose {
                         InvocationPurpose::Routing {
@@ -260,7 +326,9 @@ impl RoutingExecutor {
                 .ok_or(Error::Protocol("completed routing result has no proposal"))?;
             let validate = async {
                 selection_reader.revalidate()?;
-                journal.authorize(input, selected.identity()).await?;
+                journal
+                    .authorize_with_harness(input, selected.identity(), harness)
+                    .await?;
                 crate::hooks::dispatch_extension(
                     &self.extensions,
                     context,
@@ -275,7 +343,9 @@ impl RoutingExecutor {
                 )
                 .await?;
                 selection_reader.revalidate()?;
-                journal.authorize(input, selected.identity()).await?;
+                journal
+                    .authorize_with_harness(input, selected.identity(), harness)
+                    .await?;
                 selection_reader.revalidate()?;
                 Ok::<(), Error>(())
             };
@@ -425,6 +495,34 @@ mod tests {
             revision: input.evidence.strategy_revision_id.clone(),
             identity: selection.identity().clone(),
         };
+        let scope = HarnessExecutionScope::new(
+            crate::AgentExecutionBinding::from_trusted_host(
+                "/d:test/s:session/a:agent",
+                "session",
+                "agent",
+            )
+            .unwrap(),
+            crate::HarnessExecutionPin {
+                revision: "hrev_1".into(),
+                digest: "a".repeat(64),
+                binding_revision: 1,
+            },
+        );
+        assert!(matches!(
+            journal
+                .authorize_with_harness(&input, selection.identity(), Some(&scope))
+                .await,
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            journal
+                .begin_with_harness(&input, selection.identity(), Some(&scope))
+                .await,
+            Err(Error::Denied(_))
+        ));
+        assert!(!*journal.begun.lock().unwrap());
+        assert_eq!(*journal.finished.lock().unwrap(), None);
+
         let result = RoutingExecutor::new(Vec::new(), Duration::from_secs(1))
             .unwrap()
             .execute(&selection, &input, &journal, std::future::pending())

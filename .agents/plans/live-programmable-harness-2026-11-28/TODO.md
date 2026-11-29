@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Keyed native activation changes instructions/limits over the same installed components with exact restart restoration. Configured shared Control, attached Rust and MCP now activate compatible candidates through the original adopted Agent driver. EventType, EventHandler and View definitions now share atomic native extension publication with coherent snapshots and exact local handles. Harness component replacement and overlapping older native closures remain pending.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Keyed native activation changes instructions/limits over the same installed components with exact restart restoration. Configured shared Control, attached Rust and MCP now activate compatible candidates through the original adopted Agent driver. EventType, EventHandler, Hook and View definitions share atomic native extension publication with coherent snapshots and exact local handles. Registered Hook revisions are committed; uncommitted ordered native Turn-hook replacement has completed its focused adapter/Store, strict feature and dependency checks. Optional trusted native preparation on the original adopted Agent driver now enables changed selections through configured shared Control, attached Rust and MCP, with native preparation outside admission and original final checks. Routing classifier Hook admission now captures exact native scope and records private evidence through its original operation owner. Other auxiliary admission, overlapping older closures and continuation/state retirement remain pending.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -155,13 +155,40 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] Check declared registered component identities and retain original snapshot/native custody without assigning portable meaning to publication counters.
 - [x] Qualify the public native composition and original Agent adoption/activation paths with affected dependency cuts; results below.
 
-## Uncommitted
-
-### Registered native hook revisions
+### `484c75ccfd0423397211f28f6edbddc17f3053f8` — registered native Hook revisions (signed)
 
 - [x] Publish exact native Hook revisions atomically through the shared root while preserving original dispatch and retirement owners.
 - [x] Resolve declared Hook references against registered implementation revisions and original typed identity.
 - [x] Execute an independently authored registered Prompt hook through the original journaled Agent; qualify snapshot/revision/custody behavior and affected cuts; results below.
+
+## Uncommitted
+
+### Ordered selected native Hooks
+
+- [x] Preserve schema-1 bytes/digests and add schema-2 explicit ordered exact Hook references, bounded to 32, with versioned digest domains and semantic diffs.
+- [x] Resolve selected Hooks from checked native snapshots and stage a replaceable Turn-only suffix after the original fixed host prefix; retain original and current selected custody.
+- [x] Reuse original activation CAS/replay for explicitly prepared selected-Hook changes while preserving all nonselected bindings/dependencies, four roots and current authority. Keep `activate_installed` limited to unchanged schema, selection and graph; configured driver resolution supplies exact preparation for changed selections.
+- [x] Revalidate the preserved slice: control/schema 14, native preparation 1, original admission/replacement 1 and core SDK 14 pass (30 distinct tests); all 16 modified Rust roots pass edition-2021 formatting. Empty-suffix rollback/replay/restart pass; see the November 29 recovery checkpoint below.
+- [x] Gate the service-only `PreparedHarness::ordered_hooks` accessor and complete affected adapter/Store/dependency checks and strict feature-cut Clippy. No full foundation gate is closed by these focused checks.
+
+### Trusted original-driver native preparation
+
+- [x] Retain checked `PreparedHarness<T>` through an opaque native value and trusted resolver callback; no serialized executable handle, raw constructor or new registry.
+- [x] Resolve authorized exact candidates outside the original driver's admission fence; recheck original replay, current authority, expected binding, lifecycle and busy state before enqueue and native installation.
+- [x] Keep unchanged composition on the installed path, preserve self-MCP busy refusal, and release candidate/old Hook custody outside the admission mutex.
+- [x] Exercise actual attached Rust and MCP changed-selection activation, wrong/missing preparation, competing CAS, compatible instruction updates, replay and busy/stale/stopped bypass in the existing original-driver scenario. Exact results are recorded in the latest checkpoint below.
+
+No Store migration: schema 66, configuration and Sandbox boundaries remain unchanged.
+### Exact routing Hook admission
+
+- [x] Capture the adopted Agent's immutable routing Hook chain, original Agent binding, exact harness pin and native custody; retain explicit fixed-host construction.
+- [x] Validate exact original scope through opt-in RoutingJournal ports before Hooks, at original paid admission and around existing authority fences; unsupported journals fail closed.
+- [x] Record private native/fixed admission provenance in the original routing transaction and expose an owner-authorized typed read without generic event/sync disclosure.
+- [x] Preserve delegation budget forwarding, truthful paid settlement and existing activation quiescence; qualify the actual Store routing scenario and affected cuts in the latest checkpoint.
+
+Other auxiliary selection still requires its own exact admission scope. Overlapping
+older closures and continuation/state retirement remain original-owner work; this
+slice adds no immediate-retirement guarantee or foundation exit.
 
 ### Plan and coordination
 
@@ -1728,7 +1755,7 @@ remain open. HP-1–3 exit conditions are unchanged.
 ### Registered native Hook revisions checkpoint — 2026-11-29
 
 Baseline: signed `bcb1dc1e346a43ecbe274c8ab932052db2ac5abe`.
-This slice is uncommitted; no push.
+Committed as signed `484c75ccfd0423397211f28f6edbddc17f3053f8`; no push.
 
 - Added typed `HookRegistry`, `HookRegistryReader`, `HookKey<H>` and
   `HookDescriptor` over the existing native `Extension` contract. Hooks now
@@ -1782,3 +1809,279 @@ remain the next executable integration boundary: the normalized component graph
 is a set, not a dispatch sequence, and existing continuation/admission guards
 must remain authoritative. Broader ContextProgram, Strategy and remaining
 component-family contracts remain open; HP-1–3 exits are unchanged.
+
+### Ordered native Hook recovery and comprehensive handoff — 2026-11-29
+
+Entry HEAD: `484c75ccfd0423397211f28f6edbddc17f3053f8`, branch `main`.
+The interrupted ordered-Hook slice is preserved and uncommitted across 16 Rust
+paths and its four original plan documents. No source changes, commits or push
+were made in this recovery/documentation turn. The scoped index was empty;
+reserved UX staging remained opaque. Local upstream is still `746101e`, 24
+commits behind local HEAD; no fetch was performed.
+
+Fresh validation on the preserved source:
+
+```sh
+cargo test -p aw-control --features schema --lib --locked --offline
+cargo test -p aw-host --features harness --test harness --locked --offline
+cargo test -p aw-host --features harness,service --test harness_admission --locked --offline -- --nocapture
+cargo test -p aw-agent-core --test sdk --locked --offline
+```
+
+Results: **30 distinct tests passed, zero failures** (14 control/schema, one
+native preparation, one original Agent admission/activation, 14 core SDK).
+All 16 dirty Rust roots pass `rustfmt --check --edition 2021`. An initial
+read-only check assumed edition 2024; manifest-confirmed edition 2021 passes,
+and no formatting mutation occurred. Installed Rust/Cargo 1.95.0 was used;
+pinned 1.98.1 remains unqualified.
+
+The native scenario passes binding generations 1–5: initial selected Hooks,
+compatible instructions/limits, exact R2/reordered Hooks, explicit empty managed
+suffix, then rollback. Historical replay leaves generation five installed;
+missing restart preparation refuses, exact restoration succeeds, and current
+provider revocation remains effective. Fixed host Hooks survive throughout;
+generated prefixes do not enter accepted history. The former empty-rollback
+conflict does not reproduce. Its old intermediate source/log was unavailable,
+so no historical root cause or speculative fix is claimed.
+
+Known remaining issue: the harness-only build warns that
+`PreparedHarness::ordered_hooks` is unused because its consumer requires
+`service`. Review a narrow feature-boundary correction. Final affected
+adapter/Store/dependency checks, strict feature-cut Clippy, full CLI/default/
+minimal builds and broader platform/pinned toolchain gates were not rerun.
+HP-1–3 and V1–V7 stay open. No benchmark or external paid-model claim.
+
+Documentation now links the complete retained context through
+[the November 29 comprehensive handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md)
+and [copy-ready prompt](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
+The handoff records all 25 harness commits, three preceding DL-200 bridge
+implementations, the cumulative historical handoffs and direct current paths to
+all 143 archived original plan records. Current pointers and narrowly stale
+schema/MCP/activation status are reconciled; historical records remain intact.
+
+Next: finish this slice's focused final checks, then supply a trusted native
+preparation resolver at the original adopted Agent driver for configured shared/
+attached/MCP Hook replacement. Auxiliary exact admission, overlapping older
+closures, continuation/state retirement and remaining component/public contracts
+remain independent pending foundation work. No new runtime owner or relaxed
+authority/CAS boundary is authorized by the handoff.
+
+### Trusted original-driver native preparation checkpoint — 2026-11-29
+
+Entry and checkpoint HEAD: `484c75ccfd0423397211f28f6edbddc17f3053f8`,
+branch `main`. L5 only, same worktree. The preserved ordered-Hook work and
+this continuation remain uncommitted. No staging, commit, push, tag, release,
+deployment or history rewrite. Reserved UX and its staging were not inspected.
+The physical Sandbox remains frozen. Product 0.15.0 and Store schema 66 unchanged.
+
+**Preserved-slice completion came first.** The only warning correction is
+`#[cfg(feature = "service")]` on the private `PreparedHarness::ordered_hooks`
+accessor. Adapter/Store tests, strict affected feature cuts, default/minimal CLI
+checks and normal dependency boundaries passed before adding resolver behavior.
+The earlier empty-suffix rollback issue still does not reproduce; no speculative
+rollback change was made.
+
+**Delivered native boundary:**
+
+- `HarnessResolver` is an optional trusted capability bound when the original
+  adopted Agent driver starts. A closure can implement it. It receives only the
+  currently authorized immutable candidate, never an Agent/Store/CallContext grant.
+- `NativeHarnessPreparation` is opaque, clonable native custody constructed only
+  from checked `PreparedHarness<T>`. It retains normalized definition/digest,
+  checked ordered Hook handles and original snapshot/native `T`; no serialization,
+  raw constructor, downcast or replacement registry is added.
+- `Harnesses::activate_prepared` shares the existing native activation helper.
+  The direct typed `activate_native` path remains available without an extra
+  metadata clone. Service-only compilation does not enable the harness feature.
+- `start_driver_with_harness_resolver` / `start_with_harness_resolver` configure
+  the existing root driver. Current-authority/replay/busy preflight precedes
+  resolution; resolution stays outside Queue admission. Admission and installation
+  repeat authoritative checks, including expected binding, exact native candidate,
+  unchanged base dependencies, lifecycle and current provider authority.
+- Unchanged schema/order/graph uses retained installed handles without resolving.
+  Historical replay skips resolution and never reinstalls old behavior. Self-MCP
+  during an active Turn fails before enqueue rather than waiting for its caller.
+  Existing entered-mutation, response-loss and shutdown custody remain intact.
+- `Error::Unavailable` reports missing exact native resources through the existing
+  bounded static Control mapping. The existing conservative effect state is
+  retained; no false no-effect or retry guarantee is introduced.
+- Cold activation retains actual old Hook Arcs plus native custody using the
+  core's opaque `retain_harness_hook_custody` guard. Rejected and processed native
+  preparations are released after leaving admission, including unwind ordering.
+  Ordinary Turn work allocates no retention buffer and clones no Hook chain.
+  This adds no new lifetime manager or immediate retirement guarantee.
+- The root dev-dependency enables `aw-host/harness` only for real integration
+  fixtures. Normal product dependencies and Cargo.lock are unchanged.
+
+The expanded existing original-driver scenario uses checked R1/R2 registrations,
+the original provider/journal/Queue/Store and actual shared Control adapters. It
+observes host-before-selected order on four real Turns and actual R2 Prompt output.
+Missing preparation returns MCP Unavailable; mismatched preparation returns
+Conflict, with no binding mutation or operation receipt. While one resolver is
+paused, attached Rust through real stdio activates R2; the paused caller then loses
+CAS. Rollback, historical replay while the chain differs, instructions-only
+activation, and MCP R2 activation finish at binding generation 5 with exactly six
+resolver calls. Busy/self-MCP, stale, replay and stopped calls add none. Existing
+observation, transport loss, cooperative shutdown and explicit close checks remain.
+The fixture's pause has a ten-second failure bound.
+
+**Validation, installed Rust/Cargo 1.95.0, locked/offline:**
+
+| Scope | Command / selection | Result |
+|---|---|---|
+| Preserved adapters | `cargo test -p aw-client --test control` | 5 passed |
+| Preserved MCP adapter | `cargo test -p aw-mcp --features server --lib server::` | 3 passed |
+| Preserved Store | `cargo test -p aw-store --features pipelines,routing --lib harness -- --test-threads=1` | 7 passed |
+| Preserved pipelines | Same package/features, `pipelines::tests:: -- --test-threads=1` | 8 passed; one overlaps harness filter |
+| Preserved root control | `cargo test -p aw-cli --no-default-features --features mcp-server,client --test host_control -- --test-threads=1` | 1 passed |
+| Preserved original driver | Root lib, `--no-default-features --features mcp-server`, `agent_lifecycle::driver_tests::` | 1 passed |
+| Final native preparation/admission | `cargo test -p aw-host --no-default-features --features harness,service --test harness --test harness_admission -- --test-threads=1` | 2 passed |
+| Final control/schema | `cargo test -p aw-control --features schema --lib` | 14 passed |
+| Final core SDK | `cargo test -p aw-agent-core --test sdk -- --test-threads=1` | 14 passed |
+| Expanded driver with attached Rust + MCP | Root lib, `--no-default-features --features mcp-server,client`, exact existing driver scenario | 1 passed |
+| Expanded driver without attached-client feature | Same exact scenario, `--features mcp-server` | 1 passed; before only common pause-timeout cleanup |
+
+All Cargo commands above included `--locked --offline`; the exact driver filter is
+`agent_lifecycle::driver_tests::original_root_driver_coalesces_wakes_and_detaches_without_cancelling_work`
+with `-- --exact --test-threads=1`. The preserved completion group has **25 test
+executions / 24 distinct tests**, separate from the final **30-test** native/schema/
+SDK suite. Driver reruns are the same scenario, not additional distinct tests.
+The first cold driver run exhausted a sixty-second job deadline after 55.62 seconds
+of compilation; subsequent complete runs passed in about 4.4 seconds. No failing
+assertion remains. Owned job outputs were inspected and acknowledged.
+
+Strict/check commands also passed:
+
+```sh
+cargo clippy -p aw-host --no-default-features --features harness --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-host --no-default-features --features service --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-host --no-default-features --features harness,service --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-cli -p aw-agent-core -p aw-host -p aw-control -p aw-store -p aw-client -p aw-mcp --features aw-host/harness,aw-control/schema,aw-mcp/server --lib --locked --offline --no-deps -- -D warnings
+cargo check -p aw-host --no-default-features --locked --offline
+cargo check -p aw-control --no-default-features --locked --offline
+cargo check -p aw-agent-kernel --no-default-features --features alloc --locked --offline
+cargo check -p aw-cli --locked --offline
+cargo check -p aw-cli --no-default-features --features minimal --locked --offline
+```
+
+Edition-2021 formatting passed for all **23** scoped modified Rust roots, with
+`skip_children=true`; scoped `git diff --check` passed. Final normal dependency
+trees confirm default aw-control and kernel+alloc remain dependency-free, and
+host+harness has no aw-store/rusqlite dependency. Strict libraries are warning-free.
+Reduced CLI checks retain pre-existing dead-code warnings: sessions'
+`bind_execution_owner`, minimal `configured_agent_options` /
+`local_provider_account`, and the earlier reduced binary `config_path` /
+`authorize_decision`. They were not changed as unrelated cleanup.
+
+**Review and limits:** the native custody guard/drop ordering received independent
+source review. The driver fixture intentionally retains its native catalog, so
+it is not a final-destructor probe. Current-authority revocation remains directly
+covered by the native admission scenario. Trusted native metadata/resolution is
+not a hard wall-clock bound. Pinned Rust 1.98.1, whole-workspace/platform checks,
+benchmarks and paid external models remain unqualified.
+
+Checkpoint scope is 23 modified Rust paths, one manifest and eight documentation
+paths (30 tracked modifications plus the two existing untracked handoff files).
+The scoped index remains empty. No new worktree or normal dependency expansion.
+
+**Next:** exact auxiliary-admission selection and retained older-closure/
+continuation custody must be defined and implemented through their existing
+owners. Auxiliary executors still use fixed host Hooks. Overlapping closures,
+continuation/state retirement, broader ContextProgram/Strategy, remaining typed
+component/public facets and HP-1–3/V1–V7 exits remain open. Do not infer these gates
+from sequential R1/R2 or selected adapter success.
+
+### Exact routing Hook admission checkpoint — 2026-11-29
+
+Entry and checkpoint HEAD remains `484c75ccfd0423397211f28f6edbddc17f3053f8`,
+branch `main`. L5 only, original worktree, all work uncommitted and unstaged.
+This continuation changes six Rust paths: core Agent/harness/routing/exports,
+the existing Store routing owner and the root delegated-routing journal wrapper.
+No schema, migration, dependency, normal manifest or lockfile change this turn.
+Product 0.15.0 and Store schema 66 remain unchanged.
+
+**Delivered first auxiliary boundary: routing.** An adopted Agent now captures
+its fixed host Hooks followed by its exact selected Hooks, original execution
+binding, immutable harness pin and native custody in `routing_executor()`.
+The captured executor does not retarget when the Agent later changes. Explicit
+`RoutingExecutor::new` retains fixed-host behavior. No new owner or registry is
+introduced, and other auxiliary executors remain fixed-host.
+
+`HarnessExecutionScope` is immutable native evidence with no public constructor,
+serialization or authority. The original RoutingJournal receives it at all five
+existing authorization fences and at paid begin. Unaware journals fail closed
+for managed admission; explicit fixed-host calls retain compatibility. Store
+checks the original Agent/session/branch and exact retained route constraint,
+then repeats those checks in its original immediate begin transaction. The
+classifier keeps its own tool-free request, ProviderSelection, limits, cancellation
+and proposal protocol. The delegated-routing wrapper forwards the same scope
+while preserving original budget reservation and conservative paid settlement.
+
+The original begin transaction also appends a local
+`routing.classifier_started` fact linked to the existing operation and attempt.
+It is excluded from generic commit pages and semantic export. The typed
+`routing_harness_admission` read requires the operation owner and current Session
+access, plus current private-candidate authority for managed evidence. It checks
+the original local Store/Agent/attempt and exact pin without requiring the old
+branch head to remain current. Outer `None` means no captured fact; inner `None`
+means explicitly fixed-host; a binding means exact managed admission. Historical
+source provenance is never promoted into evidence that selected Hooks executed.
+
+The expanded Store scenario covers stale R2 and wrong-Agent refusal before Hooks,
+provider or paid begin; host-before-R1 ordering after a test-only future default
+change; explicit fixed-host compatibility; revocation during awaited Before and
+After Hooks; preservation of paid 7-input/5-output usage; no repeat provider call;
+private inspection, generic-page exclusion and reopen after branch advancement.
+Real activation remains blocked by outstanding routing custody. The fixture's
+manual future-default mutation does not qualify overlapping production closures.
+
+**Validation, installed Rust/Cargo 1.95.0, all Cargo commands locked/offline:**
+
+| Scope | Selection | Result |
+|---|---|---|
+| Entry resolver baseline | Root lib, no defaults, `mcp-server,client`, exact original-driver scenario | 1 passed |
+| Core routing | `aw-agent-core`, no defaults, `routing`, lib `routing::tests::` | 2 passed |
+| Expanded Store scenario | `aw-store`, `routing`, exact retained-identity scenario | 1 passed; also included below |
+| Store routing | `aw-store`, `routing,pipelines`, lib `routing::tests::` | 9 passed |
+| Store pipelines | Same package/features, lib `pipelines::tests::` | 8 passed |
+| Native admission/recovery | `aw-host`, `harness,service`, test `harness_admission` | 1 passed |
+| Delegated routing | `aw-cli --bin aw`, `typed_routing_planner_and_guardian_step_gate_use_same_parent_actor` | 1 passed |
+
+The final core/Store/native/delegation selections cover **21 distinct tests**;
+the entry driver baseline is separate. Expanded Store reruns are the same test.
+The first delegated-routing filter used the library target and selected zero;
+the corrected binary invocation selected and passed the actual test. No failed
+assertion remains. All owned job output was inspected and acknowledged.
+
+Strict/check commands passed:
+
+```sh
+cargo clippy -p aw-agent-core --no-default-features --features routing --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-agent-core --no-default-features --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-cli -p aw-agent-core -p aw-store -p aw-host --features aw-host/harness,aw-store/routing,aw-store/pipelines --lib --locked --offline --no-deps -- -D warnings
+cargo clippy -p aw-cli --bin aw --features aw-host/harness --locked --offline --no-deps -- -D warnings
+cargo check -p aw-cli --locked --offline
+cargo check -p aw-cli --no-default-features --features minimal --locked --offline
+```
+
+Edition-2021 formatting (`skip_children=true`) passed for all **27** scoped dirty
+Rust roots, and scoped `git diff --check` passed. Normal dependency trees still
+show dependency-free aw-control/no-defaults and aw-agent-kernel/alloc; host+harness
+has no aw-store/rusqlite dependency. Strict targets are warning-free. The reduced
+entry driver build retains the pre-existing `bind_execution_owner` warning;
+minimal CLI retains `configured_agent_options` / `local_provider_account` warnings.
+Pinned Rust 1.98.1, whole-workspace/platform checks and performance remain unqualified.
+
+Independent review found no concrete blocker in exact admission, private evidence,
+current-authority fences or original paid settlement. Scope is now 27 modified
+Rust paths, one inherited manifest change and eight documentation paths:
+34 tracked modifications plus the two existing untracked handoff documents.
+The scoped index is empty. No commit, push, tag, release, deployment, history
+rewrite or new worktree; reserved UX/staging and the physical Sandbox were untouched.
+
+**Next:** define exact admission and durable custody for the remaining auxiliary
+owners through their existing journals before extending managed Hook selection.
+Overlapping older closures, continuation/state retirement, broader ContextProgram/
+Strategy, remaining typed/public component contracts and the full HP-1–3/V1–V7
+foundation exit remain open. Do not weaken current routing quiescence or infer
+those gates from the captured executor's retained R1 test.

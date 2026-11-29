@@ -18,7 +18,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 /// Trusted native installation capability bound to an existing caller and origin.
 ///
 /// Implementations acquire the original Agent owner and call
-/// `Harnesses::activate_installed` with its actual native Agent. They retain
+/// `Harnesses::activate_installed` or `Harnesses::activate_prepared` with its
+/// actual native Agent. They retain
 /// entered mutation work through response loss; requests never supply code,
 /// provider identity, a replacement runtime, or an authority grant.
 pub trait HarnessActivator: Send + Sync {
@@ -1141,6 +1142,10 @@ fn host_error(error: Error, effect_state: EffectState) -> ControlError {
         Error::Limit(_) => (
             ErrorCode::LimitExceeded,
             "The operation exceeds a supported owner or data bound.",
+        ),
+        Error::Unavailable(_) => (
+            ErrorCode::Unavailable,
+            "A required exact native resource is unavailable.",
         ),
         Error::Config(_) | Error::Protocol(_) => (
             ErrorCode::InvalidArgument,

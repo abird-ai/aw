@@ -6,11 +6,12 @@ Owner: @chatgpt-aw-harness-design (plan coordination)
 Date: 2026-11-28 (Asia/Singapore)
 Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 
-Status: **Detailed planning authorized; all runtime implementation phases pending.**
+Status: **Foundation implementation in progress; current checkpoints and open gates are recorded in [TODO](TODO.md).**
 The user accepted the design direction and requires HP-1–3 to establish the whole
 shared foundation and declared API surfaces before later components evolve independently.
-This document records that boundary and the implementation contracts. It does not
-claim runtime changes, a new release, or completion of existing DL-200 gates.
+This document records that boundary and the implementation contracts. Executable
+subsets are identified in FOUNDATIONS.md and API_AND_PROTOCOLS.md; this plan does
+not claim a new release or completion of existing DL-200 gates.
 
 ## 1. Reading order and document ownership
 

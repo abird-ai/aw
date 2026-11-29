@@ -1,7 +1,7 @@
-//! Adoption and bounded updates of a fixed native Agent composition.
+//! Adoption and bounded updates of an exact native Agent composition.
 //! This module owns no component registry or execution authority.
 
-use crate::{Agent, Error, ProviderSelection, Result};
+use crate::{Agent, AgentExecutionBinding, Error, Extension, ProviderSelection, Result};
 use aw_agent_kernel::envelope::Budget;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -32,12 +32,42 @@ impl HarnessExecutionPin {
     }
 }
 
+/// Exact native composition and original Agent owner captured for one execution.
+/// This evidence grants no authority; the operation's journal must authorize it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HarnessExecutionScope {
+    binding: AgentExecutionBinding,
+    pin: HarnessExecutionPin,
+}
+
+impl HarnessExecutionScope {
+    #[cfg(feature = "routing")]
+    pub(crate) fn new(binding: AgentExecutionBinding, pin: HarnessExecutionPin) -> Self {
+        Self { binding, pin }
+    }
+
+    pub fn binding(&self) -> &AgentExecutionBinding {
+        &self.binding
+    }
+
+    pub fn pin(&self) -> &HarnessExecutionPin {
+        &self.pin
+    }
+}
+
 pub(crate) struct FrozenHarness {
     pub pin: HarnessExecutionPin,
     pub selection: ProviderSelection,
     pub limits: Budget,
+    // The original Turn dispatcher sees fixed host hooks followed by the
+    // selected harness segment. Routing can capture this same exact chain;
+    // other auxiliary owners keep their fixed chain.
+    pub effective_extensions: Vec<Arc<dyn Extension>>,
     // Lifetime custody only. Invocation stays on the original typed owners.
     pub _custody: Arc<dyn Send + Sync>,
+    // Current selected-hook custody can change without replacing original
+    // provider/tool/component custody. The initial preparation remains retained.
+    pub _hook_custody: Arc<dyn Send + Sync>,
 }
 
 impl FrozenHarness {
@@ -57,9 +87,11 @@ impl FrozenHarness {
 ///
 /// A trusted host can commit its durable binding while holding this guard, then
 /// install without another fallible runtime step. Dropping it changes nothing.
-/// Existing tools, hooks, grants, history and journal remain in their owners.
-/// Replacement retains the original provider selection and concrete custody;
-/// only instructions, execution ceilings and their exact binding pin change.
+/// Existing tools, fixed host hooks, grants, history and journal retain their
+/// owners. Replacement preserves original provider selection and custody.
+/// Explicitly selected hooks form a replaceable suffix of the original Turn
+/// chain. Routing captures that exact chain with its original Agent scope;
+/// other auxiliary executors retain their fixed host configuration.
 #[must_use = "commit the matching host binding, then install; dropping leaves the Agent unchanged"]
 pub struct FrozenHarnessInstallation<'a> {
     pub(crate) agent: &'a mut Agent,

@@ -163,6 +163,7 @@ fn harness_definition() -> aw_control::HarnessDefinition {
     });
     HarnessDefinition {
         definition_schema: 1,
+        hooks: None,
         name: "private fixture".into(),
         instructions: vec![format!(
             "Private candidate instructions: {}",

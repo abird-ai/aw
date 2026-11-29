@@ -5,7 +5,7 @@ Co-authors: ChatGPT GPT-6 Astra Pro
 Owner: @chatgpt-aw-harness-design (plan coordination)
 Date: 2026-11-28 (Asia/Singapore)
 Base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
-Status: **HP-1 in progress: native Agent operations use their original owners; shared control-v2, attached Rust and an optional MCP tools adapter cover keyed Agent creation, revision-checked close, state/access management, staged Inputs, direct send, exact-Turn observation/cancel and original-operation lookup. The MCP CLI drives its existing root Agent with bounded wake hints and joined shutdown. Repeatable Agent/Turn snapshots and bounded watches share the original Store across native, attached and MCP surfaces. Normalized composition and frozen native preparation now provide exact dependency metadata, semantic diffs and retained concrete bindings. Durable private candidates now support prepare/get/fork/diff through native, shared control, attached Rust and MCP. Initial frozen native adoption now applies instructions/limits to the original Agent and records exact admitted-Turn identity. Binding reads span native, attached Rust and MCP. Original pipeline and retry admissions retain their own harness constraints before Prompt projection and final Turn admission. Routing carries those constraints into the working Turn; planners and child routing revalidate original source authority. Keyed native activation now changes instructions/limits over the same installed components with exact restart restoration. Configured shared Control, attached Rust and MCP now activate compatible candidates through the original adopted Agent driver. EventType, EventHandler, Hook and View definitions now share atomic native extension publication with coherent snapshots and exact local handles. Checked preparation resolves declared graph references and retains original snapshot/native custody. Hooks also record stable implementation revisions, with explicit native selection through the original Agent pipeline; the journaled scenario exercises real Prompt contributions and unchanged R1 execution after R2 publication. Harness component replacement and overlapping older native closures remain pending. HP-1–3 foundation exit remains open; see [TODO](TODO.md) for delivered scope and checks.**
+Status: **HP-1 in progress: native Agent operations use their original owners; shared control-v2, attached Rust and an optional MCP tools adapter cover keyed Agent creation, revision-checked close, state/access management, staged Inputs, direct send, exact-Turn observation/cancel and original-operation lookup. The MCP CLI drives its existing root Agent with bounded wake hints and joined shutdown. Repeatable Agent/Turn snapshots and bounded watches share the original Store across native, attached and MCP surfaces. Normalized composition and frozen native preparation now provide exact dependency metadata, semantic diffs and retained concrete bindings. Durable private candidates now support prepare/get/fork/diff through native, shared control, attached Rust and MCP. Initial frozen native adoption now applies instructions/limits to the original Agent and records exact admitted-Turn identity. Binding reads span native, attached Rust and MCP. Original pipeline and retry admissions retain their own harness constraints before Prompt projection and final Turn admission. Routing carries those constraints into the working Turn; planners and child routing revalidate original source authority. Keyed native activation now changes instructions/limits over the same installed components with exact restart restoration. Configured shared Control, attached Rust and MCP now activate compatible candidates through the original adopted Agent driver. EventType, EventHandler, Hook and View definitions now share atomic native extension publication with coherent snapshots and exact local handles. Checked preparation resolves declared graph references and retains original snapshot/native custody. Hooks record stable implementation revisions. The current uncommitted work adds schema-2 ordered native Hook selection and replacement of the original Agent's Turn suffix through exact snapshot preparation and existing activation CAS. The preserved slice's feature warning, strict cuts, adapter/Store and dependency checks are resolved. An optional trusted native preparation resolver on the original adopted Agent driver now enables changed selections through configured shared Control, attached Rust and MCP; unchanged composition retains installed handles without resolving. Schema-1 bytes and hashes remain compatible. Routing now captures the adopted Agent's exact Hook chain and owner scope, validates that selection through its original journal, and records private admission evidence with the original paid attempt. Other auxiliary admission, overlapping older native closures and continuation/state retirement remain pending. HP-1–3 foundation exit remains open; see [TODO](TODO.md) for delivered scope and checks.**
 
 ## Goal
 
@@ -22,6 +22,9 @@ planning change is confined to this directory and authored through L5. The reser
 UX plan and frozen physical Sandbox implementation remain outside this work.
 
 ## Start here
+
+Current recovery and full historical context: [November 29 comprehensive handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md).
+Copy-ready continuation: [next-agent prompt](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
 Read [IMPLEMENTATION.md](IMPLEMENTATION.md) for the phase map, dependencies,
 milestones, Rust engineering rules and focused verification strategy.
@@ -107,13 +110,15 @@ HP-1 through HP-10 are local work packages, not additional global AW phases.
 The plan maps into DL-200 Phases 4–6 and their existing foundations/qualification;
 the coordinator's queue and ownership remain authoritative.
 
-Source was inspected at Base. Product version is 0.15.0; actual Store source
-reports schema v62. Some overview prose still says v33; allocate the next schema
-number only after checking source at implementation time. Canonical Agent-facing
-adaptation of existing Session-oriented routing/pipeline internals is explicit.
+The design-source audit used Base and Store schema 62. Current implementation
+retains product version 0.15.0 and uses Store schema 66. Some overview prose still
+says v33; source remains authoritative, and a future migration must check its
+actual parent. Canonical Agent-facing adaptation of existing Session-oriented
+routing/pipeline internals is explicit.
 
 Implementation now advances through the native and attached checkpoints recorded
 in [TODO](TODO.md), including focused runtime checks. This plan's original Base
 remains the design baseline; each checkpoint records its implementation baseline.
-The complete foundation, MCP, live revision activation and physical-containment
-qualification remain open.
+The complete foundation, broader MCP coverage, executable shared component
+replacement and physical-containment qualification remain open. The delivered
+MCP subset and configured compatible activation are recorded in the checkpoints.

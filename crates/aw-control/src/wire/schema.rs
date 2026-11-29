@@ -65,6 +65,13 @@ pub(super) fn harness_settings_schema(generator: &mut SchemaGenerator) -> Schema
     schema
 }
 
+// Optional on the wire, but a present selection is always an array, never null.
+pub(super) fn harness_hooks_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = <Vec<ComponentRef>>::json_schema(generator);
+    schema.insert("maxItems".into(), Value::from(MAX_HARNESS_HOOKS));
+    schema
+}
+
 impl HarnessDefinition {
     /// Bounded portable authoring shape; normalization checks graph semantics.
     pub fn schema() -> Value {

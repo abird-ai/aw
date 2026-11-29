@@ -402,7 +402,16 @@ impl Agent {
     }
     #[cfg(feature = "routing")]
     pub fn routing_executor(&self) -> Result<crate::RoutingExecutor> {
-        crate::RoutingExecutor::new(self.extensions.clone(), self.options.hook_timeout)
+        match &self.frozen_harness {
+            Some(harness) => crate::RoutingExecutor::from_harness(
+                harness,
+                self.execution_binding.as_ref().ok_or(Error::Denied(
+                    "harness routing requires the original Agent execution binding",
+                ))?,
+                self.options.hook_timeout,
+            ),
+            None => crate::RoutingExecutor::new(self.extensions.clone(), self.options.hook_timeout),
+        }
     }
     #[cfg(feature = "planner")]
     pub fn planner_executor(&self) -> Result<crate::PlannerExecutor> {
@@ -429,6 +438,19 @@ impl Agent {
 
     pub fn harness_execution_pin(&self) -> Option<&crate::HarnessExecutionPin> {
         self.frozen_harness.as_ref().map(|harness| &harness.pin)
+    }
+
+    /// Retain the current Hook chain and its native custody across installation.
+    /// Hosts release this opaque lifetime guard after leaving admission locks so
+    /// final native cleanup cannot reenter a locked owner. It grants no access to
+    /// the retained components and changes no execution or retirement policy.
+    pub fn retain_harness_hook_custody(&self) -> Option<impl Send + Sync + 'static> {
+        self.frozen_harness.as_ref().map(|harness| {
+            (
+                harness.effective_extensions.clone(),
+                harness._hook_custody.clone(),
+            )
+        })
     }
 
     /// Revalidate and retain the original provider of an adopted native harness.
@@ -460,9 +482,37 @@ impl Agent {
         limits: aw_agent_kernel::envelope::Budget,
         custody: T,
     ) -> Result<crate::FrozenHarnessInstallation<'_>> {
+        self.prepare_frozen_harness_with_hooks(
+            pin,
+            system_prompt,
+            limits,
+            Vec::new(),
+            Arc::new(custody),
+        )
+    }
+
+    /// Stage exact native adoption with an ordered harness Hook segment.
+    ///
+    /// Fixed host extensions run first and remain installed. Selected hooks run
+    /// afterward through the original Turn dispatcher, with its validation,
+    /// cancellation and continuation gates. Routing executors capture this
+    /// chain with its exact Agent scope; other auxiliary executors keep their
+    /// original fixed host extensions.
+    /// The trusted host resolves exact hooks and commits their matching durable
+    /// binding before installing this guard. Custody is retained only for its
+    /// lifetime; it is never downcast or invoked and conveys no authority.
+    pub fn prepare_frozen_harness_with_hooks(
+        &mut self,
+        pin: crate::HarnessExecutionPin,
+        system_prompt: String,
+        limits: aw_agent_kernel::envelope::Budget,
+        ordered_hooks: Vec<Arc<dyn Extension>>,
+        custody: Arc<dyn Send + Sync>,
+    ) -> Result<crate::FrozenHarnessInstallation<'_>> {
         self.require_unfrozen_harness()?;
         pin.validate()?;
         self.validate_frozen_harness_preparation(&system_prompt, limits)?;
+        let effective_extensions = self.prepare_harness_hook_chain(ordered_hooks)?;
         let selection = self.default_pool.select(
             &self.default_actor,
             &self.default_account.id,
@@ -474,7 +524,9 @@ impl Agent {
                 pin,
                 selection,
                 limits,
-                _custody: Arc::new(custody),
+                effective_extensions,
+                _custody: custody.clone(),
+                _hook_custody: custody,
             },
             system_prompt,
         })
@@ -518,13 +570,62 @@ impl Agent {
             pin: next,
             selection: current.selection.clone(),
             limits,
+            effective_extensions: current.effective_extensions.clone(),
             _custody: current._custody.clone(),
+            _hook_custody: current._hook_custody.clone(),
         };
         Ok(crate::FrozenHarnessInstallation {
             agent: self,
             harness,
             system_prompt,
         })
+    }
+
+    /// Stage replacement of the selected Hook segment together with the exact
+    /// next binding, instructions and limits. Fixed host extensions and original
+    /// provider/tool custody remain retained. Rejected preparation or a dropped
+    /// guard leaves the complete installed chain unchanged.
+    pub fn prepare_frozen_harness_replacement_with_hooks(
+        &mut self,
+        expected: &crate::HarnessExecutionPin,
+        next: crate::HarnessExecutionPin,
+        system_prompt: String,
+        limits: aw_agent_kernel::envelope::Budget,
+        ordered_hooks: Vec<Arc<dyn Extension>>,
+        hook_custody: Arc<dyn Send + Sync>,
+    ) -> Result<crate::FrozenHarnessInstallation<'_>> {
+        let mut installation =
+            self.prepare_frozen_harness_replacement(expected, next, system_prompt, limits)?;
+        let effective_extensions = installation
+            .agent
+            .prepare_harness_hook_chain(ordered_hooks)?;
+        installation.harness.effective_extensions = effective_extensions;
+        installation.harness._hook_custody = hook_custody;
+        Ok(installation)
+    }
+
+    fn prepare_harness_hook_chain(
+        &self,
+        ordered_hooks: Vec<Arc<dyn Extension>>,
+    ) -> Result<Vec<Arc<dyn Extension>>> {
+        let count = self.extensions.len().saturating_add(ordered_hooks.len());
+        if count > crate::limits::MAX_EXTENSIONS {
+            return Err(Error::Limit("too many extensions"));
+        }
+        let mut effective = Vec::with_capacity(count);
+        effective.extend(self.extensions.iter().cloned());
+        effective.extend(ordered_hooks);
+        crate::extension::validate_extensions(&effective)?;
+        Ok(effective)
+    }
+
+    // Immutable for the lifetime of the Turn's exclusive Agent borrow; changed
+    // only through the original staged native installation.
+    fn turn_extensions(&self) -> &[Arc<dyn Extension>] {
+        self.frozen_harness.as_ref().map_or_else(
+            || self.extensions.as_slice(),
+            |harness| harness.effective_extensions.as_slice(),
+        )
     }
 
     fn validate_frozen_harness_preparation(
@@ -604,9 +705,9 @@ impl Agent {
     }
 
     /// Allocate a fresh Agent execution identity while preserving only the
-    /// embedding host's provider/tool configuration. Conversation, journal,
+    /// embedding host's provider/tool and fixed hook configuration. Conversation, journal,
     /// Session binding, causal execution scope, reconciliation state and
-    /// provider-private continuation are deliberately not carried across.
+    /// provider-private continuation and selected harness hooks are not carried across.
     pub fn fresh_execution_identity(&self) -> Result<Self> {
         self.options.validate()?;
         self.tool_policy.validate()?;
@@ -776,7 +877,7 @@ impl Agent {
     /// Host-only extension metadata. Remote manifest names do not authorize
     /// gates; approval is a separate host decision before registration.
     pub fn registered_extension_names(&self) -> Vec<String> {
-        self.extensions
+        self.turn_extensions()
             .iter()
             .map(|extension| extension.name().to_owned())
             .collect()
@@ -973,9 +1074,10 @@ impl Agent {
         self.conversation.context_blocks()
     }
 
-    /// Build the same public provider context used by Chat without admitting a
-    /// conversation turn. Trusted hosts use this only with the journaled,
-    /// tool-free AuxiliaryExecutor for side questions/generated metadata.
+    /// Build authorized public conversation context with fixed host hooks,
+    /// without admitting a Turn or inheriting its selected harness hooks.
+    /// Trusted hosts use this with the independently journaled, tool-free
+    /// AuxiliaryExecutor for side questions/generated metadata.
     pub async fn auxiliary_messages(
         &self,
         selected: &ProviderSelection,
@@ -1427,7 +1529,7 @@ impl Agent {
             identity,
         };
         messages = crate::hooks::dispatch_extension(
-            &self.extensions,
+            self.turn_extensions(),
             context,
             crate::extension::HookEvent::Prompt {
                 input: input.to_owned(),
@@ -1568,7 +1670,7 @@ impl Agent {
         }
         self.hook_observer_failures.fetch_add(
             crate::hooks::observe_extension(
-                &self.extensions,
+                self.turn_extensions(),
                 hook_context!(),
                 HookStage::Turn,
                 "turn_started",
@@ -1616,7 +1718,7 @@ impl Agent {
             )?;
             self.hook_observer_failures.fetch_add(
                 crate::hooks::observe_extension(
-                    &self.extensions,
+                    self.turn_extensions(),
                     hook_context!(),
                     HookStage::Event,
                     "agent_started",
@@ -1880,7 +1982,7 @@ impl Agent {
                     }
                     self.hook_observer_failures.fetch_add(
                         crate::hooks::observe_extension(
-                            &self.extensions,
+                            self.turn_extensions(),
                             hook_context!(),
                             HookStage::Output,
                             "provider_attempt_recorded",
@@ -1934,7 +2036,7 @@ impl Agent {
                 }
                 self.hook_observer_failures.fetch_add(
                     crate::hooks::observe_extension(
-                        &self.extensions,
+                        self.turn_extensions(),
                         hook_context!(),
                         HookStage::Message,
                         "assistant_recorded",
@@ -2011,7 +2113,7 @@ impl Agent {
                     }
                     let approval = controlled(
                         crate::hooks::dispatch_extension(
-                            &self.extensions,
+                            self.turn_extensions(),
                             hook_context!(),
                             crate::extension::HookEvent::ToolCall {
                                 call: call.clone(),
@@ -2865,7 +2967,7 @@ impl Agent {
                             );
                             let public = controlled(
                                 crate::hooks::dispatch_extension(
-                                    &self.extensions,
+                                    self.turn_extensions(),
                                     hook_context!(),
                                     crate::extension::HookEvent::ToolResult {
                                         call: call.clone(),
@@ -3063,7 +3165,7 @@ impl Agent {
                             );
                             let public = controlled(
                                 crate::hooks::dispatch_extension(
-                                    &self.extensions,
+                                    self.turn_extensions(),
                                     hook_context!(),
                                     crate::extension::HookEvent::ToolResult {
                                         call: call.clone(),
@@ -3216,7 +3318,7 @@ impl Agent {
         let turn = self.conversation.record(turn)?;
         self.hook_observer_failures.fetch_add(
             crate::hooks::observe_extension(
-                &self.extensions,
+                self.turn_extensions(),
                 hook_context!(),
                 HookStage::Lifecycle,
                 "turn_settled",
@@ -3227,7 +3329,7 @@ impl Agent {
         );
         self.hook_observer_failures.fetch_add(
             crate::hooks::observe_extension(
-                &self.extensions,
+                self.turn_extensions(),
                 hook_context!(),
                 HookStage::Turn,
                 "turn_ended",

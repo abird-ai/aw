@@ -184,6 +184,17 @@ impl HostAgentClose {
         BoundAgentDriver::start(agent, selection, self.root.clone())
     }
 
+    /// Drive an adopted Agent with trusted effect-free native preparation.
+    /// The resolver supplies exact installed components; it grants no authority.
+    pub fn start_driver_with_harness_resolver(
+        &self,
+        agent: Agent,
+        selection: ProviderSelection,
+        resolver: Arc<dyn aw_host::HarnessResolver>,
+    ) -> Result<BoundAgentDriver> {
+        BoundAgentDriver::start_with_harness_resolver(agent, selection, self.root.clone(), resolver)
+    }
+
     fn canonical_ref<'a>(&'a self, reference: &'a str) -> Result<&'a str> {
         if reference == "." {
             return Ok(self.root.canonical_ref());

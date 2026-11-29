@@ -10,7 +10,9 @@ use std::{
     io::{self, Write},
 };
 
-pub const HARNESS_DEFINITION_SCHEMA: u32 = 1;
+/// Latest authoring schema; schema 1 remains readable without an ordered Hook selection.
+pub const HARNESS_DEFINITION_SCHEMA: u32 = 2;
+pub const MAX_HARNESS_HOOKS: usize = 32;
 pub const MAX_HARNESS_COMPONENTS: usize = 64;
 pub const MAX_COMPONENT_DEPENDENCIES: usize = 32;
 pub const MAX_COMPONENT_ID_BYTES: usize = 128;
@@ -150,7 +152,7 @@ pub enum HarnessSetting {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HarnessDefinition {
-    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 1)))]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 2)))]
     pub definition_schema: u32,
     #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 128)))]
     pub name: String,
@@ -170,12 +172,31 @@ pub struct HarnessDefinition {
     pub settings: BTreeMap<String, HarnessSetting>,
     #[cfg_attr(feature = "schema", schemars(length(max = MAX_HARNESS_COMPONENTS)))]
     pub components: Vec<ComponentBinding>,
+    /// Schema 2 invocation order for harness-selected Hooks, after fixed host hooks.
+    /// Schema 1 omits this field; an explicit empty list selects no harness Hooks.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_hooks"
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "super::schema::harness_hooks_schema")
+    )]
+    pub hooks: Option<Vec<ComponentRef>>,
 }
 
 impl HarnessDefinition {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.definition_schema != HARNESS_DEFINITION_SCHEMA {
-            return Err(ValidationError("unsupported harness definition schema"));
+        match (self.definition_schema, &self.hooks) {
+            (1, None) | (2, Some(_)) => {}
+            (1, Some(_)) => {
+                return Err(ValidationError("schema 1 cannot declare ordered hooks"));
+            }
+            (2, None) => {
+                return Err(ValidationError("schema 2 requires an explicit hooks array"));
+            }
+            _ => return Err(ValidationError("unsupported harness definition schema")),
         }
         validate_harness_name(&self.name)?;
         if self.instructions.len() > MAX_HARNESS_INSTRUCTIONS {
@@ -220,6 +241,30 @@ impl HarnessDefinition {
                 ));
             }
         }
+        if let Some(hooks) = &self.hooks {
+            if hooks.len() > MAX_HARNESS_HOOKS {
+                return Err(ValidationError("too many selected harness hooks"));
+            }
+            let mut selected = BTreeSet::new();
+            for hook in hooks {
+                if hook.role != ComponentRole::Hook {
+                    return Err(ValidationError(
+                        "ordered hook selection requires Hook references",
+                    ));
+                }
+                hook.validate()?;
+                if !selected.insert(hook)
+                    || !self
+                        .components
+                        .iter()
+                        .any(|binding| &binding.component == hook)
+                {
+                    return Err(ValidationError(
+                        "ordered hook selection repeats a reference or uses an undeclared binding",
+                    ));
+                }
+            }
+        }
         encoded_bound(self)
     }
 
@@ -245,19 +290,24 @@ impl NormalizedHarness {
         self.0
     }
 
-    /// Schema-1 canonical JSON: fixed struct fields, sorted maps and component
-    /// sets, literal instruction order and text, and no floating-point values.
+    /// Versioned canonical JSON: fixed struct fields, sorted maps and component
+    /// sets, literal instruction/Hook order, and no floating-point values.
+    /// Schema 1 retains its original bytes by omitting the absent Hook selection.
     pub fn canonical_json(&self) -> Result<Vec<u8>, ValidationError> {
         serde_json::to_vec(&self.0)
             .map_err(|_| ValidationError("harness canonical encoding failed"))
     }
 
-    /// SHA-256 of the schema-1 canonical encoding with its fixed domain prefix.
+    /// SHA-256 of canonical encoding with the definition schema's fixed domain.
     /// The digest describes metadata; it is not a revision reference or grant.
     pub fn digest(&self) -> Result<String, ValidationError> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"aw.harness.definition.v1\0");
+        match self.0.definition_schema {
+            1 => hash.update(b"aw.harness.definition.v1\0"),
+            2 => hash.update(b"aw.harness.definition.v2\0"),
+            _ => return Err(ValidationError("unsupported harness definition schema")),
+        }
         hash.update(self.canonical_json()?);
         Ok(format!("{:x}", hash.finalize()))
     }
@@ -266,6 +316,10 @@ impl NormalizedHarness {
         let before = &self.0;
         let after = &after.0;
         let fields = [
+            (
+                HarnessField::DefinitionSchema,
+                before.definition_schema != after.definition_schema,
+            ),
             (HarnessField::Name, before.name != after.name),
             (
                 HarnessField::Instructions,
@@ -275,6 +329,7 @@ impl NormalizedHarness {
             (HarnessField::Strategy, before.strategy != after.strategy),
             (HarnessField::Route, before.route != after.route),
             (HarnessField::Toolset, before.toolset != after.toolset),
+            (HarnessField::Hooks, before.hooks != after.hooks),
             (HarnessField::Limits, before.limits != after.limits),
         ]
         .into_iter()
@@ -324,12 +379,14 @@ impl NormalizedHarness {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum HarnessField {
+    DefinitionSchema,
     Name,
     Instructions,
     Context,
     Strategy,
     Route,
     Toolset,
+    Hooks,
     Limits,
 }
 
@@ -349,7 +406,7 @@ pub struct ComponentChange {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HarnessDiff {
-    #[cfg_attr(feature = "schema", schemars(length(max = 7)))]
+    #[cfg_attr(feature = "schema", schemars(length(max = 9)))]
     pub fields: Vec<HarnessField>,
     #[cfg_attr(feature = "schema", schemars(length(max = 128)))]
     pub settings: Vec<String>,
@@ -518,9 +575,24 @@ where
     deserializer.deserialize_map(Settings)
 }
 
+fn deserialize_hooks<'de, D>(deserializer: D) -> Result<Option<Vec<ComponentRef>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // Missing fields use serde's default; a supplied null is not legacy absence.
+    let hooks = Vec::<ComponentRef>::deserialize(deserializer)?;
+    if hooks.len() > MAX_HARNESS_HOOKS {
+        return Err(de::Error::custom("too many selected harness hooks"));
+    }
+    Ok(Some(hooks))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::{
+        decode_request, Call, OperationKey, PrepareHarnessRequest, Request, RequestId,
+    };
 
     fn definition() -> HarnessDefinition {
         let refs = [
@@ -545,7 +617,7 @@ mod tests {
             })
             .collect();
         HarnessDefinition {
-            definition_schema: HARNESS_DEFINITION_SCHEMA,
+            definition_schema: 1,
             name: "Native authoring".into(),
             instructions: vec![
                 "  Preserve this instruction.\n".into(),
@@ -564,6 +636,7 @@ mod tests {
             },
             settings: BTreeMap::new(),
             components,
+            hooks: None,
         }
     }
 
@@ -575,6 +648,14 @@ mod tests {
         definition.components[1].dependencies = vec![definition.context.clone()];
         let normalized = definition.clone().normalize().unwrap();
         let canonical = normalized.canonical_json().unwrap();
+        assert_eq!(
+            normalized.digest().unwrap(),
+            "be5a6cde60c2727621c7ad7cbc58493938c902e90ef92952ed7ddad1037f7352"
+        );
+        assert!(serde_json::from_slice::<serde_json::Value>(&canonical)
+            .unwrap()
+            .get("hooks")
+            .is_none());
         let mut reordered = definition.clone();
         reordered.components.reverse();
         for binding in &mut reordered.components {
@@ -639,7 +720,7 @@ mod tests {
         invalid.context = invalid.route.clone();
         assert!(invalid.normalize().is_err());
         let mut invalid = definition.clone();
-        invalid.definition_schema += 1;
+        invalid.definition_schema = HARNESS_DEFINITION_SCHEMA + 1;
         assert!(invalid.normalize().is_err());
         let mut invalid = definition.clone();
         invalid.limits.max_model_rounds = 33;
@@ -663,6 +744,93 @@ mod tests {
         );
         assert!(serde_json::from_str::<HarnessDefinition>(&duplicate_settings).is_err());
 
+        // Schema 2 commits the selected invocation sequence, independently of
+        // canonical component-set ordering. Explicit empty differs from legacy.
+        let hooks = ["first", "second"].map(|id| ComponentRef {
+            role: ComponentRole::Hook,
+            owner: "test.owner".into(),
+            id: id.into(),
+            revision: "native-1".into(),
+            contract_version: 1,
+        });
+        let mut explicit = definition.clone();
+        explicit.definition_schema = HARNESS_DEFINITION_SCHEMA;
+        explicit.hooks = Some(hooks.to_vec());
+        explicit
+            .components
+            .extend(hooks.iter().cloned().map(|component| ComponentBinding {
+                component,
+                dependencies: vec![],
+            }));
+        let ordered = explicit.clone().normalize().unwrap();
+        let mut reversed = explicit.clone();
+        reversed.hooks.as_mut().unwrap().reverse();
+        let reversed = reversed.normalize().unwrap();
+        assert_ne!(ordered.digest().unwrap(), reversed.digest().unwrap());
+        let order_diff = ordered.diff(&reversed);
+        assert_eq!(order_diff.fields, vec![HarnessField::Hooks]);
+        assert!(order_diff.components.is_empty());
+        order_diff.validate().unwrap();
+        let mut reordered = explicit.clone();
+        reordered.components.reverse();
+        assert_eq!(
+            ordered.digest().unwrap(),
+            reordered.normalize().unwrap().digest().unwrap()
+        );
+        let request = Request::new(
+            RequestId::new("ordered-hooks").unwrap(),
+            Call::HarnessesPrepare(Box::new(PrepareHarnessRequest {
+                definition: ordered.as_definition().clone(),
+            })),
+            Some(OperationKey::new("prepare:ordered-hooks").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            decode_request(&serde_json::to_vec(&request).unwrap()).unwrap(),
+            request
+        );
+        let mut empty = definition.clone();
+        empty.definition_schema = 2;
+        empty.hooks = Some(vec![]);
+        let empty = empty.normalize().unwrap();
+        assert_ne!(normalized.digest().unwrap(), empty.digest().unwrap());
+        let schema_diff = normalized.diff(&empty);
+        assert_eq!(
+            schema_diff.fields,
+            vec![HarnessField::DefinitionSchema, HarnessField::Hooks]
+        );
+        schema_diff.validate().unwrap();
+        assert!(schema_diff.components.is_empty());
+        assert_eq!(
+            empty.diff(&normalized).fields,
+            vec![HarnessField::DefinitionSchema, HarnessField::Hooks]
+        );
+        assert_eq!(
+            serde_json::to_value(empty.as_definition()).unwrap()["hooks"],
+            serde_json::json!([])
+        );
+        let mut undeclared = hooks[0].clone();
+        undeclared.revision = "native-2".into();
+        for selection in [
+            None,
+            Some(vec![hooks[0].clone(), hooks[0].clone()]),
+            Some(vec![definition.strategy.clone()]),
+            Some(vec![undeclared]),
+            Some(vec![hooks[0].clone(); MAX_HARNESS_HOOKS + 1]),
+        ] {
+            let mut invalid = explicit.clone();
+            invalid.hooks = selection;
+            assert!(invalid.normalize().is_err());
+        }
+        let mut legacy_with_selection = definition.clone();
+        legacy_with_selection.hooks = Some(vec![]);
+        assert!(legacy_with_selection.normalize().is_err());
+        for value in [definition.clone(), explicit] {
+            let mut value = serde_json::to_value(value).unwrap();
+            value["hooks"] = serde_json::Value::Null;
+            assert!(serde_json::from_value::<HarnessDefinition>(value).is_err());
+        }
+
         let kernel = Budget::try_from(definition.limits).unwrap();
         assert!(kernel.valid());
         assert!(normalize_component_bindings(Vec::new()).unwrap().is_empty());
@@ -671,6 +839,14 @@ mod tests {
         {
             let schema = HarnessDefinition::schema();
             assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(schema["properties"]["definition_schema"]["maximum"], 2);
+            assert_eq!(schema["properties"]["hooks"]["type"], "array");
+            assert_eq!(schema["properties"]["hooks"]["maxItems"], MAX_HARNESS_HOOKS);
+            assert!(!schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "hooks"));
             assert_eq!(
                 schema["properties"]["components"]["maxItems"],
                 MAX_HARNESS_COMPONENTS

@@ -9,6 +9,7 @@ enum DriverCommand {
     Activate {
         operation_key: String,
         request: aw_control::ActivateHarnessRequest,
+        preparation: Option<aw_host::NativeHarnessPreparation>,
         reply: mpsc::SyncSender<Result<aw_control::HarnessActivationReceipt>>,
     },
 }
@@ -16,6 +17,7 @@ enum DriverCommand {
 struct DriverHarnessActivator {
     close: Arc<RootAgentClose>,
     wake: Arc<DriverWake>,
+    resolver: Option<Arc<dyn aw_host::HarnessResolver>>,
 }
 
 impl DriverHarnessActivator {
@@ -33,6 +35,65 @@ impl DriverHarnessActivator {
             aw_store::HarnessActivationStart::Replay(receipt) => Ok(Some(receipt)),
             aw_store::HarnessActivationStart::Prepared(_) => Ok(None),
         }
+    }
+
+    fn require_idle(&self) -> Result<()> {
+        if self.wake.stopping.load(Ordering::Acquire) || self.wake.control.is_closing() {
+            return Err(Error::Conflict("bound Agent driver is stopping or closing"));
+        }
+        if self
+            .wake
+            .control
+            .active_cancel
+            .lock()
+            .map_err(|_| Error::Storage("live Agent cancellation state poisoned"))?
+            .is_some()
+        {
+            return Err(Error::Conflict("native activation requires an idle Agent"));
+        }
+        Ok(())
+    }
+
+    fn resolve(
+        &self,
+        request: &aw_control::ActivateHarnessRequest,
+    ) -> Result<Option<aw_host::NativeHarnessPreparation>> {
+        let Some(resolver) = &self.resolver else {
+            return Ok(None);
+        };
+        let binding = self
+            .close
+            .store
+            .host_harness_binding(
+                &self.close.actor,
+                &self.close.canonical_ref,
+                request.agent_ref.as_str(),
+            )?
+            .ok_or(Error::Conflict(
+                "native activation requires an adopted harness",
+            ))?;
+        let previous = self.close.store.host_harness_get(
+            &self.close.actor,
+            &self.close.canonical_ref,
+            &binding.revision,
+        )?;
+        let candidate = self.close.store.host_harness_get(
+            &self.close.actor,
+            &self.close.canonical_ref,
+            request.revision.as_str(),
+        )?;
+        let before = &previous.definition;
+        let after = &candidate.definition;
+        // Unchanged composition keeps the exact installed handles even if a
+        // resolver is temporarily unavailable. Final compatibility stays with
+        // the original activation service; this only avoids unnecessary work.
+        if before.definition_schema == after.definition_schema
+            && before.hooks == after.hooks
+            && before.components == after.components
+        {
+            return Ok(None);
+        }
+        resolver.resolve(&candidate).map(Some)
     }
 }
 
@@ -59,7 +120,11 @@ impl aw_host::HarnessActivator for DriverHarnessActivator {
         if let Some(receipt) = self.replay(operation_key, request)? {
             return Ok(receipt);
         }
-        let receiver = {
+        self.require_idle()?;
+        // Resolve only authorized immutable metadata, outside the Queue claim
+        // fence. The callback receives no Agent, Store or invocation authority.
+        let preparation = self.resolve(request)?;
+        let (receiver, sent) = {
             let _admission = self
                 .wake
                 .admission
@@ -70,36 +135,28 @@ impl aw_host::HarnessActivator for DriverHarnessActivator {
             if let Some(receipt) = self.replay(operation_key, request)? {
                 return Ok(receipt);
             }
-            if self.wake.stopping.load(Ordering::Acquire) || self.wake.control.is_closing() {
-                return Err(Error::Conflict("bound Agent driver is stopping or closing"));
-            }
-            if self
-                .wake
-                .control
-                .active_cancel
-                .lock()
-                .map_err(|_| Error::Storage("live Agent cancellation state poisoned"))?
-                .is_some()
-            {
-                return Err(Error::Conflict("native activation requires an idle Agent"));
-            }
+            self.require_idle()?;
             // A self-MCP call during a Turn fails before enqueue instead of
             // waiting for its own caller to finish.
             let (reply, receiver) = mpsc::sync_channel(1);
-            match self.wake.sender.try_send(DriverCommand::Activate {
+            let sent = self.wake.sender.try_send(DriverCommand::Activate {
                 operation_key: operation_key.to_owned(),
                 request: request.clone(),
+                preparation,
                 reply,
-            }) {
-                Ok(()) => receiver,
-                Err(TrySendError::Full(_)) => {
-                    return Err(Error::Conflict("bound Agent command queue is full"));
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    return Err(Error::Conflict("bound Agent driver is unavailable"));
-                }
-            }
+            });
+            (receiver, sent)
         };
+        // Rejected native custody is released only after the admission fence.
+        match sent {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                return Err(Error::Conflict("bound Agent command queue is full"));
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(Error::Conflict("bound Agent driver is unavailable"));
+            }
+        }
         receiver.recv().map_err(|_| {
             Error::Conflict("native activation reply was lost; recover the original operation key")
         })?
@@ -202,7 +259,30 @@ impl BoundAgentDriver {
         selection: ProviderSelection,
         close: Arc<RootAgentClose>,
     ) -> Result<Self> {
+        Self::start_inner(agent, selection, close, None)
+    }
+
+    /// Attach trusted native resolution to this already-adopted Agent only.
+    /// Resolution runs before command admission and must not wait on the Agent.
+    pub fn start_with_harness_resolver(
+        agent: Agent,
+        selection: ProviderSelection,
+        close: Arc<RootAgentClose>,
+        resolver: Arc<dyn aw_host::HarnessResolver>,
+    ) -> Result<Self> {
+        Self::start_inner(agent, selection, close, Some(resolver))
+    }
+
+    fn start_inner(
+        agent: Agent,
+        selection: ProviderSelection,
+        close: Arc<RootAgentClose>,
+        resolver: Option<Arc<dyn aw_host::HarnessResolver>>,
+    ) -> Result<Self> {
         close.owner.verify_rpc_agent(&agent)?;
+        if resolver.is_some() && agent.harness_execution_pin().is_none() {
+            return Err(Error::Denied("native resolution requires an adopted Agent"));
+        }
         if agent
             .execution_binding()
             .map(|binding| binding.canonical_ref())
@@ -214,7 +294,7 @@ impl BoundAgentDriver {
         close
             .router
             .attach_live_wake(&close.canonical_ref, &close.owner, wake.clone())?;
-        Self::spawn_registered(agent, selection, close, wake, receiver)
+        Self::spawn_registered(agent, selection, close, wake, receiver, resolver)
     }
 
     fn spawn_registered(
@@ -223,11 +303,13 @@ impl BoundAgentDriver {
         close: Arc<RootAgentClose>,
         wake: Arc<DriverWake>,
         receiver: mpsc::Receiver<DriverCommand>,
+        resolver: Option<Arc<dyn aw_host::HarnessResolver>>,
     ) -> Result<Self> {
         let harness_activator = agent.harness_execution_pin().map(|_| {
             Arc::new(DriverHarnessActivator {
                 close: close.clone(),
                 wake: wake.clone(),
+                resolver,
             }) as Arc<dyn aw_host::HarnessActivator>
         });
         let canonical_ref = close.canonical_ref.clone();
@@ -381,7 +463,7 @@ pub(super) fn activate(
         }
     }
     let driver =
-        BoundAgentDriver::spawn_registered(agent, selection, close, wake.clone(), receiver)?;
+        BoundAgentDriver::spawn_registered(agent, selection, close, wake.clone(), receiver, None)?;
     agent_jobs::LiveAgentWake::wake(wake.as_ref())?;
     Ok(Some(driver.detach()))
 }
@@ -430,6 +512,11 @@ fn drive(
                 }
                 break;
             }
+            // Cold activation may release the last native Hook or bundle owner.
+            // Retain both installed and candidate custody outside the fence;
+            // these vectors stay empty on ordinary Queue/Turn work.
+            let mut retired_harnesses = Vec::new();
+            let mut processed_preparations = Vec::new();
             let claimed = {
                 let _admission = wake
                     .admission
@@ -455,9 +542,13 @@ fn drive(
                     if let DriverCommand::Activate {
                         operation_key,
                         request,
+                        preparation,
                         reply,
                     } = next
                     {
+                        retired_harnesses.push(agent.retain_harness_hook_custody());
+                        processed_preparations.push(preparation);
+                        let prepared = processed_preparations.last().and_then(Option::as_ref);
                         let activated = (|| {
                             let project = close
                                 .canonical_ref
@@ -471,9 +562,22 @@ fn drive(
                                 &close.canonical_ref,
                                 project,
                             )?;
-                            aw_host::Service::from_store(close.store.clone())
-                                .harnesses()
-                                .activate_installed(&context, &operation_key, &request, &mut agent)
+                            let service = aw_host::Service::from_store(close.store.clone());
+                            match prepared {
+                                Some(prepared) => service.harnesses().activate_prepared(
+                                    &context,
+                                    &operation_key,
+                                    &request,
+                                    prepared,
+                                    &mut agent,
+                                ),
+                                None => service.harnesses().activate_installed(
+                                    &context,
+                                    &operation_key,
+                                    &request,
+                                    &mut agent,
+                                ),
+                            }
                         })();
                         let _ = reply.send(activated);
                     }
@@ -483,6 +587,8 @@ fn drive(
                 }
                 close.owner.admit_next_queued(&agent)
             };
+            drop(retired_harnesses);
+            drop(processed_preparations);
             match claimed {
                 Ok(Some(_)) => {}
                 // Errors retain original claim/Turn uncertainty. Never infer

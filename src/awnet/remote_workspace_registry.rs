@@ -187,6 +187,7 @@ fn request_failure(error: Error) -> RemoteWorkspaceTargetError {
         | Error::Io(_)
         | Error::BeforeDispatch(_)
         | Error::Transport(_)
+        | Error::Unavailable(_)
         | Error::Http { .. }
         | Error::Protocol(_)
         | Error::Cancelled

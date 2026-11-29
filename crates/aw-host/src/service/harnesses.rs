@@ -5,6 +5,62 @@ use super::{CallContext, Service};
 use aw_agent_core::Result;
 use aw_control::{HarnessDefinition, HarnessDiff, HarnessPrepareReceipt, HarnessRevision};
 use aw_store::SessionStore;
+use std::sync::Arc;
+
+/// Exact native preparation retained across the original driver's command queue.
+///
+/// Only a checked `PreparedHarness<T>` can construct this value. The concrete
+/// bundle stays retained without exposing it to transports or changing any of
+/// its original authority, dependency or retirement contracts.
+#[derive(Clone)]
+pub struct NativeHarnessPreparation {
+    definition: Arc<HarnessDefinition>,
+    digest: Arc<str>,
+    hooks: Option<Arc<[Arc<dyn aw_agent_core::Extension>]>>,
+    custody: Arc<dyn Send + Sync>,
+}
+
+#[cfg(feature = "harness")]
+impl<T: Send + Sync + 'static> From<crate::harness::PreparedHarness<T>>
+    for NativeHarnessPreparation
+{
+    fn from(prepared: crate::harness::PreparedHarness<T>) -> Self {
+        Self {
+            definition: Arc::new(prepared.definition().clone()),
+            digest: Arc::from(prepared.digest()),
+            hooks: prepared.ordered_hooks().map(Arc::from),
+            custody: Arc::new(prepared),
+        }
+    }
+}
+
+/// Trusted, effect-free native resolution for an already-authorized candidate.
+///
+/// Bind this capability to the original adopted Agent driver. Implementations
+/// resolve installed exact handles and must not start processes, invoke models,
+/// acquire grants or wait for Agent work. Missing exact native dependencies return
+/// `Error::Unavailable`; portable candidate metadata never substitutes for code.
+/// Activation independently checks candidate identity, compatibility and current
+/// authority through the original Store and Agent owners.
+pub trait HarnessResolver: Send + Sync {
+    fn resolve(&self, candidate: &HarnessRevision) -> Result<NativeHarnessPreparation>;
+}
+
+impl<F> HarnessResolver for F
+where
+    F: Fn(&HarnessRevision) -> Result<NativeHarnessPreparation> + Send + Sync,
+{
+    fn resolve(&self, candidate: &HarnessRevision) -> Result<NativeHarnessPreparation> {
+        self(candidate)
+    }
+}
+
+struct NativePreparation<'a> {
+    definition: &'a HarnessDefinition,
+    digest: &'a str,
+    hooks: Option<&'a [Arc<dyn aw_agent_core::Extension>]>,
+    custody: Arc<dyn Send + Sync>,
+}
 
 #[derive(Clone, Copy)]
 pub struct Harnesses<'a> {
@@ -27,8 +83,9 @@ impl Harnesses<'_> {
     /// Adopt an exact candidate against this host's frozen native composition.
     ///
     /// The host attests that the prepared descriptors/handles are the components
-    /// already installed on this Agent. This applies ordered instructions and
-    /// original execution ceilings; it neither installs code nor changes grants.
+    /// already installed on this Agent. Schema 2 additionally installs its exact
+    /// checked, ordered Hook selection after the fixed host hooks. Instructions
+    /// and execution ceilings use the original Agent; grants remain host-owned.
     /// Initial adoption requires an idle Agent with no prior admitted Turn.
     /// Restoring the exact current binding is allowed at any binding revision;
     /// replacement uses the keyed activation path.
@@ -70,16 +127,22 @@ impl Harnesses<'_> {
             digest: candidate.digest.clone(),
             binding_revision,
         };
-        let installation = agent.prepare_frozen_harness(
-            pin.clone(),
-            candidate.definition.instructions.join("\n\n"),
-            candidate.definition.limits.try_into().map_err(
-                |error: aw_control::ValidationError| {
-                    aw_agent_core::Error::Config(error.to_string())
-                },
-            )?,
-            prepared.clone(),
+        let instructions = candidate.definition.instructions.join("\n\n");
+        let limits = candidate.definition.limits.try_into().map_err(
+            |error: aw_control::ValidationError| aw_agent_core::Error::Config(error.to_string()),
         )?;
+        let installation = match prepared.ordered_hooks() {
+            Some(hooks) => agent.prepare_frozen_harness_with_hooks(
+                pin.clone(),
+                instructions,
+                limits,
+                hooks.to_vec(),
+                Arc::new(prepared.clone()),
+            )?,
+            None => {
+                agent.prepare_frozen_harness(pin.clone(), instructions, limits, prepared.clone())?
+            }
+        };
         let binding = self.store.host_harness_bind_native(
             context.caller,
             context.current_agent_ref,
@@ -102,7 +165,8 @@ impl Harnesses<'_> {
     }
 
     /// Commit a compatible next-Turn selection and replace this idle native
-    /// Agent's instructions/limits while retaining its original implementations.
+    /// Agent's instructions, limits and exact selected Hook segment. Fixed host
+    /// hooks and every other native component retain their original custody.
     /// Historical or concurrent key replay returns the original receipt only.
     #[cfg(feature = "harness")]
     pub fn activate_native<T: Send + Sync + 'static>(
@@ -117,7 +181,37 @@ impl Harnesses<'_> {
             context,
             operation_key,
             request,
-            Some((prepared.definition(), prepared.digest())),
+            Some(NativePreparation {
+                definition: prepared.definition(),
+                digest: prepared.digest(),
+                hooks: prepared.ordered_hooks(),
+                custody: Arc::new(prepared.clone()),
+            }),
+            agent,
+        )
+    }
+
+    /// Activate retained resolver output through the same native validation,
+    /// binding CAS and installation path as `activate_native`.
+    /// Replay returns its original receipt without reinstalling old handles.
+    pub fn activate_prepared(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        request: &aw_control::ActivateHarnessRequest,
+        prepared: &NativeHarnessPreparation,
+        agent: &mut aw_agent_core::Agent,
+    ) -> Result<aw_control::HarnessActivationReceipt> {
+        self.activate_installed_inner(
+            context,
+            operation_key,
+            request,
+            Some(NativePreparation {
+                definition: &prepared.definition,
+                digest: &prepared.digest,
+                hooks: prepared.hooks.as_deref(),
+                custody: prepared.custody.clone(),
+            }),
             agent,
         )
     }
@@ -143,7 +237,7 @@ impl Harnesses<'_> {
         context: &CallContext<'_>,
         operation_key: &str,
         request: &aw_control::ActivateHarnessRequest,
-        prepared: Option<(&HarnessDefinition, &str)>,
+        prepared: Option<NativePreparation<'_>>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_control::HarnessActivationReceipt> {
         let activation = match self.store.host_harness_activate_prepare(
@@ -159,8 +253,8 @@ impl Harnesses<'_> {
         let expected = activation.expected_pin();
         let candidate = self.get(context, request.revision.as_str())?;
         if candidate.digest != activation.next_pin().digest
-            || prepared.is_some_and(|(definition, digest)| {
-                candidate.digest != digest || &candidate.definition != definition
+            || prepared.as_ref().is_some_and(|native| {
+                candidate.digest != native.digest || &candidate.definition != native.definition
             })
         {
             return Err(aw_agent_core::Error::Conflict(
@@ -180,27 +274,50 @@ impl Harnesses<'_> {
                 "frozen native activation does not support harness settings".into(),
             ));
         }
+        let unchanged = before.definition_schema == after.definition_schema
+            && before.hooks == after.hooks
+            && before.components == after.components;
+        let replace_hooks = prepared
+            .as_ref()
+            .is_some_and(|native| native.hooks.is_some())
+            && same_base_components(before, after);
         if before.context != after.context
             || before.strategy != after.strategy
             || before.route != after.route
             || before.toolset != after.toolset
-            || before.components != after.components
+            || (!unchanged && !replace_hooks)
         {
             return Err(aw_agent_core::Error::Conflict(
-                "frozen native activation requires the original exact component graph",
+                "native activation requires unchanged base components and exact preparation for hook changes",
             ));
         }
-        let installation = agent.prepare_frozen_harness_replacement(
-            expected,
-            activation.next_pin().clone(),
-            after.instructions.join("\n\n"),
-            after
-                .limits
-                .try_into()
-                .map_err(|error: aw_control::ValidationError| {
-                    aw_agent_core::Error::Config(error.to_string())
-                })?,
-        )?;
+        let instructions = after.instructions.join("\n\n");
+        let limits = after
+            .limits
+            .try_into()
+            .map_err(|error: aw_control::ValidationError| {
+                aw_agent_core::Error::Config(error.to_string())
+            })?;
+        let installation = match prepared {
+            Some(NativePreparation {
+                hooks: Some(hooks),
+                custody,
+                ..
+            }) => agent.prepare_frozen_harness_replacement_with_hooks(
+                expected,
+                activation.next_pin().clone(),
+                instructions,
+                limits,
+                hooks.to_vec(),
+                custody,
+            )?,
+            _ => agent.prepare_frozen_harness_replacement(
+                expected,
+                activation.next_pin().clone(),
+                instructions,
+                limits,
+            )?,
+        };
         match activation.commit()? {
             aw_store::HarnessActivationCommit::Applied(receipt) => {
                 installation.install();
@@ -275,6 +392,32 @@ impl Harnesses<'_> {
         self.store
             .host_harness_diff(context.caller, context.current_agent_ref, before, after)
     }
+}
+
+// Only explicitly selected Hook bindings may change. In particular, keep the
+// complete dependency lists of every other component: filtering Hook edges out
+// of those lists would silently change the meaning of an unchanged native root.
+fn same_base_components(before: &HarnessDefinition, after: &HarnessDefinition) -> bool {
+    let selected = |component: &aw_control::ComponentRef| {
+        before
+            .hooks
+            .as_deref()
+            .unwrap_or_default()
+            .contains(component)
+            || after
+                .hooks
+                .as_deref()
+                .unwrap_or_default()
+                .contains(component)
+    };
+    before
+        .components
+        .iter()
+        .filter(|binding| !selected(&binding.component))
+        .eq(after
+            .components
+            .iter()
+            .filter(|binding| !selected(&binding.component)))
 }
 
 fn require_native_agent(

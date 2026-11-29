@@ -471,6 +471,7 @@ mod tests {
         });
         HarnessDefinition {
             definition_schema: 1,
+            hooks: None,
             name: "private harness".into(),
             instructions: vec![format!("candidate-private-marker:{}", "☃".repeat(21_000))],
             context: refs[0].clone(),

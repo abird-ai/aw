@@ -142,6 +142,7 @@ aw-terminal = { path = "crates/aw-terminal", version = "=0.15.0", optional = tru
 signal-hook = "=0.3.18"
 
 [dev-dependencies]
+aw-host = { version = "=0.15.0", path = "crates/aw-host", features = ["harness"] }
 rmcp = { version = "=3.5.0", default-features = false, features = ["client", "transport-async-rw"] }
 tower = { version = "=0.5.2", features = ["util"] }
 

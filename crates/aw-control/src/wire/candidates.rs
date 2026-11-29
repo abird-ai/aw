@@ -259,7 +259,7 @@ impl DiffHarnessResult {
 
 impl HarnessDiff {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.fields.len() > 7
+        if self.fields.len() > 9
             || self.settings.len() > MAX_HARNESS_SETTINGS * 2
             || self.components.len() > MAX_HARNESS_COMPONENTS * 2
             || self
@@ -349,6 +349,7 @@ mod tests {
                 max_output_bytes: 4096,
             },
             settings: Default::default(),
+            hooks: None,
             components: refs
                 .into_iter()
                 .map(|component| ComponentBinding {

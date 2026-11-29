@@ -791,8 +791,9 @@ struct HarnessDefinition {
     limits: HarnessLimits,
     settings: BTreeMap<String, HarnessSetting>,
     components: Vec<ComponentBinding>,
+    hooks: Option<Vec<ComponentRef>>, // absent in schema 1; explicit ordered array in schema 2
 }
-// Durable revision refs and initial bindings are implemented; live CAS remains a target.
+// Durable revision refs, initial binding and keyed expected-binding CAS are implemented.
 struct HarnessRevisionRef(RevisionId); // opaque outside its issuing owner
 // Digest and provenance belong to authorized revision metadata, not wire ref shape.
 struct HarnessBinding {
@@ -957,9 +958,10 @@ tables or reserve migration numbers.
   are checked at commit; no new activation table or revision clock.
 - An exclusive native guard stages instructions/limits, then installs only a
   newly committed result. Historical and concurrent replay never reinstall.
-- Exact component roots and dependency graph must match. The actual original
-  provider selection and native custody remain retained; generic preparation
-  does not install arbitrary code into an Agent.
+- Exact component roots and nonselected bindings/dependencies must match.
+  Explicit native preparation may replace the selected Hook suffix as described
+  below; installed-only activation requires unchanged schema/order/graph. The
+  actual original provider selection and native custody remain retained.
 - Actual outstanding execution/workflow/retry custody blocks replacement.
   Pending unclaimed Inputs select at admission; settled historical delegation
   metadata is not a permanent blocker.
@@ -975,8 +977,9 @@ tables or reserve migration numbers.
   cannot wait on its own Turn. Response loss does not cancel entered work;
   shutdown/close reject remaining waiters without creating a new runtime owner.
 - Installed activation reuses retained concrete custody without a redundant
-  preparation argument. Overlapping older native closures, arbitrary component
-  replacement and atomic component publication remain open.
+  preparation argument. Atomic EventType/EventHandler/Hook/View publication and
+  native selected-Hook replacement are covered below; other component replacement
+  and overlapping older native closures remain open.
 
 ### Entry and exit
 
@@ -1012,6 +1015,8 @@ public libraries without root-private access or changes to core ownership.
 
 ### Implemented registered native Hook revisions
 
+Committed and signed as `484c75ccfd0423397211f28f6edbddc17f3053f8`.
+
 - `HookRegistry` publishes definitions of the existing `Extension` hook trait.
   The original Agent still owns ordered selection, dispatch, validation, timeout,
   cancellation and continuations. Registration/lookup invokes no Hook callback.
@@ -1026,10 +1031,78 @@ public libraries without root-private access or changes to core ownership.
   and observes its bounded prefix in the provider request. User/history evidence,
   current provider revocation and original publication provenance stay intact.
   Publishing R2 does not retarget the installed R1, including after compatible
-  activation and exact restore. Changed executable hook graphs remain refused.
+  activation and exact restore. That committed slice did not replace the chain.
 - This supplies native context variation through the existing supported seam.
-  Broader ContextProgram recipes, Strategy dispatch and explicit ordered-chain
-  replacement retain their separate original-owner integration work.
+  Broader ContextProgram recipes and Strategy dispatch retain their separate
+  original-owner integration work.
+
+### Implemented ordered native Hook selection and driver resolution (uncommitted)
+
+The November 29 recovery's 30 focused tests remain passing. The continuation
+completed the harness-only accessor gate, adapter/Store regressions, strict feature
+cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.md).
+
+- Schema 1 retains its original canonical bytes/hash and absent `hooks`. Schema 2
+  requires an explicit ordered array of at most 32 unique exact declared Hook
+  references, including empty; null and missing selection are rejected. Its
+  distinct digest domain and semantic diff cover version and order changes.
+- Checked snapshot preparation resolves exact native Hooks and projects the
+  portable sequence. Metadata-only Hook declarations cannot authorize execution.
+  The existing core `prepare_frozen_harness_with_hooks` and
+  `prepare_frozen_harness_replacement_with_hooks` guards take selected
+  `Vec<Arc<dyn Extension>>` plus custody as `Arc<dyn Send + Sync>`.
+- The original Agent retains a fixed host prefix and a replaceable Turn suffix,
+  with at most 32 hooks in total. Routing can capture this exact chain under its
+  own scoped admission below; other auxiliary factories retain fixed hooks.
+  Original provider/tool/native custody remains retained alongside current
+  selected custody; this adds no immediate-retirement guarantee.
+- Explicit native activation can change selected Hook bindings while preserving
+  all nonselected bindings/dependencies and four roots. Original Store CAS,
+  authority, quiescence and replay remain authoritative; settings are unsupported.
+  Native preparation permits schema 1 → 2; schema 2 → 1 is refused.
+- `activate_installed` keeps unchanged schema, ordered selection and graph.
+  An optional `HarnessResolver` on the original adopted driver resolves changed
+  selections into opaque `NativeHarnessPreparation` values constructed only from
+  checked `PreparedHarness<T>`. Configured Control/attached Rust/MCP share this
+  native path; wire requests still carry only existing exact references.
+- Authorized candidate resolution runs outside admission. The original Store,
+  driver and native installation recheck authority, CAS, lifecycle and busy state;
+  replay and unchanged composition skip resolution. Self-MCP activation during an
+  active Turn refuses before enqueue. Missing native resources return Unavailable
+  with the existing conservative effect state.
+- Old Hook chains and native preparations remain retained until the activation
+  admission guard is released. Ordinary Turns allocate no retention buffers or
+  clone Hook chains. This is lifetime safety, not a new retirement owner or a
+  promise of immediate release. Routing's exact admission is described below;
+  other auxiliary selection, overlapping closures and state retirement stay open.
+  SQLite stays schema 66; HP-1–3 exit remains open.
+
+### Implemented exact routing Hook admission (uncommitted)
+
+- An adopted `Agent::routing_executor()` captures the effective fixed-prefix plus
+  selected chain, original/current custody, and read-only `HarnessExecutionScope`
+  pairing the original `AgentExecutionBinding` with its exact harness pin. It
+  requires the original binding; unbound factories and `RoutingExecutor::new`
+  retain explicit fixed-host behavior. A captured executor never retargets itself.
+- `RoutingJournal::authorize_with_harness` and `begin_with_harness` opt into this
+  exact scope. Unsupported journals reject scoped execution. The Store checks
+  canonical Agent, Session/branch, original operation constraint and current
+  candidate authority before Hooks and inside paid-attempt admission. Existing
+  provider/source checks remain around every awaited Hook and provider entry.
+- The classifier keeps its own messages, candidate bounds, provider selection,
+  output budget and settlement. Only its existing Routing Before/After Step Hook
+  chain is selected; no working instructions, tools or grants are inherited.
+  Auxiliary Defer still has no continuation port and remains refused.
+- Original routing begin records an immutable local admission fact with the same
+  attempt/lease/state transaction. `routing_harness_admission` reads that fact
+  through current operation/Session/private-candidate authority: absent means
+  uncaptured, explicit fixed has no harness, and managed execution returns its
+  exact retained binding. Generic event pages and semantic sync omit this private
+  fact. The existing source constraint is not backfilled as execution evidence.
+- Delegation routing forwards the scope through its existing budget journal.
+  Outstanding routing still blocks activation, and failed output release retains
+  known paid metadata. This qualifies one auxiliary owner, not overlapping old/new
+  closures, general auxiliary inheritance or full retirement. No migration.
 
 ### HP-3A — Complete the ExtensionRegistry root
 

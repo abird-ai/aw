@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Component replacement and older-closure resolution remain targets.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. The uncommitted continuation completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Other auxiliary admission, older-closure resolution and continuation/state retirement remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -20,13 +20,13 @@ foundation. HP-4 onward expand independent component implementations over it.
 | Attached IPC | aw-client protocol v1, same-UID Linux socket | Explicit v2 adapter using the shared domain contract |
 | Headless stdio | Existing v1 hello/legacy methods plus advertised typed control-v2 discovery, Agent lifecycle/state/access management, staged Inputs, direct send, exact-Turn observation/cancel and operation lookup | Expand the same shared domain contract over existing owners |
 | MCP client | aw-mcp consumes external servers | Preserve its role and exact tool authorization |
-| MCP server | Optional `aw-mcp/server` tools adapter over the bound `aw-host::Control`; explicit local stdio CLI | Extend the same shared methods; remote transports, Tasks and live programming remain targets |
+| MCP server | Optional `aw-mcp/server` tools adapter over the bound `aw-host::Control`; explicit local stdio CLI | Durable candidate authoring and configured compatible activation are implemented; executable shared preparation resolution, remote transports and Tasks remain targets |
 | Process Extension | aw-extensions ABI 2 tools/hooks/prompts | Separate successor ABI for scoped full-duplex callbacks |
 
 The three version spaces are independent: AW control API, MCP protocol, and
 Process Extension ABI. A matching integer never implies compatibility.
 AW control v2 has twenty-four baseline methods on a persistent host, plus trusted
-optional creation and close. In-memory hosts omit prepare/get/fork/diff/binding
+optional creation, close and native activation. In-memory hosts omit prepare/get/fork/diff/binding
 for durable harnesses. The remaining surface and successor Extension ABI 3 remain targets. Legacy decoders
 retain their actual validation and replay behavior.
 
@@ -197,6 +197,7 @@ for Budget validation, and SHA-256 for canonical metadata identity. `aw-host/ser
 | `harnesses.fork` | Exact `revision`, optional `proposed_name` | Correlated revision and editable definition; no persistent draft |
 | `harnesses.diff` | Exact `before` and `after` revisions | Correlated endpoints and bounded semantic difference |
 | `harnesses.binding` | Canonical `agent_ref` | Echoed Agent and explicitly nullable exact binding; no resolution or readiness assertion |
+| `harnesses.activate` | Canonical `agent_ref`, exact `revision`, `expected_binding`, `boundary`; semantic key in envelope | Original HarnessActivationReceipt; advertised only with a trusted bound activator; changed Hook selection requires the configured driver's trusted native preparation |
 | `jobs.get` | Exact canonical `execution_ref` | Echoed exact Turn plus an explicit observation or null; independent run, attachment, provider and retained-result facts |
 | `jobs.cancel` | Exact canonical `execution_ref`, optional decimal `expected_revision` | Original Control request ID, exact Turn and Control state |
 | `operations.get` | Original `operation_key` inside params | Echoed key plus an explicitly present original operation or null |
@@ -256,7 +257,9 @@ effects from a generic Conflict/Storage error.
 
 This is an implemented subset, not complete SDK/MCP parity across the target
 surface. The generic receipt, lookup by operation reference, remaining method
-families and live harness revision activation remain open. The optional MCP
+families and executable shared preparation resolution remain open. Configured
+compatible activation through the original adopted Agent driver is implemented
+in §6. The optional MCP
 adapter now projects these same implemented methods; see §9. `timeout_ms` in the
 future envelope below is deliberately rejected by this initial schema; the SDK
 has a local response-wait timeout that neither cancels nor re-admits accepted
@@ -1044,9 +1047,88 @@ it cannot rewrite accepted messages, user input, attributed context or private
 provider state. Source imports and paid compaction keep their original
 ContextFlow/journal owners. The same existing dispatcher applies at its existing
 Agent and auxiliary seams; registration creates no new execution seam.
-Publishing R2 leaves an Agent's installed R1 unchanged. Shared harness activation
-continues to reject a changed executable hook graph until explicit ordered-chain
-replacement and continuation/quiescence integration are implemented.
+Publishing R2 alone leaves an Agent's installed R1 unchanged. Explicit native
+selection and replacement are described below; the shared installed-only path
+still rejects a changed executable hook graph or order.
+
+### Implemented ordered native Hook selection and driver resolution (uncommitted)
+
+The November 29 continuation completes the preserved slice's feature cleanup,
+adapter/Store, dependency and strict checks. The original native scenario still
+covers empty-suffix rollback/replay/restart; current results are in [TODO](TODO.md).
+
+Schema 2 gives the portable definition an explicit `hooks` array of exact declared
+Hook references. That sequence, rather than registry or component-set order,
+identifies the selected native chain. `FrozenComponents::from_snapshot` resolves
+native Hook keys against the original coherent snapshot, registered code revision,
+namespace, schema and exact registration identity. Preparation projects the
+ordered sequence from those checked native handles. A metadata-only bundle cannot
+make a nonempty selection executable; an explicit empty selection is valid.
+
+The core exposes the existing installation guard through:
+
+```rust
+prepare_frozen_harness_with_hooks(
+    pin, system_prompt, limits, hooks: Vec<Arc<dyn Extension>>,
+    custody: Arc<dyn Send + Sync>,
+)
+prepare_frozen_harness_replacement_with_hooks(
+    expected, next, system_prompt, limits, hooks: Vec<Arc<dyn Extension>>,
+    hook_custody: Arc<dyn Send + Sync>,
+)
+```
+
+The original Agent dispatches its fixed host prefix followed by the selected
+suffix for journaled Turns. Its original chain validator bounds the combined
+prefix and suffix to 32. Routing can capture that exact chain with its original
+Agent scope under the separate admission contract below. Other auxiliary
+execution and factory paths retain their fixed hooks.
+Registration and preparation execute no Hook callback. Initial provider/tool and
+native custody stay retained; current selected custody changes with successful
+installation. Existing Arc/Weak ownership governs release, without an immediate
+retirement promise or a new lifetime manager.
+
+Explicitly prepared native activation may replace selected Hook bindings while
+preserving all nonselected bindings and their complete dependencies, the four
+roots, original authority and Store CAS/replay. Settings remain unsupported.
+Schema 1 may upgrade to schema 2 through native preparation; schema 2 cannot revert
+to schema 1. `activate_installed` requires unchanged schema, ordered selection and
+graph. The host may configure the original adopted driver with the native-only
+`HarnessResolver` capability:
+
+```rust
+pub trait HarnessResolver: Send + Sync {
+    fn resolve(&self, candidate: &HarnessRevision) -> Result<NativeHarnessPreparation>;
+}
+```
+
+Ordinary trusted closures implement this trait. `NativeHarnessPreparation` is an
+opaque retained value constructed from checked `PreparedHarness<T>` when the
+`harness` feature is enabled. It retains the exact normalized definition, digest,
+ordered checked Hook handles and original snapshot/native custody. It has no wire
+representation, raw native constructor, downcast or resolver registry. The service
+exposes `activate_prepared` alongside the existing direct typed `activate_native`;
+both use the same compatibility, current-authority, CAS and installation path.
+The `service` feature alone does not acquire the preparation dependency.
+
+The driver first checks original replay/authority/busy state, then resolves changed
+composition outside its Queue admission mutex. It rechecks replay, binding and
+availability under that fence, and the native service repeats authoritative final
+checks before committing. Unchanged schema/order/graph bypasses resolution and
+retains installed handles. Self-MCP on an active Turn refuses before enqueue.
+Configured shared Control, attached Rust and MCP use their existing activation
+request/receipt; callers never provide code or implementation identity as a grant.
+Missing exact native resources return `Unavailable`; entered activation preserves
+its existing conservative effect state rather than claiming no effect started.
+
+Resolution must be trusted and effect-free: no process/model execution, new grant
+or waiting for work on the same Agent. Native code is not a hard wall-clock bound.
+The core's opaque `retain_harness_hook_custody` guard lets the driver retain actual
+Hook Arcs and native bundles across the cold installation fence, then release them
+outside its mutex; rejected/processed candidates follow the same lifetime rule.
+Ordinary Turns perform no new chain clone or retention allocation. Overlapping
+older closures, other auxiliary admission and full retirement remain separate work.
+SQLite remains schema 66; configuration and Sandbox boundaries do not change.
 
 ## 3. Capabilities and versions
 
@@ -1115,7 +1197,8 @@ promise an eternal Rust source ABI or hot-loadable native binary ABI.
 ## 4. AW control envelope
 
 The target aw.rpc v2 envelope extends the implemented bounded JSONL subset
-above. The following activation/deadline fields remain unimplemented. It is not
+above. Activation is implemented as specified in §6; the deadline, preparation
+and promotion-evidence extensions remain targets. It is not
 JSON-RPC or the Process Extension wire. IPC v2 can reuse its domain request/result types
 while retaining authenticated framing appropriate to the socket.
 
@@ -1280,13 +1363,13 @@ feature. This provides local metadata preparation and native custody. The four
 durable candidate methods below now expose server-issued revision refs through
 Control, the attached SDK and MCP. Initial native adoption, binding reads and
 compatible activation through the original adopted Agent driver are implemented
-below. Replacing executable component families remains separate foundation work.
+below. Explicitly prepared ordered Hook replacement is the current native extension; other executable component families remain separate foundation work.
 
 | Public value | Meaning |
 |---|---|
 | `ComponentRef` | Exact role, owner namespace, local registration/definition ID, owner-issued revision token and positive contract version |
 | `ComponentBinding` | One exact component plus its exact dependency references |
-| `HarnessDefinition` | Schema/name, ordered instruction text, context/strategy/route/toolset slots, original Budget limits, typed settings and complete declared component graph |
+| `HarnessDefinition` | Schema/name, ordered instruction text, context/strategy/route/toolset slots, original Budget limits, typed settings, complete declared component graph and schema-2 ordered Hook selection |
 | `NormalizedHarness` | Validated immutable definition; borrowed inspection, canonical encoding and semantic diff |
 | `HarnessDiff` | Changed top-level fields, setting keys and logical components; dependency changes count |
 | `FrozenComponents<T>` | Trusted immutable installed descriptors with the host's original concrete native bundle |
@@ -1309,13 +1392,22 @@ with 64 KiB total text, 64 settings with 4 KiB per text value, and 128 KiB total
 encoded definition/manifest. A counting writer enforces the encoded bound without
 allocating a full output buffer. Duplicate JSON setting keys are rejected.
 
-Schema-1 canonical JSON includes all normalized fields in declaration order.
+Schema-1 canonical JSON keeps its original field declaration order and omits
+`hooks`; its bytes and digest are unchanged. Schema 2 requires `hooks: Some(...)`
+in Rust and an explicit JSON array, including `[]` for no selected Hooks. Schema 1
+requires absence. Present `null` is rejected; schema-2 absence is invalid. At most
+32 unique, exact declared Hook references are accepted, with no implicit latest
+lookup. Normalization preserves their supplied order. Generated schemas expose
+versions 1–2 and the optional bounded array; semantic validation enforces their
+cross-field relationship.
+
 Settings sort by key; component and dependency sets sort by role, owner, ID,
 revision and contract version. Role order is Context, Strategy, Route, Toolset,
 Tool, Hook, Action, Resource, View, Event, EventHandler, State, Setting, Evaluator,
 Provider, SourceDriver, SandboxDriver, VaultProvider. Instruction order and exact
-text/whitespace remain unchanged. Omitted optional collections normalize to their
-explicit empty values. No floating-point or arbitrary JSON values participate.
+text/whitespace remain unchanged. Existing optional collections normalize to
+empty values; `hooks` keeps the versioned absent/explicit distinction above.
+No floating-point or arbitrary JSON values participate.
 Changing these canonical rules requires an explicit definition-schema transition.
 
 `NormalizedHarness` can serialize but cannot deserialize unchecked.
@@ -1323,8 +1415,12 @@ Changing these canonical rules requires an explicit definition-schema transition
 authoring shape; `normalize()` additionally enforces semantic and UTF-8 byte
 bounds. `NormalizedHarness::digest()` shares the same metadata identity across
 native preparation, durable custody and client verification:
-SHA-256 over ASCII `aw.harness.definition.v1`, one NUL byte, then canonical JSON.
-The digest identifies metadata; it is not an authorized revision reference.
+SHA-256 over ASCII `aw.harness.definition.v1` for schema 1 or
+`aw.harness.definition.v2` for schema 2, one NUL byte, then canonical JSON.
+Semantic diffs include `definition_schema` and `hooks`; order changes are visible
+even when the declared graph is identical. The changed-field list stays bounded
+to nine unique sorted fields. The digest identifies metadata; it is not an
+authorized revision reference.
 
 ```rust
 // aw-control with wire; aw-host with harness.
@@ -1586,9 +1682,10 @@ revisions describe the original selection; they do not advance a retry branch's
 current default. Admission takes its transient bindings before scheduling the
 blocking transaction worker, so cancellation cannot turn it into ordinary work.
 
-This establishes selection and admission semantics. Automatic reconstruction of
-missing native implementations, live expected-binding activation, and broader
-routing/planner controller integration remain foundation work.
+This establishes selection and admission semantics. Routing/planner source
+integration and expected-binding activation are recorded below. Automatic
+reconstruction of missing native implementations, overlapping older closures
+and broader component integration remain foundation work.
 
 ### Implemented routing and source decision constraints
 
@@ -1641,6 +1738,52 @@ selection, or absence for an unbound Agent. Frozen routing uses that handle
 without registering a replacement or selecting a fallback. Child routes also
 avoid replacing a provider account already held by their parent.
 
+### Implemented exact routing Hook admission (uncommitted)
+
+`Agent::routing_executor()` captures an adopted Agent's exact effective Hook chain
+and native custody. Its read-only `HarnessExecutionScope` pairs the original
+`AgentExecutionBinding` with `HarnessExecutionPin`; public accessors expose only
+that evidence. The factory refuses an adopted Agent without its execution binding.
+Unbound Agents and explicit `RoutingExecutor::new` retain fixed-host construction.
+Neither factory nor a cloned executor retargets itself after later activation.
+
+The existing `RoutingJournal` adds `authorize_with_harness` and
+`begin_with_harness`, each accepting the original input, invocation identity and
+`Option<&HarnessExecutionScope>`. Default implementations support fixed execution
+and reject a supplied native scope. The executor passes its captured scope at all
+existing authorization fences and original paid begin. Store validates canonical
+Agent, Session/branch and exact immutable routing constraint, including current
+private-candidate access; a matching candidate on another Agent is insufficient.
+
+This selects only the classifier's existing Routing Before/After Step Hooks.
+Its fixed tool-free messages, candidate set, independent provider identity,
+output bounds, cancellation and paid-result settlement remain unchanged. Existing
+auxiliary Defer refusal remains. `BudgetRoutingJournal` forwards exact scope while
+preserving original parent/allocation/budget checks and uncertain-effect handling.
+
+Original paid begin commits a local `routing.classifier_started` admission fact
+with the original attempt, lease and operation state. It is excluded from generic
+commit-event paging and semantic export. Owner-authorized native inspection uses:
+
+```rust
+store.routing_harness_admission(&actor, &operation_id)
+// Result<Option<RoutingHarnessAdmission>>
+// RoutingHarnessAdmission { attempt_id, harness: Option<HarnessBinding> }
+```
+
+| Result | Provenance |
+|---|---|
+| `None` | No captured admission fact; source provenance alone does not identify the Hook mode |
+| `Some` with `harness: None` | Explicit fixed-host classifier admission |
+| `Some` with exact `HarnessBinding` | Exact managed selection admitted on the original Agent |
+
+The read checks original operation ownership, current Session/candidate authority,
+local Store identity and exact operation/attempt/scope consistency. Historical
+inspection does not require the branch head to remain unchanged. Source constraints
+remain separate; old rows are not backfilled. Existing routing quiescence still
+blocks activation while work or an unconsumed selection is outstanding. No Store
+migration, wire/MCP operation, continuation owner or general retirement change.
+
 ### Implemented expected-binding activation
 
 `aw-host/harness,service` exposes the shared typed request through the native
@@ -1679,11 +1822,12 @@ together, using existing tables and clocks. A competing same-key commit returns
 installs synchronously while the same Agent remains exclusively borrowed.
 
 This adapter changes ordered instructions and supported execution ceilings over
-the same installed context/strategy/route/toolset and complete dependency graph.
-Both definitions must have empty settings. Native replacement retains the
-original provider selection and component custody; a supplied preparation from
-another bundle cannot replace either. History, tool registrations, grants,
-journal and execution identity stay with their original owners. Child/depth
+the same installed context/strategy/route/toolset. Explicit native preparation can
+also replace the schema-2 selected Hook suffix as described above, preserving all
+nonselected bindings and their full dependencies. Both definitions require empty
+settings. Native replacement retains original provider selection and component
+custody alongside current selected-Hook custody. History, tool registrations,
+grants, journal and execution identity stay with their original owners. Child/depth
 ceilings still require a compatible original Actor Envelope at execution.
 
 The eligible boundary excludes active/claimed/uncertain execution and original
@@ -1703,7 +1847,9 @@ as `OperationView::HarnessesActivate`, including attached Rust and MCP lookup.
 `Harnesses::activate_installed(context, key, request, &mut agent)` shares the
 same validation and commit path without requiring a second `PreparedHarness`:
 initial trusted native adoption already retained the actual executable custody.
-The generic `activate_native` entry additionally checks its supplied preparation.
+Installed-only activation requires unchanged definition schema, ordered Hooks
+and complete graph. The generic `activate_native` entry checks its supplied
+preparation and may perform the explicitly bounded selected-Hook replacement.
 `activate_installed` and the shared installer capability require `aw-host/service`
 alone. The `PreparedHarness`-based `bind_native` and `activate_native` methods
 require both `harness` and `service`.
@@ -1955,7 +2101,7 @@ and current expected_binding. It changes future selection only.
 | harnesses.prepare — implemented metadata | definition; operation_key in envelope | HarnessPrepareReceipt; sole candidate-creation mutation. Native resolved Preparation and generic receipt projection above remain a target |
 | harnesses.diff — implemented | before, after exact revision refs | DiffHarnessResult with endpoints and bounded semantic field/settings/component difference; read |
 | harnesses.binding — implemented selection | agent_ref | HarnessBindingLookup with exact selection or explicit null; active-execution/readiness projection remains a target |
-| Native activate_native / activate_installed — implemented | ActivateHarnessRequest, semantic key and exclusive original Agent; activate_native also checks PreparedHarness | HarnessActivationReceipt; compatible instructions/limits, keyed expected-binding CAS and exact native installation |
+| Native activate_native / activate_installed — implemented | ActivateHarnessRequest, semantic key and exclusive original Agent; activate_native also checks PreparedHarness | HarnessActivationReceipt; compatible instructions/limits and explicitly prepared selected Hooks, keyed expected-binding CAS and exact native installation; installed-only path requires unchanged schema/order/graph |
 | harnesses.activate — implemented when configured | agent_ref, revision, expected_binding, boundary; operation_key in envelope | HarnessActivationReceipt through the original adopted Agent driver; idle execution required, optional capability discovery, original-key recovery |
 
 The target harnesses.list uses the ordinary bounded selector/page contract. There is no
@@ -1975,7 +2121,7 @@ authorized and verified.
 |---|---|---|
 | Discovery | system.describe | Configured host capabilities |
 | Agents | agents.list/get/create/edit/admission/access.list/access.set/send/close | Store Agent state, ACL, original Input/creator/close composition |
-| Inputs | inputs.list/add/edit/delete/send | Existing staged-input owner and actual Input admission |
+| Inputs | inputs.list/read/add/edit/delete/send | Existing staged-input owner and actual Input admission |
 | Jobs | jobs.list/get/read/send/ack/cancel | Original Agent router / JobManager / Process owner |
 | Harnesses | harnesses.list/get/fork/prepare/diff/binding/activate | Composition records plus existing Agent admission |
 | Extensions, qualified | extensions.list/get/reload/withdraw | Host-configured Process Extension and original registry/process owners |
@@ -2140,8 +2286,11 @@ The fixed catalog is selected from `Method::ALL` and discovery capabilities:
 `aw_agents_access_list`, `aw_agents_access_set`, `aw_agents_send`,
 `aw_inputs_list`, `aw_inputs_read`, `aw_inputs_add`, `aw_inputs_edit`,
 `aw_inputs_delete`, `aw_inputs_send`, `aw_jobs_get`, `aw_jobs_cancel`, `aw_operations_get`,
-`aw_observations_read`, and `aw_observations_watch`.
-Creation and close are advertised only when the bound Control has the
+`aw_observations_read`, `aw_observations_watch`, `aw_harnesses_prepare`,
+`aw_harnesses_get`, `aw_harnesses_fork`, `aw_harnesses_diff`,
+`aw_harnesses_binding` and `aw_harnesses_activate`.
+Persistent hosts expose the five durable candidate/binding methods. Creation,
+close and activation are advertised only when the bound Control has the
 corresponding trusted capability.
 
 MCP owns the JSON-RPC envelope. Tool arguments are the original flat typed
@@ -2226,9 +2375,10 @@ and shutdown ordering. The CLI joins its root driver only. Task-bearing
 children retain their original detached workers; this is not a promise that
 all children are joined on root connection shutdown.
 
-No HTTP server, Tasks, resources, prompts or live harness programming are
-advertised. Real MCP SDK integration has exercised both supported protocol
-versions through the original Control fixture. See
+No HTTP server, Tasks, resources or prompts are advertised. Durable candidate
+authoring and configured compatible activation use the shared methods documented
+in §6. Real MCP SDK integration has exercised both supported protocol versions
+through the original Control fixture. See
 [aw-mcp usage](../../../crates/aw-mcp/README.md).
 
 ### Target evolution beyond the implemented subset
@@ -2365,8 +2515,8 @@ untrusted executable authoring needs a qualified executor, not a manifest claim.
 - [R6 dynamic contract](../dl200-unified-jobs-agent-events-2026-11-20/SPEC.md),
   especially the Process Extensions section.
 
-This document changes no executable protocol. HP-1–3 must qualify the shared
-contracts and real baseline SDK/MCP path. Each later component qualifies only
+This document distinguishes implemented protocol subsets from target contracts.
+HP-1–3 must qualify the complete shared contracts and real baseline SDK/MCP path. Each later component qualifies only
 its added capability and affected boundaries. Reuse the selected V1/V2/V7
 foundation scenarios and one real native composition example; compile/schema
 checks support them rather than becoming a new fixture or evidence matrix.
