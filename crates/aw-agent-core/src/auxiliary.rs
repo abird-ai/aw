@@ -2,7 +2,7 @@
 use crate::{
     validate_messages, CompletionMeta, Error, Extension, HarnessExecutionScope, HookContext,
     InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, Outcome,
-    ProviderSelection, Result, TurnJournal,
+    ProviderSelection, Result, Role, TurnJournal,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -48,6 +48,8 @@ impl AuxiliaryInput {
         Ok(())
     }
 
+    /// Exact admitted input anchor, before any selected Prompt projection.
+    /// This is not a digest of the provider's post-Hook request bytes.
     pub fn digest(&self) -> Result<String> {
         let public = self
             .messages
@@ -110,7 +112,7 @@ pub trait AuxiliaryJournal: Send + Sync {
             }),
         }
     }
-    /// The original intent retains selected Hook custody before the first Step.
+    /// The original intent retains custody before selected Prompt or Step Hooks.
     /// Admission does not prove a Hook or provider was invoked.
     fn begin_with_harness<'a>(
         &'a self,
@@ -134,6 +136,9 @@ pub trait AuxiliaryJournal: Send + Sync {
 #[derive(Clone)]
 pub struct AuxiliaryExecutor {
     extensions: Vec<Arc<dyn Extension>>,
+    // Fixed Prompt Hooks already ran in Agent::auxiliary_messages. Only this
+    // captured native suffix projects the admitted input; Steps use the full chain.
+    selected_prompt_start: usize,
     hook_timeout: Duration,
     harness: Option<crate::harness::HarnessExecutionCapture>,
     context_journal: Option<Arc<dyn TurnJournal>>,
@@ -143,6 +148,7 @@ impl Default for AuxiliaryExecutor {
     fn default() -> Self {
         Self {
             extensions: Vec::new(),
+            selected_prompt_start: 0,
             hook_timeout: Duration::from_secs(15),
             harness: None,
             context_journal: None,
@@ -157,6 +163,7 @@ impl AuxiliaryExecutor {
             return Err(Error::Limit("invalid auxiliary hook configuration"));
         }
         Ok(Self {
+            selected_prompt_start: extensions.len(),
             extensions,
             hook_timeout,
             harness: None,
@@ -167,9 +174,14 @@ impl AuxiliaryExecutor {
     pub(crate) fn from_harness(
         harness: &crate::harness::FrozenHarness,
         binding: &crate::AgentExecutionBinding,
+        fixed_hook_count: usize,
         hook_timeout: Duration,
     ) -> Result<Self> {
+        if fixed_hook_count > harness.effective_extensions.len() {
+            return Err(Error::Storage("frozen auxiliary Hook prefix is incomplete"));
+        }
         let mut executor = Self::new(harness.effective_extensions.clone(), hook_timeout)?;
+        executor.selected_prompt_start = fixed_hook_count;
         executor.harness = Some(crate::harness::HarnessExecutionCapture::new(
             harness, binding,
         ));
@@ -195,6 +207,11 @@ impl AuxiliaryExecutor {
             .await
     }
 
+    /// Execute one admitted auxiliary attempt. A captured nonempty native Prompt
+    /// suffix requires entirely public context ending in the original User
+    /// message; its content is passed verbatim, never inferred from history.
+    /// The original input/digest remain immutable at every journal fence. Prompt
+    /// output is invocation-local provider context, not archived by that digest.
     pub async fn execute<C>(
         &self,
         selected: &ProviderSelection,
@@ -289,6 +306,36 @@ impl AuxiliaryExecutor {
                             ))
                         }
                     }
+                    let prompt_hooks = &self.extensions[self.selected_prompt_start..];
+                    let projected_messages = if prompt_hooks.is_empty() {
+                        None
+                    } else {
+                        if input.messages.iter().any(|message| message.provider_context.is_some()) {
+                            return Err(Error::Denied(
+                                "selected auxiliary Prompt requires public context",
+                            ));
+                        }
+                        let prompt = input.messages.last()
+                            .filter(|message| message.role == Role::User)
+                            .ok_or(Error::Protocol(
+                                "selected auxiliary Prompt requires a final User message",
+                            ))?;
+                        let messages = crate::hooks::dispatch_extension(
+                            prompt_hooks,
+                            context,
+                            crate::extension::HookEvent::Prompt {
+                                input: prompt.content.clone(),
+                                messages: input.messages.clone(),
+                            },
+                            self.hook_timeout,
+                            None,
+                        ).await?.prompt()?;
+                        validate_messages(&messages)?;
+                        selection_reader.revalidate()?;
+                        self.authorize(input, selected.identity(), journal).await?;
+                        selection_reader.revalidate()?;
+                        Some(messages)
+                    };
                     if configured {
                         crate::hooks::dispatch_extension(
                             &self.extensions,
@@ -307,7 +354,7 @@ impl AuxiliaryExecutor {
                     }
                     selected.provider().invoke(
                         &invocation,
-                        &input.messages,
+                        projected_messages.as_deref().unwrap_or(&input.messages),
                         &selected.identity().model,
                         &[],
                         &mut sink,

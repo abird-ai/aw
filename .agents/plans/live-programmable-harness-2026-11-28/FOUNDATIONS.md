@@ -659,7 +659,7 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   activation, rollback and exact restoration. This does not make optional Views
   part of the fixed Agent loop or implement executable component replacement.
 
-### Implemented checked native State declarations (uncommitted)
+### Implemented checked native State declarations (`f1ad21c`)
 
 - `StateContract` declares logical owner/namespace/key, allocation/sharing scope,
   stored-value schema and semantic contract. `StateDescriptor::contract_version`
@@ -1228,9 +1228,30 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   marks dead/fenced work interrupted with unknown usage; direct mode refuses legacy
   unowned intent until authoritative recovery. Physical callback retirement is
   not inferred, and a fresh journal remains a distinct explicit attempt.
-- Selected auxiliary Prompt inheritance and independent policy-guardian/delegated
-  selection remain separate. General overlap, continuation/state retirement and
+- Selected auxiliary Prompt inheritance is qualified below. Independent policy-
+  guardian/delegated selection, general overlap, continuation/state retirement and
   full HP-1–3/V1–V7 remain open. Actual checks and limits are in TODO.
+
+### Implemented selected native auxiliary Prompt inheritance (uncommitted)
+
+- Original Agent capture retains the selected suffix position in its existing Hook
+  vector. Fixed Prompt Hooks stay in `auxiliary_messages` and run once; selected
+  Prompt Hooks run after original auxiliary intent and invocation proof. The full
+  fixed-plus-selected chain remains authoritative for Side/Title Steps.
+- Nonempty native selection requires public context ending in the original User
+  message, used verbatim. The existing Prompt contract bounds system-prefix additions
+  and preserves accepted context; private continuation is refused before callbacks.
+- Provider/source/context/native checks repeat after projection. Existing post-begin
+  cancellation, timeout, refusal and factual settlement own every outcome. Empty
+  selection and independent defaults skip projection and message cloning.
+- Original input/digest/Before evidence stay immutable. The digest includes request
+  kind/limits/timeout and is not the final provider-byte hash; projected messages
+  remain invocation-local. No new input field, Store fact/schema or execution owner.
+- Nine focused tests pass across core auxiliary, expanded native Store/fixed
+  compatibility and retained native activation/recovery. Strict core/affected-library
+  cuts and default/minimal CLI pass; exact commands and limits are in TODO.
+- This qualifies a narrower existing Prompt seam, not general View disclosure,
+  ContextProgram, independent guardian/delegated selection or older-writer overlap.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

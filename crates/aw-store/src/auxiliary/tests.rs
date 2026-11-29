@@ -5,12 +5,13 @@ use crate::harness_binding::{
 };
 use aw_agent_core::{
     AccountDescriptor, Agent, AgentOptions, AuxiliaryExecutor, DecisionKind, DecisionPhase,
-    Extension, HookContext, HookEvent, HookFlow, HookFuture, HookStage, InvocationContext,
-    TurnJournal, Usage,
+    Extension, HookContext, HookEvent, HookFlow, HookFuture, HookStage, InvocationContext, Message,
+    Role, TurnJournal, Usage,
 };
 use std::sync::atomic::{AtomicU8, Ordering};
 
-type HookOrder = Arc<Mutex<Vec<(&'static str, DecisionKind, DecisionPhase)>>>;
+type HookOrder = Arc<Mutex<Vec<(&'static str, DecisionKind, DecisionPhase, String)>>>;
+type PromptOrder = Arc<Mutex<Vec<(&'static str, String, Vec<Message>)>>>;
 
 struct AuxiliaryHookControl {
     mode: AtomicU8,
@@ -22,6 +23,7 @@ struct AuxiliaryHookControl {
 struct NativeAuxiliaryHook {
     name: &'static str,
     order: HookOrder,
+    prompts: PromptOrder,
     control: Option<Arc<AuxiliaryHookControl>>,
 }
 
@@ -30,13 +32,58 @@ impl Extension for NativeAuxiliaryHook {
         self.name
     }
     fn wants_stage(&self, stage: HookStage) -> bool {
-        stage == HookStage::Step
+        matches!(stage, HookStage::Prompt | HookStage::Step)
     }
     fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
         Box::pin(async move {
-            if let HookEvent::Step { kind, phase, .. } = &event {
+            if let HookEvent::Prompt {
+                input,
+                mut messages,
+            } = event
+            {
+                assert!(messages
+                    .iter()
+                    .all(|message| message.provider_context.is_none()));
+                self.prompts
+                    .lock()
+                    .unwrap()
+                    .push((self.name, input.clone(), messages.clone()));
+                if let Some(control) = &self.control {
+                    match control.mode.load(Ordering::SeqCst) {
+                        3 => {
+                            control.entered.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        4 => {
+                            messages.last_mut().unwrap().content =
+                                "A substituted auxiliary request.".into();
+                            return Ok(HookFlow::Next(Some(HookEvent::Prompt { input, messages })));
+                        }
+                        _ => {}
+                    }
+                }
+                messages.insert(
+                    0,
+                    Message::text(
+                        900_000,
+                        Role::System,
+                        format!("{} auxiliary Prompt prefix", self.name),
+                    ),
+                );
+                return Ok(HookFlow::Next(Some(HookEvent::Prompt { input, messages })));
+            }
+            if let HookEvent::Step {
+                kind,
+                phase,
+                evidence,
+                ..
+            } = &event
+            {
                 if matches!(kind, DecisionKind::Side | DecisionKind::Title) {
-                    self.order.lock().unwrap().push((self.name, *kind, *phase));
+                    self.order
+                        .lock()
+                        .unwrap()
+                        .push((self.name, *kind, *phase, evidence.clone()));
                     if let Some(control) = &self.control {
                         match (control.mode.load(Ordering::SeqCst), phase) {
                             (1, DecisionPhase::Before) => {
@@ -65,6 +112,7 @@ impl Extension for NativeAuxiliaryHook {
 
 struct NativeAuxiliaryProvider {
     invocations: Arc<Mutex<Vec<InvocationContext>>>,
+    prompts: Arc<Mutex<Vec<Vec<Message>>>>,
     gate: AtomicU8,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -98,6 +146,7 @@ impl aw_agent_core::Provider for NativeAuxiliaryProvider {
                 .iter()
                 .all(|message| message.provider_context.is_none()));
             self.invocations.lock().unwrap().push(invocation.clone());
+            self.prompts.lock().unwrap().push(messages.to_vec());
             if self.gate.load(Ordering::SeqCst) != 0 {
                 self.entered.notify_one();
                 self.release.notified().await;
@@ -201,6 +250,8 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         boundary: aw_control::HarnessActivationBoundary::NextTurn,
     };
     let order: HookOrder = Arc::new(Mutex::new(Vec::new()));
+    let prompt_order: PromptOrder = Arc::new(Mutex::new(Vec::new()));
+    let provider_prompts = Arc::new(Mutex::new(Vec::new()));
     let invocations = Arc::new(Mutex::new(Vec::new()));
     let control = Arc::new(AuxiliaryHookControl {
         mode: AtomicU8::new(0),
@@ -210,6 +261,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     });
     let provider = Arc::new(NativeAuxiliaryProvider {
         invocations: invocations.clone(),
+        prompts: provider_prompts.clone(),
         gate: AtomicU8::new(0),
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
@@ -232,6 +284,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         .extension(NativeAuxiliaryHook {
             name: "host",
             order: order.clone(),
+            prompts: prompt_order.clone(),
             control: None,
         })
         .build()
@@ -254,6 +307,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             vec![Arc::new(NativeAuxiliaryHook {
                 name: "r1",
                 order: order.clone(),
+                prompts: prompt_order.clone(),
                 control: Some(control.clone()),
             })],
             Arc::new(()),
@@ -279,6 +333,18 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         max_output_bytes: 512,
         timeout: Duration::from_secs(30),
     };
+    let side_digest = side_input.digest().unwrap();
+    let title_digest = title_input.digest().unwrap();
+    assert_eq!(
+        prompt_order
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _, _)| *name)
+            .collect::<Vec<_>>(),
+        ["host", "host"],
+        "fixed Prompt preparation runs once per original auxiliary input"
+    );
     let original_executor = native_agent.auxiliary_executor().unwrap();
     assert_eq!(native_agent.turns().len(), 1);
     let original_nodes = store.tree(&owner, &session.id).unwrap().len();
@@ -291,6 +357,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             vec![Arc::new(NativeAuxiliaryHook {
                 name: "r2",
                 order: order.clone(),
+                prompts: prompt_order.clone(),
                 control: None,
             })],
             Arc::new(()),
@@ -330,6 +397,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             vec![Arc::new(NativeAuxiliaryHook {
                 name: "other-target",
                 order: order.clone(),
+                prompts: prompt_order.clone(),
                 control: None,
             })],
             Arc::new(()),
@@ -352,6 +420,143 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     assert!(journal.operation.lock().unwrap().is_none());
     assert!(order.lock().unwrap().is_empty());
     assert!(invocations.lock().unwrap().is_empty());
+    assert_eq!(prompt_order.lock().unwrap().len(), 2);
+
+    control.mode.store(3, Ordering::SeqCst);
+    let prompt_journal = AuxiliaryJournalHandle::new(
+        store.clone(),
+        owner.clone(),
+        session.id.clone(),
+        branch.name.clone(),
+    );
+    let prompt_cancel = tokio::sync::Notify::new();
+    let prompt_cancelled = {
+        let run = original_executor.execute(
+            &selected,
+            &side_input,
+            &prompt_journal,
+            prompt_cancel.notified(),
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("selected Prompt gate unexpectedly completed: {result:?}"),
+            _ = control.entered.notified() => {}
+        }
+        let operation = prompt_journal.operation.lock().unwrap().clone().unwrap();
+        let receipt = store
+            .auxiliary_harness_admission(&owner, &operation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.harness, Some(binding.clone()));
+        assert!(receipt.outcome.is_none());
+        assert!(receipt.meta.is_none());
+        let started: Started = serde_json::from_value(
+            fact_in(
+                &store.connection().unwrap(),
+                &operation,
+                "auxiliary.started",
+            )
+            .unwrap()
+            .unwrap()
+            .body,
+        )
+        .unwrap();
+        assert_eq!(started.input_sha256, side_digest);
+        assert!(order.lock().unwrap().is_empty(), "Step has not begun");
+        assert!(invocations.lock().unwrap().is_empty());
+        assert!(
+            branch_in(&store.connection().unwrap(), &session.id, &branch.id)
+                .unwrap()
+                .active_run
+                .is_none()
+        );
+        assert!(matches!(
+            store.host_harness_activate_prepare(
+                &owner,
+                &reference,
+                "auxiliary-prompt-busy",
+                &activation,
+            ),
+            Err(Error::Conflict(_))
+        ));
+        prompt_cancel.notify_one();
+        run.await.unwrap()
+    };
+    assert_eq!(prompt_cancelled.outcome, Outcome::Cancelled);
+    assert!(prompt_cancelled.meta.is_none());
+    assert!(prompt_cancelled.text.is_empty());
+    let prompt_receipt = store
+        .auxiliary_harness_admission(&owner, &prompt_cancelled.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt_receipt.outcome, Some(Outcome::Cancelled));
+    assert!(prompt_receipt.meta.is_none());
+
+    let mut malformed_tail = side_input.clone();
+    malformed_tail.messages.last_mut().unwrap().role = Role::Assistant;
+    let mut private_context = side_input.clone();
+    private_context
+        .messages
+        .iter_mut()
+        .find(|message| message.role == Role::Assistant)
+        .unwrap()
+        .provider_context = Some("private auxiliary continuation".into());
+    let mut prompt_failures = Vec::new();
+    for (mode, request) in [
+        (0, malformed_tail),
+        (0, private_context),
+        (4, side_input.clone()),
+    ] {
+        control.mode.store(mode, Ordering::SeqCst);
+        let rejected_journal = AuxiliaryJournalHandle::new(
+            store.clone(),
+            owner.clone(),
+            session.id.clone(),
+            branch.name.clone(),
+        );
+        let prompt_count = prompt_order.lock().unwrap().len();
+        let rejected = original_executor
+            .execute(
+                &selected,
+                &request,
+                &rejected_journal,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.outcome, Outcome::Failed);
+        assert!(rejected.meta.is_none());
+        assert!(rejected.text.is_empty());
+        assert_eq!(
+            prompt_order.lock().unwrap().len(),
+            prompt_count + usize::from(mode == 4),
+            "invalid original context never reaches a selected callback"
+        );
+        assert!(order.lock().unwrap().is_empty());
+        assert!(invocations.lock().unwrap().is_empty());
+        let receipt = store
+            .auxiliary_harness_admission(&owner, &rejected.operation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.harness, Some(binding.clone()));
+        assert_eq!(receipt.outcome, Some(Outcome::Failed));
+        assert!(receipt.meta.is_none());
+        let started: Started = serde_json::from_value(
+            fact_in(
+                &store.connection().unwrap(),
+                &rejected.operation_id,
+                "auxiliary.started",
+            )
+            .unwrap()
+            .unwrap()
+            .body,
+        )
+        .unwrap();
+        assert_eq!(started.input_sha256, request.digest().unwrap());
+        prompt_failures.push(rejected.operation_id);
+    }
+    assert_eq!(side_input.digest().unwrap(), side_digest);
+    assert_eq!(title_input.digest().unwrap(), title_digest);
 
     control.mode.store(1, Ordering::SeqCst);
     let cancel = tokio::sync::Notify::new();
@@ -522,6 +727,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     );
     let fixed_executor = AuxiliaryExecutor::default();
     let before_fixed = order.lock().unwrap().len();
+    let prompts_before_fixed = prompt_order.lock().unwrap().len();
     let fixed = fixed_executor
         .execute(
             &selected,
@@ -537,6 +743,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         before_fixed,
         "default auxiliary remains fixed and hook-free"
     );
+    assert_eq!(prompt_order.lock().unwrap().len(), prompts_before_fixed);
     let fixed_receipt = store
         .auxiliary_harness_admission(&owner, &fixed.operation_id)
         .unwrap()
@@ -560,6 +767,18 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             assert_eq!(pair[0].0, "host");
             assert_eq!(pair[1].0, "r1");
             assert_eq!((pair[0].1, pair[0].2), (pair[1].1, pair[1].2));
+            assert_eq!(pair[0].3, pair[1].3);
+            if pair[0].2 == DecisionPhase::Before {
+                assert_eq!(
+                    pair[0].3,
+                    if pair[0].1 == DecisionKind::Title {
+                        &title_digest
+                    } else {
+                        &side_digest
+                    }
+                    .as_str()
+                );
+            }
         }
         assert_eq!(
             (seen[2].1, seen[2].2),
@@ -573,6 +792,27 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             (seen[8].1, seen[8].2),
             (DecisionKind::Side, DecisionPhase::After)
         );
+    }
+
+    {
+        let prompts = prompt_order.lock().unwrap();
+        assert_eq!(
+            prompts.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
+            ["host", "host", "r1", "r1", "r1", "r1", "r1"]
+        );
+        for (_, input, messages) in prompts.iter().filter(|(name, _, _)| *name == "r1") {
+            let expected = if input == "Return only a concise title." {
+                &title_input
+            } else {
+                &side_input
+            };
+            assert_eq!(input, &expected.messages.last().unwrap().content);
+            assert_eq!(
+                serde_json::to_value(messages).unwrap(),
+                serde_json::to_value(&expected.messages).unwrap(),
+                "selected Prompt receives the exact admitted public tail"
+            );
+        }
     }
 
     let stale_journal = AuxiliaryJournalHandle::new(
@@ -667,12 +907,14 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     assert!(store
         .auxiliary_harness_admission(&reader, &title.operation_id)
         .is_err());
-    let native_operations = [
+    let mut native_operations = vec![
+        &prompt_cancelled.operation_id,
         &cancelled.operation_id,
         &title.operation_id,
         &denied.operation_id,
         &stale.operation_id,
     ];
+    native_operations.extend(prompt_failures.iter());
     for actor in [&owner, &reader] {
         let events = store.commit_events_after(actor, 0, 512).unwrap();
         assert!(events.iter().all(|event| {
@@ -688,7 +930,33 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     {
         let calls = invocations.lock().unwrap();
         assert_eq!(calls.len(), 4);
-        for invocation in calls.iter() {
+        let prompts = provider_prompts.lock().unwrap();
+        for (index, (invocation, input)) in calls
+            .iter()
+            .zip([&title_input, &side_input, &side_input, &side_input])
+            .enumerate()
+        {
+            let InvocationPurpose::Auxiliary { input_sha256, .. } = &invocation.purpose else {
+                panic!("provider must retain original auxiliary identity");
+            };
+            assert_eq!(input_sha256, &input.digest().unwrap());
+            let selected_prefix = usize::from(index != 2);
+            if selected_prefix != 0 {
+                assert_eq!(prompts[index][0].content, "r1 auxiliary Prompt prefix");
+            }
+            assert_eq!(
+                serde_json::to_value(&prompts[index][selected_prefix..]).unwrap(),
+                serde_json::to_value(&input.messages).unwrap(),
+                "the provider projection adds only the selected prefix"
+            );
+            assert_eq!(
+                prompts[index]
+                    .iter()
+                    .filter(|message| message.content == "host auxiliary Prompt prefix")
+                    .count(),
+                1,
+                "fixed host Prompt is not rerun by the native executor"
+            );
             assert_eq!(invocation.identity, start.identity);
             assert_eq!(invocation.turn_id, 0);
             assert_eq!(invocation.ordinal, 1);
@@ -709,6 +977,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             vec![Arc::new(NativeAuxiliaryHook {
                 name: "r2",
                 order: order.clone(),
+                prompts: prompt_order.clone(),
                 control: None,
             })],
             Arc::new(()),
@@ -780,8 +1049,17 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         .outcome
         .is_none());
     assert_eq!(invocations.lock().unwrap().len(), 5);
+    {
+        let prompts = provider_prompts.lock().unwrap();
+        assert_eq!(prompts[4][0].content, "r2 auxiliary Prompt prefix");
+        assert_eq!(
+            serde_json::to_value(&prompts[4][1..]).unwrap(),
+            serde_json::to_value(&fresh_input.messages).unwrap()
+        );
+    }
     drop((
         journal,
+        prompt_journal,
         title_journal,
         denied_journal,
         fixed_journal,
@@ -826,6 +1104,20 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         ),
         "authoritative recovery releases admission without inventing completion"
     );
+    let cancelled_prompt = reopened
+        .auxiliary_harness_admission(&owner, &prompt_cancelled.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled_prompt.outcome, Some(Outcome::Cancelled));
+    assert!(cancelled_prompt.meta.is_none());
+    for operation in &prompt_failures {
+        let failed = reopened
+            .auxiliary_harness_admission(&owner, operation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.outcome, Some(Outcome::Failed));
+        assert!(failed.meta.is_none());
+    }
     let historical = reopened
         .auxiliary_harness_admission(&owner, &title.operation_id)
         .unwrap()

@@ -397,8 +397,9 @@ impl Agent {
             selected_parent: Some(selection),
         }
     }
-    /// Tool-free side/title Steps retain this Agent's context validator.
-    /// Prompt preparation remains the separate fixed-host auxiliary_messages.
+    /// Tool-free side/title execution retains this Agent's context validator.
+    /// Fixed Prompt preparation remains in auxiliary_messages; selected Prompt
+    /// Hooks run once under the executor's original durable auxiliary admission.
     pub fn auxiliary_executor(&self) -> Result<crate::AuxiliaryExecutor> {
         if self.persistence_fault {
             return Err(Error::Storage(
@@ -422,6 +423,7 @@ impl Agent {
                     self.execution_binding.as_ref().ok_or(Error::Denied(
                         "harness auxiliary execution requires the original Agent execution binding",
                     ))?,
+                    self.extensions.len(),
                     self.options.hook_timeout,
                 )?
             }
@@ -559,7 +561,8 @@ impl Agent {
     /// afterward through the original Turn dispatcher, with its validation,
     /// cancellation and continuation gates. Summary, routing, planner, review
     /// and side/title Step executors capture this chain with its exact Agent
-    /// scope. Auxiliary Prompt preparation keeps its fixed host extensions.
+    /// scope. Side/title also dispatch the selected Prompt suffix after original
+    /// auxiliary admission; fixed Prompt preparation keeps its host extensions.
     /// The trusted host resolves exact hooks and commits their matching durable
     /// binding before installing this guard. Custody is retained only for its
     /// lifetime; it is never downcast or invoked and conveys no authority.
@@ -1139,7 +1142,8 @@ impl Agent {
     /// Build authorized public conversation context with fixed host hooks,
     /// without admitting a Turn or inheriting its selected harness hooks.
     /// Trusted hosts use this with the independently journaled, tool-free
-    /// AuxiliaryExecutor for side questions/generated metadata.
+    /// AuxiliaryExecutor for side questions/generated metadata. A native captured
+    /// executor applies its selected Prompt suffix only after that admission.
     pub async fn auxiliary_messages(
         &self,
         selected: &ProviderSelection,

@@ -6,7 +6,61 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current checked native State checkpoint — 2026-11-29
+## Current selected auxiliary Prompt checkpoint — 2026-11-29
+
+The authorized native State declaration slice is signed as
+`f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`
+(`feat(harness): resolve checked native state owners`), exact parent
+`044d82d575064e0e5b6a45b24578a2cf0a6a69f7`. Exactly thirteen owned paths and the
+SSH signature verified; unrelated index entries were preserved. Existing `main`
+is 4 ahead / 0 behind locally recorded `origin/main`
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The following selected auxiliary Prompt slice is validated and **uncommitted**.
+
+- The original Agent factory captures its fixed-prefix length in the existing
+  auxiliary Hook vector/custody. Fixed Prompt preparation stays in
+  `auxiliary_messages` and runs once. Only the selected suffix projects messages
+  after original durable auxiliary begin and invocation proof; full-chain
+  Side/Title Steps remain intact.
+- Nonempty native selection requires public context ending in the original User
+  message. Its content is passed verbatim; provider-private continuation is refused
+  before callbacks. Existing Prompt validation bounds system-prefix additions and
+  preserves every admitted message.
+- Original source/context/provider/native admission is rechecked after projection.
+  Cancellation, timeout, invalid input and Hook refusal use the original settlement
+  path. Empty selection and independent defaults skip projection and message cloning.
+- Original input/digest/Before evidence remain immutable. `input_sha256` anchors
+  the original request including kind, limits and timeout; it does not archive
+  callback output. The provider receives a separate validated projection. No new
+  input field, executor API, Store fact/schema or lifetime owner was added.
+
+**Nine distinct focused tests pass:** core auxiliary 6, expanded native Store 1,
+fixed Store compatibility 1 and retained native activation/recovery 1. The native
+scenario proves fixed-once/selected R1/R2 projection, exact admitted tail/digest,
+paused Prompt intent/activation blocking/cancellation, rejected non-User/private
+context and attempted original-message rewrite, plus retained paid settlement,
+privacy and reopen. Strict core no-feature/combined and affected CLI/host/Store
+libraries pass. Default/minimal CLI builds, all three Rust roots and scoped
+whitespace checks pass. Minimal retains its two existing unused-function warnings.
+Owned jobs are complete with outputs inspected/ACKed. Rust/Cargo 1.95.0; pinned
+1.98.1 and broad workspace/platform/performance qualification remain open.
+
+Pending scope: **10 tracked paths**, three Rust and seven existing docs, all
+unstaged with scoped index empty. No new files, wire/schema, manifest, lockfile or
+dependency change. Product 0.15.0 / Store schema 68. UX/staging and the frozen
+physical Sandbox remain untouched.
+
+Concrete State values/CAS/migration still need a real consumer and original mutable
+owner. General ContextProgram/Strategy/Toolset contracts, independent guardian/
+delegated composition, admitted old/new overlap, state/checkpoint retirement and
+full HP-1–3/V1–V7 remain open. The next native Context boundary must preserve
+original model disclosure/provenance: a host View result is not automatically
+authorized model input. ToolRegistry/ToolBindingAuthority and policy guardians also
+retain their existing owners; do not add shadow registries or inherit a requesting
+Agent's selected Hooks into its independent policy guardian. See the newest TODO
+for exact commands and next-source boundaries.
+
+## Prior checked native State checkpoint — 2026-11-29
 
 The authorized ten-path close-custody slice is committed as
 `044d82d575064e0e5b6a45b24578a2cf0a6a69f7`

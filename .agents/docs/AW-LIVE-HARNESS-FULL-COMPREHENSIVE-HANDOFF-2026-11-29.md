@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`044d82d575064e0e5b6a45b24578a2cf0a6a69f7`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations.
+- Current signed checkpoint HEAD: **`f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -36,17 +36,21 @@ This is the current synthesis and continuation record. It preserves the design, 
 > exactly ten owned paths and the SSH signature verified. Residual custody preserves
 > Closing/Held and the live route until original cleanup and current-revision retry.
 > Its five focused tests and strict default/durable and CLI checks remain recorded.
-> `main` is 3 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
+> `main` is now 4 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
 >
-> The **uncommitted native State continuation** adds checked logical declarations
-> and `NativeStateKey<T>` owner handles through the original ExtensionRegistry and
-> SnapshotResolver. It preserves the actual application Arc/Weak custody, distinct
-> component contract/stored schema versions, exact expected semantic/scope contract,
-> atomic publication, required resolution and unchanged component dependencies.
-> Five focused scenarios, strict core/host feature cuts, default CLI Clippy and
-> default/minimal CLI builds pass. Host+harness remains free of normal Store/SQLite
-> dependencies; kernel alloc remains dependency-free. Pending scope is thirteen
-> paths: six Rust and seven docs (twelve tracked, one new), all unstaged.
+> Native State declarations are now signed as
+> `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`, exact parent `044d82d`;
+> all thirteen owned paths and the SSH signature verified. NativeStateKey owner
+> handles retain original Arc/Weak custody, separate interface/schema versions,
+> exact expected contracts, atomic publication and unchanged dependencies. Its five
+> focused scenarios and strict feature/CLI/dependency checks remain recorded.
+>
+> The **uncommitted selected auxiliary Prompt slice** runs only the captured native
+> suffix after original auxiliary intent and invocation proof. Fixed Prompt runs
+> once; admitted input/digest remain immutable while the provider receives a bounded
+> validated projection. Original authority, cancellation and settlement remain.
+> Nine focused tests, strict core/affected libraries and default/minimal CLI pass.
+> Pending scope is ten tracked paths: three Rust and seven docs, all unstaged.
 > Product 0.15.0 / Store schema 68 remain. Concrete State values/CAS/migration,
 > generalized state/implementation retirement, admitted old/new overlap and
 > independent auxiliary selection remain open; HP-1–3 is not complete.
@@ -1112,3 +1116,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `fa43de26c3f57bad5912e1d1059cd4555182ad02` | 2026-11-29 12:33:35 +08:00 | feat(harness): capture exact planner hook admission |
 | `dfa016aa9a70d592124dba0f7eb4c30a5e4a9cb9` | 2026-11-29 17:46:41 +08:00 | feat(harness): retain auxiliary admission and hook custody |
 | `044d82d575064e0e5b6a45b24578a2cf0a6a69f7` | 2026-11-29 18:08:08 +08:00 | fix(lifecycle): refuse close with retained hook custody |
+| `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c` | 2026-11-29 18:34:25 +08:00 | feat(harness): resolve checked native state owners |
