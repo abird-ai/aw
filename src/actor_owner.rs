@@ -1555,6 +1555,13 @@ impl Service {
         self.controller.verify_current_binding()
     }
 
+    /// Exact current Hook custody for this original live owner, including a
+    /// terminal Actor awaiting cleanup. The configured durable writer fence
+    /// remains authoritative; these counts do not grant release or retirement.
+    pub fn hook_custody(&self) -> Result<aw_agent_core::runtime::HookCustody> {
+        self.controller.hook_custody()
+    }
+
     /// Complete a native Hook reservation through its original trusted owner.
     /// The current SQLite writer and Runtime binding remain authoritative;
     /// this host-only method does not expose a controller or RPC operation.
@@ -3279,8 +3286,9 @@ impl Service {
     }
 
     /// Wait for this exact live owner to have no accepted or active Turn.
-    /// Poisoned/claiming state remains uncertain and must be inspected rather
-    /// than being treated as quiescent.
+    /// Poisoned/claiming state and residual Hook custody require inspection.
+    /// Idle Hook custody cannot wait on this service's Turn-change notifier;
+    /// its original owner must settle it before the caller retries close.
     pub async fn wait_turn_quiescent(&self) -> Result<()> {
         loop {
             let notified = self.change.notified();
@@ -3305,6 +3313,11 @@ impl Service {
                     {
                         return Err(Error::Conflict(
                             "Agent journal still reports an active Turn after live quiescence",
+                        ));
+                    }
+                    if self.hook_custody()? != aw_agent_core::runtime::HookCustody::default() {
+                        return Err(Error::Conflict(
+                            "Agent Hook custody remains; inspect hook_custody before close",
                         ));
                     }
                     return Ok(());
@@ -5662,6 +5675,16 @@ mod tests {
                 input(&f.owner, 2, 1, "attempt replay")
             )
             .is_err());
+        assert_eq!(
+            f.owner.hook_custody().unwrap(),
+            aw_agent_core::runtime::HookCustody::default()
+        );
+        assert!(matches!(
+            f.owner.wait_turn_quiescent().await,
+            Err(Error::Conflict(
+                "Agent Turn owner requires inspection before close"
+            ))
+        ));
         f.store
             .actor_input_inspect(
                 &f.owner.owner,
@@ -8924,6 +8947,111 @@ mod tests {
             .jobs_cancel_turn(&changed, &canonical, 1, Some(revision))
             .is_err());
         assert_eq!(owner.controls().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn host_agent_close_observes_native_custody_until_original_abandonment() {
+        use aw_agent_core::{hooks::HookContinuationPort, runtime::HookCustody, HookFlow};
+        use aw_agent_kernel::hook_contract::Stage;
+
+        for resolved in [false, true] {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let fixture = setup(Some(entered.clone()));
+            let owner = &fixture.owner;
+            assert_eq!(owner.hook_custody().unwrap(), HookCustody::default());
+            // Empty Hook custody cannot release an otherwise live Actor.
+            assert!(fixture
+                ._runtime
+                .lock()
+                .unwrap()
+                .release(&owner.owner, owner.actor, Some(owner.epoch))
+                .is_err());
+            owner
+                .submit(
+                    &fixture.agent,
+                    "native_close_custody",
+                    input(owner, 1, 1, "native reservation custody"),
+                )
+                .unwrap();
+            let canonical = fixture
+                .agent
+                .execution_binding()
+                .unwrap()
+                .canonical_ref()
+                .to_owned();
+            let mut agent = fixture.agent;
+            let run_owner = owner.clone();
+            let task = tokio::spawn(async move {
+                run_owner
+                    .run_once(&mut agent, |_| Ok(()))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+            tokio::time::timeout(Duration::from_secs(3), entered.notified())
+                .await
+                .expect("original provider must enter before reserving native custody");
+            // A trusted native reservation retains the original Turn identity
+            // even after that Turn's normal close cancellation has settled.
+            let (token, receiver) = owner.controller.reserve(1, Stage::Prompt).unwrap();
+            if resolved {
+                owner.resolve_hook(token, HookFlow::Next(None)).unwrap();
+            }
+            owner
+                .cancel_active_turn_for_agent_close(17)
+                .unwrap()
+                .expect("original active Turn requires close cancellation");
+            let turn = tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .expect("original Turn must settle before terminal inspection")
+                .unwrap();
+            assert_eq!(turn.outcome, aw_agent_core::Outcome::Cancelled);
+            fixture
+                ._runtime
+                .lock()
+                .unwrap()
+                .record_state(
+                    &owner.owner,
+                    owner.actor,
+                    Some(owner.epoch),
+                    ActorState::Settled,
+                )
+                .unwrap();
+            let closing = fixture
+                .store
+                .agent_request_close(&owner.owner, &canonical, None)
+                .unwrap();
+            assert_eq!(closing.lifecycle, aw_store::AgentLifecycle::Closing);
+            assert!(owner.verify_rpc_state().is_err());
+            let retained = HookCustody {
+                unresolved_agent_hooks: usize::from(!resolved),
+                resolved_agent_hooks: usize::from(resolved),
+                ..HookCustody::default()
+            };
+            assert_eq!(owner.hook_custody().unwrap(), retained);
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(1), owner.wait_turn_quiescent())
+                    .await
+                    .expect("idle custody must refuse instead of waiting for a Turn notification"),
+                Err(Error::Conflict(
+                    "Agent Hook custody remains; inspect hook_custody before close"
+                ))
+            ));
+            assert_eq!(owner.hook_custody().unwrap(), retained);
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+
+            owner.controller.abandon(token);
+            drop(receiver);
+            assert_eq!(owner.hook_custody().unwrap(), HookCustody::default());
+            owner.wait_turn_quiescent().await.unwrap();
+            fixture
+                ._runtime
+                .lock()
+                .unwrap()
+                .release(&owner.owner, owner.actor, Some(owner.epoch))
+                .unwrap();
+            assert!(owner.hook_custody().is_err());
+        }
     }
 
     #[tokio::test]

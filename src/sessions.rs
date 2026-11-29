@@ -87,6 +87,7 @@ fn execution_owner(info: AgentBindingInfo) -> Result<AgentExecutionBinding> {
     AgentExecutionBinding::from_trusted_host(canonical_ref, info.session_id, info.branch_id)
 }
 
+#[cfg(feature = "jsonl")]
 fn bind_execution_owner(agent: &mut Agent, info: AgentBindingInfo) -> Result<()> {
     agent.bind_execution_owner(execution_owner(info)?)
 }

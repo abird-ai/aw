@@ -6,7 +6,51 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current original Hook continuation checkpoint — 2026-11-29
+## Current original close custody checkpoint — 2026-11-29
+
+The authorized 34-path auxiliary/continuation baseline is committed as
+`dfa016aa9a70d592124dba0f7eb4c30a5e4a9cb9`
+(`feat(harness): retain auxiliary admission and hook custody`), exact parent
+`fa43de26c3f57bad5912e1d1059cd4555182ad02`. SSH signature verified with the configured
+public signing key. Existing `main`; locally recorded `origin/main` remains
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7` (2 ahead / 0 behind). No fetch or push.
+The following close continuation is validated and **uncommitted**.
+
+- `actor_owner::Service::hook_custody()` forwards through its original controller's
+  current durable writer and exact Runtime binding checks. Terminal retained Actors
+  remain inspectable; the Running/Waiting-only RPC gate is deliberately separate.
+- Final idle `wait_turn_quiescent()` preserves original Input uncertainty/busy and
+  Store Run checks, then refuses nonzero Hook custody. It consumes nothing and does
+  not wait on the unrelated Service Turn notifier for original Runtime cleanup.
+- Root close still cancels its original Turn and finite Jobs. A custody refusal
+  preserves durable Closing/Held and the same live route. Original authenticated
+  one-shot cleanup followed by current-revision retry reaches Closed. Stale CAS and
+  uncertain Input remain independent refusals; terminal replay remains idempotent.
+- The private Session binding helper now shares its sole JSONL caller's feature
+  gate, resolving the concrete durable-only strict warning without suppression.
+
+**Five distinct tests pass:** two original-owner close cases, one existing
+poisoned-input case, real root close/custody/retry and the original driver with
+attached Rust/MCP. Native unresolved/resolved reservations use real public owner
+submission/run/cancel and retain truthful provider usage. Strict default and
+durable-only library Clippy, default/minimal CLI, three-file formatting and scoped
+whitespace checks pass. Minimal retains its two existing unused-function warnings.
+All owned job outputs are inspected/ACKed. Rust/Cargo 1.95.0; pinned 1.98.1 and broad
+workspace/platform/performance qualification remain open.
+
+Pending scope: **10 tracked paths**, three Rust and seven existing docs, all
+unstaged; scoped index empty. No new files, schema, manifest, lockfile or dependency
+change. Product 0.15.0 / Store schema 68. UX/staging and physical Sandbox untouched.
+
+Next establish checked native State declaration/handles through the existing
+ExtensionRegistry and SnapshotResolver, retaining the original application's state
+owner in FrozenComponents. State role metadata currently has no standard typed
+State leaf or semantic sharing contract. Keep registration/preparation effect-free;
+do not repurpose settings or introduce a generic state store. Actual state CAS,
+migration, admitted old/new overlap, broader component contracts and full HP-1–3/
+V1–V7 remain open. Exact validation and next-source anchors are in the newest TODO.
+
+## Prior original Hook continuation checkpoint — 2026-11-29
 
 Signed local `main` remains `fa43de26c3f57bad5912e1d1059cd4555182ad02`;
 locally recorded `origin/main` remains `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`

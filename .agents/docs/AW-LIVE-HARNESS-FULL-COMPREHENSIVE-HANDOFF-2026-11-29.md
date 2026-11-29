@@ -12,37 +12,36 @@ This is the current synthesis and continuation record. It preserves the design, 
 
 **Source, actual tests and Git outrank prose.** This document distinguishes committed implementation, the preserved uncommitted slice, current recovery checks, and target contracts. Read the affected normative specification before changing its behavior.
 
-> **Later November 29 checkpoint:** the preserved slice's feature warning and
-> focused adapter/Store/strict/dependency checks are resolved. Trusted native
-> preparation on the original adopted driver now enables changed Hook selections
-> through configured shared Control, attached Rust and MCP. A later continuation
-> adds exact selected-Hook admission and private provenance to the original routing
-> classifier. Other auxiliary owners and overlapping closures remain open. This
-> work was signed and pushed as `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`.
-> Exact planner Hook admission is signed as local commit
-> `fa43de26c3f57bad5912e1d1059cd4555182ad02` (not pushed). The validated,
-> uncommitted Reviewer continuation adds exact parent-scope admission, private
-> historical inspection and unsettled-review quiescence after parent completion.
-> The next validated, uncommitted Summary slice binds original target admission
-> before Hooks, retains private ContextFlow custody and adds schema-67 indexes.
-> It preserves source release/application owners and original interrupted recovery.
-> The subsequent validated, uncommitted side/title slice adds exact native Step
-> admission with the original Agent validator and indexed auxiliary start/terminal
-> custody, private factual inspection and Process recovery (Store schema 68).
-> Fourteen focused side/title tests pass. The subsequent uncommitted continuation
-> checkpoint retains original Runtime Hook reservations through final receiver
-> verification/abandonment, adds trusted original-owner completion, and qualifies
-> parked R1 plus independently prepared R2 and retained idle captures. A fenced
-> HookCustody projection reports original per-Actor continuation blockers without
-> cleanup or release authority. Forty-four focused tests and strict affected-library/
-> default/minimal checks pass. Pending scope is 34 owned paths (25 Rust, two SQL,
-> seven docs), all unstaged. General
-> admitted old/new overlap, component state/retirement and independent auxiliary
-> selection remain open; no new commit or push was requested or performed.
+> **Later November 29 checkpoints:** ordered native Hooks, trusted original-driver
+> preparation for configured shared Control/attached Rust/MCP, exact routing
+> admission and the preserved feature/adapter/Store/dependency checks are signed
+> and pushed as `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`.
+> Planner admission is signed locally as
+> `fa43de26c3f57bad5912e1d1059cd4555182ad02`.
+> Reviewer, Summary, side/title and original Hook custody are now signed locally
+> as `dfa016aa9a70d592124dba0f7eb4c30a5e4a9cb9`, exact parent `fa43de2`.
+> That authorized commit contains exactly 34 owned paths and its SSH signature
+> was verified; neither local commit was pushed. Reviewer retains original
+> parent/policy/evidence and unsettled-review custody. Summary retains exact target
+> intent before Hooks and ContextFlow authority/recovery (schema-67 indexes).
+> Side/title retains original auxiliary intent/settlement and Process recovery
+> (schema-68 indexes). Original Runtime Hook reservations now survive resolution
+> through final verification/abandonment, with trusted completion and a fenced
+> per-Actor custody projection. The 44-test continuation checkpoint also qualifies
+> parked R1, independent R2 preparation and retained idle native allocations.
+>
+> The subsequent **uncommitted close-custody slice** connects that projection to
+> the original live close owner. Residual custody preserves Closing/Held and the
+> live route until original cleanup and a current-revision retry. Five focused
+> tests, strict default/durable libraries and default/minimal CLI checks pass.
+> Pending scope is ten tracked paths: three Rust and seven docs, all unstaged.
+> Product 0.15.0 / Store schema 68 remain. Typed State declarations/resolution,
+> generalized state/implementation retirement, admitted old/new overlap and
+> independent auxiliary selection remain open; HP-1–3 is not complete.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md)
-> for current results and next work. The recovery narrative below, historical map
-> and exact commit appendix remain preserved as dated evidence.
+> for exact checks and next work. The recovery narrative and historical map below
+> remain dated evidence; Appendix B includes the later exact commit identities.
 
 ## 0. Immediate orientation
 
@@ -1097,3 +1096,6 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `10f7c9828913659e83f70bb335111b30e8be832d` | 2026-11-29 03:20:43 +08:00 | feat(extensions): publish typed native definitions atomically |
 | `bcb1dc1e346a43ecbe274c8ab932052db2ac5abe` | 2026-11-29 03:33:53 +08:00 | feat(harness): prepare native components from coherent snapshots |
 | `484c75ccfd0423397211f28f6edbddc17f3053f8` | 2026-11-29 03:56:07 +08:00 | feat(hooks): register exact native revisions for harness composition |
+| `f33c8c29219836ad76092e8ccc7b71d10bfed8f7` | 2026-11-29 12:12:25 +08:00 | feat(harness): activate ordered native hooks and capture routing admission |
+| `fa43de26c3f57bad5912e1d1059cd4555182ad02` | 2026-11-29 12:33:35 +08:00 | feat(harness): capture exact planner hook admission |
+| `dfa016aa9a70d592124dba0f7eb4c30a5e4a9cb9` | 2026-11-29 17:46:41 +08:00 | feat(harness): retain auxiliary admission and hook custody |

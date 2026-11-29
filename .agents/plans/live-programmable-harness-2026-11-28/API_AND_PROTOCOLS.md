@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Base: a47492f45813f1e85f85e706e7f33292f0c3e6f0
-Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. The uncommitted reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. Independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
+Status: target implementation specification; native Agent operations, durable candidate metadata, control-v2 stdio and the optional MCP tools adapter are implemented as recorded below. Persistent hosts expose twenty-four baseline methods plus optional creation, close and native activation; in-memory hosts omit the five durable harness methods. Initial frozen native adoption, exact Turn provenance and keyed activation over the same installed components are implemented. Configured Control, attached Rust and MCP reach the original adopted Agent driver. Explicit native preparation supports ordered selected-Hook replacement. Signed checkpoint `f33c8c2` completes focused feature/adapter/Store/dependency checks and adds optional trusted native preparation resolution on the original adopted Agent driver for configured shared Control, attached Rust and MCP. Routing classifier Hook admission now captures exact native scope through its original journal and exposes private original-attempt provenance. Signed planner checkpoint `fa43de2` captures the same native scope against its original parent Turn, with private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer slice reuses that scope under the original policy/evidence owner and extends existing quiescence to unsettled review operations. The Summary continuation binds exact plan-target admission to original ContextFlow custody before Hooks, with private history and indexed target quiescence. Side/title Step admission now captures the original Agent validator and native selection through original auxiliary start/terminal facts, indexed custody and Process recovery. Original Runtime Hook reservations now preserve exact Turn/deadline custody through final receiver verification; the trusted original owner forwards native completion without a wire method. A fenced per-Actor HookCustody projection reports original continuation records without changing their cleanup or release. The original live close owner now exposes that projection and refuses terminal close while residual custody remains, preserving Closing and original retry. Independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain targets.
 Related: [Design](DESIGN.md), [Foundations](FOUNDATIONS.md),
 [Authoring](AUTHORING.md), [Learning and delivery](LEARNING_AND_DELIVERY.md).
 
@@ -419,7 +419,19 @@ origin and target access. Original close admission and terminal settlement
 signal the existing observation wake channel.
 
 Current close awaits cancellation and factual settlement of the original Turn
-and finite work, retires pending input, and closes the original Store lifecycle.
+and finite work, retires pending input, and checks original live Hook custody
+before terminal Store close. Residual deferred messages or unresolved/resolved
+native reservations return Conflict while durable `closing` and the original live
+route remain. Trusted `actor_owner::Service::hook_custody()` reports exact counts
+through the original writer-fenced controller, including terminal Actors. It does
+not use the Running/Waiting-only RPC gate or add a wire field/method.
+
+The idle close check does not wait on the Service Turn notifier: Runtime Hook
+cleanup does not signal that notifier. Original authenticated cleanup must dispose
+of custody, then the caller explicitly retries with the current lifecycle revision.
+Zero counts do not bypass poisoned/claiming Input, active Run, Jobs, CAS or Runtime
+release checks and do not certify physical implementation retirement.
+
 Routed close can return `closing` after its controller is signalled. Observe
 `agents.get` or `observations.read/watch` for terminal state.
 
@@ -1827,7 +1839,7 @@ This qualifies the existing native SDK/Store path; it adds no CLI workflow or
 shared Control/MCP operation. Reviewer, Summary and side/title admission are below.
 General older-closure overlap and continuation/state retirement remain separate work.
 
-### Implemented exact reviewer Hook admission (uncommitted)
+### Implemented exact reviewer Hook admission (`dfa016a`)
 
 `Agent::review_executor()` captures the adopted parent Agent's fixed-host prefix,
 selected Hooks, exact scope and native custody through the same private capture
@@ -1874,7 +1886,7 @@ change the separate `PolicyGuardianJournal` policy-admission path or add CLI,
 Control or MCP methods. Summary/ContextFlow and side/title Step admission are below.
 General overlapping closures and continuation/state retirement remain separate work.
 
-### Implemented exact Summary Hook admission (uncommitted)
+### Implemented exact Summary Hook admission (`dfa016a`)
 
 `Agent::summary_executor()` captures the original target Agent's fixed-host
 prefix, selected Hooks, exact native scope and retained custody. Explicit fixed
@@ -1933,7 +1945,7 @@ ContextProgram, model-based pure preparation, Control/MCP method, source release
 or application authority. Side/title Step admission is below; overlapping closures,
 continuation/state retirement and full HP-1–3/V1–V7 remain open.
 
-### Implemented exact side/title Step admission (uncommitted)
+### Implemented exact side/title Step admission (`dfa016a`)
 
 `Agent::auxiliary_executor()` captures the original Agent's ordered fixed-host
 prefix plus selected Hooks, native scope/custody and original `TurnJournal` as a
@@ -1995,7 +2007,7 @@ Separate policy-guardian/delegated selection, selected auxiliary Prompt inherita
 continuation/state retirement and the full HP-1–3/V1–V7 exit remain independent.
 Actual validation and limitations are recorded in the latest TODO checkpoint.
 
-### Implemented original Hook continuation consumption (uncommitted)
+### Implemented original Hook continuation consumption (`dfa016a`)
 
 `HostRuntime` remains the reservation owner. Resolving an Agent Hook takes its
 one-shot sender but retains the original token, writer epoch, Turn and deadline.

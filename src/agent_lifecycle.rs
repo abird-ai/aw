@@ -3639,6 +3639,32 @@ mod tests {
 
     #[tokio::test]
     async fn root_close_composes_turn_finite_work_and_terminal_store_once() {
+        use aw_agent_core::{
+            hooks::{Context as RuntimeHookContext, Registration, RuntimeHook},
+            runtime::{
+                Delivery, HookCustody, HostRuntime, SessionBinding as RuntimeSessionBinding,
+            },
+        };
+        use aw_agent_kernel::{
+            actor::{ActorState, RuntimeKey},
+            capability::Effect,
+            envelope::{Access, Budget, EnvelopeSpec, Network},
+            hook_contract::{Capability, HookFlow, HookOutcome, Stage},
+            message::{ActorMessage, ContentType, Kind, TurnTarget},
+        };
+        use std::{num::NonZeroU64, time::Duration};
+
+        struct DeferredInput;
+        impl RuntimeHook for DeferredInput {
+            fn handle(
+                &self,
+                context: RuntimeHookContext,
+                _: &ActorMessage,
+            ) -> HookOutcome<ActorMessage> {
+                Ok(HookFlow::Defer(context.continuation))
+            }
+        }
+
         let actor = PrincipalId::new("local").unwrap();
         let store = SessionStore::in_memory().unwrap();
         let root = std::env::temp_dir();
@@ -3698,9 +3724,81 @@ mod tests {
             )
             .unwrap();
 
-        let owner =
-            actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
-                .unwrap();
+        // Retain the real Runtime handle so only its authenticated original
+        // owner can later dispose of the parked shared-message continuation.
+        let epoch = NonZeroU64::new(
+            store
+                .workspace_writer(&actor, None, &session.workspace_id)
+                .unwrap()
+                .writer_epoch,
+        )
+        .unwrap();
+        let grants = agent.requested_tool_envelope_grants().unwrap();
+        let access = if grants
+            .iter()
+            .any(|grant| matches!(grant.effect, Effect::Write | Effect::Unknown))
+        {
+            Access::ReadWrite
+        } else {
+            Access::ReadOnly
+        };
+        let process = grants
+            .iter()
+            .any(|grant| matches!(grant.effect, Effect::Process | Effect::Unknown));
+        let site = agent.tool_execution_site().to_owned();
+        let mut runtime = HostRuntime::new(
+            actor.clone(),
+            site.clone(),
+            RuntimeKey {
+                id: NonZeroU64::new(9).unwrap(),
+                generation: NonZeroU64::new(1).unwrap(),
+            },
+            64,
+            32,
+        )
+        .unwrap();
+        let actor_key = runtime
+            .bind_agent(
+                &actor,
+                RuntimeSessionBinding::from_trusted_host(&session.id, Some(epoch)).unwrap(),
+                None,
+                EnvelopeSpec {
+                    actor: actor.as_str().to_owned(),
+                    site,
+                    revision: 1,
+                    access,
+                    network: Network::Deny,
+                    process,
+                    tty: false,
+                    microphone: false,
+                    speaker: false,
+                    budget: Budget {
+                        max_model_rounds: 32,
+                        max_tool_calls: 128,
+                        max_children: 64,
+                        max_depth: 8,
+                        max_output_bytes: agent.options().max_output_bytes.min(1024 * 1024),
+                    },
+                    grants,
+                },
+                "agent-session",
+            )
+            .unwrap();
+        runtime
+            .record_state(&actor, actor_key, Some(epoch), ActorState::Running)
+            .unwrap();
+        let runtime = Arc::new(Mutex::new(runtime));
+        let owner = actor_owner::Service::new(
+            store.clone(),
+            runtime.clone(),
+            actor.clone(),
+            actor_key,
+            epoch,
+            session.id.clone(),
+            branch.id.clone(),
+        )
+        .unwrap();
+        owner.verify_rpc_agent(&agent).unwrap();
         let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
         router
             .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
@@ -3716,7 +3814,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let close = HostAgentClose::new(store.clone(), actor.clone(), root_close, router).unwrap();
+        let close =
+            HostAgentClose::new(store.clone(), actor.clone(), root_close, router.clone()).unwrap();
         let service = aw_host::Service::from_store(store.clone());
         let project = canonical.rsplit_once("/a:").unwrap().0;
         let context = aw_host::CallContext::from_trusted_host(&actor, &canonical, project).unwrap();
@@ -3731,9 +3830,60 @@ mod tests {
                 .unwrap()
                 .unwrap()
         });
-        tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
             .await
             .expect("provider must enter before root close");
+        assert_eq!(owner.hook_custody().unwrap(), HookCustody::default());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), owner.wait_turn_quiescent())
+                .await
+                .is_err(),
+            "zero Hook custody cannot bypass the original active Turn"
+        );
+
+        let token = {
+            let mut runtime = runtime.lock().unwrap();
+            runtime
+                .add_hook(
+                    &actor,
+                    Registration {
+                        owner: "fixture.root-close".into(),
+                        stage: Stage::Input,
+                        capability: Capability::Gate,
+                        priority: 0,
+                        handler: Arc::new(DeferredInput),
+                    },
+                )
+                .unwrap();
+            let Delivery::Deferred(token) = runtime
+                .send(
+                    &actor,
+                    Some(epoch),
+                    ActorMessage {
+                        id: 100_000,
+                        source_sequence: 100_000,
+                        from: actor_key,
+                        to: actor_key,
+                        kind: Kind::Input,
+                        turn: TurnTarget::Exact(2),
+                        priority: 0,
+                        payload: "parked original input".into(),
+                        content_type: ContentType::Text,
+                    },
+                    2,
+                )
+                .unwrap()
+            else {
+                panic!("the original shared Runtime must retain a deferred message");
+            };
+            assert_eq!(runtime.pending(&actor, actor_key, Some(epoch)).unwrap(), 0);
+            token
+        };
+        let parked = HookCustody {
+            deferred_messages: 1,
+            ..HookCustody::default()
+        };
+        assert_eq!(owner.hook_custody().unwrap(), parked);
 
         let other = PrincipalId::new("internal:fixture:other-close-caller").unwrap();
         let other_context =
@@ -3747,17 +3897,90 @@ mod tests {
             AgentLifecycle::Open,
         );
 
-        let closed = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            agents.close(&context, ".", None, &close),
+        let before_close = store.agent_get(&actor, &canonical).unwrap();
+        let refused = tokio::time::timeout(
+            Duration::from_secs(3),
+            agents.close(&context, ".", Some(before_close.rev), &close),
         )
         .await
-        .expect("root close must reach factual terminal state")
+        .expect("residual Hook custody must refuse rather than wait for an unowned wake");
+        assert!(matches!(refused, Err(Error::Conflict(_))));
+        let turn = task.await.unwrap();
+        assert_eq!(turn.outcome, aw_agent_core::Outcome::Cancelled);
+        assert!(store
+            .active_turn_for_branch(&actor, &session.id, &branch.id)
+            .unwrap()
+            .is_none());
+        let closing = store.agent_get(&actor, &canonical).unwrap();
+        assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
+        assert_eq!(closing.admission, aw_store::AgentAdmission::Held);
+        assert!(router
+            .host_live_owner(&canonical)
+            .unwrap()
+            .same_instance(&owner));
+        assert_eq!(owner.hook_custody().unwrap(), parked);
+        assert_eq!(
+            owner.hook_custody().unwrap(),
+            parked,
+            "inspection is read-only"
+        );
+        assert_eq!(runtime.lock().unwrap().deferred_count(), 1);
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                agents.close(&context, ".", Some(closing.rev), &close),
+            )
+            .await
+            .expect("an otherwise idle owner still retains its original Hook custody"),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            store.agent_get(&actor, &canonical).unwrap().rev,
+            closing.rev
+        );
+        assert!(router
+            .host_live_owner(&canonical)
+            .unwrap()
+            .same_instance(&owner));
+
+        assert!(matches!(
+            runtime
+                .lock()
+                .unwrap()
+                .resume(&actor, Some(epoch), token, None)
+                .unwrap(),
+            Delivery::Consumed
+        ));
+        assert_eq!(owner.hook_custody().unwrap(), HookCustody::default());
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .resume(&actor, Some(epoch), token, None)
+            .is_err());
+        assert!(matches!(
+            agents
+                .close(&context, ".", Some(before_close.rev), &close)
+                .await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            store.agent_get(&actor, &canonical).unwrap().lifecycle,
+            AgentLifecycle::Closing
+        );
+        assert!(router
+            .host_live_owner(&canonical)
+            .unwrap()
+            .same_instance(&owner));
+        let closed = tokio::time::timeout(
+            Duration::from_secs(3),
+            agents.close(&context, ".", Some(closing.rev), &close),
+        )
+        .await
+        .expect("original close retry must settle after original continuation disposal")
         .unwrap();
         assert_eq!(closed.lifecycle, AgentLifecycle::Closed);
         assert_eq!(closed.admission, aw_store::AgentAdmission::Held);
-        let turn = task.await.unwrap();
-        assert_eq!(turn.outcome, aw_agent_core::Outcome::Cancelled);
+        assert!(!router.has_live_owner(&canonical).unwrap());
 
         let replay = close.close(".", None).await.unwrap();
         assert_eq!(replay.lifecycle, AgentLifecycle::Closed);

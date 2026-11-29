@@ -1130,7 +1130,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   Overlapping closures and continuation/state retirement remain open.
   Validation is in TODO.
 
-### Implemented exact reviewer Hook admission (uncommitted)
+### Implemented exact reviewer Hook admission (`dfa016a`)
 
 - The adopted parent Agent's reviewer factory reuses the exact native capture
   value and ordered fixed-prefix plus selected chain. Scoped ReviewJournal ports
@@ -1152,7 +1152,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - Summary/ContextFlow and side/title Step admission are below. General overlap,
   continuation/state retirement and full HP-1–3/V1–V7 remain open. Validation and limits are recorded in TODO.
 
-### Implemented exact Summary Hook admission (uncommitted)
+### Implemented exact Summary Hook admission (`dfa016a`)
 
 - The adopted Agent's Summary factory reuses native scope/custody capture and the
   fixed-prefix plus selected Hook chain. Unsupported journals fail closed.
@@ -1180,7 +1180,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - Side/title Step admission is below. Older-closure overlap, continuation/state
   retirement and full HP-1–3/V1–V7 remain open. Actual checks and limits are in TODO.
 
-### Implemented exact side/title Step admission (uncommitted)
+### Implemented exact side/title Step admission (`dfa016a`)
 
 - The original Agent factory captures fixed-prefix plus selected Hooks, native
   scope/custody and its read-only original TurnJournal context validator. The CLI
@@ -1205,7 +1205,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   selection remain separate. General overlap, continuation/state retirement and
   full HP-1–3/V1–V7 remain open. Actual checks and limits are in TODO.
 
-### Implemented original Hook reservation custody (uncommitted)
+### Implemented original Hook reservation custody (`dfa016a`)
 
 - Resolving an Agent Hook consumes only its one-shot sender. Its original Runtime
   reservation retains exact token, writer epoch, Turn and deadline until the
@@ -1239,6 +1239,23 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   original Agent through dispatch; the retained-record change strengthens final
   verification rather than demonstrating a supported driver Turn-substitution
   exploit. Typed state compatibility and full HP-1–3/V1–V7 remain open.
+
+### Implemented original close custody diagnostics (uncommitted)
+
+- The live `actor_owner::Service` forwards HookCustody through its original
+  controller's current durable writer and exact Runtime binding checks. Terminal
+  retained Actors stay inspectable; no Running/Waiting-only RPC gate is reused.
+- Final idle `wait_turn_quiescent` preserves original uncertain/claiming/busy Input
+  and Store Run checks, then refuses residual original Hook custody. It neither
+  consumes nor waits on those records through the unrelated Turn notifier.
+- Root close still requests original Turn and finite Job cancellation. A Hook
+  refusal preserves durable Closing/Held and the same live route. Original one-shot
+  cleanup and an explicit current-revision retry reach Closed; stale CAS remains
+  refused and terminal replay remains idempotent.
+- Native unresolved/resolved reservations, actual shared-message Defer and zero-count
+  independent blockers are qualified. Five distinct tests and strict default/durable
+  library cuts pass. No new protocol, schema or release owner; zero counts are not
+  native/state retirement evidence. Exact commands and limits are in TODO.
 
 ### HP-3A — Complete the ExtensionRegistry root
 
