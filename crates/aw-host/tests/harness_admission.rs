@@ -64,6 +64,8 @@ impl Provider for RecordingProvider {
 
 const ORIGINAL_PREFIX: &str = "Registered native context hook v1.";
 const NEXT_PREFIX: &str = "Registered native context hook v2.";
+const TOOL_GUIDANCE: &str =
+    "Registered tool metadata: native_probe. Tools available for this request: none.";
 
 struct NativePromptHook {
     name: &'static str,
@@ -122,17 +124,39 @@ impl Extension for NativePromptHook {
 struct NativeInstructionProgram {
     prefix: &'static str,
     model: &'static str,
+    tool_scope: Arc<ToolSelection>,
     calls: Arc<AtomicUsize>,
     order: Arc<Mutex<Vec<&'static str>>>,
 }
 impl InstructionProgram for NativeInstructionProgram {
+    fn tool_scope(&self) -> Option<&ToolSelection> {
+        Some(&self.tool_scope)
+    }
+
     fn project<'a>(&'a self, input: InstructionInput<'a>) -> InstructionFuture<'a> {
         Box::pin(async move {
             assert!(!input.prompt().is_empty());
             assert_eq!(input.context().model, self.model);
+            let tools = input.context().tools.expect("explicit native Tool scope");
+            let names = |specs: Vec<ToolSpec>| {
+                if specs.is_empty() {
+                    "none".to_owned()
+                } else {
+                    specs
+                        .into_iter()
+                        .map(|spec| spec.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            let guidance = format!(
+                "Registered tool metadata: {}. Tools available for this request: {}.",
+                names(tools.registered()),
+                names(tools.visible()),
+            );
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.order.lock().unwrap().push("context");
-            InstructionProjection::new(vec![self.prefix.into()])
+            InstructionProjection::new(vec![self.prefix.into(), guidance])
         })
     }
 }
@@ -347,6 +371,7 @@ fn frozen_components(
                     NativeInstructionProgram {
                         prefix: ORIGINAL_PREFIX,
                         model: "model",
+                        tool_scope: toolset.clone(),
                         calls: hook_calls,
                         order: order.clone(),
                     },
@@ -734,7 +759,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert!(turn
         .context_messages
         .iter()
-        .all(|message| message.content != ORIGINAL_PREFIX));
+        .all(|message| message.content != ORIGINAL_PREFIX && message.content != TOOL_GUIDANCE));
     assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
     assert_eq!(
         *order.lock().unwrap(),
@@ -744,11 +769,11 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let prompts = provider.prompts.lock().unwrap();
     assert_eq!(prompts[0][0].content, ORIGINAL_PREFIX);
     assert_eq!(prompts[0][0].role, Role::System);
-    assert!(prompts[0][1].content.contains("Be concise."));
-    assert!(prompts[0][1]
+    assert!(prompts[0][2].content.contains("Be concise."));
+    assert!(prompts[0][2]
         .content
         .contains("Preserve exact source identity."));
-    assert!(!prompts[0][1].content.contains("legacy instructions"));
+    assert!(!prompts[0][2].content.contains("legacy instructions"));
     assert_eq!(prompts[0].last().unwrap().content, "first exact turn");
     drop(prompts);
     assert_eq!(
@@ -788,6 +813,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                     NativeInstructionProgram {
                         prefix: NEXT_PREFIX,
                         model: "model-next",
+                        tool_scope: selected_tools.clone(),
                         calls: next_hook_calls.clone(),
                         order: order.clone(),
                     },
@@ -900,7 +926,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     {
         let prompts = provider.prompts.lock().unwrap();
         assert_eq!(prompts[1][0].content, ORIGINAL_PREFIX);
-        assert!(prompts[1][1].content.contains("Different instructions."));
+        assert!(prompts[1][2].content.contains("Different instructions."));
         assert_eq!(
             prompts[1]
                 .iter()
@@ -1428,7 +1454,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert!(third
         .context_messages
         .iter()
-        .all(|message| message.content != NEXT_PREFIX));
+        .all(|message| message.content != NEXT_PREFIX && message.content != TOOL_GUIDANCE));
     assert_eq!(
         service
             .harnesses()
@@ -1487,7 +1513,9 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(next_hook_calls.load(Ordering::Relaxed), 1);
     assert!(provider.prompts.lock().unwrap()[3]
         .iter()
-        .all(|message| message.content != ORIGINAL_PREFIX && message.content != NEXT_PREFIX));
+        .all(|message| message.content != ORIGINAL_PREFIX
+            && message.content != NEXT_PREFIX
+            && message.content != TOOL_GUIDANCE));
     let accepted = store
         .read_agent_branch_view(&caller, &session.id, &branch.id)
         .unwrap();
@@ -1503,9 +1531,11 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         vec!["model", "model", "model-next", "model-next"]
     );
     assert!(accepted.history.turns.iter().all(|turn| {
-        turn.context_messages
-            .iter()
-            .all(|message| message.content != ORIGINAL_PREFIX && message.content != NEXT_PREFIX)
+        turn.context_messages.iter().all(|message| {
+            message.content != ORIGINAL_PREFIX
+                && message.content != NEXT_PREFIX
+                && message.content != TOOL_GUIDANCE
+        })
     }));
     drop(empty_prepared);
 
@@ -1793,10 +1823,34 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         provider.prompts.lock().unwrap()[4][0].content,
         ORIGINAL_PREFIX
     );
-    assert!(provider.prompts.lock().unwrap()[4][1]
+    assert!(provider.prompts.lock().unwrap()[4][2]
         .content
         .contains("Be concise."));
     assert_eq!(fifth.prompt, "fifth exact turn");
+    for (index, messages) in provider.prompts.lock().unwrap().iter().enumerate() {
+        let guidance = messages
+            .iter()
+            .filter(|message| message.content == TOOL_GUIDANCE)
+            .collect::<Vec<_>>();
+        if index == 3 {
+            assert!(
+                guidance.is_empty(),
+                "empty Hook selection contributes no guidance"
+            );
+        } else {
+            assert_eq!(
+                guidance.len(),
+                1,
+                "selected program contributes exactly once"
+            );
+            assert_eq!(messages[1].content, TOOL_GUIDANCE);
+            assert_eq!(guidance[0].role, Role::System);
+        }
+    }
+    assert!(fifth
+        .context_messages
+        .iter()
+        .all(|message| message.content != TOOL_GUIDANCE));
     assert_eq!(
         *order.lock().unwrap(),
         vec!["context-v1", "host", "context", "audit"]

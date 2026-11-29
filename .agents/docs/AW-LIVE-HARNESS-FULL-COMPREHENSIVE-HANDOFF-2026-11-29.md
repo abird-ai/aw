@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`09e28578038ca82dde1eab6493f304fdb2388fdb`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection → admitted Context retention → native original-loop scheduling Strategy → checked native Toolset selection → same-account native Route selection → per-invocation typed Tool declaration evidence → scoped native Prompt Tool inspection.
+- Current signed checkpoint HEAD: **`e5c25ddee14d43f6e86a03859944221e30165495`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection → admitted Context retention → native original-loop scheduling Strategy → checked native Toolset selection → same-account native Route selection → per-invocation typed Tool declaration evidence → scoped native Prompt Tool inspection → typed instruction Tool inspection.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -36,7 +36,7 @@ This is the current synthesis and continuation record. It preserves the design, 
 > exactly ten owned paths and the SSH signature verified. Residual custody preserves
 > Closing/Held and the live route until original cleanup and current-revision retry.
 > Its five focused tests and strict default/durable and CLI checks remain recorded.
-> `main` is now 17 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
+> `main` is now 18 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
 >
 > Native State declarations are now signed as
 > `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`, exact parent `044d82d`;
@@ -194,41 +194,46 @@ This is the current synthesis and continuation record. It preserves the design, 
 > Legacy None and explicit empty stay distinct; typed evidence is not wire/dispatch
 > or billing proof. Original payload/hash/signature custody remains.
 >
-> The **uncommitted scoped native Prompt Tool inspection slice** adds borrowed
-> HookContext.tools and default Extension::tool_scope=None. Explicit trusted
-> original ToolSelection captures bound registered metadata; callable/visible
-> reads recheck availability and original ToolPolicy/Envelope, with model Toolset
-> intersection for prospective visibility. Exact owner/registration proof runs
-> before native publication and each callback. Public identity edits cannot
-> retarget the private actor. Foreign scopes and panicking getters refuse.
-> The one original callback/continuation/timeout owner and fixed-first order remain.
+> Scoped native Prompt Tool inspection is signed as
+> `e5c25ddee14d43f6e86a03859944221e30165495`, exact parent `09e2857`;
+> all 21 validated owned paths and SSH signature verified at **02:41:47 +08:00**.
+> Its 13-test qualification, exact host-captured scope, original owner/registration
+> checks, live authority rereads and final declaration recomputation remain recorded.
+> Original Agent Prompt alone supplies the borrowed port; generic/auxiliary paths
+> remain absent. No new registry, token owner, mutable port or wire ABI was added.
 >
-> Only original Prompt preparation enables the port; final provider declarations
-> still recompute after awaited Hooks. Other stages/auxiliary/default Hooks expose
-> None. External HookContext literals add tools:None. The current InstructionHook
-> adapter remains unscoped. Borrowing adds no registry/token owner or wire ABI.
-> Existing original ToolSelection custody and fresh-execution identity behavior
-> remain; newly reconstructed Agent owners require fresh captures.
+> The **uncommitted typed instruction consumer** adds default-absent
+> InstructionProgram::tool_scope and delegates through InstructionHook's existing
+> Extension contract. Existing InstructionInput::context exposes metadata; original
+> scope preflight and callback checks apply. Preparation may query scope but never
+> evaluates project. Original prefix limits, timeout and history rules remain.
 >
-> **13 distinct tests pass:** core6, actual Toolset1, native activation1 and
-> original driver/participant5. Scope excludes a separately granted hidden Tool;
-> A→B→revoked-empty, availability/live Envelope rereads, original actor pinning,
-> generic clearing, panics and native restart all pass. Both strict core cuts,
-> all3 strict host cuts, CLI/kernel/dependency checks and14-file formatting pass.
-> Minimal CLI retains its2 known warnings. Initial type/borrow/invalid Prompt
-> fixture errors were corrected; original validators stayed intact. All owned
-> outputs were fully read/ACKed.21 tracked owned paths remain unstaged:14 Rust
-> and7 docs; owned index empty, no new file/dependency/manifest/lock/schema change.
+> A real program changes actual provider System guidance across A→B→revoked-empty.
+> Both original rounds retain one prefix and exact accepted history/input; authored
+> text stays out of accepted history. A granted hidden registration stays outside
+> scope, and live availability/declaration evidence/effect checks remain.
+> Native R1/R2/empty/rollback/restart also qualifies scoped metadata-derived guidance.
+> Foreign scope refuses before project; generic dispatch strips incoming metadata.
 >
-> Next: opt-in forwarding through existing InstructionProgram/InstructionHook.
-> InstructionInput already exposes its borrowed HookContext; qualify actual
-> capability-aware authored prefixes across native selection/current revocation.
-> Full mutation/invocation ports, wider callback roles, ABI3 dynamic dispatch,
-> independent auxiliary selection, admitted overlap, retirement and HP-1–3 remain open.
+> **9 distinct tests pass:** instruction units 6, actual Toolset 1, native
+> activation 1 and original shared/attached/MCP driver 1. Two strict core cuts,
+> three strict host cuts, default/minimal CLI, kernel alloc and original dependency
+> exclusions pass. Minimal retains its two known warnings; three Rust files pass
+> formatting. All owned output was consumed/ACKed. Ten tracked paths remain
+> unstaged: three Rust and seven docs; owned index empty. No new files, dependency,
+> manifest/lock, Store/schema or wire changes. Store71/conditional export gates remain.
+>
+> Next: separately authorized native Prompt visibility restriction through the
+> original Agent's final declaration/evidence preparation. Keep current inspection
+> and typed instructions read-only; bound the first proposal to the retained
+> harness-selected Toolset and current authority. Real provider declarations and
+> original out-of-declaration rejection must prove the change.
+> Tool invocation, wider role ports, full invocation budgets, ABI3, independent
+> auxiliary selection, admitted overlap, retirement and HP-1–3 remain open.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md)
 > for exact checks and next work. The recovery narrative and historical map below
-> remain dated evidence; Appendix B includes the later exact commit identities.
+> remain dated evidence; Appendix B includes later exact commit identities.
 
 ## 0. Immediate orientation
 
@@ -1301,3 +1306,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `d3cc03a42a24c44316e7c0451acb62d376182cb5` | 2026-11-30 00:30:22 +08:00 | feat(harness): activate checked native toolset selections |
 | `d9ee39dd8ce0b320247452573a79fc2403fa9b2d` | 2026-11-30 01:27:38 +08:00 | feat(harness): activate same-account native route selections |
 | `09e28578038ca82dde1eab6493f304fdb2388fdb` | 2026-11-30 02:08:33 +08:00 | feat(harness): retain typed tool declaration evidence |
+| `e5c25ddee14d43f6e86a03859944221e30165495` | 2026-11-30 02:41:47 +08:00 | feat(harness): expose scoped native tool inspection |

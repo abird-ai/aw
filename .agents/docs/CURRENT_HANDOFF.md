@@ -6,7 +6,88 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current scoped native Prompt Tool inspection checkpoint — 2026-11-30
+## Current typed instruction Tool inspection checkpoint — 2026-11-30
+
+Signed entry HEAD: `e5c25ddee14d43f6e86a03859944221e30165495`
+(`feat(harness): expose scoped native tool inspection`), exact parent
+`09e28578038ca82dde1eab6493f304fdb2388fdb`, author time **02:41:47 +08:00**.
+All 21 owned hashes matched the prior 13-test checkpoint; configured SSH signature
+and expected-parent publication verified. Unrelated staging stayed opaque.
+That native inspection qualification is signed, not recounted below.
+
+The **uncommitted typed instruction consumer** adds default-absent
+InstructionProgram::tool_scope and forwards it through InstructionHook's existing
+Extension implementation. InstructionInput::context already supplies the borrowed
+HookContext; no new input DTO, constructor or port owner is needed. Original
+preflight and per-callback owner/registration proof apply automatically. Preparation
+may query the scope but never evaluates project. One original callback/projection,
+prefix budgets, cancellation and accepted-history rules remain.
+
+A real program now emits bounded System guidance from visible Tool names:
+**A → B → revoked-empty**. Actual requests in both original model rounds retain
+one current prefix and exact accepted history/input; authored prefixes stay out of
+accepted Turn history. Scoped A/B/C excludes the still-granted hidden registration.
+Availability is rechecked after an await; actual declaration evidence and original
+whole-batch denial, intent-before-effect and execution assertions remain.
+
+The native activation/Store scenario derives another real prefix from registered
+native_probe metadata and its empty visible set. R1/R2, empty Hook selection,
+rollback and reconstructed-owner restart preserve exact scope, fixed-first order
+and history. Default programs remain unscoped; a foreign program scope refuses
+before projection. Generic dispatch strips even an incoming inspection port.
+Auxiliary dispatch remains tool-free; this turn does not claim new positive
+auxiliary selection/inspection qualification.
+
+**9 distinct focused tests pass:** instruction units 6, actual Toolset 1, native
+activation/restart 1 and original shared/attached/MCP driver 1. Both strict core
+cuts and all three strict host cuts pass. Default/minimal CLI and kernel alloc
+checks pass; minimal retains only the two known unused-function warnings.
+Normal dependency counts remain host+harness 94, CLI+minimal 249 and kernel+alloc 1,
+with original exclusions. Three Rust files and scoped whitespace pass.
+Rust/Cargo 1.95.0; exact commands and fully consumed/ACKed jobs are recorded in
+the latest plan TODO. Independent review found no blocker; its scope-getter versus
+project documentation ambiguity was corrected.
+
+**Git checkpoint:** main, **18 ahead / 0 behind** locally recorded origin/main at
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch or push.
+Ten tracked owned paths remain unstaged: three Rust and seven existing docs;
+owned index empty. No new files, manifest/lockfile, dependencies, storage or wire
+change. Product 0.15.0 and Store71/conditional archive5/replica6/JSONL2/portableAW2
+remain. Full handoff §12 and Appendix A retain their historical bytes.
+
+**Next bounded executable boundary:** explicitly authorized native Prompt Tool
+visibility selection, corresponding to DL-200's `ctx.tools.set_visible`.
+
+Keep NativeToolInspection and InstructionProgram read-only. A separately granted,
+narrow capability should contribute a bounded visibility proposal to the original
+Agent's existing Prompt preparation. Define composition with the retained harness
+Toolset explicitly; the initial slice should only restrict that selected set,
+never expand it implicitly or create grants. Original final `visible_selected` /
+`allows_bound` filtering and ToolDeclarationEvidence construction remain together
+after awaited Hooks.
+
+Qualify a real Hook that hides and restores actual provider declarations while
+original ToolPolicy grants remain unchanged. Out-of-declaration provider proposals
+must still fail before Tool validation, callbacks, intents and effects; current
+revocation wins after an await. Reuse the original preparation/admission path,
+fixed-first ordering, exact dependencies, CAS and replay. No new registry, generic
+scope manager, invocation ledger or Process protocol is needed for that slice.
+
+Tool invocation (`call`), wider role ports, complete invocation scopes/causal
+budgets and Process ABI3 remain open. ABI2's locked request/reply cannot accept
+nested ctx calls; retain the separately selected ABI3 correlation/re-entry contract
+and HP-6 real-process qualification. No existing request-cache or mutable Extension
+State consumer was found; do not manufacture one to close those gates.
+
+Independent auxiliary selection, admitted old/new overlap, generalized continuation/
+State retirement, State values/CAS/migration, broader Route/Context, pipeline/
+controller Strategy and full HP-1–3/V1–V7 remain open. Pinned Rust 1.98.1 and broader
+workspace/platform/performance qualification remain unrun. No second commit/push,
+new worktree, UX/staging inspection or frozen physical Sandbox change.
+
+## Prior scoped native Prompt Tool inspection checkpoint — 2026-11-30
+
+This prior pre-commit snapshot is now signed in e5c25dd as recorded above.
 
 Signed entry HEAD: `09e28578038ca82dde1eab6493f304fdb2388fdb`
 (`feat(harness): retain typed tool declaration evidence`), exact parent

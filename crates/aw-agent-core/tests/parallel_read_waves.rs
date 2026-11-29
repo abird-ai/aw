@@ -954,43 +954,98 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
             }
         }
     }
-    struct BeforeTool {
+    struct AvailableTools {
         proof: Arc<Proof>,
         scope: ToolSelection,
         inspected: Arc<Mutex<Vec<Inspection>>>,
     }
+    impl InstructionProgram for AvailableTools {
+        fn tool_scope(&self) -> Option<&ToolSelection> {
+            Some(&self.scope)
+        }
+        fn project<'a>(&'a self, input: InstructionInput<'a>) -> InstructionFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(input.prompt(), "parallel");
+                let tools = input
+                    .context()
+                    .tools
+                    .expect("original scoped Prompt preparation");
+                let snapshot = Inspection::read(tools);
+                assert_eq!(snapshot.registered, vec!["a", "b", "c"]);
+                // Cached registration survives an awaited availability change;
+                // callability and visibility must consult the original owner again.
+                self.proof.denied.store(true, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                let unavailable = Inspection::read(tools);
+                assert_eq!(unavailable.registered, snapshot.registered);
+                assert!(unavailable.callable.is_empty());
+                assert!(unavailable.visible.is_empty());
+                self.proof.denied.store(false, Ordering::SeqCst);
+                let visible = if snapshot.visible.is_empty() {
+                    "none".into()
+                } else {
+                    snapshot.visible.join(", ")
+                };
+                self.inspected.lock().unwrap().push(snapshot);
+                InstructionProjection::new(vec![format!("Available tools: {visible}")])
+            })
+        }
+    }
+
+    struct BeforeTool(Arc<Proof>);
     impl Extension for BeforeTool {
         fn name(&self) -> &str {
             "native_toolset_before_tool"
         }
-        fn tool_scope(&self) -> Option<&ToolSelection> {
-            Some(&self.scope)
-        }
         fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
             Box::pin(async move {
-                if matches!(event, HookEvent::Prompt { .. }) {
-                    let tools = ctx.tools.expect("original scoped Prompt preparation");
-                    let snapshot = Inspection::read(tools);
-                    assert_eq!(snapshot.registered, vec!["a", "b", "c"]);
-                    // Cached registration survives an awaited availability change;
-                    // callability and visibility must consult the original owner again.
-                    self.proof.denied.store(true, Ordering::SeqCst);
-                    tokio::task::yield_now().await;
-                    let unavailable = Inspection::read(tools);
-                    assert_eq!(unavailable.registered, snapshot.registered);
-                    assert!(unavailable.callable.is_empty());
-                    assert!(unavailable.visible.is_empty());
-                    self.proof.denied.store(false, Ordering::SeqCst);
-                    self.inspected.lock().unwrap().push(snapshot);
-                } else {
-                    assert!(ctx.tools.is_none(), "only original Prompt has this port");
-                    if matches!(event, HookEvent::ToolCall { .. }) {
-                        self.proof.tool_hooks.fetch_add(1, Ordering::SeqCst);
-                    }
+                assert!(ctx.tools.is_none(), "unscoped Hooks receive no metadata");
+                if matches!(event, HookEvent::ToolCall { .. }) {
+                    self.0.tool_hooks.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(HookFlow::Next(Some(event)))
             })
         }
+    }
+
+    fn assert_instruction_requests(
+        requests: &Requests,
+        turn: &Turn,
+        accepted: &mut Vec<Message>,
+        visible: &str,
+    ) {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "instructions must not add model rounds");
+        let prefix = format!("Available tools: {visible}");
+        let mut expected = vec![Message::text(0, Role::System, &prefix)];
+        expected.extend_from_slice(accepted);
+        expected.push(Message::text(turn.id * 1024, Role::User, &turn.prompt));
+        assert_eq!(
+            serde_json::to_value(&requests[0]).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        for request in requests.iter() {
+            assert_eq!(request[0].role, Role::System);
+            assert_eq!(request[0].content, prefix);
+            assert!(request[0].provider_context.is_none());
+            assert_eq!(
+                request
+                    .iter()
+                    .filter(|message| message.content.starts_with("Available tools: "))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                serde_json::to_value(&request[1..expected.len()]).unwrap(),
+                serde_json::to_value(&expected[1..]).unwrap(),
+                "accepted history and original prompt stay unchanged"
+            );
+        }
+        assert!(turn
+            .context_messages
+            .iter()
+            .all(|message| message.role != Role::System));
+        accepted.extend_from_slice(&turn.context_messages);
     }
 
     let first = HarnessExecutionPin {
@@ -1036,11 +1091,17 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     let authority = agent.tool_binding_authority();
     let inspected = Arc::new(Mutex::new(Vec::new()));
     agent
-        .register_host_extension(Arc::new(BeforeTool {
-            proof: proof.clone(),
-            scope: authority.select_tools(&["a", "b", "c"]).unwrap(),
-            inspected: inspected.clone(),
-        }))
+        .register_host_extension(Arc::new(InstructionHook::new(
+            "native_toolset_instructions",
+            AvailableTools {
+                proof: proof.clone(),
+                scope: authority.select_tools(&["a", "b", "c"]).unwrap(),
+                inspected: inspected.clone(),
+            },
+        )))
+        .unwrap();
+    agent
+        .register_host_extension(Arc::new(BeforeTool(proof.clone())))
         .unwrap();
     *proof.proposed_tools.lock().unwrap() = Some(vec!["a".into(), "b".into()]);
     let binding_a = authority.permitted_binding(&actor, "a").unwrap();
@@ -1070,8 +1131,10 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
 
     // A is permitted and declared, but B is only permitted. Placing A first
     // proves the entire batch is checked before any Tool validation or Hook.
+    let mut accepted = Vec::new();
     let turn = prompt(&mut agent).await.unwrap();
     proof.assert_declarations(&turn);
+    assert_instruction_requests(&requests, &turn, &mut accepted, "a");
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.tool_records.len(), 2);
     assert!(turn
@@ -1106,6 +1169,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     requests.lock().unwrap().clear();
     let turn = prompt(&mut agent).await.unwrap();
     proof.assert_declarations(&turn);
+    assert_instruction_requests(&requests, &turn, &mut accepted, "b");
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.tool_records.len(), 1);
     assert_eq!(turn.tool_records[0].status, ToolStatus::Succeeded);
@@ -1139,8 +1203,10 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     assert_eq!(proof.tool_callbacks(), callbacks);
     proof.declared_tools.lock().unwrap().clear();
     proof.log.lock().unwrap().clear();
+    requests.lock().unwrap().clear();
     let turn = prompt(&mut agent).await.unwrap();
     proof.assert_declarations(&turn);
+    assert_instruction_requests(&requests, &turn, &mut accepted, "none");
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.tool_records.len(), 1);
     assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);

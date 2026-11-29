@@ -9,15 +9,15 @@
 use crate::{
     limits::{MAX_CONTEXT_BYTES, MAX_MESSAGES, MAX_PROMPT_BYTES},
     Error, Extension, HookContext, HookEvent, HookFlow, HookFuture, HookStage, Message, Result,
-    Role,
+    Role, ToolSelection,
 };
 use std::{future::Future, pin::Pin};
 
 pub type InstructionFuture<'a> =
     Pin<Box<dyn Future<Output = Result<InstructionProjection>> + Send + 'a>>;
 
-/// Original prompt and immutable invocation provenance, never an authorization.
-/// No history/source bytes are exposed for promotion into trusted instructions.
+/// Original prompt, immutable provenance and optional scoped Tool metadata.
+/// No history/source bytes or invocation authority are exposed.
 #[derive(Clone, Copy, Debug)]
 pub struct InstructionInput<'a> {
     prompt: &'a str,
@@ -70,9 +70,15 @@ impl InstructionProjection {
 }
 
 /// Native authored instructions, with no implicit source read or paid-work port.
-/// Registration/preparation never invokes this callback. Execution uses the
+/// Registration/preparation never invokes project. Execution uses the
 /// original Hook dispatcher; this trait does not promise callback effect-freedom.
 pub trait InstructionProgram: Send + Sync {
+    /// Optional disclosure scope captured from the original Agent. Inspection is
+    /// supplied only by its Prompt preparation; this grants no Tool invocation.
+    fn tool_scope(&self) -> Option<&ToolSelection> {
+        None
+    }
+
     fn project<'a>(&'a self, input: InstructionInput<'a>) -> InstructionFuture<'a>;
 }
 
@@ -99,6 +105,10 @@ impl<P: InstructionProgram> Extension for InstructionHook<P> {
 
     fn wants_stage(&self, stage: HookStage) -> bool {
         stage == HookStage::Prompt
+    }
+
+    fn tool_scope(&self) -> Option<&ToolSelection> {
+        self.program.tool_scope()
     }
 
     fn on_hook<'a>(&'a self, context: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
@@ -197,6 +207,7 @@ mod tests {
                     .unwrap()
                     .push((input.prompt().to_owned(), input.context().turn_id));
                 assert_eq!(input.context().identity.account_id, "personal");
+                assert!(input.context().tools.is_none());
                 InstructionProjection::new(self.prefixes.clone())
             })
         }
@@ -226,6 +237,7 @@ mod tests {
                 seen: seen.clone(),
             },
         ));
+        assert!(hook.tool_scope().is_none());
         assert!(hook.wants_stage(HookStage::Prompt));
         assert!(!hook.wants_stage(HookStage::Step));
         let original = prompt();
@@ -251,6 +263,82 @@ mod tests {
                 && message.tool_call_id.is_none()
                 && message.tool_calls.is_empty()));
         assert_eq!(&*seen.lock().unwrap(), &[("original prompt".into(), 17)]);
+    }
+
+    #[tokio::test]
+    async fn scoped_instructions_keep_original_owner_and_tool_free_dispatch() {
+        struct ScopedPrefixes {
+            scope: ToolSelection,
+            prefixes: Prefixes,
+        }
+        impl InstructionProgram for ScopedPrefixes {
+            fn tool_scope(&self) -> Option<&ToolSelection> {
+                Some(&self.scope)
+            }
+            fn project<'a>(&'a self, input: InstructionInput<'a>) -> InstructionFuture<'a> {
+                self.prefixes.project(input)
+            }
+        }
+        let registry = crate::ToolRegistry::default();
+        let policy = crate::ToolPolicy::default();
+        let authority = crate::tool::ToolBindingAuthority::default();
+        authority.publish(&registry, &policy).unwrap();
+        let scope = authority.select_tools(&[]).unwrap();
+        let identity = identity();
+        let host = crate::tool::NativeToolInspectionHost {
+            registry: &registry,
+            authority: &authority,
+            actor: &identity.actor,
+            policy: &policy,
+            selected: None,
+            gate: None,
+        };
+        let mut ctx = context(&identity);
+        ctx.tools = Some(host.scoped(&scope).unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hook = |scope| -> Arc<dyn Extension> {
+            Arc::new(InstructionHook::new(
+                "scoped",
+                ScopedPrefixes {
+                    scope,
+                    prefixes: Prefixes {
+                        prefixes: vec!["owner-authored".into()],
+                        seen: seen.clone(),
+                    },
+                },
+            ))
+        };
+        let chain = vec![hook(scope.clone())];
+        crate::extension::validate_tool_scopes(&chain, &authority, &registry).unwrap();
+        let original = prompt();
+        let next = crate::hooks::dispatch_extension(
+            &chain,
+            ctx,
+            original.clone(),
+            Duration::from_secs(1),
+            None,
+        )
+        .await
+        .unwrap();
+        HookEvent::validate_next(&original, &next).unwrap();
+        assert_eq!(next.prompt().unwrap()[0].content, "owner-authored");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let foreign = crate::tool::ToolBindingAuthority::default();
+        foreign.publish(&registry, &policy).unwrap();
+        let chain = vec![hook(foreign.select_tools(&[]).unwrap())];
+        assert!(crate::extension::validate_tool_scopes(&chain, &authority, &registry).is_err());
+        assert!(crate::hooks::dispatch_extension_with_tools(
+            &chain,
+            ctx,
+            original,
+            Duration::from_secs(1),
+            None,
+            host,
+        )
+        .await
+        .is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

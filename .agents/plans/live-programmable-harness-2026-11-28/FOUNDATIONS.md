@@ -1545,7 +1545,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   registration identity, generic ledger or request cache. Broader Tool facets,
   dynamic registration, auxiliary selection, admitted overlap and HP-1–3 remain open.
 
-### Implemented scoped native Prompt Tool inspection (uncommitted)
+### Implemented scoped native Prompt Tool inspection (`e5c25dd`)
 
 - HookContext has an optional borrowed NativeToolInspection, supplied only during
   original Agent Prompt preparation. Extension keeps one on_hook callback and
@@ -1561,11 +1561,29 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   without a new registry/token owner; no port can escape as a static capability.
 - Generic/direct/auxiliary/other-stage/observation paths expose None. Fixed and
   selected Hooks retain original order; only explicitly scoped implementations
-  receive metadata. InstructionHook keeps its current absent default.
+  receive metadata. InstructionHook retains absent scope by default; typed opt-in
+  is described below.
 - External HookContext literals add tools:None. Store/wire/Process ABI2 remain
   unchanged. Fresh execution shares original authority; a newly restored Agent
   owner needs new captures. Full role ports, set_visible/call, dynamic callbacks,
   independent auxiliary selection, overlap, retirement and HP-1–3 remain open.
+
+### Implemented typed instruction Tool inspection (uncommitted)
+
+- InstructionProgram optionally declares an exact original ToolSelection;
+  InstructionHook forwards it through the existing Extension scope contract.
+  Default programs stay unscoped. Existing InstructionInput::context supplies the
+  borrowed view without a second input API, callback or scope owner.
+- Original native preflight and callback checks reject foreign captures before
+  projection. Generic/auxiliary dispatch stays tool-free. Scope getters may run
+  during preparation; authored project evaluation does not.
+- Real provider guidance changes across A→B→revoked-empty, retaining two original
+  model rounds, exact accepted history/input, declaration evidence and execution
+  gates. Native R1/R2/empty/rollback/restart qualifies an independent consumer.
+- Six instruction tests plus Toolset, native activation and original-driver
+  scenarios pass; strict feature/dependency checks are recorded in TODO.
+  set_visible/call, wider roles, auxiliary selection, overlap, retirement and
+  HP-1–3 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 
