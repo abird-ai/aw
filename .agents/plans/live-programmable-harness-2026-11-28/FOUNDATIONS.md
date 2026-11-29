@@ -1494,7 +1494,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   integration, dynamic registration/replacement, independent auxiliary selection,
   admitted overlap and generalized retirement remain open.
 
-### Implemented same-account native Route selection (uncommitted)
+### Implemented same-account native Route selection (`d9ee39d`)
 
 - ProviderSelection proves the original pool/provider allocations and full identity
   except model; one current snapshot revalidates both original and candidate leases.
@@ -1518,6 +1518,32 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   retain their owners. No production Store/schema/wire/manifest/lockfile/dependency change.
   Cross-account/payer/executor replacement, aliases, classifier policy,
   participant Route replacement, admitted overlap and HP-1–3 exit remain open.
+
+### Implemented per-invocation typed Tool declaration evidence (uncommitted)
+
+- The original Agent hashes its actual ordered typed ToolSpec vector once during
+  projection preparation, with canonical object keys, significant list/array order,
+  host-descriptive effect and original 32/128 KiB limits. Authority-segment rebuilds
+  replace the vector and evidence together; no Tool callback or registry rescan is
+  needed to record each attempt.
+- Optional version/count/SHA-256 evidence follows original admission, invocation
+  start and terminal records. Admission identity v2 binds it. None remains legacy
+  unknown with unchanged serialization; an explicit empty declaration has a stable
+  digest. Restored history validates present evidence.
+- Store compares exact ordinal/identity/evidence before original factual settlement
+  and preserves it through interrupted_unknown recovery. Original actor-queue reply
+  witnessing and BudgetJournal forwarding retain their owners. Current authority,
+  Tool grants and paid outcome/usage semantics are unchanged.
+- Store epoch71 is a reader-contract migration with no new storage or legacy
+  payload rewrite. Evidence requires conditional JSONL2, archive5, portable AW2 and
+  replica6; absent evidence retains historical formats/bytes. JSONL appends a
+  version marker under its original gate before first evidence and validates
+  pending/start/finish associations on reload. Replica signatures retain original
+  raw payloads and hashes. Downgraded versions refuse even with valid integrity data.
+- Evidence describes typed preparation, including host effect, rather than exact
+  provider wire bytes or successful dispatch. It creates no authority, Tool
+  registration identity, generic ledger or request cache. Broader Tool facets,
+  dynamic registration, auxiliary selection, admitted overlap and HP-1–3 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

@@ -1726,7 +1726,14 @@ impl SessionHandle {
                 }
                 "model_invocation_admitted"
             }
-            JournalEntry::InvocationStarted { ordinal, identity } => {
+            JournalEntry::InvocationStarted {
+                ordinal,
+                identity,
+                tool_declarations,
+            } => {
+                if let Some(evidence) = tool_declarations {
+                    evidence.validate()?;
+                }
                 if *ordinal == 0 || *ordinal > 32 {
                     return Err(Error::Denied("invocation identity/ordinal mismatch"));
                 }
@@ -1757,6 +1764,7 @@ impl SessionHandle {
                             "segmented provider invocation lacks ModelInvocationAdmission",
                         ))?;
                     if &admission.identity != identity
+                        || &admission.tool_declarations != tool_declarations
                         || admission.authority_segment != segment.ordinal
                         || admission.authority_fingerprint != segment.fingerprint
                     {
@@ -1858,6 +1866,30 @@ impl SessionHandle {
                 "invocation_started"
             }
             JournalEntry::InvocationFinished { record } => {
+                let mut q = db(tx.prepare(
+                    "SELECT payload FROM run_events WHERE run_id=?1 AND kind='invocation_started' ORDER BY seq LIMIT 33",
+                ))?;
+                let rows = db(q.query_map([&run], |row| row.get::<_, String>(0)))?;
+                let mut exact = false;
+                for row in rows {
+                    if let JournalEntry::InvocationStarted {
+                        ordinal,
+                        identity,
+                        tool_declarations,
+                    } = decode::<JournalEntry>(&db(row)?)?
+                    {
+                        if ordinal == record.ordinal {
+                            exact = identity == record.identity
+                                && tool_declarations == record.tool_declarations;
+                            break;
+                        }
+                    }
+                }
+                if !exact {
+                    return Err(Error::Storage(
+                        "invocation result differs from original declaration intent",
+                    ));
+                }
                 // The original single Agent emits only these factual terminal
                 // outcomes. An invented status or contradictory CompletionMeta
                 // must not turn a possibly charged attempt into a confirmed
@@ -2511,6 +2543,7 @@ struct OriginalRunReceipts {
 }
 fn original_run_receipts(c: &Connection, run: &str) -> Result<OriginalRunReceipts> {
     let mut invocations = BTreeMap::<u32, InvocationRecord>::new();
+    let mut admissions = BTreeMap::<u32, aw_agent_core::ModelInvocationAdmission>::new();
     let mut tools = BTreeMap::<String, (usize, ToolRecord)>::new();
     let mut text = String::new();
     let mut assistants = Vec::new();
@@ -2530,16 +2563,37 @@ fn original_run_receipts(c: &Connection, run: &str) -> Result<OriginalRunReceipt
             JournalEntry::AuthoritySegmentStarted { segment } => {
                 authority_segments.push(segment);
             }
-            JournalEntry::ModelInvocationAdmitted { .. } => {
+            JournalEntry::ModelInvocationAdmitted { admission } => {
+                if let Some(evidence) = admission.tool_declarations {
+                    evidence.validate()?;
+                }
                 // Admission evidence constrains paid dispatch but is not itself
                 // a provider result or Tool effect.
+                admissions.insert(admission.ordinal, admission);
             }
-            JournalEntry::InvocationStarted { ordinal, identity } => {
+            JournalEntry::InvocationStarted {
+                ordinal,
+                identity,
+                tool_declarations,
+            } => {
+                if let Some(evidence) = tool_declarations {
+                    evidence.validate()?;
+                }
+                if admissions.get(&ordinal).is_some_and(|admission| {
+                    (admission.tool_declarations.is_some() || tool_declarations.is_some())
+                        && (admission.identity != identity
+                            || admission.tool_declarations != tool_declarations)
+                }) {
+                    return Err(Error::Storage(
+                        "original Tool declarations differ from admission",
+                    ));
+                }
                 invocations.insert(
                     ordinal,
                     InvocationRecord {
                         ordinal,
                         identity,
+                        tool_declarations,
                         meta: None,
                         outcome: "interrupted_unknown".into(),
                         usage_verified: false,
@@ -2547,6 +2601,14 @@ fn original_run_receipts(c: &Connection, run: &str) -> Result<OriginalRunReceipt
                 );
             }
             JournalEntry::InvocationFinished { record } => {
+                if !invocations.get(&record.ordinal).is_some_and(|started| {
+                    started.identity == record.identity
+                        && started.tool_declarations == record.tool_declarations
+                }) {
+                    return Err(Error::Storage(
+                        "original invocation declaration evidence changed",
+                    ));
+                }
                 invocations.insert(record.ordinal, record);
             }
             JournalEntry::ToolDenied { record } => {

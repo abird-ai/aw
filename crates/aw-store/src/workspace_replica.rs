@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 
 const LEGACY_WORKSPACE_REPLICA_VERSION: u16 = 3;
 const ORDERED_WORKSPACE_REPLICA_VERSION: u16 = 4;
-const WORKSPACE_REPLICA_VERSION: u16 = 5;
+const PREFIX_WORKSPACE_REPLICA_VERSION: u16 = 5;
+const WORKSPACE_REPLICA_VERSION: u16 = 6;
 const MAX_REPLICA_BYTES: usize = 3 * 1024 * 1024;
 const MAX_REPLICA_SESSIONS: usize = 512;
 const MAX_REPLICA_WRITER_EVENTS: usize = 2048;
@@ -292,6 +293,28 @@ fn artifact_digest(
     }))
 }
 
+fn node_has_tool_declarations(node: &Node) -> bool {
+    node.kind == "turn"
+        && node.payload["invocations"]
+            .as_array()
+            .is_some_and(|records| {
+                records.iter().any(|record| {
+                    record
+                        .get("tool_declarations")
+                        .is_some_and(|value| !value.is_null())
+                })
+            })
+}
+
+fn has_tool_declarations(sessions: &[WorkspaceReplicaSession]) -> bool {
+    sessions.iter().any(|session| {
+        session
+            .nodes
+            .iter()
+            .any(|entry| node_has_tool_declarations(&entry.node))
+    })
+}
+
 fn snapshot_hash(snapshot: &WorkspaceReplicaSnapshot) -> Result<String> {
     let mut value = serde_json::to_value(snapshot)
         .map_err(|_| Error::Storage("cannot encode Workspace replica snapshot"))?;
@@ -321,7 +344,8 @@ pub fn workspace_replica_snapshot_transcript(snapshot: &WorkspaceReplicaSnapshot
     out.extend_from_slice(match snapshot.version {
         LEGACY_WORKSPACE_REPLICA_VERSION => b"aw-workspace-replica-v3\0",
         ORDERED_WORKSPACE_REPLICA_VERSION => b"aw-workspace-replica-v4\0",
-        _ => b"aw-workspace-replica-v5\0",
+        PREFIX_WORKSPACE_REPLICA_VERSION => b"aw-workspace-replica-v5\0",
+        _ => b"aw-workspace-replica-v6\0",
     });
     for field in fields {
         let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
@@ -1042,14 +1066,17 @@ fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
         snapshot.version,
         LEGACY_WORKSPACE_REPLICA_VERSION
             | ORDERED_WORKSPACE_REPLICA_VERSION
+            | PREFIX_WORKSPACE_REPLICA_VERSION
             | WORKSPACE_REPLICA_VERSION
     ) || (snapshot.version == LEGACY_WORKSPACE_REPLICA_VERSION
         && !snapshot.prompt_projections.is_empty())
-        || (snapshot.version < WORKSPACE_REPLICA_VERSION
+        || (snapshot.version < PREFIX_WORKSPACE_REPLICA_VERSION
             && snapshot
                 .prompt_projections
                 .iter()
                 .any(|row| row.prefix_bytes.is_some()))
+        || (snapshot.version < WORKSPACE_REPLICA_VERSION
+            && has_tool_declarations(&snapshot.sessions))
         || snapshot.workspace.workspace_id != snapshot.writer.workspace_id
         || snapshot.workspace.domain_id != snapshot.domain.domain_id
         || snapshot.writer.domain_id != snapshot.domain.domain_id
@@ -1082,6 +1109,11 @@ fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
             ));
         }
         for n in &session.nodes {
+            if node_has_tool_declarations(&n.node) {
+                let turn: aw_agent_core::Turn = serde_json::from_value(n.node.payload.clone())
+                    .map_err(|_| Error::Protocol("invalid replicated Turn payload"))?;
+                crate::types::validate_turn(&turn)?;
+            }
             if n.node.kind == "prompt" {
                 prompts.insert(n.node.id.as_str());
             }
@@ -1452,11 +1484,13 @@ impl SessionStore {
             .max()
             .unwrap_or(0);
         let mut snapshot = WorkspaceReplicaSnapshot {
-            version: if prompt_projections
+            version: if has_tool_declarations(&sessions) {
+                WORKSPACE_REPLICA_VERSION
+            } else if prompt_projections
                 .iter()
                 .any(|row| row.prefix_bytes.is_some())
             {
-                WORKSPACE_REPLICA_VERSION
+                PREFIX_WORKSPACE_REPLICA_VERSION
             } else if prompt_projections.is_empty() {
                 LEGACY_WORKSPACE_REPLICA_VERSION
             } else {

@@ -33,6 +33,7 @@ struct Proof {
     validation_calls: AtomicUsize,
     tool_hooks: AtomicUsize,
     declared_tools: Mutex<Vec<Vec<ToolSpec>>>,
+    invocation_evidence: Mutex<Vec<(u64, bool, u32, ToolDeclarationEvidence)>>,
     proposed_tools: Mutex<Option<Vec<String>>>,
 }
 impl Proof {
@@ -41,6 +42,33 @@ impl Proof {
     }
     fn entries(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
+    }
+    fn assert_declarations(&self, turn: &Turn) {
+        let actual = self.declared_tools.lock().unwrap();
+        let expected = actual
+            .iter()
+            .map(|specs| ToolDeclarationEvidence::from_specs(specs).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(turn.invocations.len(), expected.len());
+        for (record, evidence) in turn.invocations.iter().zip(&expected) {
+            assert_eq!(record.tool_declarations, Some(*evidence));
+        }
+        let journal = self.invocation_evidence.lock().unwrap();
+        for started in [true, false] {
+            let retained = journal
+                .iter()
+                .filter(|(id, is_start, _, _)| *id == turn.id && *is_start == started)
+                .map(|(_, _, ordinal, evidence)| (*ordinal, *evidence))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                retained,
+                turn.invocations
+                    .iter()
+                    .zip(&expected)
+                    .map(|(record, evidence)| (record.ordinal, *evidence))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
     fn tool_callbacks(&self) -> [usize; 4] {
         [
@@ -287,8 +315,33 @@ impl TurnJournal for Journal {
             Ok(())
         })
     }
-    fn append<'a>(&'a self, _turn: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
+    fn append<'a>(&'a self, turn: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async move {
+            match &entry {
+                JournalEntry::InvocationStarted {
+                    ordinal,
+                    tool_declarations,
+                    ..
+                } => {
+                    self.proof.invocation_evidence.lock().unwrap().push((
+                        turn,
+                        true,
+                        *ordinal,
+                        tool_declarations.expect("actual original declaration"),
+                    ));
+                }
+                JournalEntry::InvocationFinished { record } => {
+                    self.proof.invocation_evidence.lock().unwrap().push((
+                        turn,
+                        false,
+                        record.ordinal,
+                        record
+                            .tool_declarations
+                            .expect("original declaration settlement"),
+                    ));
+                }
+                _ => {}
+            }
             let name = match entry {
                 JournalEntry::ToolStarted { record, source } => {
                     assert_eq!(
@@ -967,6 +1020,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     // A is permitted and declared, but B is only permitted. Placing A first
     // proves the entire batch is checked before any Tool validation or Hook.
     let turn = prompt(&mut agent).await.unwrap();
+    proof.assert_declarations(&turn);
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.tool_records.len(), 2);
     assert!(turn
@@ -1000,6 +1054,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     proof.log.lock().unwrap().clear();
     requests.lock().unwrap().clear();
     let turn = prompt(&mut agent).await.unwrap();
+    proof.assert_declarations(&turn);
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.tool_records.len(), 1);
     assert_eq!(turn.tool_records[0].status, ToolStatus::Succeeded);
@@ -1034,6 +1089,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     proof.declared_tools.lock().unwrap().clear();
     proof.log.lock().unwrap().clear();
     let turn = prompt(&mut agent).await.unwrap();
+    proof.assert_declarations(&turn);
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.tool_records.len(), 1);
     assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);

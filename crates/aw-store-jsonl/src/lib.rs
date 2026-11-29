@@ -27,6 +27,7 @@ use std::{
 
 const FORMAT: &str = "aw.session-jsonl";
 const VERSION: u32 = 1;
+const TOOL_DECLARATION_VERSION: u32 = 2;
 const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SESSIONS: usize = 4096;
@@ -42,6 +43,9 @@ enum Record {
         branch: BranchInfo,
         #[serde(default)]
         parent_session: Option<String>,
+    },
+    FormatUpgraded {
+        version: u32,
     },
     Snapshot {
         history: HistoryState,
@@ -85,6 +89,7 @@ enum Record {
 
 #[derive(Clone, Debug)]
 struct Header {
+    version: u32,
     session: SessionInfo,
     branch: BranchInfo,
     parent_session: Option<String>,
@@ -431,7 +436,11 @@ impl JsonlStore {
         let mut file = self.create_file(&session.id)?;
         let header = Record::Header {
             format: FORMAT.into(),
-            version: VERSION,
+            version: if snapshot.as_ref().is_some_and(history_has_tool_declarations) {
+                TOOL_DECLARATION_VERSION
+            } else {
+                VERSION
+            },
             session: session.clone(),
             branch: branch.clone(),
             parent_session,
@@ -477,14 +486,16 @@ impl JsonlStore {
             .ok_or(Error::Storage("JSONL session missing header"))?;
         let record: Record = serde_json::from_str(first)
             .map_err(|_| Error::Storage("invalid JSONL session header"))?;
-        let (mut session_info, mut branch, parent_session) = match record {
+        let (mut session_info, mut branch, parent_session, mut version) = match record {
             Record::Header {
                 format,
                 version,
                 session,
                 branch,
                 parent_session,
-            } if format == FORMAT && version == VERSION => (session, branch, parent_session),
+            } if format == FORMAT && matches!(version, VERSION | TOOL_DECLARATION_VERSION) => {
+                (session, branch, parent_session, version)
+            }
             _ => return Err(Error::Storage("unsupported JSONL session header")),
         };
         if session_info.id != session
@@ -513,7 +524,18 @@ impl JsonlStore {
             }
             let record: Record = serde_json::from_str(line)
                 .map_err(|_| Error::Storage("invalid JSONL session record"))?;
+            if record_has_tool_declarations(&record) && version < TOOL_DECLARATION_VERSION {
+                return Err(Error::Storage(
+                    "Tool declaration evidence requires JSONL format 2",
+                ));
+            }
             match record {
+                Record::FormatUpgraded { version: next } => {
+                    if version != VERSION || next != TOOL_DECLARATION_VERSION {
+                        return Err(Error::Storage("unsupported JSONL format transition"));
+                    }
+                    version = next;
+                }
                 Record::Header { .. } => {
                     return Err(Error::Storage("duplicate JSONL session header"))
                 }
@@ -557,6 +579,7 @@ impl JsonlStore {
                     if active.start.turn_id != turn_id || active.entries.len() >= 512 {
                         return Err(Error::Storage("journal entry turn mismatch/overflow"));
                     }
+                    validate_entry_tool_declarations(&active.entries, &entry)?;
                     active.entries.push(entry);
                 }
                 Record::TurnFinished { turn } => {
@@ -565,6 +588,7 @@ impl JsonlStore {
                         .take()
                         .ok_or(Error::Storage("finished turn without admission"))?;
                     validate_finished(&active.start, &turn)?;
+                    validate_tool_declarations(&active.entries, &turn)?;
                     if turn.id != history.next_turn_id {
                         return Err(Error::Storage("finished turn ID mismatch"));
                     }
@@ -678,6 +702,7 @@ impl JsonlStore {
 
         Ok(Loaded {
             header: Header {
+                version,
                 session: session_info,
                 branch,
                 parent_session,
@@ -722,6 +747,131 @@ fn file_micros(path: &Path) -> Result<i64> {
         .map_err(|_| Error::Storage("JSONL modification time before Unix epoch"))?
         .as_micros();
     i64::try_from(micros).map_err(|_| Error::Limit("timestamp overflow"))
+}
+
+fn entry_tool_declarations(
+    entry: &JournalEntry,
+) -> Option<&aw_agent_core::ToolDeclarationEvidence> {
+    match entry {
+        JournalEntry::ModelInvocationAdmitted { admission } => admission.tool_declarations.as_ref(),
+        JournalEntry::InvocationStarted {
+            tool_declarations, ..
+        } => tool_declarations.as_ref(),
+        JournalEntry::InvocationFinished { record } => record.tool_declarations.as_ref(),
+        _ => None,
+    }
+}
+
+fn validate_entry_tool_declarations(entries: &[JournalEntry], entry: &JournalEntry) -> Result<()> {
+    if let Some(evidence) = entry_tool_declarations(entry) {
+        evidence.validate()?;
+    }
+    match entry {
+        JournalEntry::InvocationStarted {
+            ordinal,
+            identity,
+            tool_declarations,
+        } => {
+            let admission = entries.iter().find_map(|entry| match entry {
+                JournalEntry::ModelInvocationAdmitted { admission }
+                    if admission.ordinal == *ordinal =>
+                {
+                    Some(admission)
+                }
+                _ => None,
+            });
+            if admission.is_some_and(|admission| {
+                (admission.tool_declarations.is_some() || tool_declarations.is_some())
+                    && (admission.identity != *identity
+                        || admission.tool_declarations != *tool_declarations)
+            }) {
+                return Err(Error::Storage(
+                    "JSONL Tool declarations differ from admission",
+                ));
+            }
+        }
+        JournalEntry::InvocationFinished { record } => {
+            let started = entries.iter().find_map(|entry| match entry {
+                JournalEntry::InvocationStarted {
+                    ordinal,
+                    identity,
+                    tool_declarations,
+                } if *ordinal == record.ordinal => Some((identity, tool_declarations)),
+                _ => None,
+            });
+            if (record.tool_declarations.is_some()
+                || started.is_some_and(|(_, tools)| tools.is_some()))
+                && !started.is_some_and(|(identity, tools)| {
+                    identity == &record.identity && tools == &record.tool_declarations
+                })
+            {
+                return Err(Error::Storage(
+                    "JSONL Tool declarations differ from original intent",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn history_has_tool_declarations(history: &HistoryState) -> bool {
+    history.turns.iter().any(|turn| {
+        turn.invocations
+            .iter()
+            .any(|record| record.tool_declarations.is_some())
+    })
+}
+
+fn record_has_tool_declarations(record: &Record) -> bool {
+    match record {
+        Record::Entry { entry, .. } => entry_tool_declarations(entry).is_some(),
+        Record::TurnFinished { turn } => turn
+            .invocations
+            .iter()
+            .any(|record| record.tool_declarations.is_some()),
+        Record::Snapshot { history } => history_has_tool_declarations(history),
+        _ => false,
+    }
+}
+
+fn validate_tool_declarations(entries: &[JournalEntry], turn: &Turn) -> Result<()> {
+    if !entries
+        .iter()
+        .any(|entry| entry_tool_declarations(entry).is_some())
+        && !turn
+            .invocations
+            .iter()
+            .any(|record| record.tool_declarations.is_some())
+    {
+        return Ok(());
+    }
+    let started = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::InvocationStarted {
+                ordinal,
+                identity,
+                tool_declarations,
+            } => Some((*ordinal, identity, tool_declarations)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if started.len() != turn.invocations.len()
+        || !started
+            .iter()
+            .zip(&turn.invocations)
+            .all(|((ordinal, identity, tools), record)| {
+                *ordinal == record.ordinal
+                    && *identity == &record.identity
+                    && *tools == &record.tool_declarations
+            })
+    {
+        return Err(Error::Storage(
+            "final JSONL Tool declaration evidence differs from original intent",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_finished(start: &TurnStart, turn: &Turn) -> Result<()> {
@@ -1301,20 +1451,21 @@ impl TurnJournal for JsonlCursor {
             if pending.start.turn_id != turn_id {
                 return Err(Error::Conflict("JSONL journal turn changed"));
             }
+            validate_entry_tool_declarations(&pending.entries, &entry)?;
             match &entry {
                 JournalEntry::AuthoritySegmentStarted { segment } => {
                     segment.validate()?;
                     let unfinished_provider = pending.entries.iter().any(|entry| match entry {
-                        JournalEntry::InvocationStarted { ordinal, identity } => {
-                            !pending.entries.iter().any(|finished| {
-                                matches!(
-                                    finished,
-                                    JournalEntry::InvocationFinished { record }
-                                        if record.ordinal == *ordinal
-                                            && &record.identity == identity
-                                )
-                            })
-                        }
+                        JournalEntry::InvocationStarted {
+                            ordinal, identity, ..
+                        } => !pending.entries.iter().any(|finished| {
+                            matches!(
+                                finished,
+                                JournalEntry::InvocationFinished { record }
+                                    if record.ordinal == *ordinal
+                                        && &record.identity == identity
+                            )
+                        }),
                         _ => false,
                     });
                     let mut open_tools = std::collections::BTreeSet::<String>::new();
@@ -1402,16 +1553,16 @@ impl TurnJournal for JsonlCursor {
                         .max()
                         .unwrap_or(0);
                     let unfinished = pending.entries.iter().any(|entry| match entry {
-                        JournalEntry::InvocationStarted { ordinal, identity } => {
-                            !pending.entries.iter().any(|finished| {
-                                matches!(
-                                    finished,
-                                    JournalEntry::InvocationFinished { record }
-                                        if record.ordinal == *ordinal
-                                            && &record.identity == identity
-                                )
-                            })
-                        }
+                        JournalEntry::InvocationStarted {
+                            ordinal, identity, ..
+                        } => !pending.entries.iter().any(|finished| {
+                            matches!(
+                                finished,
+                                JournalEntry::InvocationFinished { record }
+                                    if record.ordinal == *ordinal
+                                        && &record.identity == identity
+                            )
+                        }),
                         _ => false,
                     });
                     if unfinished || admission.ordinal != last_started.saturating_add(1) {
@@ -1420,7 +1571,11 @@ impl TurnJournal for JsonlCursor {
                         ));
                     }
                 }
-                JournalEntry::InvocationStarted { ordinal, identity } => {
+                JournalEntry::InvocationStarted {
+                    ordinal,
+                    identity,
+                    tool_declarations,
+                } => {
                     if identity.actor != this.owner || *ordinal == 0 || *ordinal > 32 {
                         return Err(Error::Denied("invalid JSONL invocation identity/ordinal"));
                     }
@@ -1456,6 +1611,7 @@ impl TurnJournal for JsonlCursor {
                                 "segmented JSONL invocation lacks current AuthoritySegment",
                             ))?;
                         if &admission.identity != identity
+                            || &admission.tool_declarations != tool_declarations
                             || admission.authority_segment != segment.ordinal
                             || admission.authority_fingerprint != segment.fingerprint
                         {
@@ -1469,8 +1625,9 @@ impl TurnJournal for JsonlCursor {
                     let started = pending.entries.iter().any(|prior| {
                         matches!(
                             prior,
-                            JournalEntry::InvocationStarted { ordinal, identity }
+                            JournalEntry::InvocationStarted { ordinal, identity, tool_declarations }
                                 if *ordinal == record.ordinal && identity == &record.identity
+                                    && tool_declarations == &record.tool_declarations
                         )
                     });
                     if !started {
@@ -1642,6 +1799,14 @@ impl TurnJournal for JsonlCursor {
                     }
                 }
             }
+            if entry_tool_declarations(&entry).is_some() && loaded.header.version == VERSION {
+                this.store.append(
+                    &this.session,
+                    &Record::FormatUpgraded {
+                        version: TOOL_DECLARATION_VERSION,
+                    },
+                )?;
+            }
             this.store
                 .append(&this.session, &Record::Entry { turn_id, entry })
         })
@@ -1656,6 +1821,7 @@ impl TurnJournal for JsonlCursor {
                 .pending
                 .ok_or(Error::Conflict("JSONL journal has no active turn"))?;
             validate_finished(&pending.start, &turn)?;
+            validate_tool_declarations(&pending.entries, &turn)?;
             this.store
                 .append(&this.session, &Record::TurnFinished { turn })
         })
@@ -1767,6 +1933,182 @@ mod tests {
         assert!(root.join(format!("{}.jsonl", fork.session_id())).is_file());
         drop(store);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tool_declarations_upgrade_without_rewriting_and_survive_exact_settlement() {
+        futures_lite::future::block_on(async {
+            let root = temp();
+            let store = JsonlStore::open(&root).unwrap();
+            let actor = owner();
+            let (session, _, cursor) = store
+                .create(&actor, "declarations", binding(&root))
+                .unwrap();
+            let journal = cursor.journal();
+            let who = identity(actor.clone());
+            journal
+                .begin(TurnStart {
+                    turn_id: 1,
+                    prompt: "exact declarations".into(),
+                    identity: who.clone(),
+                })
+                .await
+                .unwrap();
+            let path = root.join(format!("{}.jsonl", session.id));
+            let legacy_prefix = fs::read(&path).unwrap();
+            let evidence = aw_agent_core::ToolDeclarationEvidence::from_specs(&[]).unwrap();
+            journal
+                .append(
+                    1,
+                    JournalEntry::InvocationStarted {
+                        ordinal: 1,
+                        identity: who.clone(),
+                        tool_declarations: Some(evidence),
+                    },
+                )
+                .await
+                .unwrap();
+            let upgraded = fs::read_to_string(&path).unwrap();
+            assert!(upgraded.as_bytes().starts_with(&legacy_prefix));
+            assert_eq!(
+                upgraded
+                    .lines()
+                    .filter(|line| line.contains("format_upgraded"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                store.load(&session.id).unwrap().header.version,
+                TOOL_DECLARATION_VERSION
+            );
+            // Pending records must validate before a final Turn exists.
+            for (field, invalid) in [("version", 2), ("count", 33)] {
+                let malformed = upgraded
+                    .lines()
+                    .map(|line| {
+                        let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+                        if let Some(declarations) = value
+                            .get_mut("entry")
+                            .and_then(|entry| entry.get_mut("tool_declarations"))
+                        {
+                            declarations[field] = invalid.into();
+                        }
+                        serde_json::to_string(&value).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
+                fs::write(&path, malformed).unwrap();
+                assert!(store.load(&session.id).is_err());
+                fs::write(&path, &upgraded).unwrap();
+            }
+            let record = aw_agent_core::InvocationRecord {
+                ordinal: 1,
+                identity: who.clone(),
+                tool_declarations: Some(evidence),
+                meta: Some(aw_agent_core::CompletionMeta {
+                    finish_reason: "stop".into(),
+                    ..Default::default()
+                }),
+                outcome: "response_received".into(),
+                usage_verified: false,
+            };
+            let mut changed = record.clone();
+            changed.tool_declarations = None;
+            assert!(journal
+                .append(1, JournalEntry::InvocationFinished { record: changed })
+                .await
+                .is_err());
+            journal
+                .append(
+                    1,
+                    JournalEntry::InvocationFinished {
+                        record: record.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            let settled = fs::read_to_string(&path).unwrap();
+            let mut different = evidence;
+            different.sha256[0] ^= 1;
+            for invalid in [
+                serde_json::Value::Null,
+                serde_json::to_value(different).unwrap(),
+            ] {
+                let changed = settled
+                    .lines()
+                    .map(|line| {
+                        let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+                        if let Some(declarations) =
+                            value.pointer_mut("/entry/record/tool_declarations")
+                        {
+                            *declarations = invalid.clone();
+                        }
+                        serde_json::to_string(&value).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
+                fs::write(&path, changed).unwrap();
+                assert!(store.load(&session.id).is_err());
+                fs::write(&path, &settled).unwrap();
+            }
+            let turn = Turn {
+                id: 1,
+                prompt: "exact declarations".into(),
+                answer: String::new(),
+                model: who.model.clone(),
+                profile: who.account_id.clone(),
+                outcome: Outcome::Completed,
+                meta: record.meta.clone(),
+                error: None,
+                actor: Some(who.actor),
+                tool_records: vec![],
+                invocations: vec![record],
+                context_messages: vec![],
+                needs_reconciliation: false,
+            };
+            let mut changed = turn.clone();
+            changed.invocations[0].tool_declarations = None;
+            assert!(journal.finish(changed).await.is_err());
+            journal.finish(turn).await.unwrap();
+            assert_eq!(
+                cursor.view().unwrap().history.turns[0].invocations[0].tool_declarations,
+                Some(evidence)
+            );
+            let fork = store
+                .fork(&actor, &session.id, MAIN_BRANCH, "fork")
+                .unwrap();
+            let fork_bytes =
+                fs::read_to_string(root.join(format!("{}.jsonl", fork.session_id()))).unwrap();
+            let header: serde_json::Value =
+                serde_json::from_str(fork_bytes.lines().next().unwrap()).unwrap();
+            assert_eq!(header["version"], 2);
+            assert_eq!(
+                fork.view().unwrap().history.turns[0].invocations[0].tool_declarations,
+                Some(evidence)
+            );
+            // Removing the required append-only transition cannot relabel new evidence as v1.
+            let exact = fs::read_to_string(&path).unwrap();
+            let downgraded = exact
+                .lines()
+                .filter(|line| !line.contains("format_upgraded"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(&path, downgraded).unwrap();
+            assert!(cursor.view().is_err());
+            fs::write(&path, exact).unwrap();
+            assert_eq!(
+                cursor.view().unwrap().history.turns[0].invocations[0].tool_declarations,
+                Some(evidence)
+            );
+            drop(journal);
+            drop(cursor);
+            drop(fork);
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]

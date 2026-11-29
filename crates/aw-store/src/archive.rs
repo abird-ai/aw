@@ -117,7 +117,21 @@ impl SessionStore {
                 artifacts.insert(a.id.clone(), a);
             }
         }
-        let version = if prompt_projections
+        let has_tool_declarations = nodes.iter().any(|node| {
+            node.kind == "turn"
+                && node.payload["invocations"]
+                    .as_array()
+                    .is_some_and(|records| {
+                        records.iter().any(|record| {
+                            record
+                                .get("tool_declarations")
+                                .is_some_and(|value| !value.is_null())
+                        })
+                    })
+        });
+        let version = if has_tool_declarations {
+            5
+        } else if prompt_projections
             .iter()
             .any(|(_, projection)| projection.prefix_bytes.is_some())
         {
@@ -244,14 +258,14 @@ impl SessionStore {
                     version: v,
                     session,
                 } => {
-                    if n != 0 || format != "aw.session-tree" || !(1..=4).contains(&v) {
+                    if n != 0 || format != "aw.session-tree" || !(1..=5).contains(&v) {
                         return Err(Error::Protocol("unsupported export header"));
                     }
                     version = v;
                     header = Some(session);
                 }
                 ExportLine::PrivateRelease { sources } => {
-                    if !(2..=4).contains(&version)
+                    if !(2..=5).contains(&version)
                         || header.is_none()
                         || !nodes.is_empty()
                         || release.is_some()
@@ -265,7 +279,7 @@ impl SessionStore {
                     release = Some(sources);
                 }
                 ExportLine::Artifact { artifact } => {
-                    if !(2..=4).contains(&version)
+                    if !(2..=5).contains(&version)
                         || header.is_none()
                         || !nodes.is_empty()
                         || artifacts.len() >= aw_agent_core::MAX_CONTEXT_BLOCKS
@@ -292,7 +306,7 @@ impl SessionStore {
                     prompt_node,
                     artifact_ids,
                 } => {
-                    if !(2..=4).contains(&version)
+                    if !(2..=5).contains(&version)
                         || header.is_none()
                         || !nodes.is_empty()
                         || artifact_ids.is_empty()
@@ -311,7 +325,7 @@ impl SessionStore {
                     artifact_ids,
                     prefix_bytes,
                 } => {
-                    if !(3..=4).contains(&version)
+                    if !(3..=5).contains(&version)
                         || (version < 4 && prefix_bytes.is_some())
                         || header.is_none()
                         || !nodes.is_empty()
@@ -423,6 +437,11 @@ impl SessionStore {
                         return Err(Error::Protocol("turn does not match authored parent"));
                     }
                     for (i, inv) in t.invocations.iter_mut().enumerate() {
+                        if version < 5 && inv.tool_declarations.is_some() {
+                            return Err(Error::Protocol(
+                                "Tool declaration evidence requires archive version 5",
+                            ));
+                        }
                         validate_identity(&inv.identity)?;
                         if inv.ordinal != (i + 1) as u32 {
                             return Err(Error::Protocol("invalid invocation order"));
@@ -690,5 +709,129 @@ impl SessionStore {
         )?;
         db(tx.commit())?;
         Ok((session, branch))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aw_agent_core::{
+        provider::{CompletionFuture, DeltaSink, Provider},
+        AccountDescriptor, Agent, AgentOptions, CompletionMeta, Message, ToolDeclarationEvidence,
+        Usage,
+    };
+    use std::{future::pending, sync::Arc};
+
+    struct Echo;
+    impl Provider for Echo {
+        fn stream<'a>(
+            &'a self,
+            _: &'a [Message],
+            _: &'a str,
+            sink: &'a mut DeltaSink<'_>,
+        ) -> CompletionFuture<'a> {
+            Box::pin(async move {
+                sink("recorded")?;
+                Ok(CompletionMeta {
+                    finish_reason: "stop".into(),
+                    usage: Usage {
+                        input_tokens: Some(1),
+                        output_tokens: Some(1),
+                    },
+                })
+            })
+        }
+    }
+
+    fn rewrite(data: &[u8], mut edit: impl FnMut(&mut ExportLine)) -> Vec<u8> {
+        let mut out = Vec::new();
+        for line in std::str::from_utf8(data).unwrap().lines() {
+            let mut record: ExportLine = serde_json::from_str(line).unwrap();
+            if matches!(record, ExportLine::Footer { .. }) {
+                break;
+            }
+            edit(&mut record);
+            out.extend(encoded_line(&record).unwrap());
+        }
+        let sha256 = format!("{:x}", Sha256::digest(&out));
+        out.extend(encoded_line(&ExportLine::Footer { sha256 }).unwrap());
+        out
+    }
+
+    #[tokio::test]
+    async fn tool_declaration_archive_requires_v5_and_retains_unverified_evidence() {
+        use crate::harness_binding::tests::{create, PrivateTemp};
+        let temp = PrivateTemp::new();
+        let actor = PrincipalId::new("alice").unwrap();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let (session, branch, _) = create(&store, &actor, &temp.0);
+        let binding = SessionBinding {
+            working_directory: temp.0.clone(),
+            tool_root: temp.0.clone(),
+            system_prompt: "system".into(),
+            profile_hint: "fixture".into(),
+            model_hint: "model".into(),
+            destination_fingerprint: "0".repeat(64),
+        };
+        let legacy = store.export_jsonl(&actor, &session.id).unwrap();
+        let header: ExportLine =
+            serde_json::from_slice(legacy.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        assert!(matches!(header, ExportLine::Header { version: 1, .. }));
+        assert_eq!(rewrite(&legacy, |_| {}), legacy);
+
+        let mut agent = Agent::builder(Arc::new(Echo), AgentOptions::new("fixture", "model"))
+            .account(
+                AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
+                actor.clone(),
+                "local",
+            )
+            .build()
+            .unwrap();
+        let (view, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
+        agent
+            .load_history(view.history, Some(Arc::new(journal)))
+            .unwrap();
+        let turn = agent
+            .prompt("capture exact declarations", pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+        let evidence = ToolDeclarationEvidence::from_specs(&[]).unwrap();
+        assert_eq!(turn.invocations[0].tool_declarations, Some(evidence));
+        let data = store.export_jsonl(&actor, &session.id).unwrap();
+        let header: ExportLine =
+            serde_json::from_slice(data.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        assert!(matches!(header, ExportLine::Header { version: 5, .. }));
+        let (imported, imported_branch) =
+            store.import_jsonl(&actor, &data, binding.clone()).unwrap();
+        assert_eq!(store.usage(&actor, &imported.id).unwrap().model_calls, 0);
+        let (view, _) = store
+            .activate(&actor, &imported.id, &imported_branch.id)
+            .unwrap();
+        assert!(view.history.needs_reconciliation);
+        assert_eq!(
+            view.history.turns[0].invocations[0].tool_declarations,
+            Some(evidence)
+        );
+        assert!(!view.history.turns[0].invocations[0].usage_verified);
+
+        let count = store.list(&actor).unwrap().len();
+        let downgraded = rewrite(&data, |record| {
+            if let ExportLine::Header { version, .. } = record {
+                *version = 4;
+            }
+        });
+        assert!(store
+            .import_jsonl(&actor, &downgraded, binding.clone())
+            .is_err());
+        let malformed = rewrite(&data, |record| {
+            if let ExportLine::Node { node } = record {
+                if node.kind == "turn" {
+                    node.payload["invocations"][0]["tool_declarations"]["version"] =
+                        serde_json::json!(2);
+                }
+            }
+        });
+        assert!(store.import_jsonl(&actor, &malformed, binding).is_err());
+        assert_eq!(store.list(&actor).unwrap().len(), count);
     }
 }

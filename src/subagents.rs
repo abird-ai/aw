@@ -297,7 +297,10 @@ impl TurnJournal for BudgetJournal {
     }
     fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async move {
-            if let JournalEntry::InvocationStarted { ordinal, identity } = &entry {
+            if let JournalEntry::InvocationStarted {
+                ordinal, identity, ..
+            } = &entry
+            {
                 self.store.reserve_delegation_model_attempt(
                     &self.actor,
                     &self.root_id,

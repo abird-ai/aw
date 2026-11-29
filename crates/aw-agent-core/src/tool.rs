@@ -5,6 +5,7 @@ use crate::{CancellationToken, Error, InvocationIdentity, InvocationScope, Princ
 use aw_agent_kernel::capability::{Capability, Catalog, Effect, Grant, Source, SourceKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -45,6 +46,158 @@ pub struct ToolSpec {
     pub parameters: Value,
     pub effect: ToolEffect,
 }
+/// Versioned evidence of the exact ordered typed declarations prepared for a provider.
+/// Includes host-descriptive effects; this is not a provider wire/request digest,
+/// registration identity, permission or a claim that dispatch occurred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDeclarationEvidence {
+    pub version: u32,
+    pub count: u32,
+    pub sha256: [u8; 32],
+}
+
+impl ToolDeclarationEvidence {
+    /// Canonical object keys, original list order and the original declaration budget.
+    /// Empty is explicit evidence and differs from legacy absent evidence.
+    pub fn from_specs(specs: &[ToolSpec]) -> Result<Self> {
+        // The original ToolRegistry admits at most 32 registrations.
+        if specs.len() > 32 {
+            return Err(Error::Limit("at most 32 tool declarations"));
+        }
+        let mut value =
+            serde_json::to_value(specs).map_err(|_| Error::Protocol("invalid tool schema"))?;
+        value.sort_all_objects();
+        let bytes =
+            serde_json::to_vec(&value).map_err(|_| Error::Protocol("invalid tool schema"))?;
+        if bytes.len() > 128 * 1024 {
+            return Err(Error::Limit("total tool definitions exceed 128 KiB"));
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"aw-tool-declarations-v1\0");
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+        let evidence = Self {
+            version: 1,
+            count: specs.len() as u32,
+            sha256: hash.finalize().into(),
+        };
+        evidence.validate()?;
+        Ok(evidence)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.version != 1 || self.count > 32 || self.sha256 == [0; 32] {
+            return Err(Error::Protocol("invalid tool declaration evidence"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod declaration_evidence_tests {
+    use super::*;
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: "original schema".into(),
+            parameters: serde_json::json!({"type":"object","properties":{
+                "a":{"type":"string"},"b":{"type":"integer"}
+            }}),
+            effect: ToolEffect::Read,
+        }
+    }
+
+    #[test]
+    fn tool_declaration_evidence_preserves_order_schema_and_host_effect() {
+        let a = spec("a");
+        let b = spec("b");
+        let original = ToolDeclarationEvidence::from_specs(&[a.clone(), b.clone()]).unwrap();
+        let mut reordered_objects = a.clone();
+        reordered_objects.parameters = serde_json::from_str(
+            r#"{"properties":{"b":{"type":"integer"},"a":{"type":"string"}},"type":"object"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            original,
+            ToolDeclarationEvidence::from_specs(&[reordered_objects, b.clone()]).unwrap()
+        );
+        assert_ne!(
+            original,
+            ToolDeclarationEvidence::from_specs(&[b.clone(), a.clone()]).unwrap()
+        );
+        let mut changed = a.clone();
+        changed.parameters["properties"]["a"]["type"] = "number".into();
+        assert_ne!(
+            original,
+            ToolDeclarationEvidence::from_specs(&[changed, b.clone()]).unwrap()
+        );
+        let mut changed = a.clone();
+        changed.description.push('!');
+        assert_ne!(
+            original,
+            ToolDeclarationEvidence::from_specs(&[changed, b.clone()]).unwrap()
+        );
+        let mut changed = a;
+        changed.effect = ToolEffect::Write;
+        assert_ne!(
+            original,
+            ToolDeclarationEvidence::from_specs(&[changed, b]).unwrap()
+        );
+    }
+
+    #[test]
+    fn tool_declaration_evidence_keeps_original_bounds_and_rejects_unknown_versions() {
+        assert!(ToolDeclarationEvidence::from_specs(&vec![spec("a"); 33]).is_err());
+        let mut oversized = spec("a");
+        oversized.description = "x".repeat(128 * 1024);
+        assert!(ToolDeclarationEvidence::from_specs(&[oversized]).is_err());
+        let evidence = ToolDeclarationEvidence::from_specs(&[]).unwrap();
+        for invalid in [
+            ToolDeclarationEvidence {
+                version: 2,
+                ..evidence
+            },
+            ToolDeclarationEvidence {
+                count: 33,
+                ..evidence
+            },
+            ToolDeclarationEvidence {
+                sha256: [0; 32],
+                ..evidence
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn tool_declaration_evidence_has_stable_explicit_empty_identity() {
+        let evidence = ToolDeclarationEvidence::from_specs(&[]).unwrap();
+        assert_eq!(evidence.version, 1);
+        assert_eq!(evidence.count, 0);
+        let digest: String = evidence
+            .sha256
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            digest,
+            "2cd5c495332b806f663784c5cf49c5155fecc972bf9b83a5bd1f2a1f8bce7d93"
+        );
+        let bytes = serde_json::to_vec(&Some(evidence)).unwrap();
+        assert_ne!(
+            bytes,
+            serde_json::to_vec(&Option::<ToolDeclarationEvidence>::None).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_slice::<Option<ToolDeclarationEvidence>>(&bytes).unwrap(),
+            Some(evidence)
+        );
+    }
+}
+
 /// Authoritative host-only approval for a transformed tool proposal. This
 /// never changes Source/Effect/ToolPolicy/Envelope: those are rechecked
 /// independently. No revision policy is installed by default. The host

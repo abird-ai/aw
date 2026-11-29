@@ -97,11 +97,23 @@ pub fn detect(bytes: &[u8]) -> Option<Format> {
     }
 }
 
+fn has_tool_declarations(history: &HistoryState) -> bool {
+    history.turns.iter().any(|turn| {
+        turn.invocations
+            .iter()
+            .any(|invocation| invocation.tool_declarations.is_some())
+    })
+}
+
 fn encode_aw(document: &PortableSession) -> aw_agent_core::Result<Vec<u8>> {
     validate_document(document)?;
     let mut out = line(&AwLine::Session {
         format: "aw.portable-session".into(),
-        version: 1,
+        version: if has_tool_declarations(&document.history) {
+            2
+        } else {
+            1
+        },
         title: document.title.clone(),
         cwd: document.cwd.clone(),
         source: document.source.clone(),
@@ -130,14 +142,16 @@ fn decode_aw(bytes: &[u8]) -> aw_agent_core::Result<Decoded> {
     let footer: AwLine = serde_json::from_str(raw[2])
         .map_err(|_| aw_agent_core::Error::Protocol("invalid aw session footer"))?;
 
-    let (title, cwd, source) = match header {
+    let (version, title, cwd, source) = match header {
         AwLine::Session {
             format,
             version,
             title,
             cwd,
             source,
-        } if format == "aw.portable-session" && version == 1 => (title, cwd, source),
+        } if format == "aw.portable-session" && matches!(version, 1 | 2) => {
+            (version, title, cwd, source)
+        }
         _ => {
             return Err(aw_agent_core::Error::Protocol(
                 "unsupported aw portable session",
@@ -162,6 +176,11 @@ fn decode_aw(bytes: &[u8]) -> aw_agent_core::Result<Decoded> {
     if claimed != actual {
         return Err(aw_agent_core::Error::Denied(
             "aw portable session checksum mismatch",
+        ));
+    }
+    if version < 2 && has_tool_declarations(&history) {
+        return Err(aw_agent_core::Error::Protocol(
+            "Tool declaration evidence requires portable AW version 2",
         ));
     }
     let document = PortableSession {
@@ -1013,6 +1032,83 @@ mod tests {
         assert_eq!(decoded.document.title, input.title);
         assert_eq!(decoded.document.history.turns[0].answer, "hi");
         assert!(decoded.warnings.is_empty());
+    }
+
+    #[test]
+    fn aw_tool_declarations_require_version_two_and_preserve_legacy_unknown() {
+        use aw_agent_core::{
+            AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, InvocationRecord,
+            PrincipalId, ToolDeclarationEvidence,
+        };
+        let actor = PrincipalId::new("alice").unwrap();
+        let mut input = document();
+        input.history.turns[0].actor = Some(actor.clone());
+        input.history.turns[0].invocations.push(InvocationRecord {
+            ordinal: 1,
+            identity: InvocationIdentity {
+                actor: actor.clone(),
+                account_id: "p".into(),
+                account_owner: AccountOwner::User(actor.clone()),
+                payer: BillingOwner::User(actor),
+                credential_custody: CredentialCustody::UserDevice("local".into()),
+                credential_version: None,
+                inference_executor: "local".into(),
+                model: "m".into(),
+                grant_revision: 1,
+            },
+            tool_declarations: None,
+            meta: None,
+            outcome: "ok".into(),
+            usage_verified: false,
+        });
+        let legacy = encode(Format::Aw, &input).unwrap();
+        let header: Value =
+            serde_json::from_slice(legacy.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(header["version"], 1);
+        assert!(!std::str::from_utf8(&legacy)
+            .unwrap()
+            .contains("tool_declarations"));
+        let restored = decode(Some(Format::Aw), &legacy).unwrap();
+        assert!(restored.document.history.turns[0].invocations[0]
+            .tool_declarations
+            .is_none());
+        assert_eq!(encode(Format::Aw, &restored.document).unwrap(), legacy);
+
+        let evidence = ToolDeclarationEvidence::from_specs(&[]).unwrap();
+        input.history.turns[0].invocations[0].tool_declarations = Some(evidence);
+        let bytes = encode(Format::Aw, &input).unwrap();
+        let header: Value =
+            serde_json::from_slice(bytes.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(header["version"], 2);
+        let restored = decode(Some(Format::Aw), &bytes).unwrap();
+        assert_eq!(
+            restored.document.history.turns[0].invocations[0].tool_declarations,
+            Some(evidence)
+        );
+        assert_eq!(encode(Format::Aw, &restored.document).unwrap(), bytes);
+
+        // A valid checksum cannot downgrade required evidence into a legacy header.
+        let mut records = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<AwLine>(line).unwrap())
+            .collect::<Vec<_>>();
+        let AwLine::Session { version, .. } = &mut records[0] else {
+            panic!("header")
+        };
+        *version = 1;
+        let mut downgraded = line(&records[0]).unwrap();
+        downgraded.extend(line(&records[1]).unwrap());
+        let sha256 = format!("{:x}", Sha256::digest(&downgraded));
+        downgraded.extend(line(&AwLine::Footer { sha256 }).unwrap());
+        assert!(decode(Some(Format::Aw), &downgraded).is_err());
+
+        input.history.turns[0].invocations[0]
+            .tool_declarations
+            .as_mut()
+            .unwrap()
+            .version = 2;
+        assert!(encode(Format::Aw, &input).is_err());
     }
 
     #[test]

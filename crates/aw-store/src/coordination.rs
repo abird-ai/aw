@@ -2484,6 +2484,7 @@ mod tests {
                 .append(
                     1,
                     JournalEntry::InvocationStarted {
+                        tool_declarations: None,
                         ordinal: 1,
                         identity: who,
                     },
@@ -2800,6 +2801,7 @@ mod tests {
                         .append(
                             1,
                             JournalEntry::InvocationStarted {
+                                tool_declarations: None,
                                 ordinal: 1,
                                 identity: who,
                             },
@@ -2830,6 +2832,7 @@ mod tests {
                         .append(
                             1,
                             JournalEntry::InvocationStarted {
+                                tool_declarations: None,
                                 ordinal: 1,
                                 identity: who,
                             },
@@ -2863,6 +2866,7 @@ mod tests {
                         .append(
                             1,
                             JournalEntry::InvocationStarted {
+                                tool_declarations: None,
                                 ordinal: 1,
                                 identity: who.clone(),
                             },
@@ -2874,6 +2878,7 @@ mod tests {
                     // required for the killed-after-commit/attachment crash
                     // witness. Omitting it would erase already-paid usage.
                     let received = aw_agent_core::InvocationRecord {
+                        tool_declarations: None,
                         ordinal: 1,
                         identity: who,
                         meta: Some(aw_agent_core::CompletionMeta {

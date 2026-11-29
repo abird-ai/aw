@@ -6,7 +6,100 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current same-account native Route checkpoint — 2026-11-30
+## Current per-invocation Tool declaration evidence checkpoint — 2026-11-30
+
+Signed entry HEAD: `d9ee39dd8ce0b320247452573a79fc2403fa9b2d`
+(`feat(harness): activate same-account native route selections`), exact parent
+`d3cc03a42a24c44316e7c0451acb62d376182cb5`, author time **01:27:38 +08:00**.
+Exactly seventeen prior Route paths and the SSH signature verified; expected-parent
+publication preserved unrelated index entries opaque. Prior Route's 33-test
+qualification is signed, not added to this turn's count.
+
+The **uncommitted Tool declaration evidence slice** captures a version/count/
+SHA-256 value from the actual ordered typed ToolSpec vector during original Agent
+projection preparation. Object keys are canonical; list/array order and
+host-descriptive effect remain significant. Original 32-declaration/128 KiB
+limits remain. Authority-segment rebuilds replace specifications and evidence
+together; exact values follow admission, invocation start and factual terminal
+records. Segmented admission identity v2 binds the evidence.
+
+Legacy None remains omitted and unknown; an explicit empty declaration has its
+own digest. Original Store and JSONL validate ordinal/identity/evidence association,
+retain interrupted_unknown recovery and preserve paid settlement semantics.
+BudgetJournal forwards complete entries; original actor-queue reply witnessing
+checks identity and declarations. No new registry, grants, ledger or cache exists.
+This is typed prepared-input evidence, not exact provider wire bytes or proof of
+dispatch/charge. Provider adapters normalize the specifications differently.
+
+Reader compatibility is explicit: **Store71 / conditional JSONL2, archive5,
+portable AW2 and replica6**. Store71 changes the read contract using the original
+migration protocol with empty schema SQL, no DDL or legacy payload rewrite.
+JSONL appends its upgrade marker under the original gate before first evidence;
+snapshots/forks with evidence use header2. Legacy bytes and prior conditional
+export versions remain when evidence is absent. Downgraded formats refuse even
+with valid checksum/signature. Replica preserves raw node payloads and hashes;
+archive imports retain original private/unverified semantics.
+
+**63 distinct focused tests pass:** core29; Store/recovery/JSONL19;
+portable/archive/replica/context compatibility9; original driver/participant/
+child6. They cover current-authority selection changes, retries, pre-dispatch
+failure, original paid receipt association, unknown recovery, pending JSONL
+tampering, compaction/restart, legacy bytes and integrity-valid downgrades.
+Strict core cuts, default and routing/pipelines Store, JSONL, portable/resources
+Clippy and all three strict host cuts pass. Default/minimal CLI and kernel alloc
+pass; minimal retains only its two known unused-function warnings.
+Normal dependency counts remain host+harness94, CLI+minimal249 and kernel+alloc1,
+with their original exclusions. Twenty-file formatting and scoped whitespace pass.
+Every owned durable job's full stdout/stderr was read and ACKed.
+
+Validation corrected two missing None fixture literals and a missing qualified
+Turn type during parallel integration. Peer review closed malformed pending
+JSONL evidence and changed/dropped Finished evidence on reload. Live Agent
+archive fixtures now expect v5; historical fixtures explicitly remove new evidence
+before checksumming, retaining independent v1–v4/context-prefix coverage.
+No runtime test failed; the intermediate failures were compilation issues.
+
+**Git checkpoint:** existing main, **16 ahead / 0 behind** locally recorded
+origin/main at `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch or push.
+Twenty Rust paths and seven existing docs remain uncommitted and unstaged,
+with an empty owned index and no new files. Product stays0.15.0; manifests,
+Cargo.lock and normal dependencies are unchanged. Full handoff §12 and AppendixA
+retain their historical bytes. Exact paths, commands and job IDs are in the latest
+[live-plan TODO](../plans/live-programmable-harness-2026-11-28/TODO.md).
+
+**Next bounded foundation boundary:** the host-minted Extension invocation scope
+and typed Tool facet contracts needed by a real native callback consumer.
+Read API_AND_PROTOCOLS §10 and the HP-1/2 facet requirements before selecting the
+smallest executable read/inspection path. Preserve the original ToolRegistry,
+ToolPolicy/Envelope, journal and callback owner; a declaration digest is no grant.
+
+The source audit found no executable ctx.tools consumer today. HookContext carries
+Turn/identity/continuation provenance but no Tool port. The existing
+aw-extensions::ProcessHook only sends ABI-2 prompt/tool.call/tool.result gates and
+accepts strict allow decisions. Client::call holds its IO mutex through the reply;
+synchronous nested host Tool requests cannot be added to that loop safely.
+The separately selected successor ABI3 contract needs disjoint correlation,
+host-minted connection/Extension/Agent/Turn/contribution/port/budget scope and
+explicit same-process re-entry refusal. Preserve ABI2. Compiled foundation
+contracts do not advertise dynamic callback support: HP-6 still owns its expanded
+dispatcher, real-process qualification, poison/drain and recovery.
+
+No concrete PrefixContentKey/request-cache or mutable Extension State consumer
+exists in the audited production source. Do not invent one to close a checklist.
+Broader Tool facets and dynamic registration remain open until their actual
+consumer and authority boundary are implemented and qualified.
+
+Cross-account/payer/executor Route changes, participant Route replacement,
+pipeline/controller Strategy, broader Context/new mid-Turn admission, State
+values/CAS/migration, independent auxiliary selection, admitted overlap,
+generalized continuation/state retirement and HP-1–3/V1–V7 remain open.
+Pinned Rust1.98.1 and broad workspace/platform/performance qualification remain
+unrun. No second commit/push, new worktree or physical Sandbox change; UX and
+its staging remain untouched. Dated sections below preserve prior checkpoints.
+
+## Prior same-account native Route checkpoint — 2026-11-30
+
+The following is the prior pre-commit snapshot; Route is signed as recorded above.
 
 `d3cc03a42a24c44316e7c0451acb62d376182cb5`
 (`feat(harness): activate checked native toolset selections`), exact parent

@@ -776,6 +776,7 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
         )
         .is_err());
     let first_record = InvocationRecord {
+        tool_declarations: None,
         ordinal: 1,
         identity: identity.clone(),
         meta: Some(CompletionMeta {
@@ -795,6 +796,7 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
         .reserve_delegation_model_attempt(&actor, &root.id, &first_child.id, 1, 2, &identity)
         .unwrap();
     let second_record = InvocationRecord {
+        tool_declarations: None,
         ordinal: 2,
         identity: identity.clone(),
         meta: Some(CompletionMeta {
@@ -3240,6 +3242,7 @@ async fn aw_p6_10i_final_turn_cannot_forge_original_provider_receipt() {
         .append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 1,
                 identity: identity.clone(),
             },
@@ -3247,6 +3250,7 @@ async fn aw_p6_10i_final_turn_cannot_forge_original_provider_receipt() {
         .await
         .unwrap();
     let actual = InvocationRecord {
+        tool_declarations: None,
         ordinal: 1,
         identity: identity.clone(),
         meta: Some(CompletionMeta {
@@ -3370,6 +3374,7 @@ async fn aw_p6_10i_completed_turn_cannot_hide_unknown_provider_or_unfinished_too
                 .append(
                     1,
                     JournalEntry::InvocationStarted {
+                        tool_declarations: None,
                         ordinal: 1,
                         identity: identity.clone(),
                     },
@@ -3377,6 +3382,7 @@ async fn aw_p6_10i_completed_turn_cannot_hide_unknown_provider_or_unfinished_too
                 .await
                 .unwrap();
             let receipt = InvocationRecord {
+                tool_declarations: None,
                 ordinal: 1,
                 identity: identity.clone(),
                 meta: None,
@@ -3570,6 +3576,7 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 2,
                     identity: identity.clone(),
                 }
@@ -3582,6 +3589,7 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
         .append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 1,
                 identity: identity.clone(),
             },
@@ -3593,6 +3601,7 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 2,
                     identity: identity.clone(),
                 }
@@ -3606,6 +3615,7 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
             1,
             JournalEntry::InvocationFinished {
                 record: InvocationRecord {
+                    tool_declarations: None,
                     ordinal: 1,
                     identity: identity.clone(),
                     meta: Some(CompletionMeta {
@@ -3624,6 +3634,7 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 3,
                     identity: identity.clone(),
                 }
@@ -3636,6 +3647,7 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
         .append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 2,
                 identity: identity.clone(),
             },
@@ -3647,6 +3659,7 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 3,
                     identity: identity.clone(),
                 }
@@ -3660,6 +3673,7 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
             1,
             JournalEntry::InvocationFinished {
                 record: InvocationRecord {
+                    tool_declarations: None,
                     ordinal: 2,
                     identity,
                     meta: Some(CompletionMeta {
@@ -3682,6 +3696,139 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
         .recovery_hints(&owner, Some(&session.id))
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn tool_declarations_remain_exact_through_admission_settlement_and_readback() {
+    let (store, session, branch, agent, calls) = setup();
+    let owner = agent.actor().clone();
+    let identity = agent.default_identity().unwrap();
+    let empty = aw_agent_core::ToolDeclarationEvidence::from_specs(&[]).unwrap();
+    let different = aw_agent_core::ToolDeclarationEvidence::from_specs(&[ToolSpec {
+        name: "probe".into(),
+        description: "registered declaration".into(),
+        parameters: serde_json::json!({"type":"object"}),
+        effect: ToolEffect::Read,
+    }])
+    .unwrap();
+    let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
+    journal
+        .begin(TurnStart {
+            turn_id: 1,
+            prompt: "exact declarations".into(),
+            identity: identity.clone(),
+        })
+        .await
+        .unwrap();
+    let segment = AuthoritySegment {
+        ordinal: 1,
+        boundary: AuthorityBoundaryKind::Input,
+        boundary_id: "input:declarations".into(),
+        fingerprint: [17; 32],
+        evidence: None,
+    };
+    journal
+        .append(
+            1,
+            JournalEntry::AuthoritySegmentStarted {
+                segment: segment.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    journal
+        .append(
+            1,
+            JournalEntry::ModelInvocationAdmitted {
+                admission: ModelInvocationAdmission {
+                    ordinal: 1,
+                    invocation_id: "mi_declarations".into(),
+                    authority_segment: 1,
+                    authority_fingerprint: segment.fingerprint,
+                    identity: identity.clone(),
+                    tool_declarations: Some(empty),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    for tool_declarations in [None, Some(different)] {
+        assert!(journal
+            .append(
+                1,
+                JournalEntry::InvocationStarted {
+                    ordinal: 1,
+                    identity: identity.clone(),
+                    tool_declarations
+                }
+            )
+            .await
+            .is_err());
+    }
+    journal
+        .append(
+            1,
+            JournalEntry::InvocationStarted {
+                ordinal: 1,
+                identity: identity.clone(),
+                tool_declarations: Some(empty),
+            },
+        )
+        .await
+        .unwrap();
+    let record = InvocationRecord {
+        ordinal: 1,
+        identity: identity.clone(),
+        tool_declarations: Some(empty),
+        meta: Some(CompletionMeta {
+            finish_reason: "stop".into(),
+            ..Default::default()
+        }),
+        outcome: "response_received".into(),
+        usage_verified: false,
+    };
+    for tool_declarations in [None, Some(different)] {
+        let mut changed = record.clone();
+        changed.tool_declarations = tool_declarations;
+        assert!(journal
+            .append(1, JournalEntry::InvocationFinished { record: changed })
+            .await
+            .is_err());
+    }
+    journal
+        .append(
+            1,
+            JournalEntry::InvocationFinished {
+                record: record.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let turn = Turn {
+        id: 1,
+        prompt: "exact declarations".into(),
+        answer: String::new(),
+        model: identity.model.clone(),
+        profile: identity.account_id.clone(),
+        outcome: Outcome::Completed,
+        meta: record.meta.clone(),
+        error: None,
+        actor: Some(identity.actor),
+        tool_records: vec![],
+        invocations: vec![record],
+        context_messages: vec![],
+        needs_reconciliation: false,
+    };
+    let mut changed = turn.clone();
+    changed.invocations[0].tool_declarations = None;
+    assert!(journal.finish(changed).await.is_err());
+    journal.finish(turn).await.unwrap();
+    let (view, _) = store.activate(&owner, &session.id, &branch.id).unwrap();
+    assert_eq!(
+        view.history.turns[0].invocations[0].tool_declarations,
+        Some(empty)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -3733,6 +3880,7 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 1,
                     identity: identity.clone(),
                 },
@@ -3743,6 +3891,7 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
     );
 
     let wrong_first = ModelInvocationAdmission {
+        tool_declarations: None,
         ordinal: 1,
         invocation_id: "mi_wrong_one".into(),
         authority_segment: 2,
@@ -3763,6 +3912,7 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
     );
 
     let admitted_first = ModelInvocationAdmission {
+        tool_declarations: None,
         ordinal: 1,
         invocation_id: "mi_one".into(),
         authority_segment: 1,
@@ -3794,6 +3944,7 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
         .append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 1,
                 identity: identity.clone(),
             },
@@ -3826,6 +3977,7 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
             1,
             JournalEntry::InvocationFinished {
                 record: InvocationRecord {
+                    tool_declarations: None,
                     ordinal: 1,
                     identity: identity.clone(),
                     meta: Some(CompletionMeta {
@@ -3868,6 +4020,7 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
         .unwrap();
 
     let reused_prior_identity = ModelInvocationAdmission {
+        tool_declarations: None,
         ordinal: 2,
         invocation_id: "mi_one".into(),
         authority_segment: second.ordinal,
@@ -3888,6 +4041,7 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
     );
 
     let wrong_second = ModelInvocationAdmission {
+        tool_declarations: None,
         ordinal: 2,
         invocation_id: "mi_wrong_two".into(),
         authority_segment: second.ordinal,
@@ -3908,6 +4062,7 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
     );
 
     let admitted_second = ModelInvocationAdmission {
+        tool_declarations: None,
         ordinal: 2,
         invocation_id: "mi_two".into(),
         authority_segment: second.ordinal,
@@ -3927,6 +4082,7 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
         .append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 2,
                 identity,
             },
@@ -3974,6 +4130,7 @@ async fn aw_p6_10h_provider_receipt_checks_are_index_bounded_at_32_ordinals() {
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal,
                     identity: identity.clone(),
                 },
@@ -3985,6 +4142,7 @@ async fn aw_p6_10h_provider_receipt_checks_are_index_bounded_at_32_ordinals() {
                 1,
                 JournalEntry::InvocationFinished {
                     record: InvocationRecord {
+                        tool_declarations: None,
                         ordinal,
                         identity: identity.clone(),
                         meta: None,
@@ -4001,6 +4159,7 @@ async fn aw_p6_10h_provider_receipt_checks_are_index_bounded_at_32_ordinals() {
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 33,
                     identity,
                 }
@@ -4055,6 +4214,7 @@ async fn aw_p6_10h_original_provider_terminal_metadata_must_match_outcome() {
         .append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 1,
                 identity: identity.clone(),
             },
@@ -4085,6 +4245,7 @@ async fn aw_p6_10h_original_provider_terminal_metadata_must_match_outcome() {
                     1,
                     JournalEntry::InvocationFinished {
                         record: InvocationRecord {
+                            tool_declarations: None,
                             ordinal: 1,
                             identity: identity.clone(),
                             meta,
@@ -4103,6 +4264,7 @@ async fn aw_p6_10h_original_provider_terminal_metadata_must_match_outcome() {
             1,
             JournalEntry::InvocationFinished {
                 record: InvocationRecord {
+                    tool_declarations: None,
                     ordinal: 1,
                     identity: identity.clone(),
                     meta: None,
@@ -4117,6 +4279,7 @@ async fn aw_p6_10h_original_provider_terminal_metadata_must_match_outcome() {
         .append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 2,
                 identity: identity.clone(),
             },
@@ -4128,6 +4291,7 @@ async fn aw_p6_10h_original_provider_terminal_metadata_must_match_outcome() {
             1,
             JournalEntry::InvocationFinished {
                 record: InvocationRecord {
+                    tool_declarations: None,
                     ordinal: 2,
                     identity,
                     meta: Some(CompletionMeta {
@@ -4361,6 +4525,7 @@ async fn aw_p6_10g_terminal_unknown_provider_receipt_survives_real_owner_restart
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 1,
                     identity: identity.clone(),
                 },
@@ -4372,6 +4537,7 @@ async fn aw_p6_10g_terminal_unknown_provider_receipt_survives_real_owner_restart
                 1,
                 JournalEntry::InvocationFinished {
                     record: InvocationRecord {
+                        tool_declarations: None,
                         ordinal: 1,
                         identity,
                         meta: None,
@@ -4438,6 +4604,7 @@ async fn aw_p6_10g_unknown_invocation_terminal_receipt_stays_unknown_after_run_f
         .append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 1,
                 identity: identity.clone(),
             },
@@ -4445,6 +4612,7 @@ async fn aw_p6_10g_unknown_invocation_terminal_receipt_stays_unknown_after_run_f
         .await
         .unwrap();
     let terminal = InvocationRecord {
+        tool_declarations: None,
         ordinal: 1,
         identity: identity.clone(),
         meta: None,
@@ -4465,6 +4633,7 @@ async fn aw_p6_10g_unknown_invocation_terminal_receipt_stays_unknown_after_run_f
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 2,
                     identity: identity.clone(),
                 }
@@ -4534,6 +4703,9 @@ async fn restart_recovers_unknown_model_receipt_without_replay() {
         h.append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: Some(
+                    aw_agent_core::ToolDeclarationEvidence::from_specs(&[]).unwrap(),
+                ),
                 ordinal: 1,
                 identity: a.default_identity().unwrap(),
             },
@@ -4546,6 +4718,14 @@ async fn restart_recovers_unknown_model_receipt_without_replay() {
     let (v, _) = store.activate(&actor, &sid, &bid).unwrap();
     assert_eq!(v.history.turns.len(), 1);
     assert_eq!(v.history.turns[0].outcome, Outcome::Failed);
+    assert_eq!(
+        v.history.turns[0].invocations[0].tool_declarations,
+        Some(aw_agent_core::ToolDeclarationEvidence::from_specs(&[]).unwrap())
+    );
+    assert_eq!(
+        v.history.turns[0].invocations[0].outcome,
+        "interrupted_unknown"
+    );
     assert_eq!(
         store
             .usage(&actor, &sid)
@@ -5317,6 +5497,7 @@ async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
         h.append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 1,
                 identity: a.default_identity().unwrap(),
             },
@@ -5424,6 +5605,7 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
         .append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 1,
                 identity: identity.clone(),
             },
@@ -5431,6 +5613,7 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
         .await
         .unwrap();
     let safe = InvocationRecord {
+        tool_declarations: None,
         ordinal: 1,
         identity: identity.clone(),
         meta: None,
@@ -5450,6 +5633,7 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
         .append(
             1,
             JournalEntry::InvocationStarted {
+                tool_declarations: None,
                 ordinal: 2,
                 identity: identity.clone(),
             },
@@ -5491,6 +5675,7 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 3,
                     identity: identity.clone(),
                 },
@@ -5501,6 +5686,7 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
     );
 
     let factual_response = InvocationRecord {
+        tool_declarations: None,
         ordinal: 2,
         identity: identity.clone(),
         meta: Some(CompletionMeta {
@@ -5754,6 +5940,7 @@ async fn aw_p6_10f_stale_writer_cannot_append_new_original_tool_or_provider_inte
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 1,
                     identity: identity.clone(),
                 }
@@ -8081,6 +8268,7 @@ async fn aw_p6_9d2b_seed_actual_prior_model_turn(
                 .append(
                     1,
                     JournalEntry::InvocationStarted {
+                        tool_declarations: None,
                         ordinal: 1,
                         identity: identity.clone(),
                     },
@@ -8088,6 +8276,7 @@ async fn aw_p6_9d2b_seed_actual_prior_model_turn(
                 .await
                 .unwrap();
             let factual = InvocationRecord {
+                tool_declarations: None,
                 ordinal: 1,
                 identity: identity.clone(),
                 meta: Some(CompletionMeta {

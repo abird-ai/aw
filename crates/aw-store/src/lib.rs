@@ -388,7 +388,7 @@ const PROMPT_CONTEXT_PROJECTION_SCHEMA: &str =
     include_str!("../migrations/069_prompt_context_projections.sql");
 const PROMPT_CONTEXT_PREFIX_SCHEMA: &str =
     include_str!("../migrations/070_prompt_context_prefixes.sql");
-const LATEST_SCHEMA_VERSION: i64 = 70;
+const LATEST_SCHEMA_VERSION: i64 = 71;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -3134,6 +3134,11 @@ fn initialize(c: &mut Connection) -> Result<()> {
         )?;
     }
     let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
+    if current == 70 {
+        // Reader contract only: older binaries must not discard typed invocation evidence.
+        migrate_source_schema(c, 71, "tool-declaration-evidence", "")?;
+    }
+    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     if current >= 38 {
         job_exposure::normalize_agent_exposures(c)?;
     }
@@ -5348,6 +5353,50 @@ mod session_view_regressions {
         let actor = PrincipalId::new("view-owner").unwrap();
         let (session, branch) = store.create(&actor, "same title", binding()).unwrap();
         (store, actor, session, branch)
+    }
+
+    #[test]
+    fn tool_declaration_reader_upgrade_preserves_original_node_bytes() {
+        let (store, actor, session, branch) = read_fixture();
+        let mut c = store.connection().unwrap();
+        insert_node(
+            &c,
+            &session.id,
+            "n_legacy_declaration",
+            Some(&branch.head),
+            "prompt",
+            &actor,
+            serde_json::json!({"prompt":"legacy declaration unknown"}),
+        )
+        .unwrap();
+        let before: (String, String) = c
+            .query_row(
+                "SELECT payload, kind FROM nodes WHERE id='n_legacy_declaration'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        c.execute_batch(
+            "PRAGMA user_version=70;
+            UPDATE store_meta SET value='70' WHERE key='schema_epoch';
+            UPDATE schema_meta SET schema_epoch=70,activation_epoch=70 WHERE singleton=1;
+            UPDATE migration_lease SET current_epoch=70 WHERE singleton=1;",
+        )
+        .unwrap();
+        initialize(&mut c).unwrap();
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            71
+        );
+        let after: (String, String) = c
+            .query_row(
+                "SELECT payload, kind FROM nodes WHERE id='n_legacy_declaration'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(after, before);
     }
 
     #[test]

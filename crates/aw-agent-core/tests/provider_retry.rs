@@ -4,7 +4,7 @@
 use aw_agent_core::{
     journal::{JournalEntry, JournalFuture, TurnJournal, TurnStart},
     Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Error, Message, Outcome,
-    Provider, Usage,
+    Provider, ToolDeclarationEvidence, Usage,
 };
 use std::{
     future::pending,
@@ -57,8 +57,22 @@ impl TurnJournal for Journal {
     fn append<'a>(&'a self, _: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             let value = match entry {
-                JournalEntry::InvocationStarted { ordinal, .. } => format!("start:{ordinal}"),
+                JournalEntry::InvocationStarted {
+                    ordinal,
+                    tool_declarations,
+                    ..
+                } => {
+                    assert_eq!(
+                        tool_declarations,
+                        Some(ToolDeclarationEvidence::from_specs(&[]).unwrap())
+                    );
+                    format!("start:{ordinal}")
+                }
                 JournalEntry::InvocationFinished { record } => {
+                    assert_eq!(
+                        record.tool_declarations,
+                        Some(ToolDeclarationEvidence::from_specs(&[]).unwrap())
+                    );
                     format!("finish:{}:{}", record.ordinal, record.outcome)
                 }
                 JournalEntry::Assistant { .. } => "assistant".into(),
@@ -119,6 +133,38 @@ async fn user_opted_pre_dispatch_attempts_are_individually_journaled_and_bound()
     assert_eq!(turn.answer, "complete");
     assert_eq!(count.load(Ordering::SeqCst), 3);
     assert_eq!(turn.invocations.len(), 3);
+    let empty = ToolDeclarationEvidence::from_specs(&[]).unwrap();
+    assert!(turn
+        .invocations
+        .iter()
+        .all(|record| record.tool_declarations == Some(empty)));
+    let mut legacy = turn.invocations[0].clone();
+    legacy.tool_declarations = None;
+    let legacy_bytes = serde_json::to_string(&legacy).unwrap();
+    assert!(!legacy_bytes.contains("tool_declarations"));
+    let restored: aw_agent_core::InvocationRecord = serde_json::from_str(&legacy_bytes).unwrap();
+    assert!(restored.tool_declarations.is_none());
+    assert_eq!(serde_json::to_string(&restored).unwrap(), legacy_bytes);
+    let start = JournalEntry::InvocationStarted {
+        ordinal: legacy.ordinal,
+        identity: legacy.identity.clone(),
+        tool_declarations: None,
+    };
+    let expected = format!(
+        "{{\"type\":\"invocation_started\",\"ordinal\":{},\"identity\":{}}}",
+        legacy.ordinal,
+        serde_json::to_string(&legacy.identity).unwrap(),
+    );
+    assert_eq!(serde_json::to_string(&start).unwrap(), expected);
+    let restored: JournalEntry = serde_json::from_str(&expected).unwrap();
+    assert_eq!(serde_json::to_string(&restored).unwrap(), expected);
+    let mut bad_history = host.history_state();
+    bad_history.turns[0].invocations[0]
+        .tool_declarations
+        .as_mut()
+        .unwrap()
+        .version = 2;
+    assert!(host.load_history(bad_history, None).is_err());
     assert_eq!(
         turn.invocations
             .iter()

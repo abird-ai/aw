@@ -2208,6 +2208,7 @@ mod tests {
             .append(
                 1,
                 JournalEntry::InvocationStarted {
+                    tool_declarations: None,
                     ordinal: 1,
                     identity: identity.clone(),
                 },
@@ -2215,6 +2216,7 @@ mod tests {
             .await
             .unwrap();
         let receipt = InvocationRecord {
+            tool_declarations: None,
             ordinal: 1,
             identity: identity.clone(),
             meta: None,

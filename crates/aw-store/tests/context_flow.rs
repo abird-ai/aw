@@ -872,6 +872,25 @@ fn archive_records(bytes: &[u8]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+// Construct historical archive fixtures before Tool declaration evidence existed.
+fn remove_tool_declaration_evidence(records: &mut [serde_json::Value]) {
+    for record in records {
+        if record["type"] == "node" && record["node"]["kind"] == "turn" {
+            if let Some(invocations) = record["node"]["payload"]
+                .get_mut("invocations")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for invocation in invocations {
+                    invocation
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("tool_declarations");
+                }
+            }
+        }
+    }
+}
+
 fn encode_archive(records: &[serde_json::Value]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
 
@@ -1578,7 +1597,20 @@ async fn context_subset_disposal_is_atomic_and_preserves_selected_evidence() {
 
         let bytes = store.export_jsonl(&actor, &target.id).unwrap();
         let records = archive_records(&bytes);
-        assert_eq!(records[0]["version"], if with_prefixes { 4 } else { 3 });
+        assert_eq!(records[0]["version"], 5);
+        let tool_evidence =
+            serde_json::to_value(aw_agent_core::ToolDeclarationEvidence::from_specs(&[]).unwrap())
+                .unwrap();
+        assert!(records.iter().any(|record| {
+            record["type"] == "node"
+                && record["node"]["payload"]["invocations"]
+                    .as_array()
+                    .is_some_and(|invocations| {
+                        invocations
+                            .iter()
+                            .any(|invocation| invocation["tool_declarations"] == tool_evidence)
+                    })
+        }));
         let projection_record = archived_projection_record(&records, "select subset").unwrap();
         if with_prefixes {
             assert_eq!(
@@ -1653,10 +1685,7 @@ async fn context_subset_disposal_is_atomic_and_preserves_selected_evidence() {
             .import_jsonl(&actor, &bytes, binding("/fixture"))
             .unwrap();
         let imported_records = archive_records(&store.export_jsonl(&actor, &imported.id).unwrap());
-        assert_eq!(
-            imported_records[0]["version"],
-            if with_prefixes { 4 } else { 3 }
-        );
+        assert_eq!(imported_records[0]["version"], 5);
         let imported_projection =
             archived_projection_record(&imported_records, "select subset").unwrap();
         assert_eq!(
@@ -1682,6 +1711,26 @@ async fn context_subset_disposal_is_atomic_and_preserves_selected_evidence() {
             Some(Vec::new())
         );
         assert_eq!(store.usage(&actor, &imported.id).unwrap().model_calls, 0);
+
+        let mut historical = records.clone();
+        remove_tool_declaration_evidence(&mut historical);
+        let historical_version = if with_prefixes { 4 } else { 3 };
+        historical[0]["version"] = serde_json::json!(historical_version);
+        let (legacy, legacy_branch) = store
+            .import_jsonl(&actor, &encode_archive(&historical), binding("/fixture"))
+            .unwrap();
+        assert_eq!(
+            archive_records(&store.export_jsonl(&actor, &legacy.id).unwrap())[0]["version"],
+            historical_version
+        );
+        assert!(store
+            .read_branch_view(&actor, &legacy.id, &legacy_branch.id)
+            .unwrap()
+            .history
+            .turns
+            .iter()
+            .flat_map(|turn| &turn.invocations)
+            .all(|invocation| invocation.tool_declarations.is_none()));
         if with_prefixes {
             // Correct checksums cannot legitimize malformed or downgraded prefix evidence.
             let count = store.list(&actor).unwrap().len();
@@ -1707,7 +1756,7 @@ async fn context_subset_disposal_is_atomic_and_preserves_selected_evidence() {
                     .is_err());
                 assert_eq!(store.list(&actor).unwrap().len(), count);
             }
-            let mut downgraded = records.clone();
+            let mut downgraded = historical.clone();
             downgraded[0]["version"] = serde_json::json!(3);
             assert!(store
                 .import_jsonl(&actor, &encode_archive(&downgraded), binding("/fixture"))
@@ -1856,7 +1905,7 @@ async fn pending_context_order_survives_reopen_and_archive_with_repeats_and_empt
             .iter()
             .any(|artifact| message.content.contains(&artifact.id))));
         let records = archive_records(&store.export_jsonl(&actor, &target.id).unwrap());
-        assert_eq!(records[0]["version"], 3);
+        assert_eq!(records[0]["version"], 5);
         assert_eq!(
             archived_projection(&records, "with attachments"),
             Some(expected.clone())
@@ -1983,6 +2032,7 @@ async fn pending_context_order_survives_reopen_and_archive_with_repeats_and_empt
     // Legacy archives retain unknown order; an importer never backfills proof.
     for (data, version) in [(&bytes, 2), (&empty_archive, 1)] {
         let mut legacy = archive_records(data);
+        remove_tool_declaration_evidence(&mut legacy);
         legacy.retain(|record| record["type"] != "prompt_projection");
         legacy[0]["version"] = serde_json::json!(version);
         let (session, _) = store

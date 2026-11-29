@@ -345,6 +345,7 @@ struct RevisionEvidence<'a> {
 struct ProviderProjection {
     messages: Vec<Message>,
     specs: Vec<ToolSpec>,
+    tool_declarations: ToolDeclarationEvidence,
     // Retained locally after admission; later segments never select pending rows.
     initial_context: Vec<ContextBlock>,
     context_capture: Option<PendingContextCapture>,
@@ -1733,12 +1734,7 @@ impl Agent {
                     .allows_bound(&identity.actor, &self.tool_policy, &spec.name, step_gate)
             })
             .collect::<Vec<_>>();
-        let schema_bytes = serde_json::to_vec(&specs)
-            .map_err(|_| Error::Protocol("invalid tool schema"))?
-            .len();
-        if schema_bytes > 128 * 1024 {
-            return Err(Error::Limit("total tool definitions exceed 128 KiB"));
-        }
+        let tool_declarations = ToolDeclarationEvidence::from_specs(&specs)?;
         if !specs.is_empty() && !selected.provider().supports_tools() {
             return Err(Error::Protocol(
                 "selected provider does not support configured tool protocol",
@@ -1753,6 +1749,7 @@ impl Agent {
         Ok(ProviderProjection {
             messages,
             specs,
+            tool_declarations,
             initial_context: prepared_context.blocks,
             context_capture: prepared_context.capture,
             context_projection,
@@ -1802,6 +1799,7 @@ impl Agent {
         let ProviderProjection {
             mut messages,
             mut specs,
+            mut tool_declarations,
             initial_context,
             context_capture,
             context_projection,
@@ -1997,6 +1995,7 @@ impl Agent {
                                         .await?;
                                     messages = rebuilt.messages;
                                     specs = rebuilt.specs;
+                                    tool_declarations = rebuilt.tool_declarations;
                                 }
                                 Some(_) => evidence.validate_identity(&identity)?,
                                 None if evidence.actor != identity.actor => {
@@ -2057,19 +2056,23 @@ impl Agent {
                                 Error::Protocol("cannot encode provider admission identity")
                             })?;
                             let mut hash = Sha256::new();
-                            hash.update(b"aw-model-invocation-admission-v1\0");
+                            hash.update(b"aw-model-invocation-admission-v2\0");
                             hash.update(id.to_be_bytes());
                             hash.update(invocation_context.ordinal.to_be_bytes());
                             hash.update(segment.ordinal.to_be_bytes());
                             hash.update(segment.fingerprint);
                             hash.update((identity_bytes.len() as u64).to_be_bytes());
                             hash.update(identity_bytes);
+                            hash.update(tool_declarations.version.to_be_bytes());
+                            hash.update(tool_declarations.count.to_be_bytes());
+                            hash.update(tool_declarations.sha256);
                             let admission = crate::ModelInvocationAdmission {
                                 ordinal: invocation_context.ordinal,
                                 invocation_id: format!("mi_{:x}", hash.finalize()),
                                 authority_segment: segment.ordinal,
                                 authority_fingerprint: segment.fingerprint,
                                 identity: identity.clone(),
+                                tool_declarations: Some(tool_declarations),
                             };
                             admission.validate()?;
                             j.append(
@@ -2083,6 +2086,7 @@ impl Agent {
                             JournalEntry::InvocationStarted {
                                 ordinal: invocation_context.ordinal,
                                 identity: identity.clone(),
+                                tool_declarations: Some(tool_declarations),
                             },
                         )
                         .await?;
@@ -2153,6 +2157,7 @@ impl Agent {
                     let record = InvocationRecord {
                         ordinal: invocation_context.ordinal,
                         identity: identity.clone(),
+                        tool_declarations: Some(tool_declarations),
                         meta: generated.as_ref().ok().map(|r| r.meta.clone()),
                         outcome: if sink_fault.is_some() {
                             "stream_rejected"

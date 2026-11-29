@@ -207,6 +207,8 @@ pub struct ModelInvocationAdmission {
     pub authority_segment: u32,
     pub authority_fingerprint: [u8; 32],
     pub identity: InvocationIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_declarations: Option<crate::ToolDeclarationEvidence>,
 }
 
 impl ModelInvocationAdmission {
@@ -227,6 +229,9 @@ impl ModelInvocationAdmission {
             return Err(crate::Error::Denied(
                 "invalid ModelInvocationAdmission evidence",
             ));
+        }
+        if let Some(evidence) = &self.tool_declarations {
+            evidence.validate()?;
         }
         Ok(())
     }
@@ -251,6 +256,8 @@ pub enum JournalEntry {
     InvocationStarted {
         ordinal: u32,
         identity: InvocationIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_declarations: Option<crate::ToolDeclarationEvidence>,
     },
     InvocationFinished {
         record: InvocationRecord,

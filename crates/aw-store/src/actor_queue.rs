@@ -1027,7 +1027,13 @@ impl SessionStore {
             db(conn
                 .prepare("SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq LIMIT 513"))?;
         let entries = db(query.query_map([run_id], |row| row.get::<_, String>(0)))?;
-        let mut invocation_started = BTreeMap::<u32, InvocationIdentity>::new();
+        let mut invocation_started = BTreeMap::<
+            u32,
+            (
+                InvocationIdentity,
+                Option<aw_agent_core::ToolDeclarationEvidence>,
+            ),
+        >::new();
         let mut model_reply_received = false;
         let mut proposals = BTreeMap::<String, ToolCall>::new();
         let mut revisions = BTreeMap::<String, ToolCall>::new();
@@ -1043,15 +1049,22 @@ impl SessionStore {
             }
             let entry: JournalEntry = crate::decode(&db(encoded)?)?;
             match entry {
-                JournalEntry::InvocationStarted { ordinal, identity }
-                    if identity.actor == *owner =>
-                {
-                    invocation_started.insert(ordinal, identity);
+                JournalEntry::InvocationStarted {
+                    ordinal,
+                    identity,
+                    tool_declarations,
+                } if identity.actor == *owner => {
+                    invocation_started.insert(ordinal, (identity, tool_declarations));
                 }
                 JournalEntry::InvocationFinished { record } => {
                     model_reply_received = record.outcome == "response_received"
                         && record.meta.is_some()
-                        && invocation_started.get(&record.ordinal) == Some(&record.identity);
+                        && invocation_started.get(&record.ordinal).is_some_and(
+                            |(identity, declarations)| {
+                                identity == &record.identity
+                                    && declarations == &record.tool_declarations
+                            },
+                        );
                 }
                 JournalEntry::Assistant { message } => {
                     if message.role == Role::Assistant && model_reply_received {

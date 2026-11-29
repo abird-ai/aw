@@ -1489,6 +1489,43 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
         .build()
         .unwrap()
     }
+    fn refresh_node_digest(entry: &mut aw_store::WorkspaceReplicaNode) {
+        let node = &entry.node;
+        let canonical = serde_json::json!({
+            "version": 1,
+            "id": node.id,
+            "parent_id": node.parent_id,
+            "kind": node.kind,
+            "actor": node.actor,
+            "payload": node.payload,
+            "created_at": node.created_at,
+        });
+        entry.sha256 = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_string(&canonical).unwrap().as_bytes())
+        );
+    }
+    fn historical(
+        snapshot: &aw_store::WorkspaceReplicaSnapshot,
+    ) -> aw_store::WorkspaceReplicaSnapshot {
+        let mut legacy = snapshot.clone();
+        for session in &mut legacy.sessions {
+            for entry in &mut session.nodes {
+                if let Some(records) = entry
+                    .node
+                    .payload
+                    .get_mut("invocations")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for record in records {
+                        record.as_object_mut().unwrap().remove("tool_declarations");
+                    }
+                }
+                refresh_node_digest(entry);
+            }
+        }
+        legacy
+    }
     fn sign(snapshot: &mut aw_store::WorkspaceReplicaSnapshot) -> String {
         snapshot.snapshot_sha256.clear();
         let value = serde_json::to_value(&*snapshot).unwrap();
@@ -1683,9 +1720,55 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
     assert_eq!(snapshot.writer.writer_epoch, 2);
     assert_eq!(snapshot.writer.writer_node_id, target_node);
     assert_eq!(snapshot.sessions.len(), 2);
-    assert_eq!(snapshot.version, 5);
+    assert_eq!(snapshot.version, 6);
     assert!(aw_store::workspace_replica_snapshot_transcript(&snapshot)
-        .starts_with(b"aw-workspace-replica-v5\0"));
+        .starts_with(b"aw-workspace-replica-v6\0"));
+    let tool_evidence =
+        serde_json::to_value(aw_agent_core::ToolDeclarationEvidence::from_specs(&[]).unwrap())
+            .unwrap();
+    assert!(snapshot
+        .sessions
+        .iter()
+        .flat_map(|session| &session.nodes)
+        .any(|entry| {
+            entry.node.payload["invocations"]
+                .as_array()
+                .is_some_and(|records| {
+                    records
+                        .iter()
+                        .any(|record| record["tool_declarations"] == tool_evidence)
+                })
+        }));
+    let mut downgraded = snapshot.clone();
+    downgraded.version = 5;
+    let signature = sign(&mut downgraded);
+    assert!(matches!(
+        target.import_workspace_replica_snapshot(&actor, &source_node, &downgraded, &signature),
+        Err(aw_agent_core::Error::Protocol(
+            "invalid Workspace replica snapshot envelope"
+        ))
+    ));
+    let mut malformed = snapshot.clone();
+    let entry = malformed
+        .sessions
+        .iter_mut()
+        .flat_map(|session| &mut session.nodes)
+        .find(|entry| {
+            entry.node.payload["invocations"]
+                .as_array()
+                .is_some_and(|records| {
+                    records
+                        .iter()
+                        .any(|record| record.get("tool_declarations").is_some())
+                })
+        })
+        .unwrap();
+    entry.node.payload["invocations"][0]["tool_declarations"]["version"] = 2.into();
+    refresh_node_digest(entry);
+    let signature = sign(&mut malformed);
+    assert!(target
+        .import_workspace_replica_snapshot(&actor, &source_node, &malformed, &signature)
+        .is_err());
     let projection_index = snapshot
         .prompt_projections
         .iter()
@@ -1740,6 +1823,49 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
     assert_eq!(
         serde_json::to_value(&roundtrip.prompt_projections).unwrap(),
         serde_json::to_value(&snapshot.prompt_projections).unwrap()
+    );
+
+    for source_session in &snapshot.sessions {
+        let restored = roundtrip
+            .sessions
+            .iter()
+            .find(|session| session.session_id == source_session.session_id)
+            .unwrap();
+        for original in &source_session.nodes {
+            let copied = restored
+                .nodes
+                .iter()
+                .find(|entry| entry.node.id == original.node.id)
+                .unwrap();
+            assert_eq!(copied.node.payload, original.node.payload);
+            assert_eq!(copied.sha256, original.sha256);
+        }
+    }
+
+    // Historical prefix snapshots retain version 5 and their original payload shape.
+    let mut prefix = historical(&snapshot);
+    prefix.version = 5;
+    let prefix_signature = sign(&mut prefix);
+    assert!(aw_store::workspace_replica_snapshot_transcript(&prefix)
+        .starts_with(b"aw-workspace-replica-v5\0"));
+    let prefix_json = serde_json::to_string(&prefix).unwrap();
+    let decoded: aw_store::WorkspaceReplicaSnapshot = serde_json::from_str(&prefix_json).unwrap();
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), prefix_json);
+    let prefix_target = SessionStore::in_memory().unwrap();
+    assert_eq!(bind_fixture_node(&prefix_target, 82), target_node);
+    assert_eq!(
+        trust_fixture_peer(&prefix_target, 81, "workspace-source"),
+        source_node
+    );
+    prefix_target
+        .import_workspace_replica_snapshot(&actor, &source_node, &prefix, &prefix_signature)
+        .unwrap();
+    assert_eq!(
+        prefix_target
+            .export_workspace_replica_snapshot(&actor, &workspace.id, &source_node)
+            .unwrap()
+            .version,
+        5
     );
 
     let mut reordered = snapshot.clone();
@@ -1802,7 +1928,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
     ));
 
     // Full-text v4 bytes and signatures stay compatible; prefix evidence is immutable.
-    let mut full = snapshot.clone();
+    let mut full = historical(&snapshot);
     full.version = 4;
     for row in &mut full.prompt_projections {
         row.prefix_bytes = None;
@@ -1854,7 +1980,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
         ))
     ));
 
-    let mut legacy = snapshot.clone();
+    let mut legacy = historical(&snapshot);
     legacy.version = 3;
     legacy.prompt_projections.clear();
     let legacy_signature = sign(&mut legacy);

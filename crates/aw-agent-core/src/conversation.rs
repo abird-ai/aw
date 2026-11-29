@@ -60,6 +60,9 @@ impl Message {
 pub struct InvocationRecord {
     pub ordinal: u32,
     pub identity: crate::InvocationIdentity,
+    /// Absent means legacy unknown; an explicit empty declaration has its own digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_declarations: Option<crate::ToolDeclarationEvidence>,
     pub meta: Option<CompletionMeta>,
     pub outcome: String,
     /// Unreported tokens/cost are unknown, never assumed zero.
@@ -244,6 +247,11 @@ impl Conversation {
                 || t.model.chars().any(char::is_control)
             {
                 return Err(Error::Protocol("invalid restored account/model label"));
+            }
+            for invocation in &t.invocations {
+                if let Some(evidence) = &invocation.tool_declarations {
+                    evidence.validate()?;
+                }
             }
             for r in &t.tool_records {
                 r.call.validate_envelope()?;
