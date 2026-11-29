@@ -629,7 +629,20 @@ impl SessionHandle {
         routing: Option<&str>,
     ) -> Result<crate::harness_binding::HarnessConstraint> {
         if let Some(run) = branch.active_run.as_deref() {
-            authorize_append_or_shared_run(connection, &identity.actor, run, &self.session)?;
+            match authorize_append_or_shared_run(connection, &identity.actor, run, &self.session) {
+                Ok(()) => {}
+                Err(Error::Denied(_)) => {
+                    // A current Controller may inspect the admitted selection;
+                    // the original segment gate still authorizes its execution.
+                    crate::session_participation::execution_access_in(
+                        connection,
+                        &identity.actor,
+                        crate::agent_owner::AgentKey::new(&self.session, &branch.id),
+                        crate::SessionParticipationAction::Control,
+                    )?;
+                }
+                Err(error) => return Err(error),
+            }
             let owned: bool = db(connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running')",
                 params![run, self.session, branch.id],
@@ -927,6 +940,7 @@ impl SessionHandle {
             &start.identity,
             crate::SessionParticipationAction::Submit,
             source.as_ref(),
+            context::ModelContextScope::Pending,
         )?;
         if b.revision != cursor.revision
             || b.head != cursor.head
@@ -1324,6 +1338,7 @@ impl SessionHandle {
                         identity,
                         action,
                         source.as_ref(),
+                        context::ModelContextScope::Admitted,
                     )?;
                 }
                 if matches!(&entry, JournalEntry::AuthoritySegmentStarted { .. }) {
@@ -1667,6 +1682,7 @@ impl SessionHandle {
                         &admission.identity,
                         action,
                         source.as_ref(),
+                        context::ModelContextScope::Admitted,
                     )?;
                 } else {
                     if admission.identity.actor != actor {
@@ -1681,6 +1697,7 @@ impl SessionHandle {
                         &admission.identity,
                         crate::SessionParticipationAction::Submit,
                         source.as_ref(),
+                        context::ModelContextScope::Admitted,
                     )?;
                 }
                 if prior.iter().any(|entry| {
@@ -1770,6 +1787,7 @@ impl SessionHandle {
                             identity,
                             action,
                             source.as_ref(),
+                            context::ModelContextScope::Admitted,
                         )?;
                     } else {
                         if identity.actor != actor {
@@ -1784,6 +1802,7 @@ impl SessionHandle {
                             identity,
                             crate::SessionParticipationAction::Submit,
                             source.as_ref(),
+                            context::ModelContextScope::Admitted,
                         )?;
                     }
                 } else {
@@ -1799,6 +1818,7 @@ impl SessionHandle {
                         identity,
                         crate::SessionParticipationAction::Submit,
                         source.as_ref(),
+                        context::ModelContextScope::Admitted,
                     )?;
                 }
                 // AW-P6-10H: original paid provider invocations are SERIAL
@@ -2214,6 +2234,7 @@ impl TurnJournal for SessionHandle {
                     &identity,
                     crate::SessionParticipationAction::Submit,
                     source.as_ref(),
+                    context::ModelContextScope::Pending,
                 )
             })
             .await
@@ -2258,6 +2279,11 @@ impl TurnJournal for SessionHandle {
                     &identity,
                     action,
                     source.as_ref(),
+                    if b.active_run.is_some() {
+                        context::ModelContextScope::Admitted
+                    } else {
+                        context::ModelContextScope::Pending
+                    },
                 )?;
                 db(tx.commit())
             })
@@ -2308,6 +2334,7 @@ impl TurnJournal for SessionHandle {
                     &identity,
                     crate::SessionParticipationAction::Submit,
                     source.as_ref(),
+                    context::ModelContextScope::Pending,
                 )?;
                 context::apply::pending_context(&c, &actor, &this.session, &b)
             })
@@ -2366,6 +2393,7 @@ impl TurnJournal for SessionHandle {
                     &identity,
                     action,
                     source.as_ref(),
+                    context::ModelContextScope::Pending,
                 )?;
                 let blocks =
                     context::apply::pending_context(&tx, &identity.actor, &this.session, &b)?;

@@ -317,12 +317,14 @@ impl SessionStore {
                     &branch.head,
                     &participant.actor,
                 )?;
-                context::authorize_model_context_for_participation(
+                context::authorize_model_context_with_source(
                     &tx,
                     &request.session_id,
                     &branch,
                     &participant.identity,
                     SessionParticipationAction::Control,
+                    None,
+                    context::ModelContextScope::Admitted,
                 )?;
             }
             let all = events(&tx, &request.session_id)?;

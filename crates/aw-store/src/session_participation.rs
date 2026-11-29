@@ -198,7 +198,7 @@ pub(crate) fn authorize_in(
 /// Explicit legacy participant execution is the intersection of current
 /// Session collaboration/disclosure and exact Agent ACL authority. Neither
 /// permission substitutes for the other or authorizes provider/source tools.
-fn execution_access_in(
+pub(crate) fn execution_access_in(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
     agent: AgentKey<'_>,
@@ -459,8 +459,19 @@ impl SessionStore {
         let branch = crate::branch_in(&tx, session, branch)?;
         let (_, generation) =
             execution_access_in(&tx, actor, AgentKey::new(session, &branch.id), action)?;
-        crate::context::authorize_model_context_for_participation(
-            &tx, session, &branch, identity, action,
+        crate::context::authorize_model_context_with_source(
+            &tx,
+            session,
+            &branch,
+            identity,
+            action,
+            None,
+            match action {
+                SessionParticipationAction::Control if branch.active_run.is_some() => {
+                    crate::context::ModelContextScope::Admitted
+                }
+                _ => crate::context::ModelContextScope::Pending,
+            },
         )?;
         db(tx.commit())?;
         Ok(generation)

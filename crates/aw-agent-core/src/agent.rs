@@ -345,6 +345,8 @@ struct RevisionEvidence<'a> {
 struct ProviderProjection {
     messages: Vec<Message>,
     specs: Vec<ToolSpec>,
+    // Retained locally after admission; later segments never select pending rows.
+    initial_context: Vec<ContextBlock>,
     context_capture: Option<PendingContextCapture>,
     context_projection: Option<ContextProjection>,
 }
@@ -1553,7 +1555,7 @@ impl Agent {
         &self,
         selected: &ProviderSelection,
         input: &str,
-        current_turn: Option<&[Message]>,
+        current_turn: Option<(&[Message], &[ContextBlock])>,
         turn_id: u64,
         step_gate: Option<&dyn crate::control::AgentStepGate>,
     ) -> Result<ProviderProjection> {
@@ -1583,21 +1585,21 @@ impl Agent {
                 .await?;
         }
 
-        let mut prepared_context = match &self.journal {
-            Some(journal) => {
+        let mut prepared_context = match (&self.journal, current_turn) {
+            (Some(journal), None) => {
                 journal
                     .prepare_context_for_segment(identity, authority_segment.as_ref())
                     .await?
             }
-            None => PreparedContextBlocks::default(),
+            _ => PreparedContextBlocks::default(),
         };
 
         let mut messages = match current_turn {
             Some(_) => self.conversation.public_messages()?,
             None => self.conversation.messages_for(input)?,
         };
-        // A program selects only initial pending attachments. Later authority
-        // segments keep their existing rebuild behavior and create no admission.
+        // Select pending attachments only before original admission. Later segments
+        // reuse that exact selection under current authority, without rerunning the program.
         let context_projection = if current_turn.is_none() {
             if let Some(program) = self.turn_context_program() {
                 if prepared_context.capture.is_none() {
@@ -1632,8 +1634,8 @@ impl Agent {
         } else {
             None
         };
-        if let Some(current_turn) = current_turn {
-            for block in prepared_context.blocks {
+        if let Some((current_turn, admitted_context)) = current_turn {
+            for block in admitted_context {
                 block.validate(0)?;
                 messages.push(block.message(2 + messages.len() as u64));
             }
@@ -1643,7 +1645,7 @@ impl Agent {
             let current = messages
                 .pop()
                 .ok_or(Error::Protocol("missing user prompt"))?;
-            for block in prepared_context.blocks {
+            for block in &prepared_context.blocks {
                 block.validate(0)?;
                 messages.push(block.message(2 + messages.len() as u64));
             }
@@ -1706,6 +1708,7 @@ impl Agent {
         Ok(ProviderProjection {
             messages,
             specs,
+            initial_context: prepared_context.blocks,
             context_capture: prepared_context.capture,
             context_projection,
         })
@@ -1754,6 +1757,7 @@ impl Agent {
         let ProviderProjection {
             mut messages,
             mut specs,
+            initial_context,
             context_capture,
             context_projection,
         } = match controlled(prepare, cancel.as_mut(), deadline).await {
@@ -1941,7 +1945,7 @@ impl Agent {
                                         .prepare_provider_projection(
                                             &active_selection,
                                             &projection_input,
-                                            Some(&turn.context_messages),
+                                            Some((&turn.context_messages, &initial_context)),
                                             id,
                                             step_gate,
                                         )

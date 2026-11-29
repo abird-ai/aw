@@ -1377,7 +1377,21 @@ pub(crate) fn authorize_model_context_for_participation(
     identity: &aw_agent_core::InvocationIdentity,
     action: crate::SessionParticipationAction,
 ) -> Result<()> {
-    authorize_model_context_with_source(c, session, branch, identity, action, None)
+    authorize_model_context_with_source(
+        c,
+        session,
+        branch,
+        identity,
+        action,
+        None,
+        ModelContextScope::Pending,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ModelContextScope {
+    Pending,
+    Admitted,
 }
 
 /// Retain the same disclosure, context and participation checks; only the
@@ -1389,6 +1403,7 @@ pub(crate) fn authorize_model_context_with_source(
     identity: &aw_agent_core::InvocationIdentity,
     action: crate::SessionParticipationAction,
     source: Option<&crate::sandbox_owner::execution::SandboxExecutionGuard<'_>>,
+    scope: ModelContextScope,
 ) -> Result<()> {
     match authorize(c, session, &identity.actor, true) {
         Ok(()) => {}
@@ -1396,7 +1411,7 @@ pub(crate) fn authorize_model_context_with_source(
             match crate::session_participation::authorize_in(c, &identity.actor, session, action) {
                 Ok(_) => {
                     return authorize_model_context_after_append_authorized(
-                        c, session, branch, identity, source,
+                        c, session, branch, identity, source, scope,
                     );
                 }
                 Err(Error::Denied(_)) => {}
@@ -1407,7 +1422,7 @@ pub(crate) fn authorize_model_context_with_source(
                 && crate::multiplayer::draft_submit_authorized_in(c, session, &identity.actor)?
             {
                 return authorize_model_context_after_append_authorized(
-                    c, session, branch, identity, source,
+                    c, session, branch, identity, source, scope,
                 );
             }
             return Err(Error::Denied(match action {
@@ -1422,7 +1437,7 @@ pub(crate) fn authorize_model_context_with_source(
         }
         Err(error) => return Err(error),
     }
-    authorize_model_context_after_append_authorized(c, session, branch, identity, source)
+    authorize_model_context_after_append_authorized(c, session, branch, identity, source, scope)
 }
 
 fn authorize_model_context_after_append_authorized(
@@ -1431,6 +1446,7 @@ fn authorize_model_context_after_append_authorized(
     branch: &BranchInfo,
     identity: &aw_agent_core::InvocationIdentity,
     source: Option<&crate::sandbox_owner::execution::SandboxExecutionGuard<'_>>,
+    scope: ModelContextScope,
 ) -> Result<()> {
     match source {
         Some(source) => source.require_in(c, &identity.actor, session, &branch.id, false)?,
@@ -1450,8 +1466,27 @@ fn authorize_model_context_after_append_authorized(
             sha256: digest(&n)?,
         });
     }
-    for block in apply::pending_context(c, &identity.actor, session, branch)? {
-        refs.extend(artifact_refs(c, &block.artifact_id)?);
+    match scope {
+        ModelContextScope::Pending => {
+            for block in apply::pending_context(c, &identity.actor, session, branch)? {
+                refs.extend(artifact_refs(c, &block.artifact_id)?);
+            }
+        }
+        ModelContextScope::Admitted => {
+            // Only the original active prompt owns this exact selected closure.
+            // Unadmitted attachments keep their original target and pending gates.
+            let active: bool = db(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND session_id=?2
+                 AND branch_id=?3 AND prompt_node=?4 AND status='running')",
+                params![branch.active_run, session, branch.id, branch.head],
+                |row| row.get(0),
+            ))?;
+            if !active {
+                return Err(Error::Conflict(
+                    "admitted context requires its active original prompt",
+                ));
+            }
+        }
     }
     if refs.len() > MAX_DEPENDENCIES * 2 {
         return Err(Error::Limit("model source closure exceeded"));

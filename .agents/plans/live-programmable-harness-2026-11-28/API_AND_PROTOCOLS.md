@@ -2319,7 +2319,7 @@ existing explicit discard and selected-only provenance. It adds no new source
 lookup, arbitrary editing/range selection, paid compression, live Context-role
 activation or later-segment retention guarantee.
 
-### Implemented checked native Context selection (uncommitted)
+### Implemented checked native Context selection (`ba2caac`)
 
 `ExtensionRegistry::contexts()` exposes native Context definitions through the
 existing atomic publication root. `ExtensionRegistration::context(id, revision,
@@ -2375,6 +2375,38 @@ replica v5 and JSONL v1 are unchanged by this slice. It does not implement arbit
 source lookup, editing/ranges, paid compression, later authority-segment retention,
 independent guardian/delegated selection, live State value migration or admitted
 old/new overlap.
+
+### Implemented admitted Context retention across authority segments (uncommitted)
+
+The original Agent retains its initial selected `ContextBlock`s locally for the
+active Turn. Later provider-identity changes rebuild from those same blocks and
+the original public conversation/current Turn messages. Attachment wrappers,
+message IDs, order, repeated occurrences and exact prefix bytes stay unchanged,
+including an empty selection. No pending attachment preparation or ContextProgram
+callback runs again. Prompt Hooks still run under the current identity, with the
+existing authority checks before and after them. Public Turn and journal contracts
+are unchanged; this adds no persistent projection owner.
+
+Store's private `ModelContextScope` distinguishes pending preparation from admitted
+execution. Ordinary admission, explicit pending projection and auxiliary validation
+retain full pending-source/account checks. Active journal/model/segment checks and
+same-Turn Control use the admitted prompt dependency closure only after proving the
+exact active Run, Session, branch, prompt head and running status. Read-only Control
+preflight before a durable Run retains Pending scope; an invalid active Run cannot
+fall back to it. Original source, materialized-context, release, disclosure, account
+and review gates remain current.
+The active-Run harness-constraint lookup also accepts existing current Session and
+Agent Control when its append/Submit check denies. Non-denial errors still propagate;
+original Run ownership, candidate/pin and subsequent exact segment checks remain.
+Initial admission gains no Control-to-Submit conversion. Other participants' pending
+attachments remain untouched with their original target CAS; they are neither
+consumed nor silently rebased into this Turn.
+
+This qualifies original unfrozen provider-authority transitions. Frozen managed
+harnesses continue refusing provider-identity changes. It does not permit mid-Turn
+Context reselection, new Context admission during a Steer, interrupted-Turn replay,
+arbitrary text edits or wider source selection. No Store/schema/wire/dependency
+change is required. The original TurnMachine, journal and Store remain owners.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

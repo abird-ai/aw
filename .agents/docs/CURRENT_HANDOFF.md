@@ -6,7 +6,56 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current checked native Context selection checkpoint — 2026-11-29
+## Current admitted Context retention checkpoint — 2026-11-29
+
+`ba2caacaf780c252dd297707d017601aacafbe85`
+(`feat(harness): activate checked native context selections`), exact parent
+`1a6063bfa57fb7ba786e6b29b0c893e471ce9d0c`, author time **22:56:45 +08:00**.
+Exactly eighteen owned paths and the SSH signature verified; unrelated staging
+remained opaque. Existing `main` is 12 ahead / 0 behind locally recorded
+`origin/main` at `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+
+The following continuation is **uncommitted**:
+
+- Original Agent retains the initial selected Context blocks through its active
+  Turn. Later provider-authority rebuilds preserve exact wrappers/message IDs,
+  order/repeated occurrences and prefix bytes, with one Context callback. Current
+  Prompt Hooks and pre/post authority checks remain; no new pending preparation.
+- Store privately distinguishes Pending from Admitted context. Ordinary pending,
+  auxiliary and pre-Turn Control preflight retain full pending-source/account gates.
+  Active Run/model/segment/Control checks prove the exact original Run/prompt and
+  authorize its admitted closure. Source, disclosure, releases and accounts remain
+  current. Separate pending attachments stay untouched with original target CAS.
+- The active-Run harness lookup now accepts existing Session-and-Agent Control
+  on append/Submit denial only, preserving exact Run/pin/segment checks and original
+  initial admission. The real Control-only participant regression exposed this gate.
+- Frozen managed provider-identity changes still refuse. No new public API,
+  runtime owner, ledger, Store schema, wire format or dependency is introduced.
+- State audit found no existing mutable extension-private consumer. Its declared
+  value/CAS/recovery gate stays open, following the existing plan. Configuration,
+  history, UI settings and handler ACK cursors retain separate owners.
+
+Next inspect original execution Strategy/Toolset composition and select one actual
+native consumer under HP-2E. `aw_policy::Strategy` is not execution Strategy.
+Broader Context/new mid-Turn admission, State values/migration, independent auxiliary
+selection, admitted old/new overlap, generalized retirement and HP-1–3/V1–V7 remain
+open.
+
+**38 distinct tests pass:** 4 participant/revocation, 32 ContextFlow, 1 native
+auxiliary and 1 native activation/restart. Two strict core cuts and strict Store
+Clippy pass warning-free. Default/minimal CLI pass; minimal retains its two known
+warnings. Six-file formatting and scoped whitespace pass. Final participant,
+native-harness and strict Store checks include the Control-only lookup correction.
+Concrete intermediate failures and exact commands are in the newest TODO checkpoint.
+All owned job output was fully read and ACKed.
+
+Thirteen tracked paths remain uncommitted and unstaged: six Rust plus seven docs;
+scoped index empty. Product 0.15.0 / Store70 / existing archive v4/replica v5/JSONL v1
+remain; no manifest, lockfile or dependency change. Rust/Cargo 1.95.0 was tested;
+pinned 1.98.1 and broader workspace/platform gates remain unqualified. No second
+commit or push. UX/staging, unrelated work and frozen physical Sandbox preserved.
+
+## Prior checked native Context selection checkpoint — 2026-11-29
 
 The authorized exact-prefix slice is signed as
 `1a6063bfa57fb7ba786e6b29b0c893e471ce9d0c`

@@ -4045,7 +4045,46 @@ mod tests {
         }
     }
 
+    struct SelectedControlContext {
+        discarded_artifact: String,
+        calls: Arc<AtomicUsize>,
+    }
+    impl aw_agent_core::ContextProgram for SelectedControlContext {
+        fn project<'a>(
+            &'a self,
+            input: aw_agent_core::ContextInput<'a>,
+        ) -> aw_agent_core::ContextFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let selected = input
+                    .blocks()
+                    .iter()
+                    .rev()
+                    .filter(|block| block.artifact_id != self.discarded_artifact)
+                    .collect::<Vec<_>>();
+                let discarded = input
+                    .blocks()
+                    .iter()
+                    .filter(|block| block.artifact_id == self.discarded_artifact)
+                    .map(|block| block.node_id.clone())
+                    .collect();
+                let mut projection = aw_agent_core::ContextProjection::with_discarded(
+                    selected.iter().map(|block| block.node_id.clone()).collect(),
+                    discarded,
+                )?;
+                for (index, block) in selected.iter().enumerate() {
+                    projection = projection.with_prefix(
+                        &block.node_id,
+                        aw_agent_core::ContextPrefix::new(5 + index)?,
+                    )?;
+                }
+                Ok(projection)
+            })
+        }
+    }
+
     struct AliceControlProvider {
+        seen: Arc<Mutex<Vec<Vec<aw_agent_core::Message>>>>,
         calls: Arc<AtomicUsize>,
         entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
@@ -4070,6 +4109,7 @@ mod tests {
             _: &'a mut DeltaSink<'_>,
         ) -> ModelFuture<'a> {
             Box::pin(async move {
+                self.seen.lock().unwrap().push(history.to_vec());
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
                 if call != 0
                     || history
@@ -4102,6 +4142,7 @@ mod tests {
     }
 
     struct BobControlProvider {
+        seen: Arc<Mutex<Vec<Vec<aw_agent_core::Message>>>>,
         calls: Arc<AtomicUsize>,
         second_entered: Arc<tokio::sync::Notify>,
         second_release: Arc<tokio::sync::Notify>,
@@ -4126,6 +4167,7 @@ mod tests {
             _: &'a mut DeltaSink<'_>,
         ) -> ModelFuture<'a> {
             Box::pin(async move {
+                self.seen.lock().unwrap().push(history.to_vec());
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
                 let latest_user = history
                     .iter()
@@ -4185,6 +4227,7 @@ mod tests {
     }
 
     struct CarolControlProvider {
+        seen: Arc<Mutex<Vec<Vec<aw_agent_core::Message>>>>,
         calls: Arc<AtomicUsize>,
     }
     impl Provider for CarolControlProvider {
@@ -4207,6 +4250,7 @@ mod tests {
             sink: &'a mut DeltaSink<'_>,
         ) -> ModelFuture<'a> {
             Box::pin(async move {
+                self.seen.lock().unwrap().push(history.to_vec());
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
                 if call != 0
                     || history
@@ -4318,6 +4362,29 @@ mod tests {
         grants: Vec<aw_agent_kernel::envelope::ExactGrant>,
         selected_provider: Option<Arc<dyn Provider>>,
     ) -> Fixture {
+        setup_bound_with_components(
+            wait,
+            store,
+            session,
+            branch,
+            runtime_generation,
+            grants,
+            (selected_provider, None),
+        )
+    }
+    fn setup_bound_with_components(
+        wait: Option<Arc<tokio::sync::Notify>>,
+        store: SessionStore,
+        session: aw_store::SessionInfo,
+        branch: aw_store::BranchInfo,
+        runtime_generation: u64,
+        grants: Vec<aw_agent_kernel::envelope::ExactGrant>,
+        programs: (
+            Option<Arc<dyn Provider>>,
+            Option<Arc<dyn aw_agent_core::ContextProgram>>,
+        ),
+    ) -> Fixture {
+        let (selected_provider, context_program) = programs;
         let principal = PrincipalId::new("local").unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let provider = selected_provider.unwrap_or_else(|| {
@@ -4326,9 +4393,12 @@ mod tests {
                 wait,
             }) as Arc<dyn Provider>
         });
-        let mut agent = Agent::builder(provider, AgentOptions::new("fixture", "model"))
-            .build()
-            .unwrap();
+        let builder = Agent::builder(provider, AgentOptions::new("fixture", "model"));
+        let builder = match context_program {
+            Some(program) => builder.shared_context_program(program),
+            None => builder,
+        };
+        let mut agent = builder.build().unwrap();
         assert_eq!(agent.default_identity().unwrap().actor, principal);
         let (view, journal) = store.activate(&principal, &session.id, &branch.id).unwrap();
         agent
@@ -4647,17 +4717,23 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn participant_control_segments_persist_across_steps_and_change_actor_on_later_steer() {
-        exercise_participant_control(false).await;
+        exercise_participant_control(false, false).await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn participant_control_acl_revocation_preserves_paid_receipts_and_fences_next_effect() {
-        exercise_participant_control(true).await;
+        exercise_participant_control(true, false).await;
     }
 
     #[cfg(unix)]
-    async fn exercise_participant_control(revoke: bool) {
+    #[tokio::test]
+    async fn participant_control_context_source_revocation_fences_rebuilt_projection() {
+        exercise_participant_control(false, true).await;
+    }
+
+    #[cfg(unix)]
+    async fn exercise_participant_control(revoke: bool, revoke_source: bool) {
         let temp = PrivateTemp::new();
         let store = SessionStore::open(&temp.0).unwrap();
         let alice = PrincipalId::new("local").unwrap();
@@ -4676,6 +4752,71 @@ mod tests {
             )
             .unwrap();
         let session_id = session.id.clone();
+        let bob = PrincipalId::new("internal:fixture:control-bob").unwrap();
+        let carol = PrincipalId::new("internal:fixture:control-carol").unwrap();
+        let context_calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut source = setup_with_store(None, store.clone());
+        source
+            .owner
+            .submit(
+                &source.agent,
+                "segment-source",
+                input(&source.owner, 1, 1, "source evidence"),
+            )
+            .unwrap();
+        source
+            .owner
+            .run_once(&mut source.agent, |_| Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+        let source_session = source.owner.session.clone();
+        let source_branch = source.owner.branch.clone();
+        for (participant, account) in [
+            (&bob, "control-bob-account"),
+            (&carol, "control-carol-account"),
+        ] {
+            store
+                .context_grant_read(
+                    &alice,
+                    &source_session,
+                    participant,
+                    true,
+                    vec![account.into()],
+                )
+                .unwrap();
+        }
+        let context_request = aw_store::PrepareContext {
+            target: aw_store::TargetHead::from(&branch),
+            sources: vec![aw_store::SourceSelection {
+                session_id: source_session.clone(),
+                branch: source_branch,
+                head: None,
+                selection: aw_store::Selection::Standalone,
+            }],
+            kind: aw_store::PlanKind::Import,
+            focus: "Exact admitted context across participant changes".into(),
+            max_input_bytes: 32 * 1024,
+            max_output_bytes: 1024,
+            timeout_seconds: 10,
+        };
+        let plan = store
+            .context_prepare(&alice, context_request.clone())
+            .unwrap();
+        let mut artifacts = Vec::new();
+        for (key, text) in [
+            ("segment-a", "Alpha retained context."),
+            ("segment-b", "Discarded original context."),
+            ("segment-c", "Gamma retained context."),
+        ] {
+            artifacts.push(
+                store
+                    .context_manual(&alice, &plan.id, key, text, None)
+                    .unwrap(),
+            );
+        }
+        drop(source);
 
         let alice_calls = Arc::new(AtomicUsize::new(0));
         let alice_entered = Arc::new(tokio::sync::Notify::new());
@@ -4685,7 +4826,7 @@ mod tests {
         let bob_second_release = Arc::new(tokio::sync::Notify::new());
         let carol_calls = Arc::new(AtomicUsize::new(0));
 
-        let mut f = setup_bound_with_tools(
+        let mut f = setup_bound_with_components(
             None,
             store,
             session,
@@ -4698,15 +4839,19 @@ mod tests {
                 source_epoch: 1,
                 effect: aw_agent_kernel::capability::Effect::Read,
             }],
-            Some(Arc::new(AliceControlProvider {
-                calls: alice_calls.clone(),
-                entered: alice_entered.clone(),
-                release: alice_release.clone(),
-            })),
+            (
+                Some(Arc::new(AliceControlProvider {
+                    seen: seen.clone(),
+                    calls: alice_calls.clone(),
+                    entered: alice_entered.clone(),
+                    release: alice_release.clone(),
+                })),
+                Some(Arc::new(SelectedControlContext {
+                    discarded_artifact: artifacts[1].id.clone(),
+                    calls: context_calls.clone(),
+                })),
+            ),
         );
-
-        let bob = PrincipalId::new("internal:fixture:control-bob").unwrap();
-        let carol = PrincipalId::new("internal:fixture:control-carol").unwrap();
         for participant in [&bob, &carol] {
             let granted = f
                 .store
@@ -4743,6 +4888,69 @@ mod tests {
                 .unwrap();
         }
 
+        let target = f
+            .store
+            .context_target(&alice, &session_id, &f.owner.branch)
+            .unwrap();
+        for (index, artifact) in [&artifacts[0], &artifacts[1], &artifacts[0], &artifacts[2]]
+            .into_iter()
+            .enumerate()
+        {
+            f.store
+                .context_apply(
+                    &alice,
+                    aw_store::ApplyContext {
+                        artifact_id: artifact.id.clone(),
+                        target: target.clone(),
+                        mode: aw_store::ApplyMode::NextPrompt,
+                        request_id: format!("segment-pending-{index}"),
+                        confirmed_disclosure: true,
+                    },
+                )
+                .unwrap();
+        }
+        // Bob's separate future attachment is not part of Alice's admitted set.
+        // Downgrade setup-only append to read; live Control remains separately required.
+        f.store
+            .grant(&alice, &session_id, &bob, Some(true))
+            .unwrap();
+        let bob_plan = f.store.context_prepare(
+            &bob,
+            aw_store::PrepareContext {
+                target: target.clone(),
+                ..context_request.clone()
+            },
+        );
+        let bob_plan = bob_plan.unwrap();
+        let future_artifact = f
+            .store
+            .context_manual(
+                &bob,
+                &bob_plan.id,
+                "bob-future-context",
+                "Future Bob context must remain pending.",
+                None,
+            )
+            .unwrap();
+        let future_pending = f
+            .store
+            .context_apply(
+                &bob,
+                aw_store::ApplyContext {
+                    artifact_id: future_artifact.id.clone(),
+                    target,
+                    mode: aw_store::ApplyMode::NextPrompt,
+                    request_id: "bob-future-pending".into(),
+                    confirmed_disclosure: true,
+                },
+            )
+            .unwrap()
+            .pending_id
+            .unwrap();
+        f.store
+            .grant(&alice, &session_id, &bob, Some(false))
+            .unwrap();
+
         let phase_calls = Arc::new(AtomicUsize::new(0));
         let phase_actors = Arc::new(Mutex::new(Vec::new()));
         f.agent
@@ -4767,6 +4975,7 @@ mod tests {
                     ["model".into()],
                 ),
                 Arc::new(BobControlProvider {
+                    seen: seen.clone(),
                     calls: bob_calls.clone(),
                     second_entered: bob_second_entered.clone(),
                     second_release: bob_second_release.clone(),
@@ -4782,6 +4991,7 @@ mod tests {
                     ["model".into()],
                 ),
                 Arc::new(CarolControlProvider {
+                    seen: seen.clone(),
                     calls: carol_calls.clone(),
                 }),
             )
@@ -4802,6 +5012,45 @@ mod tests {
                 .expect("shared Control fixture Agent binding")
                 .canonical_ref()
         );
+        let assert_context = || {
+            assert_eq!(
+                context_calls.load(Ordering::SeqCst),
+                1,
+                "initial Context selection runs once per Turn"
+            );
+            let mut admitted = None;
+            for messages in seen.lock().unwrap().iter() {
+                let projected = messages
+                    .iter()
+                    .filter(|message| {
+                        artifacts
+                            .iter()
+                            .any(|artifact| message.content.contains(&artifact.id))
+                    })
+                    .map(|message| (message.id, message.content.clone()))
+                    .collect::<Vec<_>>();
+                assert_eq!(projected.len(), 3);
+                match &admitted {
+                    Some(expected) => assert_eq!(
+                        &projected, expected,
+                        "admitted wrappers and IDs survive authority rebuild"
+                    ),
+                    None => admitted = Some(projected.clone()),
+                }
+                for ((_, message), (artifact, prefix)) in projected.iter().zip([
+                    (&artifacts[2], "Gamma"),
+                    (&artifacts[0], "Alpha "),
+                    (&artifacts[0], "Alpha r"),
+                ]) {
+                    assert!(message.contains(&artifact.id));
+                    assert_eq!(message.split_once('\n').unwrap().1, prefix);
+                }
+                assert!(messages
+                    .iter()
+                    .all(|message| !message.content.contains(&artifacts[1].id)
+                        && !message.content.contains(&future_artifact.id)));
+            }
+        };
 
         f.owner
             .submit(
@@ -4815,12 +5064,13 @@ mod tests {
         let owner = f.owner.clone();
         let running_owner = owner.clone();
         let mut agent = f.agent;
-        let task =
+        let mut task =
             tokio::spawn(async move { running_owner.run_once(&mut agent, |_| Ok(())).await });
 
         tokio::time::timeout(Duration::from_secs(3), alice_entered.notified())
             .await
             .unwrap();
+        assert_context();
         if !revoke {
             // Exercise the real Prepared -> Accepted boundary, not just a
             // stale preflight. No pending Runtime segment may be published
@@ -4923,11 +5173,39 @@ mod tests {
                 .actor,
             bob
         );
+        if revoke_source {
+            store
+                .context_grant_read(&alice, &source_session, &bob, false, vec![])
+                .unwrap();
+            alice_release.notify_waiters();
+            let result = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                result.is_err()
+                    || result.as_ref().is_ok_and(|turn| turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.outcome != aw_agent_core::Outcome::Completed))
+            );
+            assert_eq!(alice_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                bob_calls.load(Ordering::SeqCst),
+                0,
+                "revoked selected-source authority refuses rebuilt provider dispatch"
+            );
+            assert_eq!(carol_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(phase_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(store.usage(&alice, &session_id).unwrap().model_calls, 1);
+            assert_context();
+            return;
+        }
         alice_release.notify_waiters();
 
-        tokio::time::timeout(Duration::from_secs(3), bob_second_entered.notified())
-            .await
-            .unwrap();
+        tokio::select! {
+            result = &mut task => panic!("original Turn stopped before Bob's second invocation: {result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(3), bob_second_entered.notified()) => ready.unwrap(),
+        }
         assert_eq!(
             phase_calls.load(Ordering::SeqCst),
             1,
@@ -4937,6 +5215,8 @@ mod tests {
             phase_actors.lock().unwrap().as_slice(),
             std::slice::from_ref(&bob)
         );
+        assert_context();
+        assert_eq!(seen.lock().unwrap().len(), 3);
 
         if revoke {
             let rev = store
@@ -5094,6 +5374,54 @@ mod tests {
             "Bob AuthoritySegment must persist across tool receipt into the next model Step"
         );
         assert_eq!(carol_calls.load(Ordering::SeqCst), 1);
+        assert_context();
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        // Pending inspection itself requires append; grant it only after settlement.
+        store.grant(&alice, &session_id, &bob, Some(true)).unwrap();
+        assert_eq!(
+            store
+                .context_pending(&bob, &session_id, &owner.branch)
+                .unwrap(),
+            vec![(future_pending, future_artifact.id.clone())]
+        );
+        store.grant(&alice, &session_id, &bob, Some(false)).unwrap();
+        assert!(store
+            .context_pending(&alice, &session_id, &owner.branch)
+            .unwrap()
+            .is_empty());
+        let readback = store
+            .context_prepare(
+                &alice,
+                aw_store::PrepareContext {
+                    target: store
+                        .context_target(&alice, &session_id, &owner.branch)
+                        .unwrap(),
+                    sources: vec![aw_store::SourceSelection {
+                        session_id: session_id.clone(),
+                        branch: owner.branch.clone(),
+                        head: None,
+                        selection: aw_store::Selection::Standalone,
+                    }],
+                    ..context_request
+                },
+            )
+            .unwrap();
+        let projection = &readback
+            .evidence
+            .iter()
+            .find(|item| item.content["prompt"] == "alice start")
+            .unwrap()
+            .content["one_prompt_context"];
+        let selected = projection.as_array().unwrap();
+        assert_eq!(selected.len(), 3);
+        for (index, artifact) in [&artifacts[2], &artifacts[0], &artifacts[0]]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(selected[index]["artifact_id"], artifact.id);
+            assert_eq!(selected[index]["prefix_bytes"], 5 + index);
+            assert_eq!(selected[index]["text"], &artifact.text[..5 + index]);
+        }
         assert_eq!(
             phase_calls.load(Ordering::SeqCst),
             1,

@@ -1390,7 +1390,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   lookup, paid compression, live Context-role replacement and later-segment
   semantics remain open.
 
-### Implemented checked native Context selection (uncommitted)
+### Implemented checked native Context selection (`ba2caac`)
 
 - Native `ContextProgramKey<P>` / descriptor / registry facade publish inert
   definitions under the original ExtensionRegistry root. Exact private registration
@@ -1415,6 +1415,26 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - No Store/wire schema, method, runtime owner or dependency change. Broader source
   selection, later segments, State values/CAS/migration, independent auxiliary
   selection, admitted overlap and generalized retirement remain open.
+
+### Implemented admitted Context retention across authority segments (uncommitted)
+
+- Original Agent retains initial selected blocks locally through the active Turn.
+  Later provider-authority rebuilds preserve exact wrappers/IDs/order/repeats/prefixes
+  without preparing pending attachments or running ContextProgram again. Prompt
+  Hooks rebuild under current identity; pre/post authority checks stay original.
+- Store privately distinguishes Pending from Admitted context. Pending and auxiliary
+  projection keep all pending-source/account checks. Admitted journal/model/segment
+  and same-Turn Control checks prove the exact active Run/prompt, then authorize its
+  selected dependency closure. Control preflight before a durable Run stays Pending.
+  Source/release/disclosure/account/review stay current. The active-Run harness
+  lookup accepts existing Session-and-Agent Control on append/Submit denial only;
+  original Run, pin and subsequent segment checks remain. Initial admission is unchanged.
+- Separate pending attachments retain original target CAS and remain untouched.
+  This does not add Context to an active Turn, silently rebase pending rows or allow
+  frozen managed provider-identity changes. No public API, schema or owner changes.
+- State investigation still found no existing mutable extension-value consumer.
+  Follow the plan's existing gate: select a real consumer before value/CAS/recovery
+  code; preserve distinct Agent/configuration/history/presentation owners.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 
