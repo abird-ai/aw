@@ -1,7 +1,7 @@
 //! Atomic native definition composition over the original typed leaf owners.
 //!
 //! Registration publishes definitions, never grants or runtime activation. This
-//! root composes EventTypes, EventHandlers, Views, Hooks, Context and native State
+//! root composes EventTypes, EventHandlers, Views, Hooks, Context, LoopStrategy and native State
 //! declarations; source, sandbox and vault maintenance retain their original owners.
 
 use crate::{
@@ -9,6 +9,7 @@ use crate::{
     event_handler::{self, EventHandlerSnapshot},
     event_type::{self, EventTypeSnapshot},
     hook_registry::{self, HookSnapshot},
+    loop_strategy_registry::{self, LoopStrategySnapshot},
     publication,
     registry::{self, StagedRegistry},
     state_registry::{self, StateDefinitionSnapshot},
@@ -16,8 +17,8 @@ use crate::{
     ContextProgram, ContextProgramDescriptor, ContextProgramKey, ContextProgramRegistry, Error,
     EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistry, EventKey, EventPayload,
     EventTypeDescriptor, EventTypeRegistry, Extension, HookDescriptor, HookKey, HookRegistry,
-    NativeStateKey, Result, StateContract, StateDescriptor, StateRegistry, View, ViewHandle,
-    ViewRegistry,
+    LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry, NativeStateKey,
+    Result, StateContract, StateDescriptor, StateRegistry, View, ViewHandle, ViewRegistry,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::{Arc, Weak};
@@ -29,6 +30,7 @@ pub(crate) struct DefinitionSnapshot {
     pub(crate) views: ViewSnapshot,
     pub(crate) hooks: HookSnapshot,
     pub(crate) contexts: ContextProgramSnapshot,
+    pub(crate) strategies: LoopStrategySnapshot,
     pub(crate) states: StateDefinitionSnapshot,
 }
 
@@ -38,6 +40,7 @@ fn validate_snapshot(snapshot: &DefinitionSnapshot) -> Result<()> {
     view::validate_snapshot(&snapshot.views)?;
     hook_registry::validate_snapshot(&snapshot.hooks)?;
     context_registry::validate_snapshot(&snapshot.contexts)?;
+    loop_strategy_registry::validate_snapshot(&snapshot.strategies)?;
     state_registry::validate_snapshot(&snapshot.states)
 }
 
@@ -45,7 +48,7 @@ fn validate_snapshot(snapshot: &DefinitionSnapshot) -> Result<()> {
 ///
 /// Root generations fence complete publication. Each leaf retains its own
 /// revision, and unrelated publication does not invalidate exact typed handles.
-/// Root transactions are additive; View/Hook/Context/State withdrawal retains its conservative
+/// Root transactions are additive; View/Hook/Context/LoopStrategy/State withdrawal retains its conservative
 /// exclusive-owner requirement, including all root facades and snapshots.
 #[derive(Clone)]
 pub struct ExtensionRegistry {
@@ -89,6 +92,10 @@ impl ExtensionRegistry {
 
     pub fn contexts(&self) -> ContextProgramRegistry {
         ContextProgramRegistry::from_owner(self.owner.clone())
+    }
+
+    pub fn strategies(&self) -> LoopStrategyRegistry {
+        LoopStrategyRegistry::from_owner(self.owner.clone())
     }
 
     pub fn states(&self) -> StateRegistry {
@@ -275,6 +282,24 @@ impl ExtensionRegistration<'_> {
         self.contribution(result)
     }
 
+    pub fn loop_strategy(
+        &mut self,
+        id: &str,
+        implementation_revision: &str,
+        contract_version: u32,
+        strategy: LoopStrategy,
+    ) -> Result<LoopStrategyKey> {
+        let result = loop_strategy_registry::register_in(
+            &mut self.snapshot.strategies,
+            self.extension,
+            id,
+            implementation_revision,
+            contract_version,
+            strategy,
+        );
+        self.contribution(result)
+    }
+
     pub fn hook<H: Extension + 'static>(
         &mut self,
         id: &str,
@@ -303,7 +328,7 @@ impl ExtensionRegistration<'_> {
 pub struct ExtensionRegistrySnapshot {
     version: Arc<publication::Version<DefinitionSnapshot>>,
     identity: Arc<()>,
-    // An owned snapshot can resolve a View, Hook, Context or State later, so it participates
+    // An owned snapshot can resolve a View, Hook, Context, LoopStrategy or State later, so it participates
     // in their conservative withdrawal fence just like a native leaf reader.
     _owner: Weak<StagedRegistry<DefinitionSnapshot>>,
 }
@@ -359,6 +384,17 @@ impl ExtensionRegistrySnapshot {
         key: &ContextProgramKey<P>,
     ) -> Result<ContextProgramDescriptor> {
         context_registry::descriptor_in(&self.version.value.contexts, key)
+    }
+
+    pub fn loop_strategy(&self, key: &LoopStrategyKey) -> Result<Arc<LoopStrategy>> {
+        loop_strategy_registry::get_in(&self.version.value.strategies, key)
+    }
+
+    pub fn loop_strategy_descriptor(
+        &self,
+        key: &LoopStrategyKey,
+    ) -> Result<LoopStrategyDescriptor> {
+        loop_strategy_registry::descriptor_in(&self.version.value.strategies, key)
     }
 
     pub fn hook<H: Extension + 'static>(&self, key: &HookKey<H>) -> Result<Arc<H>> {

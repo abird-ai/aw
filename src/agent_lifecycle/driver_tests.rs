@@ -362,6 +362,16 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         component: next_context_ref.clone(),
         dependencies: vec![],
     });
+    let strategy_ref = definition.strategy.clone();
+    let next_strategy_ref = ComponentRef {
+        id: "parallel".into(),
+        revision: "native-v2".into(),
+        ..strategy_ref.clone()
+    };
+    definition.components.push(ComponentBinding {
+        component: next_strategy_ref.clone(),
+        dependencies: vec![],
+    });
     let hook_ref = ComponentRef {
         role: ComponentRole::Hook,
         owner: "fixture.driver".into(),
@@ -375,7 +385,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         dependencies: vec![],
     });
     let registry = ExtensionRegistry::new();
-    let (context_key, next_context_key, hook_key) = registry
+    let (context_key, next_context_key, strategy_key, next_strategy_key, hook_key) = registry
         .register("fixture.driver", None, |registration| {
             let context = registration.context(
                 "original",
@@ -406,7 +416,27 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                     defer: Some((AtomicBool::new(true), deferred_tx)),
                 },
             )?;
-            Ok((context, next_context, hook))
+            let strategy = registration.loop_strategy(
+                "original",
+                "native-v1",
+                1,
+                aw_agent_core::LoopStrategy::new(aw_agent_core::ToolParallelism {
+                    max_parallel_reads: 1,
+                    allow_parallel_shell: false,
+                    max_parallel_shell: 1,
+                })?,
+            )?;
+            let next_strategy = registration.loop_strategy(
+                "parallel",
+                "native-v2",
+                1,
+                aw_agent_core::LoopStrategy::new(aw_agent_core::ToolParallelism {
+                    max_parallel_reads: 4,
+                    allow_parallel_shell: false,
+                    max_parallel_shell: 2,
+                })?,
+            )?;
+            Ok((context, next_context, strategy, next_strategy, hook))
         })
         .unwrap();
     let installed = aw_host::FrozenComponents::from_snapshot(
@@ -417,6 +447,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                 provider.clone(),
                 resolver.context(&context_ref, &context_key)?,
                 resolver.context(&next_context_ref, &next_context_key)?,
+                resolver.loop_strategy(&strategy_ref, &strategy_key)?,
+                resolver.loop_strategy(&next_strategy_ref, &next_strategy_key)?,
                 resolver.hook(&hook_ref, &hook_key)?,
             ))
         },
@@ -444,6 +476,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
 
     definition.instructions = vec!["Updated driver instructions.".into()];
     definition.context = next_context_ref.clone();
+    definition.strategy = next_strategy_ref.clone();
     let next_hook_ref = ComponentRef {
         revision: "hook-v2".into(),
         ..hook_ref.clone()
@@ -466,6 +499,16 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         compatible_definition.components,
         prepared.definition().components
     );
+    let mut strategy_definition = compatible_definition.clone();
+    strategy_definition.strategy = next_strategy_ref.clone();
+    let strategy_harness = service
+        .harnesses()
+        .prepare(
+            &context,
+            "driver-native-strategy-candidate",
+            strategy_definition,
+        )
+        .unwrap();
     let compatible_harness = service
         .harnesses()
         .prepare(
@@ -759,6 +802,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                 provider.clone(),
                 resolver.context(&context_ref, &context_key)?,
                 resolver.context(&next_context_ref, &next_context_key)?,
+                resolver.loop_strategy(&strategy_ref, &strategy_key)?,
+                resolver.loop_strategy(&next_strategy_ref, &next_strategy_key)?,
                 resolver.hook(&next_hook_ref, &next_hook_key)?,
             ))
         },
@@ -1107,8 +1152,23 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         "a changed primary Context resolves native preparation even with identical component bindings"
     );
 
-    activation_request.expected_binding = DecimalU64::new(4);
-    activation_arguments["expected_binding"] = serde_json::json!("4");
+    let strategy_request = ActivateHarnessRequest {
+        revision: strategy_harness.revision,
+        expected_binding: DecimalU64::new(4),
+        ..activation_request.clone()
+    };
+    let strategy_activated = activator
+        .activate("driver-native-strategy", &strategy_request)
+        .unwrap();
+    assert_eq!(strategy_activated.binding.binding_revision.get(), 5);
+    assert_eq!(
+        resolver_calls.load(Ordering::SeqCst),
+        7,
+        "a changed Strategy root resolves even with identical component bindings"
+    );
+
+    activation_request.expected_binding = DecimalU64::new(5);
+    activation_arguments["expected_binding"] = serde_json::json!("5");
     let activated: aw_control::HarnessActivationReceipt = serde_json::from_value(
         control_result(
             client.peer(),
@@ -1118,9 +1178,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .await,
     )
     .unwrap();
-    assert_eq!(activated.binding.binding_revision.get(), 5);
+    assert_eq!(activated.binding.binding_revision.get(), 6);
     assert_eq!(activated.binding.revision, next_harness.revision);
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 7);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 8);
     let mut stale_request = activation_request.clone();
     stale_request.expected_binding = DecimalU64::new(1);
     stale_request.revision = original_harness.revision.clone();
@@ -1128,7 +1188,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         activator.activate("driver-native-stale", &stale_request),
         Err(Error::Conflict(_))
     ));
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 7);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 8);
     assert!(prompts.lock().unwrap().iter().all(|prompt| {
         prompt[0].content == "Resolved native hook v1."
             && prompt
@@ -1144,7 +1204,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap()
         .expect("the next original Turn admits the selected native R2");
     assert_eq!(fourth_pin.revision, next_harness.revision.as_str());
-    assert_eq!(fourth_pin.binding_revision, 5);
+    assert_eq!(fourth_pin.binding_revision, 6);
     assert!(owner
         .resolve_hook(deferred_token, HookFlow::Next(Some(deferred_event)))
         .is_err());
@@ -1266,7 +1326,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         activated
     );
     let mut stopped_request = activation_request.clone();
-    stopped_request.expected_binding = DecimalU64::new(5);
+    stopped_request.expected_binding = DecimalU64::new(6);
     stopped_request.revision = original_harness.revision.clone();
     assert!(activator
         .activate("driver-native-stopped", &stopped_request)
@@ -1277,9 +1337,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             .unwrap()
             .unwrap()
             .binding_revision,
-        5
+        6
     );
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 7);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 8);
     assert!(service
         .operations()
         .get(&context, "root-five")

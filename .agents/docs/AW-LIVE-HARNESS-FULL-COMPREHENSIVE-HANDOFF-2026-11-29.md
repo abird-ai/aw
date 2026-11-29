@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`ba2caacaf780c252dd297707d017601aacafbe85`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection.
+- Current signed checkpoint HEAD: **`bfcb44277c048c33077f0996fe457eb2cdfead7d`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection → admitted Context retention → native original-loop scheduling Strategy.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -36,7 +36,7 @@ This is the current synthesis and continuation record. It preserves the design, 
 > exactly ten owned paths and the SSH signature verified. Residual custody preserves
 > Closing/Held and the live route until original cleanup and current-revision retry.
 > Its five focused tests and strict default/durable and CLI checks remain recorded.
-> `main` is now 12 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
+> `main` is now 13 ahead / 0 behind locally recorded `origin/main`; no fetch or push.
 >
 > Native State declarations are now signed as
 > `f1ad21c2a40a92c1592bc27ae939f2bc73eedb3c`, exact parent `044d82d`;
@@ -151,25 +151,45 @@ This is the current synthesis and continuation record. It preserves the design, 
 > existing docs. All eighteen owned paths were clean immediately after publication.
 > Product 0.15.0 / Store schema70 / conditional archive v4 and replica v5 / JSONL v1
 > remain. A renewed State audit found no existing mutable extension-value consumer;
-> the plan leaves that gate open until one is selected. The current continuation
-> addresses exact admitted Context retention across later authority segments.
+> the plan leaves that gate open until one is selected. The next signed checkpoint
+> retains exact admitted Context across later authority segments.
 > Broader context, State values/migration, Strategy/Toolset, admitted overlap,
 > auxiliary selection and generalized retirement remain open. HP-1–3 is incomplete.
-> The **uncommitted later-segment Context slice** retains initial selected blocks
-> through the original active Turn, preserving exact wrappers/IDs/order/repeats and
-> prefix bytes without another pending preparation or Context callback. Store uses
-> explicit Pending/Admitted scope: auxiliary and pre-Turn preflight retain full
-> pending checks; active execution proves its exact original Run/prompt. Current
-> sources/accounts/releases remain authoritative and unrelated pending retains CAS.
-> The active harness lookup now accepts existing Session-and-Agent Control for
-> retained selection inspection, fixing an unintended Submit requirement; original
-> pin/segment checks and initial admission remain. Frozen identity changes refuse.
-> **38 distinct tests pass**, plus three strict core/Store cuts, default/minimal CLI
-> and six-file formatting. Thirteen tracked owned paths are unstaged, index empty.
-> No schema/wire/dependency change; full owned outputs are inspected and ACKed.
-> Exact results and intermediate corrections are retained in the newest TODO.
-> Next inspect original execution Strategy/Toolset composition under HP-2E; the
-> State value gate stays open until a real consumer and authority contract exist.
+> Admitted later-segment Context retention is signed as
+> `bfcb44277c048c33077f0996fe457eb2cdfead7d`, exact parent `ba2caac`;
+> exactly thirteen owned paths and the SSH signature verified at **23:34:26 +08:00**.
+> It retains initial selected blocks through the original active Turn, preserving
+> wrappers/IDs/order/repeats/prefixes without another pending preparation or Context
+> callback. Store keeps explicit Pending/Admitted scope and current authority.
+> Existing Session-and-Agent Control can inspect retained active selection without
+> an unintended Submit requirement; original pin/segment and initial admission stay.
+> Its **38 distinct tests**, strict core/Store cuts and CLI checks remain recorded.
+>
+> The **uncommitted native loop Strategy slice** selects validated ToolParallelism
+> through exact original ExtensionRegistry publication and coherent native snapshots.
+> Original ToolPolicyLifecycle validation occurs before binding CAS; rejected/drop
+> preparation is inert, and installation uses non-failing local publication.
+> Unchanged Strategy retains its actual Arc/custody and exact dependencies. Original
+> captures/out-of-lock retention include Strategy. Fresh identity drops managed
+> handles/evidence while retaining its current resource snapshot/shared lifecycles.
+> The original adopted driver resolves Strategy-root switches, including unchanged
+> component graphs, through existing native/shared/attached/MCP activation.
+> Original grants, ToolRegistry/authority, TurnMachine, replay, quiescence and
+> self-MCP busy refusal remain. Actual serial/two-wide reads and current revocation
+> are exercised before intents/effects.
+> **27 distinct tests pass:** 2 core registry, 22 read waves, 2 native host, 1 driver.
+> Two strict core and three strict host cuts pass warning-free; default/minimal CLI,
+> kernel alloc, three dependency cuts and twelve-file formatting pass. Minimal has
+> its two known warnings. One stale final driver binding-count assertion was fixed;
+> an initial short-budget wave job timed out at build and passed unchanged on retry.
+> All owned outputs were fully read and ACKed; no owned jobs remain running.
+> Nineteen owned paths remain unstaged: twelve Rust (one new Strategy leaf) and seven
+> docs, scoped index empty. No Store/schema/wire/manifest/lockfile/dependency change.
+> Next: checked native Toolset selection through the original ToolRegistry, retaining
+> exact cached specs/registration/authority proof without callback or grant capture.
+> Model declaration and current callability remain distinct; omission is not
+> revocation/retirement. Pipeline/controller Strategy, concrete State values,
+> auxiliary selection, admitted overlap and HP-1–3/V1–V7 remain open.
 > Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md)
 > for exact checks and next work. The recovery narrative and historical map below
@@ -1241,3 +1261,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `51ce053729da8b50e1f6f09a9dd0e90f88f7df95` | 2026-11-29 21:07:06 +08:00 | feat(context): admit explicit context selection and discard |
 | `1a6063bfa57fb7ba786e6b29b0c893e471ce9d0c` | 2026-11-29 21:44:56 +08:00 | feat(context): preserve exact native context prefixes |
 | `ba2caacaf780c252dd297707d017601aacafbe85` | 2026-11-29 22:56:45 +08:00 | feat(harness): activate checked native context selections |
+| `bfcb44277c048c33077f0996fe457eb2cdfead7d` | 2026-11-29 23:34:26 +08:00 | fix(context): retain admitted selection across authority segments |

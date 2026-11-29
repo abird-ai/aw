@@ -1416,7 +1416,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   selection, later segments, State values/CAS/migration, independent auxiliary
   selection, admitted overlap and generalized retirement remain open.
 
-### Implemented admitted Context retention across authority segments (uncommitted)
+### Implemented admitted Context retention across authority segments (`bfcb442`)
 
 - Original Agent retains initial selected blocks locally through the active Turn.
   Later provider-authority rebuilds preserve exact wrappers/IDs/order/repeats/prefixes
@@ -1435,6 +1435,37 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - State investigation still found no existing mutable extension-value consumer.
   Follow the plan's existing gate: select a real consumer before value/CAS/recovery
   code; preserve distinct Agent/configuration/history/presentation owners.
+
+### Implemented native original-loop scheduling Strategy (uncommitted)
+
+- Concrete `LoopStrategy` contains validated existing ToolParallelism only. Its
+  exact typed key/descriptor/facade/reader compose under the original atomic
+  ExtensionRegistry and NativeDefinition/StagedRegistry custody; no new loop,
+  arbitrary Strategy callback, budget owner or execution ledger is introduced.
+- Checked snapshot preparation resolves every declared Strategy and retains the
+  selected root's exact allocation. Foreign/abandoned keys, wrong revisions and
+  swallowed lookup errors refuse. Original native withdrawal fences remain.
+- Staged installation validates all original ToolPolicyLifecycle listeners before
+  Store binding CAS. Rejection/drop is inert; accepted installation uses the existing
+  non-failing local apply phase. Unchanged Strategy retains its actual Arc/custody.
+  Original captures and out-of-lock retirement guards include Strategy.
+- Changed selected Strategy/Context/Hooks use the existing native activation path.
+  Every unchanged component's full dependencies remain exact; route/toolset stay
+  installed. Replay, current authority, drain/quiescence and CAS remain original.
+  Driver root comparison includes Strategy, preserving native/shared/attached/MCP
+  behavior and self-MCP refusal before resolver or enqueue.
+- Fresh execution removes managed selection/pin/custody while retaining its current
+  ToolPolicy resource snapshot and shared host lifecycles. This is distinct from
+  Context's fixed-builder fallback; it does not restore pre-adoption scheduling.
+- Actual original-loop read waves prove changed scheduling while original grants,
+  intents, receipt order and revocation remain authoritative. Native tests qualify
+  rejected/drop preparation, unchanged dependencies, replay, rollback and restart.
+  No Store/wire/dependency change; pipeline/controller Strategy stays open.
+- The next candidate is checked native Toolset selection over the original
+  ToolRegistry, retaining cached specs, exact registration and original authority
+  proof without grant capture or Tool callbacks. Model declaration and current
+  callability stay distinct; omission is not revocation/retirement. Do not introduce
+  ToolLoadout, auto-grant via register_host_tool, or replace frozen registrations.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

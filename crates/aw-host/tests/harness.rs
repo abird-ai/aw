@@ -2,8 +2,8 @@
 
 use aw_agent_core::{
     ContextFuture, ContextInput, ContextProgram, ContextProjection, EventKey, Extension,
-    ExtensionRegistry, StateContract, StateScope, View, ViewFailure, ViewHandle, ViewOutcome,
-    ViewRegistry,
+    ExtensionRegistry, LoopStrategy, StateContract, StateScope, ToolParallelism, View, ViewFailure,
+    ViewHandle, ViewOutcome, ViewRegistry,
 };
 use aw_control::{
     ComponentBinding, ComponentRef, ComponentRole, DecimalU64, HarnessDefinition, HarnessField,
@@ -160,6 +160,7 @@ impl NativeMemory {
 
 struct SnapshotComponents {
     context: Arc<NativeContext>,
+    strategy: Arc<LoopStrategy>,
     event: EventKey<String>,
     indexer: Arc<NativeIndexer>,
     view: Arc<ProjectSummary>,
@@ -345,13 +346,23 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         schema_version: 7,
         semantic_contract: "accepted-decisions-v1".into(),
     };
-    let (context_key, event, handler, snapshot_view, hook, format_hook, state) = root
+    let (context_key, strategy_key, event, handler, snapshot_view, hook, format_hook, state) = root
         .register("example.native", Some(0), |registration| {
             let context = registration.context(
                 "context",
                 "context-v1",
                 1,
                 NativeContext(context_calls.clone()),
+            )?;
+            let strategy = registration.loop_strategy(
+                "strategy",
+                "strategy-v1",
+                1,
+                LoopStrategy::new(ToolParallelism {
+                    max_parallel_reads: 1,
+                    allow_parallel_shell: false,
+                    max_parallel_shell: 1,
+                })?,
             )?;
             let event = registration.event_type::<String>("accepted", 1)?;
             let subject = aw_tools::event_subject::EventSubject::from_resource_ref(
@@ -393,11 +404,21 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                 state_contract.clone(),
                 original_state.clone(),
             )?;
-            Ok((context, event, handler, view, hook, format_hook, state))
+            Ok((
+                context,
+                strategy,
+                event,
+                handler,
+                view,
+                hook,
+                format_hook,
+                state,
+            ))
         })
         .unwrap();
     let snapshot = root.snapshot().unwrap();
     let context_ref = component(ComponentRole::Context, "context", "context-v1");
+    let strategy_ref = component(ComponentRole::Strategy, "strategy", "strategy-v1");
     let event_ref = component(ComponentRole::Event, "accepted", "event-v1");
     let handler_ref = component(ComponentRole::EventHandler, "indexer", "indexer-v1");
     let view_ref = component(ComponentRole::View, "project-summary", "projection-v1");
@@ -441,6 +462,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let resolve = |resolver: &mut SnapshotResolver<'_>| {
         let components = SnapshotComponents {
             context: resolver.context(&context_ref, &context_key)?,
+            strategy: resolver.loop_strategy(&strategy_ref, &strategy_key)?,
             event: resolver.event_type(&event_ref, &event)?,
             indexer: resolver.event_handler(&handler_ref, &handler)?,
             view: resolver.view(&view_ref, &snapshot_view)?,
@@ -452,6 +474,11 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             &resolver.hook(&hook_ref, &hook)?
         ));
         assert!(Arc::ptr_eq(&components.state, &original_state));
+        assert!(Arc::ptr_eq(
+            &components.strategy,
+            &snapshot.loop_strategy(&strategy_key)?
+        ));
+        assert_eq!(components.strategy.parallelism().max_parallel_reads, 1);
         assert!(Arc::ptr_eq(
             &components.context,
             &snapshot.context(&context_key)?
@@ -510,6 +537,52 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     )
     .is_err());
     assert!(root.contexts().remove(&context_key, Some(1)).is_err());
+
+    // Strategy metadata resolves the exact original-loop implementation, without
+    // invoking scheduling or borrowing a similarly named foreign registration.
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: strategy_ref.clone(),
+            dependencies: vec![],
+        }],
+        snapshot.clone(),
+        |_| Ok(()),
+    )
+    .is_err());
+    let mut wrong_strategy = strategy_ref.clone();
+    wrong_strategy.revision = "strategy-v2".into();
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: wrong_strategy.clone(),
+            dependencies: vec![],
+        }],
+        snapshot.clone(),
+        |resolver| resolver.loop_strategy(&wrong_strategy, &strategy_key),
+    )
+    .is_err());
+    let foreign_strategy = ExtensionRegistry::new()
+        .register("example.native", Some(0), |registration| {
+            registration.loop_strategy(
+                "strategy",
+                "strategy-v1",
+                1,
+                LoopStrategy::new(ToolParallelism::default())?,
+            )
+        })
+        .unwrap();
+    assert_eq!(foreign_strategy.descriptor(), strategy_key.descriptor());
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            assert!(resolver
+                .loop_strategy(&strategy_ref, &foreign_strategy)
+                .is_err());
+            resolve(resolver)
+        },
+    )
+    .is_err());
+    assert!(root.strategies().remove(&strategy_key, Some(1)).is_err());
 
     // The value schema is independent of the native component contract. Equal
     // schemas do not make another semantic meaning or sharing scope acceptable.
@@ -629,6 +702,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         snapshot.clone(),
         |resolver| {
             resolver.context(&context_ref, &context_key)?;
+            resolver.loop_strategy(&strategy_ref, &strategy_key)?;
             resolver.event_type(&event_ref, &event)?;
             resolver.event_handler(&handler_ref, &handler)?;
             resolver.view(&view_ref, &snapshot_view)?;
@@ -796,6 +870,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                 drop(resolver.hook(&format_ref, &format_hook)?);
                 Ok(SnapshotComponents {
                     context: resolver.context(&context_ref, &context_key)?,
+                    strategy: resolver.loop_strategy(&strategy_ref, &strategy_key)?,
                     event: resolver.event_type(&event_ref, &event)?,
                     indexer: resolver.event_handler(&handler_ref, &handler)?,
                     view: resolver.view(&view_ref, &snapshot_view)?,

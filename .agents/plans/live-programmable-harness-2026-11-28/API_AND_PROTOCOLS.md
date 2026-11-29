@@ -2376,7 +2376,7 @@ source lookup, editing/ranges, paid compression, later authority-segment retenti
 independent guardian/delegated selection, live State value migration or admitted
 old/new overlap.
 
-### Implemented admitted Context retention across authority segments (uncommitted)
+### Implemented admitted Context retention across authority segments (`bfcb442`)
 
 The original Agent retains its initial selected `ContextBlock`s locally for the
 active Turn. Later provider-identity changes rebuild from those same blocks and
@@ -2407,6 +2407,70 @@ harnesses continue refusing provider-identity changes. It does not permit mid-Tu
 Context reselection, new Context admission during a Steer, interrupted-Turn replay,
 arbitrary text edits or wider source selection. No Store/schema/wire/dependency
 change is required. The original TurnMachine, journal and Store remain owners.
+
+### Implemented native original-loop scheduling Strategy (uncommitted)
+
+`LoopStrategy` is immutable, validated `ToolParallelism` for the original Agent
+loop: bounded read waves, eligible shell parallelism and their existing resource
+ceilings. It adds no execution engine or arbitrary callback. `HarnessLimits`
+continues owning round/call budgets; ToolPolicy, ToolRegistry, ToolBindingAuthority,
+TurnMachine, intents, receipts, cancellation and current grants keep their owners.
+`aw_policy::Strategy` remains a separate policy concept.
+
+`LoopStrategyKey`, descriptor, registry facade and reader reuse original
+`NativeDefinition`, `StagedRegistry` and ExtensionRegistry publication. The root
+exposes `strategies()`, registration contributes `loop_strategy(...)`, and owned
+snapshots resolve an exact private key plus contract and implementation revision.
+Distinct implementation revisions can coexist; abandoned or foreign keys refuse.
+Definitions grant no execution or authority. Existing Arc/Weak/readers/snapshots
+retain the conservative withdrawal boundary.
+
+`SnapshotResolver::loop_strategy` resolves every declared Strategy against the
+same coherent native snapshot and records sticky lookup failures. Preparation
+retains the allocation selected by the existing definition's Strategy root.
+Legacy trusted fixed bundles remain supported but cannot replace Strategy using
+portable metadata alone.
+
+`FrozenHarnessInstallation::with_loop_strategy` validates the complete resource
+snapshot through all original `ToolPolicyLifecycle` listeners before binding CAS.
+Rejected or dropped preparation changes neither policy nor listeners. Successful
+installation uses their existing non-failing local apply phase. Unchanged selected
+Strategy retains its original Arc and custody, even when new preparation offers
+another allocation with equal metadata. Execution captures and out-of-lock native
+retention include Strategy. A fresh execution identity drops managed Strategy
+handles, pin and custody while retaining its existing current ToolPolicy resource
+snapshot and shared host lifecycles; it does not reset to pre-adoption scheduling.
+
+Native activation now permits changed selected Strategy, Context and Hook roots.
+Every unchanged reference retains its complete dependencies; route/toolset remain
+exact. Original CAS/replay, admission/quiescence and current authority remain.
+Historical replay never reapplies scheduling. The original adopted driver's
+unchanged-composition shortcut compares the Strategy root as well, so a root-only
+switch with an identical component graph reaches trusted native preparation.
+Configured shared Control, attached Rust and MCP use the existing path; self-MCP
+busy refusal still precedes resolution and enqueue.
+
+Actual original-loop tests prove serial versus two-wide read execution, original
+intent-before-effect and ordered-receipt behavior, inert rejection/drop and current
+grant revocation before the next batch's intents/effects. Host fixtures qualify
+checked resolution, lifecycle refusal before CAS, unchanged dependencies, replay,
+rollback and exact restart. This slice changes no Store/schema, wire, manifest or
+dependency contract. Pipeline/controller Strategy, Toolset selection, independent
+auxiliary selection, admitted old/new overlap and full foundation exit remain open.
+
+#### Next checked Toolset boundary
+
+The audit identifies the original ToolRegistry as the owner. A native selection
+must capture cached Tool specs and exact per-registration identity plus proof of
+that original authority owner; it must not freeze actor-specific grants or add a
+parallel ToolLoadout/Toolset registry. Keep model-declared selection distinct from
+current callability: provider-proposed undeclared Tools must refuse before Hooks,
+intents or effects, while existing grant, effect and Envelope checks remain current.
+Omitting model visibility does not revoke or retire a registration. Same-name
+replacement and mutation of frozen registrations remain refused. Capture must
+not invoke Tool callbacks (`spec`, `is_available`, validation or execution), and
+must not call `register_host_tool`, which grants host authority. Select one real
+consumer through the original owner before implementing this next slice.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

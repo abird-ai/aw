@@ -7,7 +7,8 @@
 
 use aw_agent_core::{
     ContextProgram, ContextProgramKey, Error, EventHandlerKey, EventKey, EventPayload, Extension,
-    ExtensionRegistrySnapshot, HookKey, NativeStateKey, Result, StateContract, View, ViewHandle,
+    ExtensionRegistrySnapshot, HookKey, LoopStrategy, LoopStrategyKey, NativeStateKey, Result,
+    StateContract, View, ViewHandle,
 };
 use aw_control::ComponentRole;
 pub use aw_control::{
@@ -20,6 +21,7 @@ use std::{collections::BTreeMap, sync::Arc};
 struct NativeSelections {
     hooks: BTreeMap<ComponentRef, Arc<dyn Extension>>,
     contexts: BTreeMap<ComponentRef, Arc<dyn ContextProgram>>,
+    strategies: BTreeMap<ComponentRef, Arc<LoopStrategy>>,
 }
 
 struct Frozen<T> {
@@ -71,13 +73,13 @@ impl<T> FrozenComponents<T> {
     /// Resolve a native bundle against one owned coherent definition snapshot.
     ///
     /// The graph is validated before the trusted host callback runs. Every
-    /// declared Event, EventHandler, View, Hook, Context and State must resolve
+    /// declared Event, EventHandler, View, Hook, Context, Strategy and State must resolve
     /// through its exact typed key with matching role, namespace, local ID and
     /// contract version.
     /// Errors abort construction even when the callback catches them. Other
     /// roles retain the trusted host attestation contract of [`Self::new`].
     ///
-    /// Hook, Context and State revisions must match the stable token recorded
+    /// Hook, Context, Strategy and State revisions must match the stable token recorded
     /// with the native entry. State additionally requires an exact expected owner
     /// contract; its value schema is independent of the component contract version.
     /// Other implementation revisions and all dependency declarations remain host
@@ -107,6 +109,7 @@ impl<T> FrozenComponents<T> {
                             | ComponentRole::View
                             | ComponentRole::Hook
                             | ComponentRole::Context
+                            | ComponentRole::Strategy
                             | ComponentRole::State
                     )
                 })
@@ -182,6 +185,11 @@ impl<T> FrozenComponents<T> {
         if self.inner._snapshot.is_some() && context_program.is_none() {
             missing.push(context_ref.clone());
         }
+        let strategy_ref = &metadata.definition.as_definition().strategy;
+        let loop_strategy = self.inner.selections.strategies.get(strategy_ref).cloned();
+        if self.inner._snapshot.is_some() && loop_strategy.is_none() {
+            missing.push(strategy_ref.clone());
+        }
         missing.sort_unstable();
         missing.dedup();
 
@@ -190,6 +198,7 @@ impl<T> FrozenComponents<T> {
             installed: self.inner.clone(),
             ordered_hooks,
             context_program,
+            loop_strategy,
         });
         Ok(HarnessResolution {
             summary: HarnessResolutionSummary {
@@ -377,6 +386,37 @@ impl SnapshotResolver<'_> {
         Ok(program)
     }
 
+    /// Resolve exact scheduling for the original Agent loop; invokes no work.
+    pub fn loop_strategy(
+        &mut self,
+        reference: &ComponentRef,
+        key: &LoopStrategyKey,
+    ) -> Result<Arc<LoopStrategy>> {
+        let result = (|| {
+            let index = self.declared(reference, ComponentRole::Strategy)?;
+            let strategy = self.snapshot.loop_strategy(key)?;
+            let descriptor = key.descriptor();
+            Self::validate_contract(
+                reference,
+                &descriptor.extension,
+                &descriptor.id,
+                descriptor.contract_version,
+            )?;
+            if reference.revision != descriptor.implementation_revision {
+                return Err(Error::Conflict(
+                    "snapshot loop Strategy revision differs from declared component",
+                ));
+            }
+            Ok((index, strategy))
+        })();
+        let strategy = self.record(result)?;
+        self.selections
+            .strategies
+            .entry(reference.clone())
+            .or_insert_with(|| strategy.clone());
+        Ok(strategy)
+    }
+
     /// Resolve the original application's typed State owner without reading or
     /// writing its value. Exact declaration equality does not prove allocation
     /// isolation, safe concurrent writers, current authority or migration safety.
@@ -464,7 +504,7 @@ impl HarnessResolutionSummary {
     }
 
     /// Exact references absent from the frozen installation, in canonical order.
-    /// This includes schema-2 hooks and snapshot Context roots without a checked
+    /// This includes schema-2 hooks and snapshot Context/Strategy roots without a checked
     /// native implementation.
     pub fn missing(&self) -> &[ComponentRef] {
         &self.missing
@@ -495,6 +535,7 @@ pub struct PreparedHarness<T> {
     installed: Arc<Frozen<T>>,
     ordered_hooks: Option<Vec<Arc<dyn Extension>>>,
     context_program: Option<Arc<dyn ContextProgram>>,
+    loop_strategy: Option<Arc<LoopStrategy>>,
 }
 
 impl<T> Clone for PreparedHarness<T> {
@@ -504,6 +545,7 @@ impl<T> Clone for PreparedHarness<T> {
             installed: self.installed.clone(),
             ordered_hooks: self.ordered_hooks.clone(),
             context_program: self.context_program.clone(),
+            loop_strategy: self.loop_strategy.clone(),
         }
     }
 }
@@ -528,6 +570,11 @@ impl<T> PreparedHarness<T> {
     #[cfg(feature = "service")]
     pub(crate) fn context_program(&self) -> Option<&Arc<dyn ContextProgram>> {
         self.context_program.as_ref()
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn loop_strategy(&self) -> Option<&Arc<LoopStrategy>> {
+        self.loop_strategy.as_ref()
     }
 
     /// The trusted host's original concrete handles, with their normal contracts.

@@ -6,7 +6,67 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current admitted Context retention checkpoint — 2026-11-29
+## Current native loop Strategy checkpoint — 2026-11-29
+
+`bfcb44277c048c33077f0996fe457eb2cdfead7d`
+(`fix(context): retain admitted selection across authority segments`), exact parent
+`ba2caacaf780c252dd297707d017601aacafbe85`, author time **23:34:26 +08:00**.
+Exactly thirteen owned paths and the SSH signature verified; unrelated staging
+remained opaque. Existing `main` is **13 ahead / 0 behind** locally recorded
+`origin/main` at `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The prior admitted Context retention slice and its 38-test qualification are signed.
+
+The following native original-loop scheduling Strategy slice is **uncommitted**:
+
+- Immutable LoopStrategy contains validated existing ToolParallelism. Exact native
+  keys, descriptors, facade and reader reuse ExtensionRegistry/NativeDefinition/
+  StagedRegistry publication and custody. No new loop, budgets or execution owner.
+- Coherent snapshot preparation checks every declared Strategy and selects its
+  exact native root. Original ToolPolicyLifecycle validation happens before Store
+  binding CAS; rejection/drop is inert and installation uses non-failing local apply.
+- Changed Strategy/Context/Hooks use the original Agent and adopted driver through
+  native/shared Control/attached Rust/MCP. Unchanged references keep complete
+  dependencies and unchanged selections keep actual Arc/custody. Route/toolset stay
+  exact. Existing replay, authority, quiescence and self-MCP busy refusal remain.
+- Actual original-loop execution changes serial reads to two-wide waves. Original
+  intents precede effects, receipts retain order, and current grant revocation
+  denies the next batch before intents/effects. Original ToolRegistry and
+  ToolBindingAuthority remain authoritative.
+- Capture and out-of-lock retirement retain Strategy custody. Fresh execution
+  inherits current ToolPolicy resource values/shared host lifecycles while carrying
+  no managed Strategy handle, pin or custody; it does not restore pre-adoption policy.
+
+**27 distinct tests pass:** 2 core registry, 22 original read waves, 2 native host,
+1 configured driver with attached Rust/MCP. Two strict core Clippy cuts and three
+strict host feature checks pass warning-free. Default/minimal CLI, kernel alloc and
+three normal dependency cuts pass; minimal retains its two known warnings.
+Twelve-file formatting and scoped whitespace pass. One final driver fixture
+binding-count expectation was corrected; an initial wave job timed out during
+Cargo lock/build under a short budget, then passed unchanged. Full owned job output,
+including failures, was inspected and ACKed. No owned jobs remain running.
+
+Nineteen owned paths remain unstaged: twelve Rust plus seven docs, including new
+`crates/aw-agent-core/src/loop_strategy_registry.rs`; eighteen tracked modifications
+and one untracked file, scoped index empty. Product 0.15.0 / Store70 / existing
+conditional archive v4 and replica v5 / JSONL v1 remain. No Store/schema/wire,
+manifest, lockfile or dependency change. Rust/Cargo 1.95.0 tested; pinned 1.98.1 and
+broader workspace/platform/performance qualification remain open.
+
+**Next:** checked native Toolset selection through the original ToolRegistry.
+Capture cached specs, exact registration and original authority proof without
+Tool callbacks or actor-grant snapshots. Separate model-declared selection from
+current callability; undeclared provider proposals must refuse before Hooks/intents/
+effects. Omission is not revocation/retirement. Preserve frozen-registration and
+same-name replacement fences; do not add ToolLoadout or auto-grant through
+register_host_tool. Re-read the actual ToolsetSpec and owners before implementation.
+
+Pipeline/controller Strategy, broader Context/new mid-Turn admission, interrupted
+replay, concrete State values/CAS/recovery/migration, independent auxiliary
+selection, admitted old/new overlap, generalized retirement and HP-1–3/V1–V7 remain
+open. No second commit or push. UX/staging, unrelated work and frozen physical
+Sandbox preserved. The dated sections below retain prior-turn evidence.
+
+## Prior admitted Context retention checkpoint — 2026-11-29
 
 `ba2caacaf780c252dd297707d017601aacafbe85`
 (`feat(harness): activate checked native context selections`), exact parent

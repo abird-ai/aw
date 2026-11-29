@@ -89,6 +89,7 @@ impl DriverHarnessActivator {
         // the original activation service; this only avoids unnecessary work.
         if before.definition_schema == after.definition_schema
             && before.context == after.context
+            && before.strategy == after.strategy
             && before.hooks == after.hooks
             && before.components == after.components
         {

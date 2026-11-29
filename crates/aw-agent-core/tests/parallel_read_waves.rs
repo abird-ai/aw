@@ -52,6 +52,7 @@ impl Drop for ActiveRead {
 enum Behavior {
     Immediate,
     Barrier(Arc<Barrier>, Duration),
+    SwitchableBarrier(Arc<AtomicBool>, Arc<Barrier>),
     Hang,
     Fail,
     ErrorOutput,
@@ -122,6 +123,12 @@ impl Tool for FixtureTool {
                     tokio::time::sleep(*delay).await;
                     Ok(ToolOutput::text(format!("out:{}", self.name)))
                 }
+                Behavior::SwitchableBarrier(enabled, barrier) => {
+                    if enabled.load(Ordering::SeqCst) {
+                        barrier.wait().await;
+                    }
+                    Ok(ToolOutput::text(format!("out:{}", self.name)))
+                }
                 Behavior::Hang => pending::<Result<ToolOutput>>().await,
                 Behavior::Fail => Err(Error::Transport("R9 test-only tool crash")),
                 Behavior::ErrorOutput => Ok(ToolOutput::error("fixture-error")),
@@ -168,7 +175,12 @@ impl Provider for Script {
         Box::pin(async move {
             self.proof.provider_calls.fetch_add(1, Ordering::SeqCst);
             self.requests.lock().unwrap().push(messages.to_vec());
-            if messages.iter().any(|message| message.role == Role::Tool) {
+            if messages
+                .iter()
+                .rev()
+                .take_while(|message| message.role != Role::User)
+                .any(|message| message.role == Role::Tool)
+            {
                 sink("complete")?;
                 Ok(ModelReply {
                     meta: CompletionMeta {
@@ -211,8 +223,38 @@ struct Journal {
     fail_receipt: Option<usize>,
     intents: AtomicUsize,
     receipts: AtomicUsize,
+    harness: Option<Arc<Mutex<HarnessExecutionPin>>>,
 }
 impl TurnJournal for Journal {
+    fn validate_harness<'a>(
+        &'a self,
+        _: &'a InvocationIdentity,
+        _: &'a str,
+        harness: Option<&'a HarnessExecutionPin>,
+    ) -> JournalFuture<'a, ()> {
+        Box::pin(async move {
+            let expected = self.harness.as_ref().map(|pin| pin.lock().unwrap().clone());
+            if harness != expected.as_ref() {
+                return Err(Error::Denied(
+                    "fixture harness differs from original journal",
+                ));
+            }
+            Ok(())
+        })
+    }
+    fn begin_with_harness<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: HarnessExecutionPin,
+    ) -> JournalFuture<'a, ()> {
+        Box::pin(async move {
+            self.validate_harness(&start.identity, &start.prompt, Some(&harness))
+                .await?;
+            self.proof
+                .emit(format!("harness:{}", harness.binding_revision));
+            self.begin(start).await
+        })
+    }
     fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             self.proof.emit("turn.begin");
@@ -277,6 +319,13 @@ struct Config {
 }
 type Requests = Arc<Mutex<Vec<Vec<Message>>>>;
 fn setup(config: Config) -> (Agent, Arc<Proof>, Requests) {
+    setup_with_native(config, None)
+}
+struct NativeSetup {
+    pin: Arc<Mutex<HarnessExecutionPin>>,
+    lifecycle: Arc<dyn ToolPolicyLifecycle>,
+}
+fn setup_with_native(config: Config, native: Option<NativeSetup>) -> (Agent, Arc<Proof>, Requests) {
     let proof = Arc::new(Proof::default());
     proof.model_parallel.store(true, Ordering::SeqCst);
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -303,6 +352,9 @@ fn setup(config: Config) -> (Agent, Arc<Proof>, Requests) {
         AgentOptions::new("p", "m"),
     )
     .tool_policy(policy);
+    if let Some(native) = &native {
+        builder = builder.tool_policy_lifecycle(native.lifecycle.clone());
+    }
     let mut registered = std::collections::BTreeSet::new();
     for (name, effect, behavior) in &config.names {
         if !registered.insert(*name) {
@@ -325,6 +377,7 @@ fn setup(config: Config) -> (Agent, Arc<Proof>, Requests) {
                 fail_receipt: config.fail_receipt,
                 intents: AtomicUsize::new(0),
                 receipts: AtomicUsize::new(0),
+                harness: native.map(|native| native.pin),
             })),
         )
         .unwrap();
@@ -336,7 +389,11 @@ fn prompt<'a>(agent: &'a mut Agent) -> impl Future<Output = Result<Turn>> + 'a {
 fn verify_context(requests: &Arc<Mutex<Vec<Vec<Message>>>>, expected: &[&str]) {
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    let tool_results = requests[1]
+    let current = requests[1]
+        .iter()
+        .rposition(|message| message.role == Role::User)
+        .unwrap();
+    let tool_results = requests[1][current + 1..]
         .iter()
         .filter(|m| m.role == Role::Tool)
         .collect::<Vec<_>>();
@@ -604,6 +661,200 @@ async fn parallelism_one_preserves_sequential_path_without_read_wave_events() {
         .any(|event| matches!(event, Event::ReadWaveStarted(_))));
     verify_context(&requests, &["r0", "r1"]);
 }
+#[tokio::test]
+async fn native_loop_strategy_changes_original_read_waves_without_changing_grants() {
+    #[derive(Default)]
+    struct Lifecycle {
+        reject: AtomicBool,
+        applied: Mutex<Vec<ToolParallelism>>,
+    }
+    impl ToolPolicyLifecycle for Lifecycle {
+        fn validate_parallelism(&self, _: ToolParallelism) -> Result<()> {
+            if self.reject.load(Ordering::SeqCst) {
+                Err(Error::Denied("fixture runtime cannot accept parallelism"))
+            } else {
+                Ok(())
+            }
+        }
+        fn apply_parallelism(&self, next: ToolParallelism) {
+            self.applied.lock().unwrap().push(next);
+        }
+    }
+
+    let serial = ToolParallelism {
+        max_parallel_reads: 1,
+        ..ToolParallelism::default()
+    };
+    let bounded = ToolParallelism {
+        max_parallel_reads: 2,
+        ..serial
+    };
+    let first = HarnessExecutionPin {
+        revision: "native-loop-serial".into(),
+        digest: "1".repeat(64),
+        binding_revision: 1,
+    };
+    let next = HarnessExecutionPin {
+        revision: "native-loop-bounded".into(),
+        digest: "2".repeat(64),
+        binding_revision: 2,
+    };
+    let limits = aw_agent_kernel::envelope::Budget {
+        max_model_rounds: 4,
+        max_tool_calls: 8,
+        max_children: 0,
+        max_depth: 0,
+        max_output_bytes: 4096,
+    };
+    let expected = Arc::new(Mutex::new(first.clone()));
+    let lifecycle = Arc::new(Lifecycle::default());
+    let enabled = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(2));
+    let (mut agent, proof, requests) = setup_with_native(
+        Config {
+            names: ["r0", "r1"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        name,
+                        ToolEffect::Read,
+                        Behavior::SwitchableBarrier(enabled.clone(), barrier.clone()),
+                    )
+                })
+                .collect(),
+            parallel: 1,
+            timeout: Duration::from_secs(1),
+            fail_intent: None,
+            fail_receipt: None,
+        },
+        Some(NativeSetup {
+            pin: expected.clone(),
+            lifecycle: lifecycle.clone(),
+        }),
+    );
+    let actor = PrincipalId::new("local").unwrap();
+    let authority = agent.tool_binding_authority();
+    let binding = authority.permitted_binding(&actor, "r0").unwrap();
+    agent
+        .prepare_frozen_harness(first.clone(), String::new(), limits, ())
+        .unwrap()
+        .with_loop_strategy(Arc::new(LoopStrategy::new(serial).unwrap()), Arc::new(()))
+        .unwrap()
+        .install();
+    assert_eq!(
+        prompt(&mut agent).await.unwrap().outcome,
+        Outcome::Completed
+    );
+    assert_eq!(proof.max_active.load(Ordering::SeqCst), 1);
+    assert!(!agent
+        .portable_trace()
+        .iter()
+        .any(|event| matches!(event, Event::ReadWaveStarted(_))));
+    assert!(proof.entries().iter().any(|row| row == "harness:1"));
+    verify_context(&requests, &["r0", "r1"]);
+
+    let strategy = Arc::new(LoopStrategy::new(bounded).unwrap());
+    drop(
+        agent
+            .prepare_frozen_harness_replacement(&first, next.clone(), String::new(), limits)
+            .unwrap()
+            .with_loop_strategy(strategy.clone(), Arc::new(()))
+            .unwrap(),
+    );
+    lifecycle.reject.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        agent
+            .prepare_frozen_harness_replacement(&first, next.clone(), String::new(), limits)
+            .unwrap()
+            .with_loop_strategy(strategy.clone(), Arc::new(())),
+        Err(Error::Denied("fixture runtime cannot accept parallelism"))
+    ));
+    assert_eq!(agent.harness_execution_pin(), Some(&first));
+    assert_eq!(agent.tool_parallelism(), serial);
+    assert_eq!(*lifecycle.applied.lock().unwrap(), [serial]);
+    authority.revalidate(&actor, &binding).unwrap();
+
+    lifecycle.reject.store(false, Ordering::SeqCst);
+    let installation = agent
+        .prepare_frozen_harness_replacement(&first, next.clone(), String::new(), limits)
+        .unwrap()
+        .with_loop_strategy(strategy, Arc::new(()))
+        .unwrap();
+    // The fixture journal's exact binding advances before runtime installation.
+    // Store CAS and replay are covered by the native host admission fixture.
+    *expected.lock().unwrap() = next.clone();
+    installation.install();
+    assert_eq!(agent.harness_execution_pin(), Some(&next));
+    assert_eq!(agent.tool_parallelism(), bounded);
+    assert_eq!(*lifecycle.applied.lock().unwrap(), [serial, bounded]);
+    authority.revalidate(&actor, &binding).unwrap();
+
+    proof.log.lock().unwrap().clear();
+    requests.lock().unwrap().clear();
+    proof.max_active.store(0, Ordering::SeqCst);
+    proof.effects.store(0, Ordering::SeqCst);
+    enabled.store(true, Ordering::SeqCst);
+    let turn = tokio::time::timeout(Duration::from_secs(2), prompt(&mut agent))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    assert_eq!(proof.max_active.load(Ordering::SeqCst), 2);
+    assert_eq!(proof.effects.load(Ordering::SeqCst), 2);
+    assert_eq!(proof.active.load(Ordering::SeqCst), 0);
+    let log = proof.entries();
+    assert!(log.iter().any(|row| row == "harness:2"));
+    let first_effect = log
+        .iter()
+        .position(|row| row.starts_with("effect:"))
+        .unwrap();
+    assert_eq!(
+        log[..first_effect]
+            .iter()
+            .filter(|row| row.starts_with("intent:"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|row| row.starts_with("receipt:"))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["receipt:r0:Succeeded", "receipt:r1:Succeeded"]
+    );
+    assert_eq!(
+        agent
+            .portable_trace()
+            .iter()
+            .filter(|event| matches!(event, Event::ReadWaveStarted(_)))
+            .count(),
+        1
+    );
+    verify_context(&requests, &["r0", "r1"]);
+
+    agent
+        .revoke_registered_source_tool(&actor, "r0", &ToolSource::trusted_host())
+        .unwrap();
+    assert!(authority.revalidate(&actor, &binding).is_err());
+    assert!(authority.permitted_binding(&actor, "r1").is_ok());
+    proof.log.lock().unwrap().clear();
+    proof.effects.store(0, Ordering::SeqCst);
+    enabled.store(false, Ordering::SeqCst);
+    let turn = prompt(&mut agent).await.unwrap();
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    assert_eq!(proof.effects.load(Ordering::SeqCst), 0);
+    assert!(!proof.entries().iter().any(|row| row.starts_with("intent:")));
+    assert_eq!(
+        proof
+            .entries()
+            .iter()
+            .filter(|row| row.as_str() == "tool.denied")
+            .count(),
+        2,
+        "the complete proposed batch is denied before effects"
+    );
+}
+
 #[tokio::test]
 async fn failed_second_read_intent_blocks_all_read_effects() {
     let (mut agent, proof, _) = setup(Config {

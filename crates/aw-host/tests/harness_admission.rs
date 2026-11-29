@@ -5,8 +5,9 @@ use aw_agent_core::{
     Agent, AgentOptions, CompletionMeta, ContextFuture, ContextInput, ContextPrefix,
     ContextProgram, ContextProgramKey, ContextProjection, Extension, ExtensionRegistry,
     HookContext, HookEvent, HookFlow, HookFuture, HookKey, HookStage, InstructionFuture,
-    InstructionHook, InstructionInput, InstructionProgram, InstructionProjection, Message,
-    PrincipalId, Role, View, ViewFailure, ViewHandle,
+    InstructionHook, InstructionInput, InstructionProgram, InstructionProjection, LoopStrategy,
+    LoopStrategyKey, Message, PrincipalId, Role, ToolParallelism, ToolPolicyLifecycle, View,
+    ViewFailure, ViewHandle,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
@@ -23,7 +24,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -142,12 +143,44 @@ impl ContextProgram for NativeContextProgram {
     }
 }
 
+const SERIAL_STRATEGY: ToolParallelism = ToolParallelism {
+    max_parallel_reads: 1,
+    allow_parallel_shell: false,
+    max_parallel_shell: 1,
+};
+const PARALLEL_STRATEGY: ToolParallelism = ToolParallelism {
+    max_parallel_reads: 4,
+    allow_parallel_shell: true,
+    max_parallel_shell: 2,
+};
+
+#[derive(Default)]
+struct SchedulingLifecycle {
+    reject_parallel: AtomicBool,
+    applied: Mutex<Vec<ToolParallelism>>,
+}
+impl ToolPolicyLifecycle for SchedulingLifecycle {
+    fn validate_parallelism(&self, next: ToolParallelism) -> aw_agent_core::Result<()> {
+        if self.reject_parallel.load(Ordering::Relaxed) && next.max_parallel_reads > 1 {
+            return Err(aw_agent_core::Error::Denied(
+                "parallel strategy unavailable",
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply_parallelism(&self, next: ToolParallelism) {
+        self.applied.lock().unwrap().push(next);
+    }
+}
+
 struct NativeComponents {
     _provider: Arc<RecordingProvider>,
     _hook: Arc<InstructionHook<NativeInstructionProgram>>,
     view_key: ViewHandle<NativeContextView>,
     audit_key: HookKey<NativePromptHook>,
     context_key: ContextProgramKey<NativeContextProgram>,
+    strategy_key: LoopStrategyKey,
     retired: Arc<AtomicUsize>,
 }
 impl Drop for NativeComponents {
@@ -210,7 +243,7 @@ fn frozen_components(
     order: Arc<Mutex<Vec<&'static str>>>,
 ) -> (FrozenComponents<NativeComponents>, ExtensionRegistry) {
     let registry = ExtensionRegistry::new();
-    let (context, view, hook, audit) = registry
+    let (context, strategy, view, hook, audit) = registry
         .register("fixture.native", Some(0), |registration| {
             let context = registration.context(
                 "original",
@@ -221,6 +254,12 @@ fn frozen_components(
                     prefix_bytes: None,
                     order: order.clone(),
                 },
+            )?;
+            let strategy = registration.loop_strategy(
+                "original",
+                "native-v1",
+                1,
+                LoopStrategy::new(SERIAL_STRATEGY)?,
             )?;
             let view = registration.view(
                 "context",
@@ -253,7 +292,7 @@ fn frozen_components(
                     order,
                 },
             )?;
-            Ok((context, view, hook, audit))
+            Ok((context, strategy, view, hook, audit))
         })
         .unwrap();
     let installed = FrozenComponents::from_snapshot(
@@ -263,6 +302,7 @@ fn frozen_components(
             // Resolve exact native membership, then release the returned Arc.
             // Registry/snapshot custody carries the View, with no extra Arc in T.
             drop(resolver.context(&definition.context, &context)?);
+            drop(resolver.loop_strategy(&definition.strategy, &strategy)?);
             drop(resolver.view(&context_view_reference(), &view)?);
             drop(resolver.hook(&audit_hook_reference(), &audit)?);
             Ok(NativeComponents {
@@ -271,6 +311,7 @@ fn frozen_components(
                 view_key: view.clone(),
                 audit_key: audit.clone(),
                 context_key: context.clone(),
+                strategy_key: strategy.clone(),
                 retired,
             })
         },
@@ -351,10 +392,11 @@ fn load_agent(
     branch: &str,
     provider: Arc<RecordingProvider>,
     hook: Option<Arc<NativePromptHook>>,
+    lifecycle: Arc<SchedulingLifecycle>,
 ) -> Agent {
     let mut options = AgentOptions::new("fixture", "model");
     options.system_prompt = "legacy instructions".into();
-    let mut builder = Agent::builder(provider, options);
+    let mut builder = Agent::builder(provider, options).tool_policy_lifecycle(lifecycle);
     if let Some(hook) = hook {
         builder = builder.shared_extension(hook);
     }
@@ -435,6 +477,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .harnesses()
         .prepare(&context, "native-candidate", definition.clone())
         .unwrap();
+    let lifecycle = Arc::new(SchedulingLifecycle::default());
     let mut agent = load_agent(
         &store,
         &caller,
@@ -443,7 +486,11 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         &branch.id,
         provider.clone(),
         Some(fixed_hook.clone()),
+        lifecycle.clone(),
     );
+    let tool_authority = agent.tool_binding_authority();
+    let original_tool_bindings = tool_authority.permitted_bindings(&caller).unwrap();
+    assert!(lifecycle.applied.lock().unwrap().is_empty());
     assert!(agent.frozen_provider_selection().unwrap().is_none());
     let original_identity = agent.default_identity().unwrap();
     assert!(service
@@ -492,6 +539,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         definition.instructions.join("\n\n")
     );
     assert_eq!(agent.options().max_output_bytes, 128);
+    assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
+    assert_eq!(*lifecycle.applied.lock().unwrap(), vec![SERIAL_STRATEGY]);
     let selected = agent.frozen_provider_selection().unwrap().unwrap();
     assert_eq!(selected.identity(), &original_identity);
     let idle_r1 = agent.auxiliary_executor().unwrap();
@@ -591,7 +640,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     // Publishing another implementation leaves the exact installed R1 handle
     // and the original shared Prompt pipeline unchanged.
     let next_hook_calls = Arc::new(AtomicUsize::new(0));
-    let (next_context, next_hook) = registry
+    let (next_context, next_strategy, next_hook) = registry
         .register("fixture.native", Some(1), |registration| {
             let context = registration.context(
                 "original",
@@ -602,6 +651,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                     prefix_bytes: Some(15),
                     order: order.clone(),
                 },
+            )?;
+            let strategy = registration.loop_strategy(
+                "original",
+                "native-v2",
+                1,
+                LoopStrategy::new(PARALLEL_STRATEGY)?,
             )?;
             let hook = registration.hook(
                 "context-prefix",
@@ -616,10 +671,15 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                     },
                 ),
             )?;
-            Ok((context, hook))
+            Ok((context, strategy, hook))
         })
         .unwrap();
     assert_eq!(next_hook.descriptor().implementation_revision, "hook-v2");
+    assert_eq!(
+        next_strategy.descriptor().implementation_revision,
+        "native-v2"
+    );
+    assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
     assert_eq!(registry.hooks().list().unwrap().len(), 3);
     let next_hook_weak = Arc::downgrade(&registry.hooks().get(&next_hook).unwrap());
     assert!(Arc::ptr_eq(
@@ -656,6 +716,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         replacement.instructions.join("\n\n")
     );
     assert_eq!(agent.options().max_output_bytes, 32);
+    assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
     assert_eq!(
         agent
             .frozen_provider_selection()
@@ -761,6 +822,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         ..old_context.clone()
     };
     changed_graph.context = new_context.clone();
+    let old_strategy = changed_graph.strategy.clone();
+    let new_strategy = ComponentRef {
+        revision: "native-v2".into(),
+        ..old_strategy.clone()
+    };
+    changed_graph.strategy = new_strategy.clone();
     let old_hook = context_hook_reference();
     let mut new_hook = old_hook.clone();
     new_hook.revision = "hook-v2".into();
@@ -770,6 +837,9 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         }
         if binding.component == old_hook {
             binding.component = new_hook.clone();
+        }
+        if binding.component == old_strategy {
+            binding.component = new_strategy.clone();
         }
         for dependency in &mut binding.dependencies {
             if *dependency == old_hook {
@@ -784,6 +854,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         changed_snapshot.clone(),
         |resolver| {
             drop(resolver.context(&new_context, &next_context)?);
+            drop(resolver.loop_strategy(&new_strategy, &next_strategy)?);
             drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
             drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
             resolver.hook(&new_hook, &next_hook)
@@ -822,9 +893,13 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(hook_calls.load(Ordering::Relaxed), 2);
     assert_eq!(next_hook_calls.load(Ordering::Relaxed), 0);
 
-    // Unchanged Context and Hook references retain their exact dependencies,
-    // even when both selected executable roles have checked replacement handles.
-    for unchanged_context in [true, false] {
+    // Every unchanged selected reference keeps its exact dependencies, even
+    // when other executable roles have checked replacement handles.
+    for (unchanged_context, unchanged_strategy, kind) in [
+        (true, false, "base"),
+        (false, false, "hook"),
+        (false, true, "strategy"),
+    ] {
         let mut incompatible = changed_prepared.definition().clone();
         let dependency_owner = if unchanged_context {
             incompatible.context = old_context.clone();
@@ -835,6 +910,15 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                 .unwrap()
                 .component = old_context.clone();
             old_context.clone()
+        } else if unchanged_strategy {
+            incompatible.strategy = old_strategy.clone();
+            incompatible
+                .components
+                .iter_mut()
+                .find(|binding| binding.component == new_strategy)
+                .unwrap()
+                .component = old_strategy.clone();
+            old_strategy.clone()
         } else {
             audit_hook_reference()
         };
@@ -855,6 +939,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                     &next_context
                 };
                 drop(resolver.context(&incompatible.context, key)?);
+                let strategy_key = if unchanged_strategy {
+                    &prepared.components().strategy_key
+                } else {
+                    &next_strategy
+                };
+                drop(resolver.loop_strategy(&incompatible.strategy, strategy_key)?);
                 drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
                 drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
                 resolver.hook(&new_hook, &next_hook)
@@ -870,11 +960,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             .harnesses()
             .prepare(
                 &context,
-                if unchanged_context {
-                    "changed-base-dependency"
-                } else {
-                    "changed-hook-dependency"
-                },
+                &format!("changed-{kind}-dependency"),
                 incompatible,
             )
             .unwrap();
@@ -886,11 +972,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             .harnesses()
             .activate_native(
                 &context,
-                if unchanged_context {
-                    "reject-base-dependency"
-                } else {
-                    "reject-hook-dependency"
-                },
+                &format!("reject-{kind}-dependency"),
                 &bad_request,
                 &bad_prepared,
                 &mut agent,
@@ -903,6 +985,32 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     }
     drop(changed_snapshot);
 
+    // The original scheduling owner can refuse a supported strategy before CAS.
+    // No partial native installation or lifecycle apply survives that refusal.
+    let applied_before = lifecycle.applied.lock().unwrap().len();
+    lifecycle.reject_parallel.store(true, Ordering::Relaxed);
+    let refused = service
+        .harnesses()
+        .activate_native(
+            &context,
+            "reject-loop-strategy",
+            &changed_request,
+            &changed_prepared,
+            &mut agent,
+        )
+        .err()
+        .expect("original lifecycle must reject unsupported scheduling");
+    assert!(refused
+        .to_string()
+        .contains("parallel strategy unavailable"));
+    assert_eq!(
+        service.harnesses().binding(&context, &canonical).unwrap(),
+        Some(binding2.clone())
+    );
+    assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
+    assert_eq!(lifecycle.applied.lock().unwrap().len(), applied_before);
+    lifecycle.reject_parallel.store(false, Ordering::Relaxed);
+
     let hook_activation = service
         .harnesses()
         .activate_native(
@@ -914,6 +1022,33 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(hook_activation.binding.binding_revision.get(), 3);
+    assert_eq!(agent.tool_parallelism(), PARALLEL_STRATEGY);
+    assert_eq!(
+        lifecycle.applied.lock().unwrap().last(),
+        Some(&PARALLEL_STRATEGY)
+    );
+    assert!(tool_authority
+        .downgrade()
+        .belongs_to(&agent.tool_binding_authority()));
+    assert_eq!(
+        tool_authority.permitted_bindings(&caller).unwrap(),
+        original_tool_bindings
+    );
+    let applied_after = lifecycle.applied.lock().unwrap().len();
+    assert_eq!(
+        service
+            .harnesses()
+            .activate_native(
+                &context,
+                "native-hook-install",
+                &changed_request,
+                &changed_prepared,
+                &mut agent,
+            )
+            .unwrap(),
+        hook_activation
+    );
+    assert_eq!(lifecycle.applied.lock().unwrap().len(), applied_after);
     let idle_r2 = agent.auxiliary_executor().unwrap();
     let target = store
         .context_target(&caller, &session.id, &branch.id)
@@ -1047,6 +1182,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(emptied.binding.binding_revision.get(), 4);
+    assert_eq!(agent.tool_parallelism(), PARALLEL_STRATEGY);
     let fourth = agent
         .prompt("fourth host-only turn", std::future::pending(), |_| Ok(()))
         .await
@@ -1100,11 +1236,22 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         definition.instructions.join("\n\n")
     );
     assert_eq!(agent.options().max_output_bytes, 128);
+    assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
+    let applied_before_replay = lifecycle.applied.lock().unwrap().len();
     let replay = service
         .harnesses()
         .activate_installed(&context, "native-activation", &activation, &mut agent)
         .unwrap();
     assert_eq!(replay, activated);
+    assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
+    assert_eq!(
+        lifecycle.applied.lock().unwrap().len(),
+        applied_before_replay
+    );
+    assert_eq!(
+        tool_authority.permitted_bindings(&caller).unwrap(),
+        original_tool_bindings
+    );
     assert_eq!(agent.harness_execution_pin().unwrap().binding_revision, 5);
     assert_eq!(
         agent.options().system_prompt,
@@ -1164,6 +1311,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     // Reopen restores only metadata. A legacy Agent cannot execute under its label.
     let store = SessionStore::open(&temp.0).unwrap();
     let service = Service::from_store(store.clone());
+    let restored_lifecycle = Arc::new(SchedulingLifecycle::default());
     let mut missing = load_agent(
         &store,
         &caller,
@@ -1172,6 +1320,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         &branch.id,
         provider.clone(),
         Some(fixed_hook.clone()),
+        restored_lifecycle.clone(),
     );
     assert!(missing
         .prompt("must not run", std::future::pending(), |_| Ok(()))
@@ -1212,6 +1361,11 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(restored, binding3);
+    assert_eq!(missing.tool_parallelism(), SERIAL_STRATEGY);
+    assert_eq!(
+        *restored_lifecycle.applied.lock().unwrap(),
+        vec![SERIAL_STRATEGY]
+    );
     assert_eq!(missing.harness_execution_pin().unwrap().binding_revision, 5);
     let fifth = missing
         .prompt("fifth exact turn", std::future::pending(), |_| Ok(()))

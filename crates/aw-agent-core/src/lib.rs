@@ -27,6 +27,7 @@ pub mod hooks;
 pub mod instructions;
 pub mod journal;
 pub mod limits;
+pub mod loop_strategy_registry;
 #[cfg(feature = "planner")]
 pub mod planner;
 pub mod provider;
@@ -91,6 +92,10 @@ pub use instructions::{
 pub use journal::{
     AuthorityBoundaryKind, AuthoritySegment, AuthoritySegmentEvidence, HistoryState, JournalEntry,
     JournalFuture, ModelInvocationAdmission, ToolSourceEvidence, TurnJournal, TurnStart,
+};
+pub use loop_strategy_registry::{
+    LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry,
+    LoopStrategyRegistryReader,
 };
 #[cfg(feature = "planner")]
 pub use planner::{PlannerExecutor, PlannerInput, PlannerJournal, PlannerResult};

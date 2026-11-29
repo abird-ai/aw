@@ -528,7 +528,7 @@ impl Agent {
         self.frozen_harness.as_ref().map(|harness| &harness.pin)
     }
 
-    /// Retain current Hook/Context selections and native custody across installation.
+    /// Retain current Hook/Context/Strategy selections and native custody across installation.
     /// Hosts release this opaque lifetime guard after leaving admission locks so
     /// final native cleanup cannot reenter a locked owner. It grants no access to
     /// the retained components and changes no execution or retirement policy.
@@ -538,6 +538,7 @@ impl Agent {
                 harness.effective_extensions.clone(),
                 harness._hook_custody.clone(),
                 harness.context.clone(),
+                harness.loop_strategy.clone(),
             )
         })
     }
@@ -616,6 +617,7 @@ impl Agent {
                 limits,
                 effective_extensions,
                 context: None,
+                loop_strategy: None,
                 _custody: custody.clone(),
                 _hook_custody: custody,
             },
@@ -663,6 +665,7 @@ impl Agent {
             limits,
             effective_extensions: current.effective_extensions.clone(),
             context: current.context.clone(),
+            loop_strategy: current.loop_strategy.clone(),
             _custody: current._custody.clone(),
             _hook_custody: current._hook_custody.clone(),
         };
@@ -761,6 +764,16 @@ impl Agent {
         self.options.max_output_bytes = harness.limits.max_output_bytes;
         self.tool_policy.max_model_rounds = harness.limits.max_model_rounds;
         self.tool_policy.max_tool_calls = harness.limits.max_tool_calls;
+        if let Some(selected) = &harness.loop_strategy {
+            let unchanged = self
+                .frozen_harness
+                .as_ref()
+                .and_then(|current| current.loop_strategy.as_ref())
+                .is_some_and(|current| Arc::ptr_eq(&current.strategy, &selected.strategy));
+            if !unchanged {
+                self.apply_tool_parallelism(selected.strategy.parallelism());
+            }
+        }
         // Release the previous custody only after every field and the exact pin
         // describe the installed execution; no retirement runs mid-installation.
         drop(self.frozen_harness.replace(harness));
@@ -807,7 +820,9 @@ impl Agent {
     /// Allocate a fresh Agent execution identity while preserving only the
     /// embedding host's provider/tool and fixed Hook/Context configuration. Conversation, journal,
     /// Session binding, causal execution scope, reconciliation state and
-    /// provider-private continuation and selected harness Hooks/Context are not carried across.
+    /// provider-private continuation and managed Hook/Context/Strategy handles are not carried across.
+    /// The current ToolPolicy resource snapshot and shared runtime lifecycles remain
+    /// host configuration; no selected Strategy identity or harness evidence is inherited.
     pub fn fresh_execution_identity(&self) -> Result<Self> {
         self.options.validate()?;
         self.tool_policy.validate()?;
@@ -892,15 +907,24 @@ impl Agent {
     /// validates the complete snapshot; publication happens only if all accept.
     pub fn set_tool_parallelism(&mut self, next: crate::ToolParallelism) -> Result<()> {
         self.require_unfrozen_harness()?;
+        self.validate_tool_parallelism(next)?;
+        self.apply_tool_parallelism(next);
+        Ok(())
+    }
+
+    pub(crate) fn validate_tool_parallelism(&self, next: crate::ToolParallelism) -> Result<()> {
         let next = next.validate()?;
         for lifecycle in &self.tool_policy_lifecycles {
             lifecycle.validate_parallelism(next)?;
         }
+        Ok(())
+    }
+
+    fn apply_tool_parallelism(&mut self, next: crate::ToolParallelism) {
         self.tool_policy.set_parallelism(next);
         for lifecycle in &self.tool_policy_lifecycles {
             lifecycle.apply_parallelism(next);
         }
-        Ok(())
     }
 
     /// Explicit host resource ceiling. 16 by default; no read permission is
