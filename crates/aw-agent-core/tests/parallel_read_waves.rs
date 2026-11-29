@@ -28,6 +28,12 @@ struct Proof {
     denied: AtomicBool,
     model_parallel: AtomicBool,
     provider_calls: AtomicUsize,
+    spec_calls: AtomicUsize,
+    availability_calls: AtomicUsize,
+    validation_calls: AtomicUsize,
+    tool_hooks: AtomicUsize,
+    declared_tools: Mutex<Vec<Vec<ToolSpec>>>,
+    proposed_tools: Mutex<Option<Vec<String>>>,
 }
 impl Proof {
     fn emit(&self, value: impl Into<String>) {
@@ -35,6 +41,14 @@ impl Proof {
     }
     fn entries(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
+    }
+    fn tool_callbacks(&self) -> [usize; 4] {
+        [
+            self.spec_calls.load(Ordering::SeqCst),
+            self.availability_calls.load(Ordering::SeqCst),
+            self.validation_calls.load(Ordering::SeqCst),
+            self.effects.load(Ordering::SeqCst),
+        ]
     }
     fn entered_read(&self) {
         let count = self.active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -68,6 +82,7 @@ struct FixtureTool {
 }
 impl Tool for FixtureTool {
     fn spec(&self) -> ToolSpec {
+        self.proof.spec_calls.fetch_add(1, Ordering::SeqCst);
         ToolSpec {
             name: self.name.clone(),
             description: "R9 bounded wave test tool".into(),
@@ -76,9 +91,11 @@ impl Tool for FixtureTool {
         }
     }
     fn is_available(&self) -> bool {
+        self.proof.availability_calls.fetch_add(1, Ordering::SeqCst);
         !self.proof.denied.load(Ordering::SeqCst)
     }
     fn validate(&self, arguments: &Value) -> Result<()> {
+        self.proof.validation_calls.fetch_add(1, Ordering::SeqCst);
         if arguments.as_object().is_some_and(|map| {
             map.is_empty() || (map.len() == 1 && map.get("parallel").is_some_and(Value::is_boolean))
         }) {
@@ -169,12 +186,18 @@ impl Provider for Script {
         &'a self,
         messages: &'a [Message],
         _: &'a str,
-        _: &'a [ToolSpec],
+        specs: &'a [ToolSpec],
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
             self.proof.provider_calls.fetch_add(1, Ordering::SeqCst);
             self.requests.lock().unwrap().push(messages.to_vec());
+            self.proof
+                .declared_tools
+                .lock()
+                .unwrap()
+                .push(specs.to_vec());
+            let proposed = self.proof.proposed_tools.lock().unwrap().clone();
             if messages
                 .iter()
                 .rev()
@@ -198,6 +221,9 @@ impl Provider for Script {
                     tool_calls: self
                         .names
                         .iter()
+                        .filter(|(name, _)| {
+                            proposed.as_ref().is_none_or(|names| names.contains(name))
+                        })
                         .enumerate()
                         .map(|(i, (name, effect))| ToolCall {
                             id: format!("call_{i}"),
@@ -853,6 +879,175 @@ async fn native_loop_strategy_changes_original_read_waves_without_changing_grant
         2,
         "the complete proposed batch is denied before effects"
     );
+}
+
+#[tokio::test]
+async fn native_toolset_restricts_declarations_without_creating_or_revoking_grants() {
+    struct Lifecycle;
+    impl ToolPolicyLifecycle for Lifecycle {}
+    struct BeforeTool(Arc<Proof>);
+    impl Extension for BeforeTool {
+        fn name(&self) -> &str {
+            "native_toolset_before_tool"
+        }
+        fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+            Box::pin(async move {
+                if matches!(event, HookEvent::ToolCall { .. }) {
+                    self.0.tool_hooks.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(HookFlow::Next(Some(event)))
+            })
+        }
+    }
+
+    let first = HarnessExecutionPin {
+        revision: "native-toolset-a".into(),
+        digest: "3".repeat(64),
+        binding_revision: 1,
+    };
+    let next = HarnessExecutionPin {
+        revision: "native-toolset-b".into(),
+        digest: "4".repeat(64),
+        binding_revision: 2,
+    };
+    let limits = aw_agent_kernel::envelope::Budget {
+        max_model_rounds: 4,
+        max_tool_calls: 8,
+        max_children: 0,
+        max_depth: 0,
+        max_output_bytes: 4096,
+    };
+    let expected = Arc::new(Mutex::new(first.clone()));
+    let (mut agent, proof, requests) = setup_with_native(
+        Config {
+            names: vec![
+                ("a", ToolEffect::Read, Behavior::Immediate),
+                ("b", ToolEffect::Read, Behavior::Immediate),
+            ],
+            parallel: 1,
+            timeout: Duration::from_secs(1),
+            fail_intent: None,
+            fail_receipt: None,
+        },
+        Some(NativeSetup {
+            pin: expected.clone(),
+            lifecycle: Arc::new(Lifecycle),
+        }),
+    );
+    agent
+        .register_host_extension(Arc::new(BeforeTool(proof.clone())))
+        .unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let authority = agent.tool_binding_authority();
+    let binding_a = authority.permitted_binding(&actor, "a").unwrap();
+    let binding_b = authority.permitted_binding(&actor, "b").unwrap();
+    let callbacks = proof.tool_callbacks();
+    assert_eq!(
+        callbacks[0], 2,
+        "each original registration cached one spec"
+    );
+    let selection_a = Arc::new(authority.select_tools(&["a"]).unwrap());
+    let selection_b = Arc::new(authority.select_tools(&["b"]).unwrap());
+    assert_eq!(selection_a.specs()[0].name, "a");
+    assert_eq!(selection_b.specs()[0].name, "b");
+    selection_a.revalidate().unwrap();
+    selection_b.revalidate().unwrap();
+    let installation = agent
+        .prepare_frozen_harness(first.clone(), String::new(), limits, ())
+        .unwrap()
+        .with_toolset(selection_a, Arc::new(()))
+        .unwrap();
+    assert_eq!(
+        proof.tool_callbacks(),
+        callbacks,
+        "native capture, cached specs, revalidation and staging invoke no Tool callback"
+    );
+    installation.install();
+
+    // A is permitted and declared, but B is only permitted. Placing A first
+    // proves the entire batch is checked before any Tool validation or Hook.
+    let turn = prompt(&mut agent).await.unwrap();
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    assert_eq!(turn.tool_records.len(), 2);
+    assert!(turn
+        .tool_records
+        .iter()
+        .all(|record| record.status == ToolStatus::Denied));
+    assert_eq!(turn.tool_records[0].call.name, "a");
+    assert_eq!(turn.tool_records[1].call.name, "b");
+    assert!(proof
+        .declared_tools
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|specs| { specs.len() == 1 && specs[0].name == "a" }));
+    assert_eq!(proof.validation_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(proof.tool_hooks.load(Ordering::SeqCst), 0);
+    assert_eq!(proof.effects.load(Ordering::SeqCst), 0);
+    assert!(!proof.entries().iter().any(|row| row.starts_with("intent:")));
+    authority.revalidate(&actor, &binding_a).unwrap();
+    authority.revalidate(&actor, &binding_b).unwrap();
+
+    let installation = agent
+        .prepare_frozen_harness_replacement(&first, next.clone(), String::new(), limits)
+        .unwrap()
+        .with_toolset(selection_b.clone(), Arc::new(()))
+        .unwrap();
+    *expected.lock().unwrap() = next.clone();
+    installation.install();
+    *proof.proposed_tools.lock().unwrap() = Some(vec!["b".into()]);
+    proof.declared_tools.lock().unwrap().clear();
+    proof.log.lock().unwrap().clear();
+    requests.lock().unwrap().clear();
+    let turn = prompt(&mut agent).await.unwrap();
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    assert_eq!(turn.tool_records.len(), 1);
+    assert_eq!(turn.tool_records[0].status, ToolStatus::Succeeded);
+    assert_eq!(proof.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(proof.tool_hooks.load(Ordering::SeqCst), 1);
+    assert!(proof
+        .declared_tools
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|specs| { specs.len() == 1 && specs[0].name == "b" }));
+    let log = proof.entries();
+    assert!(log.iter().any(|row| row == "harness:2"));
+    assert!(
+        log.iter().position(|row| row == "intent:b").unwrap()
+            < log.iter().position(|row| row == "effect:b").unwrap()
+    );
+    assert!(log.iter().any(|row| row == "receipt:b:Succeeded"));
+    verify_context(&requests, &["b"]);
+    authority.revalidate(&actor, &binding_a).unwrap();
+    authority.revalidate(&actor, &binding_b).unwrap();
+
+    agent
+        .revoke_registered_source_tool(&actor, "b", &ToolSource::trusted_host())
+        .unwrap();
+    assert!(authority.revalidate(&actor, &binding_b).is_err());
+    authority.revalidate(&actor, &binding_a).unwrap();
+    let callbacks = proof.tool_callbacks();
+    selection_b.revalidate().unwrap();
+    assert_eq!(authority.select_tools(&["b"]).unwrap().specs()[0].name, "b");
+    assert_eq!(proof.tool_callbacks(), callbacks);
+    proof.declared_tools.lock().unwrap().clear();
+    proof.log.lock().unwrap().clear();
+    let turn = prompt(&mut agent).await.unwrap();
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    assert_eq!(turn.tool_records.len(), 1);
+    assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);
+    assert!(proof
+        .declared_tools
+        .lock()
+        .unwrap()
+        .iter()
+        .all(Vec::is_empty));
+    assert_eq!(proof.validation_calls.load(Ordering::SeqCst), callbacks[2]);
+    assert_eq!(proof.tool_hooks.load(Ordering::SeqCst), 1);
+    assert_eq!(proof.effects.load(Ordering::SeqCst), 1);
+    assert!(!proof.entries().iter().any(|row| row.starts_with("intent:")));
+    assert_eq!(proof.spec_calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

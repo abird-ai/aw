@@ -754,6 +754,7 @@ pub(crate) struct RegisteredTool {
     source: ToolSource,
     result_ceiling_bytes: usize,
     registered_revision: u64,
+    registration: Arc<()>,
     claim_route: Option<ToolClaimRoute>,
 }
 impl RegisteredTool {
@@ -863,6 +864,7 @@ impl ToolRegistry {
                 source,
                 result_ceiling_bytes,
                 registered_revision: next_revision,
+                registration: Arc::new(()),
                 claim_route,
             },
         );
@@ -876,8 +878,20 @@ impl ToolRegistry {
         self.tools.get(name).map(|item| item.registered_revision)
     }
     pub fn visible(&self, actor: &PrincipalId, policy: &ToolPolicy) -> Vec<ToolSpec> {
+        self.visible_selected(actor, policy, None)
+    }
+
+    pub(crate) fn visible_selected(
+        &self,
+        actor: &PrincipalId,
+        policy: &ToolPolicy,
+        selection: Option<&ToolSelection>,
+    ) -> Vec<ToolSpec> {
         self.tools
             .values()
+            .filter(|item| {
+                selection.is_none_or(|selection| selection.entries.contains_key(&item.spec.name))
+            })
             .filter(|item| item.tool.is_available() && policy.allows_registration(actor, item))
             .map(|item| item.spec.clone())
             .collect()
@@ -922,6 +936,71 @@ impl ToolRegistry {
         self.tools
             .get(name)
             .map(|item| (item.tool.clone(), item.spec.clone()))
+    }
+}
+
+/// Immutable model declaration over exact original registered Tools.
+/// Captures cached definitions and weak owner identity, never availability or grants.
+/// Omission changes neither registration, callability nor native retirement.
+#[derive(Clone)]
+pub struct ToolSelection {
+    entries: BTreeMap<String, RegisteredTool>,
+    authority: WeakToolBindingAuthority,
+}
+
+impl std::fmt::Debug for ToolSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolSelection")
+            .field("names", &self.entries.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ToolSelection {
+    /// Cached schemas in canonical name order; no Tool method is invoked.
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.entries
+            .values()
+            .map(|entry| entry.spec.clone())
+            .collect()
+    }
+
+    fn validate_registry(&self, registry: &ToolRegistry) -> Result<()> {
+        for (name, selected) in &self.entries {
+            if !registry
+                .tools
+                .get(name)
+                .is_some_and(|current| Arc::ptr_eq(&current.registration, &selected.registration))
+            {
+                return Err(Error::Denied("selected Tool registration changed"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the original owner and exact registrations without callbacks or grants.
+    pub fn revalidate(&self) -> Result<()> {
+        let authority = self.authority.upgrade()?;
+        let view = authority
+            .inner
+            .view
+            .read()
+            .map_err(|_| Error::Denied("tool binding authority poisoned"))?;
+        self.validate_registry(&view.registry)
+    }
+
+    pub(crate) fn validate_for(
+        &self,
+        authority: &ToolBindingAuthority,
+        registry: &ToolRegistry,
+    ) -> Result<()> {
+        if !self.authority.belongs_to(authority) {
+            return Err(Error::Denied(
+                "Tool selection belongs to another authority owner",
+            ));
+        }
+        self.validate_registry(registry)?;
+        self.revalidate()
     }
 }
 
@@ -1046,6 +1125,35 @@ impl Default for ToolBindingAuthority {
     }
 }
 impl ToolBindingAuthority {
+    /// Capture a bounded subset of this owner's cached registrations.
+    /// Empty is explicit; duplicate or unknown names refuse. This reads no actor
+    /// grants and invokes no Tool callbacks, including availability discovery.
+    pub fn select_tools(&self, names: &[&str]) -> Result<ToolSelection> {
+        if names.len() > 32 {
+            return Err(Error::Limit("at most 32 selected tools"));
+        }
+        let view = self
+            .inner
+            .view
+            .read()
+            .map_err(|_| Error::Denied("tool binding authority poisoned"))?;
+        let mut entries = BTreeMap::new();
+        for name in names {
+            let entry = view
+                .registry
+                .tools
+                .get(*name)
+                .ok_or(Error::Denied("selected Tool is not registered"))?;
+            if entries.insert((*name).to_owned(), entry.clone()).is_some() {
+                return Err(Error::Conflict("duplicate selected Tool"));
+            }
+        }
+        Ok(ToolSelection {
+            entries,
+            authority: self.downgrade(),
+        })
+    }
+
     pub fn downgrade(&self) -> WeakToolBindingAuthority {
         WeakToolBindingAuthority {
             inner: Arc::downgrade(&self.inner),
@@ -1405,6 +1513,58 @@ mod binding_authority_tests {
         fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
             Box::pin(async { Ok(ToolOutput::text("ok")) })
         }
+    }
+
+    #[test]
+    fn selection_retains_exact_registrations_and_original_owner_without_grants() {
+        let one: Arc<dyn Tool> = Arc::new(ReadTool("one"));
+        let two: Arc<dyn Tool> = Arc::new(ReadTool("two"));
+        let mut registry = ToolRegistry::default();
+        registry.register(one.clone()).unwrap();
+        registry.register(two.clone()).unwrap();
+        let authority = ToolBindingAuthority::default();
+        let policy = ToolPolicy::default();
+        authority.publish(&registry, &policy).unwrap();
+        let selected = authority.select_tools(&["two", "one"]).unwrap();
+        assert_eq!(
+            selected
+                .specs()
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+        assert!(authority.select_tools(&["one", "one"]).is_err());
+        assert!(authority.select_tools(&["unknown"]).is_err());
+        let empty = authority.select_tools(&[]).unwrap();
+        assert!(empty.specs().is_empty());
+        selected
+            .validate_for(&authority, &registry.clone())
+            .unwrap();
+        empty.validate_for(&authority, &registry).unwrap();
+        let actor = PrincipalId::new("actor").unwrap();
+        assert!(authority.permitted_bindings(&actor).unwrap().is_empty());
+
+        let foreign = ToolBindingAuthority::default();
+        foreign.publish(&registry, &policy).unwrap();
+        assert!(selected.validate_for(&foreign, &registry).is_err());
+        assert!(empty.validate_for(&foreign, &registry).is_err());
+
+        // Same names, revisions, schemas and even Tool Arcs cannot alias a new
+        // registration. The original registry clones retain their actual nonce.
+        let mut replacement = ToolRegistry::default();
+        replacement.register(one).unwrap();
+        replacement.register(two).unwrap();
+        assert_eq!(registry.revision(), replacement.revision());
+        assert!(selected.validate_for(&authority, &replacement).is_err());
+        authority.publish(&replacement, &policy).unwrap();
+        assert!(selected.revalidate().is_err());
+        assert!(selected.validate_for(&authority, &registry).is_err());
+        empty.revalidate().unwrap();
+        drop(authority);
+        assert!(empty.revalidate().is_err());
+        assert!(selected.revalidate().is_err());
+        assert_eq!(selected.specs().len(), 2);
     }
 
     #[test]

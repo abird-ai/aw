@@ -2408,7 +2408,7 @@ Context reselection, new Context admission during a Steer, interrupted-Turn repl
 arbitrary text edits or wider source selection. No Store/schema/wire/dependency
 change is required. The original TurnMachine, journal and Store remain owners.
 
-### Implemented native original-loop scheduling Strategy (uncommitted)
+### Implemented native original-loop scheduling Strategy (`8e8afc4`)
 
 `LoopStrategy` is immutable, validated `ToolParallelism` for the original Agent
 loop: bounded read waves, eligible shell parallelism and their existing resource
@@ -2458,19 +2458,79 @@ rollback and exact restart. This slice changes no Store/schema, wire, manifest o
 dependency contract. Pipeline/controller Strategy, Toolset selection, independent
 auxiliary selection, admitted old/new overlap and full foundation exit remain open.
 
-#### Next checked Toolset boundary
+### Implemented checked native Toolset selection (uncommitted)
 
-The audit identifies the original ToolRegistry as the owner. A native selection
-must capture cached Tool specs and exact per-registration identity plus proof of
-that original authority owner; it must not freeze actor-specific grants or add a
-parallel ToolLoadout/Toolset registry. Keep model-declared selection distinct from
-current callability: provider-proposed undeclared Tools must refuse before Hooks,
-intents or effects, while existing grant, effect and Envelope checks remain current.
-Omitting model visibility does not revoke or retire a registration. Same-name
-replacement and mutation of frozen registrations remain refused. Capture must
-not invoke Tool callbacks (`spec`, `is_available`, validation or execution), and
-must not call `register_host_tool`, which grants host authority. Select one real
-consumer through the original owner before implementing this next slice.
+`ToolBindingAuthority::select_tools(&[&str]) -> Result<ToolSelection>` captures
+cached registrations from the original ToolRegistry. Selection is bounded to 32
+names in canonical order; empty is explicit, duplicate/unknown names refuse.
+Each original registration now has a private nonce retained by registry clones.
+Equal names, revision numbers, schemas or even Tool allocations cannot substitute
+another registration. The capture retains cached native entries and weak original
+authority identity, without actor grants or availability. `specs()` and
+`revalidate()` invoke no Tool method; original owner disappearance or registration
+replacement refuses. The ToolRegistry remains the sole catalog.
+
+`SnapshotResolver::toolset` maps an exact declared Toolset reference to that capture.
+Every declared Toolset must resolve; wrong role, unavailable owner and conflicting
+allocations for one reference poison the complete preparation, even when caught.
+This mapping of namespace/id/contract/revision is explicitly trusted host
+attestation. It is not an ExtensionRegistry registration or an invented Toolset key.
+DL-200's normative section is **Typed ToolRegistry, runtime ctx.tools**; it does
+not define a separate concrete ToolsetSpec DTO or permit ToolLoadout.
+
+`FrozenHarnessInstallation::with_toolset` checks the original Agent's authority,
+exact local registrations and the authority's current cached registrations before
+Store binding CAS. Rejected/dropped preparation is inert. Installation changes only
+the selected model declarations. Unchanged Toolset references retain their actual
+installed Arc/custody and complete dependencies. Captured execution and out-of-lock
+native retention include Toolset; fresh execution carries no managed Toolset.
+Restart must recapture from the restored original Agent's actual authority owner;
+an old equal-looking selection is refused even while that earlier owner is live.
+
+Original provider projection intersects selected registrations with current
+availability, grants and Envelope authority. Selection filtering precedes Tool
+availability callbacks. The selected specs flow through the original provider
+request. Existing harness and paid-invocation receipts retain their original owners;
+they do not add a durable per-invocation Tool schema vector/hash. Original runtime
+callable capabilities remain
+independent of model declaration; omission neither revokes grants nor retires Tools.
+Before any Tool validation or ToolCall Hook, the original Agent compares the
+provider's complete batch with that invocation's actual declared specs. If any
+name was undeclared, every proposal takes the original paired no-effect denial and
+receipt path; no Tool callback, intent or effect from that batch runs. Original
+current-authority, argument-revision, intent-before-effect and factual settlement
+checks remain for admissible proposals.
+
+Changed selected Toolset/Strategy/Context/Hooks use existing native/shared
+Control/attached Rust/MCP activation. The driver shortcut compares Toolset roots,
+including identical component graphs. Replay is observational; fixed host Hooks,
+Route, CAS, drain/quiescence and self-MCP busy refusal retain original owners.
+No Store/schema/wire/lockfile or normal dependency changes. The host fixture adds
+the already-existing workspace serde_json as a dev-dependency to implement the
+real Tool probe under harness/service without enabling source-effects.
+
+This qualifies native model declarations between Turns. It does not implement all
+Extension-scoped registered/callable/visible/set_visible/call facets, dynamic Tool
+registration/replacement, exact durable declaration/schema evidence and request-cache
+integration, grant changes, arbitrary retirement or overlapping admitted execution.
+
+#### Next bounded Route boundary
+
+Use an existing ProviderSelection from the original ProviderAccounts to select an
+already-authorized model on the same account/provider. Validate original pool and
+account registration, actor, payer, credential custody/version, executor, grant
+revision and provider allocation; permit only the model to differ. Native mapping
+and staging must create no grant or provider call. Do not call Agent::set_model:
+that host configuration method can add model permission and republish the account.
+
+The effective default identity/prompt selection and the adopted driver's per-Turn
+selection must converge on the installed route; the driver currently retains its
+startup selection. Preserve exact participant Input authority captures and legacy
+Input identity checks. Existing Claimed/Accepted queue custody, unconsumed routing
+receipts, source/current account checks and paid routing/journal settlement remain.
+No ModelPool type exists in current source; use ProviderAccounts. Cross-account,
+payer/executor replacement, dynamic aliases, classifier-policy selection and
+participant route replacement remain later gates.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

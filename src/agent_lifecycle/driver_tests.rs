@@ -372,6 +372,18 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         component: next_strategy_ref.clone(),
         dependencies: vec![],
     });
+    let toolset_ref = definition.toolset.clone();
+    let next_toolset_ref = ComponentRef {
+        id: "selected-empty".into(),
+        revision: "native-v2".into(),
+        ..toolset_ref.clone()
+    };
+    definition.components.push(ComponentBinding {
+        component: next_toolset_ref.clone(),
+        dependencies: vec![],
+    });
+    let toolset = Arc::new(agent.tool_binding_authority().select_tools(&[]).unwrap());
+    let next_toolset = Arc::new(agent.tool_binding_authority().select_tools(&[]).unwrap());
     let hook_ref = ComponentRef {
         role: ComponentRole::Hook,
         owner: "fixture.driver".into(),
@@ -449,6 +461,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                 resolver.context(&next_context_ref, &next_context_key)?,
                 resolver.loop_strategy(&strategy_ref, &strategy_key)?,
                 resolver.loop_strategy(&next_strategy_ref, &next_strategy_key)?,
+                resolver.toolset(&toolset_ref, &toolset)?,
+                resolver.toolset(&next_toolset_ref, &next_toolset)?,
                 resolver.hook(&hook_ref, &hook_key)?,
             ))
         },
@@ -477,6 +491,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     definition.instructions = vec!["Updated driver instructions.".into()];
     definition.context = next_context_ref.clone();
     definition.strategy = next_strategy_ref.clone();
+    definition.toolset = next_toolset_ref.clone();
     let next_hook_ref = ComponentRef {
         revision: "hook-v2".into(),
         ..hook_ref.clone()
@@ -501,6 +516,16 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     );
     let mut strategy_definition = compatible_definition.clone();
     strategy_definition.strategy = next_strategy_ref.clone();
+    let mut toolset_definition = strategy_definition.clone();
+    toolset_definition.toolset = next_toolset_ref.clone();
+    let toolset_harness = service
+        .harnesses()
+        .prepare(
+            &context,
+            "driver-native-toolset-candidate",
+            toolset_definition,
+        )
+        .unwrap();
     let strategy_harness = service
         .harnesses()
         .prepare(
@@ -804,6 +829,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                 resolver.context(&next_context_ref, &next_context_key)?,
                 resolver.loop_strategy(&strategy_ref, &strategy_key)?,
                 resolver.loop_strategy(&next_strategy_ref, &next_strategy_key)?,
+                resolver.toolset(&toolset_ref, &toolset)?,
+                resolver.toolset(&next_toolset_ref, &next_toolset)?,
                 resolver.hook(&next_hook_ref, &next_hook_key)?,
             ))
         },
@@ -1167,8 +1194,23 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         "a changed Strategy root resolves even with identical component bindings"
     );
 
-    activation_request.expected_binding = DecimalU64::new(5);
-    activation_arguments["expected_binding"] = serde_json::json!("5");
+    let toolset_request = ActivateHarnessRequest {
+        revision: toolset_harness.revision,
+        expected_binding: DecimalU64::new(5),
+        ..activation_request.clone()
+    };
+    let toolset_activated = activator
+        .activate("driver-native-toolset", &toolset_request)
+        .unwrap();
+    assert_eq!(toolset_activated.binding.binding_revision.get(), 6);
+    assert_eq!(
+        resolver_calls.load(Ordering::SeqCst),
+        8,
+        "a changed Toolset root resolves even with identical component bindings"
+    );
+
+    activation_request.expected_binding = DecimalU64::new(6);
+    activation_arguments["expected_binding"] = serde_json::json!("6");
     let activated: aw_control::HarnessActivationReceipt = serde_json::from_value(
         control_result(
             client.peer(),
@@ -1178,9 +1220,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .await,
     )
     .unwrap();
-    assert_eq!(activated.binding.binding_revision.get(), 6);
+    assert_eq!(activated.binding.binding_revision.get(), 7);
     assert_eq!(activated.binding.revision, next_harness.revision);
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 8);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 9);
     let mut stale_request = activation_request.clone();
     stale_request.expected_binding = DecimalU64::new(1);
     stale_request.revision = original_harness.revision.clone();
@@ -1188,7 +1230,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         activator.activate("driver-native-stale", &stale_request),
         Err(Error::Conflict(_))
     ));
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 8);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 9);
     assert!(prompts.lock().unwrap().iter().all(|prompt| {
         prompt[0].content == "Resolved native hook v1."
             && prompt
@@ -1204,7 +1246,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap()
         .expect("the next original Turn admits the selected native R2");
     assert_eq!(fourth_pin.revision, next_harness.revision.as_str());
-    assert_eq!(fourth_pin.binding_revision, 6);
+    assert_eq!(fourth_pin.binding_revision, 7);
     assert!(owner
         .resolve_hook(deferred_token, HookFlow::Next(Some(deferred_event)))
         .is_err());
@@ -1326,7 +1368,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         activated
     );
     let mut stopped_request = activation_request.clone();
-    stopped_request.expected_binding = DecimalU64::new(6);
+    stopped_request.expected_binding = DecimalU64::new(7);
     stopped_request.revision = original_harness.revision.clone();
     assert!(activator
         .activate("driver-native-stopped", &stopped_request)
@@ -1337,9 +1379,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             .unwrap()
             .unwrap()
             .binding_revision,
-        6
+        7
     );
-    assert_eq!(resolver_calls.load(Ordering::SeqCst), 8);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 9);
     assert!(service
         .operations()
         .get(&context, "root-five")

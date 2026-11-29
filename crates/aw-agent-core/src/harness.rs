@@ -3,7 +3,7 @@
 
 use crate::{
     Agent, AgentExecutionBinding, ContextProgram, Error, Extension, LoopStrategy,
-    ProviderSelection, Result,
+    ProviderSelection, Result, ToolSelection,
 };
 use aw_agent_kernel::envelope::Budget;
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,7 @@ pub(crate) struct HarnessExecutionCapture {
     _hook_custody: Arc<dyn Send + Sync>,
     _context: Option<HarnessContext>,
     _loop_strategy: Option<HarnessLoopStrategy>,
+    _toolset: Option<HarnessToolset>,
 }
 
 impl HarnessExecutionCapture {
@@ -75,6 +76,7 @@ impl HarnessExecutionCapture {
             _hook_custody: harness._hook_custody.clone(),
             _context: harness.context.clone(),
             _loop_strategy: harness.loop_strategy.clone(),
+            _toolset: harness.toolset.clone(),
         }
     }
 }
@@ -91,6 +93,12 @@ pub(crate) struct HarnessLoopStrategy {
     _custody: Arc<dyn Send + Sync>,
 }
 
+#[derive(Clone)]
+pub(crate) struct HarnessToolset {
+    pub selection: Arc<ToolSelection>,
+    _custody: Arc<dyn Send + Sync>,
+}
+
 pub(crate) struct FrozenHarness {
     pub pin: HarnessExecutionPin,
     pub selection: ProviderSelection,
@@ -101,6 +109,7 @@ pub(crate) struct FrozenHarness {
     pub effective_extensions: Vec<Arc<dyn Extension>>,
     pub context: Option<HarnessContext>,
     pub loop_strategy: Option<HarnessLoopStrategy>,
+    pub toolset: Option<HarnessToolset>,
     // Lifetime custody only. Invocation stays on the original typed owners.
     pub _custody: Arc<dyn Send + Sync>,
     // Current selected-hook custody can change without replacing original
@@ -132,6 +141,7 @@ impl FrozenHarness {
 /// other auxiliary executors retain their fixed host configuration. A selected
 /// Context program uses original captured ContextFlow preparation and admission.
 /// Loop scheduling uses the original ToolPolicy lifecycle and TurnMachine.
+/// Toolset changes model declaration over exact original registrations, never grants.
 #[must_use = "commit the matching host binding, then install; dropping leaves the Agent unchanged"]
 pub struct FrozenHarnessInstallation<'a> {
     pub(crate) agent: &'a mut Agent,
@@ -166,6 +176,21 @@ impl FrozenHarnessInstallation<'_> {
             .validate_tool_parallelism(strategy.parallelism())?;
         self.harness.loop_strategy = Some(HarnessLoopStrategy {
             strategy,
+            _custody: custody,
+        });
+        Ok(self)
+    }
+
+    /// Stage an original-owner Tool declaration without invoking any Tool method.
+    /// Exact local and current owner registrations are checked before binding CAS.
+    pub fn with_toolset(
+        mut self,
+        selection: Arc<ToolSelection>,
+        custody: Arc<dyn Send + Sync>,
+    ) -> Result<Self> {
+        self.agent.validate_toolset(&selection)?;
+        self.harness.toolset = Some(HarnessToolset {
+            selection,
             _custody: custody,
         });
         Ok(self)

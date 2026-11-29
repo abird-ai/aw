@@ -18,23 +18,23 @@ Read in order, relative to AW:
 3. `.agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md` — §§0–11 first; §12 and Appendix A preserve the complete historical reading map, and Appendix B has full commit identities.
 4. `.agents/plans/live-programmable-harness-2026-11-28/README.md`.
 5. The same plan's `DESIGN.md`, `IMPLEMENTATION.md`, `FOUNDATIONS.md` and `API_AND_PROTOCOLS.md`.
-6. The same plan's `TODO.md`, including signed `f33c8c2` / `fa43de2` / `dfa016a` / `044d82d` / `f1ad21c` / `c36009d` / `d0b1fd5`, preserved auxiliary/continuation/State/instruction sections, signed `ac016eb` pending-context admission, signed `dc7dce8` durable order, signed `5ee840e` native ordering, signed `51ce053` explicit selection/discard, signed `1a6063b` exact prefixes, signed `ba2caac` checked native Context selection, signed `bfcb442` admitted retention, the uncommitted native loop Strategy continuation and every relevant dated checkpoint.
+6. The same plan's `TODO.md`, including signed `f33c8c2` / `fa43de2` / `dfa016a` / `044d82d` / `f1ad21c` / `c36009d` / `d0b1fd5`, preserved auxiliary/continuation/State/instruction sections, signed `ac016eb` pending-context admission, signed `dc7dce8` durable order, signed `5ee840e` native ordering, signed `51ce053` explicit selection/discard, signed `1a6063b` exact prefixes, signed `ba2caac` checked native Context selection, signed `bfcb442` admitted retention, signed `8e8afc4` native loop Strategy, the uncommitted checked Toolset continuation and every relevant dated checkpoint.
 7. The same plan's `AUTHORING.md` and `LEARNING_AND_DELIVERY.md` for the complete shared contract and later independent phases.
 8. Relevant DL-200 `README.md`, `SPEC.md`, `IMPLEMENTATION.md` and `TODO.md` under `.agents/plans/dl200-unified-jobs-agent-events-2026-11-20/`.
 9. Actual affected source, tests, scoped worktree diff and current jobs.
 
 Live source, Git and executed tests outrank dated prose. The new handoff preserves original AW history, all 143 archived design records, the complete DL-200 cumulative chain, the three bridge commits, the original 25 live-harness checkpoints and the later dated continuations. Use its exact historical paths; do not reconstruct architecture from memory.
 
-## 2. Resume the native loop Strategy checkpoint
+## 2. Resume the checked native Toolset checkpoint
 
 Last verified signed local HEAD:
 
-`bfcb44277c048c33077f0996fe457eb2cdfead7d`
-(`fix(context): retain admitted selection across authority segments`), branch `main`.
-Exact parent: `ba2caacaf780c252dd297707d017601aacafbe85`.
-Author time: **2026-11-29 23:34:26 +08:00**.
+`8e8afc447f08fca3fd04a7fe2d8cd37d2e1a7637`
+(`feat(harness): activate native loop scheduling strategies`), branch `main`.
+Exact parent: `bfcb44277c048c33077f0996fe457eb2cdfead7d`.
+Author time: **2026-11-30 00:03:31 +08:00**.
 
-Locally recorded `origin/main` remains signed/pushed `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; local is 13 ahead / 0 behind. The latest turn authorized committing validated admitted Context retention and continuing. Exactly thirteen owned paths were committed, with SSH signature verified against the configured public key and unrelated index entries preserved. No fetch or push. The subsequent native original-loop Strategy work remains uncommitted.
+Locally recorded `origin/main` remains signed/pushed `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; local is 14 ahead / 0 behind. The latest turn authorized committing validated native loop Strategy and continuing. Exactly nineteen owned paths were committed, with SSH signature verified against the configured public key and unrelated index entries preserved. No fetch or push. The subsequent checked native Toolset work remains uncommitted.
 
 The ordered-Hook slice, trusted original-driver native resolver and exact routing Hook admission are committed and pushed; Planner is committed locally. Exact reviewer admission/custody, Summary target admission/ContextFlow custody, side/title Step admission/original auxiliary custody and original Hook reservation consumption are committed in signed `dfa016a`. Original close-custody integration is committed in signed `044d82d`, and checked native State declaration/resolution in signed `f1ad21c`. Selected native side/title Prompt inheritance is committed in signed `c36009d`; typed native instruction authoring is committed in signed `d0b1fd5`. Exact pending-context admission is committed in signed `ac016eb`. Durable original prompt-context order is committed in signed `dc7dce8`; executable native Context ordering is committed in signed `5ee840e`. Explicit selected/discarded attachment partitioning is committed in signed `51ce053`; exact native Context prefixes are committed in signed `1a6063b`. Checked native Context registration/selection is committed in signed `ba2caac`. Revalidate the current scoped Git paths rather than relying on older path counts. The initial handoff turn changed documentation only; later continuations completed validation, resolver, routing, planner, reviewer, Summary, side/title and original Hook continuation support. Read the newest live-plan TODO checkpoint before following historical pending-work notes.
 
@@ -294,72 +294,87 @@ The former harness-only `PreparedHarness::ordered_hooks` warning is resolved wit
 
 Installed Rust/Cargo 1.95.0 was tested; repository pin 1.98.1 remains unqualified. Actual Store schema is now 70, product version 0.15.0. Historical migrations 067/068 add only original ContextFlow/auxiliary indexes. Migration 069 adds bounded immutable prompt projection evidence under original ContextFlow; migration 070 adds nullable exact per-occurrence prefix bounds to that same immutable fact, without a new execution owner.
 
-The **signed `bfcb442` admitted later-segment Context checkpoint** passed **38
-distinct focused tests**: participant/provider transitions and revocation 4,
-ContextFlow 32, native auxiliary 1 and native activation/restart 1. Its strict
-core/Store and CLI qualification remains recorded, not rerun in the current count.
+The **signed `8e8afc4` native loop Strategy checkpoint** passed 27 distinct
+focused tests plus strict core/host, CLI/kernel and normal dependency checks.
+It preserves original ToolParallelism lifecycles, exact unchanged native custody
+and original grants. This prior qualification is retained, not added to this count.
 
-The **uncommitted native original-loop Strategy checkpoint** publishes immutable
-validated ToolParallelism through exact native keys under the original
-ExtensionRegistry. Coherent snapshot preparation resolves every declared Strategy.
-Original ToolPolicyLifecycle validates before binding CAS; rejected/drop
-preparation is inert and installation uses non-failing local apply. Unchanged
-Strategy retains the actual original Arc/custody and exact dependencies.
+The **uncommitted checked native Toolset checkpoint** captures cached original
+ToolRegistry entries as ToolSelection with private registration nonce and weak
+original-authority proof. Empty is explicit; at most 32 canonical names; duplicate/
+unknown names refuse. Capture/specs/revalidation invoke no Tool callbacks or actor
+grant lookup. SnapshotResolver maps every declared Toolset reference to a capture;
+metadata remains trusted host attestation, without another catalog or fake key.
 
-Original Agent and adopted driver activate changed Strategy/Context/Hooks through
-the existing native/shared Control/attached Rust/MCP path. The driver's shortcut
-compares Strategy roots, including an identical component graph. Fixed host Hooks,
-route/toolset, ToolRegistry/ToolBindingAuthority, grants, TurnMachine, replay,
-quiescence and self-MCP busy refusal retain their owners. Execution captures and
-out-of-lock retirement retain Strategy custody. Fresh identity drops managed
-Strategy handle/pin/custody while preserving current ToolPolicy resource values and
-shared host lifecycles; it does not restore pre-adoption scheduling.
+with_toolset checks original Agent authority and exact local/current registrations
+before Store binding CAS. Rejected/drop preparation is inert; unchanged actual
+Arc/custody/dependencies are retained. Original execution/out-of-lock retention
+includes Toolset. Fresh execution drops managed Toolset. Restart must recapture
+from its actual restored Agent owner; equal-looking old-owner evidence refuses.
 
-**27 distinct tests pass:** 2 registry, 22 original read waves, 2 native host and
-1 driver. The actual same-Agent fixture proves serial then two-wide execution,
-original intents/receipt order and revocation before the next batch's effects.
-Host scenarios cover validation before CAS, exact dependencies, replay without
-apply, rollback and restart. Five strict core/host cuts pass warning-free;
-default/minimal CLI, kernel alloc and three dependency cuts pass. Minimal retains
-two known warnings. Twelve-file formatting/scoped whitespace pass.
+Provider declarations intersect selection with current availability/grants/Envelope.
+A provider batch with any undeclared name takes original complete no-effect denial
+before Tool validation, ToolCall Hooks, intents or effects. Original callability,
+grant revocation, receipt pairing, journal and TurnMachine remain. Shared/native/
+attached/MCP activation handles changed Toolset roots and identical graph switches;
+fixed host Hooks, CAS/replay/quiescence and self-MCP busy refusal remain.
 
-A final driver fixture expected old binding 5 after the additional activation;
-correcting it to 6 produced a full pass. The first wave run timed out during
-Cargo lock/build under a short budget; the identical command passed with more time.
-All owned outputs were read and ACKed. Nineteen paths remain unstaged: twelve Rust
-(one new Strategy registry leaf) and seven existing docs; eighteen tracked and one
-untracked, scoped index empty. No Store/schema/wire/manifest/lockfile/dependency
-change. Exact commands, limits and job IDs are in the newest TODO checkpoint.
+**39 distinct tests pass:** 7 binding-authority, 2 typed Hook regressions, 23 read
+waves, 2 host, 1 driver and 4 participant-authority tests. Five strict core/host
+cuts pass warning-free; default/minimal CLI, kernel alloc and three normal dependency
+cuts pass. Minimal retains two known warnings; eleven-file formatting/scoped
+whitespace pass. All owned job output, including the initial host compile failure,
+was inspected and ACKed; no owned jobs remain running.
+
+The host test initially could not name serde_json::Value under harness/service.
+The existing workspace package was added as an aw-host dev-dependency; unchanged
+fixture logic passes. Normal graphs were rechecked and Cargo.lock is unchanged.
+Nineteen tracked owned paths remain unstaged: eleven Rust, one test manifest and
+seven existing docs; scoped index empty, no new files. No Store/schema/wire or
+normal dependency change. Exact commands, job IDs and qualification are in TODO.
 
 ## 3. Continue implementation in a coherent slice
 
 First inspect the latest scoped diff, tests and owned jobs. Preserve the completed
-Strategy slice and passing native/shared/attached/MCP scenarios. Do not repeat the
+Toolset slice and passing native/shared/attached/MCP scenarios. Do not repeat the
 former unused-accessor fix or empty-suffix rollback investigation.
 
-Checked native Context selection is signed in `ba2caac`; exact admitted Context
-retention across unfrozen authority segments is signed in `bfcb442`. Native
-original-loop scheduling Strategy is the current uncommitted checkpoint. This
-qualifies the original loop's existing ToolParallelism resource choice, not
-pipeline/controller Strategy. Keep the original Agent, TurnMachine, budgets,
-ToolPolicy lifecycles, grant and effect owners. `aw_policy::Strategy` remains
-separate from execution Strategy.
+Context selection/retention is signed in `ba2caac` / `bfcb442`; original-loop
+scheduling Strategy is signed in `8e8afc4`. Toolset selection is the current
+uncommitted checkpoint. It selects model declarations without changing original
+ToolRegistry or callable authority. Broader Extension-scoped Tool facets and exact
+durable declaration/schema evidence/request-cache integration remain open. Actual
+specs reach the provider request; existing paid-invocation receipts do not acquire
+a ToolSpec vector/hash in this slice.
 
-**Next implement a bounded checked native Toolset selection over the original
-ToolRegistry.** Read DL-200's ToolsetSpec and actual registration/spec/authority
-owners first. The audit identified these constraints:
+**Next implement a bounded same-account Route selection of an already-authorized
+model through original ProviderAccounts/ProviderSelection.** Read the newest TODO
+audit and actual owners before editing:
 
-- Capture cached Tool specs and exact per-registration identity with original
-  authority-owner proof; do not snapshot actor-specific grants or invoke Tool
-  spec/is_available/validation/execution callbacks during preparation.
-- Keep model-declared selection separate from current callability. Provider
-  proposals for undeclared Tools must refuse before Hooks/intents/effects.
-  Original current-grant, effect and Envelope checks remain authoritative.
-- Model omission is not revocation or retirement. Preserve same-name replacement
-  and frozen-registration fences. Do not add ToolLoadout/a parallel Toolset
-  registry or call register_host_tool's auto-grant path.
-- Reuse native preparation/installation/activation, exact unchanged dependencies,
-  CAS/replay/admission and out-of-lock custody. Self-MCP never waits on its own Turn.
+- Capture from the original account pool and validate current account/model grants.
+  Require the same account registration, actor, payer, credential custody/version,
+  executor, grant revision and provider allocation; only the model may differ.
+  Ref metadata remains trusted native attestation; no new Route registry is needed.
+- Do not call Agent::set_model for preparation: its personal-account branch can add
+  allowed_models and republish account permission; the delegated branch only
+  selects existing permission. Native preparation must be inert.
+- Align original Agent default_identity/prompt and the adopted driver's per-Turn
+  selection. The driver currently retains startup ProviderSelection. Changing only
+  FrozenHarness.selection would leave those consumers inconsistent.
+- Preserve legacy claimed Input identity equality and participant Inputs' exact
+  captured authority segments; never retarget participant evidence. Existing
+  Claimed/Accepted queue custody and unconsumed/uncertain routing receipts fence
+  activation. Paid RoutingExecutor/RoutingJournal and target fingerprints retain
+  original source/current-account authority and factual settlement.
+- Qualify actual request/journal model A→B, unauthorized/foreign/revoked selection,
+  inert drop/failed CAS, unchanged handle, replay/rollback/restart and original
+  driver/self-MCP behavior. Cross-account/payer/executor replacement, aliases,
+  classifier policy and participant route replacement remain separate open gates.
+
+There is no ModelPool type in current source; use ProviderAccounts. The network
+RouteSelection in awnet is unrelated. DL-200's Tool contract is **Typed ToolRegistry,
+runtime ctx.tools**, not a concrete ToolsetSpec DTO. Do not create fictional owners
+to match historical planning terminology.
 
 The renewed State audit found no existing mutable extension-private value consumer.
 Follow the already documented gate: leave State values/CAS/recovery open until a

@@ -8,7 +8,7 @@
 use aw_agent_core::{
     ContextProgram, ContextProgramKey, Error, EventHandlerKey, EventKey, EventPayload, Extension,
     ExtensionRegistrySnapshot, HookKey, LoopStrategy, LoopStrategyKey, NativeStateKey, Result,
-    StateContract, View, ViewHandle,
+    StateContract, ToolSelection, View, ViewHandle,
 };
 use aw_control::ComponentRole;
 pub use aw_control::{
@@ -22,6 +22,7 @@ struct NativeSelections {
     hooks: BTreeMap<ComponentRef, Arc<dyn Extension>>,
     contexts: BTreeMap<ComponentRef, Arc<dyn ContextProgram>>,
     strategies: BTreeMap<ComponentRef, Arc<LoopStrategy>>,
+    toolsets: BTreeMap<ComponentRef, Arc<ToolSelection>>,
 }
 
 struct Frozen<T> {
@@ -78,6 +79,8 @@ impl<T> FrozenComponents<T> {
     /// contract version.
     /// Errors abort construction even when the callback catches them. Other
     /// roles retain the trusted host attestation contract of [`Self::new`].
+    /// Toolsets additionally require an exact original ToolRegistry selection;
+    /// their reference-to-selection mapping remains trusted host attestation.
     ///
     /// Hook, Context, Strategy and State revisions must match the stable token recorded
     /// with the native entry. State additionally requires an exact expected owner
@@ -110,6 +113,7 @@ impl<T> FrozenComponents<T> {
                             | ComponentRole::Hook
                             | ComponentRole::Context
                             | ComponentRole::Strategy
+                            | ComponentRole::Toolset
                             | ComponentRole::State
                     )
                 })
@@ -190,6 +194,11 @@ impl<T> FrozenComponents<T> {
         if self.inner._snapshot.is_some() && loop_strategy.is_none() {
             missing.push(strategy_ref.clone());
         }
+        let toolset_ref = &metadata.definition.as_definition().toolset;
+        let toolset = self.inner.selections.toolsets.get(toolset_ref).cloned();
+        if self.inner._snapshot.is_some() && toolset.is_none() {
+            missing.push(toolset_ref.clone());
+        }
         missing.sort_unstable();
         missing.dedup();
 
@@ -199,6 +208,7 @@ impl<T> FrozenComponents<T> {
             ordered_hooks,
             context_program,
             loop_strategy,
+            toolset,
         });
         Ok(HarnessResolution {
             summary: HarnessResolutionSummary {
@@ -219,10 +229,11 @@ fn invalid_definition(error: aw_control::ValidationError) -> Error {
 /// This transient facade owns no registry or execution authority. Each successful
 /// lookup covers one declared component; repeated lookup of the same exact
 /// component is allowed. Contract versions map to the original leaf's schema
-/// version for Event and View families. Hooks, Contexts and States additionally
+/// version for Event and View families. Hooks, Contexts, Strategies and States additionally
 /// check their recorded implementation revision; States compare the expected
 /// native owner contract independently of the component contract version. Other families retain
-/// explicitly host-attested implementation revisions.
+/// explicitly host-attested implementation revisions. Toolsets map declared refs
+/// to cached selections from the original ToolRegistry, not a second catalog.
 pub struct SnapshotResolver<'a> {
     bindings: &'a [ComponentBinding],
     snapshot: &'a ExtensionRegistrySnapshot,
@@ -417,6 +428,36 @@ impl SnapshotResolver<'_> {
         Ok(strategy)
     }
 
+    /// Bind a trusted Toolset reference to an exact original-registry selection.
+    /// Reference metadata is host-attested; owner/membership checks invoke no Tools.
+    pub fn toolset(
+        &mut self,
+        reference: &ComponentRef,
+        selection: &Arc<ToolSelection>,
+    ) -> Result<Arc<ToolSelection>> {
+        let result = (|| {
+            let index = self.declared(reference, ComponentRole::Toolset)?;
+            selection.revalidate()?;
+            if self
+                .selections
+                .toolsets
+                .get(reference)
+                .is_some_and(|previous| !Arc::ptr_eq(previous, selection))
+            {
+                return Err(Error::Conflict(
+                    "Toolset reference resolved to different native selections",
+                ));
+            }
+            Ok((index, selection.clone()))
+        })();
+        let selected = self.record(result)?;
+        self.selections
+            .toolsets
+            .entry(reference.clone())
+            .or_insert_with(|| selected.clone());
+        Ok(selected)
+    }
+
     /// Resolve the original application's typed State owner without reading or
     /// writing its value. Exact declaration equality does not prove allocation
     /// isolation, safe concurrent writers, current authority or migration safety.
@@ -504,7 +545,7 @@ impl HarnessResolutionSummary {
     }
 
     /// Exact references absent from the frozen installation, in canonical order.
-    /// This includes schema-2 hooks and snapshot Context/Strategy roots without a checked
+    /// This includes schema-2 hooks and snapshot Context/Strategy/Toolset roots without a checked
     /// native implementation.
     pub fn missing(&self) -> &[ComponentRef] {
         &self.missing
@@ -536,6 +577,7 @@ pub struct PreparedHarness<T> {
     ordered_hooks: Option<Vec<Arc<dyn Extension>>>,
     context_program: Option<Arc<dyn ContextProgram>>,
     loop_strategy: Option<Arc<LoopStrategy>>,
+    toolset: Option<Arc<ToolSelection>>,
 }
 
 impl<T> Clone for PreparedHarness<T> {
@@ -546,6 +588,7 @@ impl<T> Clone for PreparedHarness<T> {
             ordered_hooks: self.ordered_hooks.clone(),
             context_program: self.context_program.clone(),
             loop_strategy: self.loop_strategy.clone(),
+            toolset: self.toolset.clone(),
         }
     }
 }
@@ -575,6 +618,11 @@ impl<T> PreparedHarness<T> {
     #[cfg(feature = "service")]
     pub(crate) fn loop_strategy(&self) -> Option<&Arc<LoopStrategy>> {
         self.loop_strategy.as_ref()
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn toolset(&self) -> Option<&Arc<ToolSelection>> {
+        self.toolset.as_ref()
     }
 
     /// The trusted host's original concrete handles, with their normal contracts.

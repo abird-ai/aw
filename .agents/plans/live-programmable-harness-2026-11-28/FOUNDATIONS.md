@@ -1436,7 +1436,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   Follow the plan's existing gate: select a real consumer before value/CAS/recovery
   code; preserve distinct Agent/configuration/history/presentation owners.
 
-### Implemented native original-loop scheduling Strategy (uncommitted)
+### Implemented native original-loop scheduling Strategy (`8e8afc4`)
 
 - Concrete `LoopStrategy` contains validated existing ToolParallelism only. Its
   exact typed key/descriptor/facade/reader compose under the original atomic
@@ -1461,11 +1461,40 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   intents, receipt order and revocation remain authoritative. Native tests qualify
   rejected/drop preparation, unchanged dependencies, replay, rollback and restart.
   No Store/wire/dependency change; pipeline/controller Strategy stays open.
-- The next candidate is checked native Toolset selection over the original
-  ToolRegistry, retaining cached specs, exact registration and original authority
-  proof without grant capture or Tool callbacks. Model declaration and current
-  callability stay distinct; omission is not revocation/retirement. Do not introduce
-  ToolLoadout, auto-grant via register_host_tool, or replace frozen registrations.
+
+### Implemented checked native Toolset selection (uncommitted)
+
+- ToolBindingAuthority captures at most 32 canonical cached registrations with
+  private per-registration identity and weak original-owner proof. Empty is explicit;
+  duplicate/unknown names refuse. No actor grants, Tool callbacks or second catalog.
+- SnapshotResolver maps exact declared Toolset refs to these original-owner captures.
+  Ref metadata remains trusted host attestation; wrong role, expired owner and
+  conflicting repeated captures fail the whole preparation. No fictional registry
+  key or separate ToolsetSpec DTO is introduced.
+- with_toolset validates original Agent authority and exact local/current entries
+  before Store CAS. Rejected/drop preparation is inert. Unchanged refs retain actual
+  Arc/custody and complete dependencies; captures/out-of-lock retention include
+  Toolset. Restart recaptures from its new actual Agent owner, never old evidence.
+- Provider declarations intersect selection with current availability/grants/Envelope.
+  A batch with any undeclared name reaches the original complete denial/receipt path
+  before all Tool validation, ToolCall Hooks, intents and effects. Visibility does
+  not revoke authority or retire registration; original invocation gates remain.
+- Existing native/shared/attached/MCP activation supports changed Toolset roots and
+  the driver's shortcut compares that root. Route remains fixed; CAS/replay,
+  quiescence, fixed host Hooks and self-MCP busy refusal remain original.
+- The real same-Agent A→B test proves mixed undeclared-batch refusal, unchanged
+  callable grants and later revocation. Native host tests prove nonempty→empty,
+  callback-free preparation, foreign-owner rejection, rollback/replay and exact
+  restart with a fresh owner capture. The only manifest addition is existing
+  serde_json as an aw-host dev-dependency; no normal graph, lock, Store/wire change.
+- Next: same-account/provider selection of an already-authorized model through
+  original ProviderAccounts/ProviderSelection. Align effective Agent identity/prompt
+  and per-Turn driver selection; preserve participant Input identity and existing
+  routing/queue custody. Agent::set_model can grant model permission, so cannot be used
+  for inert preparation. Cross-account and classifier-policy Route remain open.
+- Extension-scoped Tool facets, exact durable declaration/schema evidence and request-cache
+  integration, dynamic registration/replacement, independent auxiliary selection,
+  admitted overlap and generalized retirement remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

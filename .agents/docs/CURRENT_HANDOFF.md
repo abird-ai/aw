@@ -6,7 +6,73 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current native loop Strategy checkpoint — 2026-11-29
+## Current checked native Toolset checkpoint — 2026-11-30
+
+`8e8afc447f08fca3fd04a7fe2d8cd37d2e1a7637`
+(`feat(harness): activate native loop scheduling strategies`), exact parent
+`bfcb44277c048c33077f0996fe457eb2cdfead7d`, author time **00:03:31 +08:00**.
+Exactly nineteen owned paths and the SSH signature verified; unrelated staging
+remained opaque. Existing `main` is **14 ahead / 0 behind** locally recorded
+`origin/main` at `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
+The prior native loop Strategy slice and its 27-test qualification are signed.
+
+The following checked native Toolset slice is **uncommitted**:
+
+- ToolBindingAuthority captures canonical cached registrations as ToolSelection,
+  bounded to 32 names with explicit empty and duplicate/unknown refusal. A private
+  registration nonce plus weak original-owner identity prevents equal-looking
+  substitution. Capture/specs/revalidation invoke no Tool callbacks or grant lookup.
+- SnapshotResolver maps every declared Toolset ref to an exact capture; metadata
+  remains trusted native host attestation, with no second catalog or fictional key.
+  Original Agent authority/local/current registration checks occur before binding
+  CAS. Wrong-owner/dropped preparation is inert; unchanged Arc/custody/dependencies
+  remain exact. Restart recaptures from its actual restored Agent owner.
+- Provider declarations intersect selection with current availability/grants/Envelope.
+  Any undeclared name refuses the complete original proposal batch before Tool
+  validation, ToolCall Hooks, intents or effects. Original paired denial receipts,
+  current callability, journal and TurnMachine remain. Omission grants/revokes nothing.
+- Existing native/shared Control/attached Rust/MCP activation supports Toolset-root
+  changes, including identical component graphs. Fixed host Hooks, Route,
+  CAS/replay/quiescence and self-MCP busy refusal retain original owners.
+
+**39 distinct tests pass:** 7 binding-authority, 2 typed Hook regressions, 23 read
+waves, 2 native host, 1 driver and 4 participant-authority regressions. Five strict
+core/host cuts pass warning-free; default/minimal CLI, kernel alloc and three normal
+dependency cuts pass. Minimal retains its two known warnings. Eleven-file formatting
+and scoped whitespace pass. All owned outputs were inspected and ACKed; no owned
+jobs remain running. The real A→B scenario proves mixed-batch denial before
+callbacks/effects, unchanged grants and subsequent current revocation. Host tests
+prove nonempty→empty selection, foreign-owner refusal, replay/rollback and restart.
+
+The host fixture initially could not name serde_json's public Value type under
+harness/service. The existing workspace package is now an aw-host dev-dependency;
+unchanged fixture logic passes. Normal graphs were rechecked and Cargo.lock is
+unchanged. This is the only manifest change; no Store/schema/wire or normal
+dependency change.
+
+Nineteen tracked owned paths remain unstaged: eleven Rust, one test manifest and
+seven docs; scoped index empty, no new files. Product 0.15.0 / Store70 / existing
+conditional archive v4 and replica v5 / JSONL v1 remain. Rust/Cargo 1.95.0 tested;
+pinned 1.98.1 and broader workspace/platform/performance qualification remain open.
+
+**Next bounded Route slice:** an already-authorized model on the same original
+account/provider, using ProviderAccounts/ProviderSelection. Preserve original pool,
+account/actor/payer/custody/executor/grant identity. Align effective Agent
+identity/prompt and per-Turn driver selection; the driver currently holds startup
+selection. Never use set_model for inert preparation: its personal-account path can
+grant model permission. Do not rewrite participant Inputs or bypass original queue,
+routing-receipt and source/current-authority fences. Exact audit and tests are in TODO.
+
+Broader Tool facets and exact durable declaration/schema evidence/request-cache
+integration remain open: actual specs reach the provider request, while current
+paid-invocation receipts contain no new Tool schema vector/hash. Cross-account and
+classifier Route, pipeline/controller Strategy, broader Context/new mid-Turn
+admission, State values/CAS/recovery, independent auxiliary selection, admitted
+overlap, retirement and HP-1–3/V1–V7 remain open. No second commit/push. UX/staging,
+unrelated work and frozen physical Sandbox preserved. Dated sections below retain
+prior-turn evidence.
+
+## Prior native loop Strategy checkpoint — 2026-11-29
 
 `bfcb44277c048c33077f0996fe457eb2cdfead7d`
 (`fix(context): retain admitted selection across authority segments`), exact parent

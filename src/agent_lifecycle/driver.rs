@@ -90,6 +90,7 @@ impl DriverHarnessActivator {
         if before.definition_schema == after.definition_schema
             && before.context == after.context
             && before.strategy == after.strategy
+            && before.toolset == after.toolset
             && before.hooks == after.hooks
             && before.components == after.components
         {

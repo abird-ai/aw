@@ -6,8 +6,9 @@ use aw_agent_core::{
     ContextProgram, ContextProgramKey, ContextProjection, Extension, ExtensionRegistry,
     HookContext, HookEvent, HookFlow, HookFuture, HookKey, HookStage, InstructionFuture,
     InstructionHook, InstructionInput, InstructionProgram, InstructionProjection, LoopStrategy,
-    LoopStrategyKey, Message, PrincipalId, Role, ToolParallelism, ToolPolicyLifecycle, View,
-    ViewFailure, ViewHandle,
+    LoopStrategyKey, Message, PrincipalId, Role, Tool, ToolContext, ToolEffect, ToolFuture,
+    ToolOutput, ToolParallelism, ToolPolicyLifecycle, ToolSelection, ToolSpec, View, ViewFailure,
+    ViewHandle,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
@@ -174,6 +175,51 @@ impl ToolPolicyLifecycle for SchedulingLifecycle {
     }
 }
 
+const PROBE_TOOL: &str = "native_probe";
+
+#[derive(Default)]
+struct ToolProbeCalls {
+    spec: AtomicUsize,
+    available: AtomicUsize,
+    validate: AtomicUsize,
+    execute: AtomicUsize,
+}
+impl ToolProbeCalls {
+    fn snapshot(&self) -> [usize; 4] {
+        [&self.spec, &self.available, &self.validate, &self.execute]
+            .map(|count| count.load(Ordering::Relaxed))
+    }
+}
+struct NativeProbeTool(Arc<ToolProbeCalls>);
+impl Tool for NativeProbeTool {
+    fn spec(&self) -> ToolSpec {
+        self.0.spec.fetch_add(1, Ordering::Relaxed);
+        ToolSpec {
+            name: PROBE_TOOL.into(),
+            description: "Registered without a grant".into(),
+            parameters: serde_json::json!({"type": "object"}),
+            effect: ToolEffect::Read,
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        self.0.available.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn validate(&self, _: &serde_json::Value) -> aw_agent_core::Result<()> {
+        self.0.validate.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn execute<'a>(&'a self, _: ToolContext, _: &'a serde_json::Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            self.0.execute.fetch_add(1, Ordering::Relaxed);
+            Ok(ToolOutput::text("ungranted probe"))
+        })
+    }
+}
+
 struct NativeComponents {
     _provider: Arc<RecordingProvider>,
     _hook: Arc<InstructionHook<NativeInstructionProgram>>,
@@ -181,6 +227,7 @@ struct NativeComponents {
     audit_key: HookKey<NativePromptHook>,
     context_key: ContextProgramKey<NativeContextProgram>,
     strategy_key: LoopStrategyKey,
+    toolset: Arc<ToolSelection>,
     retired: Arc<AtomicUsize>,
 }
 impl Drop for NativeComponents {
@@ -236,6 +283,7 @@ fn audit_hook_reference() -> ComponentRef {
 
 fn frozen_components(
     definition: &HarnessDefinition,
+    toolset: Arc<ToolSelection>,
     provider: Arc<RecordingProvider>,
     retired: Arc<AtomicUsize>,
     view_retired: Arc<AtomicUsize>,
@@ -312,6 +360,7 @@ fn frozen_components(
                 audit_key: audit.clone(),
                 context_key: context.clone(),
                 strategy_key: strategy.clone(),
+                toolset: resolver.toolset(&definition.toolset, &toolset)?,
                 retired,
             })
         },
@@ -393,10 +442,13 @@ fn load_agent(
     provider: Arc<RecordingProvider>,
     hook: Option<Arc<NativePromptHook>>,
     lifecycle: Arc<SchedulingLifecycle>,
+    tool_calls: Arc<ToolProbeCalls>,
 ) -> Agent {
     let mut options = AgentOptions::new("fixture", "model");
     options.system_prompt = "legacy instructions".into();
-    let mut builder = Agent::builder(provider, options).tool_policy_lifecycle(lifecycle);
+    let mut builder = Agent::builder(provider, options)
+        .tool_policy_lifecycle(lifecycle)
+        .tool(NativeProbeTool(tool_calls));
     if let Some(hook) = hook {
         builder = builder.shared_extension(hook);
     }
@@ -457,9 +509,32 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         calls: fixed_calls.clone(),
         order: order.clone(),
     });
+    let lifecycle = Arc::new(SchedulingLifecycle::default());
+    let tool_calls = Arc::new(ToolProbeCalls::default());
+    let mut agent = load_agent(
+        &store,
+        &caller,
+        &canonical,
+        &session.id,
+        &branch.id,
+        provider.clone(),
+        Some(fixed_hook.clone()),
+        lifecycle.clone(),
+        tool_calls.clone(),
+    );
+    let tool_authority = agent.tool_binding_authority();
+    let original_tool_bindings = tool_authority.permitted_bindings(&caller).unwrap();
+    assert!(original_tool_bindings.is_empty());
+    assert_eq!(tool_calls.spec.load(Ordering::Relaxed), 1);
+    let before_preparation = tool_calls.snapshot();
+    let selected_tools = Arc::new(tool_authority.select_tools(&[PROBE_TOOL]).unwrap());
+    let empty_tools = Arc::new(tool_authority.select_tools(&[]).unwrap());
+    assert_eq!(selected_tools.specs()[0].name, PROBE_TOOL);
+    selected_tools.revalidate().unwrap();
     let definition = definition();
     let (installed, registry) = frozen_components(
         &definition,
+        selected_tools.clone(),
         provider.clone(),
         retired.clone(),
         view_retired.clone(),
@@ -477,19 +552,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .harnesses()
         .prepare(&context, "native-candidate", definition.clone())
         .unwrap();
-    let lifecycle = Arc::new(SchedulingLifecycle::default());
-    let mut agent = load_agent(
-        &store,
-        &caller,
-        &canonical,
-        &session.id,
-        &branch.id,
-        provider.clone(),
-        Some(fixed_hook.clone()),
-        lifecycle.clone(),
-    );
-    let tool_authority = agent.tool_binding_authority();
-    let original_tool_bindings = tool_authority.permitted_bindings(&caller).unwrap();
+    assert_eq!(tool_calls.snapshot(), before_preparation);
     assert!(lifecycle.applied.lock().unwrap().is_empty());
     assert!(agent.frozen_provider_selection().unwrap().is_none());
     let original_identity = agent.default_identity().unwrap();
@@ -532,6 +595,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(binding.binding_revision, 1);
+    assert_eq!(tool_calls.snapshot(), before_preparation);
+    assert!(Arc::ptr_eq(&prepared.components().toolset, &selected_tools));
     assert_eq!(binding.revision, receipt.revision.as_str());
     assert_eq!(binding.digest, receipt.digest);
     assert_eq!(
@@ -558,6 +623,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let replacement_hook_calls = Arc::new(AtomicUsize::new(0));
     let (replacement_installed, replacement_registry) = frozen_components(
         &replacement,
+        Arc::new(tool_authority.select_tools(&[]).unwrap()),
         replacement_provider.clone(),
         replacement_retired.clone(),
         replacement_view_retired.clone(),
@@ -828,6 +894,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         ..old_strategy.clone()
     };
     changed_graph.strategy = new_strategy.clone();
+    let old_toolset = changed_graph.toolset.clone();
+    let new_toolset = ComponentRef {
+        revision: "native-v2".into(),
+        ..old_toolset.clone()
+    };
+    changed_graph.toolset = new_toolset.clone();
     let old_hook = context_hook_reference();
     let mut new_hook = old_hook.clone();
     new_hook.revision = "hook-v2".into();
@@ -840,6 +912,9 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         }
         if binding.component == old_strategy {
             binding.component = new_strategy.clone();
+        }
+        if binding.component == old_toolset {
+            binding.component = new_toolset.clone();
         }
         for dependency in &mut binding.dependencies {
             if *dependency == old_hook {
@@ -855,6 +930,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         |resolver| {
             drop(resolver.context(&new_context, &next_context)?);
             drop(resolver.loop_strategy(&new_strategy, &next_strategy)?);
+            drop(resolver.toolset(&new_toolset, &empty_tools)?);
             drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
             drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
             resolver.hook(&new_hook, &next_hook)
@@ -895,10 +971,11 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
 
     // Every unchanged selected reference keeps its exact dependencies, even
     // when other executable roles have checked replacement handles.
-    for (unchanged_context, unchanged_strategy, kind) in [
-        (true, false, "base"),
-        (false, false, "hook"),
-        (false, true, "strategy"),
+    for (unchanged_context, unchanged_strategy, unchanged_toolset, kind) in [
+        (true, false, false, "base"),
+        (false, false, false, "hook"),
+        (false, true, false, "strategy"),
+        (false, false, true, "toolset"),
     ] {
         let mut incompatible = changed_prepared.definition().clone();
         let dependency_owner = if unchanged_context {
@@ -919,6 +996,15 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                 .unwrap()
                 .component = old_strategy.clone();
             old_strategy.clone()
+        } else if unchanged_toolset {
+            incompatible.toolset = old_toolset.clone();
+            incompatible
+                .components
+                .iter_mut()
+                .find(|binding| binding.component == new_toolset)
+                .unwrap()
+                .component = old_toolset.clone();
+            old_toolset.clone()
         } else {
             audit_hook_reference()
         };
@@ -945,6 +1031,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                     &next_strategy
                 };
                 drop(resolver.loop_strategy(&incompatible.strategy, strategy_key)?);
+                let tools = if unchanged_toolset {
+                    &prepared.components().toolset
+                } else {
+                    &empty_tools
+                };
+                drop(resolver.toolset(&incompatible.toolset, tools)?);
                 drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
                 drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
                 resolver.hook(&new_hook, &next_hook)
@@ -983,6 +1075,46 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             Some(binding2.clone())
         );
     }
+    // Equal empty selections from another original owner are not interchangeable.
+    let foreign_authority = aw_agent_core::tool::ToolBindingAuthority::default();
+    let foreign_tools = Arc::new(foreign_authority.select_tools(&[]).unwrap());
+    let foreign_installed = FrozenComponents::from_snapshot(
+        changed_prepared.definition().components.clone(),
+        changed_snapshot.clone(),
+        |resolver| {
+            drop(resolver.context(&new_context, &next_context)?);
+            drop(resolver.loop_strategy(&new_strategy, &next_strategy)?);
+            drop(resolver.toolset(&new_toolset, &foreign_tools)?);
+            drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
+            drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
+            resolver.hook(&new_hook, &next_hook)
+        },
+    )
+    .unwrap();
+    let foreign_prepared = foreign_installed
+        .prepare(changed_prepared.definition().clone())
+        .unwrap()
+        .prepared
+        .unwrap();
+    let before_foreign = tool_calls.snapshot();
+    assert!(service
+        .harnesses()
+        .activate_native(
+            &context,
+            "foreign-toolset-owner",
+            &changed_request,
+            &foreign_prepared,
+            &mut agent,
+        )
+        .is_err());
+    assert_eq!(tool_calls.snapshot(), before_foreign);
+    assert_eq!(
+        service.harnesses().binding(&context, &canonical).unwrap(),
+        Some(binding2.clone())
+    );
+    assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
+    drop(foreign_prepared);
+    drop(foreign_installed);
     drop(changed_snapshot);
 
     // The original scheduling owner can refuse a supported strategy before CAS.
@@ -1011,6 +1143,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(lifecycle.applied.lock().unwrap().len(), applied_before);
     lifecycle.reject_parallel.store(false, Ordering::Relaxed);
 
+    let before_activation = tool_calls.snapshot();
     let hook_activation = service
         .harnesses()
         .activate_native(
@@ -1022,6 +1155,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(hook_activation.binding.binding_revision.get(), 3);
+    assert_eq!(tool_calls.snapshot(), before_activation);
     assert_eq!(agent.tool_parallelism(), PARALLEL_STRATEGY);
     assert_eq!(
         lifecycle.applied.lock().unwrap().last(),
@@ -1312,6 +1446,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let store = SessionStore::open(&temp.0).unwrap();
     let service = Service::from_store(store.clone());
     let restored_lifecycle = Arc::new(SchedulingLifecycle::default());
+    let restored_tool_calls = Arc::new(ToolProbeCalls::default());
     let mut missing = load_agent(
         &store,
         &caller,
@@ -1321,6 +1456,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         provider.clone(),
         Some(fixed_hook.clone()),
         restored_lifecycle.clone(),
+        restored_tool_calls.clone(),
     );
     assert!(missing
         .prompt("must not run", std::future::pending(), |_| Ok(()))
@@ -1340,8 +1476,48 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     );
 
     let restored_hook_calls = Arc::new(AtomicUsize::new(0));
+    let restored_tools = Arc::new(
+        missing
+            .tool_binding_authority()
+            .select_tools(&[PROBE_TOOL])
+            .unwrap(),
+    );
+    assert_eq!(
+        serde_json::to_value(restored_tools.specs()).unwrap(),
+        serde_json::to_value(selected_tools.specs()).unwrap()
+    );
+    let before_restore = restored_tool_calls.snapshot();
+    let (stale_installed, _) = frozen_components(
+        &definition,
+        selected_tools.clone(),
+        provider.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        order.clone(),
+    );
+    let stale_prepared = stale_installed
+        .prepare(definition.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
+    assert!(service
+        .harnesses()
+        .bind_native(
+            &context,
+            &canonical,
+            receipt.revision.as_str(),
+            &stale_prepared,
+            &mut missing,
+        )
+        .is_err());
+    assert!(missing.harness_execution_pin().is_none());
+    assert_eq!(restored_tool_calls.snapshot(), before_restore);
+    drop(stale_prepared);
+    drop(stale_installed);
     let (installed, restored_registry) = frozen_components(
         &definition,
+        restored_tools,
         provider.clone(),
         retired.clone(),
         view_retired.clone(),
@@ -1361,6 +1537,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(restored, binding3);
+    assert_eq!(restored_tool_calls.snapshot(), before_restore);
+    assert!(missing
+        .tool_binding_authority()
+        .permitted_bindings(&caller)
+        .unwrap()
+        .is_empty());
     assert_eq!(missing.tool_parallelism(), SERIAL_STRATEGY);
     assert_eq!(
         *restored_lifecycle.applied.lock().unwrap(),
@@ -1409,6 +1591,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .is_err());
     assert_eq!(restored_hook_calls.load(Ordering::Relaxed), 1);
     assert_eq!(provider.prompts.lock().unwrap().len(), 5);
+    assert_eq!(tool_calls.spec.load(Ordering::Relaxed), 1);
+    assert_eq!(tool_calls.validate.load(Ordering::Relaxed), 0);
+    assert_eq!(tool_calls.execute.load(Ordering::Relaxed), 0);
+    assert_eq!(restored_tool_calls.spec.load(Ordering::Relaxed), 1);
+    assert_eq!(restored_tool_calls.validate.load(Ordering::Relaxed), 0);
+    assert_eq!(restored_tool_calls.execute.load(Ordering::Relaxed), 0);
     drop(prepared);
     drop(installed);
     assert_eq!(view_retired.load(Ordering::Relaxed), 1);

@@ -528,7 +528,7 @@ impl Agent {
         self.frozen_harness.as_ref().map(|harness| &harness.pin)
     }
 
-    /// Retain current Hook/Context/Strategy selections and native custody across installation.
+    /// Retain managed selections and native custody across installation.
     /// Hosts release this opaque lifetime guard after leaving admission locks so
     /// final native cleanup cannot reenter a locked owner. It grants no access to
     /// the retained components and changes no execution or retirement policy.
@@ -539,6 +539,7 @@ impl Agent {
                 harness._hook_custody.clone(),
                 harness.context.clone(),
                 harness.loop_strategy.clone(),
+                harness.toolset.clone(),
             )
         })
     }
@@ -618,6 +619,7 @@ impl Agent {
                 effective_extensions,
                 context: None,
                 loop_strategy: None,
+                toolset: None,
                 _custody: custody.clone(),
                 _hook_custody: custody,
             },
@@ -666,6 +668,7 @@ impl Agent {
             effective_extensions: current.effective_extensions.clone(),
             context: current.context.clone(),
             loop_strategy: current.loop_strategy.clone(),
+            toolset: current.toolset.clone(),
             _custody: current._custody.clone(),
             _hook_custody: current._hook_custody.clone(),
         };
@@ -721,6 +724,17 @@ impl Agent {
             || self.extensions.as_slice(),
             |harness| harness.effective_extensions.as_slice(),
         )
+    }
+
+    fn turn_toolset(&self) -> Option<&ToolSelection> {
+        self.frozen_harness
+            .as_ref()
+            .and_then(|harness| harness.toolset.as_ref())
+            .map(|toolset| toolset.selection.as_ref())
+    }
+
+    pub(crate) fn validate_toolset(&self, selection: &ToolSelection) -> Result<()> {
+        selection.validate_for(&self.binding_authority, &self.tools)
     }
 
     fn turn_context_program(&self) -> Option<&Arc<dyn ContextProgram>> {
@@ -820,7 +834,7 @@ impl Agent {
     /// Allocate a fresh Agent execution identity while preserving only the
     /// embedding host's provider/tool and fixed Hook/Context configuration. Conversation, journal,
     /// Session binding, causal execution scope, reconciliation state and
-    /// provider-private continuation and managed Hook/Context/Strategy handles are not carried across.
+    /// provider-private continuation and managed Hook/Context/Strategy/Toolset handles are not carried across.
     /// The current ToolPolicy resource snapshot and shared runtime lifecycles remain
     /// host configuration; no selected Strategy identity or harness evidence is inherited.
     pub fn fresh_execution_identity(&self) -> Result<Self> {
@@ -969,7 +983,8 @@ impl Agent {
         self.default_pool.clone()
     }
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools.visible(&self.default_actor, &self.tool_policy)
+        self.tools
+            .visible_selected(&self.default_actor, &self.tool_policy, self.turn_toolset())
     }
     /// Host-only registration preflight. This includes ungranted tools so an
     /// external adapter can reject collisions/capacity *before* publishing any
@@ -1336,7 +1351,7 @@ impl Agent {
         Ok(())
     }
 
-    /// Data-only list of exact capabilities this Agent CURRENTLY exposes.
+    /// Data-only list of exact capabilities currently callable under the host policy.
     /// It is NOT a grant: the owning parent Envelope must independently
     /// approve each exact source/effect before child binding, and ToolPolicy
     /// must revalidate at each actual effect dispatch.
@@ -1364,7 +1379,7 @@ impl Agent {
 
     /// An Actor Envelope is a *ceiling* on the already explicit ToolPolicy,
     /// never a new tool grant. Check source kind/id/epoch, exact effect and
-    /// execution site for every currently model-visible capability before a
+    /// execution site for every currently callable registered capability before a
     /// queued Turn can begin. Ordinary Agent calls retain their host policy.
     pub fn validate_runtime_envelope(
         &self,
@@ -1609,6 +1624,9 @@ impl Agent {
                 .await?;
         }
 
+        if let Some(toolset) = self.turn_toolset() {
+            self.validate_toolset(toolset)?;
+        }
         let mut prepared_context = match (&self.journal, current_turn) {
             (Some(journal), None) => {
                 journal
@@ -1703,9 +1721,12 @@ impl Agent {
         .prompt()?;
         validate_messages(&messages)?;
 
+        if let Some(toolset) = self.turn_toolset() {
+            self.validate_toolset(toolset)?;
+        }
         let specs = self
             .tools
-            .visible(&identity.actor, &self.tool_policy)
+            .visible_selected(&identity.actor, &self.tool_policy, self.turn_toolset())
             .into_iter()
             .filter(|spec| {
                 self.tools
@@ -2268,8 +2289,20 @@ impl Agent {
                 let mut denied = std::collections::BTreeMap::<String, &'static str>::new();
                 let mut revisions =
                     std::collections::BTreeMap::<String, (ToolCall, ToolSource, ToolEffect)>::new();
+                // A mixed undeclared batch cannot expose any proposal to Tool
+                // callbacks or Hooks. The original denial path receipts every ID.
+                let all_declared = reply
+                    .tool_calls
+                    .iter()
+                    .all(|call| specs.iter().any(|spec| spec.name == call.name));
                 for call in &reply.tool_calls {
                     call.validate_envelope()?;
+                    if !all_declared {
+                        if !specs.iter().any(|spec| spec.name == call.name) {
+                            denied.insert(call.id.clone(), "Tool was not declared for this provider invocation");
+                        }
+                        continue;
+                    }
                     if !self.tools.allows_bound(
                         &identity.actor,
                         &self.tool_policy,

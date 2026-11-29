@@ -132,7 +132,7 @@ pub use state_registry::{
 pub use tool::{
     ExecutionOwnershipLease, ExecutionOwnershipScope, Tool, ToolCall, ToolContext, ToolEffect,
     ToolFuture, ToolOutput, ToolParallelism, ToolPolicy, ToolPolicyLifecycle, ToolRecord,
-    ToolRegistry, ToolRevisionPolicy, ToolSource, ToolSpec, ToolStatus,
+    ToolRegistry, ToolRevisionPolicy, ToolSelection, ToolSource, ToolSpec, ToolStatus,
 };
 pub use view::{
     View, ViewDescriptor, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry, ViewRegistryReader,

@@ -1,9 +1,10 @@
 #![cfg(feature = "harness")]
 
+use aw_agent_core::tool::ToolBindingAuthority;
 use aw_agent_core::{
     ContextFuture, ContextInput, ContextProgram, ContextProjection, EventKey, Extension,
-    ExtensionRegistry, LoopStrategy, StateContract, StateScope, ToolParallelism, View, ViewFailure,
-    ViewHandle, ViewOutcome, ViewRegistry,
+    ExtensionRegistry, LoopStrategy, StateContract, StateScope, ToolParallelism, ToolSelection,
+    View, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,
 };
 use aw_control::{
     ComponentBinding, ComponentRef, ComponentRole, DecimalU64, HarnessDefinition, HarnessField,
@@ -161,6 +162,7 @@ impl NativeMemory {
 struct SnapshotComponents {
     context: Arc<NativeContext>,
     strategy: Arc<LoopStrategy>,
+    toolset: Arc<ToolSelection>,
     event: EventKey<String>,
     indexer: Arc<NativeIndexer>,
     view: Arc<ProjectSummary>,
@@ -417,8 +419,11 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         })
         .unwrap();
     let snapshot = root.snapshot().unwrap();
+    let tool_authority = ToolBindingAuthority::default();
+    let selected_tools = Arc::new(tool_authority.select_tools(&[]).unwrap());
     let context_ref = component(ComponentRole::Context, "context", "context-v1");
     let strategy_ref = component(ComponentRole::Strategy, "strategy", "strategy-v1");
+    let toolset_ref = component(ComponentRole::Toolset, "toolset", "toolset-v1");
     let event_ref = component(ComponentRole::Event, "accepted", "event-v1");
     let handler_ref = component(ComponentRole::EventHandler, "indexer", "indexer-v1");
     let view_ref = component(ComponentRole::View, "project-summary", "projection-v1");
@@ -463,6 +468,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         let components = SnapshotComponents {
             context: resolver.context(&context_ref, &context_key)?,
             strategy: resolver.loop_strategy(&strategy_ref, &strategy_key)?,
+            toolset: resolver.toolset(&toolset_ref, &selected_tools)?,
             event: resolver.event_type(&event_ref, &event)?,
             indexer: resolver.event_handler(&handler_ref, &handler)?,
             view: resolver.view(&view_ref, &snapshot_view)?,
@@ -479,6 +485,12 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             &snapshot.loop_strategy(&strategy_key)?
         ));
         assert_eq!(components.strategy.parallelism().max_parallel_reads, 1);
+        assert!(Arc::ptr_eq(&components.toolset, &selected_tools));
+        assert!(components.toolset.specs().is_empty());
+        assert!(Arc::ptr_eq(
+            &components.toolset,
+            &resolver.toolset(&toolset_ref, &selected_tools)?
+        ));
         assert!(Arc::ptr_eq(
             &components.context,
             &snapshot.context(&context_key)?
@@ -583,6 +595,51 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     )
     .is_err());
     assert!(root.strategies().remove(&strategy_key, Some(1)).is_err());
+
+    // Toolset mapping uses the original ToolRegistry capture, without inventing
+    // an ExtensionRegistry key. Missing or conflicting mappings remain errors.
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: toolset_ref.clone(),
+            dependencies: vec![],
+        }],
+        snapshot.clone(),
+        |_| Ok(()),
+    )
+    .is_err());
+    let another_capture = Arc::new(tool_authority.select_tools(&[]).unwrap());
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            resolver.toolset(&toolset_ref, &selected_tools)?;
+            assert!(resolver.toolset(&toolset_ref, &another_capture).is_err());
+            resolve(resolver)
+        },
+    )
+    .is_err());
+    assert!(FrozenComponents::from_snapshot(
+        graph.components.clone(),
+        snapshot.clone(),
+        |resolver| {
+            assert!(resolver.toolset(&strategy_ref, &selected_tools).is_err());
+            resolve(resolver)
+        },
+    )
+    .is_err());
+    let expired_capture = {
+        let owner = ToolBindingAuthority::default();
+        Arc::new(owner.select_tools(&[]).unwrap())
+    };
+    assert!(FrozenComponents::from_snapshot(
+        vec![ComponentBinding {
+            component: toolset_ref.clone(),
+            dependencies: vec![],
+        }],
+        snapshot.clone(),
+        |resolver| resolver.toolset(&toolset_ref, &expired_capture),
+    )
+    .is_err());
 
     // The value schema is independent of the native component contract. Equal
     // schemas do not make another semantic meaning or sharing scope acceptable.
@@ -703,6 +760,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         |resolver| {
             resolver.context(&context_ref, &context_key)?;
             resolver.loop_strategy(&strategy_ref, &strategy_key)?;
+            resolver.toolset(&toolset_ref, &selected_tools)?;
             resolver.event_type(&event_ref, &event)?;
             resolver.event_handler(&handler_ref, &handler)?;
             resolver.view(&view_ref, &snapshot_view)?;
@@ -871,6 +929,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                 Ok(SnapshotComponents {
                     context: resolver.context(&context_ref, &context_key)?,
                     strategy: resolver.loop_strategy(&strategy_ref, &strategy_key)?,
+                    toolset: resolver.toolset(&toolset_ref, &selected_tools)?,
                     event: resolver.event_type(&event_ref, &event)?,
                     indexer: resolver.event_handler(&handler_ref, &handler)?,
                     view: resolver.view(&view_ref, &snapshot_view)?,
