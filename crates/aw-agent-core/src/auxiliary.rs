@@ -229,6 +229,7 @@ impl AuxiliaryExecutor {
             harness.is_some() || self.context_journal.is_some() || !self.extensions.is_empty();
         let context = HookContext {
             tools: None,
+            tool_visibility: None,
             turn_id: 0,
             continuation: None,
             profile: &selected.identity().account_id,

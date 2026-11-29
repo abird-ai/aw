@@ -954,6 +954,55 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
             }
         }
     }
+    struct RestrictTools {
+        scope: ToolVisibilityScope,
+        hide: Arc<AtomicBool>,
+        proof: Arc<Proof>,
+    }
+    impl Extension for RestrictTools {
+        fn name(&self) -> &str {
+            "native_tool_visibility"
+        }
+        fn wants_stage(&self, stage: HookStage) -> bool {
+            stage == HookStage::Prompt
+        }
+        fn tool_visibility_scope(&self) -> Option<&ToolVisibilityScope> {
+            Some(&self.scope)
+        }
+        fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+            Box::pin(async move {
+                assert!(ctx.tools.is_none(), "visibility does not grant inspection");
+                let visibility = ctx
+                    .tool_visibility
+                    .expect("explicit native visibility scope");
+                assert!(
+                    visibility.restrict_visible(&["a"]).is_err(),
+                    "A is outside this capability even when selected and granted"
+                );
+                assert!(
+                    visibility.restrict_visible(&["hidden"]).is_err(),
+                    "a granted scoped registration cannot expand the selected Toolset"
+                );
+                if self.hide.load(Ordering::SeqCst) {
+                    visibility.restrict_visible(&["b"])?;
+                    self.proof.denied.store(true, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    assert!(
+                        visibility.restrict_visible(&["b"]).is_err(),
+                        "current availability must be rechecked after an await"
+                    );
+                    self.proof.denied.store(false, Ordering::SeqCst);
+                    visibility.restrict_visible(&[])?;
+                    assert!(
+                        visibility.restrict_visible(&["b"]).is_err(),
+                        "one Prompt preparation may only narrow visibility"
+                    );
+                }
+                Ok(HookFlow::Next(Some(event)))
+            })
+        }
+    }
+
     struct AvailableTools {
         proof: Arc<Proof>,
         scope: ToolSelection,
@@ -966,6 +1015,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
         fn project<'a>(&'a self, input: InstructionInput<'a>) -> InstructionFuture<'a> {
             Box::pin(async move {
                 assert_eq!(input.prompt(), "parallel");
+                assert!(input.context().tool_visibility.is_none());
                 let tools = input
                     .context()
                     .tools
@@ -1000,6 +1050,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
         fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
             Box::pin(async move {
                 assert!(ctx.tools.is_none(), "unscoped Hooks receive no metadata");
+                assert!(ctx.tool_visibility.is_none());
                 if matches!(event, HookEvent::ToolCall { .. }) {
                     self.0.tool_hooks.fetch_add(1, Ordering::SeqCst);
                 }
@@ -1090,6 +1141,16 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
         .unwrap();
     let authority = agent.tool_binding_authority();
     let inspected = Arc::new(Mutex::new(Vec::new()));
+    let hide = Arc::new(AtomicBool::new(false));
+    agent
+        .register_host_extension(Arc::new(RestrictTools {
+            scope: authority
+                .authorize_tool_visibility(&["b", "hidden"])
+                .unwrap(),
+            hide: hide.clone(),
+            proof: proof.clone(),
+        }))
+        .unwrap();
     agent
         .register_host_extension(Arc::new(InstructionHook::new(
             "native_toolset_instructions",
@@ -1164,6 +1225,32 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     *expected.lock().unwrap() = next.clone();
     installation.install();
     *proof.proposed_tools.lock().unwrap() = Some(vec!["b".into()]);
+    hide.store(true, Ordering::SeqCst);
+    proof.declared_tools.lock().unwrap().clear();
+    proof.log.lock().unwrap().clear();
+    requests.lock().unwrap().clear();
+    let hidden = prompt(&mut agent).await.unwrap();
+    proof.assert_declarations(&hidden);
+    assert_instruction_requests(&requests, &hidden, &mut accepted, "none");
+    assert_eq!(hidden.outcome, Outcome::Completed, "{:?}", hidden.error);
+    assert_eq!(hidden.tool_records.len(), 1);
+    assert_eq!(hidden.tool_records[0].status, ToolStatus::Denied);
+    assert!(proof
+        .declared_tools
+        .lock()
+        .unwrap()
+        .iter()
+        .all(Vec::is_empty));
+    assert_eq!(proof.validation_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(proof.tool_hooks.load(Ordering::SeqCst), 0);
+    assert_eq!(proof.effects.load(Ordering::SeqCst), 0);
+    assert!(!proof.entries().iter().any(|row| row.starts_with("intent:")));
+    authority.revalidate(&actor, &binding_a).unwrap();
+    authority.revalidate(&actor, &binding_b).unwrap();
+
+    // Visibility restrictions expire with Prompt preparation; the original
+    // selected Toolset and grants still permit B on the next Turn.
+    hide.store(false, Ordering::SeqCst);
     proof.declared_tools.lock().unwrap().clear();
     proof.log.lock().unwrap().clear();
     requests.lock().unwrap().clear();
@@ -1228,6 +1315,11 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
                 registered: vec!["a".into(), "b".into(), "c".into()],
                 callable: vec!["a".into(), "b".into()],
                 visible: vec!["a".into()],
+            },
+            Inspection {
+                registered: vec!["a".into(), "b".into(), "c".into()],
+                callable: vec!["a".into(), "b".into()],
+                visible: vec![],
             },
             Inspection {
                 registered: vec!["a".into(), "b".into(), "c".into()],

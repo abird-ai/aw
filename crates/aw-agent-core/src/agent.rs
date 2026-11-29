@@ -1279,6 +1279,7 @@ impl Agent {
             model: &identity.model,
             identity,
             tools: None,
+            tool_visibility: None,
         };
         messages = crate::hooks::dispatch_extension(
             &self.extensions,
@@ -1717,7 +1718,9 @@ impl Agent {
             model: &identity.model,
             identity,
             tools: None,
+            tool_visibility: None,
         };
+        let visibility = crate::tool::NativeToolVisibilityState::default();
         messages = crate::hooks::dispatch_extension_with_tools(
             self.turn_extensions(),
             context,
@@ -1734,6 +1737,7 @@ impl Agent {
                 policy: &self.tool_policy,
                 selected: self.turn_toolset(),
                 gate: step_gate,
+                visibility: Some(&visibility),
             },
         )
         .await?
@@ -1748,8 +1752,13 @@ impl Agent {
             .visible_selected(&identity.actor, &self.tool_policy, self.turn_toolset())
             .into_iter()
             .filter(|spec| {
-                self.tools
-                    .allows_bound(&identity.actor, &self.tool_policy, &spec.name, step_gate)
+                visibility.contains(&self.tools, &spec.name)
+                    && self.tools.allows_bound(
+                        &identity.actor,
+                        &self.tool_policy,
+                        &spec.name,
+                        step_gate,
+                    )
             })
             .collect::<Vec<_>>();
         let tool_declarations = ToolDeclarationEvidence::from_specs(&specs)?;
@@ -1810,6 +1819,7 @@ impl Agent {
                     model: &identity.model,
                     identity: &identity,
                     tools: None,
+                    tool_visibility: None,
                 }
             };
         }

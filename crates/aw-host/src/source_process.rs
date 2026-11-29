@@ -3097,6 +3097,7 @@ mod tests {
                     .on_hook(
                         HookContext {
                             tools: None,
+                            tool_visibility: None,
                             turn_id: 1,
                             continuation: None,
                             profile: "fixture",

@@ -1568,7 +1568,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   owner needs new captures. Full role ports, set_visible/call, dynamic callbacks,
   independent auxiliary selection, overlap, retirement and HP-1–3 remain open.
 
-### Implemented typed instruction Tool inspection (uncommitted)
+### Implemented typed instruction Tool inspection (`0897070`)
 
 - InstructionProgram optionally declares an exact original ToolSelection;
   InstructionHook forwards it through the existing Extension scope contract.
@@ -1582,8 +1582,28 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   gates. Native R1/R2/empty/rollback/restart qualifies an independent consumer.
 - Six instruction tests plus Toolset, native activation and original-driver
   scenarios pass; strict feature/dependency checks are recorded in TODO.
-  set_visible/call, wider roles, auxiliary selection, overlap, retirement and
-  HP-1–3 remain open.
+  General visibility replacement/call, wider roles, auxiliary selection, overlap,
+  retirement and HP-1–3 remain open.
+
+### Implemented native Prompt Tool visibility restriction (uncommitted)
+
+- ToolBindingAuthority explicitly mints a distinct ToolVisibilityScope; metadata
+  captures cannot construct it. Original preflight and callback checks retain
+  exact owner/registrations. Only original Prompt supplies the borrowed port.
+- restrict_visible validates the full bounded request before atomic intersection:
+  explicit scope, selected Toolset, current callability and no earlier exclusion.
+  Omitted scoped names hide; outside-scope registrations remain unchanged.
+  Requests cannot restore earlier restrictions, including concurrent calls.
+- A fresh preparation-local AtomicU32 reuses the original 32-Tool registry bound.
+  Inspection visible reads it; registered/callable and grants stay unchanged.
+  Original final authority checks produce declarations and evidence together.
+- InstructionHook clears mutation even on trusted direct calls. Generic,
+  auxiliary and other-stage paths stay absent. External context literals add
+  tool_visibility:None; no Store/wire/Process ABI or dependency change.
+- Actual four-Turn declaration/effect checks and independently stale restart scope
+  checks pass within 17 distinct focused tests. Exact strict cuts/results are in
+  TODO. General replacement, Tool invocation, wider roles, auxiliary selection,
+  admitted overlap, retirement and HP-1–3 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

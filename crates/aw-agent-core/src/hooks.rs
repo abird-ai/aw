@@ -302,15 +302,20 @@ async fn dispatch_report<'a>(
             }
             return Err(Error::Timeout);
         }
-        let inspection = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            tools.map_or(Ok(None), |host| {
-                extension
+        let (inspection, visibility) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            tools.map_or(Ok((None, None)), |host| -> Result<_> {
+                let inspection = extension
                     .tool_scope()
                     .map(|scope| host.scoped(scope))
-                    .transpose()
+                    .transpose()?;
+                let visibility = extension
+                    .tool_visibility_scope()
+                    .map(|scope| host.scoped_visibility(scope))
+                    .transpose()?;
+                Ok((inspection, visibility))
             })
         }))
-        .map_err(|_| Error::Denied("native Tool inspection scope panicked"))??;
+        .map_err(|_| Error::Denied("native Tool scope panicked"))??;
         let mut reservation = if !observe {
             port.map(|owner| {
                 owner
@@ -328,6 +333,7 @@ async fn dispatch_report<'a>(
         let mut handler_ctx = ctx;
         handler_ctx.continuation = reservation.as_ref().map(|r| r.token);
         handler_ctx.tools = inspection;
+        handler_ctx.tool_visibility = visibility;
         let response = AssertUnwindSafe(tokio::time::timeout(
             per_hook_timeout.min(remaining),
             async { extension.on_hook(handler_ctx, event.clone()).await },
@@ -473,6 +479,7 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 assert!(!self.panic_callback, "callback creation fixture panic");
                 assert_eq!(ctx.tools.is_some(), self.expect_tools);
+                assert!(ctx.tool_visibility.is_none());
                 Box::pin(async move { Ok(HookFlow::Next(Some(event))) })
             }
         }
@@ -500,6 +507,7 @@ mod tests {
             policy: &policy,
             selected: None,
             gate: None,
+            visibility: None,
         };
         let ctx = HookContext {
             turn_id: 1,
@@ -508,6 +516,7 @@ mod tests {
             model: "model",
             identity: &identity,
             tools: Some(host.scoped(&scope).unwrap()),
+            tool_visibility: None,
         };
         let event = || HookEvent::Prompt {
             input: "input".into(),
@@ -561,6 +570,121 @@ mod tests {
                 .is_err()
         );
         assert_eq!(panicking.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn native_tool_visibility_requires_its_own_scope_and_original_dispatch() {
+        struct Probe {
+            scope: crate::ToolVisibilityScope,
+            calls: AtomicUsize,
+            panic_scope: bool,
+            expect_visibility: bool,
+        }
+        impl Extension for Probe {
+            fn name(&self) -> &str {
+                "visibility"
+            }
+            fn tool_visibility_scope(&self) -> Option<&crate::ToolVisibilityScope> {
+                assert!(!self.panic_scope, "visibility scope fixture panic");
+                Some(&self.scope)
+            }
+            fn on_hook<'a>(
+                &'a self,
+                ctx: HookContext<'a>,
+                event: HookEvent,
+            ) -> crate::HookFuture<'a> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    ctx.tools.is_none(),
+                    "visibility is not inspection authority"
+                );
+                assert_eq!(ctx.tool_visibility.is_some(), self.expect_visibility);
+                Box::pin(async move {
+                    if let Some(port) = ctx.tool_visibility {
+                        port.restrict_visible(&[])?;
+                    }
+                    Ok(HookFlow::Next(Some(event)))
+                })
+            }
+        }
+        let actor = crate::PrincipalId::new("actor").unwrap();
+        let identity = crate::InvocationIdentity {
+            actor: actor.clone(),
+            account_id: "account".into(),
+            account_owner: crate::AccountOwner::User(actor.clone()),
+            payer: crate::BillingOwner::User(actor.clone()),
+            credential_custody: crate::CredentialCustody::UserDevice("local".into()),
+            credential_version: None,
+            inference_executor: "local".into(),
+            model: "model".into(),
+            grant_revision: 1,
+        };
+        let registry = crate::ToolRegistry::default();
+        let policy = crate::ToolPolicy::default();
+        let authority = crate::tool::ToolBindingAuthority::default();
+        authority.publish(&registry, &policy).unwrap();
+        let scope = authority.authorize_tool_visibility(&[]).unwrap();
+        let visibility = crate::tool::NativeToolVisibilityState::default();
+        let host = crate::tool::NativeToolInspectionHost {
+            registry: &registry,
+            authority: &authority,
+            actor: &actor,
+            policy: &policy,
+            selected: None,
+            gate: None,
+            visibility: Some(&visibility),
+        };
+        let ctx = HookContext {
+            turn_id: 1,
+            continuation: None,
+            profile: "account",
+            model: "model",
+            identity: &identity,
+            tools: None,
+            tool_visibility: Some(host.scoped_visibility(&scope).unwrap()),
+        };
+        let event = || HookEvent::Prompt {
+            input: "input".into(),
+            messages: vec![crate::Message::text(1, crate::Role::User, "input")],
+        };
+        let probe = |scope, panic_scope, expect_visibility| {
+            Arc::new(Probe {
+                scope,
+                calls: AtomicUsize::new(0),
+                panic_scope,
+                expect_visibility,
+            })
+        };
+        let timeout = Duration::from_secs(1);
+        let generic = probe(scope.clone(), true, false);
+        let chain: Vec<Arc<dyn Extension>> = vec![generic.clone()];
+        dispatch_extension(&chain, ctx, event(), timeout, None)
+            .await
+            .unwrap();
+        assert_eq!(generic.calls.load(Ordering::SeqCst), 1);
+
+        let foreign = crate::tool::ToolBindingAuthority::default();
+        foreign.publish(&registry, &policy).unwrap();
+        for candidate in [
+            probe(foreign.authorize_tool_visibility(&[]).unwrap(), false, true),
+            probe(scope.clone(), true, true),
+        ] {
+            let chain: Vec<Arc<dyn Extension>> = vec![candidate.clone()];
+            assert!(crate::extension::validate_tool_scopes(&chain, &authority, &registry).is_err());
+            assert!(
+                dispatch_extension_with_tools(&chain, ctx, event(), timeout, None, host)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(candidate.calls.load(Ordering::SeqCst), 0);
+        }
+        let valid = probe(scope.clone(), false, true);
+        let chain: Vec<Arc<dyn Extension>> = vec![valid.clone()];
+        crate::extension::validate_tool_scopes(&chain, &authority, &registry).unwrap();
+        dispatch_extension_with_tools(&chain, ctx, event(), timeout, None, host)
+            .await
+            .unwrap();
+        assert_eq!(valid.calls.load(Ordering::SeqCst), 1);
     }
 
     fn nz(n: u64) -> NonZeroU64 {

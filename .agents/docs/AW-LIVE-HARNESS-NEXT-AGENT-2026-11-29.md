@@ -18,31 +18,31 @@ Read in order, relative to AW:
 3. `.agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md` — §§0–11 first; §12 and Appendix A preserve the complete historical reading map, and Appendix B has full commit identities.
 4. `.agents/plans/live-programmable-harness-2026-11-28/README.md`.
 5. The same plan's `DESIGN.md`, `IMPLEMENTATION.md`, `FOUNDATIONS.md` and `API_AND_PROTOCOLS.md`.
-6. The same plan's `TODO.md`, including signed `f33c8c2` / `fa43de2` / `dfa016a` / `044d82d` / `f1ad21c` / `c36009d` / `d0b1fd5`, preserved auxiliary/continuation/State/instruction sections, signed `ac016eb` pending-context admission, signed `dc7dce8` durable order, signed `5ee840e` native ordering, signed `51ce053` explicit selection/discard, signed `1a6063b` exact prefixes, signed `ba2caac` checked native Context selection, signed `bfcb442` admitted retention, signed `8e8afc4` native loop Strategy, signed `d3cc03a` checked Toolset selection, signed `d9ee39d` same-account Route, signed `09e2857` typed Tool evidence, signed `e5c25dd` native Prompt inspection, the uncommitted typed instruction consumer and every relevant dated checkpoint.
+6. The same plan's `TODO.md`, including signed `f33c8c2` / `fa43de2` / `dfa016a` / `044d82d` / `f1ad21c` / `c36009d` / `d0b1fd5`, preserved auxiliary/continuation/State/instruction sections, signed `ac016eb` pending-context admission, signed `dc7dce8` durable order, signed `5ee840e` native ordering, signed `51ce053` explicit selection/discard, signed `1a6063b` exact prefixes, signed `ba2caac` checked native Context selection, signed `bfcb442` admitted retention, signed `8e8afc4` native loop Strategy, signed `d3cc03a` checked Toolset selection, signed `d9ee39d` same-account Route, signed `09e2857` typed Tool evidence, signed `e5c25dd` native Prompt inspection, signed `0897070` typed instructions, the uncommitted native Prompt visibility slice and every relevant dated checkpoint.
 7. The same plan's `AUTHORING.md` and `LEARNING_AND_DELIVERY.md` for the complete shared contract and later independent phases.
 8. Relevant DL-200 `README.md`, `SPEC.md`, `IMPLEMENTATION.md` and `TODO.md` under `.agents/plans/dl200-unified-jobs-agent-events-2026-11-20/`.
 9. Actual affected source, tests, scoped worktree diff and current jobs.
 
 Live source, Git and executed tests outrank dated prose. The new handoff preserves original AW history, all 143 archived design records, the complete DL-200 cumulative chain, the three bridge commits, the original 25 live-harness checkpoints and the later dated continuations. Use its exact historical paths; do not reconstruct architecture from memory.
 
-## 2. Resume typed instruction Tool inspection
+## 2. Resume native Prompt Tool visibility restriction
 
 Last verified signed local HEAD:
 
-`e5c25ddee14d43f6e86a03859944221e30165495`
-(`feat(harness): expose scoped native tool inspection`), branch main.
-Exact parent: `09e28578038ca82dde1eab6493f304fdb2388fdb`.
-Author time: **2026-11-30 02:41:47 +08:00**.
+`08970703e95431b8c262431ffa5d11589de02976`
+(`feat(harness): expose scoped tools to instruction programs`), branch main.
+Exact parent: `e5c25ddee14d43f6e86a03859944221e30165495`.
+Author time: **2026-11-30 03:11:26 +08:00**.
 
-All 21 owned hashes matched the previous 13-test checkpoint before the signed
+All 10 owned hashes matched the prior nine-test checkpoint before the signed
 expected-parent commit; SSH verification passed and unrelated staging stayed
-opaque. Local main is 18 ahead / 0 behind recorded origin/main at
+opaque. Local main is 19 ahead / 0 behind recorded origin/main at
 `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. No fetch or push.
 
-The typed instruction consumer remains uncommitted across three Rust paths and
-seven existing docs; owned index empty. Nine distinct tests, strict feature/build/
-dependency checks and formatting pass. Current scope and next native visibility
-boundary are recorded below and in the latest plan TODO.
+The native visibility slice remains uncommitted across 14 Rust paths and seven
+existing docs; owned index empty. Seventeen distinct tests, strict feature/build/
+dependency checks and formatting pass. Current scope and next Tool-stage
+inspection boundary follow below and in the latest plan TODO.
 
 The ordered-Hook slice, trusted original-driver native resolver and exact routing Hook admission are committed and pushed; Planner is committed locally. Exact reviewer admission/custody, Summary target admission/ContextFlow custody, side/title Step admission/original auxiliary custody and original Hook reservation consumption are committed in signed `dfa016a`. Original close-custody integration is committed in signed `044d82d`, and checked native State declaration/resolution in signed `f1ad21c`. Selected native side/title Prompt inheritance is committed in signed `c36009d`; typed native instruction authoring is committed in signed `d0b1fd5`. Exact pending-context admission is committed in signed `ac016eb`. Durable original prompt-context order is committed in signed `dc7dce8`; executable native Context ordering is committed in signed `5ee840e`. Explicit selected/discarded attachment partitioning is committed in signed `51ce053`; exact native Context prefixes are committed in signed `1a6063b`. Checked native Context registration/selection is committed in signed `ba2caac`. Revalidate the current scoped Git paths rather than relying on older path counts. The initial handoff turn changed documentation only; later continuations completed validation, resolver, routing, planner, reviewer, Summary, side/title and original Hook continuation support. Read the newest live-plan TODO checkpoint before following historical pending-work notes.
 
@@ -447,65 +447,77 @@ retain their historical bytes. Exact paths, commands and job IDs are in the late
 See the next section for the remaining foundation boundary.
 
 
-### Current typed instruction Tool inspection
+### Current native Prompt Tool visibility restriction
 
-InstructionProgram now optionally supplies an original ToolSelection, default
-None; InstructionHook forwards it through the existing Extension contract.
-InstructionInput::context already provides the optional borrowed metadata.
-Original preflight and callback owner checks apply; preparation can query scope
-but never evaluates project. No new input API, registry, scope owner or mutable port.
+A distinct ToolVisibilityScope is minted by original ToolBindingAuthority, declared
+through Extension and rechecked by original preflight/callback entry. Metadata
+inspection cannot authorize this port. Only original Prompt supplies borrowed
+NativeToolVisibility::restrict_visible.
 
-The real program emits bounded System guidance across A→B→revoked-empty, with
-exact accepted history/input and one current prefix in both original model rounds.
-A still-granted hidden registration stays outside scope; live availability rereads,
-actual declaration evidence and original Tool effect checks remain. Native
-activation/restart derives registered-but-ungranted guidance, preserving fixed-first
-order, empty selection, rollback, exact fresh capture and history.
+The complete bounded request must fit scope, selected Toolset, current callability
+and prior restrictions. Atomic intersection hides scoped omissions, preserves
+outside-scope Tools and rejects restoration races. One preparation-local mask
+reuses the original 32-Tool bound; fresh preparation resets it.
+Inspection visible reads the same mask. Registration, callability and grants stay
+unchanged; final original authority checks construct declarations/evidence together.
 
-Nine distinct tests pass: six instruction units, actual Toolset, native activation
-and original shared/attached/MCP driver. Generic dispatch clears incoming metadata;
-foreign scope refuses before project; default programs remain unscoped. This turn
-adds no positive auxiliary inspection qualification. Both strict core and all three
-strict host cuts, CLI/default/minimal/kernel and dependency checks pass.
-Minimal retains two known warnings. Three Rust files pass formatting.
-Exact commands, counts, reviewed limits and consumed/ACKed jobs are in plan TODO.
+Actual four-Turn behavior is A declared → B hidden → B restored → B revoked.
+Core assertions retain original grants/history, typed guidance, exact evidence and
+zero-effect rejection. Native activation/restart independently rejects stale
+visibility scope with current Toolset/Route. Its native_probe remains ungranted.
+InstructionHook clears any mutation port even for trusted direct calls;
+generic/auxiliary/other-stage paths remain absent.
 
-Ten tracked owned paths remain unstaged: core src/instructions.rs, core
-tests/parallel_read_waves.rs, host tests/harness_admission.rs and seven docs.
-No new files/dependencies/manifests/lock/schema/wire change. Product 0.15.0 and
+Seventeen distinct tests pass: scope/dispatcher 8, instruction 6, actual Toolset,
+native activation and original shared/attached/MCP driver. Two strict core and three
+strict host cuts, default/minimal CLI, kernel and dependency checks pass. Minimal
+retains its two known warnings. All 14 Rust files pass formatting.
+An initial Result inference compile failure and reviewed direct-adapter consistency
+issue were corrected. Exact results/limits and consumed/ACKed jobs are in plan TODO.
+
+Twenty-one tracked owned paths remain unstaged: 14 Rust and seven docs.
+External HookContext literals add tool_visibility:None. No new files, dependencies,
+manifest/lock, Store/schema, wire or Process ABI change. Product 0.15.0 and
 Store71/conditional archive5/replica6/JSONL2/portableAW2 remain.
 Historical Full handoff §12 and Appendix A remain byte-identical.
 
 ## 3. Continue implementation in a coherent slice
 
 First inspect the latest scoped diff, tests and owned jobs. Preserve the validated
-typed instruction consumer and signed native Prompt inspection/Tool evidence. Commit only on request,
+native visibility slice and signed typed instructions/native inspection/Tool evidence. Commit only on request,
 with exact owned paths and configured signing. Do not repeat the historical
 accessor/empty-suffix rollback investigation or resolved JSONL fixes.
 
-**Next bounded executable boundary:** explicitly authorized native Prompt Tool
-visibility selection, corresponding to DL-200's `ctx.tools.set_visible`.
+**Next bounded executable boundary:** scoped read-only Tool inspection on the
+original ToolCall and ToolResult callbacks.
 
-Keep NativeToolInspection and InstructionProgram read-only. A separately granted,
-narrow capability should contribute a bounded visibility proposal to the original
-Agent's existing Prompt preparation. Define composition with the retained harness
-Toolset explicitly; the initial slice should only restrict that selected set,
-never expand it implicitly or create grants. Original final `visible_selected` /
-`allows_bound` filtering and ToolDeclarationEvidence construction remain together
-after awaited Hooks.
+Borrow the existing `specs` vector for the originating provider invocation.
+Tool-stage visible() must mean explicit inspection scope intersected with those
+actual declarations and current allows_bound; Prompt keeps its prospective
+Toolset/mask semantics. Original authority-segment reprojection already replaces
+specs before later model work. No new owner, cache or retention table is needed.
 
-Qualify a real Hook that hides and restores actual provider declarations while
-original ToolPolicy grants remain unchanged. Out-of-declaration provider proposals
-must still fail before Tool validation, callbacks, intents and effects; current
-revocation wins after an await. Reuse the original preparation/admission path,
-fixed-first ordering, exact dependencies, CAS and replay. No new registry, generic
-scope manager, invocation ledger or Process protocol is needed for that slice.
+Keep visibility mutation Prompt-only. Tool-stage dispatch must neither probe nor
+provide tool_visibility_scope: a Hook may handle Tool events and separately
+declare a Prompt mutation capability. Generic/direct/auxiliary dispatch remains
+unavailable. Qualify a real owner-authored policy that requires a declared
+companion capability before permitting a proposed Tool call, including a Prompt
+restriction that leaves the companion callable but undeclared. A denied batch
+must retain zero intents/effects; a ToolResult projection must preserve its
+factual receipt and original result budget. Current revocation still wins.
 
-Tool invocation (`call`), wider role ports, complete invocation scopes/causal
-budgets and Process ABI3 remain open. ABI2's locked request/reply cannot accept
-nested ctx calls; retain the separately selected ABI3 correlation/re-entry contract
-and HP-6 real-process qualification. No existing request-cache or mutable Extension
-State consumer was found; do not manufacture one to close those gates.
+Tool invocation (`call`) remains a separate open gate. Prompt preparation occurs
+before original journal admission and TurnMachine creation; even post-admission
+does not authorize arbitrary nested batches. A later invocation consumer must
+reuse original prepare_tool → acknowledged ToolStarted → intent_recorded →
+current authority → start_effect → factual settlement, with original causal
+limits, cancellation and execution ownership. Do not call `Tool::execute` as a new effect path or add a second ledger.
+
+General visibility replacement, wider role ports, complete invocation scopes/
+causal budgets and Process ABI3 remain open. ABI2 cannot accept nested ctx calls.
+No existing request-cache or mutable Extension State consumer was found; do not
+manufacture one to close those gates.
+
 Cross-account/payer/executor Route replacement, aliases, classifier policy,
 participant Route replacement, pipeline/controller Strategy, broader Context/new
 mid-Turn admission, State values/CAS/recovery/migration, independent auxiliary

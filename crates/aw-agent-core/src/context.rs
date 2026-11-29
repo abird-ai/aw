@@ -341,6 +341,7 @@ impl SummaryExecutor {
         selection_reader.revalidate()?;
         let context = HookContext {
             tools: None,
+            tool_visibility: None,
             turn_id: 0,
 
             continuation: None,

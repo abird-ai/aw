@@ -6,7 +6,103 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current typed instruction Tool inspection checkpoint — 2026-11-30
+## Current native Prompt Tool visibility checkpoint — 2026-11-30
+
+Signed entry HEAD: `08970703e95431b8c262431ffa5d11589de02976`
+(`feat(harness): expose scoped tools to instruction programs`), exact parent
+`e5c25ddee14d43f6e86a03859944221e30165495`, author time **03:11:26 +08:00**.
+All 10 owned hashes matched the prior nine-test checkpoint; SSH signature and
+expected-parent publication verified. Unrelated staging remained opaque.
+The typed instruction consumer is signed; its prior qualification is not recounted.
+
+The **uncommitted native visibility slice** adds a distinct host-issued
+ToolVisibilityScope through original ToolBindingAuthority::authorize_tool_visibility.
+Extension::tool_visibility_scope defaults to None. Original native preflight and
+callback entry validate exact owner/registrations; metadata inspection cannot
+construct this capability. HookContext.tool_visibility exists only during original
+Agent Prompt preparation. External context literals add tool_visibility:None.
+
+NativeToolVisibility::restrict_visible retains requested names inside that scope;
+omitted scoped Tools become hidden and outside-scope registrations stay unchanged.
+Requests must be bounded/distinct, within scope and retained Toolset, currently
+callable and not already hidden. Validation precedes atomic intersection; invalid
+requests change nothing. One preparation-local AtomicU32 uses the original 32-Tool
+registry bound. Restrictions compose monotonically, so a later Hook cannot restore
+an earlier exclusion. Each fresh Prompt preparation resets this temporary mask.
+
+Inspection visible() reads the same mask; registered/callable and original grants
+remain unchanged. Original Agent final authority checks run after Hooks, then
+build declarations and typed evidence together. Failure/cancellation abandons
+preparation-local state. No registry, durable mutation, invocation ledger or grant
+owner is added. This is restriction, not unrestricted set_visible replacement.
+
+InstructionHook remains read-only, including trusted direct on_hook calls: it
+clears incoming visibility before project. Generic/auxiliary/other-stage paths
+remain absent. One original callback, fixed-first order, exact dependencies,
+CAS/replay and self-MCP busy refusal remain.
+
+**17 distinct focused tests pass:** core scope/dispatcher 8, instruction units 6,
+actual Toolset 1, native activation/restart 1 and original driver 1. The real Agent
+scenario proves A declared → B hidden → B restored on fresh preparation → B revoked,
+with actual declarations/evidence/guidance, unchanged grants and original no-effect
+rejection. The host scenario separately proves capability delivery and fresh
+restart capture; stale visibility scope refuses independently of stale Toolset/Route.
+It retains ungranted native_probe and makes no new actual-effect claim.
+
+Both strict core cuts, all three strict host cuts, default/minimal CLI, kernel
+alloc and original dependency exclusions pass. Counts remain 94/249/1; minimal
+retains its two known unused-function warnings. All 14 Rust files and whitespace
+pass. Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified. The initial dispatcher
+Result error-type inference failure was corrected; independent review's direct
+instruction-port issue was fixed and its six tests rerun. All owned job output
+was consumed/ACKed; commands and limits are in the latest plan TODO.
+
+**Git checkpoint:** main, **19 ahead / 0 behind** locally recorded origin/main at
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch or push.
+Twenty-one tracked owned paths remain unstaged: 14 Rust and seven docs; owned
+index empty. No new files, dependency/manifest/lock, storage or wire changes.
+Product 0.15.0 and Store71/conditional archive5/replica6/JSONL2/portableAW2 remain.
+Full handoff §12 and Appendix A retain their historical bytes.
+
+**Next bounded executable boundary:** scoped read-only Tool inspection on the
+original ToolCall and ToolResult callbacks.
+
+Borrow the existing `specs` vector for the originating provider invocation.
+Tool-stage visible() must mean explicit inspection scope intersected with those
+actual declarations and current allows_bound; Prompt keeps its prospective
+Toolset/mask semantics. Original authority-segment reprojection already replaces
+specs before later model work. No new owner, cache or retention table is needed.
+
+Keep visibility mutation Prompt-only. Tool-stage dispatch must neither probe nor
+provide tool_visibility_scope: a Hook may handle Tool events and separately
+declare a Prompt mutation capability. Generic/direct/auxiliary dispatch remains
+unavailable. Qualify a real owner-authored policy that requires a declared
+companion capability before permitting a proposed Tool call, including a Prompt
+restriction that leaves the companion callable but undeclared. A denied batch
+must retain zero intents/effects; a ToolResult projection must preserve its
+factual receipt and original result budget. Current revocation still wins.
+
+Tool invocation (`call`) remains a separate open gate. Prompt preparation occurs
+before original journal admission and TurnMachine creation; even post-admission
+does not authorize arbitrary nested batches. A later invocation consumer must
+reuse original prepare_tool → acknowledged ToolStarted → intent_recorded →
+current authority → start_effect → factual settlement, with original causal
+limits, cancellation and execution ownership. Do not call `Tool::execute` as a new effect path or add a second ledger.
+
+General visibility replacement, wider role ports, complete invocation scopes/
+causal budgets and Process ABI3 remain open. ABI2 cannot accept nested ctx calls.
+No existing request-cache or mutable Extension State consumer was found; do not
+manufacture one to close those gates.
+
+Independent auxiliary selection, admitted old/new overlap, continuation/State
+retirement, State values/CAS/migration, broader Route/Context, pipeline/controller
+Strategy and full HP-1–3/V1–V7 remain open. Broader workspace/platform/performance
+qualification remains unrun. No second commit/push, new worktree, UX/staging
+inspection or frozen physical Sandbox change.
+
+## Prior typed instruction Tool inspection checkpoint — 2026-11-30
+
+This prior pre-commit snapshot is now signed in 0897070 as recorded above.
 
 Signed entry HEAD: `e5c25ddee14d43f6e86a03859944221e30165495`
 (`feat(harness): expose scoped native tool inspection`), exact parent

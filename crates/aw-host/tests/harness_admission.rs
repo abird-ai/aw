@@ -8,7 +8,8 @@ use aw_agent_core::{
     InstructionFuture, InstructionHook, InstructionInput, InstructionProgram,
     InstructionProjection, LoopStrategy, LoopStrategyKey, Message, PrincipalId, ProviderAccounts,
     ProviderSelection, Role, Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput,
-    ToolParallelism, ToolPolicyLifecycle, ToolSelection, ToolSpec, View, ViewFailure, ViewHandle,
+    ToolParallelism, ToolPolicyLifecycle, ToolSelection, ToolSpec, ToolVisibilityScope, View,
+    ViewFailure, ViewHandle,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
@@ -73,6 +74,7 @@ struct NativePromptHook {
     calls: Arc<AtomicUsize>,
     order: Arc<Mutex<Vec<&'static str>>>,
     tool_scope: Option<Arc<ToolSelection>>,
+    tool_visibility: Option<Arc<ToolVisibilityScope>>,
 }
 impl Extension for NativePromptHook {
     fn name(&self) -> &str {
@@ -85,6 +87,10 @@ impl Extension for NativePromptHook {
 
     fn tool_scope(&self) -> Option<&ToolSelection> {
         self.tool_scope.as_deref()
+    }
+
+    fn tool_visibility_scope(&self) -> Option<&ToolVisibilityScope> {
+        self.tool_visibility.as_deref()
     }
 
     fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
@@ -105,6 +111,11 @@ impl Extension for NativePromptHook {
                         }
                         (None, None) => {}
                         _ => panic!("native inspection must match explicit original-owner scope"),
+                    }
+                    match (&self.tool_visibility, ctx.tool_visibility) {
+                        (Some(_), Some(visibility)) => visibility.restrict_visible(&[])?,
+                        (None, None) => {}
+                        _ => panic!("native visibility requires separate original-owner authority"),
                     }
                     self.calls.fetch_add(1, Ordering::Relaxed);
                     self.order.lock().unwrap().push(self.name);
@@ -137,6 +148,7 @@ impl InstructionProgram for NativeInstructionProgram {
         Box::pin(async move {
             assert!(!input.prompt().is_empty());
             assert_eq!(input.context().model, self.model);
+            assert!(input.context().tool_visibility.is_none());
             let tools = input.context().tools.expect("explicit native Tool scope");
             let names = |specs: Vec<ToolSpec>| {
                 if specs.is_empty() {
@@ -329,6 +341,7 @@ fn audit_hook_reference() -> ComponentRef {
 fn frozen_components(
     definition: &HarnessDefinition,
     toolset: Arc<ToolSelection>,
+    tool_visibility: Arc<ToolVisibilityScope>,
     route: ProviderSelection,
     provider: Arc<RecordingProvider>,
     retired: Arc<AtomicUsize>,
@@ -387,6 +400,7 @@ fn frozen_components(
                     calls: Arc::new(AtomicUsize::new(0)),
                     order,
                     tool_scope: Some(toolset.clone()),
+                    tool_visibility: Some(tool_visibility),
                 },
             )?;
             Ok((context, strategy, view, hook, audit))
@@ -569,6 +583,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         calls: fixed_calls.clone(),
         order: order.clone(),
         tool_scope: None,
+        tool_visibility: None,
     });
     let lifecycle = Arc::new(SchedulingLifecycle::default());
     let tool_calls = Arc::new(ToolProbeCalls::default());
@@ -594,6 +609,11 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert!(accounts.select(&caller, "fixture", "unauthorized").is_err());
     let before_preparation = tool_calls.snapshot();
     let selected_tools = Arc::new(tool_authority.select_tools(&[PROBE_TOOL]).unwrap());
+    let selected_visibility = Arc::new(
+        tool_authority
+            .authorize_tool_visibility(&[PROBE_TOOL])
+            .unwrap(),
+    );
     let empty_tools = Arc::new(tool_authority.select_tools(&[]).unwrap());
     assert_eq!(selected_tools.specs()[0].name, PROBE_TOOL);
     selected_tools.revalidate().unwrap();
@@ -601,6 +621,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let (installed, registry) = frozen_components(
         &definition,
         selected_tools.clone(),
+        selected_visibility.clone(),
         initial_route.clone(),
         provider.clone(),
         retired.clone(),
@@ -703,6 +724,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let (replacement_installed, replacement_registry) = frozen_components(
         &replacement,
         Arc::new(tool_authority.select_tools(&[]).unwrap()),
+        selected_visibility.clone(),
         initial_route.clone(),
         replacement_provider.clone(),
         replacement_retired.clone(),
@@ -1686,6 +1708,12 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             .select_tools(&[PROBE_TOOL])
             .unwrap(),
     );
+    let restored_visibility = Arc::new(
+        missing
+            .tool_binding_authority()
+            .authorize_tool_visibility(&[PROBE_TOOL])
+            .unwrap(),
+    );
     assert_eq!(
         serde_json::to_value(restored_tools.specs()).unwrap(),
         serde_json::to_value(selected_tools.specs()).unwrap()
@@ -1697,68 +1725,58 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(restored_route.identity(), initial_route.identity());
     assert!(!restored_route.same_account_registration(&initial_route));
     let before_restore = restored_tool_calls.snapshot();
-    let (stale_installed, _) = frozen_components(
-        &definition,
-        selected_tools.clone(),
-        restored_route.clone(),
-        provider.clone(),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-        order.clone(),
-    );
-    let stale_prepared = stale_installed
-        .prepare(definition.clone())
-        .unwrap()
-        .prepared
-        .unwrap();
-    assert!(service
-        .harnesses()
-        .bind_native(
-            &context,
-            &canonical,
-            receipt.revision.as_str(),
-            &stale_prepared,
-            &mut missing,
-        )
-        .is_err());
-    assert!(missing.harness_execution_pin().is_none());
-    assert_eq!(restored_tool_calls.snapshot(), before_restore);
-    drop(stale_prepared);
-    drop(stale_installed);
-    let (stale_installed, _) = frozen_components(
-        &definition,
-        restored_tools.clone(),
-        initial_route.clone(),
-        provider.clone(),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-        order.clone(),
-    );
-    let stale_prepared = stale_installed
-        .prepare(definition.clone())
-        .unwrap()
-        .prepared
-        .unwrap();
-    assert!(service
-        .harnesses()
-        .bind_native(
-            &context,
-            &canonical,
-            receipt.revision.as_str(),
-            &stale_prepared,
-            &mut missing,
-        )
-        .is_err());
-    assert!(missing.harness_execution_pin().is_none());
-    assert_eq!(restored_tool_calls.snapshot(), before_restore);
-    assert_eq!(provider.models.lock().unwrap().len(), 4);
-    drop(stale_prepared);
-    drop(stale_installed);
+    // Restore validates Toolset, Route and visibility ownership independently.
+    for (tools, visibility, route) in [
+        (
+            selected_tools.clone(),
+            restored_visibility.clone(),
+            restored_route.clone(),
+        ),
+        (
+            restored_tools.clone(),
+            restored_visibility.clone(),
+            initial_route.clone(),
+        ),
+        (
+            restored_tools.clone(),
+            selected_visibility.clone(),
+            restored_route.clone(),
+        ),
+    ] {
+        let (stale_installed, _) = frozen_components(
+            &definition,
+            tools,
+            visibility,
+            route,
+            provider.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            order.clone(),
+        );
+        let stale_prepared = stale_installed
+            .prepare(definition.clone())
+            .unwrap()
+            .prepared
+            .unwrap();
+        assert!(service
+            .harnesses()
+            .bind_native(
+                &context,
+                &canonical,
+                receipt.revision.as_str(),
+                &stale_prepared,
+                &mut missing,
+            )
+            .is_err());
+        assert!(missing.harness_execution_pin().is_none());
+        assert_eq!(restored_tool_calls.snapshot(), before_restore);
+        assert_eq!(provider.models.lock().unwrap().len(), 4);
+    }
     let (installed, restored_registry) = frozen_components(
         &definition,
         restored_tools,
+        restored_visibility,
         restored_route.clone(),
         provider.clone(),
         retired.clone(),

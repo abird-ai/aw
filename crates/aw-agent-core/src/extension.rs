@@ -15,8 +15,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 pub type HookFuture<'a> = Pin<Box<dyn Future<Output = Result<HookFlow<HookEvent>>> + Send + 'a>>;
 
-/// Immutable provider/account/actor provenance. This is not an authorization
-/// object: the owning host rechecks the lease after each await.
+/// Provider/account/actor provenance plus optional original-owner native ports.
+/// Provenance itself grants nothing; the host rechecks leases after awaits.
 #[derive(Clone, Copy, Debug)]
 pub struct HookContext<'a> {
     pub turn_id: u64,
@@ -28,6 +28,8 @@ pub struct HookContext<'a> {
     pub identity: &'a InvocationIdentity,
     /// Exact host-selected native inspection; currently available during Agent Prompt only.
     pub tools: Option<crate::NativeToolInspection<'a>>,
+    /// Separately authorized native Prompt restriction; never a Tool invocation grant.
+    pub tool_visibility: Option<crate::NativeToolVisibility<'a>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionKind {
@@ -266,6 +268,11 @@ pub trait Extension: Send + Sync {
     fn tool_scope(&self) -> Option<&crate::ToolSelection> {
         None
     }
+    /// Explicit host authority to restrict model visibility within an exact scope.
+    /// Inspection alone cannot authorize this port; other callbacks receive None.
+    fn tool_visibility_scope(&self) -> Option<&crate::ToolVisibilityScope> {
+        None
+    }
     /// Cheap stage-interest hint for the shared dispatch hot path. This does
     /// not carry authority; mandatory ToolPolicy/journal gates always run.
     fn wants_stage(&self, _stage: Stage) -> bool {
@@ -286,10 +293,13 @@ pub(crate) fn validate_tool_scopes(
             if let Some(scope) = extension.tool_scope() {
                 scope.validate_for(authority, registry)?;
             }
+            if let Some(scope) = extension.tool_visibility_scope() {
+                scope.validate_for(authority, registry)?;
+            }
         }
         Ok(())
     }))
-    .map_err(|_| Error::Denied("native Tool inspection scope panicked"))?
+    .map_err(|_| Error::Denied("native Tool scope panicked"))?
 }
 
 pub(crate) fn validate_extensions(extensions: &[Arc<dyn Extension>]) -> Result<()> {

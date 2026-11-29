@@ -11,7 +11,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         Arc, RwLock, Weak,
     },
     time::Duration,
@@ -1157,6 +1157,119 @@ impl ToolSelection {
     }
 }
 
+/// Host-authorized scope for native Prompt visibility restriction.
+/// Distinct from metadata inspection; no Tool invocation grant is captured.
+#[derive(Clone, Debug)]
+pub struct ToolVisibilityScope {
+    selection: ToolSelection,
+}
+
+impl ToolVisibilityScope {
+    pub(crate) fn validate_for(
+        &self,
+        authority: &ToolBindingAuthority,
+        registry: &ToolRegistry,
+    ) -> Result<()> {
+        self.selection.validate_for(authority, registry)
+    }
+}
+
+/// One original Prompt preparation; bits follow its immutable registry order.
+#[derive(Debug)]
+pub(crate) struct NativeToolVisibilityState {
+    mask: AtomicU32,
+}
+
+impl Default for NativeToolVisibilityState {
+    fn default() -> Self {
+        Self {
+            mask: AtomicU32::new(u32::MAX),
+        }
+    }
+}
+
+impl NativeToolVisibilityState {
+    fn bit(registry: &ToolRegistry, name: &str) -> Option<u32> {
+        registry
+            .tools
+            .keys()
+            .position(|candidate| candidate == name)
+            .and_then(|index| 1u32.checked_shl(index as u32))
+    }
+
+    pub fn contains(&self, registry: &ToolRegistry, name: &str) -> bool {
+        Self::bit(registry, name).is_some_and(|bit| self.mask.load(Ordering::Acquire) & bit != 0)
+    }
+}
+
+/// Callback-borrowed permission to hide Tools within an exact host scope.
+/// Restrictions compose monotonically for this Prompt; fresh preparation resets them.
+#[derive(Clone, Copy)]
+pub struct NativeToolVisibility<'a> {
+    inspection: NativeToolInspection<'a>,
+    state: &'a NativeToolVisibilityState,
+}
+
+impl std::fmt::Debug for NativeToolVisibility<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeToolVisibility")
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeToolVisibility<'_> {
+    /// Retain these currently visible, callable names within this scope.
+    /// Other scoped Tools are hidden; Tools outside the scope remain unchanged.
+    /// Invalid requests leave visibility unchanged; earlier restrictions cannot be restored.
+    pub fn restrict_visible(&self, names: &[&str]) -> Result<()> {
+        if names.len() > 32 {
+            return Err(Error::Limit("at most 32 visible tools"));
+        }
+        let inspection = self.inspection;
+        let mut requested = 0u32;
+        for name in names {
+            if !inspection.scope.entries.contains_key(*name) {
+                return Err(Error::Denied("Tool is outside visibility scope"));
+            }
+            if inspection
+                .selected
+                .is_some_and(|selection| !selection.entries.contains_key(*name))
+            {
+                return Err(Error::Denied("Tool is outside selected Toolset"));
+            }
+            if !inspection.registry.allows_bound(
+                inspection.actor,
+                inspection.policy,
+                name,
+                inspection.gate,
+            ) {
+                return Err(Error::Denied("Tool is not currently callable"));
+            }
+            let bit = NativeToolVisibilityState::bit(inspection.registry, name)
+                .ok_or(Error::Denied("Tool is not registered"))?;
+            if requested & bit != 0 {
+                return Err(Error::Conflict("duplicate Tool visibility name"));
+            }
+            requested |= bit;
+        }
+        let controlled = inspection
+            .registry
+            .tools
+            .keys()
+            .enumerate()
+            .filter(|(_, name)| inspection.scope.entries.contains_key(*name))
+            .fold(0u32, |mask, (index, _)| mask | (1u32 << index));
+        let keep = !controlled | requested;
+        self.state
+            .mask
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (requested & !current == 0).then_some(current & keep)
+            })
+            .map_err(|_| Error::Denied("cannot restore a hidden Tool"))?;
+        Ok(())
+    }
+}
+
 /// Callback-borrowed metadata over an exact host-selected Tool scope.
 /// This cannot register, grant, execute or change model declarations.
 #[derive(Clone, Copy)]
@@ -1167,6 +1280,7 @@ pub struct NativeToolInspection<'a> {
     policy: &'a ToolPolicy,
     selected: Option<&'a ToolSelection>,
     gate: Option<&'a dyn crate::control::AgentStepGate>,
+    visibility: Option<&'a NativeToolVisibilityState>,
 }
 
 impl std::fmt::Debug for NativeToolInspection<'_> {
@@ -1200,9 +1314,12 @@ impl NativeToolInspection<'_> {
             .values()
             .filter(|entry| {
                 !selected_only
-                    || self
+                    || (self
                         .selected
                         .is_none_or(|selection| selection.entries.contains_key(&entry.spec.name))
+                        && self.visibility.is_none_or(|visibility| {
+                            visibility.contains(self.registry, &entry.spec.name)
+                        }))
             })
             .filter(|entry| {
                 self.registry
@@ -1222,6 +1339,7 @@ pub(crate) struct NativeToolInspectionHost<'a> {
     pub policy: &'a ToolPolicy,
     pub selected: Option<&'a ToolSelection>,
     pub gate: Option<&'a dyn crate::control::AgentStepGate>,
+    pub visibility: Option<&'a NativeToolVisibilityState>,
 }
 
 impl<'a> NativeToolInspectionHost<'a> {
@@ -1237,6 +1355,20 @@ impl<'a> NativeToolInspectionHost<'a> {
             policy: self.policy,
             selected: self.selected,
             gate: self.gate,
+            visibility: self.visibility,
+        })
+    }
+
+    pub fn scoped_visibility(
+        self,
+        scope: &'a ToolVisibilityScope,
+    ) -> Result<NativeToolVisibility<'a>> {
+        let state = self
+            .visibility
+            .ok_or(Error::Denied("native Tool visibility is unavailable"))?;
+        Ok(NativeToolVisibility {
+            inspection: self.scoped(&scope.selection)?,
+            state,
         })
     }
 }
@@ -1388,6 +1520,14 @@ impl ToolBindingAuthority {
         Ok(ToolSelection {
             entries,
             authority: self.downgrade(),
+        })
+    }
+
+    /// Authorize native Prompt restriction over exact registrations, separately
+    /// from inspection. This captures neither ToolPolicy grants nor availability.
+    pub fn authorize_tool_visibility(&self, names: &[&str]) -> Result<ToolVisibilityScope> {
+        Ok(ToolVisibilityScope {
+            selection: self.select_tools(names)?,
         })
     }
 
@@ -1795,6 +1935,7 @@ mod binding_authority_tests {
             policy: &policy,
             selected: Some(&selected),
             gate: Some(&gate),
+            visibility: None,
         };
         let view = host.scoped(&scope).unwrap();
         let names =
@@ -1828,6 +1969,7 @@ mod binding_authority_tests {
             model: "model",
             identity: &identity,
             tools: Some(view),
+            tool_visibility: None,
         };
         context.identity = &changed_identity;
         assert_eq!(names(context.tools.unwrap().callable()), ["a", "b"]);
@@ -1844,6 +1986,123 @@ mod binding_authority_tests {
         }
         .scoped(&scope)
         .is_err());
+    }
+
+    #[test]
+    fn native_tool_visibility_restricts_only_scoped_declarations_atomically() {
+        struct Gate(AtomicBool);
+        impl crate::control::AgentStepGate for Gate {
+            fn checkpoint<'a>(
+                &'a self,
+                _: u64,
+                _: u32,
+                _: crate::control::AgentGatePoint,
+            ) -> crate::journal::JournalFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn allow_tool(&self, _: &str, _: &ToolSource, _: &ToolEffect) -> Result<()> {
+                if self.0.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(Error::Denied("revoked fixture Envelope"))
+                }
+            }
+        }
+        let actor = PrincipalId::new("actor").unwrap();
+        let mut registry = ToolRegistry::default();
+        let mut policy = ToolPolicy::default();
+        for name in ["a", "b", "c", "hidden", "unselected"] {
+            registry.register(Arc::new(ReadTool(name))).unwrap();
+        }
+        for name in ["a", "b", "hidden", "unselected"] {
+            policy
+                .permit_host(actor.clone(), name, &ToolEffect::Read)
+                .unwrap();
+        }
+        let authority = ToolBindingAuthority::default();
+        authority.publish(&registry, &policy).unwrap();
+        let inspection_scope = authority
+            .select_tools(&["a", "b", "c", "hidden", "unselected"])
+            .unwrap();
+        let selected = authority.select_tools(&["a", "b", "c", "hidden"]).unwrap();
+        let scope = authority
+            .authorize_tool_visibility(&["a", "b", "c", "unselected"])
+            .unwrap();
+        let gate = Gate(AtomicBool::new(true));
+        let state = NativeToolVisibilityState::default();
+        let host = NativeToolInspectionHost {
+            registry: &registry,
+            authority: &authority,
+            actor: &actor,
+            policy: &policy,
+            selected: Some(&selected),
+            gate: Some(&gate),
+            visibility: Some(&state),
+        };
+        let names =
+            |specs: Vec<ToolSpec>| specs.into_iter().map(|spec| spec.name).collect::<Vec<_>>();
+        let inspection = host.scoped(&inspection_scope).unwrap();
+        let port = host.scoped_visibility(&scope).unwrap();
+        let original = names(inspection.visible());
+        assert_eq!(original, ["a", "b", "hidden"]);
+        for invalid in [
+            vec!["a", "a"],
+            vec!["a", "unknown"],
+            vec!["a", "hidden"],
+            vec!["a", "c"],
+            vec!["a", "unselected"],
+            vec!["a"; 33],
+        ] {
+            assert!(port.restrict_visible(&invalid).is_err());
+            assert_eq!(names(inspection.visible()), original);
+        }
+        gate.0.store(false, Ordering::SeqCst);
+        assert!(port.restrict_visible(&["a"]).is_err());
+        assert!(inspection.visible().is_empty());
+        gate.0.store(true, Ordering::SeqCst);
+        assert_eq!(names(inspection.visible()), original);
+
+        let foreign = ToolBindingAuthority::default();
+        foreign.publish(&registry, &policy).unwrap();
+        let foreign_scope = foreign.authorize_tool_visibility(&["a"]).unwrap();
+        assert!(foreign_scope.validate_for(&authority, &registry).is_err());
+        assert!(host.scoped_visibility(&foreign_scope).is_err());
+        assert!(NativeToolInspectionHost {
+            visibility: None,
+            ..host
+        }
+        .scoped_visibility(&scope)
+        .is_err());
+
+        port.restrict_visible(&["a"]).unwrap();
+        assert_eq!(names(inspection.visible()), ["a", "hidden"]);
+        assert_eq!(
+            names(inspection.callable()),
+            ["a", "b", "hidden", "unselected"]
+        );
+        assert_eq!(inspection.registered().len(), 5);
+        assert!(registry.allows(&actor, &policy, "b"));
+        assert!(port.restrict_visible(&["a", "b"]).is_err());
+        let later_scope = authority.authorize_tool_visibility(&["b"]).unwrap();
+        assert!(host
+            .scoped_visibility(&later_scope)
+            .unwrap()
+            .restrict_visible(&["b"])
+            .is_err());
+        assert_eq!(names(inspection.visible()), ["a", "hidden"]);
+        port.restrict_visible(&[]).unwrap();
+        assert_eq!(names(inspection.visible()), ["hidden"]);
+
+        let fresh = NativeToolVisibilityState::default();
+        let fresh_host = NativeToolInspectionHost {
+            visibility: Some(&fresh),
+            ..host
+        };
+        assert_eq!(
+            names(fresh_host.scoped(&inspection_scope).unwrap().visible()),
+            original
+        );
+        assert!(registry.allows(&actor, &policy, "b"));
     }
 
     #[test]

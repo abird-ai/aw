@@ -111,7 +111,8 @@ impl<P: InstructionProgram> Extension for InstructionHook<P> {
         self.program.tool_scope()
     }
 
-    fn on_hook<'a>(&'a self, context: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+    fn on_hook<'a>(&'a self, mut context: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+        context.tool_visibility = None;
         Box::pin(async move {
             let HookEvent::Prompt { input, messages } = event else {
                 return Ok(HookFlow::Next(Some(event)));
@@ -186,6 +187,7 @@ mod tests {
     fn context(identity: &InvocationIdentity) -> HookContext<'_> {
         HookContext {
             tools: None,
+            tool_visibility: None,
             turn_id: 17,
             continuation: None,
             profile: "personal",
@@ -208,6 +210,7 @@ mod tests {
                     .push((input.prompt().to_owned(), input.context().turn_id));
                 assert_eq!(input.context().identity.account_id, "personal");
                 assert!(input.context().tools.is_none());
+                assert!(input.context().tool_visibility.is_none());
                 InstructionProjection::new(self.prefixes.clone())
             })
         }
@@ -238,6 +241,7 @@ mod tests {
             },
         ));
         assert!(hook.tool_scope().is_none());
+        assert!(hook.tool_visibility_scope().is_none());
         assert!(hook.wants_stage(HookStage::Prompt));
         assert!(!hook.wants_stage(HookStage::Step));
         let original = prompt();
@@ -285,6 +289,8 @@ mod tests {
         authority.publish(&registry, &policy).unwrap();
         let scope = authority.select_tools(&[]).unwrap();
         let identity = identity();
+        let visibility = crate::tool::NativeToolVisibilityState::default();
+        let visibility_scope = authority.authorize_tool_visibility(&[]).unwrap();
         let host = crate::tool::NativeToolInspectionHost {
             registry: &registry,
             authority: &authority,
@@ -292,9 +298,11 @@ mod tests {
             policy: &policy,
             selected: None,
             gate: None,
+            visibility: Some(&visibility),
         };
         let mut ctx = context(&identity);
         ctx.tools = Some(host.scoped(&scope).unwrap());
+        ctx.tool_visibility = Some(host.scoped_visibility(&visibility_scope).unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let hook = |scope| -> Arc<dyn Extension> {
             Arc::new(InstructionHook::new(
@@ -323,6 +331,15 @@ mod tests {
         HookEvent::validate_next(&original, &next).unwrap();
         assert_eq!(next.prompt().unwrap()[0].content, "owner-authored");
         assert_eq!(seen.lock().unwrap().len(), 1);
+        let HookFlow::Next(Some(direct)) = chain[0]
+            .on_hook(HookContext { tools: None, ..ctx }, original.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("direct instruction projection must continue");
+        };
+        HookEvent::validate_next(&original, &direct).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
 
         let foreign = crate::tool::ToolBindingAuthority::default();
         foreign.publish(&registry, &policy).unwrap();
@@ -338,7 +355,7 @@ mod tests {
         )
         .await
         .is_err());
-        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
