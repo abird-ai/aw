@@ -1,12 +1,166 @@
 # CURRENT HANDOFF — AW live programmable harness + DL-200 R6
 
 Canonical comprehensive handoff (after AGENTS.md and the plan index):
-[AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md).
+[AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md).
 
 Copy-ready next-agent prompt:
-[AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
+[AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
 
-## Current typed finite Job read checkpoint — 2026-11-30
+## Current typed Finish implementation checkpoint — 2026-11-30
+
+Typed Through-ACK and Finish are validated and uncommitted. The current
+[comprehensive continuation §15](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#15-typed-finish-continuation)
+and latest [live-plan TODO](../plans/live-programmable-harness-2026-11-28/TODO.md)
+carry exact source hashes, executed commands, corrected fixtures and remaining gates.
+The earlier sections below remain historical checkpoint evidence.
+
+- Entry: all seven preserved Rust hashes and the exact sixteen-path scope matched.
+- Public FiniteJobFinish/JobRuntime::finish_finite and wire omitted-offset ACK now
+  share the original owner. Finish releases unread output without delivery proof.
+- Exact independent jobs_ack, original namespace/host/scope/owner, invocation and
+  causal cancellation remain fenced through commit. Producer proof stays preflight.
+- Original all-target known-terminal/writer/owner checks and stable locking remain.
+  An in-flight sibling journal now blocks Finish before any logical ACK.
+- Logical completion survives partial physical cleanup and receipt/projection
+  failure. Original idempotence, empty-Skip behavior and reconciliation remain.
+- **23 distinct tests passed**, including actual native Finish/Through-ACK/read
+  consumers. Strict adapter/aw-tools Clippy, minimal aw-tools, default/minimal CLI
+  and kernel alloc pass on Rust/Cargo 1.95.0. Minimal CLI retains only its two
+  existing warnings; prior dependency counts 94/249/1 are retained evidence.
+- Corrected an old direct fixture's Unknown effect and flattened-error expectation;
+  it now uses admitted Control and the original Actor-gate denial. The skipped-node
+  direct fixture also uses Control. No production authority rule was weakened.
+- All three owned jobs are terminal, fully read and ACKed. No remaining owned job.
+- HEAD remains `9db1145abcce328c48c7ade1f1046509d3d39a13` on main, **24 ahead /
+  0 behind** recorded origin/main `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`.
+  Sixteen owned paths, twelve tracked modifications, four new files; owned index
+  empty. No commit, fetch, push, new branch or worktree; unrelated/UX work preserved.
+
+Next: select a concrete original-owner operation or actual native host consumer
+from the foundation queue. No mandatory next leaf is prescribed after Finish.
+Generic invocation/lifetime/causal limits, broader selection/State/retirement and
+full HP-1–3/V1–V7 remain open. Pinned 1.98.1 and wider qualification remain open.
+
+## Prior comprehensive documentation checkpoint — 2026-11-30
+
+The new comprehensive handoff consolidates the original AW design and surviving
+history, the DL-200 specification chain, all 143 retained archived plan records,
+all 50 exact live-harness commits, the current source boundary and every remaining
+foundation gate. Its current sections distinguish working native features from
+target contracts and historical checkpoints. Appendices preserve the reading map,
+archive inventory, exact commit identities and owned-path/hash evidence.
+Unavailable standalone early-phase records and pre-rewrite material are explicitly
+qualified; the November 29 comprehensive document remains unchanged.
+
+Last verified signed HEAD is
+`9db1145abcce328c48c7ade1f1046509d3d39a13`, branch main, **24 ahead / 0 behind**
+recorded origin/main `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`.
+Typed finite read is signed. The seven Rust files implementing typed finite
+Through-ACK remain uncommitted and byte-identical to the preceding qualified
+checkpoint. All fourteen entry-file hashes matched before this documentation
+update. The prior **13 distinct tests** and strict feature/dependency checks are
+retained evidence; runtime tests were not rerun for this documentation-only turn.
+
+This turn adds two documents and updates four existing navigation/checkpoint
+documents. Final owned scope is **16 paths: seven Rust files and nine docs**,
+with twelve tracked modifications, four new files and an empty owned index.
+No source, manifest, lock, schema or ABI change; no commit, fetch, push or new
+worktree. Reserved UX/staging, unrelated work and the frozen physical Sandbox
+remain untouched.
+
+**Next executable boundary:** qualify and extract typed Finish through the
+original Job owner. Finish explicitly releases unread retained output and is
+not a loop over Through-ACK. Preserve its all-target owner/known-terminal checks,
+original namespace/cancellation/Control commit and factual outcomes after logical
+completion when cleanup or projection fails. See the new handoff §10 before
+editing. Full HP-1–3/V1–V7 and the independently listed lifetime/selection gates
+remain open.
+
+## Prior typed finite Through-ACK implementation checkpoint — 2026-11-30
+
+This prior checkpoint's Through-ACK behavior is preserved by the current Finish
+continuation. Its fourteen-path scope predates the two new documents above; use
+the current sixteen-path list in the November 30 comprehensive handoff Appendix D
+and the latest live-plan TODO source hashes.
+
+Signed entry HEAD: `9db1145abcce328c48c7ade1f1046509d3d39a13`
+(`feat(jobs): expose typed finite reads through the original owner`), exact
+parent `90c3ff9d23487b6e24e41f96de637799d7bf969b`, author time
+**09:56:43 +08:00**. All eleven owned hashes matched the prior sixteen-test
+checkpoint. Exact tree, SSH signature and expected-parent publication verified;
+unrelated staging stayed opaque. Typed finite read is signed.
+
+The **uncommitted typed Through-ACK slice** exposes FiniteJobAckThrough and
+synchronous JobRuntime::ack_finite_through under the original Control ToolContext.
+JobsTool delegates its offset-present branch with the original pre-router host.
+A Read-effect context refuses; the exact jobs_ack grant remains independent of
+jobs_read and the wrapper grant.
+
+The original runtime generation/host and exact peer grant are captured before
+Actor/producer callbacks. Original BindingAuthority and Actor commit guard the
+operation; a nonblocking runtime state lock checks exact namespace/scope/owner
+and invocation/causal cancellation, then stays held through the original manager
+mutation. Contention refuses before effect without waiting under authority.
+Producer proof remains the existing preflight; no atomic producer-authority
+fence is claimed.
+
+JobManager still owns OutputOwner, contiguous delivery proof, monotonic ACK,
+idempotent replay and journal/transition fences. A logical ACK followed by
+cleanup failure now carries OutputAckCommitted(OutputAck). The adapter reports
+committed cleanup or receipt/provenance/budget failure honestly; a faulty Actor
+gate after the manager was entered reports uncertainty. No second owner or
+replay ledger was introduced. Omitted-offset Finish remains unchanged.
+
+An external public consumer runs through actual Agent::prompt and original
+source-bearing ToolStarted acknowledgment. It proves bounded read credit/no
+automatic ACK, Read-effect and over-prefix refusal, partial ACK/replay, ACK with
+jobs_read revoked, independent jobs_ack refusal and fresh-grant recovery.
+Interrupted Control correctly requires original journaled host reconciliation:
+the fixture inspects the unchanged watermark, acknowledges that fact through
+Agent::acknowledge_reconciliation, then continues. The admission gate is intact.
+
+**13 distinct tests pass:** manager cleanup/proof/journal fences 3; new namespace,
+cancellation, exact-regrant and post-ACK outcome regressions 3; original Control
+regressions 3; legacy controls 1; unchanged Finish regression 1; external native
+ACK/read consumers 2. Strict adapter and aw-tools Clippy, minimal aw-tools,
+default/minimal CLI and kernel alloc pass. Dependency counts/exclusions remain
+94/249/1. Minimal retains only configured_agent_options/local_provider_account
+warnings. Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified.
+
+Two fixture assumptions were corrected: interrupted Control needs journaled
+reconciliation, and a one-byte budget refuses before mutation. The final outcome
+test uses a valid 512-byte budget with bounded long original provenance, verifies
+the committed watermark, then replays with a sufficient budget. No runtime
+limits changed. All owned job stdout/stderr were consumed and ACKed.
+
+**Git checkpoint:** main, **24 ahead / 0 behind** recorded origin/main at
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch/push. Fourteen owned paths:
+twelve tracked modifications and two new untracked Rust files; owned index empty.
+Rust: aw-tools/src/filesystem/job_manager.rs; adapter src/{finite_job_ack,
+job_runtime,job_tools,jobs_tools,lib}.rs; adapter tests/finite_job_ack.rs; seven
+existing plan/handoff docs. Seven Rust files are formatted and scoped whitespace
+passes. No manifest/lock/dependency, Store/schema, wire or Process ABI change.
+Product 0.15.0 and Store71/conditional archive5/replica6/JSONL2/portableAW2 remain.
+Historical §12/Appendix A retain exact bytes. No second commit or new worktree;
+UX/staging and the frozen physical Sandbox remain untouched.
+
+**Next bounded step:** qualify and extract typed Finish separately through the
+original owner. Audit finish_output_for_owner's all-target owner/known-terminal
+validation, original namespace/cancellation/Control commit, and post-logical
+cleanup/projection outcomes. Reuse the Through-ACK foundation where semantics
+match; do not add another ledger or weaken journaled reconciliation. Keep
+Through-ACK's validated behavior and original producer-preflight qualification.
+
+Generic ctx.tools.call, Hook/Context invocation ports, callback-completion expiry,
+root causal limits and ABI3 remain open. General visibility replacement, wider
+roles/Route/Context, pipeline/controller Strategy, State values/CAS/migration,
+independent auxiliary selection, admitted old/new overlap, continuation/State
+retirement and full HP-1–3/V1–V7 remain open. Broader workspace/platform/performance
+qualification is still outstanding.
+
+## Prior typed finite Job read checkpoint — 2026-11-30
+
+This prior pre-commit snapshot is now signed in 9db1145 as recorded above.
 
 Signed entry HEAD: `90c3ff9d23487b6e24e41f96de637799d7bf969b`
 (`fix(jobs): retain exact payload read lifetime`), exact parent

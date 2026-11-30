@@ -426,51 +426,96 @@ impl JobRuntime {
 
     /// Control effects need their own current exact ToolPolicy and live Actor
     /// Envelope grant, even if the caller already knows the Job's reference.
+    #[cfg(test)]
     pub(crate) fn control_authorized(&self, ctx: &ToolContext, name: &str) -> bool {
         self.live_auxiliary_tool(ctx, name, aw_agent_core::ToolEffect::Control)
     }
 
-    /// Serialize exact Control grant and current Actor Envelope revocation
-    /// against one synchronous Job ACK/Finish mutation. Lock order:
-    /// ToolBindingAuthority -> Actor runtime -> JobManager. No awaits.
-    pub(crate) fn with_control_commit<T>(
+    /// Fence Through-ACK and Finish to the captured namespace and exact Control grant.
+    /// Actor callbacks run before the runtime guard. Never wait for that guard
+    /// under authority: Graph admission can hold it while checking authority.
+    pub(crate) fn with_finite_ack_commit<T>(
         &self,
         ctx: &ToolContext,
-        name: &str,
+        host: &Arc<JobHost>,
+        id: &str,
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        if ctx.effect != aw_agent_core::ToolEffect::Control {
+            return Err(Error::Denied(
+                "Job ACK requires an admitted Control operation",
+            ));
+        }
+        let (generation, current) = self.current_host(ctx)?;
+        if !Arc::ptr_eq(&current, host) {
+            return Err(Error::Denied("Job ACK scope is no longer live"));
+        }
         let binding = self
             .authority
-            .permitted_binding(&ctx.actor, name)
-            .map_err(|_| Error::Denied("Job Control grant is no longer live"))?;
+            .permitted_binding(&ctx.actor, "jobs_ack")
+            .map_err(|_| Error::Denied("Job ACK Control authority is not live"))?;
         if binding.effect != aw_agent_core::ToolEffect::Control
             || binding.execution_site != ctx.execution_site
         {
-            return Err(Error::Denied("Job Control source/effect/site changed"));
+            return Err(Error::Denied("Job ACK Control authority is not live"));
+        }
+        ctx.authorize_peer_tool(&binding)?;
+        if !host.payload_authorized(&ctx.actor, id) {
+            return Err(Error::Denied("Job ACK Control authority is not live"));
         }
         let mut outcome = None;
+        let mut attempted = false;
         let guarded = self
             .authority
             .with_revalidated_binding(&ctx.actor, &binding, || {
                 ctx.with_peer_tool_commit(&binding, || {
-                    outcome = Some(commit());
+                    outcome = Some((|| {
+                        let state = self.state.try_lock().map_err(|error| match error {
+                            std::sync::TryLockError::WouldBlock => {
+                                Error::Conflict("Job namespace is busy; retry ACK")
+                            }
+                            std::sync::TryLockError::Poisoned(_) => {
+                                Error::Protocol("Job runtime state poisoned")
+                            }
+                        })?;
+                        if state.generation != generation
+                            || !Arc::ptr_eq(&state.host, host)
+                            || !state.scope.matches_context(ctx.scope.as_ref())
+                        {
+                            return Err(Error::Denied("Job ACK scope is no longer live"));
+                        }
+                        state.host.bind_execution_owner(ctx)?;
+                        if ctx.cancellation.is_cancelled()
+                            || ctx
+                                .execution_scope
+                                .as_ref()
+                                .is_some_and(|scope| scope.cancellation().is_cancelled())
+                        {
+                            return Err(Error::Cancelled);
+                        }
+                        attempted = true;
+                        commit()
+                    })());
                     Ok(())
                 })
             });
-        if guarded.is_err() {
-            // A faulty host gate could return an error AFTER invoking the
-            // effect. Never tell the caller a no-effect Denied is certain.
-            return Err(if outcome.is_some() {
-                Error::Transport("Job Control outcome uncertain; inspect before retry")
-            } else {
-                Error::Denied("Job Control or Actor Envelope revoked before commit")
-            });
+        if guarded.is_err() && attempted {
+            return Err(Error::Transport(
+                "Job ACK outcome uncertain; inspect before retry",
+            ));
         }
-        outcome.ok_or(Error::Protocol(
-            "Job Control gate returned without executing its commit",
-        ))?
+        match outcome {
+            Some(outcome) => outcome,
+            None if guarded.is_err() => Err(Error::Denied(
+                "Job ACK Control or Actor Envelope revoked before commit",
+            )),
+            None => Err(Error::Protocol(
+                "Job ACK gate returned without executing its commit",
+            )),
+        }
     }
 
+    #[cfg(test)]
     fn live_auxiliary_tool(
         &self,
         ctx: &ToolContext,

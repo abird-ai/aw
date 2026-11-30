@@ -345,6 +345,8 @@ pub enum Error {
     OutputMissing,
     OutputReleased,
     OutputFailure,
+    /// The logical Through-ACK or Finish committed; physical cleanup failed.
+    OutputAckCommitted(OutputAck),
     ReplayMismatch,
     ReplayUnknown,
     ReplayRejected,
@@ -3235,6 +3237,7 @@ impl JobManager {
     /// The caller must have independently authorized this Control operation.
     /// Root means every stream owned by this Job, not independent child Jobs.
     /// Validate ALL targets before updating ANY logical ACK.
+    /// OutputAckCommitted preserves all logical watermarks if later cleanup fails.
     pub fn finish_output_for_owner(
         &self,
         id: &str,
@@ -3249,6 +3252,9 @@ impl JobManager {
         }
         if managed.job.journal_ambiguous() {
             return Err(Error::ReplayUnknown);
+        }
+        if managed.transition_inflight.is_some() {
+            return Err(Error::Busy);
         }
         if let Some(node) = node {
             match managed.job.state(node) {
@@ -3323,7 +3329,12 @@ impl JobManager {
         // retries may finish cleanup without resurrecting discarded bytes.
         let mut released = true;
         for output in &mut outputs {
-            output.maybe_release()?;
+            output.maybe_release().map_err(|_| {
+                Error::OutputAckCommitted(OutputAck {
+                    changed,
+                    released: false,
+                })
+            })?;
             released &= output.released;
         }
         Ok(OutputAck { changed, released })
@@ -3332,7 +3343,8 @@ impl JobManager {
     /// Strict public ACK: an owner cannot acknowledge bytes not credited by a
     /// trusted host's record_delivered_output after final response projection.
     /// Empty output still requires an explicit zero-byte delivery mark before
-    /// offset zero is ACKable.
+    /// offset zero is ACKable. OutputAckCommitted preserves the factual ACK
+    /// when later physical cleanup fails.
     pub fn acknowledge_delivered_output(
         &self,
         id: &str,
@@ -3362,7 +3374,12 @@ impl JobManager {
             let current = output.owners.get_mut(&owner).ok_or(Error::InvalidOutput)?;
             current.through = current.through.max(through);
             current.acknowledged = true;
-            let released = output.maybe_release()?;
+            let released = output.maybe_release().map_err(|_| {
+                Error::OutputAckCommitted(OutputAck {
+                    changed: true,
+                    released: output.released,
+                })
+            })?;
             Ok(OutputAck {
                 changed: true,
                 released,
@@ -7292,6 +7309,326 @@ mod tests {
         assert_eq!(
             manager.acknowledge_delivered_output("watch-events", 1, OutputStream::Stdout, owner, 5),
             Err(Error::InvalidOutput)
+        );
+    }
+
+    #[test]
+    fn finish_validates_every_writer_and_owner_before_any_logical_ack() {
+        let id = "finish-preflight";
+        let (manager, owner) = claimed_output_job(id, 64);
+        let other = OutputOwner::new([0xF2; 32]).unwrap();
+        for (stream, stream_owner) in [(OutputStream::Stdout, owner), (OutputStream::Stderr, other)]
+        {
+            manager
+                .attach_output_memory(id, 1, stream, [stream_owner])
+                .unwrap();
+            manager.append_output(id, 1, stream, b"secret").unwrap();
+        }
+        manager.finish_output(id, 1, OutputStream::Stdout).unwrap();
+        manager
+            .start(
+                id,
+                StartRequest {
+                    coordinate: 1,
+                    claimed_sequence: 2,
+                    source_live: true,
+                    launch_authorized: true,
+                    sequence: 3,
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        manager
+            .settle(
+                id,
+                1,
+                NodeState::Running { sequence: 3 },
+                Status {
+                    primary: Primary::Ok,
+                    more: false,
+                    incomplete: false,
+                },
+                4,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let before = manager
+            .output_owner_state(id, 1, OutputStream::Stdout, owner)
+            .unwrap();
+        assert_eq!(
+            manager.finish_output_for_owner(id, None, None, owner),
+            Err(Error::Busy),
+            "terminal Job status cannot substitute for every writer finishing"
+        );
+        assert_eq!(
+            manager
+                .output_owner_state(id, 1, OutputStream::Stdout, owner)
+                .unwrap(),
+            before
+        );
+        manager.finish_output(id, 1, OutputStream::Stderr).unwrap();
+        assert_eq!(
+            manager.finish_output_for_owner(id, None, None, owner),
+            Err(Error::InvalidOutput),
+            "one missing owner lease must refuse the entire selected scope"
+        );
+        assert_eq!(
+            manager
+                .output_owner_state(id, 1, OutputStream::Stdout, owner)
+                .unwrap(),
+            before
+        );
+        assert_eq!(manager.spool_usage().unwrap().0, 12);
+
+        manager
+            .add_output_owner(id, 1, OutputStream::Stderr, owner)
+            .unwrap();
+        assert_eq!(
+            manager.finish_output_for_owner(id, None, None, owner),
+            Ok(OutputAck {
+                changed: true,
+                released: false,
+            }),
+            "Finish explicitly releases unread bytes without delivery proof"
+        );
+        assert_eq!(
+            manager
+                .output_owner_state(id, 1, OutputStream::Stderr, other)
+                .unwrap(),
+            before,
+            "another exact owner's watermark remains unchanged"
+        );
+        assert_eq!(
+            manager.finish_output_for_owner(id, Some(1), Some(OutputStream::Stderr), other),
+            Ok(OutputAck {
+                changed: true,
+                released: true,
+            })
+        );
+    }
+
+    #[test]
+    fn finish_cleanup_failure_preserves_all_logical_acks_and_partial_release() {
+        let id = "finish-cleanup-failure";
+        let (manager, owner) = claimed_output_job(id, 64);
+        let streams = [
+            OutputStream::Result,
+            OutputStream::Stdout,
+            OutputStream::Stderr,
+        ];
+        for stream in streams {
+            manager
+                .attach_output_memory(id, 1, stream, [owner])
+                .unwrap();
+            manager.append_output(id, 1, stream, b"secret").unwrap();
+            manager.finish_output(id, 1, stream).unwrap();
+        }
+        manager
+            .start(
+                id,
+                StartRequest {
+                    coordinate: 1,
+                    claimed_sequence: 2,
+                    source_live: true,
+                    launch_authorized: true,
+                    sequence: 3,
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        manager
+            .settle(
+                id,
+                1,
+                NodeState::Running { sequence: 3 },
+                Status {
+                    primary: Primary::Ok,
+                    more: false,
+                    incomplete: false,
+                },
+                4,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        manager
+            .output_handle(id, 1, OutputStream::Stdout)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .spool
+            .mark_writer_failed();
+        assert_eq!(
+            manager.finish_output_for_owner(id, None, None, owner),
+            Err(Error::OutputAckCommitted(OutputAck {
+                changed: true,
+                released: false,
+            }))
+        );
+        for stream in streams {
+            assert_eq!(
+                manager.output_owner_state(id, 1, stream, owner).unwrap(),
+                OutputOwnerState {
+                    through: 6,
+                    acknowledged: true,
+                    released: stream == OutputStream::Result,
+                },
+                "all logical ACKs commit before any physical stream cleanup"
+            );
+        }
+        assert_eq!(manager.spool_usage().unwrap().0, 12);
+        assert_eq!(
+            manager.finish_output_for_owner(id, None, None, owner),
+            Err(Error::OutputAckCommitted(OutputAck {
+                changed: false,
+                released: false,
+            })),
+            "replay preserves logical completion despite repeated cleanup failure"
+        );
+        assert_eq!(
+            manager.finish_output_for_owner(id, Some(1), Some(OutputStream::Stderr), owner),
+            Ok(OutputAck {
+                changed: false,
+                released: true,
+            }),
+            "a later scoped cleanup does not acknowledge the bytes again"
+        );
+        assert_eq!(manager.spool_usage().unwrap().0, 6);
+    }
+
+    #[test]
+    fn finish_known_node_waits_for_sibling_journal_and_preserves_unknown_output() {
+        let id = "finish-sibling-journal";
+        let graph = graph();
+        let plans = plans(&graph);
+        let manager = manager(2);
+        manager
+            .admit_runtime(
+                graph,
+                plans,
+                RuntimeAdmission {
+                    id,
+                    runtime_session: "session",
+                    epoch: 1,
+                    admission_sequence: 1,
+                    width: 2,
+                    exposed: true,
+                },
+            )
+            .unwrap();
+        let owner = manager.job_output_owner(id).unwrap();
+        manager.claim(id, 1, true, 2, |_, _| Ok(())).unwrap();
+        manager
+            .attach_output_memory(id, 1, OutputStream::Result, [owner])
+            .unwrap();
+        manager
+            .append_output(id, 1, OutputStream::Result, b"done")
+            .unwrap();
+        manager.finish_output(id, 1, OutputStream::Result).unwrap();
+        manager
+            .start(
+                id,
+                StartRequest {
+                    coordinate: 1,
+                    claimed_sequence: 2,
+                    source_live: true,
+                    launch_authorized: true,
+                    sequence: 3,
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        manager
+            .settle(
+                id,
+                1,
+                NodeState::Running { sequence: 3 },
+                Status {
+                    primary: Primary::Ok,
+                    more: false,
+                    incomplete: false,
+                },
+                4,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let before = manager
+            .output_owner_state(id, 1, OutputStream::Result, owner)
+            .unwrap();
+        assert_eq!(
+            manager.claim(id, 2, true, 5, |_, _| {
+                assert_eq!(
+                    manager.finish_output_for_owner(id, Some(1), None, owner),
+                    Err(Error::Busy),
+                    "a pending sibling journal can still fence the whole Job"
+                );
+                assert_eq!(
+                    manager
+                        .output_owner_state(id, 1, OutputStream::Result, owner)
+                        .unwrap(),
+                    before
+                );
+                Err(JournalError::OutcomeUnknown)
+            }),
+            Err(Error::Job(JobError::JournalUnknown))
+        );
+        assert_eq!(
+            manager.finish_output_for_owner(id, Some(1), None, owner),
+            Err(Error::ReplayUnknown)
+        );
+        assert_eq!(
+            manager
+                .output_owner_state(id, 1, OutputStream::Result, owner)
+                .unwrap(),
+            before
+        );
+        assert_eq!(manager.spool_usage().unwrap().0, 4);
+    }
+
+    #[test]
+    fn delivered_ack_cleanup_failure_preserves_committed_owner_watermark() {
+        let id = "ack-cleanup-failure";
+        let stream = OutputStream::Stdout;
+        let (manager, owner) = claimed_output_job(id, 64);
+        manager
+            .attach_output_memory(id, 1, stream, [owner])
+            .unwrap();
+        let writer = manager.output_writer(id, 1, stream).unwrap();
+        writer.append(b"secret").unwrap();
+        writer.finish().unwrap();
+        manager
+            .record_delivered_output(id, 1, stream, owner, 0, 6)
+            .unwrap();
+
+        // The delivery is valid; only later physical cleanup fails.
+        writer.output.lock().unwrap().spool.mark_writer_failed();
+        assert_eq!(
+            manager.acknowledge_delivered_output(id, 1, stream, owner, 6),
+            Err(Error::OutputAckCommitted(OutputAck {
+                changed: true,
+                released: false,
+            }))
+        );
+        assert_eq!(
+            manager.output_owner_state(id, 1, stream, owner).unwrap(),
+            OutputOwnerState {
+                through: 6,
+                acknowledged: true,
+                released: false,
+            }
+        );
+        assert_eq!(manager.spool_usage().unwrap().0, 6);
+        assert_eq!(
+            manager.acknowledge_delivered_output(id, 1, stream, owner, 6),
+            Ok(OutputAck {
+                changed: false,
+                released: false,
+            }),
+            "cleanup failure cannot erase the original owner's logical ACK"
+        );
+        assert_eq!(
+            manager.acknowledge_delivered_output(id, 1, stream, owner, 7),
+            Err(Error::InvalidOutput),
+            "the failure cannot extend delivered-prefix authority"
         );
     }
 

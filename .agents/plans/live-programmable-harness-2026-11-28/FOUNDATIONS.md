@@ -1658,7 +1658,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   Final authority checks and credit remain separate. Public callback lifetime,
   root causal limits, typed finite-read extraction and ABI3 remain open.
 
-### Implemented typed finite Job read operation (uncommitted)
+### Implemented typed finite Job read operation (`9db1145`)
 
 - Public FiniteJobRead/JobReadEncoding and reused OutputPosition/OutputStream feed
   JobRuntime::read_finite under original ToolContext; result is existing ToolOutput.
@@ -1670,9 +1670,47 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - An external public consumer runs through actual Agent admission/ToolStarted,
   registered 512-byte ceiling, invalid typed bounds and independent peer authority.
   Original failure facts and fresh-grant recovery remain.
-- Sixteen focused tests and strict feature/dependency checks pass as recorded in
-  TODO. Typed Through-ACK is the next bounded Control audit; Finish follows.
-  Generic Tool invocation, callback expiry, causal limits and HP-1–3 remain open.
+- Sixteen focused tests and strict feature/dependency checks passed at signed
+  checkpoint 9db1145. Through-ACK continues below; Finish is separate. Generic
+  Tool invocation, callback expiry, causal limits and HP-1–3 remain open.
+
+### Implemented typed finite Through-ACK (uncommitted)
+
+- Public FiniteJobAckThrough and JobRuntime::ack_finite_through share the original
+  finite jobs_ack offset-present operation. Native callers supply their original
+  Control context; JobsTool retains its pre-router host.
+- Exact jobs_ack authority stays independent of jobs_read and the outer wrapper
+  grant. Original producer proof remains preflight; no broader atomic producer
+  authority claim is introduced.
+- Original authority/Actor commit now fences captured runtime generation/host,
+  scope/owner and invocation/causal cancellation. A nonblocking runtime guard
+  avoids lock inversion and stays held through the original manager mutation.
+- Original delivered-prefix proof, exact OutputOwner, monotonic ACK and replay
+  remain. No owner, ledger, schema, wire method or dependency is added.
+- Logical ACK followed by physical cleanup failure retains an explicit committed
+  manager outcome. Later receipt/provenance/budget failure reports commitment;
+  post-entry Actor-gate failure preserves uncertainty.
+- Focused qualification and exact native admission are recorded in TODO. Finish
+  continues below. Generic invocation, callback expiry, causal limits and full
+  HP-1–3 remain open.
+
+### Implemented typed finite Finish (uncommitted)
+
+- FiniteJobFinish and JobRuntime::finish_finite expose explicit unread-output
+  release through the original JobManager. The wire omitted-offset branch shares
+  the operation; Through-ACK retains its independent delivered-prefix rules.
+- Finish reuses the exact namespace/owner/cancellation/Control commit fence.
+  The obsolete unfenced helper is removed; its policy/uncertainty tests exercise
+  the current helper with a real retained Job. Producer proof remains preflight.
+- Original same-Job targeting, all-target known-terminal/writer/owner validation,
+  stable stream locks, empty-Skip replay and explicit missing-stream refusal stay.
+  An in-flight sibling journal transition now refuses before logical completion.
+- All logical watermarks commit before cleanup. Existing OutputAckCommitted
+  carries Finish cleanup failure even after partial physical release; later
+  receipt/provenance/result-budget failure reports committed completion.
+- A real admitted public Control consumer proves unread release without jobs_read,
+  independent jobs_ack revocation, journaled reconciliation, regrant and replay.
+  Focused commands, corrections and remaining qualification are in TODO.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

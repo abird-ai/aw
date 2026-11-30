@@ -2746,6 +2746,7 @@ mod tests {
         );
         // Finish an exact settled Skip with no output streams while its
         // independent sibling still runs. No false missing-output error.
+        ctx.effect = ToolEffect::Control;
         let ack =
             crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Ack);
         let finished = ack
@@ -3294,14 +3295,522 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn job_control_commit_orders_exact_policy_revocation_and_rejects_stale_grant() {
+    struct ChangeOnAck {
+        change: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        at_commit: bool,
+        fail_after: bool,
+    }
+    impl ChangeOnAck {
+        fn change(&self) {
+            if let Some(change) = self.change.lock().unwrap().take() {
+                change();
+            }
+        }
+    }
+    impl aw_agent_core::control::AgentStepGate for ChangeOnAck {
+        fn checkpoint<'a>(
+            &'a self,
+            _: u64,
+            _: u32,
+            _: aw_agent_core::control::AgentGatePoint,
+        ) -> aw_agent_core::JournalFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn allow_tool(
+            &self,
+            name: &str,
+            _: &ToolSource,
+            _: &ToolEffect,
+        ) -> aw_agent_core::Result<()> {
+            if name == "jobs_ack" && !self.at_commit {
+                self.change();
+            }
+            Ok(())
+        }
+
+        fn with_authorized_tool_commit(
+            &self,
+            _: &str,
+            _: &ToolSource,
+            _: &ToolEffect,
+            commit: &mut dyn FnMut() -> aw_agent_core::Result<()>,
+        ) -> aw_agent_core::Result<()> {
+            if self.at_commit {
+                self.change();
+            }
+            commit()?;
+            if self.fail_after {
+                Err(Error::Denied("injected post-ACK gate failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    async fn retained_ack_result(
+        root: &std::path::Path,
+        runtime: &Arc<JobRuntime>,
+        ctx: &mut ToolContext,
+    ) -> (Arc<crate::job_host::JobHost>, String, String) {
+        fs::write(root.join("a.txt"), "ack-evidence".repeat(400)).unwrap();
+        ctx.result_budget_bytes = 4096;
+        let started = Batch::new(runtime.clone())
+            .execute(
+                ctx.clone(),
+                &json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+            )
+            .await
+            .unwrap();
+        let id = handoff_job_id(&started.content).to_owned();
+        let host = runtime.host_for(ctx).unwrap();
+        let reference = host.execution_ref(&id, Some(1)).unwrap().canonical();
+        runtime
+            .read_finite(
+                ctx,
+                crate::finite_job_read::FiniteJobRead {
+                    limit: Some(64),
+                    ..crate::finite_job_read::FiniteJobRead::new(&reference)
+                },
+            )
+            .await
+            .unwrap();
+        ctx.effect = ToolEffect::Control;
+        (host, id, reference)
+    }
+
+    #[tokio::test]
+    async fn finite_ack_commit_rejects_cancelled_and_replaced_scopes() {
+        use crate::finite_job_ack::FiniteJobAckThrough;
+        use aw_agent_core::{InvocationScope, InvocationScopeLifecycle};
+        use aw_tools::filesystem::job_manager::OutputStream;
+
+        let (root, _agent, runtime, mut ctx) = fixture();
+        let first = InvocationScope {
+            session_id: "ack-a".into(),
+            branch_id: "main".into(),
+        };
+        let second = InvocationScope {
+            session_id: "ack-b".into(),
+            branch_id: "main".into(),
+        };
+        runtime.replace_scope(None, Some(&first)).unwrap();
+        ctx.scope = Some(first.clone());
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:0",
+                &first.session_id,
+                &first.branch_id,
+            )
+            .unwrap(),
+        );
+        let (host, id, reference) = retained_ack_result(&root, &runtime, &mut ctx).await;
+        let owner = host.manager().job_output_owner(&id).unwrap();
+        let before = host
+            .manager()
+            .output_owner_state(&id, 1, OutputStream::Result, owner)
+            .unwrap();
+        let cancellation = ctx.cancellation.clone();
+        ctx.live_step_gate = Some(Arc::new(ChangeOnAck {
+            change: std::sync::Mutex::new(Some(Box::new(move || cancellation.cancel()))),
+            at_commit: true,
+            fail_after: true,
+        }));
+        assert!(matches!(
+            runtime.ack_finite_through(&ctx, FiniteJobAckThrough::new(&reference, 1)),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(
+            host.manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap(),
+            before,
+            "a post-gate failure cannot rewrite proven pre-effect cancellation"
+        );
+
+        ctx.cancellation = CancellationToken::new();
+        let scope = aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
+            "/d:0/i:0/p:0/a:0/t:1/j:ack/n:1",
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let cancellation = scope.cancellation().clone();
+        ctx.execution_scope = Some(scope);
+        ctx.live_step_gate = Some(Arc::new(ChangeOnAck {
+            change: std::sync::Mutex::new(Some(Box::new(move || cancellation.cancel()))),
+            at_commit: true,
+            fail_after: false,
+        }));
+        assert!(matches!(
+            runtime.ack_finite_through(&ctx, FiniteJobAckThrough::new(&reference, 1)),
+            Err(Error::Cancelled)
+        ));
+        ctx.execution_scope = None;
+        let replace = runtime.clone();
+        ctx.live_step_gate = Some(Arc::new(ChangeOnAck {
+            change: std::sync::Mutex::new(Some(Box::new(move || {
+                replace.replace_scope(Some(&first), Some(&second)).unwrap();
+                replace.replace_scope(Some(&second), Some(&first)).unwrap();
+            }))),
+            at_commit: true,
+            fail_after: false,
+        }));
+        assert!(matches!(
+            runtime.ack_finite_through(&ctx, FiniteJobAckThrough::new(&reference, 1)),
+            Err(Error::Denied("Job ACK scope is no longer live"))
+        ));
+        assert_eq!(
+            host.manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap(),
+            before,
+            "equal scope text cannot revive the old namespace or ACK its output"
+        );
+        assert!(!Arc::ptr_eq(&host, &runtime.host_for(&ctx).unwrap()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finite_ack_keeps_exact_peer_grant_across_preflight_regrant() {
+        use crate::finite_job_ack::FiniteJobAckThrough;
+        use aw_tools::filesystem::job_manager::OutputStream;
+
+        let (root, mut agent, runtime, mut ctx) = fixture();
+        let (host, id, reference) = retained_ack_result(&root, &runtime, &mut ctx).await;
+        let owner = host.manager().job_output_owner(&id).unwrap();
+        let before = host
+            .manager()
+            .output_owner_state(&id, 1, OutputStream::Result, owner)
+            .unwrap();
+        let actor = ctx.actor.clone();
+        ctx.live_step_gate = Some(Arc::new(ChangeOnAck {
+            change: std::sync::Mutex::new(Some(Box::new(move || {
+                agent
+                    .revoke_registered_source_tool(&actor, "jobs_ack", &ToolSource::trusted_host())
+                    .unwrap();
+                agent
+                    .permit_registered_host_tool(actor, "jobs_ack")
+                    .unwrap();
+            }))),
+            at_commit: false,
+            fail_after: false,
+        }));
+        assert!(matches!(
+            runtime.ack_finite_through(&ctx, FiniteJobAckThrough::new(&reference, 1)),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(
+            host.manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap(),
+            before
+        );
+        let ack = runtime
+            .ack_finite_through(&ctx, FiniteJobAckThrough::new(&reference, 1))
+            .unwrap();
+        assert!(ack.content.contains("ack=1"), "{}", ack.content);
+        assert_eq!(
+            host.manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap()
+                .through,
+            1
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finite_ack_post_commit_failures_preserve_factual_watermark() {
+        use crate::finite_job_ack::FiniteJobAckThrough;
+        use aw_tools::filesystem::job_manager::OutputStream;
+
+        let (root, _agent, runtime, mut ctx) = fixture();
+        let handle = "a".repeat(64);
+        let canonical = format!("/d:{handle}/i:{handle}/p:{handle}/a:{handle}");
+        let binding = ctx.execution_owner.as_ref().unwrap();
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                &canonical,
+                binding.session_id(),
+                binding.branch_id(),
+            )
+            .unwrap(),
+        );
+        let (host, id, reference) = retained_ack_result(&root, &runtime, &mut ctx).await;
+        let owner = host.manager().job_output_owner(&id).unwrap();
+        ctx.live_step_gate = Some(Arc::new(ChangeOnAck {
+            change: std::sync::Mutex::new(None),
+            at_commit: true,
+            fail_after: true,
+        }));
+        assert!(matches!(
+            runtime.ack_finite_through(&ctx, FiniteJobAckThrough::new(&reference, 1)),
+            Err(Error::Transport(
+                "Job ACK outcome uncertain; inspect before retry"
+            ))
+        ));
+        assert_eq!(
+            host.manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap()
+                .through,
+            1
+        );
+
+        ctx.live_step_gate = None;
+        ctx.result_budget_bytes = 512;
+        assert!(matches!(
+            runtime.ack_finite_through(&ctx, FiniteJobAckThrough::new(&reference, 2)),
+            Err(Error::Transport(
+                "Job ACK committed; receipt unavailable; inspect before retry"
+            ))
+        ));
+        assert_eq!(
+            host.manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap()
+                .through,
+            2
+        );
+        ctx.result_budget_bytes = 4096;
+        let replay = runtime
+            .ack_finite_through(&ctx, FiniteJobAckThrough::new(&reference, 2))
+            .unwrap();
+        assert!(
+            replay.content.contains("unchanged ack=2"),
+            "{}",
+            replay.content
+        );
+        let model =
+            crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Ack);
+        let ack = model
+            .execute(ctx, &json!({"ref":reference,"view":"result","offset":3}))
+            .await
+            .unwrap();
+        assert!(ack.content.contains("ack=3"), "{}", ack.content);
+        assert!(ack.content.contains(" provenance="));
+        assert_eq!(
+            host.manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap()
+                .through,
+            3
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finite_finish_commit_rejects_cancelled_and_replaced_scopes() {
+        use crate::finite_job_ack::FiniteJobFinish;
+        use aw_agent_core::{InvocationScope, InvocationScopeLifecycle};
+        use aw_tools::filesystem::job_manager::OutputStream;
+
+        let (root, _agent, runtime, mut ctx) = fixture();
+        let first = InvocationScope {
+            session_id: "finish-a".into(),
+            branch_id: "main".into(),
+        };
+        let second = InvocationScope {
+            session_id: "finish-b".into(),
+            branch_id: "main".into(),
+        };
+        runtime.replace_scope(None, Some(&first)).unwrap();
+        ctx.scope = Some(first.clone());
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:0",
+                &first.session_id,
+                &first.branch_id,
+            )
+            .unwrap(),
+        );
+        let (host, id, reference) = retained_ack_result(&root, &runtime, &mut ctx).await;
+        let owner = host.manager().job_output_owner(&id).unwrap();
+        let before = host
+            .manager()
+            .output_owner_state(&id, 1, OutputStream::Result, owner)
+            .unwrap();
+        for causal in [false, true] {
+            ctx.cancellation = CancellationToken::new();
+            let cancellation = if causal {
+                let scope = aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
+                    "/d:0/i:0/p:0/a:0/t:1/j:finish/n:1",
+                    CancellationToken::new(),
+                )
+                .unwrap();
+                let cancellation = scope.cancellation().clone();
+                ctx.execution_scope = Some(scope);
+                cancellation
+            } else {
+                ctx.cancellation.clone()
+            };
+            ctx.live_step_gate = Some(Arc::new(ChangeOnAck {
+                change: std::sync::Mutex::new(Some(Box::new(move || cancellation.cancel()))),
+                at_commit: true,
+                fail_after: true,
+            }));
+            assert!(matches!(
+                runtime.finish_finite(&ctx, FiniteJobFinish::new(&reference)),
+                Err(Error::Cancelled)
+            ));
+            assert_eq!(
+                host.manager()
+                    .output_owner_state(&id, 1, OutputStream::Result, owner)
+                    .unwrap(),
+                before,
+                "invocation and causal cancellation must refuse before Finish"
+            );
+        }
+        ctx.execution_scope = None;
+        let replace = runtime.clone();
+        ctx.live_step_gate = Some(Arc::new(ChangeOnAck {
+            change: std::sync::Mutex::new(Some(Box::new(move || {
+                replace.replace_scope(Some(&first), Some(&second)).unwrap();
+                replace.replace_scope(Some(&second), Some(&first)).unwrap();
+            }))),
+            at_commit: true,
+            fail_after: false,
+        }));
+        let wire =
+            crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Ack);
+        assert!(matches!(
+            wire.execute(ctx.clone(), &json!({"ref":reference})).await,
+            Err(Error::Denied("Job ACK scope is no longer live"))
+        ));
+        assert_eq!(
+            host.manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap(),
+            before,
+            "wire Finish must retain its original host through commit"
+        );
+        assert!(!Arc::ptr_eq(&host, &runtime.host_for(&ctx).unwrap()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finite_finish_keeps_exact_peer_grant_across_preflight_regrant() {
+        use crate::finite_job_ack::FiniteJobFinish;
+        use aw_tools::filesystem::job_manager::OutputStream;
+
+        let (root, mut agent, runtime, mut ctx) = fixture();
+        let (host, id, reference) = retained_ack_result(&root, &runtime, &mut ctx).await;
+        let owner = host.manager().job_output_owner(&id).unwrap();
+        let before = host
+            .manager()
+            .output_owner_state(&id, 1, OutputStream::Result, owner)
+            .unwrap();
+        let actor = ctx.actor.clone();
+        ctx.live_step_gate = Some(Arc::new(ChangeOnAck {
+            change: std::sync::Mutex::new(Some(Box::new(move || {
+                agent
+                    .revoke_registered_source_tool(&actor, "jobs_ack", &ToolSource::trusted_host())
+                    .unwrap();
+                agent
+                    .permit_registered_host_tool(actor, "jobs_ack")
+                    .unwrap();
+            }))),
+            at_commit: false,
+            fail_after: false,
+        }));
+        assert!(matches!(
+            runtime.finish_finite(&ctx, FiniteJobFinish::new(&reference)),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(
+            host.manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap(),
+            before
+        );
+        let receipt = runtime
+            .finish_finite(&ctx, FiniteJobFinish::new(&reference))
+            .unwrap();
+        assert!(receipt.content.contains("ack=all"), "{}", receipt.content);
+        let after = host
+            .manager()
+            .output_owner_state(&id, 1, OutputStream::Result, owner)
+            .unwrap();
+        assert!(after.acknowledged && after.released);
+        assert!(after.through > 64, "Finish may discard the unread suffix");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finite_finish_post_commit_failures_preserve_factual_release() {
+        use crate::finite_job_ack::FiniteJobFinish;
+        use aw_tools::filesystem::job_manager::OutputStream;
+
+        for fail_gate in [true, false] {
+            let (root, _agent, runtime, mut ctx) = fixture();
+            let handle = "a".repeat(64);
+            let canonical = format!("/d:{handle}/i:{handle}/p:{handle}/a:{handle}");
+            let binding = ctx.execution_owner.as_ref().unwrap();
+            ctx.execution_owner = Some(
+                aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                    &canonical,
+                    binding.session_id(),
+                    binding.branch_id(),
+                )
+                .unwrap(),
+            );
+            let (host, id, reference) = retained_ack_result(&root, &runtime, &mut ctx).await;
+            let owner = host.manager().job_output_owner(&id).unwrap();
+            if fail_gate {
+                ctx.live_step_gate = Some(Arc::new(ChangeOnAck {
+                    change: std::sync::Mutex::new(None),
+                    at_commit: true,
+                    fail_after: true,
+                }));
+            } else {
+                ctx.result_budget_bytes = 512;
+            }
+            let expected = if fail_gate {
+                "Job ACK outcome uncertain; inspect before retry"
+            } else {
+                "Job Finish committed; receipt unavailable; inspect before retry"
+            };
+            assert!(matches!(
+                runtime.finish_finite(&ctx, FiniteJobFinish::new(&reference)),
+                Err(Error::Transport(message)) if message == expected
+            ));
+            let factual = host
+                .manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap();
+            assert!(factual.acknowledged && factual.released);
+            assert!(factual.through > 64);
+
+            ctx.live_step_gate = None;
+            ctx.result_budget_bytes = 4096;
+            let wire =
+                crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Ack);
+            let replay = wire.execute(ctx, &json!({"ref":reference})).await.unwrap();
+            assert!(
+                replay.content.contains("unchanged ack=all"),
+                "{}",
+                replay.content
+            );
+            assert!(replay.content.contains(" provenance="));
+            assert_eq!(
+                host.manager()
+                    .output_owner_state(&id, 1, OutputStream::Result, owner)
+                    .unwrap(),
+                factual
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn job_control_commit_orders_exact_policy_revocation_and_rejects_stale_grant() {
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             mpsc,
         };
 
-        let (root, mut agent, runtime, ctx) = fixture();
+        let (root, mut agent, runtime, mut ctx) = fixture();
+        let (host, id, _) = retained_ack_result(&root, &runtime, &mut ctx).await;
         assert!(runtime.control_authorized(&ctx, "jobs_ack"));
         let (start_tx, start_rx) = mpsc::channel();
         let (attempt_tx, attempt_rx) = mpsc::channel();
@@ -3320,7 +3829,7 @@ mod tests {
             );
         });
         let value = runtime
-            .with_control_commit(&ctx, "jobs_ack", || {
+            .with_finite_ack_commit(&ctx, &host, &id, || {
                 start_tx.send(()).unwrap();
                 attempt_rx.recv().unwrap();
                 executed.store(true, Ordering::SeqCst);
@@ -3331,7 +3840,7 @@ mod tests {
         change.join().unwrap();
         assert!(!runtime.control_authorized(&ctx, "jobs_ack"));
         assert!(matches!(
-            runtime.with_control_commit(&ctx, "jobs_ack", || -> Result<()> {
+            runtime.with_finite_ack_commit(&ctx, &host, &id, || -> Result<()> {
                 panic!("revoked grant executed")
             }),
             Err(Error::Denied(_))
@@ -3339,8 +3848,8 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn control_gate_failing_after_effect_reports_uncertain_not_denied() {
+    #[tokio::test]
+    async fn control_gate_failing_after_effect_reports_uncertain_not_denied() {
         struct FaultAfterCommit;
         impl aw_agent_core::control::AgentStepGate for FaultAfterCommit {
             fn checkpoint<'a>(
@@ -3373,15 +3882,16 @@ mod tests {
             }
         }
         let (root, _agent, runtime, mut ctx) = fixture();
+        let (host, id, _) = retained_ack_result(&root, &runtime, &mut ctx).await;
         ctx.live_step_gate = Some(Arc::new(FaultAfterCommit));
         let executed = std::cell::Cell::new(0usize);
         assert!(matches!(
-            runtime.with_control_commit(&ctx, "jobs_ack", || {
+            runtime.with_finite_ack_commit(&ctx, &host, &id, || {
                 executed.set(executed.get() + 1);
                 Ok(7)
             }),
             Err(Error::Transport(
-                "Job Control outcome uncertain; inspect before retry"
+                "Job ACK outcome uncertain; inspect before retry"
             ))
         ));
         assert_eq!(
@@ -3442,6 +3952,7 @@ mod tests {
             .await,
             Err(Error::Denied("Job payload authority is not live"))
         ));
+        ctx.effect = ToolEffect::Control;
         let ack =
             crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Ack);
         assert!(matches!(
@@ -3452,7 +3963,9 @@ mod tests {
                 })
             )
             .await,
-            Err(Error::Denied("Job ACK Control authority is not live"))
+            Err(Error::Denied(
+                "current Actor Envelope forbids this exact peer tool"
+            ))
         ));
         assert_eq!(
             host.manager()

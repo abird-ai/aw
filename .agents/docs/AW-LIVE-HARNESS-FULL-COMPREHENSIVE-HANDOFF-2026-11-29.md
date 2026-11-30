@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`90c3ff9d23487b6e24e41f96de637799d7bf969b`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection → admitted Context retention → native original-loop scheduling Strategy → checked native Toolset selection → same-account native Route selection → per-invocation typed Tool declaration evidence → scoped native Prompt Tool inspection → typed instruction Tool inspection → native Prompt visibility restriction → scoped native Tool callback inspection → scoped native Context Tool inspection → original finite Job payload-read lifetime → typed native finite Job read.
+- Current signed checkpoint HEAD: **`9db1145abcce328c48c7ade1f1046509d3d39a13`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection → admitted Context retention → native original-loop scheduling Strategy → checked native Toolset selection → same-account native Route selection → per-invocation typed Tool declaration evidence → scoped native Prompt Tool inspection → typed instruction Tool inspection → native Prompt visibility restriction → scoped native Tool callback inspection → scoped native Context Tool inspection → original finite Job payload-read lifetime → typed native finite Job read → typed native Through-ACK.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -232,40 +232,51 @@ This is the current synthesis and continuation record. It preserves the design, 
 > Original namespace, exact peer/producer authority, cancellation and delivery
 > credit qualification remain recorded in its twelve-test checkpoint.
 >
-> The **uncommitted typed finite-read operation** exposes FiniteJobRead,
-> JobReadEncoding and existing OutputPosition/OutputStream. JobRuntime::read_finite
-> uses original ToolContext and returns bounded ToolOutput. One semantic leaf now
-> holds original rendering/waits and validation. JobsTool delegates after Agent-
-> history routing with its original pre-router host; native calls capture their
-> original host at entry. Existing lifetime checks and delivery credit remain.
-> Native-caller delivery does not claim later model projection or implicit ACK.
+> Typed finite Job read is signed as
+> `9db1145abcce328c48c7ade1f1046509d3d39a13`, exact parent `90c3ff9`,
+> at **09:56:43 +08:00**. All eleven validated paths, exact tree and configured
+> SSH signature verified. The prior sixteen-test checkpoint remains recorded.
 >
-> A public external consumer runs through original Agent dispatch and source-
-> bearing ToolStarted acknowledgment. It qualifies the 512-byte registration
-> ceiling, bounded raw credit, invalid typed bounds, independent peer grant,
-> original Interrupted/no-output failure and fresh regrant. **16 distinct tests**,
-> strict adapter Clippy, default/minimal CLI and kernel alloc pass; dependency
-> counts/exclusions remain 94/249/1. Minimal retains two known warnings.
-> Fixture assumptions about error output and widened AW wait limits were corrected
-> without production changes. Final configured wait is 2,000 ms; 2,001 ms refuses.
+> The **uncommitted typed Through-ACK slice** exposes FiniteJobAckThrough and
+> JobRuntime::ack_finite_through. Native and offset-present JobsTool calls use
+> the same original Control operation. JobsTool retains its pre-router host;
+> native entry requires a Control context and the independent exact jobs_ack grant.
 >
-> Eleven owned paths remain uncommitted: nine tracked modifications and two new
-> Rust files; owned index empty. Rust: adapter src/{finite_job_read,jobs_tools,
-> lib}.rs and tests/finite_job_read.rs, plus seven docs. Main is 23 ahead / 0 behind
-> recorded origin/main; no fetch/push. No dependency/manifest/lock/schema/wire/
-> Process ABI change. Historical §12/Appendix A bytes remain unchanged.
+> Original BindingAuthority/Actor commit now fences the captured runtime
+> generation/host, scope/owner and invocation/causal cancellation. The original
+> state guard stays held through the manager mutation; contention refuses without
+> waiting under authority. Producer authorization remains original preflight,
+> not an atomic producer-grant fence.
 >
-> Next is typed Through-ACK through original JobManager proof/idempotence and
-> with_control_commit. First retain original namespace/cancellation through commit
-> and factual outcomes after logical ACK if cleanup or receipt rendering fails.
-> ACK does not use the Send/Cancel/Subscribe replay ledger; do not add another.
-> Finish needs separate all-target/known-terminal/cleanup qualification.
-> Generic ctx.tools.call, Hook ports, callback expiry, causal limits, ABI3,
-> independent auxiliary selection, admitted overlap, retirement and HP-1–3 remain
-> open. Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
+> Exact OutputOwner, delivered-prefix proof, monotonic ACK, idempotent replay and
+> journal/transition fences remain original. OutputAckCommitted preserves logical
+> acknowledgment when physical cleanup fails. Post-ACK receipt/provenance/budget
+> failures report committed outcome; post-entry gate failure remains uncertain.
+> Finish is unchanged and no second owner or ledger was added.
+>
+> **13 distinct tests pass:** manager 3, new adapter regressions 3, original
+> Control 3, legacy controls 1, unchanged Finish 1 and native ACK/read consumers 2.
+> Actual native Control admission preserves source-bearing ToolStarted and
+> independent peer grants. Interrupted Control requires original journaled host
+> reconciliation after inspecting the unchanged watermark. A valid 512-byte
+> projection-failure test preserves the committed watermark and later replay.
+> Strict adapter/aw-tools Clippy, minimal aw-tools, default/minimal CLI and kernel
+> alloc pass. Dependency counts/exclusions remain 94/249/1; two known minimal
+> warnings remain. Rust/Cargo 1.95.0. All owned job output was consumed and ACKed.
+>
+> Fourteen owned paths remain uncommitted: twelve tracked modifications and two
+> new Rust files; owned index empty. Seven Rust files plus seven docs. Main is
+> 24 ahead / 0 behind recorded origin/main; no fetch/push. No dependency, manifest,
+> lock, Store/schema, wire or Process ABI change. Historical §12/Appendix A bytes
+> remain unchanged; Appendix B records the exact new signed checkpoint.
+>
+> Next is typed Finish through the original all-target/known-terminal owner and
+> Control boundary, retaining factual cleanup/projection outcomes. Generic
+> invocation, Hook ports, callback expiry, causal limits, ABI3, independent
+> auxiliary selection, admitted overlap, retirement and HP-1–3 remain open.
+> Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md).
-> The recovery narrative and historical map below remain dated evidence;
-> Appendix B includes later exact commit identities.
+> The recovery narrative and historical map below remain dated evidence.
 
 ## 0. Immediate orientation
 
@@ -1344,3 +1355,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `9477781d702d843212f96758ccfbcc6ca8508109` | 2026-11-30 04:12:27 +08:00 | feat(harness): inspect tools in native tool callbacks |
 | `3486a5affa91b9c6a8b657d1aee9619b68c76faf` | 2026-11-30 04:42:29 +08:00 | feat(harness): expose scoped tools to context programs |
 | `90c3ff9d23487b6e24e41f96de637799d7bf969b` | 2026-11-30 08:36:00 +08:00 | fix(jobs): retain exact payload read lifetime |
+| `9db1145abcce328c48c7ade1f1046509d3d39a13` | 2026-11-30 09:56:43 +08:00 | feat(jobs): expose typed finite reads through the original owner |

@@ -1,0 +1,718 @@
+use aw_agent_core::*;
+use aw_tools::filesystem::job_manager::{OutputPosition, OutputStream};
+use aw_tools_adapter::{
+    configure_with_runtime,
+    finite_job_ack::{FiniteJobAckThrough, FiniteJobFinish},
+    finite_job_read::{FiniteJobRead, JobReadEncoding},
+    job_runtime::JobRuntime,
+    LocalToolOptions, ToolMode,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::VecDeque,
+    fs,
+    future::pending,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+
+struct TempRoot(PathBuf);
+impl TempRoot {
+    fn new() -> Self {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("aw-finite-ack-{:016x}", u64::from_le_bytes(bytes)));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct AuditJournal {
+    scope: InvocationScope,
+    entries: Mutex<Vec<JournalEntry>>,
+    acknowledgements: Mutex<Vec<String>>,
+}
+impl TurnJournal for AuditJournal {
+    fn invocation_scope(&self) -> Result<Option<InvocationScope>> {
+        Ok(Some(self.scope.clone()))
+    }
+    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn append<'a>(&'a self, _: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
+        Box::pin(async move {
+            self.entries.lock().unwrap().push(entry);
+            Ok(())
+        })
+    }
+    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn acknowledge<'a>(&'a self, note: String) -> JournalFuture<'a, ()> {
+        Box::pin(async move {
+            self.acknowledgements.lock().unwrap().push(note);
+            Ok(())
+        })
+    }
+}
+
+enum Reply {
+    Batch,
+    Ack,
+    Finish,
+    Done,
+}
+struct Script {
+    replies: Mutex<VecDeque<Reply>>,
+    reference: Mutex<Option<String>>,
+    calls: AtomicUsize,
+}
+impl Script {
+    fn enqueue(&self, replies: impl IntoIterator<Item = Reply>) {
+        *self.replies.lock().unwrap() = replies.into_iter().collect();
+    }
+}
+impl Provider for Script {
+    fn supports_tools(&self) -> bool {
+        true
+    }
+    fn stream<'a>(
+        &'a self,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a mut DeltaSink<'_>,
+    ) -> CompletionFuture<'a> {
+        Box::pin(async { Err(Error::Protocol("tool provider required")) })
+    }
+    fn stream_tools<'a>(
+        &'a self,
+        messages: &'a [Message],
+        _: &'a str,
+        _: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            let reply = self.replies.lock().unwrap().pop_front().unwrap();
+            let (name, arguments) = match reply {
+                Reply::Batch => (
+                    "batch",
+                    json!({"background":true,"ops":[["read",{"path":"payload.txt","numbered":false}]]}),
+                ),
+                control @ (Reply::Ack | Reply::Finish) => {
+                    let name = if matches!(control, Reply::Finish) {
+                        "finish_payload"
+                    } else {
+                        "ack_payload"
+                    };
+                    let mut reference = self.reference.lock().unwrap();
+                    if reference.is_none() {
+                        let receipt = messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == Role::Tool)
+                            .unwrap();
+                        assert!(receipt.content.contains("no-rerun"), "{}", receipt.content);
+                        *reference = Some(format!(
+                            "{}/n:1",
+                            receipt.content.split_whitespace().next().unwrap()
+                        ));
+                    }
+                    (name, json!({"ref":reference.as_deref().unwrap()}))
+                }
+                Reply::Done => {
+                    sink("done")?;
+                    return Ok(ModelReply {
+                        meta: CompletionMeta {
+                            finish_reason: "stop".into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                }
+            };
+            let ordinal = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ModelReply {
+                meta: CompletionMeta {
+                    finish_reason: "tool_calls".into(),
+                    ..Default::default()
+                },
+                tool_calls: vec![ToolCall {
+                    id: format!("native-ack-{ordinal}"),
+                    name: name.into(),
+                    arguments,
+                }],
+                ..Default::default()
+            })
+        })
+    }
+}
+
+struct NativeAck {
+    runtime: Arc<JobRuntime>,
+    journal: Arc<AuditJournal>,
+    entered: Arc<AtomicUsize>,
+    delivered: Arc<AtomicU64>,
+    context: Arc<Mutex<Option<ToolContext>>>,
+}
+impl Tool for NativeAck {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ack_payload".into(),
+            description: "Acknowledge delivered Job output through its original owner".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{"ref":{"type":"string"}},
+                "required":["ref"],
+                "additionalProperties":false
+            }),
+            effect: ToolEffect::Control,
+        }
+    }
+    fn result_ceiling_bytes(&self) -> usize {
+        512
+    }
+    fn validate(&self, arguments: &Value) -> Result<()> {
+        if arguments
+            .as_object()
+            .is_some_and(|object| object.len() == 1)
+            && arguments["ref"].as_str().is_some()
+        {
+            Ok(())
+        } else {
+            Err(Error::Denied("expected finite Job ref"))
+        }
+    }
+    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            assert!(
+                self.journal.entries.lock().unwrap().iter().any(|entry| {
+                    matches!(entry, JournalEntry::ToolStarted { record, source: Some(_) }
+                    if record.call.id == ctx.call_id && record.call.name == "ack_payload")
+                }),
+                "native Control must enter after original ToolStarted acknowledgment"
+            );
+            assert_eq!(ctx.effect, ToolEffect::Control);
+            assert_eq!(ctx.result_budget_bytes, 512);
+            let ordinal = self.entered.fetch_add(1, Ordering::SeqCst);
+            *self.context.lock().unwrap() = Some(ctx.clone());
+            let reference = arguments["ref"].as_str().unwrap();
+            if ordinal == 0 {
+                let page = self
+                    .runtime
+                    .read_finite(
+                        &ctx,
+                        FiniteJobRead {
+                            view: Some(OutputStream::Result),
+                            position: OutputPosition::Absolute(0),
+                            limit: Some(4096),
+                            encoding: JobReadEncoding::Base64,
+                            wait_ms: 2_000,
+                            ..FiniteJobRead::new(reference)
+                        },
+                    )
+                    .await?;
+                assert!(page.content.len() <= 512);
+                let end: u64 = page
+                    .content
+                    .lines()
+                    .find_map(|line| line.strip_prefix("more offset="))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(end > 3 && end < 2400);
+                self.delivered.store(end, Ordering::SeqCst);
+                let host = self.runtime.host_for(&ctx)?;
+                let (id, coordinate) = host.resolve_job_ref(reference)?;
+                assert_eq!(coordinate, Some(1));
+                let owner = host.manager().job_output_owner(&id).unwrap();
+                let before = host
+                    .manager()
+                    .output_owner_state(&id, 1, OutputStream::Result, owner)
+                    .unwrap();
+                assert_eq!(before.through, 0, "read must not ACK");
+                assert!(!before.acknowledged);
+                let read_context = ToolContext {
+                    effect: ToolEffect::Read,
+                    ..ctx.clone()
+                };
+                assert!(matches!(
+                    self.runtime.ack_finite_through(
+                        &read_context,
+                        FiniteJobAckThrough {
+                            reference,
+                            view: Some(OutputStream::Result),
+                            through: end / 3,
+                        },
+                    ),
+                    Err(Error::Denied(_))
+                ));
+                assert_eq!(
+                    host.manager()
+                        .output_owner_state(&id, 1, OutputStream::Result, owner)
+                        .unwrap(),
+                    before,
+                    "read effect must not acknowledge even with a live ACK peer grant"
+                );
+                assert!(matches!(
+                    self.runtime.ack_finite_through(
+                        &ctx,
+                        FiniteJobAckThrough {
+                            reference,
+                            view: Some(OutputStream::Result),
+                            through: end + 1,
+                        },
+                    ),
+                    Err(Error::Denied(_))
+                ));
+                assert_eq!(
+                    host.manager()
+                        .output_owner_state(&id, 1, OutputStream::Result, owner)
+                        .unwrap(),
+                    before,
+                    "over-ACK must leave the original watermark unchanged"
+                );
+            }
+
+            let end = self.delivered.load(Ordering::SeqCst);
+            let through = match ordinal {
+                0 => end / 3,
+                1 => end * 2 / 3,
+                _ => end,
+            };
+            let request = FiniteJobAckThrough {
+                reference,
+                view: Some(OutputStream::Result),
+                through,
+            };
+            let receipt = self.runtime.ack_finite_through(&ctx, request)?;
+            assert!(!receipt.is_error, "{}", receipt.content);
+            assert!(receipt.content.len() <= 512);
+            assert!(receipt.content.contains(&format!("ack={through}")));
+            if ordinal == 0 {
+                let replay = self.runtime.ack_finite_through(&ctx, request)?;
+                assert!(replay.content.contains("unchanged"), "{}", replay.content);
+            }
+            Ok(receipt)
+        })
+    }
+}
+
+fn last_native_record(journal: &AuditJournal, name: &str) -> ToolRecord {
+    journal
+        .entries
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            JournalEntry::ToolFinished { record } if record.call.name == name => {
+                Some(record.clone())
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn admitted_native_ack_uses_original_credit_and_independent_control_authority() {
+    let root = TempRoot::new();
+    fs::write(root.0.join("payload.txt"), "secret".repeat(400)).unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let journal = Arc::new(AuditJournal {
+        scope: InvocationScope {
+            session_id: "typed-finite-ack".into(),
+            branch_id: "main".into(),
+        },
+        entries: Mutex::new(Vec::new()),
+        acknowledgements: Mutex::new(Vec::new()),
+    });
+    let provider = Arc::new(Script {
+        replies: Mutex::new(VecDeque::new()),
+        reference: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    provider.enqueue([Reply::Batch, Reply::Ack, Reply::Done]);
+    let mut options = LocalToolOptions::new(&root.0, ToolMode::ReadOnly);
+    options.limits.job_profile.read_page_default_bytes = 4096;
+    options.limits.job_profile.read_page_max_bytes = 4096;
+    options.limits.job_profile.read_wait_max_ms = 2_000;
+    let configured = configure_with_runtime(
+        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        actor.clone(),
+        &options,
+    )
+    .unwrap();
+    let runtime = configured.job_runtime.unwrap();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let delivered = Arc::new(AtomicU64::new(0));
+    let context = Arc::new(Mutex::new(None));
+    let mut agent = configured
+        .builder
+        .tool(NativeAck {
+            runtime: runtime.clone(),
+            journal: journal.clone(),
+            entered: entered.clone(),
+            delivered: delivered.clone(),
+            context: context.clone(),
+        })
+        .build()
+        .unwrap();
+    agent
+        .permit_registered_host_tool(actor.clone(), "ack_payload")
+        .unwrap();
+    agent
+        .load_history(HistoryState::default(), Some(journal.clone()))
+        .unwrap();
+    agent
+        .bind_execution_owner(
+            AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:acker",
+                &journal.scope.session_id,
+                &journal.scope.branch_id,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    agent
+        .prompt("acknowledge delivered result", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    let end = delivered.load(Ordering::SeqCst);
+    let ctx = context.lock().unwrap().clone().unwrap();
+    let host = runtime.host_for(&ctx).unwrap();
+    let reference = provider.reference.lock().unwrap().clone().unwrap();
+    let (id, _) = host.resolve_job_ref(&reference).unwrap();
+    let owner = host.manager().job_output_owner(&id).unwrap();
+    let watermark = || {
+        host.manager()
+            .output_owner_state(&id, 1, OutputStream::Result, owner)
+            .unwrap()
+            .through
+    };
+    assert_eq!(watermark(), end / 3);
+
+    agent
+        .revoke_registered_source_tool(&actor, "jobs_read", &ToolSource::trusted_host())
+        .unwrap();
+    provider.enqueue([Reply::Ack, Reply::Done]);
+    agent
+        .prompt(
+            "ACK already-delivered bytes without a read grant",
+            pending::<()>(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 2);
+    assert_eq!(watermark(), end * 2 / 3);
+    assert!(
+        !last_native_record(&journal, "ack_payload")
+            .output
+            .unwrap()
+            .is_error
+    );
+
+    agent
+        .revoke_registered_source_tool(&actor, "jobs_ack", &ToolSource::trusted_host())
+        .unwrap();
+    provider.enqueue([Reply::Ack, Reply::Done]);
+    let refused = agent
+        .prompt(
+            "wrapper grant cannot replace ACK grant",
+            pending::<()>(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 3);
+    assert_eq!(refused.outcome, Outcome::Failed);
+    let record = last_native_record(&journal, "ack_payload");
+    assert_eq!(record.status, ToolStatus::Interrupted);
+    assert!(
+        record.output.is_none(),
+        "refusal must not fabricate a receipt"
+    );
+    assert_eq!(watermark(), end * 2 / 3);
+    assert!(agent.needs_reconciliation());
+    let inspected = "Inspected original Job owner: revoked ACK left watermark unchanged";
+    agent.acknowledge_reconciliation(inspected).await.unwrap();
+    assert_eq!(
+        journal.acknowledgements.lock().unwrap().as_slice(),
+        [inspected]
+    );
+    assert!(!agent.needs_reconciliation());
+
+    agent
+        .permit_registered_host_tool(actor, "jobs_ack")
+        .unwrap();
+    provider.enqueue([Reply::Ack, Reply::Done]);
+    agent
+        .prompt("fresh authorized ACK", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 4);
+    assert_eq!(watermark(), end);
+    assert!(
+        !last_native_record(&journal, "ack_payload")
+            .output
+            .unwrap()
+            .is_error
+    );
+}
+
+struct NativeFinish {
+    runtime: Arc<JobRuntime>,
+    journal: Arc<AuditJournal>,
+    entered: Arc<AtomicUsize>,
+    context: Arc<Mutex<Option<ToolContext>>>,
+}
+impl Tool for NativeFinish {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "finish_payload".into(),
+            description: "Release unread Job output through its original owner".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{"ref":{"type":"string"}},
+                "required":["ref"],
+                "additionalProperties":false
+            }),
+            effect: ToolEffect::Control,
+        }
+    }
+    fn result_ceiling_bytes(&self) -> usize {
+        512
+    }
+    fn validate(&self, arguments: &Value) -> Result<()> {
+        if arguments
+            .as_object()
+            .is_some_and(|object| object.len() == 1)
+            && arguments["ref"].as_str().is_some()
+        {
+            Ok(())
+        } else {
+            Err(Error::Denied("expected finite Job ref"))
+        }
+    }
+    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            assert!(self.journal.entries.lock().unwrap().iter().any(|entry| {
+                matches!(entry, JournalEntry::ToolStarted { record, source: Some(_) }
+                    if record.call.id == ctx.call_id && record.call.name == "finish_payload")
+            }));
+            assert_eq!(ctx.effect, ToolEffect::Control);
+            assert_eq!(ctx.result_budget_bytes, 512);
+            let ordinal = self.entered.fetch_add(1, Ordering::SeqCst);
+            *self.context.lock().unwrap() = Some(ctx.clone());
+            let reference = arguments["ref"].as_str().unwrap();
+            let host = self.runtime.host_for(&ctx)?;
+            let (id, coordinate) = host.resolve_job_ref(reference)?;
+            assert_eq!(coordinate, Some(1));
+            // Observe only terminal metadata; never read or credit payload bytes.
+            let mut changes = host.manager().subscribe_changes(&id).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !host.manager().get(&id).unwrap().is_known_terminal() {
+                    changes.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("native result must settle");
+            let owner = host.manager().job_output_owner(&id).unwrap();
+            let before = host
+                .manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap();
+            assert_eq!(before.through, 0);
+            assert!(!before.acknowledged && !before.released);
+            let (summary, writer_finished) = host
+                .manager()
+                .output_summary(&id, 1, OutputStream::Result)
+                .unwrap();
+            assert!(writer_finished);
+            assert!(summary.retained_bytes > 0);
+
+            if ordinal == 1 {
+                // This fresh invocation has jobs_ack but still no jobs_read.
+                assert!(matches!(
+                    self.runtime
+                        .read_finite(&ctx, FiniteJobRead::new(reference))
+                        .await,
+                    Err(Error::Denied(_))
+                ));
+                assert!(matches!(
+                    self.runtime
+                        .ack_finite_through(&ctx, FiniteJobAckThrough::new(reference, 1),),
+                    Err(Error::Denied(_))
+                ));
+                let read_context = ToolContext {
+                    effect: ToolEffect::Read,
+                    ..ctx.clone()
+                };
+                assert!(matches!(
+                    self.runtime
+                        .finish_finite(&read_context, FiniteJobFinish::new(reference)),
+                    Err(Error::Denied(_))
+                ));
+                assert_eq!(
+                    host.manager()
+                        .output_owner_state(&id, 1, OutputStream::Result, owner)
+                        .unwrap(),
+                    before,
+                    "refused read/Through-ACK/Read-effect Finish must not alter retention"
+                );
+            }
+
+            let request = FiniteJobFinish::new(reference);
+            let receipt = self.runtime.finish_finite(&ctx, request)?;
+            receipt.validate_with_limit(512)?;
+            assert!(!receipt.is_error);
+            assert!(receipt.content.contains("ok ack=all released=true"));
+            assert!(receipt.content.contains("provenance="));
+            let after = host
+                .manager()
+                .output_owner_state(&id, 1, OutputStream::Result, owner)
+                .unwrap();
+            assert_eq!(after.through, summary.total_bytes);
+            assert!(after.acknowledged && after.released);
+            let replay = self.runtime.finish_finite(&ctx, request)?;
+            replay.validate_with_limit(512)?;
+            assert!(replay.content.contains("unchanged ack=all released=true"));
+            Ok(receipt)
+        })
+    }
+}
+
+#[tokio::test]
+async fn admitted_native_finish_releases_unread_output_with_independent_control_authority() {
+    let root = TempRoot::new();
+    fs::write(root.0.join("payload.txt"), "secret".repeat(400)).unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let journal = Arc::new(AuditJournal {
+        scope: InvocationScope {
+            session_id: "typed-finite-finish".into(),
+            branch_id: "main".into(),
+        },
+        entries: Mutex::new(Vec::new()),
+        acknowledgements: Mutex::new(Vec::new()),
+    });
+    let provider = Arc::new(Script {
+        replies: Mutex::new(VecDeque::new()),
+        reference: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    provider.enqueue([Reply::Batch, Reply::Finish, Reply::Done]);
+    let configured = configure_with_runtime(
+        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        actor.clone(),
+        &LocalToolOptions::new(&root.0, ToolMode::ReadOnly),
+    )
+    .unwrap();
+    let runtime = configured.job_runtime.unwrap();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let context = Arc::new(Mutex::new(None));
+    let mut agent = configured
+        .builder
+        .tool(NativeFinish {
+            runtime: runtime.clone(),
+            journal: journal.clone(),
+            entered: entered.clone(),
+            context: context.clone(),
+        })
+        .build()
+        .unwrap();
+    agent
+        .permit_registered_host_tool(actor.clone(), "finish_payload")
+        .unwrap();
+    agent
+        .load_history(HistoryState::default(), Some(journal.clone()))
+        .unwrap();
+    agent
+        .bind_execution_owner(
+            AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:finisher",
+                &journal.scope.session_id,
+                &journal.scope.branch_id,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for name in ["jobs_read", "jobs_ack"] {
+        agent
+            .revoke_registered_source_tool(&actor, name, &ToolSource::trusted_host())
+            .unwrap();
+    }
+
+    let refused = agent
+        .prompt(
+            "wrapper grant cannot replace Finish authority",
+            pending::<()>(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    assert_eq!(refused.outcome, Outcome::Failed);
+    let record = last_native_record(&journal, "finish_payload");
+    assert_eq!(record.status, ToolStatus::Interrupted);
+    assert!(record.output.is_none());
+    let ctx = context.lock().unwrap().clone().unwrap();
+    let host = runtime.host_for(&ctx).unwrap();
+    let reference = provider.reference.lock().unwrap().clone().unwrap();
+    let (id, _) = host.resolve_job_ref(&reference).unwrap();
+    let owner = host.manager().job_output_owner(&id).unwrap();
+    let unchanged = host
+        .manager()
+        .output_owner_state(&id, 1, OutputStream::Result, owner)
+        .unwrap();
+    assert_eq!(unchanged.through, 0);
+    assert!(!unchanged.acknowledged && !unchanged.released);
+    assert!(
+        host.manager()
+            .output_summary(&id, 1, OutputStream::Result)
+            .unwrap()
+            .0
+            .retained_bytes
+            > 0
+    );
+    assert!(agent.needs_reconciliation());
+    let inspected = "Inspected original Job owner: revoked Finish left unread output retained";
+    agent.acknowledge_reconciliation(inspected).await.unwrap();
+    assert_eq!(
+        journal.acknowledgements.lock().unwrap().as_slice(),
+        [inspected]
+    );
+    assert!(!agent.needs_reconciliation());
+
+    agent
+        .permit_registered_host_tool(actor, "jobs_ack")
+        .unwrap();
+    provider.enqueue([Reply::Finish, Reply::Done]);
+    let finished = agent
+        .prompt("finish unread result", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 2);
+    assert_eq!(finished.outcome, Outcome::Completed);
+    assert!(
+        !last_native_record(&journal, "finish_payload")
+            .output
+            .unwrap()
+            .is_error
+    );
+    let released = host
+        .manager()
+        .output_owner_state(&id, 1, OutputStream::Result, owner)
+        .unwrap();
+    assert!(released.through > 0 && released.acknowledged && released.released);
+}

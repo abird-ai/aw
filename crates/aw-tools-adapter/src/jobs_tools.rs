@@ -6,7 +6,8 @@ use crate::{
         AgentJobCancel, AgentJobGet, AgentJobListRequest, AgentJobRead, AgentJobSend,
         AgentJobSubscribe, AgentSendInput, AgentSendMode, AgentWakeRecipient,
     },
-    finite_job_read::{conditional_snapshot, stream_for, FiniteJobRead, JobReadEncoding},
+    finite_job_ack::{append_finite_provenance, FiniteJobAckThrough, FiniteJobFinish},
+    finite_job_read::{conditional_snapshot, FiniteJobRead, JobReadEncoding},
     job_runtime::{ControlReplayDecision, ControlReplayReceipt, JobRuntime},
     Error, Result,
 };
@@ -276,38 +277,6 @@ impl JobsTool {
             aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES,
         )
         .map_err(|_| Error::Protocol("cannot render typed compact Job status"))
-    }
-
-    fn append_provenance_value(
-        provenance: &crate::job_host::FiniteJobProvenance,
-        budget: usize,
-        content: &mut String,
-    ) -> Result<()> {
-        let encoded = serde_json::to_string(&json!({
-            "job":provenance.canonical_job_ref,
-            "agent":provenance.original_agent_ref,
-            "turn":provenance.original_turn,
-            "actor":provenance.initiating_actor,
-        }))
-        .map_err(|_| Error::Protocol("cannot encode finite Job provenance"))?;
-        let suffix = format!(" provenance={encoded}");
-        if content.len().saturating_add(suffix.len()) > budget {
-            return Err(Error::Limit(
-                "finite Job receipt cannot fit canonical provenance",
-            ));
-        }
-        content.push_str(&suffix);
-        Ok(())
-    }
-
-    fn append_finite_provenance(
-        host: &crate::job_host::JobHost,
-        id: &str,
-        budget: usize,
-        content: &mut String,
-    ) -> Result<()> {
-        let provenance = host.finite_job_provenance(id)?;
-        Self::append_provenance_value(&provenance, budget, content)
     }
 
     fn control_fingerprint(
@@ -923,7 +892,7 @@ impl Tool for JobsTool {
                                                 let reference = host.job_ref(&id, None)?;
                                                 let mut row =
                                                     Self::render_snapshot(&reference, &snapshot)?;
-                                                Self::append_finite_provenance(
+                                                append_finite_provenance(
                                                     &host, &id, budget, &mut row,
                                                 )?;
                                                 Some(row)
@@ -981,7 +950,7 @@ impl Tool for JobsTool {
                     for snapshot in jobs {
                         let reference = host.job_ref(&snapshot.id, None)?;
                         let mut row = Self::render_snapshot(&reference, &snapshot)?;
-                        Self::append_finite_provenance(&host, &snapshot.id, budget, &mut row)?;
+                        append_finite_provenance(&host, &snapshot.id, budget, &mut row)?;
                         let mut candidate = rows.clone();
                         candidate.push(row.clone());
                         if let Some(cursor) = &next {
@@ -1098,7 +1067,7 @@ impl Tool for JobsTool {
                         Self::render_snapshot(&reference, &snapshot)?
                     };
                     let mut content = content;
-                    Self::append_finite_provenance(&host, &id, budget, &mut content)?;
+                    append_finite_provenance(&host, &id, budget, &mut content)?;
                     self.append_process_tail(
                         &ctx,
                         &host,
@@ -1197,104 +1166,33 @@ impl Tool for JobsTool {
                         .await;
                 }
                 JobsKind::Ack => {
-                    let (id, node) = host.resolve_job_ref(Self::reference(arguments, false)?)?;
-                    let reference = host.job_ref(&id, node)?;
-                    if !self.runtime.control_authorized(&ctx, "jobs_ack")
-                        || !host.payload_authorized(&ctx.actor, &id)
-                    {
-                        return Err(Error::Denied("Job ACK Control authority is not live"));
-                    }
-                    let kind = host
-                        .manager()
-                        .finite_kind(&id)
-                        .map_err(|_| Error::Denied("Job kind is unavailable"))?;
-                    let view = Self::view(arguments)?;
-                    let offset = arguments.get("offset").and_then(Value::as_u64);
-                    let owner = host
-                        .manager()
-                        .job_output_owner(&id)
-                        .map_err(|_| Error::Denied("Job output owner is unavailable"))?;
-                    let ack = if let Some(through) = offset {
-                        if kind == FiniteJobKind::Graph && node.is_none() {
-                            return Err(Error::Denied(
-                                "Graph root result is synthesized; ACK exact node output offsets",
-                            ));
-                        }
-                        let (coordinate, stream) =
-                            stream_for(host.manager(), &id, kind, node, view)?;
-                        self.runtime.with_control_commit(&ctx, "jobs_ack", || {
-                            host.manager()
-                                .acknowledge_delivered_output(&id, coordinate, stream, owner, through)
-                                .map_err(|_| Error::Denied(
-                                    "Job ACK exceeds the contiguous delivered prefix for this owner",
-                                ))
-                        })?
-                    } else {
-                        let stream = match view {
-                            None => None,
-                            Some("result") => Some(OutputStream::Result),
-                            Some("stdout") => Some(OutputStream::Stdout),
-                            Some("stderr") => Some(OutputStream::Stderr),
-                            _ => return Err(Error::Denied("invalid retained Job ACK view")),
-                        };
-                        if kind == FiniteJobKind::Graph && node.is_none() && stream.is_some() {
-                            return Err(Error::Denied(
-                                "Graph root has no ACKable aggregate stream; omit view to finish owned node outputs",
-                            ));
-                        }
-                        let ack = self.runtime.with_control_commit(&ctx, "jobs_ack", || {
-                            host.manager()
-                                .finish_output_for_owner(&id, node, stream, owner)
-                                .map_err(|error| match error {
-                                    aw_tools::filesystem::job_manager::Error::Busy => {
-                                        Error::Conflict("Job output is not yet terminal")
-                                    }
-                                    aw_tools::filesystem::job_manager::Error::ReplayUnknown => {
-                                        Error::Conflict(
-                                            "Job effect is unknown; reconcile before finishing output",
-                                        )
-                                    }
-                                    _ => Error::Denied(
-                                        "Job output cannot be finished under the current owner",
-                                    ),
-                                })
-                        })?;
-                        let mut content = aw_tools::receipt::render_plain(
-                            aw_tools::receipt::Receipt::Ack {
-                                reference: &reference,
-                                mode: aw_tools::receipt::AckMode::Finish,
-                                changed: ack.changed,
-                                released: ack.released,
-                            },
-                            budget,
-                        )
-                        .map_err(|error| match error {
-                            aw_tools::toolset::ToolsetError::ResultLimit => {
-                                Error::Limit("Job ACK receipt exceeds current result budget")
-                            }
-                            _ => Error::Protocol("cannot render typed Job ACK receipt"),
-                        })?;
-                        Self::append_finite_provenance(&host, &id, budget, &mut content)?;
-                        return Ok(ToolOutput::text(content));
+                    let requested = Self::reference(arguments, false)?;
+                    let view = match Self::view(arguments)? {
+                        None => None,
+                        Some("result") => Some(OutputStream::Result),
+                        Some("stdout") => Some(OutputStream::Stdout),
+                        Some("stderr") => Some(OutputStream::Stderr),
+                        _ => return Err(Error::Denied("invalid retained Job ACK view")),
                     };
-                    let through = offset.expect("through ACK branch has an offset");
-                    let mut content = aw_tools::receipt::render_plain(
-                        aw_tools::receipt::Receipt::Ack {
-                            reference: &reference,
-                            mode: aw_tools::receipt::AckMode::Through(through),
-                            changed: ack.changed,
-                            released: ack.released,
+                    if let Some(through) = arguments.get("offset").and_then(Value::as_u64) {
+                        return self.runtime.ack_finite_through_with_host(
+                            &ctx,
+                            &host,
+                            FiniteJobAckThrough {
+                                reference: requested,
+                                view,
+                                through,
+                            },
+                        );
+                    }
+                    return self.runtime.finish_finite_with_host(
+                        &ctx,
+                        &host,
+                        FiniteJobFinish {
+                            reference: requested,
+                            view,
                         },
-                        budget,
-                    )
-                    .map_err(|error| match error {
-                        aw_tools::toolset::ToolsetError::ResultLimit => {
-                            Error::Limit("Job ACK receipt exceeds current result budget")
-                        }
-                        _ => Error::Protocol("cannot render typed Job ACK receipt"),
-                    })?;
-                    Self::append_finite_provenance(&host, &id, budget, &mut content)?;
-                    ToolOutput::text(content)
+                    );
                 }
                 JobsKind::Send => {
                     let requested_ref = Self::reference(arguments, true)?.to_owned();
@@ -1442,12 +1340,7 @@ impl Tool for JobsTool {
                                         })?;
                                         let mut content =
                                             format!("{canonical} rev={} ok", snapshot.sequence);
-                                        Self::append_finite_provenance(
-                                            &host,
-                                            &id,
-                                            budget,
-                                            &mut content,
-                                        )?;
+                                        append_finite_provenance(&host, &id, budget, &mut content)?;
                                         let output = ToolOutput::text(content);
                                         Self::finish_control_output(
                                             &self.runtime,
@@ -1588,12 +1481,7 @@ impl Tool for JobsTool {
                                                 "cannot render typed Job cancellation receipt",
                                             ),
                                         })?;
-                                        Self::append_finite_provenance(
-                                            &host,
-                                            &id,
-                                            budget,
-                                            &mut content,
-                                        )?;
+                                        append_finite_provenance(&host, &id, budget, &mut content)?;
                                         let output = ToolOutput::text(content);
                                         Self::finish_control_output(
                                             &self.runtime,
@@ -1841,7 +1729,6 @@ impl Tool for JobsTool {
 
 #[cfg(test)]
 mod delivery_tests {
-    use super::*;
     use crate::finite_job_read::render_output_page;
     use aw_tools::{budget::SerializedResultBytes, filesystem::job_manager::OutputPage};
 
@@ -1900,14 +1787,17 @@ mod delivery_tests {
             initiating_actor: "user:bob".into(),
         };
         let mut content = "j:j7 settled rev=3".to_owned();
-        JobsTool::append_provenance_value(&provenance, 512, &mut content).unwrap();
+        crate::finite_job_ack::append_provenance_value(&provenance, 512, &mut content).unwrap();
         assert!(content.contains(r#""job":"/d:d/i:i/p:p/a:a/t:7/j:j7""#));
         assert!(content.contains(r#""agent":"/d:d/i:i/p:p/a:a""#));
         assert!(content.contains(r#""turn":7"#));
         assert!(content.contains(r#""actor":"user:bob""#));
 
         let mut too_small = "j:j7 settled rev=3".to_owned();
-        assert!(JobsTool::append_provenance_value(&provenance, 24, &mut too_small).is_err());
+        assert!(
+            crate::finite_job_ack::append_provenance_value(&provenance, 24, &mut too_small)
+                .is_err()
+        );
         assert_eq!(too_small, "j:j7 settled rev=3");
     }
 }
