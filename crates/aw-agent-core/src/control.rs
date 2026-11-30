@@ -6,12 +6,17 @@ use crate::{
     agent::{Agent, AgentEvent},
     journal::JournalFuture,
     runtime::{BoundaryDecision, Delivery, HostRuntime, PendingInputEdit},
-    CancellationToken, Error, PrincipalId, Result, Turn,
+    tool::ToolBindingSnapshot,
+    AgentExecutionBinding, CancellationToken, Error, PrincipalId, Result, ToolContext, Turn,
 };
-use aw_agent_kernel::{actor::ActorKey, message::ActorMessage};
+use aw_agent_kernel::{
+    actor::{ActorKey, ActorState},
+    message::ActorMessage,
+};
+use sha2::{Digest, Sha256};
 use std::{
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, TryLockError},
 };
 use tokio::sync::watch;
 
@@ -34,6 +39,14 @@ pub trait AgentStepGate: Send + Sync {
     fn validate_harness_budget(&self, _limits: aw_agent_kernel::envelope::Budget) -> Result<()> {
         Err(Error::Denied(
             "Actor gate does not support frozen harness limits",
+        ))
+    }
+
+    /// Opt in only if this gate's peer authority is exactly the delegated
+    /// controller. A gate with independent revocation cannot delegate it.
+    fn peer_tool_observation_source(&self) -> Result<PeerToolObservationSource<'_>> {
+        Err(Error::Denied(
+            "Actor gate cannot capture peer tool evidence",
         ))
     }
 
@@ -127,6 +140,156 @@ pub trait WriterEpochFence: Send + Sync {
 }
 type ClaimedInputVerification<'a> = dyn Fn(&ActorMessage, u64) -> Result<()> + Send + Sync + 'a;
 
+/// Capture-only borrow. A delegating gate cannot expose the controller's
+/// control methods, return cached evidence, or substitute the requested tool.
+pub struct PeerToolObservationSource<'a>(&'a AgentSessionController);
+
+impl PeerToolObservationSource<'_> {
+    pub(crate) fn capture(
+        self,
+        ctx: &ToolContext,
+        binding: &ToolBindingSnapshot,
+    ) -> Result<PeerToolObservation> {
+        let controller = self.0;
+        let owner = ctx.execution_owner.as_ref().ok_or(Error::Denied(
+            "Actor observation needs an exact Agent execution binding",
+        ))?;
+        if ctx.actor != controller.principal
+            || ctx.identity.actor != ctx.actor
+            || ctx.scope.as_ref().is_some_and(|scope| {
+                scope.session_id != owner.session_id() || scope.branch_id != owner.branch_id()
+            })
+            || (controller.writer_epoch.is_some()
+                && (controller.writer_fence.is_none() || ctx.scope.is_none()))
+        {
+            return Err(Error::Denied(
+                "peer tool invocation does not match Actor binding",
+            ));
+        }
+        // May enter the Store; never retain this callback or call it under the runtime lock.
+        controller.verify_writer_fence()?;
+        controller.with_runtime(|runtime| {
+            let revision = runtime
+                .envelope(
+                    &controller.principal,
+                    controller.actor,
+                    controller.writer_epoch,
+                )?
+                .revision();
+            let observation = PeerToolObservation {
+                runtime: controller.runtime.clone(),
+                incarnation: controller.runtime_incarnation,
+                actor: controller.actor,
+                principal: controller.principal.clone(),
+                epoch: controller.writer_epoch,
+                owner: owner.clone(),
+                binding: binding.clone(),
+                revision,
+            };
+            observation.check_runtime(runtime)?;
+            Ok(observation)
+        })
+    }
+}
+
+/// Read-only, process-local Actor/Envelope evidence. Not a ToolPolicy grant,
+/// durable writer proof, or serialization boundary for an effect.
+pub struct PeerToolObservation {
+    runtime: Arc<Mutex<HostRuntime>>,
+    incarnation: u64,
+    actor: ActorKey,
+    principal: PrincipalId,
+    epoch: Option<NonZeroU64>,
+    owner: AgentExecutionBinding,
+    binding: ToolBindingSnapshot,
+    revision: u64,
+}
+
+impl PeerToolObservation {
+    /// Process-local cursor discriminator only. No addresses or transferable proof.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"aw-peer-tool-observation-v1\0");
+        let actor = self.actor;
+        for n in [
+            self.incarnation,
+            actor.runtime.id.get(),
+            actor.runtime.generation.get(),
+            actor.id.get(),
+            actor.generation.get(),
+            self.revision,
+            self.writer_epoch().unwrap_or(0),
+            self.binding.registry_revision,
+            self.binding.authority_revision,
+            self.binding.source.epoch,
+        ] {
+            hash.update(n.to_be_bytes());
+        }
+        for s in [
+            self.principal.as_str(),
+            self.owner.session_id(),
+            self.owner.branch_id(),
+            self.owner.canonical_ref(),
+            &self.binding.execution_site,
+            &self.binding.name,
+            self.binding.source.kind_label(),
+            &self.binding.source.id,
+        ] {
+            hash.update((s.len() as u64).to_be_bytes());
+            hash.update(s.as_bytes());
+        }
+        hash.update([
+            self.binding.effect.clone() as u8,
+            self.binding.claim_route.map_or(0, |route| 1 + route as u8),
+        ]);
+        hash.finalize().into()
+    }
+
+    /// When present the caller must check this epoch in the Store page proof.
+    pub fn writer_epoch(&self) -> Option<u64> {
+        self.epoch.map(NonZeroU64::get)
+    }
+
+    /// After the Store proof: no writer fence, custom gate, or blocking lock.
+    pub fn check_current(&self) -> Result<()> {
+        let runtime = self.runtime.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => Error::Conflict("Actor runtime busy"),
+            TryLockError::Poisoned(_) => Error::Storage("Actor runtime lock poisoned"),
+        })?;
+        self.check_runtime(&runtime)
+    }
+
+    // The runtime binds the Session; the immutable host execution binding
+    // identifies its branch. Registry/policy checks stay with the caller.
+    fn check_runtime(&self, runtime: &HostRuntime) -> Result<()> {
+        if self.incarnation != runtime.incarnation() {
+            return Err(Error::Denied("observed Actor runtime was replaced"));
+        }
+        let actor = runtime.actor(&self.principal, self.actor, self.epoch)?;
+        let env = runtime.envelope(&self.principal, self.actor, self.epoch)?;
+        let session = runtime.session_binding(&self.principal, self.actor, self.epoch)?;
+        let binding = &self.binding;
+        if !matches!(actor.state, ActorState::Running | ActorState::Waiting)
+            || actor.envelope_revision.get() != self.revision
+            || env.revision() != self.revision
+            || env.actor() != self.principal.as_str()
+            || env.site() != binding.execution_site
+            || session.session_id() != self.owner.session_id()
+            || !crate::tool::envelope_permits_tool(
+                env,
+                &binding.name,
+                &binding.source,
+                &binding.effect,
+            )
+        {
+            return Err(Error::Denied(
+                "observed Actor lacks exact active peer tool binding",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Explicitly authenticated local owner binding; caller must still own the
 /// existing Agent and a current Session writer lease. Other hosts/clients
 /// cannot deserialize or invent this controller from a display label.
@@ -138,6 +301,7 @@ pub struct AgentSessionController {
     writer_epoch: Option<NonZeroU64>,
     writer_fence: Option<Arc<dyn WriterEpochFence>>,
     wake: watch::Sender<u64>,
+    runtime_incarnation: u64,
 }
 impl AgentSessionController {
     pub fn new(
@@ -150,6 +314,7 @@ impl AgentSessionController {
             .lock()
             .map_err(|_| Error::Storage("Actor runtime lock poisoned"))?;
         guard.actor(&principal, actor, writer_epoch)?;
+        let runtime_incarnation = guard.incarnation();
         drop(guard);
         let (wake, _) = watch::channel(0);
         Ok(Self {
@@ -159,6 +324,7 @@ impl AgentSessionController {
             writer_epoch,
             writer_fence: None,
             wake,
+            runtime_incarnation,
         })
     }
     /// Attach an authenticated durable writer epoch fence to an otherwise
@@ -780,6 +946,10 @@ impl crate::hooks::HookContinuationPort for AgentSessionController {
     }
 }
 impl AgentStepGate for AgentSessionController {
+    fn peer_tool_observation_source(&self) -> Result<PeerToolObservationSource<'_>> {
+        Ok(PeerToolObservationSource(self))
+    }
+
     fn validate_harness_budget(&self, limits: aw_agent_kernel::envelope::Budget) -> Result<()> {
         if !limits.valid() {
             return Err(Error::Denied("invalid frozen harness limits"));

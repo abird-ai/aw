@@ -19,6 +19,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
     num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
@@ -224,6 +225,7 @@ pub(crate) struct AuthorityUpdateRequest<'a> {
 /// Per owner/site logical Runtime. The owning Agent and durable store remain
 /// separate: an accepted message means queued, never executed or paid.
 pub struct HostRuntime {
+    incarnation: u64,
     owner: PrincipalId,
     site: String,
     actors: ActorDirectory,
@@ -251,7 +253,14 @@ impl HostRuntime {
         if inbox_limit == 0 || inbox_limit > aw_agent_kernel::message::MAX_INBOX {
             return Err(Error::Limit("invalid Actor inbox capacity"));
         }
+        // Independent of caller-selected RuntimeKey. Never reuse an identity
+        // in this process, even if the value inside a shared mutex is replaced.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let incarnation = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Limit("Actor runtime incarnations exhausted"))?;
         Ok(Self {
+            incarnation,
             owner,
             site,
             actors,
@@ -263,6 +272,9 @@ impl HostRuntime {
             pending_hooks: BTreeMap::new(),
             next_continuation: 0,
         })
+    }
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.incarnation
     }
     pub fn site(&self) -> &str {
         &self.site
@@ -1950,6 +1962,265 @@ mod tests {
             content_type: aw_agent_kernel::message::ContentType::Text,
         }
     }
+    mod peer_tool_observation {
+        use super::*;
+        use crate::{
+            control::{AgentGatePoint, AgentSessionController, AgentStepGate, WriterEpochFence},
+            tool::ToolBindingSnapshot,
+            AgentExecutionBinding, InvocationScope, JournalFuture, ToolContext, ToolEffect,
+            ToolSource,
+        };
+        use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+        fn binding() -> ToolBindingSnapshot {
+            ToolBindingSnapshot {
+                name: "peer".into(),
+                registry_revision: 2,
+                authority_revision: 7,
+                source: ToolSource::trusted_host(),
+                effect: ToolEffect::Read,
+                claim_route: None,
+                execution_site: "local".into(),
+            }
+        }
+
+        fn bound_runtime(epoch: Option<NonZeroU64>) -> (HostRuntime, ActorKey) {
+            let mut r = runtime();
+            let mut spec = env();
+            let b = binding();
+            spec.grants.push(ExactGrant {
+                name: b.name,
+                kind: b.source.kind,
+                source: b.source.id,
+                source_epoch: b.source.epoch,
+                effect: Effect::Read,
+            });
+            let session = SessionBinding::from_trusted_host("session", epoch).unwrap();
+            let actor = r.bind_agent(&user(), session, None, spec, "agent").unwrap();
+            r.record_state(&user(), actor, epoch, ActorState::Running)
+                .unwrap();
+            (r, actor)
+        }
+
+        fn context(controller: &AgentSessionController) -> ToolContext {
+            ToolContext {
+                actor: user(),
+                turn_id: 1,
+                call_id: "call".into(),
+                source: ToolSource::trusted_host(),
+                effect: ToolEffect::Control,
+                execution_site: "local".into(),
+                cancellation: CancellationToken::new(),
+                result_budget_bytes: 2048,
+                identity: crate::InvocationIdentity {
+                    actor: user(),
+                    account_id: "account".into(),
+                    account_owner: crate::AccountOwner::User(user()),
+                    payer: crate::BillingOwner::User(user()),
+                    credential_custody: crate::CredentialCustody::UserDevice("local".into()),
+                    credential_version: None,
+                    inference_executor: "local".into(),
+                    model: "m".into(),
+                    grant_revision: 1,
+                },
+                scope: Some(InvocationScope {
+                    session_id: "session".into(),
+                    branch_id: "main".into(),
+                }),
+                execution_owner: Some(
+                    AgentExecutionBinding::from_trusted_host("/d:fixture/a:1", "session", "main")
+                        .unwrap(),
+                ),
+                execution_scope: None,
+                live_step_gate: Some(controller.shared_gate().unwrap()),
+            }
+        }
+
+        struct Fence(AtomicBool);
+        impl WriterEpochFence for Fence {
+            fn verify(&self) -> Result<()> {
+                if self.0.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict("stale writer"))
+                }
+            }
+        }
+
+        #[test]
+        fn durable_capture_checks_original_writer_and_exact_invocation() {
+            let epoch = Some(nz(9));
+            let (r, actor) = bound_runtime(epoch);
+            let controller =
+                AgentSessionController::new(Arc::new(Mutex::new(r)), user(), actor, epoch).unwrap();
+            let b = binding();
+            assert!(context(&controller)
+                .capture_peer_tool_observation(&b)
+                .is_err());
+            let fence = Arc::new(Fence(AtomicBool::new(true)));
+            let controller = controller.with_writer_fence(fence.clone()).unwrap();
+            let ctx = context(&controller);
+            let obs = ctx.capture_peer_tool_observation(&b).unwrap().unwrap();
+            assert_eq!(obs.writer_epoch(), Some(9));
+            let denied = |change: fn(&mut ToolContext, &mut ToolBindingSnapshot)| {
+                let (mut ctx, mut b) = (ctx.clone(), b.clone());
+                change(&mut ctx, &mut b);
+                assert!(ctx.capture_peer_tool_observation(&b).is_err());
+            };
+            denied(|_, b| b.name = "other".into());
+            denied(|_, b| b.source.kind = crate::SourceKind::Extension);
+            denied(|_, b| b.source.id = "other".into());
+            denied(|_, b| b.source.epoch += 1);
+            denied(|_, b| b.effect = ToolEffect::Control);
+            denied(|_, b| b.execution_site = "remote".into());
+            denied(|ctx, b| {
+                ctx.execution_site = "remote".into();
+                b.execution_site = ctx.execution_site.clone();
+            });
+            denied(|ctx, _| ctx.identity.actor = other());
+            denied(|ctx, _| {
+                ctx.actor = other();
+                ctx.identity.actor = other();
+            });
+            denied(|ctx, _| ctx.scope = None);
+            denied(|ctx, _| ctx.execution_owner = None);
+            denied(|ctx, _| ctx.scope.as_mut().unwrap().branch_id = "else".into());
+            denied(|ctx, _| {
+                ctx.scope.as_mut().unwrap().session_id = "other".into();
+                ctx.execution_owner = Some(
+                    AgentExecutionBinding::from_trusted_host("/d:fixture/a:1", "other", "main")
+                        .unwrap(),
+                );
+            });
+            fence.0.store(false, Ordering::SeqCst);
+            assert!(matches!(
+                ctx.capture_peer_tool_observation(&b),
+                Err(Error::Conflict(_))
+            ));
+            // Only the Store page proof can check the durable epoch here.
+            obs.check_current().unwrap();
+        }
+
+        #[test]
+        fn withdrawal_and_regrant_do_not_reopen_admitted_revision() {
+            let (r, actor) = bound_runtime(None);
+            let shared = Arc::new(Mutex::new(r));
+            let controller =
+                AgentSessionController::new(shared.clone(), user(), actor, None).unwrap();
+            let ctx = context(&controller);
+            let capture = || ctx.capture_peer_tool_observation(&binding());
+            let obs = capture().unwrap().unwrap();
+            assert_eq!(obs.writer_epoch(), None);
+            let mut r = shared.lock().unwrap();
+            assert!(matches!(obs.check_current(), Err(Error::Conflict(_))));
+            let original = r.envelope(&user(), actor, None).unwrap().spec().clone();
+            let mut denied = original.clone();
+            // Even without a revision change, final disclosure needs the permission itself.
+            denied.grants.clear();
+            r.agents.get_mut(&actor).unwrap().envelope = Envelope::new(denied).unwrap();
+            drop(r);
+            assert!(obs.check_current().is_err());
+            assert!(capture().is_err());
+            let mut r = shared.lock().unwrap();
+            let renewed = Envelope::new(EnvelopeSpec {
+                revision: 2,
+                ..original
+            })
+            .unwrap();
+            r.agents.get_mut(&actor).unwrap().envelope = renewed;
+            r.actors.set_envelope_revision(actor, nz(2)).unwrap();
+            drop(r);
+            assert!(obs.check_current().is_err());
+            let fresh = capture().unwrap().unwrap();
+            fresh.check_current().unwrap();
+            assert_ne!(obs.fingerprint(), fresh.fingerprint());
+        }
+
+        #[test]
+        fn shared_runtime_replacement_and_inactive_actor_fail_closed() {
+            let (r, actor) = bound_runtime(None);
+            let shared = Arc::new(Mutex::new(r));
+            let controller =
+                || AgentSessionController::new(shared.clone(), user(), actor, None).unwrap();
+            let ctx = context(&controller());
+            let b = binding();
+            let obs = ctx.capture_peer_tool_observation(&b).unwrap().unwrap();
+            let again = context(&controller())
+                .capture_peer_tool_observation(&b)
+                .unwrap()
+                .unwrap();
+            assert_eq!(obs.fingerprint(), again.fingerprint());
+            let (replacement, recycled) = bound_runtime(None);
+            assert_eq!(actor, recycled);
+            *shared.lock().unwrap() = replacement;
+            assert!(obs.check_current().is_err());
+            assert!(ctx.capture_peer_tool_observation(&b).is_err());
+            let ctx = context(&controller());
+            let fresh = ctx.capture_peer_tool_observation(&b).unwrap().unwrap();
+            assert_ne!(fresh.fingerprint(), obs.fingerprint());
+            for (state, active) in [
+                (ActorState::Waiting, true),
+                (ActorState::Stalled, false),
+                (ActorState::Settled, false),
+            ] {
+                shared
+                    .lock()
+                    .unwrap()
+                    .record_state(&user(), actor, None, state)
+                    .unwrap();
+                assert_eq!(ctx.capture_peer_tool_observation(&b).is_ok(), active);
+                assert_eq!(fresh.check_current().is_ok(), active);
+            }
+            let next = {
+                let mut r = shared.lock().unwrap();
+                let spec = r.envelope(&user(), actor, None).unwrap().spec().clone();
+                let session = r.session_binding(&user(), actor, None).unwrap();
+                r.release(&user(), actor, None).unwrap();
+                let next = r.bind_agent(&user(), session, None, spec, "agent").unwrap();
+                r.record_state(&user(), next, None, ActorState::Running)
+                    .unwrap();
+                next
+            };
+            assert_eq!(next.id, actor.id);
+            assert_ne!(next.generation, actor.generation);
+            assert!(fresh.check_current().is_err());
+            let ctx = context(&AgentSessionController::new(shared, user(), next, None).unwrap());
+            let rebound = ctx.capture_peer_tool_observation(&b).unwrap().unwrap();
+            assert_ne!(fresh.fingerprint(), rebound.fingerprint());
+        }
+
+        #[test]
+        fn unsupported_gate_is_not_ungated_dispatch() {
+            struct Custom;
+            impl AgentStepGate for Custom {
+                fn checkpoint<'a>(
+                    &'a self,
+                    _: u64,
+                    _: u32,
+                    _: AgentGatePoint,
+                ) -> JournalFuture<'a, ()> {
+                    Box::pin(async { Ok(()) })
+                }
+                fn allow_tool(&self, _: &str, _: &ToolSource, _: &ToolEffect) -> Result<()> {
+                    Ok(())
+                }
+            }
+            let (r, actor) = bound_runtime(None);
+            let mut ctx = context(
+                &AgentSessionController::new(Arc::new(Mutex::new(r)), user(), actor, None).unwrap(),
+            );
+            ctx.live_step_gate = Some(Arc::new(Custom));
+            let b = binding();
+            ctx.authorize_peer_tool(&b).unwrap();
+            assert!(matches!(
+                ctx.capture_peer_tool_observation(&b),
+                Err(Error::Denied(_))
+            ));
+            ctx.live_step_gate = None;
+            assert!(ctx.capture_peer_tool_observation(&b).unwrap().is_none());
+        }
+    }
+
     fn runtime_with_claimed_input() -> (HostRuntime, ActorKey) {
         let mut runtime = runtime();
         let actor = runtime

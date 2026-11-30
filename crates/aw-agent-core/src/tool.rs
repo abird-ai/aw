@@ -502,6 +502,22 @@ impl ToolContext {
         Ok(())
     }
 
+    /// Capture the original Actor evidence before entering a Store page proof.
+    /// None means direct (ungated) dispatch only; never substitutes for the
+    /// caller's exact ToolBindingAuthority and Store checks.
+    pub fn capture_peer_tool_observation(
+        &self,
+        binding: &ToolBindingSnapshot,
+    ) -> Result<Option<crate::control::PeerToolObservation>> {
+        if binding.execution_site != self.execution_site {
+            return Err(Error::Denied("peer tool binding execution site changed"));
+        }
+        self.live_step_gate
+            .as_ref()
+            .map(|gate| gate.peer_tool_observation_source()?.capture(self, binding))
+            .transpose()
+    }
+
     /// Short synchronous commit against the same Actor Envelope used to
     /// dispatch this call. The host must also serialize exact ToolPolicy
     /// revocation with ToolBindingAuthority::with_revalidated_binding.
