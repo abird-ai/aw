@@ -5,17 +5,10 @@
 - Co-author: ChatGPT GPT-6 Astra Pro
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
-- Verified signed HEAD: **`05ac5f3ef4749d6ac5bd21e5bc79b1110077b92b`**
-- Subject: `feat(jobs): expose typed finite input through the original owner`
-- Immediate preserved work: **qualified, uncommitted typed unified Jobs List**
-- Next boundary: **revalidate List, then qualify typed finite Subscribe through its original owner**
-- Latest turn: **user-authorized Send commit and typed List implementation; no fetch or push**
+- Signed implementation tip: **`b375ea9ad4c166f9192d2a0a4426888509f7adfa`**, built on signed List `9904772`.
+- Committed: finite Subscribe, cut-bound pagination, direct children, and Agent, Turn and finite Job trees.
 
-**Latest executable checkpoint: [§19](#19-signed-send-and-typed-list-continuation).**
-It records the signed Send checkpoint, seventeen passing focused tests and typed
-List through original finite/Agent exposure owners. Sections 0–18 and Appendices
-A–D retain dated snapshots and history. Use §19 and the latest live-plan TODO for
-current source identities, exact scope and continuation.
+**Latest executable checkpoint:** [Agent-root tree listing](../plans/live-programmable-harness-2026-11-28/TODO.md#agent-root-tree-listing). It records the signed units, qualified behavior and remaining authority checks; §§0–19 and Appendices A–D remain dated records.
 
 This is the current comprehensive orientation, design synthesis and continuation
 record. It carries the initial AW architecture, retained numbered-phase and

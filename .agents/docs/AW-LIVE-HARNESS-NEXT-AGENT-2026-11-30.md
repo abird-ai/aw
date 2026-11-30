@@ -3,7 +3,9 @@
 Use **dotlink---l5 as the ONLY source-authoring connector**.
 
 Continue AW in `/home/pvl/spaces/abird/src/aw`, existing `main`.
-Typed finite Send is signed. Typed unified Jobs List is qualified and uncommitted.
+**Current:** start at the [Agent-root tree checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md#agent-root-tree-listing), signed implementation through `b375ea9`. No carry-forward of uncommitted checkpoint files is needed. Agent, Turn and finite Job trees share native/wire traversal through their original owners. Address the recorded direct-child authority gaps separately; do not infer a Turn timeline from an Agent work tree. No commit/push without a current request.
+
+The remainder is the **prior Send → List handoff**, retained for provenance, not current instructions.
 
 ## 1. Acquire complete context
 

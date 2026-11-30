@@ -6,7 +6,9 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
 
-## Current signed Send and typed List checkpoint — 2026-11-30
+**Current:** signed Jobs implementation through `b375ea9`; the [Agent-root tree checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md#agent-root-tree-listing) covers one publication cut across delegated Agents, Jobs and Graph Nodes. Resuming prunes a hidden ancestor’s entire branch. Finite Subscribe, pagination, children and trees are committed. Direct-child authority follow-ups and `scope=turns` timelines remain open.
+
+## Prior signed Send and typed List checkpoint — 2026-11-30
 
 The user-authorized seventeen-path Send checkpoint is signed as
 `05ac5f3ef4749d6ac5bd21e5bc79b1110077b92b`
