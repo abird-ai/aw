@@ -6,8 +6,8 @@
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
 - Recovery implementation HEAD (historical): **`484c75ccfd0423397211f28f6edbddc17f3053f8`**
-- Current signed checkpoint HEAD: **`9477781d702d843212f96758ccfbcc6ca8508109`**
-- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection → admitted Context retention → native original-loop scheduling Strategy → checked native Toolset selection → same-account native Route selection → per-invocation typed Tool declaration evidence → scoped native Prompt Tool inspection → typed instruction Tool inspection → native Prompt visibility restriction → scoped native Tool callback inspection → scoped native Context Tool inspection.
+- Current signed checkpoint HEAD: **`3486a5affa91b9c6a8b657d1aee9619b68c76faf`**
+- Scope: original AW architecture and retained history → DL-150/DL-200 R6 → live programmable harness foundations → original Hook/close custody → checked native State declarations → admitted selected auxiliary Prompt projection → typed native instruction authoring → exact pending-context admission → durable original prompt-context order → executable native Context ordering → explicit Context selection/discard → exact per-occurrence Context prefixes → checked native Context registration and live selection → admitted Context retention → native original-loop scheduling Strategy → checked native Toolset selection → same-account native Route selection → per-invocation typed Tool declaration evidence → scoped native Prompt Tool inspection → typed instruction Tool inspection → native Prompt visibility restriction → scoped native Tool callback inspection → scoped native Context Tool inspection → original finite Job payload-read lifetime.
 
 This is the current synthesis and continuation record. It preserves the design, implementation sequence, validation limits, pending work and exact historical entry points. The existing specifications and cumulative historical handoffs remain intact; their complete detail stays in its original owner document rather than being copied into another multi-megabyte appendix.
 
@@ -220,44 +220,40 @@ This is the current synthesis and continuation record. It preserves the design, 
 > Its 19-test qualification, originating declarations/current authority,
 > pre-effect policy and post-settlement projection boundaries remain recorded.
 >
-> The **uncommitted scoped ContextProgram consumer** adds default-absent
-> tool_scope and read-only ContextInput::tools. Original builder/fresh execution,
-> selected staging, retained replacement and callback entry validate exact scope.
-> with_context_program returns Result before original host binding CAS. Invalid
-> current getters also refuse replacement until restored; project is never
-> evaluated during preparation. Scope probes retain panic handling.
+> Scoped ContextProgram Tool inspection is signed as
+> `3486a5affa91b9c6a8b657d1aee9619b68c76faf`, exact parent `9477781`;
+> all 12 validated owned paths and SSH signature verified at **04:42:29 +08:00**.
+> Its 12-test qualification, prospective metadata-driven recipe, exact native
+> preparation and original ContextFlow admission/evidence remain recorded.
 >
-> Context inspection is prospective before Prompt masks, borrowing original
-> registry/actor/policy/gate and Toolset. Recipes still operate only on captured
-> authorized blocks under original ContextFlow admission, selected/discarded/prefix
-> evidence and current source authority. Later segments reuse admitted Context.
-> Generic dispatch clears the port; no mutation/invocation or new owner is added.
+> The **uncommitted internal finite Job read slice** retains original runtime
+> generation/host/Job, borrowed ToolContext and exact jobs_read binding through
+> canonical finite reads and Process status tails. Existing scope/owner/cancellation,
+> live Actor and producer proofs surround projection; exact peer grant is checked
+> again after callbacks. Scope round-trip and revoke/regrant cannot renew a held
+> read. Complete output validation precedes original delivery credit; tails never
+> earn credit, close still permits inspection and ACK/Finish owners stay original.
+> The final authority check and credit remain separate operations.
 >
-> A real native recipe uses the same 15-byte policy with distinct disclosure scopes:
-> R2 probe metadata yields compact actual context/[15] evidence; restored R1 empty
-> scope yields full actual context/NULL prefix evidence. An independently stale
-> Context capture refuses restart while all other captures are fresh.
+> Three regressions demonstrably failed on old source and now pass without payload
+> or ACK proof. **12 distinct focused tests**, strict adapter Clippy, default/minimal
+> CLI and kernel alloc pass. Dependency counts/exclusions remain 94/249/1; minimal
+> retains two known warnings. An initial shell fixture lacked AW_BASH on this Nix
+> host; supplying its existing input resolved that prerequisite without edits.
+> Final source recompiled; owned job output was consumed/ACKed.
 >
-> **12 distinct tests pass:** Context 6, native staging 2, Store 2, activation 1,
-> original driver 1.
-> Strict core/host, CLI/kernel/dependency cuts and five-file formatting pass;
-> minimal retains two known warnings. A reused fixture request ID was corrected
-> under unchanged ContextFlow idempotency; final source recompiled and passed.
-> All owned output was consumed/ACKed; source review found no remaining blocker.
+> Ten tracked owned paths remain unstaged: adapter src/{job_runtime,jobs_tools,
+> job_tools}.rs and seven docs; owned index empty. Main is 22 ahead / 0 behind
+> recorded origin/main; no fetch/push. No new dependency/manifest/lock/schema/wire/
+> Process ABI change. Full historical §12/Appendix A bytes remain unchanged.
 >
-> Twelve tracked owned paths remain unstaged: five Rust and seven docs; owned
-> index empty. Main is 21 ahead / 0 behind recorded origin/main; no fetch/push.
-> No new files/dependencies/manifests/lock/schema/wire changes. Original version
-> and conditional export gates remain; full details are in current handoff.
->
-> Next is a bounded invocation design decision against the existing Job peer
-> operation owner, starting read-only payload access and preserving current
-> ToolBindingAuthority/Actor checks, original lifetime and commit/replay custody.
-> No safe generic ctx.tools.call admission seam has been established. Do not
-> manufacture one by direct execution, borrowed-port copying or a second ledger.
-> General replacement, wider roles, ABI3, independent auxiliary selection,
-> admitted overlap, retirement and HP-1–3 remain open.
-> Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
+> Next: extract the existing finite read projection into one typed original-owner
+> operation shared by JobsTool and an actually admitted native Tool consumer.
+> Keep original budgets, renderer and delivery credit. No public signature, Hook
+> port, generic ctx.tools.call, callback-expiry contract or new causal budget is
+> established by this internal slice. Preserve original admission/receipt/uncertainty.
+> Wider roles, ABI3, independent auxiliary selection, admitted overlap, retirement
+> and HP-1–3 remain open. Read [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
 > latest [live-plan TODO checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md).
 > The recovery narrative and historical map below remain dated evidence;
 > Appendix B includes later exact commit identities.
@@ -1337,3 +1333,4 @@ Author timestamps below are converted to Asia/Singapore. Git commit dates may di
 | `08970703e95431b8c262431ffa5d11589de02976` | 2026-11-30 03:11:26 +08:00 | feat(harness): expose scoped tools to instruction programs |
 | `cf510a25f01dc11dc2587a932a051582eb5b7e4e` | 2026-11-30 03:39:00 +08:00 | feat(harness): restrict native prompt tool visibility |
 | `9477781d702d843212f96758ccfbcc6ca8508109` | 2026-11-30 04:12:27 +08:00 | feat(harness): inspect tools in native tool callbacks |
+| `3486a5affa91b9c6a8b657d1aee9619b68c76faf` | 2026-11-30 04:42:29 +08:00 | feat(harness): expose scoped tools to context programs |

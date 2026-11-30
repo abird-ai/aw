@@ -1624,7 +1624,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   recorded in TODO. Tool invocation, general replacement, wider roles, independent
   auxiliary selection, admitted overlap, retirement and HP-1–3 remain open.
 
-### Implemented scoped ContextProgram Tool inspection (uncommitted)
+### Implemented scoped ContextProgram Tool inspection (`3486a5a`)
 
 - ContextProgram optionally declares its original ToolSelection; existing
   ContextInput supplies only a borrowed read-only view. Default absence remains.
@@ -1641,6 +1641,22 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - Twelve distinct tests, strict feature/dependency checks and five-file formatting
   pass as recorded in TODO. Native call, broader roles, independent auxiliary
   selection, admitted overlap, retirement and HP-1–3 remain open.
+
+### Implemented finite Job payload-read lifetime (uncommitted)
+
+- Internal JobPayloadRead borrows original runtime/ToolContext and retains exact
+  existing host/generation, Job ID and jobs_read binding; no new owner or ledger.
+- Checks original scope/owner/cancellation, peer grant, live Actor and producer
+  proofs before disclosure. Rechecks exact peer binding after callbacks and
+  scope/cancellation again; same-name regrant or A→B→A cannot reopen a held read.
+- Canonical finite jobs_read retains the capture across awaits and complete
+  output validation before original delivery credit. Process status tails share
+  the fence and never create credit; budgets and ACK/Finish owners remain.
+- Closing still permits retained-result inspection. Cancelled ready reads refuse
+  without cancelling the retained Job or original parent token.
+- This is an internal foundation, not generic Tool invocation or a Hook port.
+  Final authority checks and credit remain separate. Public callback lifetime,
+  root causal limits, typed finite-read extraction and ABI3 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

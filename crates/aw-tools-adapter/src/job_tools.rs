@@ -3015,6 +3015,207 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    struct ChangeOnRead(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl aw_agent_core::control::AgentStepGate for ChangeOnRead {
+        fn checkpoint<'a>(
+            &'a self,
+            _: u64,
+            _: u32,
+            _: aw_agent_core::control::AgentGatePoint,
+        ) -> aw_agent_core::JournalFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn allow_tool(
+            &self,
+            name: &str,
+            _: &ToolSource,
+            _: &ToolEffect,
+        ) -> aw_agent_core::Result<()> {
+            if name == "jobs_read" {
+                if let Some(change) = self.0.lock().unwrap().take() {
+                    change();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn assert_result_has_no_delivery_credit(host: &crate::job_host::JobHost, id: &str) {
+        use aw_tools::filesystem::job_manager::{Error as JobError, OutputStream};
+        let owner = host.manager().job_output_owner(id).unwrap();
+        let state = host
+            .manager()
+            .output_owner_state(id, 1, OutputStream::Result, owner)
+            .unwrap();
+        assert_eq!(state.through, 0);
+        assert!(!state.acknowledged);
+        assert_eq!(
+            host.manager()
+                .acknowledge_delivered_output(id, 1, OutputStream::Result, owner, 1),
+            Err(JobError::InvalidOutput),
+            "refused read must not certify retained bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn finite_payload_read_rejects_scope_round_trip_before_delivery() {
+        use aw_agent_core::{InvocationScope, InvocationScopeLifecycle};
+        let (root, _agent, runtime, mut ctx) = fixture();
+        let first = InvocationScope {
+            session_id: "payload-a".into(),
+            branch_id: "main".into(),
+        };
+        let second = InvocationScope {
+            session_id: "payload-b".into(),
+            branch_id: "main".into(),
+        };
+        runtime.replace_scope(None, Some(&first)).unwrap();
+        ctx.scope = Some(first.clone());
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:0",
+                &first.session_id,
+                &first.branch_id,
+            )
+            .unwrap(),
+        );
+        fs::write(root.join("a.txt"), "secret".repeat(400)).unwrap();
+        ctx.result_budget_bytes = 512;
+        let started = Batch::new(runtime.clone())
+            .execute(
+                ctx.clone(),
+                &json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+            )
+            .await
+            .unwrap();
+        let id = handoff_job_id(&started.content).to_owned();
+        let host = runtime.host_for(&ctx).unwrap();
+        let reference = host.execution_ref(&id, Some(1)).unwrap().canonical();
+        let replace = runtime.clone();
+        ctx.live_step_gate = Some(Arc::new(ChangeOnRead(std::sync::Mutex::new(Some(
+            Box::new(move || {
+                replace.replace_scope(Some(&first), Some(&second)).unwrap();
+                replace.replace_scope(Some(&second), Some(&first)).unwrap();
+            }),
+        )))));
+        let read =
+            crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Read);
+        let output = read
+            .execute(
+                ctx.clone(),
+                &json!({"ref":reference,"view":"result","offset":0,"limit":64}),
+            )
+            .await;
+        assert!(matches!(output, Err(Error::Denied(_))), "{output:?}");
+        assert_result_has_no_delivery_credit(&host, &id);
+        assert!(
+            !Arc::ptr_eq(&host, &runtime.host_for(&ctx).unwrap()),
+            "equal Session/branch text cannot revive the previous Job namespace"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finite_payload_cancelled_observers_leave_ready_output_readable_after_close() {
+        let (root, _agent, runtime, mut ctx) = fixture();
+        fs::write(root.join("a.txt"), "secret".repeat(400)).unwrap();
+        ctx.result_budget_bytes = 512;
+        let started = Batch::new(runtime.clone())
+            .execute(
+                ctx.clone(),
+                &json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+            )
+            .await
+            .unwrap();
+        let id = handoff_job_id(&started.content).to_owned();
+        let host = runtime.host_for(&ctx).unwrap();
+        let reference = host.execution_ref(&id, Some(1)).unwrap().canonical();
+        let read =
+            crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Read);
+        let arguments = json!({"ref":reference,"view":"result","offset":0,"limit":64});
+        let mut observer = ctx.clone();
+        observer.cancellation = CancellationToken::new();
+        observer.cancellation.cancel();
+        assert!(matches!(
+            read.execute(observer, &arguments).await,
+            Err(Error::Cancelled)
+        ));
+        assert_result_has_no_delivery_credit(&host, &id);
+
+        let mut observer = ctx.clone();
+        observer.cancellation = CancellationToken::new();
+        let cancellation = observer.cancellation.clone();
+        observer.live_step_gate = Some(Arc::new(ChangeOnRead(std::sync::Mutex::new(Some(
+            Box::new(move || cancellation.cancel()),
+        )))));
+        assert!(matches!(
+            read.execute(observer, &arguments).await,
+            Err(Error::Cancelled)
+        ));
+        assert_result_has_no_delivery_credit(&host, &id);
+
+        let mut observer = ctx.clone();
+        let scope = aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
+            "/d:0/i:0/p:0/a:0/t:1/j:observer/n:1",
+            CancellationToken::new(),
+        )
+        .unwrap();
+        scope.cancellation().cancel();
+        observer.execution_scope = Some(scope);
+        assert!(matches!(
+            read.execute(observer, &arguments).await,
+            Err(Error::Cancelled)
+        ));
+        assert!(!ctx.cancellation.is_cancelled());
+        assert_result_has_no_delivery_credit(&host, &id);
+
+        runtime.close_owner(ctx.scope.as_ref()).await.unwrap();
+        let output = read.execute(ctx, &arguments).await.unwrap();
+        assert!(output.content.starts_with("secret"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finite_payload_read_keeps_exact_peer_grant_across_regrant() {
+        let (root, mut agent, runtime, mut ctx) = fixture();
+        fs::write(root.join("a.txt"), "secret".repeat(400)).unwrap();
+        ctx.result_budget_bytes = 512;
+        let started = Batch::new(runtime.clone())
+            .execute(
+                ctx.clone(),
+                &json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+            )
+            .await
+            .unwrap();
+        let id = handoff_job_id(&started.content).to_owned();
+        let host = runtime.host_for(&ctx).unwrap();
+        let reference = host.execution_ref(&id, Some(1)).unwrap().canonical();
+        let actor = ctx.actor.clone();
+        ctx.live_step_gate = Some(Arc::new(ChangeOnRead(std::sync::Mutex::new(Some(
+            Box::new(move || {
+                agent
+                    .revoke_registered_source_tool(&actor, "jobs_read", &ToolSource::trusted_host())
+                    .unwrap();
+                agent
+                    .permit_registered_host_tool(actor, "jobs_read")
+                    .unwrap();
+            }),
+        )))));
+        let read =
+            crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Read);
+        let arguments = json!({"ref":reference,"view":"result","offset":0,"limit":64});
+        let output = read.execute(ctx.clone(), &arguments).await;
+        assert!(matches!(output, Err(Error::Denied(_))), "{output:?}");
+        assert_result_has_no_delivery_credit(&host, &id);
+
+        // Fresh peer admission may use the new grant; the producer grant never changed.
+        let output = read.execute(ctx, &arguments).await.unwrap();
+        assert!(output.content.starts_with("secret"));
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn jobs_get_tail_requires_independent_live_read_envelope() {

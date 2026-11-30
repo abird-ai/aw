@@ -724,7 +724,7 @@ impl JobsTool {
     fn append_process_tail(
         &self,
         ctx: &ToolContext,
-        host: &crate::job_host::JobHost,
+        host: &Arc<crate::job_host::JobHost>,
         request: TailRequest<'_>,
         content: &mut String,
     ) -> Result<()> {
@@ -748,13 +748,17 @@ impl JobsTool {
             }
             return Ok(());
         };
-        if !self.runtime.payload_read_authorized(ctx) || !host.payload_authorized(&ctx.actor, id) {
-            if requested.is_some() {
-                return Err(Error::Denied("Job output tail is not currently authorized"));
+        let read = match self.runtime.payload_read(ctx, host, id) {
+            Ok(read) => read,
+            Err(Error::Denied(_)) => {
+                if requested.is_some() {
+                    return Err(Error::Denied("Job output tail is not currently authorized"));
+                }
+                content.push_str("\ntail=denied");
+                return Ok(());
             }
-            content.push_str("\ntail=denied");
-            return Ok(());
-        }
+            Err(error) => return Err(error),
+        };
         // Lossy UTF-8 can expand up to threefold. Reserve status/markers first;
         // a small budget gives a truthful marker rather than an invalid reply.
         let capacity = budget.saturating_sub(content.len().saturating_add(128)) / 3;
@@ -800,12 +804,16 @@ impl JobsTool {
         if take < tail {
             projected.push_str("\ntail=capped");
         }
-        if !self.runtime.payload_read_authorized(ctx) || !host.payload_authorized(&ctx.actor, id) {
-            if requested.is_some() {
-                return Err(Error::Denied("Job output tail revoked before delivery"));
+        match read.check() {
+            Ok(()) => {}
+            Err(Error::Denied(_)) => {
+                if requested.is_some() {
+                    return Err(Error::Denied("Job output tail revoked before delivery"));
+                }
+                content.push_str("\ntail=denied");
+                return Ok(());
             }
-            content.push_str("\ntail=denied");
-            return Ok(());
+            Err(error) => return Err(error),
         }
         if content.len().saturating_add(projected.len()) > budget {
             return Err(Error::Limit("Job status and tail exceed result budget"));
@@ -1155,7 +1163,7 @@ impl Tool for JobsTool {
             // Mark delivery only after the *entire* tool response validates.
             // A tail/status peek never mints ACKable byte proof.
             let mut delivered = None;
-            let mut finite_read_id = None;
+            let mut finite_read = None;
             let output = match self.kind {
                 JobsKind::List => {
                     let limit = arguments
@@ -1458,12 +1466,7 @@ impl Tool for JobsTool {
                         ));
                     }
                     let (id, node) = host.resolve_job_ref(&reference)?;
-                    finite_read_id = Some(id.clone());
-                    if !self.runtime.payload_read_authorized(&ctx)
-                        || !host.payload_authorized(&ctx.actor, &id)
-                    {
-                        return Err(Error::Denied("Job payload authority is not live"));
-                    }
+                    let read = self.runtime.payload_read(&ctx, &host, &id)?;
                     let kind = host
                         .manager()
                         .finite_kind(&id)
@@ -1492,6 +1495,7 @@ impl Tool for JobsTool {
                             )
                             .await?;
                         }
+                        read.check()?;
                         Self::graph_result_page(
                             host.manager(),
                             &id,
@@ -1515,13 +1519,7 @@ impl Tool for JobsTool {
                             )
                             .await?;
                         }
-                        if !self.runtime.payload_read_authorized(&ctx)
-                            || !host.payload_authorized(&ctx.actor, &id)
-                        {
-                            return Err(Error::Denied(
-                                "Job payload authority revoked while waiting",
-                            ));
-                        }
+                        read.check()?;
                         let owner = host
                             .manager()
                             .job_output_owner(&id)
@@ -1537,6 +1535,7 @@ impl Tool for JobsTool {
                         delivered = Some((id, coordinate, stream, owner, page.offset, credited));
                         rendered
                     };
+                    finite_read = Some(read);
                     ToolOutput::text(content)
                 }
                 JobsKind::Ack => {
@@ -2183,23 +2182,10 @@ impl Tool for JobsTool {
             }
             // Synthetic Graph-root projections also need a final live check:
             // no delivery ledger entry exists for their synthesized result.
-            if let Some(id) = finite_read_id.as_deref() {
-                if !self.runtime.payload_read_authorized(&ctx)
-                    || !host.payload_authorized(&ctx.actor, id)
-                {
-                    return Err(Error::Denied(
-                        "Job output authority revoked before delivery",
-                    ));
-                }
+            if let Some(read) = finite_read {
+                read.check()?;
             }
             if let Some((id, coordinate, stream, owner, start, count)) = delivered {
-                if !self.runtime.payload_read_authorized(&ctx)
-                    || !host.payload_authorized(&ctx.actor, &id)
-                {
-                    return Err(Error::Denied(
-                        "Job output authority revoked before delivery",
-                    ));
-                }
                 host.manager()
                     .record_delivered_output(&id, coordinate, stream, owner, start, count)
                     .map_err(|_| {

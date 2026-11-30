@@ -6,7 +6,85 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current scoped ContextProgram Tool inspection checkpoint — 2026-11-30
+## Current finite Job payload-read lifetime checkpoint — 2026-11-30
+
+Signed entry HEAD: `3486a5affa91b9c6a8b657d1aee9619b68c76faf`
+(`feat(harness): expose scoped tools to context programs`), exact parent
+`9477781d702d843212f96758ccfbcc6ca8508109`, author time **04:42:29 +08:00**.
+All 12 owned hashes matched the prior 12-test checkpoint; exact tree, SSH
+signature and expected-parent publication verified. Unrelated staging stayed
+opaque. ContextProgram qualification is signed, not recounted below.
+
+The **uncommitted internal finite-read slice** adds JobPayloadRead borrowed from
+the original JobRuntime and ToolContext. It retains existing generation/JobHost,
+Job ID and exact jobs_read binding. Checks conjoin original scope/owner and
+invocation/causal cancellation, exact peer grant, live Actor and original producer
+proof, then repeat peer and scope/cancellation checks. The capability retains no
+runtime/authority guard between Actor and producer checks; original owner locking
+remains. The last peer check follows producer availability callbacks.
+
+Canonical finite jobs_read keeps that capture across waits and projection,
+validates the whole serialized result, then checks before original delivery credit.
+Process status tails use the same fence; default denied tails keep their marker,
+explicit denied tails refuse and cancellation/protocol errors propagate.
+Tails never earn ACK credit. Original budgets, JobManager, retained producer
+plans, ACK/Finish/replay and close admission remain owners. Closing still permits
+retained-result inspection. Final checks and delivery credit remain separate;
+this does not claim atomic disclosure or generic callback-completion expiry.
+
+Three deterministic regressions failed on old source: scope A→B→A and jobs_read
+revoke/regrant exposed retained bytes; an already-cancelled observer also read.
+All now refuse without delivered-prefix/ACK proof. The same cancellation test
+covers cancellation at the live gate and causal-scope cancellation while the
+parent stays live; fresh read/new grant and post-close inspection still work.
+
+**12 distinct focused tests pass:** new lifetime regressions 3, existing peer/
+wait/budget/audience regressions 6 and existing rendering tests 3. Strict adapter
+Clippy, default/minimal CLI and kernel alloc pass; normal dependency counts and
+exclusions remain 94/249/1. Minimal retains only configured_agent_options and
+local_provider_account warnings. Rust/Cargo 1.95.0. The initial shell regression
+could not locate Bash; its existing AW_BASH input was set to the installed Nix
+executable. No fixture or production workaround was added. Final source explicitly
+recompiled; all owned stdout/stderr were consumed/ACKed. Source review passed.
+
+**Git checkpoint:** main, **22 ahead / 0 behind** recorded origin/main at
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch/push. Ten tracked owned
+paths remain unstaged: adapter src/{job_runtime,jobs_tools,job_tools}.rs and these
+seven existing docs; owned index empty. No new files, dependencies, manifest/lock,
+Store schema, wire or Process ABI change. Product 0.15.0 and Store71/conditional
+archive5/replica6/JSONL2/portableAW2 remain. Full handoff §12 and Appendix A retain
+historical bytes. No second commit, new worktree, UX/staging or Sandbox change.
+
+**Next bounded step:** extract the existing finite JobsKind::Read operation into
+one typed original-owner helper, shared by JobsTool and an actually admitted
+native Tool consumer. Start after Agent-history routing and finite-field
+validation; retain host.resolve_job_ref, job_profile.resolve_read_page,
+ToolContext.extended_result_budget, stream_for/conditional_snapshot/
+wait_for_output, graph_result_page/render_output_page, complete output validation
+and original record_delivered_output. Reuse OutputPosition, OutputStream,
+OutputPage and SerializedResultBytes; retain JobPayloadRead across the operation.
+
+Keep Agent-history routing and transport parsing with their original owners.
+No public signature or native callback port is selected yet. Establish the real
+admitted ToolContext, lifetime and root resource limits before exposing one.
+The internal borrow does not expire every cloned/detached ToolContext on callback
+completion. Prompt precedes admission, ToolCall is whole-batch preflight and
+ToolResult follows settlement; none supplies a generic nested Tool admission slot.
+
+ACK/Finish remain on original with_control_commit, exact authority/Actor commit,
+control replay/fingerprints and factual uncertainty paths. Do not broaden them
+while extracting reads. No direct Tool::execute shortcut, duplicate ledger,
+Hook Job port or generic ctx.tools.call. Wider role ports, complete invocation
+scopes/causal limits and Process ABI3 remain open.
+
+General visibility replacement, broader roles/Route/Context, pipeline/controller
+Strategy, State values/CAS/migration, independent auxiliary selection, admitted
+old/new overlap, continuation/State retirement and full HP-1–3/V1–V7 remain open.
+Pinned Rust 1.98.1 and broader workspace/platform/performance checks are unqualified.
+
+## Prior scoped ContextProgram Tool inspection checkpoint — 2026-11-30
+
+This prior pre-commit snapshot is now signed in 3486a5a as recorded above.
 
 Signed entry HEAD: `9477781d702d843212f96758ccfbcc6ca8508109`
 (`feat(harness): inspect tools in native tool callbacks`), exact parent

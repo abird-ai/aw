@@ -8,7 +8,7 @@ use crate::{
     job_host::{GraphParallelism, JobHost, JobHostConfig},
     shell, Error, Result,
 };
-use aw_agent_core::tool::ToolBindingAuthority;
+use aw_agent_core::tool::{ToolBindingAuthority, ToolBindingSnapshot};
 use aw_agent_core::{
     CancellationToken, InvocationScope, InvocationScopeLifecycle, ToolContext, ToolOutput,
 };
@@ -138,6 +138,68 @@ impl Default for JobRuntimeOptions {
             allow_wake: false,
             max_graph_nodes: aw_tools::filesystem::batch::MAX_OPS,
         }
+    }
+}
+
+/// One finite payload read, borrowing its original invocation and namespace.
+/// Retains exact peer authority; later grants never reopen an in-flight read.
+pub(crate) struct JobPayloadRead<'a> {
+    runtime: &'a JobRuntime,
+    ctx: &'a ToolContext,
+    generation: u64,
+    host: Arc<JobHost>,
+    id: String,
+    binding: ToolBindingSnapshot,
+}
+
+impl JobPayloadRead<'_> {
+    fn check_scope(&self) -> Result<()> {
+        if self.ctx.cancellation.is_cancelled()
+            || self
+                .ctx
+                .execution_scope
+                .as_ref()
+                .is_some_and(|scope| scope.cancellation().is_cancelled())
+        {
+            return Err(Error::Cancelled);
+        }
+        let state = self
+            .runtime
+            .state
+            .lock()
+            .map_err(|_| Error::Protocol("Job runtime state poisoned"))?;
+        if state.generation != self.generation
+            || !Arc::ptr_eq(&state.host, &self.host)
+            || !state.scope.matches_context(self.ctx.scope.as_ref())
+        {
+            return Err(Error::Denied("Job payload scope is no longer live"));
+        }
+        state.host.bind_execution_owner(self.ctx)?;
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        self.check_scope()?;
+        self.runtime
+            .authority
+            .revalidate(&self.ctx.actor, &self.binding)
+            .map_err(|_| Error::Denied("Job payload authority is not live"))?;
+        match self.ctx.authorize_peer_tool(&self.binding) {
+            Err(Error::Denied(_)) => {
+                return Err(Error::Denied("Job payload authority is not live"));
+            }
+            result => result?,
+        }
+        // Gate and producer availability callbacks can change authority or
+        // the namespace. Recheck afterward; retain no guard between checks.
+        if !self.host.payload_authorized(&self.ctx.actor, &self.id) {
+            return Err(Error::Denied("Job payload authority is not live"));
+        }
+        self.runtime
+            .authority
+            .revalidate(&self.ctx.actor, &self.binding)
+            .map_err(|_| Error::Denied("Job payload authority is not live"))?;
+        self.check_scope()
     }
 }
 
@@ -326,9 +388,38 @@ impl JobRuntime {
         }))
     }
 
-    /// Status access never grants retained-output access. Check the actual
-    /// current jobs_read binding AND the same Actor's live Envelope. A
-    /// jobs_get grant alone is never enough for its optional output tail.
+    /// Status access never grants retained-output access. Bind one read to the
+    /// original namespace and exact jobs_read grant before any payload wait.
+    pub(crate) fn payload_read<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        host: &Arc<JobHost>,
+        id: &str,
+    ) -> Result<JobPayloadRead<'a>> {
+        let (generation, current) = self.current_host(ctx)?;
+        if !Arc::ptr_eq(&current, host) {
+            return Err(Error::Denied("Job payload scope is no longer live"));
+        }
+        let binding = self
+            .authority
+            .permitted_binding(&ctx.actor, "jobs_read")
+            .map_err(|_| Error::Denied("Job payload authority is not live"))?;
+        if binding.effect != aw_agent_core::ToolEffect::Read {
+            return Err(Error::Denied("Job payload authority is not live"));
+        }
+        let read = JobPayloadRead {
+            runtime: self,
+            ctx,
+            generation,
+            host: current,
+            id: id.to_owned(),
+            binding,
+        };
+        read.check()?;
+        Ok(read)
+    }
+
+    #[cfg(test)]
     pub(crate) fn payload_read_authorized(&self, ctx: &ToolContext) -> bool {
         self.live_auxiliary_tool(ctx, "jobs_read", aw_agent_core::ToolEffect::Read)
     }
