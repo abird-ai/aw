@@ -23,6 +23,7 @@ pub mod execution_ref;
 pub mod execution_stop;
 pub mod filesystem;
 pub mod job_event;
+pub mod jobs_list;
 pub mod operation;
 #[cfg(feature = "read")]
 pub mod receipt;

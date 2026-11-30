@@ -879,6 +879,17 @@ pub enum FiniteJobKind {
     Graph,
 }
 
+/// Metadata for one node at a single public Job revision. No plan arguments or
+/// retained output are part of this observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeStatus {
+    pub tool: NodeTool,
+    pub state: NodeState,
+    pub revision: u64,
+    pub journal_unknown: bool,
+    pub terminal: Option<ProcessTerminal>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub id: String,
@@ -1015,6 +1026,11 @@ impl Visibility {
     fn is_exposed(self) -> bool {
         matches!(self, Self::Exposed)
     }
+}
+
+struct AdmissionOrigin<'a> {
+    protected: Option<&'a str>,
+    projection_kind: Option<FiniteJobKind>,
 }
 
 struct ManagedJob {
@@ -1200,6 +1216,31 @@ impl JobManager {
         task_binding: Option<TaskIdentity>,
         protected: Option<&str>,
     ) -> Result<(), Error> {
+        self.insert_with_origin(
+            id,
+            job,
+            plans,
+            visibility,
+            task_binding,
+            AdmissionOrigin {
+                protected,
+                projection_kind: None,
+            },
+        )
+    }
+
+    fn insert_with_origin(
+        &self,
+        id: &str,
+        job: Job,
+        plans: Vec<NodePlan>,
+        visibility: Visibility,
+        task_binding: Option<TaskIdentity>,
+        AdmissionOrigin {
+            protected,
+            projection_kind,
+        }: AdmissionOrigin<'_>,
+    ) -> Result<(), Error> {
         Self::validate_plans(&job, &plans)?;
         let mut state = self.state.lock().map_err(|_| Error::Poisoned)?;
         if let Some(source_id) = protected {
@@ -1210,6 +1251,9 @@ impl JobManager {
             if source.job.lifecycle() != Lifecycle::Terminal || source.transition_inflight.is_some()
             {
                 return Err(Error::RestartNotTerminal);
+            }
+            if projection_kind.is_some() && source.projection_kind != projection_kind {
+                return Err(Error::ReplayMismatch);
             }
         }
         if state.jobs.contains_key(id) {
@@ -1237,7 +1281,7 @@ impl JobManager {
             ManagedJob {
                 job,
                 plans,
-                projection_kind: None,
+                projection_kind,
                 revision: 1,
                 visibility,
                 created_order,
@@ -1300,6 +1344,17 @@ impl JobManager {
         plans: Vec<NodePlan>,
         admission: TaskAdmission<'_>,
     ) -> Result<(), Error> {
+        self.admit_pre_reserved_task_with_kind(graph, plans, admission, None)
+    }
+
+    /// Finalize a reservation with its projection metadata in the same insert.
+    pub fn admit_pre_reserved_task_with_kind(
+        &self,
+        graph: Graph,
+        plans: Vec<NodePlan>,
+        admission: TaskAdmission<'_>,
+        projection_kind: Option<FiniteJobKind>,
+    ) -> Result<(), Error> {
         let job = Job::after_task_intent(
             graph,
             admission.task,
@@ -1333,7 +1388,7 @@ impl JobManager {
             ManagedJob {
                 job,
                 plans,
-                projection_kind: None,
+                projection_kind,
                 revision: 1,
                 visibility: expected,
                 created_order,
@@ -1401,6 +1456,41 @@ impl JobManager {
             Visibility::ReservedExposed,
             None,
             None,
+        )
+    }
+
+    /// Insert with immutable constructor semantics. An exposed admission owns
+    /// its slot but stays invisible until the host's publication fence commits.
+    /// A restart protects its terminal source and must retain its exact kind.
+    pub fn admit_pending_finite_task(
+        &self,
+        graph: Graph,
+        plans: Vec<NodePlan>,
+        admission: TaskAdmission<'_>,
+        kind: FiniteJobKind,
+        restart_source: Option<&str>,
+    ) -> Result<(), Error> {
+        let job = Job::after_task_intent(
+            graph,
+            admission.task,
+            admission.id,
+            admission.admission_sequence,
+            admission.width,
+        )?;
+        self.insert_with_origin(
+            admission.id,
+            job,
+            plans,
+            if admission.exposed {
+                Visibility::ReservedExposed
+            } else {
+                Visibility::Hidden
+            },
+            Some(admission.task.clone()),
+            AdmissionOrigin {
+                protected: restart_source,
+                projection_kind: Some(kind),
+            },
         )
     }
 
@@ -1563,7 +1653,8 @@ impl JobManager {
     }
 
     /// Set immutable user-facing finite Job semantics. This is projection
-    /// metadata on the existing Job, never a second execution owner.
+    /// metadata on the existing Job, never a second execution owner. Raw
+    /// admission/restore can remain untyped; finite hosts bind kind at insert.
     pub fn set_finite_kind(&self, id: &str, kind: FiniteJobKind) -> Result<(), Error> {
         let mut state = self.state.lock().map_err(|_| Error::Poisoned)?;
         let managed = state.jobs.get_mut(id).ok_or(Error::NotFound)?;
@@ -1727,6 +1818,27 @@ impl JobManager {
             .job
             .state(coordinate)
             .ok_or(Error::InvalidPlans)
+    }
+
+    /// Observe one exposed node without reading sibling plans or output spools.
+    pub fn exposed_node_status(&self, id: &str, coordinate: usize) -> Result<NodeStatus, Error> {
+        let state = self.state.lock().map_err(|_| Error::Poisoned)?;
+        let managed = state.jobs.get(id).ok_or(Error::NotFound)?;
+        if !managed.visibility.is_exposed() {
+            return Err(Error::NotExposed);
+        }
+        let node = managed.job.state(coordinate).ok_or(Error::InvalidPlans)?;
+        Ok(NodeStatus {
+            tool: managed.job.graph().steps()[coordinate - 1].tool,
+            state: node,
+            revision: managed.revision,
+            journal_unknown: managed.job.journal_ambiguous(),
+            terminal: if matches!(node, NodeState::Terminal { .. }) {
+                managed.process_terminals.get(&coordinate).copied()
+            } else {
+                None
+            },
+        })
     }
 
     /// Capture one exact original node only after its Start commit.
@@ -4587,10 +4699,19 @@ mod tests {
                     epoch: 1,
                     admission_sequence: 1,
                     width: 1,
-                    exposed: true,
+                    exposed: false,
                 },
             )
             .unwrap();
+        assert_eq!(
+            manager.exposed_node_status("terminal-facts", 1),
+            Err(Error::NotExposed)
+        );
+        manager.expose("terminal-facts").unwrap();
+        assert_eq!(
+            manager.exposed_node_status("terminal-facts", 0),
+            Err(Error::InvalidPlans)
+        );
         assert_eq!(manager.process_terminal("terminal-facts", 1).unwrap(), None);
         assert_eq!(
             manager.process_terminal("terminal-facts", 2),
@@ -4638,6 +4759,23 @@ mod tests {
         assert_eq!(
             manager.process_terminal("terminal-facts", 1).unwrap(),
             Some(terminal)
+        );
+        // The public revision may advance without another node transition.
+        let revision = manager
+            .compare_and_bump_revision("terminal-facts", None)
+            .unwrap();
+        assert_eq!(
+            manager.exposed_node_status("terminal-facts", 1).unwrap(),
+            NodeStatus {
+                tool: NodeTool::Bash,
+                state: NodeState::Terminal {
+                    sequence: 4,
+                    status: terminal.status()
+                },
+                revision,
+                journal_unknown: false,
+                terminal: Some(terminal),
+            }
         );
     }
 
