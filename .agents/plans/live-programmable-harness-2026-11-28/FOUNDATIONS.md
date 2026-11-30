@@ -1712,7 +1712,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   independent jobs_ack revocation, journaled reconciliation, regrant and replay.
   Focused commands, corrections and remaining qualification are in TODO.
 
-### Implemented typed finite Job status (uncommitted)
+### Implemented typed finite Job status (`60a2840`)
 
 - FiniteJobGet/JobRuntime::get_finite share the original finite Get projection and
   settle-or-deadline wait with JobsTool, retaining its original pre-router host.
@@ -1733,6 +1733,29 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   commands, source hashes, fixture corrections and current scope are in TODO.
 - Through-ACK and Finish are signed in e434b0f. Generic invocation, callback
   expiry, root causal limits and full HP-1–3/V1–V7 remain open.
+
+### Implemented typed finite Job cancellation (uncommitted)
+
+- FiniteJobCancel/JobRuntime::cancel_finite expose original revision-checked finite
+  cancellation under borrowed Control context and independent jobs_cancel.
+  Payload/producer grants are unnecessary; output retention and credit stay intact.
+- Original Pending/Ready/Unknown replay, claim-before-resolution order, literal
+  request identity, wire null/omitted rev distinction and canonical targets remain.
+  Shared private projection helpers add no ledger; Agent routing stays at the edge.
+- Exact grant/namespace/host/generation/owner are captured before routing callbacks
+  and async original host queue preparation. Invocation and causal cancellation
+  refuse before effect; nonblocking original state/transition guards avoid lock
+  inversion under authority/Actor commit.
+- The original manager reserves revision and records intent; its original runner
+  token signals after success. Intent does not claim Process terminality or release.
+- Post-reservation ambiguity retains Unknown. Known intent plus later projection/
+  snapshot failure retains factual Ready output, including after row expiry under
+  current original Control authority. Interrupted Control reconciliation stays original.
+- Twenty-six focused tests, strict adapter Clippy and default/minimal CLI pass.
+  The native fixture now closes stdout before cancelling its still-running Process
+  so the original short-output buffer flushes at EOF; production buffering is unchanged.
+- Get is signed in 60a2840; ACK/Finish remain signed in e434b0f. Broader native ports,
+  callback expiry, causal limits, selection/State/retirement and HP-1–3 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

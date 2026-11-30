@@ -141,8 +141,8 @@ impl Default for JobRuntimeOptions {
     }
 }
 
-/// Borrowed namespace and exact Read grant; no guards cross host callbacks.
-struct JobReadScope<'a> {
+/// Borrowed namespace and exact operation grant; no guards cross host callbacks.
+struct JobScope<'a> {
     runtime: &'a JobRuntime,
     ctx: &'a ToolContext,
     generation: u64,
@@ -150,7 +150,7 @@ struct JobReadScope<'a> {
     binding: ToolBindingSnapshot,
 }
 
-impl JobReadScope<'_> {
+impl JobScope<'_> {
     fn check_scope(&self, denied: &'static str) -> Result<()> {
         if self.ctx.cancellation.is_cancelled()
             || self
@@ -202,7 +202,7 @@ impl JobReadScope<'_> {
 }
 
 /// Status observation retains jobs_get independently of payload/producer grants.
-pub(crate) struct JobStatusRead<'a>(JobReadScope<'a>);
+pub(crate) struct JobStatusRead<'a>(JobScope<'a>);
 
 impl JobStatusRead<'_> {
     pub(crate) fn check(&self) -> Result<()> {
@@ -239,7 +239,7 @@ impl JobStatusRead<'_> {
 /// One finite payload read, borrowing its original invocation and namespace.
 /// Retains exact peer authority; later grants never reopen an in-flight read.
 pub(crate) struct JobPayloadRead<'a> {
-    scope: JobReadScope<'a>,
+    scope: JobScope<'a>,
     id: String,
 }
 
@@ -265,6 +265,110 @@ impl JobPayloadRead<'_> {
             "Job payload scope is no longer live",
             "Job payload authority is not live",
         )
+    }
+}
+
+/// Exact Control grant and original namespace retained across async preflight.
+pub(crate) struct JobCancelControl<'a>(JobScope<'a>);
+
+impl JobCancelControl<'_> {
+    pub(crate) fn check(&self) -> Result<()> {
+        self.0
+            .check_scope("Job cancellation scope is no longer live")?;
+        self.0
+            .check_peer("Job cancellation authority is not live")?;
+        self.0.check_current(
+            "Job cancellation scope is no longer live",
+            "Job cancellation authority is not live",
+        )
+    }
+
+    pub(crate) async fn cancel(
+        &self,
+        id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<(bool, Snapshot)> {
+        self.check()?;
+        let ctx = self.0.ctx;
+        let causal_cancelled = async {
+            if let Some(scope) = &ctx.execution_scope {
+                scope.cancellation().cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let prepared = tokio::select! {
+            biased;
+            _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
+            _ = causal_cancelled => return Err(Error::Cancelled),
+            prepared = self.0.host.prepare_cancel_control() => prepared,
+        };
+        self.check()?;
+        let mut outcome = None;
+        let mut attempted = false;
+        let guarded =
+            self.0
+                .runtime
+                .authority
+                .with_revalidated_binding(&ctx.actor, &self.0.binding, || {
+                    ctx.with_peer_tool_commit(&self.0.binding, || {
+                        outcome =
+                            Some((|| {
+                                // Admission may hold state while checking authority. Do not
+                                // wait in the reverse direction under the commit fences.
+                                let state =
+                                    self.0.runtime.state.try_lock().map_err(
+                                        |error| match error {
+                                            std::sync::TryLockError::WouldBlock => Error::Conflict(
+                                                "Job namespace is busy; retry cancellation",
+                                            ),
+                                            std::sync::TryLockError::Poisoned(_) => {
+                                                Error::Protocol("Job runtime state poisoned")
+                                            }
+                                        },
+                                    )?;
+                                if state.generation != self.0.generation
+                                    || !Arc::ptr_eq(&state.host, &self.0.host)
+                                    || !state.scope.matches_context(ctx.scope.as_ref())
+                                {
+                                    return Err(Error::Denied(
+                                        "Job cancellation scope is no longer live",
+                                    ));
+                                }
+                                state.host.bind_execution_owner(ctx)?;
+                                if ctx.cancellation.is_cancelled()
+                                    || ctx
+                                        .execution_scope
+                                        .as_ref()
+                                        .is_some_and(|scope| scope.cancellation().is_cancelled())
+                                {
+                                    return Err(Error::Cancelled);
+                                }
+                                let token = state.runners.get(id).cloned();
+                                attempted = true;
+                                prepared.commit(id, expected_revision, || {
+                                    if let Some(token) = token {
+                                        token.cancel();
+                                    }
+                                })
+                            })());
+                        Ok(())
+                    })
+                });
+        if guarded.is_err() && attempted {
+            return Err(Error::Transport(
+                "Job cancellation outcome uncertain; inspect before retry",
+            ));
+        }
+        match outcome {
+            Some(outcome) => outcome,
+            None if guarded.is_err() => Err(Error::Denied(
+                "Job cancellation Control or Actor Envelope revoked before commit",
+            )),
+            None => Err(Error::Protocol(
+                "Job cancellation gate returned without executing its commit",
+            )),
+        }
     }
 }
 
@@ -460,15 +564,40 @@ impl JobRuntime {
         ctx: &'a ToolContext,
         host: &Arc<JobHost>,
     ) -> Result<JobStatusRead<'a>> {
-        let read = JobStatusRead(self.read_scope(
+        let read = JobStatusRead(self.operation_scope(
             ctx,
             host,
             "jobs_get",
+            aw_agent_core::ToolEffect::Read,
             "Job status scope is no longer live",
             "Job status authority is not live",
         )?);
         read.check()?;
         Ok(read)
+    }
+
+    /// Bind cancellation before callbacks or an async wait can change its
+    /// original exact grant, namespace, owner, or cancellation context.
+    pub(crate) fn cancel_control_scope<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        host: &Arc<JobHost>,
+    ) -> Result<JobCancelControl<'a>> {
+        if ctx.effect != aw_agent_core::ToolEffect::Control {
+            return Err(Error::Denied(
+                "Job cancellation requires an admitted Control operation",
+            ));
+        }
+        let control = JobCancelControl(self.operation_scope(
+            ctx,
+            host,
+            "jobs_cancel",
+            aw_agent_core::ToolEffect::Control,
+            "Job cancellation scope is no longer live",
+            "Job cancellation authority is not live",
+        )?);
+        control.check()?;
+        Ok(control)
     }
 
     /// Status access never grants retained-output access. Bind one read to the
@@ -480,10 +609,11 @@ impl JobRuntime {
         id: &str,
     ) -> Result<JobPayloadRead<'a>> {
         let read = JobPayloadRead {
-            scope: self.read_scope(
+            scope: self.operation_scope(
                 ctx,
                 host,
                 "jobs_read",
+                aw_agent_core::ToolEffect::Read,
                 "Job payload scope is no longer live",
                 "Job payload authority is not live",
             )?,
@@ -493,14 +623,15 @@ impl JobRuntime {
         Ok(read)
     }
 
-    fn read_scope<'a>(
+    fn operation_scope<'a>(
         &'a self,
         ctx: &'a ToolContext,
         host: &Arc<JobHost>,
         name: &str,
+        effect: aw_agent_core::ToolEffect,
         scope_denied: &'static str,
         authority_denied: &'static str,
-    ) -> Result<JobReadScope<'a>> {
+    ) -> Result<JobScope<'a>> {
         let (generation, current) = self.current_host(ctx)?;
         if !Arc::ptr_eq(&current, host) {
             return Err(Error::Denied(scope_denied));
@@ -509,10 +640,10 @@ impl JobRuntime {
             .authority
             .permitted_binding(&ctx.actor, name)
             .map_err(|_| Error::Denied(authority_denied))?;
-        if binding.effect != aw_agent_core::ToolEffect::Read {
+        if binding.effect != effect {
             return Err(Error::Denied(authority_denied));
         }
-        Ok(JobReadScope {
+        Ok(JobScope {
             runtime: self,
             ctx,
             generation,
@@ -1507,20 +1638,9 @@ impl JobRuntime {
         expected_revision: Option<u64>,
     ) -> Result<(bool, Snapshot)> {
         let (_, host) = self.current_host(ctx)?;
-        let (changed, after) = host.cancel_control(id, expected_revision).await?;
-        if changed {
-            let token = self
-                .state
-                .lock()
-                .map_err(|_| Error::Protocol("Job runtime state poisoned"))?
-                .runners
-                .get(id)
-                .cloned();
-            if let Some(token) = token {
-                token.cancel();
-            }
-        }
-        Ok((changed, after))
+        self.cancel_control_scope(ctx, &host)?
+            .cancel(id, expected_revision)
+            .await
     }
 
     pub fn restart_graph(
@@ -2386,6 +2506,122 @@ mod tests {
             live_step_gate: None,
         };
         (root, agent, runtime, ctx)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_cancel_wire_retains_exact_grant_across_router_fallback() {
+        use aw_agent_core::Tool as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ChangeRouter {
+            change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+            calls: AtomicUsize,
+        }
+        impl crate::agent_jobs::AgentJobRouter for ChangeRouter {
+            fn resolve_control_ref(&self, _: &ToolContext, _: &str) -> Result<Option<String>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(change) = self.change.lock().unwrap().take() {
+                    change();
+                }
+                Ok(None)
+            }
+            fn get<'a>(
+                &'a self,
+                _: &'a ToolContext,
+                _: crate::agent_jobs::AgentJobGet,
+            ) -> crate::agent_jobs::AgentJobFuture<'a> {
+                Box::pin(async { Ok(None) })
+            }
+            fn read<'a>(
+                &'a self,
+                _: &'a ToolContext,
+                _: crate::agent_jobs::AgentJobRead,
+            ) -> crate::agent_jobs::AgentJobFuture<'a> {
+                Box::pin(async { Ok(None) })
+            }
+            fn send<'a>(
+                &'a self,
+                _: &'a ToolContext,
+                _: crate::agent_jobs::AgentJobSend,
+            ) -> crate::agent_jobs::AgentJobFuture<'a> {
+                Box::pin(async { Ok(None) })
+            }
+            fn cancel<'a>(
+                &'a self,
+                _: &'a ToolContext,
+                _: crate::agent_jobs::AgentJobCancel,
+            ) -> crate::agent_jobs::AgentJobFuture<'a> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        for existing in [false, true] {
+            let (root, mut agent, runtime, mut ctx) = shell_runtime_fixture();
+            ctx.effect = ToolEffect::Control;
+            ctx.call_id = format!("cancel-router-{existing}");
+            let host = runtime.host_for(&ctx).unwrap();
+            let prepared = host
+                .prepare(
+                    &ctx,
+                    &serde_json::json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+                )
+                .unwrap();
+            let id = host.admit(prepared).unwrap();
+            host.expose(&id).unwrap();
+            let reference = host.job_ref(&id, None).unwrap().to_string();
+            let arguments = serde_json::json!({"ref":reference});
+            let tool = crate::jobs_tools::JobsTool::new(
+                runtime.clone(),
+                crate::jobs_tools::JobsKind::Cancel,
+            );
+            if existing {
+                let accepted = tool.execute(ctx.clone(), &arguments).await.unwrap();
+                assert!(
+                    !accepted.is_error && accepted.content.contains("cancel=accepted"),
+                    "{}",
+                    accepted.content
+                );
+            }
+            let before = host.manager().get(&id).unwrap();
+            let actor = ctx.actor.clone();
+            let router = Arc::new(ChangeRouter {
+                change: Mutex::new(Some(Box::new(move || {
+                    agent
+                        .revoke_registered_source_tool(
+                            &actor,
+                            "jobs_cancel",
+                            &ToolSource::trusted_host(),
+                        )
+                        .unwrap();
+                    agent
+                        .permit_registered_host_tool(actor, "jobs_cancel")
+                        .unwrap();
+                }))),
+                calls: AtomicUsize::new(0),
+            });
+            runtime.agent_jobs.replace(router.clone()).unwrap();
+            let result = tool.execute(ctx.clone(), &arguments).await;
+            assert_eq!(router.calls.load(Ordering::SeqCst), 1);
+            match result {
+                Ok(output) => assert!(
+                    output.is_error && output.content.contains("authority"),
+                    "{existing}: {}",
+                    output.content
+                ),
+                Err(Error::Denied(_)) => {}
+                other => {
+                    panic!("router replacement grant must not revive original Cancel: {other:?}")
+                }
+            }
+            assert_eq!(host.manager().get(&id).unwrap().sequence, before.sequence);
+            assert_eq!(host.manager().get(&id).unwrap().lifecycle, before.lifecycle);
+            // A genuinely fresh invocation may use the replacement grant.
+            ctx.call_id = format!("cancel-router-fresh-{existing}");
+            let fresh = tool.execute(ctx, &arguments).await.unwrap();
+            assert!(!fresh.is_error, "{}", fresh.content);
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     #[cfg(unix)]

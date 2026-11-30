@@ -3769,6 +3769,404 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    fn exposed_cancel_job(
+        runtime: &Arc<JobRuntime>,
+        ctx: &ToolContext,
+    ) -> (Arc<crate::job_host::JobHost>, String, String) {
+        let host = runtime.host_for(ctx).unwrap();
+        let prepared = host
+            .prepare(
+                ctx,
+                &json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+            )
+            .unwrap();
+        let id = host.admit(prepared).unwrap();
+        host.expose(&id).unwrap();
+        let reference = host.job_ref(&id, None).unwrap().to_string();
+        (host, id, reference)
+    }
+
+    #[tokio::test]
+    async fn finite_cancel_preserves_revision_target_and_original_request_replay() {
+        use crate::finite_job_cancel::FiniteJobCancel;
+
+        let (root, mut agent, runtime, mut ctx) = fixture();
+        let (host, id, reference) = exposed_cancel_job(&runtime, &ctx);
+        ctx.effect = ToolEffect::Control;
+        let initial = host.manager().get(&id).unwrap().sequence;
+        let mut read_context = ctx.clone();
+        read_context.call_id = "cancel-read-context".into();
+        read_context.effect = ToolEffect::Read;
+        let denied = runtime
+            .cancel_finite(&read_context, FiniteJobCancel::new(&reference))
+            .await
+            .unwrap();
+        assert!(
+            denied.is_error && denied.content.contains("Control"),
+            "{}",
+            denied.content
+        );
+        assert_eq!(host.manager().get(&id).unwrap().sequence, initial);
+        ctx.call_id = "cancel-node".into();
+        let node = format!("{reference}/n:1");
+        let denied = runtime
+            .cancel_finite(&ctx, FiniteJobCancel::new(&node))
+            .await
+            .unwrap();
+        assert!(
+            denied.is_error && denied.content.contains("node"),
+            "{}",
+            denied.content
+        );
+        assert_eq!(host.manager().get(&id).unwrap().sequence, initial);
+        assert!(matches!(
+            runtime
+                .cancel_finite(&ctx, FiniteJobCancel::new(&reference))
+                .await,
+            Err(Error::Denied(_))
+        ));
+
+        ctx.call_id = "cancel-stale-revision".into();
+        let stale = runtime
+            .cancel_finite(
+                &ctx,
+                FiniteJobCancel {
+                    revision: Some(initial + 1),
+                    ..FiniteJobCancel::new(&reference)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            stale.is_error && stale.content.contains("conflict"),
+            "{}",
+            stale.content
+        );
+        assert_eq!(host.manager().get(&id).unwrap().sequence, initial);
+
+        for peer in ["jobs_read", "jobs_ack", "read"] {
+            agent
+                .revoke_registered_source_tool(&ctx.actor, peer, &ToolSource::trusted_host())
+                .unwrap();
+        }
+        assert!(!host.payload_authorized(&ctx.actor, &id));
+        ctx.call_id = "cancel-accepted".into();
+        let request = FiniteJobCancel {
+            revision: Some(initial),
+            ..FiniteJobCancel::new(&reference)
+        };
+        let accepted = runtime.cancel_finite(&ctx, request).await.unwrap();
+        assert!(
+            !accepted.is_error && accepted.content.contains("cancel=accepted"),
+            "{}",
+            accepted.content
+        );
+        let after = host.manager().get(&id).unwrap().sequence;
+        assert!(after > initial);
+        assert_eq!(
+            runtime.cancel_finite(&ctx, request).await.unwrap(),
+            accepted
+        );
+        assert_eq!(host.manager().get(&id).unwrap().sequence, after);
+        assert!(matches!(
+            runtime
+                .cancel_finite(&ctx, FiniteJobCancel::new(&reference))
+                .await,
+            Err(Error::Denied(_))
+        ));
+
+        let wire =
+            crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Cancel);
+        ctx.call_id = "cancel-null-revision".into();
+        let original = json!({"ref":reference,"rev":null});
+        let first = wire.execute(ctx.clone(), &original).await.unwrap();
+        assert!(
+            !first.is_error && first.content.contains("cancel=unchanged"),
+            "{}",
+            first.content
+        );
+        assert_eq!(wire.execute(ctx.clone(), &original).await.unwrap(), first);
+        assert!(matches!(
+            wire.execute(ctx.clone(), &json!({"ref":reference})).await,
+            Err(Error::Denied(_))
+        ));
+        let contextual = host.execution_ref(&id, None).unwrap().canonical();
+        assert!(matches!(
+            wire.execute(ctx, &json!({"ref":contextual,"rev":null}))
+                .await,
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(host.manager().get(&id).unwrap().sequence, after);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finite_cancel_rechecks_grants_and_cancellation_after_control_queue_wait() {
+        use crate::finite_job_cancel::FiniteJobCancel;
+
+        for change in ["grant", "invocation", "causal"] {
+            let (root, mut agent, runtime, mut ctx) = fixture();
+            let (host, id, reference) = exposed_cancel_job(&runtime, &ctx);
+            ctx.effect = ToolEffect::Control;
+            ctx.call_id = format!("cancel-queued-{change}");
+            let mut observer = ctx.clone();
+            let cancellation = if change == "causal" {
+                let scope = aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
+                    "/d:0/i:0/p:0/a:0/t:1/j:observer/n:1",
+                    CancellationToken::new(),
+                )
+                .unwrap();
+                let cancellation = scope.cancellation().clone();
+                observer.execution_scope = Some(scope);
+                cancellation
+            } else {
+                observer.cancellation = CancellationToken::new();
+                observer.cancellation.clone()
+            };
+            let initial = host.manager().get(&id).unwrap().sequence;
+            let lock = host.test_control_lock().await;
+            let output = {
+                let pending = runtime.cancel_finite(&observer, FiniteJobCancel::new(&reference));
+                tokio::pin!(pending);
+                tokio::select! {
+                    biased;
+                    ready = &mut pending => panic!("Cancel must await the original control queue: {ready:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                let duplicate = runtime
+                    .cancel_finite(&observer, FiniteJobCancel::new(&reference))
+                    .await
+                    .unwrap();
+                assert!(
+                    duplicate.is_error && duplicate.content.contains("unknown"),
+                    "{}",
+                    duplicate.content
+                );
+                if change == "grant" {
+                    agent
+                        .revoke_registered_source_tool(
+                            &ctx.actor,
+                            "jobs_cancel",
+                            &ToolSource::trusted_host(),
+                        )
+                        .unwrap();
+                    agent
+                        .permit_registered_host_tool(ctx.actor.clone(), "jobs_cancel")
+                        .unwrap();
+                } else {
+                    cancellation.cancel();
+                }
+                drop(lock);
+                tokio::time::timeout(std::time::Duration::from_secs(2), &mut pending)
+                    .await
+                    .expect("control queue wake must recheck original authority and cancellation")
+            };
+            match output {
+                Ok(output) => assert!(output.is_error, "{}", output.content),
+                Err(Error::Denied(_) | Error::Cancelled | Error::Transport(_)) => {}
+                other => panic!("expected a pre-commit refusal: {other:?}"),
+            }
+            assert_eq!(
+                host.manager().get(&id).unwrap().sequence,
+                initial,
+                "no reserved revision or cancellation intent may precede the final fence"
+            );
+            assert_eq!(
+                host.manager().get(&id).unwrap().lifecycle,
+                aw_tools::filesystem::job::Lifecycle::Running
+            );
+            ctx.call_id = format!("cancel-fresh-{change}");
+            let fresh = runtime
+                .cancel_finite(&ctx, FiniteJobCancel::new(&reference))
+                .await
+                .unwrap();
+            assert!(
+                !fresh.is_error && fresh.content.contains("cancel=accepted"),
+                "{}",
+                fresh.content
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    struct ChangeOnCancel {
+        change: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        fail_after: bool,
+    }
+
+    impl aw_agent_core::control::AgentStepGate for ChangeOnCancel {
+        fn checkpoint<'a>(
+            &'a self,
+            _: u64,
+            _: u32,
+            _: aw_agent_core::control::AgentGatePoint,
+        ) -> aw_agent_core::JournalFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn allow_tool(&self, _: &str, _: &ToolSource, _: &ToolEffect) -> aw_agent_core::Result<()> {
+            Ok(())
+        }
+
+        fn with_authorized_tool_commit(
+            &self,
+            name: &str,
+            _: &ToolSource,
+            _: &ToolEffect,
+            commit: &mut dyn FnMut() -> aw_agent_core::Result<()>,
+        ) -> aw_agent_core::Result<()> {
+            if name == "jobs_cancel" {
+                if let Some(change) = self.change.lock().unwrap().take() {
+                    change();
+                }
+            }
+            commit()?;
+            if self.fail_after {
+                Err(Error::Denied("injected post-Cancel gate failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn finite_cancel_rejects_scope_round_trip_at_original_commit() {
+        use crate::finite_job_cancel::FiniteJobCancel;
+        use aw_agent_core::{InvocationScope, InvocationScopeLifecycle};
+
+        let (root, _agent, runtime, mut ctx) = fixture();
+        let first = InvocationScope {
+            session_id: "cancel-a".into(),
+            branch_id: "main".into(),
+        };
+        let second = InvocationScope {
+            session_id: "cancel-b".into(),
+            branch_id: "main".into(),
+        };
+        runtime.replace_scope(None, Some(&first)).unwrap();
+        ctx.scope = Some(first.clone());
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:0",
+                &first.session_id,
+                &first.branch_id,
+            )
+            .unwrap(),
+        );
+        let (host, id, _) = retained_ack_result(&root, &runtime, &mut ctx).await;
+        let reference = host.job_ref(&id, None).unwrap().to_string();
+        runtime.close_owner(Some(&first)).await.unwrap();
+        let initial = host.manager().get(&id).unwrap().sequence;
+        let replace = runtime.clone();
+        ctx.live_step_gate = Some(Arc::new(ChangeOnCancel {
+            change: std::sync::Mutex::new(Some(Box::new(move || {
+                replace.replace_scope(Some(&first), Some(&second)).unwrap();
+                replace.replace_scope(Some(&second), Some(&first)).unwrap();
+            }))),
+            fail_after: false,
+        }));
+        let output = runtime
+            .cancel_finite(&ctx, FiniteJobCancel::new(&reference))
+            .await;
+        match output {
+            Ok(output) => assert!(output.is_error, "{}", output.content),
+            Err(Error::Denied(_) | Error::Transport(_)) => {}
+            other => panic!("scope replacement must refuse original cancellation: {other:?}"),
+        }
+        assert_eq!(host.manager().get(&id).unwrap().sequence, initial);
+        assert!(!Arc::ptr_eq(&host, &runtime.host_for(&ctx).unwrap()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finite_cancel_post_commit_failures_keep_factual_outcome_and_replay() {
+        use crate::finite_job_cancel::FiniteJobCancel;
+
+        for fail_gate in [false, true] {
+            let (root, _agent, runtime, mut ctx) = fixture();
+            let handle = "a".repeat(64);
+            let canonical = format!("/d:{handle}/i:{handle}/p:{handle}/a:{handle}");
+            let binding = ctx.execution_owner.as_ref().unwrap();
+            ctx.execution_owner = Some(
+                aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                    &canonical,
+                    binding.session_id(),
+                    binding.branch_id(),
+                )
+                .unwrap(),
+            );
+            let (host, id, reference) = exposed_cancel_job(&runtime, &ctx);
+            ctx.effect = ToolEffect::Control;
+            ctx.call_id = "cancel-post-effect".into();
+            let initial = host.manager().get(&id).unwrap().sequence;
+            if fail_gate {
+                ctx.live_step_gate = Some(Arc::new(ChangeOnCancel {
+                    change: std::sync::Mutex::new(None),
+                    fail_after: true,
+                }));
+            } else {
+                ctx.result_budget_bytes = 512;
+            }
+            let output = runtime
+                .cancel_finite(&ctx, FiniteJobCancel::new(&reference))
+                .await;
+            assert!(matches!(output, Err(Error::Transport(_))), "{output:?}");
+            let after = host.manager().get(&id).unwrap();
+            assert!(after.sequence > initial);
+            assert_ne!(
+                after.lifecycle,
+                aw_tools::filesystem::job::Lifecycle::Running
+            );
+            ctx.live_step_gate = None;
+            ctx.result_budget_bytes = 4096;
+            let replay = runtime
+                .cancel_finite(&ctx, FiniteJobCancel::new(&reference))
+                .await
+                .unwrap();
+            if fail_gate {
+                assert!(
+                    replay.is_error && replay.content.contains("unknown"),
+                    "{}",
+                    replay.content
+                );
+            } else {
+                assert!(!replay.content.contains("unknown"), "{}", replay.content);
+                assert!(
+                    replay.content.contains("cancel=accepted")
+                        || replay.content.contains("committed"),
+                    "{}",
+                    replay.content
+                );
+            }
+            assert_eq!(host.manager().get(&id).unwrap().sequence, after.sequence);
+            if !fail_gate {
+                // Retire the original Job through its owner after factual
+                // cancellation; the consumed invocation still retains its fact.
+                let sequence = host.manager().current_sequence(&id).unwrap() + 1;
+                host.manager()
+                    .skip(&id, 1, sequence, |_, _| Ok(()))
+                    .unwrap();
+                assert!(host.manager().get(&id).unwrap().is_known_terminal());
+                host.manager().expire_terminal(&id).unwrap();
+                let expired = runtime
+                    .cancel_finite(&ctx, FiniteJobCancel::new(&reference))
+                    .await
+                    .unwrap();
+                assert!(expired.is_error);
+                assert_eq!(expired, replay);
+                assert_eq!(
+                    expired.content,
+                    "Job cancellation committed; receipt unavailable; inspect before retry"
+                );
+                assert!(matches!(
+                    host.manager().get(&id),
+                    Err(aw_tools::filesystem::job_manager::Error::NotFound)
+                ));
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
     struct ChangeOnAck {
         change: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         at_commit: bool,

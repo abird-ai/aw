@@ -6,7 +6,44 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
 
-## Current signed ACK/Finish and typed Get checkpoint — 2026-11-30
+## Current signed Get and typed Cancel checkpoint — 2026-11-30
+
+The user-authorized typed Get checkpoint is signed as
+`60a28403b798a2e40e42decefbbf1098bb649b8a`
+(`feat(jobs): expose typed finite status through the original owner`),
+exact parent `e434b0fc76889a5681f6aa24311e670e3e1f5d79`.
+The exact thirteen-path tree and signature were verified before main publication;
+configured SSH signing and unrelated staging were preserved.
+
+**Typed finite Cancel is now qualified and uncommitted.** The public borrowed
+operation shares original revision-checked cancellation and existing
+Pending/Ready/Unknown replay with the wire edge. Exact jobs_cancel/namespace/
+owner/cancellation survive router callbacks and async original control preparation.
+Nonblocking original state/transition guards fence intent and original runner
+selection. Known post-intent snapshot/projection failures retain factual replay,
+including after row expiry; uncertain transitions remain Unknown. No payload grant,
+delivery credit, output ACK or second ledger is introduced.
+
+**26 focused tests**, strict adapter Clippy and default/minimal CLI passed.
+A native fixture was corrected to close stdout and flush its short retained tail
+before cancelling the still-running Process; production buffering/deadline were
+unchanged. Router regrant and expired factual replay review findings were closed.
+Original reconciliation and signed ACK/Finish/Get/Read remain. Older aw-tools/
+kernel/dependency cuts are retained evidence; pinned 1.98.1 remains unqualified.
+
+Main is **26 ahead / 0 behind** recorded origin/main f33c8c2. Current scope is
+**15 paths: eight Rust + seven docs; thirteen tracked modifications, two new files,
+empty owned index**. All six owned jobs are terminal, fully read and ACKed.
+No fetch/push or second commit; reserved UX/unrelated staging and physical Sandbox
+remain untouched.
+
+Use [comprehensive §17](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#17-signed-get-and-typed-cancel-continuation)
+and the latest [live-plan TODO](../plans/live-programmable-harness-2026-11-28/TODO.md)
+for exact hashes, commands and scope. Revalidate Cancel before choosing the next
+original-owner operation; finite Send needs a separate stdin/replay/outcome audit.
+Full HP-1–3/V1–V7 and broader invocation/lifetime/selection/retirement remain open.
+
+## Prior signed ACK/Finish and typed Get checkpoint — 2026-11-30
 
 The user-authorized sixteen-path checkpoint is signed as
 `e434b0fc76889a5681f6aa24311e670e3e1f5d79`

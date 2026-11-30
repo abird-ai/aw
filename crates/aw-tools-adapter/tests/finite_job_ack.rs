@@ -3,6 +3,7 @@ use aw_tools::filesystem::job_manager::{OutputPosition, OutputStream};
 use aw_tools_adapter::{
     configure_with_runtime,
     finite_job_ack::{FiniteJobAckThrough, FiniteJobFinish},
+    finite_job_cancel::FiniteJobCancel,
     finite_job_get::FiniteJobGet,
     finite_job_read::{FiniteJobRead, JobReadEncoding},
     job_runtime::JobRuntime,
@@ -68,8 +69,10 @@ impl TurnJournal for AuditJournal {
 
 enum Reply {
     Batch,
+    Process,
     Ack,
     Finish,
+    Cancel,
     Done,
 }
 struct Script {
@@ -108,11 +111,19 @@ impl Provider for Script {
                     "batch",
                     json!({"background":true,"ops":[["read",{"path":"payload.txt","numbered":false}]]}),
                 ),
-                control @ (Reply::Ack | Reply::Finish) => {
-                    let name = if matches!(control, Reply::Finish) {
-                        "finish_payload"
-                    } else {
-                        "ack_payload"
+                Reply::Process => (
+                    "bash",
+                    // Flush the short retained tail at stdout EOF while the Process stays running.
+                    json!({
+                        "command":"printf retained; exec 1>&-; while :; do sleep 0.01; done",
+                        "background":true,"timeout_secs":10
+                    }),
+                ),
+                control @ (Reply::Ack | Reply::Finish | Reply::Cancel) => {
+                    let (name, suffix) = match control {
+                        Reply::Finish => ("finish_payload", "/n:1"),
+                        Reply::Cancel => ("cancel_payload", ""),
+                        _ => ("ack_payload", "/n:1"),
                     };
                     let mut reference = self.reference.lock().unwrap();
                     if reference.is_none() {
@@ -123,7 +134,7 @@ impl Provider for Script {
                             .unwrap();
                         assert!(receipt.content.contains("no-rerun"), "{}", receipt.content);
                         *reference = Some(format!(
-                            "{}/n:1",
+                            "{}{suffix}",
                             receipt.content.split_whitespace().next().unwrap()
                         ));
                     }
@@ -770,4 +781,260 @@ async fn admitted_native_finish_releases_unread_output_with_independent_control_
         .output_owner_state(&id, 1, OutputStream::Result, owner)
         .unwrap();
     assert!(released.through > 0 && released.acknowledged && released.released);
+}
+
+#[cfg(unix)]
+struct NativeCancel {
+    runtime: Arc<JobRuntime>,
+    journal: Arc<AuditJournal>,
+    entered: Arc<AtomicUsize>,
+}
+#[cfg(unix)]
+impl Tool for NativeCancel {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "cancel_payload".into(),
+            description: "Cancel a finite Job through its original owner".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{"ref":{"type":"string"}},
+                "required":["ref"],
+                "additionalProperties":false
+            }),
+            effect: ToolEffect::Control,
+        }
+    }
+    fn result_ceiling_bytes(&self) -> usize {
+        512
+    }
+    fn validate(&self, arguments: &Value) -> Result<()> {
+        if arguments
+            .as_object()
+            .is_some_and(|object| object.len() == 1)
+            && arguments["ref"].as_str().is_some()
+        {
+            Ok(())
+        } else {
+            Err(Error::Denied("expected finite Job ref"))
+        }
+    }
+    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            assert!(self.journal.entries.lock().unwrap().iter().any(|entry| {
+                matches!(entry, JournalEntry::ToolStarted { record, source: Some(_) }
+                    if record.call.id == ctx.call_id && record.call.name == "cancel_payload")
+            }));
+            assert_eq!(ctx.effect, ToolEffect::Control);
+            assert_eq!(ctx.result_budget_bytes, 512);
+            let ordinal = self.entered.fetch_add(1, Ordering::SeqCst);
+            let reference = arguments["ref"].as_str().unwrap();
+            let host = self.runtime.host_for(&ctx)?;
+            let (id, node) = host.resolve_job_ref(reference)?;
+            assert_eq!(node, None);
+            // Wait for retained bytes using only owner metadata, without delivery credit.
+            let mut changes = host.manager().subscribe_changes(&id).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !host
+                    .manager()
+                    .output_summary(&id, 1, OutputStream::Stdout)
+                    .is_ok_and(|(summary, _)| summary.retained_bytes > 0)
+                {
+                    changes.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "Process retained-output wait: snapshot={:?}, stdout={:?}, stderr={:?}",
+                    host.manager().get(&id),
+                    host.manager().output_summary(&id, 1, OutputStream::Stdout),
+                    host.manager().output_summary(&id, 1, OutputStream::Stderr),
+                )
+            });
+            let before = host.manager().get(&id).unwrap();
+            assert_eq!(
+                before.lifecycle,
+                aw_tools::filesystem::job::Lifecycle::Running
+            );
+            assert_eq!(before.stop_reason, None);
+            let owner = host.manager().job_output_owner(&id).unwrap();
+            let untouched = host
+                .manager()
+                .output_owner_state(&id, 1, OutputStream::Stdout, owner)
+                .unwrap();
+            assert_eq!(untouched.through, 0);
+            assert!(!untouched.acknowledged && !untouched.released);
+            let request = FiniteJobCancel {
+                revision: Some(before.sequence),
+                ..FiniteJobCancel::new(reference)
+            };
+            let receipt = self.runtime.cancel_finite(&ctx, request).await?;
+            receipt.validate_with_limit(512)?;
+            if ordinal == 0 {
+                assert!(receipt.is_error);
+                assert!(receipt.content.contains("denied"));
+                assert_eq!(
+                    self.runtime.cancel_finite(&ctx, request).await?,
+                    receipt,
+                    "known denied request replays its original receipt"
+                );
+                let unchanged = host.manager().get(&id).unwrap();
+                assert_eq!(unchanged.sequence, before.sequence);
+                assert_eq!(unchanged.stop_reason, None);
+                assert_eq!(unchanged.lifecycle, before.lifecycle);
+            } else {
+                assert!(!receipt.is_error, "{}", receipt.content);
+                assert!(receipt.content.contains("cancel=accepted"));
+                assert!(receipt.content.contains("provenance="));
+                assert!(!ctx.cancellation.is_cancelled());
+                self.runtime
+                    .get_finite(
+                        &ctx,
+                        FiniteJobGet {
+                            wait_ms: 2_000,
+                            tail: Some(0),
+                            ..FiniteJobGet::new(reference)
+                        },
+                    )
+                    .await?;
+                let settled = host.manager().get(&id).unwrap();
+                assert!(settled.is_known_terminal());
+                assert_eq!(
+                    settled.stop_reason,
+                    Some(aw_tools::filesystem::job::StopReason::Cancelled)
+                );
+                assert!(settled.sequence > before.sequence);
+                assert_eq!(
+                    self.runtime.cancel_finite(&ctx, request).await?,
+                    receipt,
+                    "exact replay keeps original accepted receipt despite stale revision"
+                );
+                assert_eq!(host.manager().get(&id).unwrap().sequence, settled.sequence);
+            }
+            assert_eq!(
+                host.manager()
+                    .output_owner_state(&id, 1, OutputStream::Stdout, owner)
+                    .unwrap(),
+                untouched,
+                "cancellation and replay must not acknowledge retained output"
+            );
+            let (summary, _) = host
+                .manager()
+                .output_summary(&id, 1, OutputStream::Stdout)
+                .unwrap();
+            assert!(summary.retained_bytes > 0);
+            assert_eq!(summary.delivered_high_water, 0);
+            Ok(receipt)
+        })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn admitted_native_cancel_retains_original_replay_and_unacknowledged_output() {
+    let root = TempRoot::new();
+    let actor = PrincipalId::new("local").unwrap();
+    let journal = Arc::new(AuditJournal {
+        scope: InvocationScope {
+            session_id: "typed-finite-cancel".into(),
+            branch_id: "main".into(),
+        },
+        entries: Mutex::new(Vec::new()),
+        acknowledgements: Mutex::new(Vec::new()),
+    });
+    let provider = Arc::new(Script {
+        replies: Mutex::new(VecDeque::new()),
+        reference: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    provider.enqueue([Reply::Process, Reply::Cancel, Reply::Done]);
+    let mut options = LocalToolOptions::new(&root.0, ToolMode::Trusted);
+    options.bash = std::env::var_os("AW_BASH").map(PathBuf::from).or_else(|| {
+        ["/bin/bash", "/usr/bin/bash"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file())
+    });
+    assert!(
+        options.bash.is_some(),
+        "native Process fixture requires Bash"
+    );
+    let configured = configure_with_runtime(
+        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        actor.clone(),
+        &options,
+    )
+    .unwrap();
+    let runtime = configured.job_runtime.unwrap();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let mut agent = configured
+        .builder
+        .tool(NativeCancel {
+            runtime,
+            journal: journal.clone(),
+            entered: entered.clone(),
+        })
+        .build()
+        .unwrap();
+    agent
+        .permit_registered_host_tool(actor.clone(), "cancel_payload")
+        .unwrap();
+    agent
+        .load_history(HistoryState::default(), Some(journal.clone()))
+        .unwrap();
+    agent
+        .bind_execution_owner(
+            AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:canceller",
+                &journal.scope.session_id,
+                &journal.scope.branch_id,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for name in ["jobs_read", "jobs_ack", "jobs_cancel"] {
+        agent
+            .revoke_registered_source_tool(&actor, name, &ToolSource::trusted_host())
+            .unwrap();
+    }
+    agent
+        .prompt(
+            "cancel requires its independent grant",
+            pending::<()>(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    assert!(
+        last_native_record(&journal, "cancel_payload")
+            .output
+            .unwrap()
+            .is_error
+    );
+    assert!(
+        !agent.needs_reconciliation(),
+        "a factual no-effect denial must not fabricate an interrupted Control"
+    );
+    agent
+        .permit_registered_host_tool(actor, "jobs_cancel")
+        .unwrap();
+    provider.enqueue([Reply::Cancel, Reply::Done]);
+    let finished = agent
+        .prompt(
+            "cancel without output read or ACK permission",
+            pending::<()>(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 2);
+    assert_eq!(finished.outcome, Outcome::Completed);
+    assert!(
+        !last_native_record(&journal, "cancel_payload")
+            .output
+            .unwrap()
+            .is_error
+    );
+    assert!(!agent.needs_reconciliation());
 }

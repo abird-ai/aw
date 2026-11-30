@@ -7,9 +7,11 @@ use crate::{
         AgentJobSubscribe, AgentSendInput, AgentSendMode, AgentWakeRecipient,
     },
     finite_job_ack::{append_finite_provenance, FiniteJobAckThrough, FiniteJobFinish},
+    finite_job_cancel::FiniteJobCancel,
     finite_job_get::FiniteJobGet,
     finite_job_read::{FiniteJobRead, JobReadEncoding},
-    job_runtime::{ControlReplayDecision, ControlReplayReceipt, JobRuntime},
+    job_control,
+    job_runtime::{ControlReplayDecision, JobRuntime},
     Error, Result,
 };
 use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
@@ -21,7 +23,6 @@ use aw_tools::{
     job_event::{EventRule, EventRuleSet, JobEventKind, JobWakeMode},
 };
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 
 const MAX_WAIT_MS: u64 = 30_000;
@@ -282,57 +283,7 @@ impl JobsTool {
             .as_object_mut()
             .ok_or(Error::Denied("jobs control arguments must be an object"))?;
         object.insert("ref".into(), Value::String(canonical_ref.to_owned()));
-        let encoded = serde_json::to_vec(&semantic)
-            .map_err(|_| Error::Protocol("cannot encode control replay fingerprint"))?;
-        let mut hash = Sha256::new();
-        hash.update(b"aw-jobs-control-request-v1\0");
-        hash.update((operation.len() as u64).to_le_bytes());
-        hash.update(operation.as_bytes());
-        hash.update((encoded.len() as u64).to_le_bytes());
-        hash.update(encoded);
-        Ok(hash.finalize().into())
-    }
-
-    fn known_control_failure(error: &Error) -> Option<ToolOutput> {
-        match error {
-            Error::Denied(message) | Error::BeforeDispatch(message) => {
-                Some(ToolOutput::error(format!("denied {message}")))
-            }
-            Error::Conflict(message) => Some(ToolOutput::error(format!("conflict {message}"))),
-            Error::Limit(message) => Some(ToolOutput::error(format!("limit {message}"))),
-            _ => None,
-        }
-    }
-
-    fn finish_control_output_full(
-        runtime: &JobRuntime,
-        key: [u8; 32],
-        canonical_ref: Option<&str>,
-        recipient_ref: Option<&str>,
-        recipient_authority_ref: Option<&str>,
-        output: ToolOutput,
-    ) -> ToolOutput {
-        let receipt = ControlReplayReceipt {
-            canonical_ref: canonical_ref.map(str::to_owned),
-            recipient_ref: recipient_ref.map(str::to_owned),
-            recipient_authority_ref: recipient_authority_ref.map(str::to_owned),
-            output: output.clone(),
-        };
-        if runtime.finish_control_replay(key, receipt).is_err() {
-            runtime.mark_control_replay_unknown(key);
-            ToolOutput::error("unknown control receipt; inspect before retry")
-        } else {
-            output
-        }
-    }
-
-    fn finish_control_output(
-        runtime: &JobRuntime,
-        key: [u8; 32],
-        canonical_ref: Option<&str>,
-        output: ToolOutput,
-    ) -> ToolOutput {
-        Self::finish_control_output_full(runtime, key, canonical_ref, None, None, output)
+        job_control::fingerprint(operation, &semantic)
     }
 
     fn finish_subscribe_output(
@@ -342,7 +293,7 @@ impl JobsTool {
         recipient: &AgentWakeRecipient,
         output: ToolOutput,
     ) -> ToolOutput {
-        Self::finish_control_output_full(
+        job_control::finish_control_output_full(
             runtime,
             key,
             Some(canonical_ref),
@@ -350,25 +301,6 @@ impl JobsTool {
             Some(&recipient.authority_ref),
             output,
         )
-    }
-
-    fn finish_control_error(
-        runtime: &JobRuntime,
-        key: [u8; 32],
-        canonical_ref: Option<&str>,
-        error: Error,
-    ) -> Result<ToolOutput> {
-        if let Some(output) = Self::known_control_failure(&error) {
-            Ok(Self::finish_control_output(
-                runtime,
-                key,
-                canonical_ref,
-                output,
-            ))
-        } else {
-            runtime.mark_control_replay_unknown(key);
-            Err(error)
-        }
     }
 
     fn read_position(arguments: &Value) -> OutputPosition {
@@ -1028,7 +960,7 @@ impl Tool for JobsTool {
                                     match router.resolve_control_ref(&ctx, &requested_ref) {
                                         Ok(target) => target,
                                         Err(error) => {
-                                            return Self::finish_control_error(
+                                            return job_control::finish_control_error(
                                                 &self.runtime,
                                                 key,
                                                 None,
@@ -1054,7 +986,7 @@ impl Tool for JobsTool {
                                     )
                                     .await
                                 {
-                                    Ok(Some(output)) => Self::finish_control_output(
+                                    Ok(Some(output)) => job_control::finish_control_output(
                                         &self.runtime,
                                         key,
                                         Some(&canonical),
@@ -1066,7 +998,7 @@ impl Tool for JobsTool {
                                             "resolved Agent control target lost its owner",
                                         ));
                                     }
-                                    Err(error) => Self::finish_control_error(
+                                    Err(error) => job_control::finish_control_error(
                                         &self.runtime,
                                         key,
                                         Some(&canonical),
@@ -1077,7 +1009,7 @@ impl Tool for JobsTool {
                                 let (id, node) = match host.resolve_job_ref(&requested_ref) {
                                     Ok(value) => value,
                                     Err(error) => {
-                                        return Self::finish_control_error(
+                                        return job_control::finish_control_error(
                                             &self.runtime,
                                             key,
                                             None,
@@ -1091,7 +1023,7 @@ impl Tool for JobsTool {
                                 let kind = match host.manager().finite_kind(&id) {
                                     Ok(kind) => kind,
                                     Err(_) => {
-                                        return Self::finish_control_error(
+                                        return job_control::finish_control_error(
                                             &self.runtime,
                                             key,
                                             Some(&canonical),
@@ -1103,7 +1035,7 @@ impl Tool for JobsTool {
                                     (FiniteJobKind::Process, None) => 1,
                                     (_, Some(node)) => node,
                                     (FiniteJobKind::Graph, None) => {
-                                        return Self::finish_control_error(
+                                        return job_control::finish_control_error(
                                             &self.runtime,
                                             key,
                                             Some(&canonical),
@@ -1114,7 +1046,7 @@ impl Tool for JobsTool {
                                     }
                                 };
                                 if mode != AgentSendMode::Auto {
-                                    return Self::finish_control_error(
+                                    return job_control::finish_control_error(
                                         &self.runtime,
                                         key,
                                         Some(&canonical),
@@ -1141,14 +1073,14 @@ impl Tool for JobsTool {
                                             format!("{canonical} rev={} ok", snapshot.sequence);
                                         append_finite_provenance(&host, &id, budget, &mut content)?;
                                         let output = ToolOutput::text(content);
-                                        Self::finish_control_output(
+                                        job_control::finish_control_output(
                                             &self.runtime,
                                             key,
                                             Some(&canonical),
                                             output,
                                         )
                                     }
-                                    Err(error) => Self::finish_control_error(
+                                    Err(error) => job_control::finish_control_error(
                                         &self.runtime,
                                         key,
                                         Some(&canonical),
@@ -1170,6 +1102,7 @@ impl Tool for JobsTool {
                     match claim {
                         ControlReplayDecision::Existing(receipt) => {
                             if let Some(canonical) = receipt.canonical_ref.as_deref() {
+                                let finite_control = self.runtime.cancel_control_scope(&ctx, &host);
                                 let authorized =
                                     if let Some(router) = self.runtime.agent_jobs_router()? {
                                         router.resolve_control_ref(&ctx, canonical)?.is_some()
@@ -1177,7 +1110,12 @@ impl Tool for JobsTool {
                                         false
                                     };
                                 if !authorized {
-                                    let _ = host.resolve_job_ref(canonical)?;
+                                    return self.runtime.finite_cancel_replay_with_scope(
+                                        &ctx,
+                                        &host,
+                                        receipt,
+                                        finite_control,
+                                    );
                                 }
                             }
                             receipt.output
@@ -1186,13 +1124,15 @@ impl Tool for JobsTool {
                             "unknown jobs_cancel outcome; do not retry automatically",
                         ),
                         ControlReplayDecision::New(key) => {
+                            // Capture the finite grant before pluggable routing callbacks.
+                            let finite_control = self.runtime.cancel_control_scope(&ctx, &host);
                             let router = self.runtime.agent_jobs_router()?;
                             let agent_target = match router.as_ref() {
                                 Some(router) => {
                                     match router.resolve_control_ref(&ctx, &requested_ref) {
                                         Ok(target) => target,
                                         Err(error) => {
-                                            return Self::finish_control_error(
+                                            return job_control::finish_control_error(
                                                 &self.runtime,
                                                 key,
                                                 None,
@@ -1216,7 +1156,7 @@ impl Tool for JobsTool {
                                     )
                                     .await
                                 {
-                                    Ok(Some(output)) => Self::finish_control_output(
+                                    Ok(Some(output)) => job_control::finish_control_output(
                                         &self.runtime,
                                         key,
                                         Some(&canonical),
@@ -1228,7 +1168,7 @@ impl Tool for JobsTool {
                                             "resolved Agent cancel target lost its owner",
                                         ));
                                     }
-                                    Err(error) => Self::finish_control_error(
+                                    Err(error) => job_control::finish_control_error(
                                         &self.runtime,
                                         key,
                                         Some(&canonical),
@@ -1236,66 +1176,18 @@ impl Tool for JobsTool {
                                     )?,
                                 }
                             } else {
-                                let (id, node) = match host.resolve_job_ref(&requested_ref) {
-                                    Ok(value) => value,
-                                    Err(error) => {
-                                        return Self::finish_control_error(
-                                            &self.runtime,
-                                            key,
-                                            None,
-                                            error,
-                                        )
-                                    }
-                                };
-                                let canonical_ref = host.job_ref(&id, node)?;
-                                let canonical = canonical_ref.to_string();
-                                self.runtime.bind_control_replay_target(key, &canonical)?;
-                                if node.is_some() {
-                                    return Self::finish_control_error(
-                                        &self.runtime,
+                                self.runtime
+                                    .cancel_finite_claimed(
+                                        &ctx,
+                                        &host,
+                                        FiniteJobCancel {
+                                            reference: &requested_ref,
+                                            revision,
+                                        },
                                         key,
-                                        Some(&canonical),
-                                        Error::Denied(
-                                            "jobs_cancel targets a Job, not a Graph node",
-                                        ),
-                                    );
-                                }
-                                match self.runtime.cancel_checked(&ctx, &id, revision).await {
-                                    Ok((changed, snapshot)) => {
-                                        let mut content = aw_tools::receipt::render_plain(
-                                            aw_tools::receipt::Receipt::Cancel {
-                                                reference: &canonical_ref,
-                                                revision: snapshot.sequence,
-                                                changed,
-                                            },
-                                            budget,
-                                        )
-                                        .map_err(|error| match error {
-                                            aw_tools::toolset::ToolsetError::ResultLimit => {
-                                                Error::Limit(
-                                                    "Job cancellation receipt exceeds current result budget",
-                                                )
-                                            }
-                                            _ => Error::Protocol(
-                                                "cannot render typed Job cancellation receipt",
-                                            ),
-                                        })?;
-                                        append_finite_provenance(&host, &id, budget, &mut content)?;
-                                        let output = ToolOutput::text(content);
-                                        Self::finish_control_output(
-                                            &self.runtime,
-                                            key,
-                                            Some(&canonical),
-                                            output,
-                                        )
-                                    }
-                                    Err(error) => Self::finish_control_error(
-                                        &self.runtime,
-                                        key,
-                                        Some(&canonical),
-                                        error,
-                                    )?,
-                                }
+                                        finite_control,
+                                    )
+                                    .await?
                             }
                         }
                     }
@@ -1349,7 +1241,7 @@ impl Tool for JobsTool {
                             let router =
                                 match self.runtime.agent_jobs_router()? {
                                     Some(router) => router,
-                                    None => return Self::finish_control_error(
+                                    None => return job_control::finish_control_error(
                                         &self.runtime,
                                         key,
                                         None,
@@ -1364,7 +1256,7 @@ impl Tool for JobsTool {
                                     let output = ToolOutput::error(
                                         "denied current Agent has no bounded automatic-work wake authority",
                                     );
-                                    return Ok(Self::finish_control_output_full(
+                                    return Ok(job_control::finish_control_output_full(
                                         &self.runtime,
                                         key,
                                         None,
@@ -1374,7 +1266,7 @@ impl Tool for JobsTool {
                                     ));
                                 }
                                 Err(error) => {
-                                    return Self::finish_control_error(
+                                    return job_control::finish_control_error(
                                         &self.runtime,
                                         key,
                                         None,
@@ -1386,9 +1278,9 @@ impl Tool for JobsTool {
                                 match router.resolve_control_ref(&ctx, &requested_ref) {
                                     Ok(target) => target,
                                     Err(error) => {
-                                        let output =
-                                            Self::known_control_failure(&error).ok_or(error)?;
-                                        return Ok(Self::finish_control_output_full(
+                                        let output = job_control::known_control_failure(&error)
+                                            .ok_or(error)?;
+                                        return Ok(job_control::finish_control_output_full(
                                             &self.runtime,
                                             key,
                                             None,
@@ -1439,7 +1331,7 @@ impl Tool for JobsTool {
                                         }
                                         Err(error) => {
                                             if let Some(output) =
-                                                Self::known_control_failure(&error)
+                                                job_control::known_control_failure(&error)
                                             {
                                                 Self::finish_subscribe_output(
                                                     &self.runtime,
@@ -1459,9 +1351,9 @@ impl Tool for JobsTool {
                                 let (id, node) = match host.resolve_job_ref(&requested_ref) {
                                     Ok(value) => value,
                                     Err(error) => {
-                                        let output =
-                                            Self::known_control_failure(&error).ok_or(error)?;
-                                        return Ok(Self::finish_control_output_full(
+                                        let output = job_control::known_control_failure(&error)
+                                            .ok_or(error)?;
+                                        return Ok(job_control::finish_control_output_full(
                                             &self.runtime,
                                             key,
                                             None,
@@ -1501,7 +1393,9 @@ impl Tool for JobsTool {
                                         )
                                     }
                                     Err(error) => {
-                                        if let Some(output) = Self::known_control_failure(&error) {
+                                        if let Some(output) =
+                                            job_control::known_control_failure(&error)
+                                        {
                                             Self::finish_subscribe_output(
                                                 &self.runtime,
                                                 key,

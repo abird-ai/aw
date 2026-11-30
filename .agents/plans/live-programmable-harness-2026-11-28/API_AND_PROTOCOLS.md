@@ -2992,7 +2992,7 @@ reconciliation and bounded native-to-wire replay are qualified in the latest TOD
 DL-200 SPEC §27.5's older delivered-only shorthand describes Through-ACK; current
 Finish semantics are governed by the original owner and this explicit contract.
 
-### Implemented typed finite Job status (uncommitted)
+### Implemented typed finite Job status (`60a2840`)
 
 Public `finite_job_get::FiniteJobGet<'a>` carries a borrowed reference, optional
 revision, wait milliseconds and optional combined tail bytes.
@@ -3047,6 +3047,68 @@ The actual admitted native Finish consumer now uses typed Get to observe
 settlement with zero delivery credit, then uses the original explicit Finish.
 Independent jobs_get revocation and original journaled reconciliation are tested.
 No owner, replay ledger, wire method, dependency or generic invocation port is added.
+
+### Implemented typed finite Job cancellation (uncommitted)
+
+Public `finite_job_cancel::FiniteJobCancel<'a>` contains a borrowed explicit Job
+reference and optional nonzero revision. The async
+`JobRuntime::cancel_finite(&ToolContext, FiniteJobCancel)` returns the original
+ToolOutput contract. Known pre-effect denials/conflicts are error ToolOutputs;
+interruption and uncertain/post-effect failures remain Errors with factual replay.
+
+```rust
+use aw_tools_adapter::finite_job_cancel::FiniteJobCancel;
+
+let receipt = runtime.cancel_finite(
+    &tool_context,
+    FiniteJobCancel {
+        reference,
+        revision: Some(observed_revision),
+    },
+).await?;
+// Inspect receipt.is_error; an accepted intent does not prove terminality.
+```
+
+The original ControlReplayEntry owner retains Pending/Ready/Unknown state, invocation
+identity, literal-request fingerprint and canonical target. Lookup precedes target
+resolution and fresh effect admission. Pending/Unknown never repeat an effect.
+The wire edge keeps its original fingerprint, including omitted versus null rev,
+and passes its existing claim to the finite leaf. Native None means omitted rev.
+Shared private job_control functions move the original fingerprint/receipt helpers;
+they introduce no ledger or replay policy. Agent/Turn routing remains at the edge.
+
+Exact jobs_cancel Control authority and original namespace/generation/host/owner are
+captured before Actor or pluggable router callbacks and before the original async
+host control queue. Both invocation and causal cancellation stop a queued request.
+No jobs_read/jobs_ack or producer payload permission is required. A Read-effect
+context refuses. Replay authorizes its stored target under the current original
+scope; static pre-effect failures with no target do not require fresh effect admission.
+
+After async preparation, original Tool authority and Actor commit fences enclose
+a nonblocking runtime-state guard and nonblocking original host transition guard.
+These avoid the existing reverse authority lock order. Optional revision is checked
+before the original nonrunning no-op. The original manager reserves public revision
+and records cancellation intent; the matching runner token is selected from that
+same verified namespace and signalled immediately after successful intent.
+
+Cancel requests intent, not terminal settlement or output release. Legacy internal
+cancel remains unchanged. Original Process stop/reap/drain and Job settlement own
+completion; output remains retained with no delivered-prefix credit or ACK.
+
+Failure after revision reservation is uncertain. Successful intent followed by
+snapshot, receipt or provenance/budget failure remains factual committed completion.
+Known compact completion/unchanged errors are retained Ready receipts and remain
+replayable even if the original Job row has expired, with current original scope
+and Control authorization. Ordinary receipts continue to resolve the stored target.
+A faulty Actor gate after entry or an uncertain original transition retains Unknown.
+Interrupted Control still uses original journaled host reconciliation, never an
+automatic retry or a second outcome ledger.
+
+The admitted public native consumer proves independent Cancel denial, retained
+denial replay, fresh revision-checked intent, terminal observation through typed
+Get, accepted replay despite later revision changes, and unchanged output ownership.
+Exact source identities, commands and twenty-six focused tests are in TODO.
+Generic invocation, callback lifetime and broader foundation gates remain open.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

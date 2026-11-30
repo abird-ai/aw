@@ -51,6 +51,8 @@ use std::{
 
 const NODE_WORK_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const SHELL_RESULT_BYTES: usize = 4 * 1024;
+pub(crate) const CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE: &str =
+    "Job cancellation committed; snapshot unavailable; inspect before retry";
 
 struct ShellNodeResult {
     content: String,
@@ -233,6 +235,74 @@ pub struct JobHost {
     parallelism: Arc<GraphParallelism>,
     tool_limits: crate::LocalToolLimits,
     max_graph_nodes: usize,
+}
+
+/// Retains the original async control queue outside authority commit guards.
+pub(crate) struct PreparedCancelControl<'a> {
+    host: &'a JobHost,
+    _control: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl PreparedCancelControl<'_> {
+    pub(crate) fn commit(
+        self,
+        id: &str,
+        expected_revision: Option<u64>,
+        committed: impl FnOnce(),
+    ) -> Result<(bool, Snapshot)> {
+        // Subscription holds transition_gate before checking authority. Never
+        // wait for it while an outer Tool/Actor authority fence is held.
+        let _transition = self
+            .host
+            .transition_gate
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    Error::Conflict("Job transition is in progress")
+                }
+                std::sync::TryLockError::Poisoned(_) => {
+                    Error::Protocol("Job transition gate poisoned")
+                }
+            })?;
+        let before = self
+            .host
+            .manager
+            .get(id)
+            .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
+        if expected_revision.is_some_and(|expected| expected != before.sequence) {
+            return Err(Error::Conflict("stale Job revision"));
+        }
+        if before.journal_unknown {
+            return Err(Error::Conflict(
+                "Job effect is unknown; reconcile before cancellation",
+            ));
+        }
+        if before.lifecycle != aw_tools::filesystem::job::Lifecycle::Running {
+            return Ok((false, before));
+        }
+        self.host
+            .manager
+            .compare_and_bump_revision(id, expected_revision)
+            .map_err(|_| Error::Conflict("stale Job revision"))?;
+        // The public revision is already reserved. Every later failure must
+        // preserve uncertainty rather than claim a proven no-effect refusal.
+        let sequence = self.host.transition_sequence(id).map_err(|_| {
+            Error::Transport("Job cancellation outcome uncertain; inspect before retry")
+        })?;
+        self.host
+            .manager
+            .cancel(id, sequence, |_, _| Ok(()))
+            .map_err(|_| {
+                Error::Transport("Job cancellation outcome uncertain; inspect before retry")
+            })?;
+        committed();
+        let after = self
+            .host
+            .manager
+            .get(id)
+            .map_err(|_| Error::Transport(CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE))?;
+        Ok((true, after))
+    }
 }
 
 struct PreparedGraphNodeExecutor {
@@ -3564,26 +3634,21 @@ impl JobHost {
         id: &str,
         expected_revision: Option<u64>,
     ) -> Result<(bool, Snapshot)> {
-        let _control = self.control_gate.lock().await;
-        let before = self
-            .manager
-            .get(id)
-            .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
-        if expected_revision.is_some_and(|expected| expected != before.sequence) {
-            return Err(Error::Conflict("stale Job revision"));
+        self.prepare_cancel_control()
+            .await
+            .commit(id, expected_revision, || {})
+    }
+
+    pub(crate) async fn prepare_cancel_control(&self) -> PreparedCancelControl<'_> {
+        PreparedCancelControl {
+            host: self,
+            _control: self.control_gate.lock().await,
         }
-        if before.lifecycle != aw_tools::filesystem::job::Lifecycle::Running {
-            return Ok((false, before));
-        }
-        self.manager
-            .compare_and_bump_revision(id, expected_revision)
-            .map_err(|_| Error::Conflict("stale Job revision"))?;
-        self.cancel(id)?;
-        let after = self
-            .manager
-            .get(id)
-            .map_err(|_| Error::Protocol("Job disappeared after cancellation"))?;
-        Ok((true, after))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_control_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.control_gate.lock().await
     }
 
     pub fn revoke(&self, id: &str) -> Result<()> {
@@ -3878,6 +3943,126 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    fn pending_cancel_fixture(temp: &Temp) -> (Arc<JobHost>, String) {
+        fs::write(temp.workspace.join("a.txt"), "retained\n").unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let agent = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        let host = host(temp, &agent, Limits::default());
+        let ctx = context(&agent, actor, "pending-cancel");
+        let prepared = host
+            .prepare(
+                &ctx,
+                &serde_json::json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+            )
+            .unwrap();
+        let id = host.admit(prepared).unwrap();
+        host.expose(&id).unwrap();
+        (host, id)
+    }
+
+    #[tokio::test]
+    async fn finite_cancel_host_contention_and_stale_revision_are_pre_effect() {
+        let temp = Temp::new();
+        let (host, id) = pending_cancel_fixture(&temp);
+        let before = host.manager.get(&id).unwrap();
+        let prepared = host.prepare_cancel_control().await;
+        let transition = host.transition_gate.lock().unwrap();
+        let signalled = AtomicBool::new(false);
+        assert!(matches!(
+            prepared.commit(&id, Some(before.sequence), || signalled
+                .store(true, Ordering::SeqCst)),
+            Err(Error::Conflict("Job transition is in progress"))
+        ));
+        assert_eq!(host.manager.get(&id).unwrap().sequence, before.sequence);
+        assert!(!signalled.load(Ordering::SeqCst));
+        drop(transition);
+        assert!(matches!(
+            host.prepare_cancel_control()
+                .await
+                .commit(&id, Some(before.sequence + 1), || signalled
+                    .store(true, Ordering::SeqCst)),
+            Err(Error::Conflict("stale Job revision"))
+        ));
+        assert_eq!(host.manager.get(&id).unwrap().sequence, before.sequence);
+        let (changed, after) = host
+            .prepare_cancel_control()
+            .await
+            .commit(&id, Some(before.sequence), || {
+                assert!(host.manager.get(&id).unwrap().sequence > before.sequence);
+                signalled.store(true, Ordering::SeqCst);
+            })
+            .unwrap();
+        assert!(changed);
+        assert!(signalled.load(Ordering::SeqCst));
+        let (changed, repeated) = host
+            .prepare_cancel_control()
+            .await
+            .commit(&id, Some(after.sequence), || {
+                panic!("idempotent cancellation must not signal again")
+            })
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(repeated.sequence, after.sequence);
+    }
+
+    #[tokio::test]
+    async fn finite_cancel_host_retains_committed_fact_when_snapshot_disappears() {
+        let temp = Temp::new();
+        let (host, id) = pending_cancel_fixture(&temp);
+        let token = CancellationToken::new();
+        let result = host.prepare_cancel_control().await.commit(&id, None, || {
+            token.cancel();
+            // Original owner settles and expires the pending node after intent.
+            let sequence = host.manager.current_sequence(&id).unwrap() + 1;
+            host.manager.skip(&id, 1, sequence, |_, _| Ok(())).unwrap();
+            host.manager.expire_terminal(&id).unwrap();
+        });
+        assert!(token.is_cancelled());
+        assert!(matches!(
+            result,
+            Err(Error::Transport(CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE))
+        ));
+    }
+
+    #[tokio::test]
+    async fn finite_cancel_host_revision_reservation_failure_is_uncertain() {
+        let temp = Temp::new();
+        let (host, id) = pending_cancel_fixture(&temp);
+        let before = host.manager.get(&id).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let manager = host.manager.clone();
+        let original_id = id.clone();
+        let original = std::thread::spawn(move || {
+            let sequence = manager.current_sequence(&original_id).unwrap() + 1;
+            manager.cancel(&original_id, sequence, |_, _| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let signalled = AtomicBool::new(false);
+        let result = host
+            .prepare_cancel_control()
+            .await
+            .commit(&id, Some(before.sequence), || {
+                signalled.store(true, Ordering::SeqCst)
+            });
+        release_tx.send(()).unwrap();
+        original.join().unwrap().unwrap();
+        assert!(matches!(
+            result,
+            Err(Error::Transport(
+                "Job cancellation outcome uncertain; inspect before retry"
+            ))
+        ));
+        assert!(host.manager.get(&id).unwrap().sequence > before.sequence);
+        assert!(!signalled.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
