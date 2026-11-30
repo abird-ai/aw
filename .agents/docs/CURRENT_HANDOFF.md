@@ -6,7 +6,89 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 
-## Current finite Job payload-read lifetime checkpoint — 2026-11-30
+## Current typed finite Job read checkpoint — 2026-11-30
+
+Signed entry HEAD: `90c3ff9d23487b6e24e41f96de637799d7bf969b`
+(`fix(jobs): retain exact payload read lifetime`), exact parent
+`3486a5affa91b9c6a8b657d1aee9619b68c76faf`, author time **08:36:00 +08:00**.
+All 10 owned hashes matched the prior 12-test checkpoint; exact tree, SSH signature
+and expected-parent publication verified. Unrelated staging stayed opaque.
+
+The **uncommitted typed finite-read operation** exposes FiniteJobRead,
+JobReadEncoding and existing OutputPosition/OutputStream through the public
+finite_job_read module. JobRuntime::read_finite borrows original ToolContext and
+returns existing ToolOutput. Native callers need no JSON request or private imports.
+The operation checks bounded references, original configured page/wait limits,
+Tail+wait and Graph-root rules, and the original invocation result ceiling.
+
+Original rendering, stream selection and waits moved into one semantic leaf.
+JobsTool keeps Agent-history routing and wire parsing, then calls the same
+operation with its original pre-router host. Public native calls capture the
+original host at their own entry. The existing JobPayloadRead remains across
+waits/projection, whole-result validation, final authority check and original
+delivery credit. Successful credit describes bytes returned to this native caller;
+it does not claim later model delivery. Reading never ACKs. No owner or ledger
+was added; the lifetime guard and original Control paths are unchanged.
+
+An external integration test uses public APIs and real Agent::prompt dispatch:
+original batch creates a retained result, then an admitted native Tool reads it
+only after source-bearing ToolStarted acknowledgment. Its 512-byte registration
+ceiling bounds output/credited raw bytes. Four invalid typed bounds refuse without
+credit. Revoked jobs_read refuses despite the wrapper's own grant, preserves
+original Interrupted/no-output/failed-Turn facts, and a fresh grant permits reading.
+
+**16 distinct tests pass:** original lifetime regressions 3, existing authority/
+wait/budget/audience/profile regressions 9, rendering tests 3 and the new public
+native consumer 1. Strict adapter Clippy, default/minimal CLI and kernel alloc pass;
+dependency counts/exclusions remain 94/249/1. Minimal retains only
+configured_agent_options/local_provider_account warnings. Rust/Cargo 1.95.0.
+The native fixture corrected two assumptions: original execution failure has no
+ToolOutput, and AW profiles can only narrow the built-in wait ceiling. Its final
+2,000 ms profile accepts ready reads and rejects 2,001 ms; no runtime limit changed.
+All owned job stdout/stderr were consumed/ACKed; source review passed.
+
+**Git checkpoint:** main, **23 ahead / 0 behind** recorded origin/main at
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch/push. Eleven owned paths:
+nine tracked modifications and two new untracked Rust files; owned index empty.
+Rust: adapter src/{finite_job_read,jobs_tools,lib}.rs and tests/finite_job_read.rs;
+seven existing plan/handoff docs. No manifest/lock/dependency, Store/schema, wire
+or Process ABI change. Product 0.15.0 and Store71/conditional archive5/replica6/
+JSONL2/portableAW2 remain. Historical §12/Appendix A retain their exact bytes.
+No second commit, new worktree, UX/staging or frozen physical Sandbox change.
+
+**Next bounded step:** qualify and extract typed Through-ACK through the original
+Job owner, then handle Finish separately. Start with JobsKind::Ack,
+JobRuntime::with_control_commit and JobManager::acknowledge_delivered_output.
+Keep exact OutputOwner, contiguous delivered-prefix proof, monotonic ACK and
+journal/transition fences. Require the original jobs_ack Control grant and
+appropriate outer Tool effect admission; a Read wrapper must not describe this
+mutation.
+
+Before exposing it, bind the existing runtime host/generation and cancellation
+through the original commit boundary. Preserve factual outcomes if physical
+cleanup or receipt/provenance rendering fails after logical ACK: the current
+manager can commit acknowledgment before cleanup returns an error, and the
+adapter's broad Denied mapping must not imply proven no effect. Reuse existing
+with_revalidated_binding/with_peer_tool_commit and post-entry uncertainty handling.
+
+ACK does not use the Send/Cancel/Subscribe replay ledger. Reuse its original
+idempotent manager receipt; do not add a second ledger for extraction. Finish's
+all-target/known-terminal validation and physical cleanup need separate coverage.
+Select existing Control revocation, post-effect gate, delivered-prefix and
+journal-unknown tests only when implementing that mutation boundary.
+
+Generic ctx.tools.call, Hook/Context invocation ports, callback-completion expiry,
+complete root causal limits and Process ABI3 remain open. The typed read method
+does not supply missing nested Tool admission to Prompt/ToolCall/ToolResult.
+
+General visibility replacement, broader roles/Route/Context, pipeline/controller
+Strategy, State values/CAS/migration, independent auxiliary selection, admitted
+old/new overlap, continuation/State retirement and full HP-1–3/V1–V7 remain open.
+Pinned Rust 1.98.1 and broader workspace/platform/performance checks are unqualified.
+
+## Prior finite Job payload-read lifetime checkpoint — 2026-11-30
+
+This prior pre-commit snapshot is now signed in 90c3ff9 as recorded above.
 
 Signed entry HEAD: `3486a5affa91b9c6a8b657d1aee9619b68c76faf`
 (`feat(harness): expose scoped tools to context programs`), exact parent

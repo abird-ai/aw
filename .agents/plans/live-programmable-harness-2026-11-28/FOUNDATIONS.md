@@ -1642,7 +1642,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   pass as recorded in TODO. Native call, broader roles, independent auxiliary
   selection, admitted overlap, retirement and HP-1–3 remain open.
 
-### Implemented finite Job payload-read lifetime (uncommitted)
+### Implemented finite Job payload-read lifetime (`90c3ff9`)
 
 - Internal JobPayloadRead borrows original runtime/ToolContext and retains exact
   existing host/generation, Job ID and jobs_read binding; no new owner or ledger.
@@ -1657,6 +1657,22 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - This is an internal foundation, not generic Tool invocation or a Hook port.
   Final authority checks and credit remain separate. Public callback lifetime,
   root causal limits, typed finite-read extraction and ABI3 remain open.
+
+### Implemented typed finite Job read operation (uncommitted)
+
+- Public FiniteJobRead/JobReadEncoding and reused OutputPosition/OutputStream feed
+  JobRuntime::read_finite under original ToolContext; result is existing ToolOutput.
+- One semantic leaf owns configured bounds, original rendering/waits and complete
+  result validation. JobsTool delegates after Agent-history routing, retaining its
+  original pre-router host; native entry captures its own original host.
+- Existing JobPayloadRead and original delivery credit remain; success certifies
+  bytes returned to the native caller, never an implicit ACK or later model reply.
+- An external public consumer runs through actual Agent admission/ToolStarted,
+  registered 512-byte ceiling, invalid typed bounds and independent peer authority.
+  Original failure facts and fresh-grant recovery remain.
+- Sixteen focused tests and strict feature/dependency checks pass as recorded in
+  TODO. Typed Through-ACK is the next bounded Control audit; Finish follows.
+  Generic Tool invocation, callback expiry, causal limits and HP-1–3 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

@@ -2,7 +2,7 @@
 
 Design base: `a47492f45813f1e85f85e706e7f33292f0c3e6f0`
 Implementation baseline: `746101e2f60f14146d86f641b453b1baae848713`
-Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Keyed native activation changes instructions/limits over the same installed components with exact restart restoration. Configured shared Control, attached Rust and MCP now activate compatible candidates through the original adopted Agent driver. EventType, EventHandler, Hook and View definitions share atomic native extension publication with coherent snapshots and exact local handles. Registered Hook revisions, ordered native Turn-hook replacement, original-driver native resolution and exact routing admission are committed through signed `f33c8c2`; focused adapter/Store, strict feature and dependency checks passed. Optional trusted native preparation on the original adopted Agent driver now enables changed selections through configured shared Control, attached Rust and MCP, with native preparation outside admission and original final checks. Routing classifier Hook admission captures exact native scope and records private evidence through its original operation owner. Signed planner checkpoint `fa43de2` checks exact native scope against its original parent Turn and records private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer continuation applies that contract through original policy/joined-evidence owners and retains unsettled review custody in harness activation. The Summary continuation captures exact plan-target scope, establishes original ContextFlow intent before Hooks, retains private admission and adds indexed target quiescence through schema 67. The side/title continuation now captures exact native Step admission and the original context validator through indexed original auxiliary facts and Process recovery (schema 68). Original Runtime Hook reservations now retain exact Turn/deadline custody until receiver abandonment, with a fenced read-only per-Actor HookCustody projection from original maps; real native parked/idle closure scenarios qualify that boundary while existing admission still drains work. Signed checkpoint `044d82d` makes the live close owner refuse retained Hook custody before terminal publication and expose original fenced diagnostics, preserving Closing and original cleanup/retry. Signed checkpoint `f1ad21c` adds checked native State declarations retaining exact application owner Arcs through the original registry and snapshot preparation, with separate interface/schema versions and expected semantic/scope contracts. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Signed checkpoint `d0b1fd5` adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter. Signed checkpoint `ac016eb` binds pending-context captures to original admission; signed `dc7dce8` preserves durable order, repetitions and empty evidence through ContextFlow, archive and replication (Store schema 69). Signed checkpoint `5ee840e` adds native ContextProgram ordering; signed `51ce053` adds explicit selected/discarded partitions under original full-set authority and admission. Signed checkpoint `1a6063b` adds exact bounded UTF-8 prefixes with per-occurrence evidence through Store schema 70, archive v4 and replica v5, retaining legacy full-text representations. Signed checkpoint `ba2caac` registers native Context implementations through the original ExtensionRegistry, retains checked snapshot selections, and replaces selected Context roots through the original Agent and adopted driver. Unchanged handles and component dependencies remain exact; original CAS/replay, current authority and self-MCP busy refusal remain. Signed checkpoint `bfcb442` retains exact admitted Context across original unfrozen authority-segment rebuilds, with explicit Store Pending/Admitted scope and current source checks. Signed checkpoint `8e8afc4` adds checked native original-loop scheduling Strategy through existing ToolParallelism lifecycles and the adopted driver. Signed checkpoint `d3cc03a` captures checked native Toolset selections from the original ToolRegistry, stages original-owner/registration proof before CAS, and fences undeclared provider batches before Tool validation/Hooks/intents/effects. Signed checkpoint `d9ee39d` selects an already-authorized model on the same original account/provider through checked native Route preparation, aligning effective Agent identity and next-Turn driver selection without new grants. Signed checkpoint `09e2857` records bounded typed Tool declaration evidence through original invocation admission, settlement and recovery, retaining legacy unknown and explicit empty under Store71/conditional JSONL2/archive5/portable AW2/replica6. Signed checkpoint `e5c25dd` exposes scoped read-only native Tool inspection during original Prompt callbacks, using exact host-captured registrations and current ToolPolicy/Envelope authority. Signed checkpoint `0897070` forwards explicit optional scopes through typed InstructionProgram/InstructionHook. Signed checkpoint `cf510a2` adds separately host-authorized native Prompt visibility restriction, preserving original grants and final declaration evidence with preparation-local monotone composition. Signed checkpoint `9477781` supplies scoped read-only metadata at original ToolCall/ToolResult callbacks, bound to actual originating invocation declarations and current authority. Signed checkpoint `3486a5a` adds explicit optional ContextProgram Tool inspection over original captured ContextBlocks, with owner checks at configuration, selected/retained preparation and each callback. Its view is prospective before Prompt Hooks; mutation remains Prompt-only and original ContextFlow admission/evidence remains authoritative. The uncommitted internal finite Job read capability retains original runtime generation/host, exact peer grant and cancellation through canonical reads and Process tails, preserving original producer proof, budgets, delivery credit and post-close inspection. Typed finite-read extraction and a real admitted native consumer are next; generic invocation and public callback lifetime remain open. Unchanged dependencies/custody, participant Input captures and current authority remain original. Broader Route/Tool facets and pipeline/controller Strategy remain open. Broader source selection and new mid-Turn Context admission remain open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain pending.
+Status: HP-1 in progress; native, shared control-v2, attached Rust and MCP expose original Agent operations, revision-checked close, bounded staged Inputs, repeatable Agent/Turn snapshots and bounded observation waits. The MCP CLI drives its original root Agent with joined shutdown. HP-2 now has normalized composition, frozen native preparation and durable private candidates through prepare/get/fork/diff. Initial frozen native adoption and exact Turn association are implemented. Original pipeline and retry constraints preserve admitted selection across steps and retry forks. Routing carries those constraints into working admission; planner and child routing source authority is retained. Keyed native activation changes instructions/limits over the same installed components with exact restart restoration. Configured shared Control, attached Rust and MCP now activate compatible candidates through the original adopted Agent driver. EventType, EventHandler, Hook and View definitions share atomic native extension publication with coherent snapshots and exact local handles. Registered Hook revisions, ordered native Turn-hook replacement, original-driver native resolution and exact routing admission are committed through signed `f33c8c2`; focused adapter/Store, strict feature and dependency checks passed. Optional trusted native preparation on the original adopted Agent driver now enables changed selections through configured shared Control, attached Rust and MCP, with native preparation outside admission and original final checks. Routing classifier Hook admission captures exact native scope and records private evidence through its original operation owner. Signed planner checkpoint `fa43de2` checks exact native scope against its original parent Turn and records private paid-admission evidence. Signed checkpoint `dfa016a` includes Reviewer, Summary, side/title and original Hook custody. Its reviewer continuation applies that contract through original policy/joined-evidence owners and retains unsettled review custody in harness activation. The Summary continuation captures exact plan-target scope, establishes original ContextFlow intent before Hooks, retains private admission and adds indexed target quiescence through schema 67. The side/title continuation now captures exact native Step admission and the original context validator through indexed original auxiliary facts and Process recovery (schema 68). Original Runtime Hook reservations now retain exact Turn/deadline custody until receiver abandonment, with a fenced read-only per-Actor HookCustody projection from original maps; real native parked/idle closure scenarios qualify that boundary while existing admission still drains work. Signed checkpoint `044d82d` makes the live close owner refuse retained Hook custody before terminal publication and expose original fenced diagnostics, preserving Closing and original cleanup/retry. Signed checkpoint `f1ad21c` adds checked native State declarations retaining exact application owner Arcs through the original registry and snapshot preparation, with separate interface/schema versions and expected semantic/scope contracts. Signed checkpoint `c36009d` runs selected native side/title Prompt Hooks after original auxiliary intent, preserving fixed Prompt execution once, the immutable admitted input anchor and original authority/settlement. Signed checkpoint `d0b1fd5` adds typed native InstructionProgram/InstructionProjection authoring through the existing Prompt Hook adapter. Signed checkpoint `ac016eb` binds pending-context captures to original admission; signed `dc7dce8` preserves durable order, repetitions and empty evidence through ContextFlow, archive and replication (Store schema 69). Signed checkpoint `5ee840e` adds native ContextProgram ordering; signed `51ce053` adds explicit selected/discarded partitions under original full-set authority and admission. Signed checkpoint `1a6063b` adds exact bounded UTF-8 prefixes with per-occurrence evidence through Store schema 70, archive v4 and replica v5, retaining legacy full-text representations. Signed checkpoint `ba2caac` registers native Context implementations through the original ExtensionRegistry, retains checked snapshot selections, and replaces selected Context roots through the original Agent and adopted driver. Unchanged handles and component dependencies remain exact; original CAS/replay, current authority and self-MCP busy refusal remain. Signed checkpoint `bfcb442` retains exact admitted Context across original unfrozen authority-segment rebuilds, with explicit Store Pending/Admitted scope and current source checks. Signed checkpoint `8e8afc4` adds checked native original-loop scheduling Strategy through existing ToolParallelism lifecycles and the adopted driver. Signed checkpoint `d3cc03a` captures checked native Toolset selections from the original ToolRegistry, stages original-owner/registration proof before CAS, and fences undeclared provider batches before Tool validation/Hooks/intents/effects. Signed checkpoint `d9ee39d` selects an already-authorized model on the same original account/provider through checked native Route preparation, aligning effective Agent identity and next-Turn driver selection without new grants. Signed checkpoint `09e2857` records bounded typed Tool declaration evidence through original invocation admission, settlement and recovery, retaining legacy unknown and explicit empty under Store71/conditional JSONL2/archive5/portable AW2/replica6. Signed checkpoint `e5c25dd` exposes scoped read-only native Tool inspection during original Prompt callbacks, using exact host-captured registrations and current ToolPolicy/Envelope authority. Signed checkpoint `0897070` forwards explicit optional scopes through typed InstructionProgram/InstructionHook. Signed checkpoint `cf510a2` adds separately host-authorized native Prompt visibility restriction, preserving original grants and final declaration evidence with preparation-local monotone composition. Signed checkpoint `9477781` supplies scoped read-only metadata at original ToolCall/ToolResult callbacks, bound to actual originating invocation declarations and current authority. Signed checkpoint `3486a5a` adds explicit optional ContextProgram Tool inspection over original captured ContextBlocks, with owner checks at configuration, selected/retained preparation and each callback. Its view is prospective before Prompt Hooks; mutation remains Prompt-only and original ContextFlow admission/evidence remains authoritative. Signed checkpoint `90c3ff9` retains original runtime generation/host, exact peer grant and cancellation through canonical finite reads and Process tails, preserving original producer proof, budgets, delivery credit and post-close inspection. The uncommitted typed finite Job read operation shares configured validation, rendering, waits and original delivery credit between JobsTool and a public native API qualified through actual Agent admission. Typed Through-ACK is next; generic invocation and public callback lifetime remain open. Unchanged dependencies/custody, participant Input captures and current authority remain original. Broader Route/Tool facets and pipeline/controller Strategy remain open. Broader source selection and new mid-Turn Context admission remain open. Concrete State values/CAS/migration, independent policy-guardian/delegated selection, overlapping admitted old/new execution and generalized state/retirement remain pending.
 HP-1–3 foundation exit remains open.
 Map: [IMPLEMENTATION](IMPLEMENTATION.md) · Contracts: [API_AND_PROTOCOLS](API_AND_PROTOCOLS.md)
 
@@ -453,15 +453,26 @@ Unrelated staging stayed opaque. Local only, no fetch or push.
 - [x] Validate fixed, selected and retained Context before publication and callback entry; preserve original prospective/current-authority and capture/admission boundaries.
 - [x] Qualify the metadata-driven recipe, exact prefix evidence, independently stale restart scope and original Store authority; pass 12 distinct tests and strict feature/dependency checks.
 
-## Uncommitted
+### `90c3ff9d23487b6e24e41f96de637799d7bf969b` — finite Job payload-read lifetime (signed)
 
-### Finite Job payload-read lifetime
+Exact parent `3486a5affa91b9c6a8b657d1aee9619b68c76faf`; author time
+**2026-11-30 08:36:00 +08:00**. All ten owned hashes matched the prior twelve-test
+checkpoint; exact tree, SSH signature and expected-parent publication verified.
+Unrelated staging stayed opaque. Local only, no fetch or push.
 
 - [x] Retain exact original runtime generation/host/Job and peer binding through canonical finite jobs_read and optional Process status tails.
-- [x] Recheck original scope/owner/cancellation, live Actor, producer proof and peer binding; retain original budgets, delivery credit and post-close inspection.
-- [x] Demonstrate old-code failures and corrected scope-round-trip, cancellation and revoke/regrant behavior without disclosure or ACK proof.
-- [ ] Extract typed finite-read projection under its original owner and select an actually admitted native consumer before exposing an author port.
-- [ ] Complete native Tool invocation, general visibility replacement and wider roles; independent auxiliary selection, admitted overlap, retirement and HP-1–3 remain open.
+- [x] Recheck original scope/owner/cancellation, live Actor, producer proof and peer binding; preserve budgets, delivery credit and post-close inspection.
+- [x] Demonstrate old-code failures and corrected scope-round-trip/cancellation/regrant refusal without disclosure or ACK proof; twelve focused tests and strict checks passed.
+
+## Uncommitted
+
+### Typed finite Job read operation
+
+- [x] Expose FiniteJobRead and JobRuntime::read_finite with existing result/budget types and original current authority.
+- [x] Share original finite rendering/waits/delivery accounting with JobsTool while preserving pre-router host capture and Agent-history routing.
+- [x] Qualify a public native consumer through actual Agent admission/ToolStarted, bounded credit, typed bounds and independent peer grants; sixteen focused tests and strict checks passed.
+- [ ] Qualify typed Through-ACK against original commit/lifetime/factual-outcome owners; Finish remains separate.
+- [ ] Complete generic Tool invocation, callback lifetime, causal limits and wider roles; independent auxiliary selection, admitted overlap, retirement and HP-1–3 remain open.
 
 ### Plan and coordination
 
@@ -5886,6 +5897,156 @@ control replay/fingerprints and factual uncertainty paths. Do not broaden them
 while extracting reads. No direct Tool::execute shortcut, duplicate ledger,
 Hook Job port or generic ctx.tools.call. Wider role ports, complete invocation
 scopes/causal limits and Process ABI3 remain open.
+
+General visibility replacement, broader roles/Route/Context, pipeline/controller
+Strategy, State values/CAS/migration, independent auxiliary selection, admitted
+old/new overlap, continuation/State retirement and full HP-1–3/V1–V7 remain open.
+Pinned Rust 1.98.1 and broader workspace/platform/performance checks remain
+unqualified.
+
+### Signed finite-read lifetime and typed native operation — 2026-11-30
+
+**Entry commit:** `90c3ff9d23487b6e24e41f96de637799d7bf969b`
+(`fix(jobs): retain exact payload read lifetime`), exact parent
+`3486a5affa91b9c6a8b657d1aee9619b68c76faf`; author time
+**2026-11-30 08:36:00 +08:00**. All ten owned hashes matched the prior twelve-test
+checkpoint. Exact tree, configured SSH signature and expected-parent publication
+verified; unrelated staging stayed opaque. Main 23 ahead / 0 behind recorded
+origin/main at `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch/push.
+
+**Delivered after commit, uncommitted:**
+
+- Public finite_job_read exports FiniteJobRead<'a>, JobReadEncoding and original
+  OutputPosition/OutputStream. new(reference) defaults to natural view, offset0,
+  configured raw-page size, text and no wait. JobRuntime::read_finite borrows
+  original ToolContext and returns existing ToolOutput without JSON dispatch.
+- The semantic operation validates bounded reference, configured raw page and
+  wait, Tail+wait and Graph-root constraints, and original captured serialized
+  budget. Original renderer, Graph projection, stream/status waits and selection
+  move into one leaf; Get/ACK reuse shared helpers.
+- JobsTool retains Agent-history routing and wire parsing, then passes the host
+  captured before the router await into the shared private entry. Native entry
+  captures its own original host. No namespace retargeting across that await.
+- Existing JobPayloadRead remains through waits/projection, complete result
+  validation and final authority check before original delivered-prefix credit.
+  Successful native return certifies that caller's received bytes, not later
+  model disclosure. Reading never ACKs; original Control effects are unchanged.
+- Public integration code runs original Agent::prompt with configured batch and
+  an independently registered native Tool. Source-bearing ToolStarted is
+  acknowledged before native entry. The 512-byte registration ceiling bounds
+  base64 output and exact raw credit; excess bytes cannot be ACKed.
+- Four typed requests refuse before delivery: zero raw page, page above profile,
+  wait above narrowed profile, Tail+wait. Independent jobs_read revocation
+  refuses despite the wrapper grant; original Interrupted/no-output/failed-Turn
+  facts remain. Fresh grant permits another read. Ready data accepts the actual
+  configured 2,000 ms wait and rejects 2,001 ms.
+
+**Focused validation — Rust/Cargo 1.95.0, locked/offline:**
+
+Shell fixtures used the observed executable through their existing AW_BASH input:
+`/nix/store/9g53s4a9kv7k5xbfjhyaxjymgw62di6r-bash-interactive-5.3p9/bin/bash`.
+
+Library tests use
+`cargo test -p aw-tools-adapter --no-default-features --lib --locked --offline <filter> -- --test-threads=1`.
+Individual fully qualified filters add `--exact`; module filters do not.
+
+| Filter | Result |
+|---|---|
+| `finite_payload_` | 3 passed |
+| `job_tools::tests::jobs_get_tail_requires_independent_live_read_envelope` | 1 passed |
+| `job_tools::tests::revoking_read_during_stream_wait_prevents_secret_delivery_or_credit` | 1 passed |
+| `job_tools::tests::finite_jobs_read_only_credits_the_final_bounded_page` | 1 passed |
+| `job_tools::tests::finite_jobs_read_waits_for_bytes_then_eof_without_ack` | 1 passed |
+| `job_tools::tests::finite_job_wait_cancellation_does_not_cancel_the_underlying_process` | 1 passed |
+| `job_tools::tests::finite_job_namespace_is_single_agent_audience_and_actor_bound` | 1 passed |
+| `job_tools::tests::unknown_journal_get_returns_promptly_and_read_wait_does_not_claim_eof` | 1 passed |
+| `job_tools::tests::late_attached_graph_result_wakes_reader_and_only_credits_delivery` | 1 passed |
+| `job_tools::tests::unified_jobs_read_omitted_limit_uses_shared_page_default` | 1 passed |
+| `jobs_tools::delivery_tests::` | 3 passed |
+
+Public native consumer:
+
+```sh
+cargo test -p aw-tools-adapter --no-default-features --test finite_job_read --locked --offline -- --test-threads=1
+```
+
+**16 distinct tests passed:** fifteen library regressions and one public native
+consumer. Reruns are not counted twice; prior Store/host-driver qualification
+remains signed and was not rerun for this adapter-only change.
+
+Strict/build checks passed:
+
+```sh
+cargo check -p aw-tools-adapter --no-default-features --lib --locked --offline
+cargo clippy -p aw-tools-adapter --no-default-features --lib --locked --offline --no-deps -- -D warnings
+cargo check -p aw-cli --bin aw --locked --offline
+cargo check -p aw-cli --bin aw --no-default-features --features minimal --locked --offline
+cargo check -p aw-agent-kernel --no-default-features --features alloc --locked --offline
+```
+
+Minimal retains only configured_agent_options/local_provider_account warnings.
+Normal dependency names checked with `cargo tree -p <package>
+--no-default-features --features <feature> -e normal --prefix none --format '{p}'
+--locked --offline`: host+harness 94, CLI+minimal 249, kernel+alloc 1.
+Host/minimal exclude aw-store/rusqlite/libsqlite3-sys; kernel additionally excludes
+tokio/aw-agent-core. All four Rust files pass edition2021 rustfmt with
+skip_children=true; scoped whitespace, manifest/lock and historical-map checks pass.
+
+**Fixture corrections:** the first public test expected an error ToolOutput;
+the original Agent instead retained an Interrupted ToolFinished with no output
+and a failed Turn. The assertion now checks those factual outcomes. The next
+fixture tried a 60,000 ms wait profile; original AW LocalToolLimits correctly
+refused widening its built-in ceiling. A narrowed 2,000 ms profile now proves the
+typed operation uses actual host configuration. No production error handling,
+limit, authority or validation rule was weakened. The final test recompiled and passed.
+
+Independent source review found no blocker. All owned durable-job stdout/stderr
+were consumed from offset zero and ACKed:
+
+| Job | Result |
+|---|---|
+| `06649718-4f78-4fb5-8c84-e64260be7113` | Signed exact entry commit |
+| `91edaa37-9b1f-4f98-8d46-958c84c78dd1` | Initial adapter library check passed |
+| `90783118-2e9e-4774-ab46-7a4102033463` | Native fixture error-output assumption failed |
+| `1573afdf-3a1a-425b-ab68-bc1c000107d1` | Original AW wait ceiling refused widened fixture |
+| `874f0511-b473-4716-ae75-2a90987d6ad7` | Final public native test passed |
+| `5d34be8f-aeda-466c-933f-3a58a23c62c8` | Fifteen library tests and strict/build checks passed |
+
+**Owned checkpoint:** eleven paths, owned index empty. Nine tracked modifications:
+adapter src/{jobs_tools,lib}.rs and seven existing docs. Two new untracked files:
+adapter src/finite_job_read.rs and tests/finite_job_read.rs. The signed runtime
+lifetime implementation and its tests remain unchanged.
+
+No dependency/manifest/lock, Store/schema, wire or Process ABI change.
+Product 0.15.0 and Store71/conditional archive5/replica6/JSONL2/portableAW2 remain.
+Full handoff §12 and Appendix A are byte-identical to entry HEAD. No second
+commit/push, tag, release, deployment, history rewrite or new worktree.
+UX/staging, unrelated work and frozen physical Sandbox remain preserved.
+
+**Next bounded step:** qualify and extract typed Through-ACK through the original
+Job owner, then handle Finish separately. Start with JobsKind::Ack,
+JobRuntime::with_control_commit and JobManager::acknowledge_delivered_output.
+Keep exact OutputOwner, contiguous delivered-prefix proof, monotonic ACK and
+journal/transition fences. Require the original jobs_ack Control grant and
+appropriate outer Tool effect admission; a Read wrapper must not describe this
+mutation.
+
+Before exposing it, bind the existing runtime host/generation and cancellation
+through the original commit boundary. Preserve factual outcomes if physical
+cleanup or receipt/provenance rendering fails after logical ACK: the current
+manager can commit acknowledgment before cleanup returns an error, and the
+adapter's broad Denied mapping must not imply proven no effect. Reuse existing
+with_revalidated_binding/with_peer_tool_commit and post-entry uncertainty handling.
+
+ACK does not use the Send/Cancel/Subscribe replay ledger. Reuse its original
+idempotent manager receipt; do not add a second ledger for extraction. Finish's
+all-target/known-terminal validation and physical cleanup need separate coverage.
+Select existing Control revocation, post-effect gate, delivered-prefix and
+journal-unknown tests only when implementing that mutation boundary.
+
+Generic ctx.tools.call, Hook/Context invocation ports, callback-completion expiry,
+complete root causal limits and Process ABI3 remain open. The typed read method
+does not supply missing nested Tool admission to Prompt/ToolCall/ToolResult.
 
 General visibility replacement, broader roles/Route/Context, pipeline/controller
 Strategy, State values/CAS/migration, independent auxiliary selection, admitted
