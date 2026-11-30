@@ -139,6 +139,18 @@ pub struct SubscriptionUpdate {
     pub active: bool,
 }
 
+impl core::fmt::Display for SubscriptionUpdate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "subscription={} generation={}{}",
+            if self.active { "active" } else { "cleared" },
+            self.generation,
+            if self.changed { "" } else { " unchanged" }
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceEventSubscription {
     pub recipient_ref: String,

@@ -106,7 +106,7 @@ impl JobRuntime {
             },
         )?;
         // Replay lookup precedes contextual target resolution or effect admission.
-        let output = match self.claim_control_replay(ctx, "jobs.send", fingerprint)? {
+        let output = match self.claim_control_replay(ctx, &host, "jobs.send", fingerprint)? {
             ControlReplayDecision::Existing(receipt) => {
                 return self.replay_finite_send(ctx, &host, receipt);
             }

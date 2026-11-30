@@ -263,18 +263,7 @@ impl PreparedCancelControl<'_> {
     ) -> Result<(bool, Snapshot)> {
         // Subscription holds transition_gate before checking authority. Never
         // wait for it while an outer Tool/Actor authority fence is held.
-        let _transition = self
-            .host
-            .transition_gate
-            .try_lock()
-            .map_err(|error| match error {
-                std::sync::TryLockError::WouldBlock => {
-                    Error::Conflict("Job transition is in progress")
-                }
-                std::sync::TryLockError::Poisoned(_) => {
-                    Error::Protocol("Job transition gate poisoned")
-                }
-            })?;
+        let _transition = self.host.try_transition()?;
         let before = self
             .host
             .manager
@@ -349,18 +338,7 @@ impl<'a> PreparedSendControl<'a> {
     }
 
     pub(crate) fn commit(self, expected_revision: Option<u64>) -> Result<CommittedSendControl<'a>> {
-        let _transition = self
-            .host
-            .transition_gate
-            .try_lock()
-            .map_err(|error| match error {
-                std::sync::TryLockError::WouldBlock => {
-                    Error::Conflict("Job transition is in progress")
-                }
-                std::sync::TryLockError::Poisoned(_) => {
-                    Error::Protocol("Job transition gate poisoned")
-                }
-            })?;
+        let _transition = self.host.try_transition()?;
         let inputs = self
             .host
             .process_inputs
@@ -767,6 +745,19 @@ impl JobHost {
         })
     }
 
+    fn try_transition(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.transition_gate
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    Error::Conflict("Job transition is in progress")
+                }
+                std::sync::TryLockError::Poisoned(_) => {
+                    Error::Protocol("Job transition gate poisoned")
+                }
+            })
+    }
+
     pub fn manager(&self) -> &Arc<JobManager> {
         &self.manager
     }
@@ -783,28 +774,56 @@ impl JobHost {
     pub(crate) fn subscribe_finite(
         &self,
         request: FiniteSubscriptionRequest<'_>,
-    ) -> Result<(String, SubscriptionUpdate)> {
-        let FiniteSubscriptionRequest {
-            actor,
-            id,
-            node,
-            expected_revision,
-            recipient_ref,
-            recipient_authority_ref,
-            rules,
-        } = request;
+    ) -> Result<SubscriptionUpdate> {
         let _transition = self
             .transition_gate
             .lock()
             .map_err(|_| Error::Protocol("Job transition gate poisoned"))?;
-        if node.is_some() {
+        self.check_subscription_source(&request)?;
+        self.replace_finite_subscription(request, || Ok(()))
+    }
+
+    pub(crate) fn subscribe_finite_control(
+        &self,
+        request: FiniteSubscriptionRequest<'_>,
+        scope: &crate::job_runtime::JobScope<'_>,
+    ) -> Result<(SubscriptionUpdate, Result<()>)> {
+        // Producer callbacks may reenter authority. Keep them outside the
+        // short Control fence; this is preflight, not atomic producer custody.
+        self.check_subscription_source(&request)?;
+        scope.with_control_commit(|| {
+            let _transition = self.try_transition()?;
+            self.replace_finite_subscription(request, || scope.check_cancellation())
+        })
+    }
+
+    fn check_subscription_source(&self, request: &FiniteSubscriptionRequest<'_>) -> Result<()> {
+        if request.node.is_some() {
             return Err(Error::Denied(
                 "initial finite jobs_subscribe targets a Process/Graph Job root",
             ));
         }
-        if !self.payload_authorized(actor, id) {
+        if !self.payload_authorized(request.actor, request.id) {
             return Err(Error::Denied("Job subscription source is not authorized"));
         }
+        Ok(())
+    }
+
+    // Caller holds transition_gate: revision check and source replacement are ordered
+    // with the original terminal checkpoint, including constructor-installed rules.
+    fn replace_finite_subscription(
+        &self,
+        request: FiniteSubscriptionRequest<'_>,
+        before_replace: impl FnOnce() -> Result<()>,
+    ) -> Result<SubscriptionUpdate> {
+        let FiniteSubscriptionRequest {
+            id,
+            expected_revision,
+            recipient_ref,
+            recipient_authority_ref,
+            rules,
+            ..
+        } = request;
         let snapshot = self
             .manager
             .runtime_snapshot(id)
@@ -839,13 +858,13 @@ impl JobHost {
             .events
             .lock()
             .map_err(|_| Error::Protocol("Job event source state poisoned"))?;
-        let update = events
+        before_replace()?;
+        events
             .sources
-            .entry(canonical.clone())
+            .entry(canonical)
             .or_default()
             .replace(recipient_ref, recipient_authority_ref, rules)
-            .map_err(Error::Denied)?;
-        Ok((canonical, update))
+            .map_err(Error::Denied)
     }
 
     pub(crate) fn commit_finite_terminal_events(&self, id: &str) -> Result<Vec<JobEventDelivery>> {

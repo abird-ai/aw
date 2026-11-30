@@ -3,8 +3,7 @@
 
 use crate::{
     agent_jobs::{
-        AgentJobCancel, AgentJobGet, AgentJobRead, AgentJobSend, AgentJobSubscribe, AgentSendInput,
-        AgentSendMode, AgentWakeRecipient,
+        AgentJobCancel, AgentJobGet, AgentJobRead, AgentJobSend, AgentSendInput, AgentSendMode,
     },
     finite_job_ack::{FiniteJobAckThrough, FiniteJobFinish},
     finite_job_cancel::FiniteJobCancel,
@@ -241,16 +240,6 @@ impl JobsTool {
         parse_event_rules(events)
     }
 
-    fn canonical_event_value(rules: &EventRuleSet) -> Value {
-        Value::Array(
-            rules
-                .as_slice()
-                .iter()
-                .map(|rule| json!([rule.event.as_str(), rule.mode.as_str()]))
-                .collect(),
-        )
-    }
-
     fn encoding(arguments: &Value) -> Result<&str> {
         match arguments.get("encoding").and_then(Value::as_str) {
             None | Some("text") => Ok("text"),
@@ -270,23 +259,6 @@ impl JobsTool {
             .ok_or(Error::Denied("jobs control arguments must be an object"))?;
         object.insert("ref".into(), Value::String(canonical_ref.to_owned()));
         job_control::fingerprint(operation, &semantic)
-    }
-
-    fn finish_subscribe_output(
-        runtime: &JobRuntime,
-        key: [u8; 32],
-        canonical_ref: &str,
-        recipient: &AgentWakeRecipient,
-        output: ToolOutput,
-    ) -> ToolOutput {
-        job_control::finish_control_output_full(
-            runtime,
-            key,
-            Some(canonical_ref),
-            Some(&recipient.canonical_ref),
-            Some(&recipient.authority_ref),
-            output,
-        )
     }
 
     fn read_position(arguments: &Value) -> OutputPosition {
@@ -816,7 +788,7 @@ impl Tool for JobsTool {
                         Self::control_fingerprint("jobs.send", &requested_ref, arguments)?;
                     let claim =
                         self.runtime
-                            .claim_control_replay(&ctx, "jobs.send", fingerprint)?;
+                            .claim_control_replay(&ctx, &host, "jobs.send", fingerprint)?;
                     match claim {
                         ControlReplayDecision::Existing(receipt) => {
                             if let Some(canonical) = receipt.canonical_ref.as_deref() {
@@ -922,9 +894,12 @@ impl Tool for JobsTool {
                     let revision = Self::revision(arguments)?;
                     let fingerprint =
                         Self::control_fingerprint("jobs.cancel", &requested_ref, arguments)?;
-                    let claim =
-                        self.runtime
-                            .claim_control_replay(&ctx, "jobs.cancel", fingerprint)?;
+                    let claim = self.runtime.claim_control_replay(
+                        &ctx,
+                        &host,
+                        "jobs.cancel",
+                        fingerprint,
+                    )?;
                     match claim {
                         ControlReplayDecision::Existing(receipt) => {
                             if let Some(canonical) = receipt.canonical_ref.as_deref() {
@@ -1019,225 +994,17 @@ impl Tool for JobsTool {
                     }
                 }
                 JobsKind::Subscribe => {
-                    let requested_ref = Self::reference(arguments, false)?.to_owned();
-                    let revision = Self::revision(arguments)?;
-                    let rules = Self::event_rules(arguments)?;
-                    let mut normalized = json!({
-                        "ref": requested_ref,
-                        "events": Self::canonical_event_value(&rules),
-                    });
-                    if let Some(revision) = revision {
-                        normalized
-                            .as_object_mut()
-                            .expect("normalized subscribe object")
-                            .insert("rev".into(), Value::from(revision));
-                    }
-                    let fingerprint =
-                        Self::control_fingerprint("jobs.subscribe", &requested_ref, &normalized)?;
-                    let claim =
-                        self.runtime
-                            .claim_control_replay(&ctx, "jobs.subscribe", fingerprint)?;
-                    match claim {
-                        ControlReplayDecision::Existing(receipt) => {
-                            let router = self.runtime.agent_jobs_router()?.ok_or(Error::Denied(
-                                "jobs_subscribe recipient router is unavailable",
-                            ))?;
-                            let recipient = AgentWakeRecipient {
-                                canonical_ref: receipt.recipient_ref.clone().ok_or(
-                                    Error::Protocol("jobs_subscribe replay lacks recipient ref"),
-                                )?,
-                                authority_ref: receipt.recipient_authority_ref.clone().ok_or(
-                                    Error::Protocol(
-                                        "jobs_subscribe replay lacks recipient authority",
-                                    ),
-                                )?,
-                            };
-                            router.revalidate_wake_recipient(&ctx, &recipient)?;
-                            if let Some(canonical) = receipt.canonical_ref.as_deref() {
-                                if router.resolve_control_ref(&ctx, canonical)?.is_none() {
-                                    let _ = host.resolve_job_ref(canonical)?;
-                                }
-                            }
-                            receipt.output
-                        }
-                        ControlReplayDecision::Unknown => ToolOutput::error(
-                            "unknown jobs_subscribe outcome; do not retry automatically",
-                        ),
-                        ControlReplayDecision::New(key) => {
-                            let router =
-                                match self.runtime.agent_jobs_router()? {
-                                    Some(router) => router,
-                                    None => return job_control::finish_control_error(
-                                        &self.runtime,
-                                        key,
-                                        None,
-                                        Error::Denied(
-                                            "jobs_subscribe requires an AW Agent recipient owner",
-                                        ),
-                                    ),
-                                };
-                            let recipient = match router.wake_recipient(&ctx) {
-                                Ok(Some(recipient)) => recipient,
-                                Ok(None) => {
-                                    let output = ToolOutput::error(
-                                        "denied current Agent has no bounded automatic-work wake authority",
-                                    );
-                                    return Ok(job_control::finish_control_output_full(
-                                        &self.runtime,
-                                        key,
-                                        None,
-                                        None,
-                                        None,
-                                        output,
-                                    ));
-                                }
-                                Err(error) => {
-                                    return job_control::finish_control_error(
-                                        &self.runtime,
-                                        key,
-                                        None,
-                                        error,
-                                    )
-                                }
-                            };
-                            let agent_target =
-                                match router.resolve_control_ref(&ctx, &requested_ref) {
-                                    Ok(target) => target,
-                                    Err(error) => {
-                                        let output = job_control::known_control_failure(&error)
-                                            .ok_or(error)?;
-                                        return Ok(job_control::finish_control_output_full(
-                                            &self.runtime,
-                                            key,
-                                            None,
-                                            Some(&recipient.canonical_ref),
-                                            Some(&recipient.authority_ref),
-                                            output,
-                                        ));
-                                    }
-                                };
-                            if let Some(canonical) = agent_target {
-                                self.runtime.bind_control_replay_target(key, &canonical)?;
-                                if canonical == recipient.canonical_ref {
-                                    let output = ToolOutput::error(
-                                        "denied Agent event source cannot subscribe to itself",
-                                    );
-                                    Self::finish_subscribe_output(
-                                        &self.runtime,
-                                        key,
-                                        &canonical,
-                                        &recipient,
-                                        output,
-                                    )
-                                } else {
-                                    match router
-                                        .subscribe(
-                                            &ctx,
-                                            AgentJobSubscribe {
-                                                reference: canonical.clone(),
-                                                revision,
-                                                rules: rules.clone(),
-                                                recipient: recipient.clone(),
-                                            },
-                                        )
-                                        .await
-                                    {
-                                        Ok(Some(output)) => Self::finish_subscribe_output(
-                                            &self.runtime,
-                                            key,
-                                            &canonical,
-                                            &recipient,
-                                            output,
-                                        ),
-                                        Ok(None) => {
-                                            self.runtime.mark_control_replay_unknown(key);
-                                            return Err(Error::Protocol(
-                                                "resolved Agent subscription source lost its owner",
-                                            ));
-                                        }
-                                        Err(error) => {
-                                            if let Some(output) =
-                                                job_control::known_control_failure(&error)
-                                            {
-                                                Self::finish_subscribe_output(
-                                                    &self.runtime,
-                                                    key,
-                                                    &canonical,
-                                                    &recipient,
-                                                    output,
-                                                )
-                                            } else {
-                                                self.runtime.mark_control_replay_unknown(key);
-                                                return Err(error);
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                let (id, node) = match host.resolve_job_ref(&requested_ref) {
-                                    Ok(value) => value,
-                                    Err(error) => {
-                                        let output = job_control::known_control_failure(&error)
-                                            .ok_or(error)?;
-                                        return Ok(job_control::finish_control_output_full(
-                                            &self.runtime,
-                                            key,
-                                            None,
-                                            Some(&recipient.canonical_ref),
-                                            Some(&recipient.authority_ref),
-                                            output,
-                                        ));
-                                    }
-                                };
-                                let canonical_ref = host.job_ref(&id, node)?;
-                                let canonical = canonical_ref.to_string();
-                                self.runtime.bind_control_replay_target(key, &canonical)?;
-                                match host.subscribe_finite(
-                                    crate::job_host::FiniteSubscriptionRequest {
-                                        actor: &ctx.actor,
-                                        id: &id,
-                                        node,
-                                        expected_revision: revision,
-                                        recipient_ref: &recipient.canonical_ref,
-                                        recipient_authority_ref: &recipient.authority_ref,
-                                        rules,
-                                    },
-                                ) {
-                                    Ok((_, update)) => {
-                                        let output = ToolOutput::text(format!(
-                                            "{canonical} subscription={} generation={}{}",
-                                            if update.active { "active" } else { "cleared" },
-                                            update.generation,
-                                            if update.changed { "" } else { " unchanged" },
-                                        ));
-                                        Self::finish_subscribe_output(
-                                            &self.runtime,
-                                            key,
-                                            &canonical,
-                                            &recipient,
-                                            output,
-                                        )
-                                    }
-                                    Err(error) => {
-                                        if let Some(output) =
-                                            job_control::known_control_failure(&error)
-                                        {
-                                            Self::finish_subscribe_output(
-                                                &self.runtime,
-                                                key,
-                                                &canonical,
-                                                &recipient,
-                                                output,
-                                            )
-                                        } else {
-                                            self.runtime.mark_control_replay_unknown(key);
-                                            return Err(error);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    return self
+                        .runtime
+                        .subscribe_jobs(
+                            &ctx,
+                            &host,
+                            Self::reference(arguments, false)?,
+                            Self::revision(arguments)?,
+                            Self::event_rules(arguments)?,
+                            crate::finite_job_subscribe::Sources::Unified,
+                        )
+                        .await;
                 }
             };
             output.validate()?;

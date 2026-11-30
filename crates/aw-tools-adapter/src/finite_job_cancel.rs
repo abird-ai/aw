@@ -77,7 +77,7 @@ impl JobRuntime {
             },
         )?;
         // Lookup precedes contextual resolution or new effect admission.
-        let output = match self.claim_control_replay(ctx, "jobs.cancel", fingerprint)? {
+        let output = match self.claim_control_replay(ctx, &host, "jobs.cancel", fingerprint)? {
             ControlReplayDecision::Existing(receipt) => {
                 return self.finite_cancel_replay(ctx, &host, receipt);
             }
