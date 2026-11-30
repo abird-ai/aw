@@ -81,7 +81,7 @@ pub(crate) fn seed(connection: &Connection) -> Result<()> {
         ));
     }
     let scope = StoreScope::load(connection)?;
-    let tail = commit_tail(connection)?;
+    let tail = StorePos::tail(connection)?;
     db(connection.execute(
         "INSERT INTO event_projection_state(
              singleton,store_id,restore_generation,generation,indexed_through,dirty
@@ -170,7 +170,7 @@ pub(crate) fn snapshot(connection: &Connection) -> Result<EventProjectionSnapsho
 pub(crate) fn normalize(connection: &mut Connection) -> Result<()> {
     let current = state(connection)?;
     let scope = StoreScope::load(connection)?;
-    let tail = commit_tail(connection)?;
+    let tail = StorePos::tail(connection)?;
     if current.matches_scope(&scope) && current.indexed_through == tail && !current.dirty {
         return Ok(());
     }
@@ -180,7 +180,7 @@ pub(crate) fn normalize(connection: &mut Connection) -> Result<()> {
 fn rebuild(connection: &mut Connection, generation: u64) -> Result<()> {
     let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let scope = StoreScope::load(&tx)?;
-    let tail = commit_tail(&tx)?;
+    let tail = StorePos::tail(&tx)?;
     db(tx.execute("DELETE FROM event_projection_index", []))?;
 
     let mut query = db(tx.prepare(
@@ -265,15 +265,6 @@ fn state(connection: &Connection) -> Result<ProjectionState> {
         indexed_through: StorePos::new(indexed_through),
         dirty,
     })
-}
-
-fn commit_tail(connection: &Connection) -> Result<StorePos> {
-    let tail: u64 = db(connection.query_row(
-        "SELECT COALESCE(MAX(seq),0) FROM commit_log",
-        [],
-        |row| row.get(0),
-    ))?;
-    Ok(StorePos::new(tail))
 }
 
 fn parse_projection(
@@ -427,7 +418,7 @@ mod tests {
         let mut connection = store.connection().unwrap();
 
         let before = state(&connection).unwrap();
-        let initial_tail = commit_tail(&connection).unwrap();
+        let initial_tail = StorePos::tail(&connection).unwrap();
         assert_eq!(before.indexed_through, initial_tail);
         assert!(!before.dirty);
 

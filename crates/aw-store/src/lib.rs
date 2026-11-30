@@ -189,7 +189,7 @@ pub use host_operation::{
     HostControlStart, HostOperationReceipt, PreparedAgentCancel, PreparedAgentSend,
 };
 pub use identity_continuity::*;
-pub use job_exposure::{FiniteExposure, FiniteExposureState};
+pub use job_exposure::{FiniteExposure, FiniteExposureState, JobRootPager};
 pub use journal::{SessionHandle, SessionOperationGuard};
 pub use model_agent_pause::{
     model_agent_pause_id, ModelAgentPauseFact, ModelAgentPauseRequest, ModelAgentPauseState,

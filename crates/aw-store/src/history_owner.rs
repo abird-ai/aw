@@ -16,6 +16,8 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod source;
+mod turn_children;
+pub(crate) use turn_children::{routed_turn_children_origin, turn_children_origin};
 
 const MANIFEST_FANOUT: usize = 64;
 const MAX_MANIFEST_INPUTS: usize = 16_384;
@@ -580,9 +582,20 @@ fn inherited_base_for_branch(
     session_id: &str,
     branch_id: &str,
 ) -> Result<Option<String>> {
+    inherited_base_for_branch_checked(connection, current_base, session_id, branch_id, &|| Ok(()))
+}
+
+fn inherited_base_for_branch_checked(
+    connection: &Connection,
+    current_base: Option<&str>,
+    session_id: &str,
+    branch_id: &str,
+    checkpoint: &dyn Fn() -> Result<()>,
+) -> Result<Option<String>> {
     let mut cursor = current_base.map(str::to_owned);
     let mut depth = 0;
     while let Some(base_id) = cursor {
+        checkpoint()?;
         depth += 1;
         if depth > crate::MAX_SESSION_NODES {
             return Err(Error::Limit(
@@ -608,9 +621,18 @@ fn inherited_base_for_branch(
 }
 
 fn inherited_span_chain(connection: &Connection, base_id: &str) -> Result<Vec<String>> {
+    inherited_span_chain_checked(connection, base_id, &|| Ok(()))
+}
+
+fn inherited_span_chain_checked(
+    connection: &Connection,
+    base_id: &str,
+    checkpoint: &dyn Fn() -> Result<()>,
+) -> Result<Vec<String>> {
     let mut chain = Vec::new();
     let mut cursor = Some(base_id.to_owned());
     while let Some(base) = cursor {
+        checkpoint()?;
         if chain.len() >= crate::MAX_SESSION_NODES {
             return Err(Error::Limit(
                 "HistoryBase ancestry exceeds projection bound",
@@ -1055,6 +1077,26 @@ fn canonical_turn_id(handle: &str) -> Result<u64> {
         .ok_or(Error::Denied("Turn handle is not canonical decimal"))
 }
 
+// Match only nodes in this immutable span, not an ordinal in the backing
+// Agent's live journal (which may already extend past the sealed boundary).
+fn span_turn_node(connection: &Connection, span: &str, turn_id: u64) -> Result<Option<String>> {
+    let mut query = db(connection.prepare_cached(
+        "SELECT h.node_id FROM history_spans s
+         CROSS JOIN history_span_nodes h ON h.span_id=s.span_id
+         CROSS JOIN nodes n ON n.id=h.node_id AND n.session_id=s.backing_session_id
+         WHERE s.span_id=?1 AND n.kind='turn' AND json_extract(n.payload,'$.id')=?2
+         LIMIT 2",
+    ))?;
+    let mut rows = db(query.query(params![span, turn_id]))?;
+    let node = db(rows.next())?.map(|row| db(row.get(0))).transpose()?;
+    if db(rows.next())?.is_some() {
+        return Err(Error::Storage(
+            "HistoryBase contains duplicate Turn ordinal",
+        ));
+    }
+    Ok(node)
+}
+
 fn inherited_turn_boundary(
     connection: &Connection,
     base_id: &str,
@@ -1079,39 +1121,17 @@ fn inherited_turn_boundary(
             [&span],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ))?;
-        let mut query = db(connection.prepare(
-            "SELECT h.node_id
-             FROM history_span_nodes h
-             JOIN nodes n ON n.id=h.node_id AND n.session_id=?2
-             WHERE h.span_id=?1 AND n.kind='turn'
-               AND json_extract(n.payload,'$.id')=?3
-             ORDER BY h.ordinal LIMIT 2",
-        ))?;
-        let rows = db(
-            query.query_map(params![span, backing_session, turn_id], |row| {
-                row.get::<_, String>(0)
-            }),
-        )?;
-        let matches = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-        match matches.as_slice() {
-            [node] => {
-                let base = seal_boundary_in(
-                    connection,
-                    &backing_session,
-                    &backing_branch,
-                    node,
-                    turn_id
-                        .checked_add(1)
-                        .ok_or(Error::Limit("Turn ordinal exhausted"))?,
-                )?;
-                return Ok(Some(base));
-            }
-            [] => {}
-            _ => {
-                return Err(Error::Storage(
-                    "HistoryBase contains duplicate Turn ordinal",
-                ))
-            }
+        if let Some(node) = span_turn_node(connection, &span, turn_id)? {
+            let base = seal_boundary_in(
+                connection,
+                &backing_session,
+                &backing_branch,
+                &node,
+                turn_id
+                    .checked_add(1)
+                    .ok_or(Error::Limit("Turn ordinal exhausted"))?,
+            )?;
+            return Ok(Some(base));
         }
         cursor = parent;
     }
@@ -1296,12 +1316,22 @@ fn manifest_authority_roots_from(
 
 fn manifest_authority_roots_requiring(
     connection: &Connection,
+    stack: Vec<String>,
+    required: &BTreeSet<String>,
+) -> Result<Vec<(String, String, String, String)>> {
+    manifest_authority_roots_checked(connection, stack, required, &|| Ok(()))
+}
+
+fn manifest_authority_roots_checked(
+    connection: &Connection,
     mut stack: Vec<String>,
     required: &BTreeSet<String>,
+    checkpoint: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<(String, String, String, String)>> {
     let mut visited = BTreeSet::new();
     let mut roots = BTreeSet::new();
     while let Some(node) = stack.pop() {
+        checkpoint()?;
         if !visited.insert(node.clone()) {
             continue;
         }
@@ -1358,6 +1388,7 @@ fn manifest_authority_roots_requiring(
     roots
         .into_iter()
         .map(|root| {
+            checkpoint()?;
             db(connection.query_row(
                 "SELECT kind,stable_key,evidence_json
                  FROM disclosure_authority_roots WHERE root_digest=?1",
@@ -1381,6 +1412,33 @@ fn grant_covers(
          )",
         params![grant, principal_kind, principal_handle],
         |row| row.get(0),
+    ))
+}
+
+// Reader coverage only. HistoryGrant records a group principal, not a
+// snapshot of its members. This is not authority to expand an audience.
+fn grant_covers_reader(
+    connection: &Connection,
+    grant: &str,
+    domain: &str,
+    user: &str,
+) -> Result<bool> {
+    if grant_covers(connection, grant, "user", user)? {
+        return Ok(true);
+    }
+    // Same live group identity/membership checks as Agent View, but against
+    // this exact HistoryGrant's principals rather than the current Agent ACL.
+    db(connection.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM history_grant_principals h
+             JOIN domain_principals p ON p.domain_id=?2 AND p.principal_handle=h.principal_handle
+             JOIN principal_groups g ON g.domain_id=p.domain_id AND g.principal_handle=p.principal_handle
+             JOIN principal_group_members m ON m.domain_id=g.domain_id AND m.group_handle=g.principal_handle
+             WHERE h.grant_id=?1 AND h.principal_kind='group'
+               AND p.kind='group' AND p.status='active' AND g.deleted_at IS NULL
+               AND m.member_handle=?3 AND m.state='active'
+         )",
+        params![grant, domain, user], |r| r.get(0),
     ))
 }
 
@@ -1646,12 +1704,38 @@ pub(crate) fn authorize_event_manifest_reader(
     actor: &PrincipalId,
     manifest: &str,
 ) -> Result<DisclosureAuthorization> {
+    authorize_manifest_reader_in(connection, actor, manifest, &|| Ok(()), None)
+}
+
+// When a caller needs a reusable proof, accumulate only evidence supplied by
+// the actual authorizers. Decision-only composite roots cannot prove continuity.
+fn authorize_manifest_reader_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    manifest: &str,
+    checkpoint: &dyn Fn() -> Result<()>,
+    mut generation: Option<&mut Sha256>,
+) -> Result<DisclosureAuthorization> {
     let Some(user) = user_for_principal(connection, actor)? else {
         return Ok(DisclosureAuthorization::Deny);
     };
-    let roots = manifest_authority_roots(connection, manifest)?;
+    let roots = manifest_authority_roots_checked(
+        connection,
+        vec![manifest.to_owned()],
+        &BTreeSet::new(),
+        checkpoint,
+    )?;
     let has_source_root = roots.iter().any(|(_, kind, _, _)| kind == "agent_source");
     for (_root, kind, stable_key, evidence) in roots {
+        checkpoint()?;
+        if generation.is_some()
+            && !matches!(
+                kind.as_str(),
+                source::KIND | source::CONTEXT_KIND | "agent_source"
+            )
+        {
+            return Ok(DisclosureAuthorization::Deny);
+        }
         match kind.as_str() {
             source::KIND | source::CONTEXT_KIND => {
                 if let Some(decision) = classify_disclosure_check(source::require_principal(
@@ -1667,7 +1751,11 @@ pub(crate) fn authorize_event_manifest_reader(
                     agent_owner::AgentKey::new(&session, &branch),
                     agent_owner::AgentPermission::View,
                 ) {
-                    Ok(_) => {}
+                    Ok(view) => {
+                        if let Some(hash) = generation.as_deref_mut() {
+                            hash.update(view.access_generation);
+                        }
+                    }
                     Err(Error::Denied(_)) => return Ok(DisclosureAuthorization::Deny),
                     Err(Error::Conflict(_)) => return Ok(DisclosureAuthorization::Unknown),
                     Err(error) => return Err(error),
@@ -2624,6 +2712,234 @@ mod tests {
             model: "fixture".into(),
             grant_revision: 1,
         }
+    }
+
+    fn children_origin(
+        store: &SessionStore,
+        viewer: &PrincipalId,
+        branch: &crate::BranchInfo,
+        turn: u64,
+    ) -> Result<(bool, [u8; 32])> {
+        let mut c = store.connection()?;
+        let tx = db(c.transaction())?;
+        turn_children_origin(&tx, viewer, &branch.session_id, &branch.id, turn)
+    }
+
+    async fn start_turn(handle: &crate::SessionHandle, actor: &PrincipalId, turn: u64) {
+        handle
+            .begin(TurnStart {
+                turn_id: turn,
+                prompt: "seed".into(),
+                identity: identity(actor),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn finish_turn(handle: &crate::SessionHandle, actor: &PrincipalId, id: u64) {
+        handle
+            .finish(Turn {
+                id,
+                prompt: "seed".into(),
+                answer: "answer".into(),
+                model: "fixture".into(),
+                profile: "fixture".into(),
+                outcome: Outcome::Completed,
+                meta: None,
+                error: None,
+                actor: Some(actor.clone()),
+                tool_records: Vec::new(),
+                invocations: Vec::new(),
+                context_messages: Vec::new(),
+                needs_reconciliation: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_children_local_active_settled_missing_and_legacy_fork() {
+        let store = SessionStore::in_memory().unwrap();
+        let owner = PrincipalId::new("internal:fixture:turn-child-owner").unwrap();
+        let (s, main) = store.create(&owner, "native journal", binding()).unwrap();
+        let (_, handle) = store.activate(&owner, &s.id, &main.id).unwrap();
+        assert!(children_origin(&store, &owner, &main, 1).is_err());
+        start_turn(&handle, &owner, 1).await;
+        let (local, prompt_scope) = children_origin(&store, &owner, &main, 1).unwrap();
+        assert!(local);
+        assert_ne!(prompt_scope, [0; 32]);
+        finish_turn(&handle, &owner, 1).await;
+        let node = handle.branch().unwrap().head;
+        assert_eq!(
+            children_origin(&store, &owner, &main, 1).unwrap(),
+            (true, prompt_scope),
+            "settlement alone does not change disclosure"
+        );
+        assert!(children_origin(&store, &owner, &main, 2).is_err());
+        let shared = store.fork(&owner, &s.id, "shared prefix", &node).unwrap();
+        assert_eq!(
+            children_origin(&store, &owner, &shared, 1).unwrap(),
+            (false, [0; 32])
+        );
+        let unshared = store
+            .fork(&owner, &s.id, "empty prefix", &s.root_node)
+            .unwrap();
+        assert!(children_origin(&store, &owner, &unshared, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn turn_children_sealed_group_grant_follows_live_membership() {
+        let store = SessionStore::in_memory().unwrap();
+        let owner = PrincipalId::new("internal:fixture:turn-group-owner").unwrap();
+        let reader = PrincipalId::new("internal:fixture:turn-group-reader").unwrap();
+        let (s, main) = store.create(&owner, "source", binding()).unwrap();
+        let (_, handle) = store.activate(&owner, &s.id, &main.id).unwrap();
+        start_turn(&handle, &owner, 1).await;
+        finish_turn(&handle, &owner, 1).await;
+        // Fork to a group with NO members. Nothing pins the reader as a user.
+        let group = store
+            .create_principal_group(&owner, None, "Readers", &[])
+            .unwrap();
+        let (dest, fork) = store
+            .create_agent_from_agent_history(
+                &owner,
+                &s.id,
+                &main.id,
+                "group fork",
+                binding(),
+                AgentHistoryForkAccess::Custom(vec![crate::AgentCreateAccessGrant {
+                    principal: group.reference.clone(),
+                    permissions: crate::AgentPermissions::VIEW_ONLY,
+                }]),
+            )
+            .unwrap();
+        let current_grant = || -> String {
+            store.connection().unwrap().query_row(
+                "SELECT history_grant_id FROM agent_state_current WHERE session_id=?1 AND branch_id=?2",
+                params![dest.id, fork.id], |row| row.get(0),
+            ).unwrap()
+        };
+        let grant = current_grant();
+        let set_members = |members: &[PrincipalId], rev| {
+            store
+                .edit_principal_group(
+                    &owner,
+                    Some(&group.domain_handle),
+                    &group.principal_handle,
+                    None,
+                    Some(members),
+                    rev,
+                )
+                .unwrap()
+                .rev
+        };
+        let member = std::slice::from_ref(&reader);
+        let added = set_members(member, group.rev);
+        let user = user_for_principal(&store.connection().unwrap(), &reader)
+            .unwrap()
+            .unwrap();
+        {
+            let c = store.connection().unwrap();
+            assert!(grant_covers(&c, &grant, "group", &group.principal_handle).unwrap());
+            assert!(!grant_covers(&c, &grant, "user", &user).unwrap());
+            assert!(!grant_covers_reader(&c, &grant, "other-domain", &user).unwrap());
+        }
+        assert_eq!(
+            children_origin(&store, &reader, &fork, 1).unwrap(),
+            (false, [0; 32])
+        );
+        assert!(children_origin(&store, &reader, &main, 1).is_err());
+        let removed = set_members(&[], added);
+        assert!(children_origin(&store, &reader, &fork, 1).is_err());
+        // Independently check the disclosure gate, not just loss of Agent View.
+        assert!(!grant_covers_reader(
+            &store.connection().unwrap(),
+            &grant,
+            &group.domain_handle,
+            &user
+        )
+        .unwrap());
+        set_members(member, removed);
+        assert_eq!(grant, current_grant());
+        assert_eq!(
+            children_origin(&store, &reader, &fork, 1).unwrap(),
+            (false, [0; 32])
+        );
+        assert!(children_origin(&store, &reader, &main, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn turn_children_sealed_prefix_never_becomes_a_local_run() {
+        let store = SessionStore::in_memory().unwrap();
+        let owner = PrincipalId::new("internal:fixture:turn-fork-owner").unwrap();
+        let reader = PrincipalId::new("internal:fixture:turn-fork-reader").unwrap();
+        let (s, main) = store.create(&owner, "source", binding()).unwrap();
+        let (_, handle) = store.activate(&owner, &s.id, &main.id).unwrap();
+        start_turn(&handle, &owner, 1).await;
+        finish_turn(&handle, &owner, 1).await;
+        let domain = store.default_domain(&owner).unwrap();
+        let user = crate::ensure_user_for_principal(&store.connection().unwrap(), &reader).unwrap();
+        let (dest, fork) = store
+            .create_agent_from_agent_history(
+                &owner,
+                &s.id,
+                &main.id,
+                "exact fork",
+                binding(),
+                AgentHistoryForkAccess::Custom(vec![crate::AgentCreateAccessGrant {
+                    principal: format!("/d:{}/i:{user}", domain.id),
+                    permissions: crate::AgentPermissions::VIEW_ONLY,
+                }]),
+            )
+            .unwrap();
+        // The reader can see the exact sealed prefix, not the backing Agent.
+        assert!(children_origin(&store, &reader, &main, 1).is_err());
+        assert_eq!(
+            children_origin(&store, &reader, &fork, 1).unwrap(),
+            (false, [0; 32])
+        );
+        start_turn(&handle, &owner, 2).await;
+        finish_turn(&handle, &owner, 2).await;
+        assert!(children_origin(&store, &reader, &fork, 2).is_err());
+        let (_, continuation) = store.activate(&owner, &dest.id, &fork.id).unwrap();
+        start_turn(&continuation, &owner, 2).await;
+        finish_turn(&continuation, &owner, 2).await;
+        // Agent View and the sealed grant are not the original local node's
+        // disclosure. Revoking and re-adding it invalidates the old scope.
+        assert!(children_origin(&store, &reader, &fork, 2).is_err());
+        store.grant(&owner, &dest.id, &reader, Some(false)).unwrap();
+        let before = children_origin(&store, &reader, &fork, 2).unwrap();
+        assert!(before.0);
+        store.grant(&owner, &dest.id, &reader, None).unwrap();
+        assert!(children_origin(&store, &reader, &fork, 2).is_err());
+        store.grant(&owner, &dest.id, &reader, Some(false)).unwrap();
+        let after = children_origin(&store, &reader, &fork, 2).unwrap();
+        assert!(after.0);
+        assert_ne!(before.1, after.1);
+        {
+            let mut c = store.connection().unwrap();
+            let tx = c.transaction().unwrap();
+            tx.execute("UPDATE agent_state_current SET history_grant_id=NULL WHERE session_id=?1 AND branch_id=?2", params![dest.id, fork.id]).unwrap();
+            assert!(turn_children_origin(&tx, &owner, &dest.id, &fork.id, 1).is_err());
+            assert!(
+                turn_children_origin(&tx, &owner, &dest.id, &fork.id, 2)
+                    .unwrap()
+                    .0,
+                "the prefix grant is not needed for an independently authorized local continuation"
+            );
+        }
+        // Simulate a bad restored allocator. Even a real running prompt with
+        // the *same* ordinal as the authorized prefix cannot be called local.
+        store
+            .connection()
+            .unwrap()
+            .execute("UPDATE sessions SET next_turn=1 WHERE id=?1", [&dest.id])
+            .unwrap();
+        start_turn(&continuation, &owner, 1).await;
+        assert!(matches!(
+            children_origin(&store, &owner, &fork, 1),
+            Err(Error::Storage(_))
+        ));
     }
 
     #[test]

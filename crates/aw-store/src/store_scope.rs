@@ -93,6 +93,15 @@ impl StoreScope {
 pub(crate) struct StorePos(u64);
 
 impl StorePos {
+    pub(crate) fn tail(connection: &Connection) -> Result<StorePos> {
+        let tail: u64 = db(connection.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM commit_log",
+            [],
+            |row| row.get(0),
+        ))?;
+        Ok(StorePos::new(tail))
+    }
+
     pub(crate) const fn new(value: u64) -> Self {
         Self(value)
     }

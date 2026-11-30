@@ -6,6 +6,9 @@
 //! Agent lifecycle/history stay in SessionStore and finite lifecycle stays in
 //! JobManager.
 
+mod pager;
+pub use pager::JobRootPager;
+
 use crate::store_scope::StorePos;
 use crate::{
     agent_binding_in, db, durability, workspace_writer, AgentBindingInfo, Error, PrincipalId,
@@ -682,22 +685,35 @@ fn payload(
     }
 }
 
+#[derive(Clone, Copy)]
+struct RootRange {
+    before: Option<u64>,
+    // A resumed traversal must also prove when a finite reservation became public.
+    published_through: Option<StorePos>,
+}
+
 fn visible_projection_page(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
     binding: &AgentBindingInfo,
     kind: &str,
     generation: &str,
-    before: Option<u64>,
+    range: RootRange,
     limit: usize,
 ) -> Result<Vec<JobExposureListItem>> {
     let actor_user = crate::user_for_principal(c, actor)?;
-    let mut scan_before = before;
+    let mut ceiling = range
+        .before
+        .map_or(Ok(i64::MAX), |p| i64::try_from(p).map(|p| p - 1))
+        .map_err(|_| Error::Denied("invalid mixed Job exposure page cursor"))?;
+    let through = range.published_through.map(StorePos::get);
+    if let Some(head) = through {
+        ceiling = ceiling.min(head as i64);
+    }
     let batch = limit.clamp(32, 257);
     let mut out = Vec::with_capacity(limit);
-    while out.len() < limit {
-        let mut query = db(c.prepare(
-            "SELECT e.canonical_ref,e.position,e.session_id,e.branch_id
+    let mut query = db(c.prepare_cached(
+        "SELECT e.canonical_ref,e.position,e.session_id,e.branch_id
              FROM job_exposure_current e
              JOIN agent_state_current a
                ON a.session_id=e.session_id AND a.branch_id=e.branch_id
@@ -705,7 +721,14 @@ fn visible_projection_page(
                AND e.identity_handle=?2
                AND e.project_handle=?3
                AND e.kind=?4 AND e.generation=?5 AND e.state='published'
-               AND (?6 IS NULL OR e.position<?6)
+               AND e.position<=?6
+               AND (?9 IS NULL OR e.kind='agent' OR EXISTS(
+                    SELECT 1 FROM commit_log r JOIN commit_log p
+                      ON p.entity_type=r.entity_type AND p.entity_id=r.entity_id
+                     AND p.seq>r.seq AND p.seq<=?9 AND p.kind='job.exposure.published'
+                    WHERE r.seq=e.position AND r.kind='job.exposure.reserved'
+                      AND r.entity_type='job_exposure'
+               ))
                AND ?7 IS NOT NULL
                AND (
                     (a.owner_kind='user' AND a.owner_handle=?7)
@@ -745,11 +768,8 @@ fn visible_projection_page(
                )
              ORDER BY e.position DESC,e.canonical_ref
              LIMIT ?8",
-        ))?;
-        let scan_before_i64 = scan_before
-            .map(i64::try_from)
-            .transpose()
-            .map_err(|_| Error::Denied("invalid mixed Job exposure page cursor"))?;
+    ))?;
+    while out.len() < limit {
         let rows = db(query.query_map(
             params![
                 binding.domain_handle,
@@ -757,9 +777,10 @@ fn visible_projection_page(
                 binding.project_handle,
                 kind,
                 generation,
-                scan_before_i64,
+                ceiling,
                 actor_user,
                 batch as i64,
+                through,
             ],
             |row| {
                 Ok((
@@ -799,9 +820,30 @@ fn visible_projection_page(
         let Some(position) = last_position else {
             break;
         };
-        scan_before = Some(position);
+        ceiling = position as i64 - 1;
     }
     Ok(out)
+}
+
+fn mixed_projection_page(
+    connection: &rusqlite::Connection,
+    actor: &PrincipalId,
+    actual: &AgentBindingInfo,
+    generation: &str,
+    range: RootRange,
+    limit: usize,
+) -> Result<Vec<JobExposureListItem>> {
+    let mut rows = visible_projection_page(connection, actor, actual, "agent", "", range, limit)?;
+    rows.extend(visible_projection_page(
+        connection, actor, actual, "finite", generation, range, limit,
+    )?);
+    rows.sort_by(|a, b| {
+        b.position
+            .cmp(&a.position)
+            .then_with(|| a.canonical_ref.cmp(&b.canonical_ref))
+    });
+    rows.truncate(limit);
+    Ok(rows)
 }
 
 impl SessionStore {
@@ -858,24 +900,17 @@ impl SessionStore {
         }
         let connection = self.connection()?;
         let actual = authoritative_binding(&connection, actor, binding)?;
-        let mut rows =
-            visible_projection_page(&connection, actor, &actual, "agent", "", before, limit)?;
-        rows.extend(visible_projection_page(
+        mixed_projection_page(
             &connection,
             actor,
             &actual,
-            "finite",
             generation,
-            before,
+            RootRange {
+                before,
+                published_through: None,
+            },
             limit,
-        )?);
-        rows.sort_by(|a, b| {
-            b.position
-                .cmp(&a.position)
-                .then_with(|| a.canonical_ref.cmp(&b.canonical_ref))
-        });
-        rows.truncate(limit);
-        Ok(rows)
+        )
     }
 
     pub fn finite_job_exposure_reserve(
@@ -885,6 +920,31 @@ impl SessionStore {
         generation: &str,
         canonical_ref: &str,
         capacity: usize,
+    ) -> Result<FiniteExposure> {
+        self.reserve_exposure(actor, binding, generation, canonical_ref, capacity, false)
+    }
+
+    /// A newly allocated finite host identity must not adopt a reservation or
+    /// publication from a different manager, even for the same actor and ref.
+    pub fn finite_job_exposure_reserve_new(
+        &self,
+        actor: &PrincipalId,
+        binding: &AgentBindingInfo,
+        generation: &str,
+        canonical_ref: &str,
+        capacity: usize,
+    ) -> Result<FiniteExposure> {
+        self.reserve_exposure(actor, binding, generation, canonical_ref, capacity, true)
+    }
+
+    fn reserve_exposure(
+        &self,
+        actor: &PrincipalId,
+        binding: &AgentBindingInfo,
+        generation: &str,
+        canonical_ref: &str,
+        capacity: usize,
+        fresh: bool,
     ) -> Result<FiniteExposure> {
         validate_generation(generation)?;
         if capacity == 0 || capacity > MAX_EXPOSURES {
@@ -914,6 +974,9 @@ impl SessionStore {
                 return Err(Error::Denied(
                     "finite Job exposure initiating actor cannot be rewritten",
                 ));
+            }
+            if fresh {
+                return Err(Error::Conflict("finite Job exposure ref already reserved"));
             }
             return match existing.state {
                 FiniteExposureState::Reserved | FiniteExposureState::Published => Ok(existing),

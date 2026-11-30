@@ -2313,6 +2313,2945 @@ impl Drop for Temp {
     }
 }
 
+fn turn_children_owner(origin: &AgentBindingInfo) -> AgentExecutionBinding {
+    AgentExecutionBinding::from_trusted_host(
+        format!(
+            "/d:{}/i:{}/p:{}/a:{}",
+            origin.domain_handle,
+            origin.identity_handle,
+            origin.project_handle,
+            origin.agent_handle
+        ),
+        &origin.session_id,
+        &origin.branch_id,
+    )
+    .unwrap()
+}
+
+fn turn_children_request(
+    limit: usize,
+    cursor: Option<String>,
+) -> aw_tools::jobs_list::JobListRequest {
+    aw_tools::jobs_list::JobListRequest {
+        limit,
+        cursor,
+        authority_fingerprint: [1; 32],
+    }
+}
+
+#[tokio::test]
+async fn turn_children_page_uses_original_publications_and_exact_anchor() {
+    use aw_store_api::SessionBackend as _;
+
+    let (store, session, branch, mut agent, _) = setup();
+    for prompt in ["first", "second"] {
+        agent
+            .prompt(prompt, pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+    }
+    let actor = agent.actor();
+    let origin = store.agent_binding(actor, &session.id, &branch.id).unwrap();
+    let owner = turn_children_owner(&origin);
+    let pager = JobRootPager::new("turn-generation".into()).unwrap();
+    let reserve = |generation, turn, job| {
+        let target = format!("{}/t:{turn}/j:{job}", owner.canonical_ref());
+        store
+            .finite_job_exposure_reserve(actor, &origin, generation, &target, 16)
+            .unwrap();
+        target
+    };
+    let publish = |generation: &str, target: &str| {
+        store
+            .finite_job_exposure_publish(actor, &origin, generation, target)
+            .unwrap();
+    };
+    let page = |anchor: &AgentExecutionBinding, turn, limit, cursor| {
+        pager.turn_children_page(
+            &store,
+            actor,
+            anchor,
+            turn,
+            turn_children_request(limit, cursor),
+        )
+    };
+    let generation = pager.generation();
+    let late = reserve(generation, 1, "late");
+    let newest = reserve(generation, 1, "newest");
+    let oldest = reserve(generation, 1, "oldest");
+    publish(generation, &oldest);
+    let middle = reserve(generation, 1, "middle");
+    publish(generation, &middle);
+    publish(generation, &newest); // Old reservation, but newest original publication.
+    publish(
+        "old-generation",
+        &reserve("old-generation", 1, "old-runtime"),
+    );
+    publish(generation, &reserve(generation, 2, "other-turn"));
+    publish(generation, &reserve(generation, 99, "no-history"));
+    let released = reserve(generation, 1, "released");
+    store
+        .finite_job_exposure_release_unpublished(actor, &origin, generation, &released)
+        .unwrap();
+    reserve(generation, 1, "hidden");
+
+    let (first, scope) = page(&owner, 1, 2, None).unwrap();
+    let refs = |page: aw_tools::jobs_list::JobListPage| {
+        page.items
+            .into_iter()
+            .map(|row| row.reference)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(refs(first.clone()), [newest.as_str(), middle.as_str()]);
+    let cursor = first.next_cursor.unwrap();
+    assert_eq!(cursor, first.items[1].after_cursor);
+    publish(generation, &late); // Before both in reservation order, after the immutable cutoff.
+    let (second, same_scope) = page(&owner, 1, 2, Some(cursor.clone())).unwrap();
+    assert_eq!(scope, same_scope);
+    assert!(second.next_cursor.is_none());
+    assert_eq!(refs(second), [oldest.as_str()]);
+    assert_eq!(
+        refs(
+            page(&owner, 1, 8, Some(first.items[0].after_cursor.clone()))
+                .unwrap()
+                .0
+        ),
+        [middle.as_str(), oldest.as_str()]
+    );
+    assert_eq!(
+        refs(page(&owner, 1, 8, None).unwrap().0),
+        [late, newest, middle, oldest]
+    );
+    assert_eq!(
+        pager
+            .turn_children_scope(&store, actor, &owner, 1, [1; 32])
+            .unwrap(),
+        scope
+    );
+    assert!(matches!(
+        page(&owner, 2, 1, Some(cursor.clone())),
+        Err(Error::Denied(_))
+    ));
+    assert!(
+        page(&owner, 99, 1, None).is_err(),
+        "a matching exposure is not Turn existence evidence"
+    );
+    let alias =
+        AgentExecutionBinding::from_trusted_host(owner.canonical_ref(), &session.id, &branch.name)
+            .unwrap();
+    assert!(
+        page(&alias, 1, 1, None).is_err(),
+        "a branch name is not the original branch ID"
+    );
+    let forged =
+        AgentExecutionBinding::from_trusted_host("/d:0/i:0/p:0/a:foreign", &session.id, &branch.id)
+            .unwrap();
+    assert!(page(&forged, 1, 1, None).is_err());
+    assert!(pager
+        .turn_children_page(
+            &store,
+            actor,
+            &owner,
+            1,
+            aw_tools::jobs_list::JobListRequest {
+                authority_fingerprint: [2; 32],
+                ..turn_children_request(1, Some(cursor.clone()))
+            }
+        )
+        .is_err());
+
+    let (fork, fork_branch) = store
+        .create_agent_from_agent_history(
+            actor,
+            &session.id,
+            &branch.id,
+            "fork",
+            binding(),
+            AgentHistoryForkAccess::Inherit,
+        )
+        .unwrap();
+    let fork_binding = store
+        .agent_binding(actor, &fork.id, &fork_branch.id)
+        .unwrap();
+    let fork_owner = turn_children_owner(&fork_binding);
+    let shadow = format!("{}/t:1/j:shadow", fork_owner.canonical_ref());
+    store
+        .finite_job_exposure_reserve(actor, &fork_binding, generation, &shadow, 16)
+        .unwrap();
+    store
+        .finite_job_exposure_publish(actor, &fork_binding, generation, &shadow)
+        .unwrap();
+    let (inherited, inherited_scope) = page(&fork_owner, 1, 1, None).unwrap();
+    assert!(inherited.items.is_empty() && inherited.next_cursor.is_none());
+    assert_ne!(scope, inherited_scope);
+    assert_eq!(
+        pager
+            .turn_children_scope(&store, actor, &fork_owner, 1, [1; 32])
+            .unwrap(),
+        inherited_scope
+    );
+    assert!(matches!(
+        page(&fork_owner, 1, 1, Some(cursor)),
+        Err(Error::Denied(_))
+    ));
+}
+
+#[tokio::test]
+async fn agent_children_interleave_original_publications_and_recheck_exact_views() {
+    use aw_store_api::SessionBackend as _;
+
+    let (store, parent, branch, mut agent, _) = setup();
+    agent
+        .prompt("first turn", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let actor = agent.actor();
+    let origin = store.agent_binding(actor, &parent.id, &branch.id).unwrap();
+    let owner = turn_children_owner(&origin);
+    let pager = JobRootPager::new("agent-children".into()).unwrap();
+    let reserve = |turn, job| {
+        let r = format!("{}/t:{turn}/j:{job}", owner.canonical_ref());
+        store
+            .finite_job_exposure_reserve(actor, &origin, pager.generation(), &r, 8)
+            .unwrap();
+        r
+    };
+    let publish = |r: &str| {
+        store
+            .finite_job_exposure_publish(actor, &origin, pager.generation(), r)
+            .unwrap();
+    };
+    let late = reserve(1, "late");
+    let newest = reserve(1, "newest");
+    let oldest = reserve(1, "oldest");
+    publish(&oldest);
+    let (fork, fork_branch) = store
+        .create_agent_from_agent_history(
+            actor,
+            &parent.id,
+            &branch.id,
+            "history only",
+            binding(),
+            AgentHistoryForkAccess::Inherit,
+        )
+        .unwrap();
+    let fork = turn_children_owner(
+        &store
+            .agent_binding(actor, &fork.id, &fork_branch.id)
+            .unwrap(),
+    );
+    assert!(
+        pager
+            .agent_children_page(&store, actor, &fork, turn_children_request(8, None))
+            .unwrap()
+            .page
+            .items
+            .is_empty(),
+        "inherited history is not destination work"
+    );
+
+    let identity = agent.default_identity().unwrap();
+    let (_, handle) = store.activate(actor, &parent.id, &branch.id).unwrap();
+    handle
+        .begin(TurnStart {
+            turn_id: 2,
+            prompt: "second turn".into(),
+            identity: identity.clone(),
+        })
+        .await
+        .unwrap();
+    let middle = reserve(2, "middle");
+    publish(&middle);
+    let (root, allocation) = store
+        .reserve_delegation_child(
+            actor,
+            &parent.id,
+            &branch.id,
+            2,
+            delegation_limits(),
+            None,
+            1,
+        )
+        .unwrap();
+    let (_, child, child_branch) = store
+        .create_subagent_session(
+            actor,
+            &parent.id,
+            &branch.id,
+            2,
+            "child",
+            &format!("{:x}", Sha256::digest(b"child")),
+            &identity,
+            &root.id,
+            &allocation.id,
+            1,
+            "off",
+            None,
+            SubagentMode::Foreground,
+        )
+        .unwrap();
+    let child = turn_children_owner(
+        &store
+            .agent_binding(actor, &child.id, &child_branch.id)
+            .unwrap(),
+    );
+    publish(&newest);
+    handle
+        .finish(Turn {
+            id: 2,
+            prompt: "second turn".into(),
+            answer: "done".into(),
+            model: identity.model.clone(),
+            profile: identity.account_id.clone(),
+            outcome: Outcome::Completed,
+            meta: None,
+            error: None,
+            actor: Some(actor.clone()),
+            tool_records: Vec::new(),
+            invocations: Vec::new(),
+            context_messages: Vec::new(),
+            needs_reconciliation: false,
+        })
+        .await
+        .unwrap();
+
+    let viewer = PrincipalId::new("internal:fixture:agent-children-viewer").unwrap();
+    let set_view = |target: &AgentExecutionBinding, rights| {
+        let rev = store
+            .agent_public_revision(actor, target.session_id(), target.branch_id())
+            .unwrap();
+        store
+            .set_agent_collaboration_access(
+                actor,
+                target.session_id(),
+                target.branch_id(),
+                &viewer,
+                rights,
+                rev,
+            )
+            .unwrap();
+    };
+    set_view(&owner, SessionParticipationPermissions::VIEW_ONLY);
+    set_view(&child, SessionParticipationPermissions::VIEW_ONLY);
+    let page = |limit, cursor| {
+        pager.agent_children_page(
+            &store,
+            &viewer,
+            &owner,
+            turn_children_request(limit, cursor),
+        )
+    };
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let live = CancellationToken::new();
+    assert!(matches!(
+        pager.agent_children_scope_cancellable(&store, &viewer, &owner, [1; 32], &[], &cancelled),
+        Err(Error::Cancelled)
+    ));
+    for (cancel, causal) in [(&cancelled, None), (&live, Some(&cancelled))] {
+        assert!(matches!(
+            pager.agent_children_page_cancellable(
+                &store,
+                &viewer,
+                &owner,
+                turn_children_request(1, None),
+                cancel,
+                causal
+            ),
+            Err(Error::Cancelled)
+        ));
+    }
+    let proof =
+        |agents: &[&str]| pager.agent_children_scope(&store, &viewer, &owner, [1; 32], agents);
+    let refs = |page: aw_tools::jobs_list::JobListPage| {
+        page.items
+            .into_iter()
+            .map(|r| r.reference)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        pager
+            .agent_children_scope(&store, actor, &owner, [1; 32], &[fork.canonical_ref()])
+            .is_err(),
+        "a visible history source/destination relationship is not a delegation edge"
+    );
+    let lookahead = page(1, None).unwrap();
+    assert_eq!(
+        lookahead.lookahead_agent.as_deref(),
+        Some(child.canonical_ref())
+    );
+    assert!(lookahead.statuses.is_empty());
+    assert_eq!(lookahead.proof, proof(&[child.canonical_ref()]).unwrap());
+    assert_ne!(lookahead.proof, proof(&[]).unwrap());
+    let first = page(2, None).unwrap();
+    let original = store.agent_get(&viewer, child.canonical_ref()).unwrap();
+    assert_eq!(
+        first.statuses,
+        [aw_tools::jobs_list::AgentChildStatus {
+            canonical_ref: original.canonical_ref,
+            revision: original.rev,
+            lifecycle: aw_tools::jobs_list::AgentChildLifecycle::Open,
+        }]
+    );
+    assert!(first.lookahead_agent.is_none());
+    let (first, child_proof) = (first.page, first.proof);
+    assert_eq!(
+        refs(first.clone()),
+        [newest.as_str(), child.canonical_ref()]
+    );
+    assert_eq!(proof(&[child.canonical_ref()]).unwrap(), child_proof);
+    assert_ne!(proof(&[]).unwrap(), child_proof);
+    assert!(proof(&[fork.canonical_ref()]).is_err());
+    assert!(proof(&[owner.canonical_ref()]).is_err());
+    let after_first = first.items[0].after_cursor.clone();
+    let after_child = first.next_cursor.unwrap();
+    assert!(pager
+        .agent_children_page(
+            &store,
+            &viewer,
+            &child,
+            turn_children_request(1, Some(after_first.clone()))
+        )
+        .is_err());
+    publish(&late); // Predates the page in reservation order only.
+    let next = page(8, Some(after_child)).unwrap();
+    let finite_proof = next.proof;
+    assert!(next.statuses.is_empty() && next.lookahead_agent.is_none());
+    assert!(next.page.next_cursor.is_none());
+    assert_eq!(refs(next.page), [middle.as_str(), oldest.as_str()]);
+    assert_eq!(finite_proof, proof(&[]).unwrap());
+    assert_eq!(
+        refs(page(8, None).unwrap().page),
+        [
+            late.as_str(),
+            newest.as_str(),
+            child.canonical_ref(),
+            middle.as_str(),
+            oldest.as_str()
+        ]
+    );
+
+    // Child regrant changes its disclosure proof, not the navigation cursor.
+    set_view(&child, SessionParticipationPermissions::default());
+    assert!(proof(&[lookahead.lookahead_agent.as_deref().unwrap()]).is_err());
+    let fresh = page(8, None).unwrap();
+    assert!(fresh.statuses.is_empty() && fresh.lookahead_agent.is_none());
+    assert_eq!(
+        refs(fresh.page),
+        [
+            late.as_str(),
+            newest.as_str(),
+            middle.as_str(),
+            oldest.as_str()
+        ]
+    );
+    assert_eq!(
+        refs(page(8, lookahead.page.next_cursor).unwrap().page),
+        [middle.as_str(), oldest.as_str()]
+    );
+    set_view(&child, SessionParticipationPermissions::VIEW_ONLY);
+    assert_ne!(child_proof, proof(&[child.canonical_ref()]).unwrap());
+    let resumed = page(1, Some(after_first.clone())).unwrap();
+    assert_eq!(refs(resumed.page), [child.canonical_ref()]);
+    let changed = store
+        .agent_request_close(
+            actor,
+            child.canonical_ref(),
+            Some(resumed.statuses[0].revision),
+        )
+        .unwrap();
+    let closing = page(1, Some(after_first.clone())).unwrap();
+    assert_eq!(
+        closing.statuses[0].lifecycle,
+        aw_tools::jobs_list::AgentChildLifecycle::Closing
+    );
+    assert_eq!(closing.statuses[0].revision, changed.rev);
+    assert_eq!(
+        resumed.proof, closing.proof,
+        "status is live, not authority"
+    );
+    assert!(pager
+        .page(
+            &store,
+            &viewer,
+            &origin,
+            turn_children_request(1, Some(after_first.clone()))
+        )
+        .is_err());
+    assert!(pager
+        .agent_children_page(
+            &store,
+            actor,
+            &owner,
+            turn_children_request(1, Some(after_first.clone()))
+        )
+        .is_err());
+    assert!(pager
+        .agent_children_page(
+            &store,
+            &viewer,
+            &owner,
+            aw_tools::jobs_list::JobListRequest {
+                authority_fingerprint: [2; 32],
+                ..turn_children_request(1, Some(after_first.clone()))
+            }
+        )
+        .is_err());
+    let replacement = JobRootPager::new(pager.generation().to_owned()).unwrap();
+    assert_ne!(
+        replacement
+            .agent_children_scope(&store, &viewer, &owner, [1; 32], &[])
+            .unwrap(),
+        finite_proof
+    );
+    assert!(replacement
+        .agent_children_page(
+            &store,
+            &viewer,
+            &owner,
+            turn_children_request(1, Some(after_first.clone()))
+        )
+        .is_err());
+    set_view(&owner, SessionParticipationPermissions::default());
+    assert!(proof(&[]).is_err());
+    set_view(&owner, SessionParticipationPermissions::VIEW_ONLY);
+    assert_ne!(proof(&[]).unwrap(), finite_proof);
+    assert!(page(1, Some(after_first)).is_err());
+}
+
+fn set_children_view(
+    store: &SessionStore,
+    owner: &PrincipalId,
+    viewer: &PrincipalId,
+    target: &AgentExecutionBinding,
+    rights: SessionParticipationPermissions,
+) {
+    let rev = store
+        .agent_public_revision(owner, target.session_id(), target.branch_id())
+        .unwrap();
+    store
+        .set_agent_collaboration_access(
+            owner,
+            target.session_id(),
+            target.branch_id(),
+            viewer,
+            rights,
+            rev,
+        )
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn routed_agent_children_bind_both_exact_views_route_and_restore() {
+    use aw_store_api::SessionBackend as _;
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let owner = PrincipalId::new("local").unwrap();
+    let viewer = PrincipalId::new("internal:fixture:routed-viewer").unwrap();
+    let pager = JobRootPager::new("routed".into()).unwrap();
+    let create = |name| {
+        let (s, b) = store.create(&owner, name, binding()).unwrap();
+        let info = store.agent_binding(&owner, &s.id, &b.id).unwrap();
+        let agent = turn_children_owner(&info);
+        set_children_view(
+            &store,
+            &owner,
+            &viewer,
+            &agent,
+            SessionParticipationPermissions::VIEW_ONLY,
+        );
+        (info, agent)
+    };
+    let (caller_info, caller) = create("caller");
+    let (target_info, target) = create("target");
+    let (_, other) = create("other authorized Agent");
+    let publish = |info, agent: &AgentExecutionBinding, name: &str| {
+        let job = format!("{}/t:1/j:{name}", agent.canonical_ref());
+        store
+            .finite_job_exposure_reserve(&owner, info, pager.generation(), &job, 8)
+            .unwrap();
+        store
+            .finite_job_exposure_publish(&owner, info, pager.generation(), &job)
+            .unwrap();
+        job
+    };
+    publish(&caller_info, &caller, "job");
+    let older = publish(&target_info, &target, "older");
+    let job = publish(&target_info, &target, "job");
+    let route = [2; 32];
+    let cancel = CancellationToken::new();
+    let page = |caller: &AgentExecutionBinding, target: &AgentExecutionBinding, route, cursor| {
+        pager.routed_agent_children_page(
+            &store,
+            &viewer,
+            caller,
+            target,
+            route,
+            1,
+            turn_children_request(1, cursor),
+            &cancel,
+            None,
+        )
+    };
+    let scope = |caller: &AgentExecutionBinding, target: &AgentExecutionBinding, route| {
+        pager.routed_agent_children_scope(
+            &store,
+            &viewer,
+            caller,
+            target,
+            route,
+            1,
+            [1; 32],
+            &[],
+            &cancel,
+        )
+    };
+    let first = page(&caller, &target, route, None).unwrap();
+    assert_eq!(first.page.items.len(), 1);
+    assert_eq!(first.page.items[0].reference, job);
+    assert_eq!(first.lookahead_finite.as_deref(), Some(older.as_str()));
+    assert!(first.lookahead_agent.is_none());
+    assert_eq!(first.proof, scope(&caller, &target, route).unwrap());
+    let after = || Some(first.page.next_cursor.clone().unwrap());
+    let last = page(&caller, &target, route, after()).unwrap();
+    assert_eq!(last.page.items[0].reference, older);
+    assert!(last.page.next_cursor.is_none() && last.lookahead_finite.is_none());
+    assert!(page(&caller, &target, [0; 32], None).is_err());
+    assert!(scope(&caller, &target, [0; 32]).is_err());
+    let forged = AgentExecutionBinding::from_trusted_host(
+        other.canonical_ref(),
+        caller.session_id(),
+        caller.branch_id(),
+    )
+    .unwrap();
+    for (c, t) in [(&forged, &target), (&caller, &forged), (&caller, &caller)] {
+        assert!(page(c, t, route, None).is_err());
+        assert!(scope(c, t, route).is_err());
+    }
+    for (c, t, r) in [
+        (&other, &target, route),
+        (&caller, &other, route),
+        (&target, &caller, route),
+        (&caller, &target, [3; 32]),
+    ] {
+        assert_ne!(scope(c, t, r).unwrap(), first.proof);
+        assert!(matches!(page(c, t, r, after()), Err(Error::Denied(_))));
+    }
+
+    // Neither form of current-only continuation can cross the routing boundary.
+    let root = |cursor| {
+        pager.page(
+            &store,
+            &viewer,
+            &caller_info,
+            turn_children_request(1, cursor),
+        )
+    };
+    assert!(matches!(root(after()), Err(Error::Denied(_))));
+    let root_cursor = root(None).unwrap().items[0].after_cursor.clone();
+    assert!(page(&caller, &target, route, Some(root_cursor)).is_err());
+    for agent in [&caller, &target] {
+        let own = |cursor| {
+            pager.agent_children_page(&store, &viewer, agent, turn_children_request(1, cursor))
+        };
+        assert!(matches!(own(after()), Err(Error::Denied(_))));
+        let own = own(None).unwrap();
+        assert!(own.lookahead_finite.is_none());
+        assert_ne!(own.proof, first.proof);
+        assert!(page(
+            &caller,
+            &target,
+            route,
+            Some(own.page.items[0].after_cursor.clone())
+        )
+        .is_err());
+    }
+
+    for revoked in [&caller, &target] {
+        let prior = page(&caller, &target, route, None).unwrap();
+        set_children_view(
+            &store,
+            &owner,
+            &viewer,
+            revoked,
+            SessionParticipationPermissions::default(),
+        );
+        assert!(page(&caller, &target, route, None).is_err());
+        assert!(scope(&caller, &target, route).is_err());
+        set_children_view(
+            &store,
+            &owner,
+            &viewer,
+            revoked,
+            SessionParticipationPermissions::VIEW_ONLY,
+        );
+        assert_ne!(scope(&caller, &target, route).unwrap(), prior.proof);
+        assert!(page(
+            &caller,
+            &target,
+            route,
+            Some(prior.page.items[0].after_cursor.clone())
+        )
+        .is_err());
+    }
+    let prior = page(&caller, &target, route, None).unwrap();
+    let backup = temp.0.join("routed.sqlite3");
+    store.backup(&backup).unwrap();
+    store.restore_backup(&backup).unwrap();
+    assert_ne!(scope(&caller, &target, route).unwrap(), prior.proof);
+    assert!(page(
+        &caller,
+        &target,
+        route,
+        Some(prior.page.items[0].after_cursor.clone())
+    )
+    .is_err());
+    assert_eq!(
+        page(&caller, &target, route, None).unwrap().page.items[0].reference,
+        job
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn routed_finite_children_scope_pre_cancel_skips_connection_acquisition() {
+    use aw_store_api::SessionBackend as _;
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let viewer = PrincipalId::new("local").unwrap();
+    let create = |name| {
+        let (s, b) = store.create(&viewer, name, binding()).unwrap();
+        turn_children_owner(&store.agent_binding(&viewer, &s.id, &b.id).unwrap())
+    };
+    let caller = create("caller");
+    let target = create("target");
+    let job = format!("{}/t:1/j:work", target.canonical_ref());
+    let pager = JobRootPager::new("routed-pre-cancel".into()).unwrap();
+    let cancel = CancellationToken::new();
+    let scope = || {
+        pager.routed_finite_children_scope(
+            &store,
+            &viewer,
+            &caller,
+            &target,
+            [2; 32],
+            1,
+            &job,
+            viewer.as_str(),
+            [1; 32],
+            None,
+            &cancel,
+        )
+    };
+    // If the cancelled call attempts to acquire a connection, it too will see Conflict.
+    let lease = store
+        .acquire_local_maintenance_lease("maintenance", Duration::from_secs(60))
+        .unwrap();
+    assert!(matches!(scope(), Err(Error::Conflict(_))));
+    cancel.cancel();
+    assert!(matches!(scope(), Err(Error::Cancelled)));
+    store.release_local_maintenance_lease(&lease).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn routed_finite_children_scope_binds_original_publication_and_both_views() {
+    use aw_store_api::SessionBackend as _;
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let owner = PrincipalId::new("local").unwrap();
+    let viewer = PrincipalId::new("internal:fixture:routed-finite").unwrap();
+    let share = |agent: &AgentExecutionBinding, rights| {
+        set_children_view(&store, &owner, &viewer, agent, rights)
+    };
+    let create = |name| {
+        let (s, b) = store.create(&owner, name, binding()).unwrap();
+        let info = store.agent_binding(&owner, &s.id, &b.id).unwrap();
+        let agent = turn_children_owner(&info);
+        share(&agent, SessionParticipationPermissions::VIEW_ONLY);
+        (info, agent)
+    };
+    let (_, caller) = create("caller");
+    let (info, target) = create("target");
+    let pager = JobRootPager::new("routed-finite".into()).unwrap();
+    let job = format!("{}/t:1/j:work", target.canonical_ref());
+    let producer = owner.as_str();
+    let route = [2; 32];
+    let grant = [1; 32];
+    let cancel = CancellationToken::new();
+    let scope = |target: &AgentExecutionBinding, route, reference: &str, actor: &str, grant| {
+        pager.routed_finite_children_scope(
+            &store, &viewer, &caller, target, route, 1, reference, actor, grant, None, &cancel,
+        )
+    };
+    let proof = || scope(&target, route, &job, producer, grant);
+    store
+        .finite_job_exposure_reserve(&owner, &info, pager.generation(), &job, 8)
+        .unwrap();
+    assert!(matches!(proof(), Err(Error::Denied(_))));
+    store
+        .finite_job_exposure_publish(&owner, &info, pager.generation(), &job)
+        .unwrap();
+    let original = proof().unwrap();
+    let wrong_turn = format!("{}/t:2/j:work", target.canonical_ref());
+    for reference in [wrong_turn, format!("{job}/n:1"), "j:work".into()] {
+        assert!(matches!(
+            scope(&target, route, &reference, producer, grant),
+            Err(Error::Denied(_))
+        ));
+    }
+    assert!(matches!(
+        scope(&target, route, &job, viewer.as_str(), grant),
+        Err(Error::Denied(_))
+    ));
+    let (_, other) = create("other authorized Agent");
+    assert!(matches!(
+        scope(&other, route, &job, producer, grant),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(proof().unwrap(), original);
+    assert_ne!(
+        scope(&target, [3; 32], &job, producer, grant).unwrap(),
+        original
+    );
+    assert_ne!(
+        scope(&target, route, &job, producer, [4; 32]).unwrap(),
+        original
+    );
+    assert_ne!(
+        pager
+            .finite_children_scope(&store, &viewer, &target, &job, producer, grant)
+            .unwrap(),
+        original
+    );
+    let replacement = JobRootPager::new(pager.generation().to_owned()).unwrap();
+    assert_ne!(
+        replacement
+            .routed_finite_children_scope(
+                &store, &viewer, &caller, &target, route, 1, &job, producer, grant, None, &cancel,
+            )
+            .unwrap(),
+        original
+    );
+
+    for revoked in [&caller, &target] {
+        let before = proof().unwrap();
+        share(revoked, SessionParticipationPermissions::default());
+        assert!(matches!(proof(), Err(Error::Denied(_))));
+        share(revoked, SessionParticipationPermissions::VIEW_ONLY);
+        assert_ne!(proof().unwrap(), before);
+    }
+    let before = proof().unwrap();
+    let backup = temp.0.join("routed-finite.sqlite3");
+    store.backup(&backup).unwrap();
+    store.restore_backup(&backup).unwrap();
+    assert_ne!(proof().unwrap(), before);
+}
+
+fn routed_writer_peer(store: &SessionStore, owner: &PrincipalId) -> String {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[64; 32])
+        .verifying_key()
+        .to_bytes();
+    let node = format!("node_{:x}", Sha256::digest(key));
+    let hex = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    store
+        .trust_awnet_peer(&node, &hex, "routed-writer")
+        .unwrap();
+    store
+        .register_remote_machine(owner, None, &node, None)
+        .unwrap();
+    node
+}
+
+#[test]
+fn routed_finite_children_scope_fences_admitted_caller_writer_epoch() {
+    use aw_store_api::SessionBackend as _;
+
+    let (store, s, b, agent, _) = setup();
+    let owner = agent.actor();
+    let info = store.agent_binding(owner, &s.id, &b.id).unwrap();
+    let target = turn_children_owner(&info);
+    let target_epoch = store
+        .workspace_writer(owner, None, &s.workspace_id)
+        .unwrap()
+        .writer_epoch;
+    let ws = store.create_workspace(owner, None, "routed-actor").unwrap();
+    let (s, b) = store
+        .create_in_workspace(owner, "caller", binding(), None, Some(&ws.id), None)
+        .unwrap();
+    let caller = turn_children_owner(&store.agent_binding(owner, &s.id, &b.id).unwrap());
+    let writer = store.workspace_writer(owner, None, &ws.id).unwrap();
+    let pager = JobRootPager::new("caller-fence".into()).unwrap();
+    let job = format!("{}/t:1/j:work", target.canonical_ref());
+    store
+        .finite_job_exposure_reserve(owner, &info, pager.generation(), &job, 8)
+        .unwrap();
+    store
+        .finite_job_exposure_publish(owner, &info, pager.generation(), &job)
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let scope = |caller_epoch| {
+        pager.routed_finite_children_scope(
+            &store,
+            owner,
+            &caller,
+            &target,
+            [2; 32],
+            target_epoch,
+            &job,
+            owner.as_str(),
+            [1; 32],
+            caller_epoch,
+            &cancel,
+        )
+    };
+    let direct = scope(None).unwrap();
+    let epoch = writer.writer_epoch;
+    let admitted = scope(Some(epoch)).unwrap();
+    assert_ne!(admitted, direct);
+
+    // Move only the caller's writer. A direct listing has no caller admission to fence.
+    let node = routed_writer_peer(&store, owner);
+    let transfer = |epoch, node: &str| {
+        store
+            .failover_workspace_writer(owner, None, &ws.id, epoch, node, "test_transfer")
+            .unwrap()
+            .writer_epoch
+    };
+    let remote = transfer(epoch, &node);
+    assert!(matches!(scope(Some(remote)), Err(Error::Denied(_))));
+    assert_eq!(scope(None).unwrap(), direct);
+    let returned = transfer(remote, &writer.writer_node_id);
+    assert!(matches!(scope(Some(epoch)), Err(Error::Conflict(_))));
+    assert_ne!(scope(Some(returned)).unwrap(), admitted);
+    assert_eq!(scope(None).unwrap(), direct);
+}
+
+#[test]
+fn routed_agent_children_recheck_target_writer_on_empty_pages_resume_and_proofs() {
+    use aw_store_api::SessionBackend as _;
+
+    let (store, s, b, agent, _) = setup();
+    let owner = agent.actor();
+    let caller = turn_children_owner(&store.agent_binding(owner, &s.id, &b.id).unwrap());
+    // Transfer only the target workspace; the caller's writer stays local at its original epoch.
+    let ws = store
+        .create_workspace(owner, None, "routed-writer")
+        .unwrap();
+    let (s, b) = store
+        .create_in_workspace(owner, "target", binding(), None, Some(&ws.id), None)
+        .unwrap();
+    let info = store.agent_binding(owner, &s.id, &b.id).unwrap();
+    let target = turn_children_owner(&info);
+    let writer = store.workspace_writer(owner, None, &ws.id).unwrap();
+    let pager = JobRootPager::new("writer-fence".into()).unwrap();
+    let cancel = CancellationToken::new();
+    let page = |epoch, cursor| {
+        pager.routed_agent_children_page(
+            &store,
+            owner,
+            &caller,
+            &target,
+            [2; 32],
+            epoch,
+            turn_children_request(1, cursor),
+            &cancel,
+            None,
+        )
+    };
+    let proof = |epoch| {
+        pager.routed_agent_children_scope(
+            &store,
+            owner,
+            &caller,
+            &target,
+            [2; 32],
+            epoch,
+            [1; 32],
+            &[],
+            &cancel,
+        )
+    };
+    let epoch = writer.writer_epoch;
+    assert!(page(epoch, None).unwrap().page.items.is_empty());
+    for wrong in [0, epoch + 1] {
+        assert!(matches!(page(wrong, None), Err(Error::Conflict(_))));
+        assert!(matches!(proof(wrong), Err(Error::Conflict(_))));
+    }
+
+    for name in ["older", "newer"] {
+        let job = format!("{}/t:1/j:{name}", target.canonical_ref());
+        store
+            .finite_job_exposure_reserve(owner, &info, pager.generation(), &job, 8)
+            .unwrap();
+        store
+            .finite_job_exposure_publish(owner, &info, pager.generation(), &job)
+            .unwrap();
+    }
+    let first = page(epoch, None).unwrap();
+    assert_eq!(proof(epoch).unwrap(), first.proof);
+    let job = &first.page.items[0].reference;
+    let finite = |epoch, job: &str| {
+        pager.routed_finite_children_scope(
+            &store,
+            owner,
+            &caller,
+            &target,
+            [2; 32],
+            epoch,
+            job,
+            owner.as_str(),
+            [1; 32],
+            None,
+            &cancel,
+        )
+    };
+    let original = finite(epoch, job).unwrap();
+    assert_ne!(original, first.proof);
+    assert_ne!(
+        original,
+        finite(epoch, first.lookahead_finite.as_deref().unwrap()).unwrap()
+    );
+    let cursor = first.page.next_cursor.unwrap();
+    for wrong in [0, epoch + 1] {
+        assert!(matches!(finite(wrong, job), Err(Error::Conflict(_))));
+        assert!(matches!(
+            page(wrong, Some(cursor.clone())),
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    let node = routed_writer_peer(&store, owner);
+    let transfer = |epoch, node: &str| {
+        store
+            .failover_workspace_writer(owner, None, &ws.id, epoch, node, "test_transfer")
+            .unwrap()
+            .writer_epoch
+    };
+    let remote = transfer(epoch, &node);
+    assert!(page(remote, None).is_err());
+    assert!(proof(remote).is_err());
+    assert!(matches!(finite(remote, job), Err(Error::Denied(_))));
+    let returned = transfer(remote, &writer.writer_node_id);
+    assert!(page(epoch, None).is_err());
+    assert!(proof(epoch).is_err());
+    assert!(matches!(finite(epoch, job), Err(Error::Conflict(_))));
+    assert_ne!(finite(returned, job).unwrap(), original);
+    // Even with the same host route and restored local ownership, old evidence is stale.
+    assert!(matches!(
+        page(returned, Some(cursor)),
+        Err(Error::Denied(_))
+    ));
+    let fresh = page(returned, None).unwrap();
+    assert_eq!(fresh.proof, proof(returned).unwrap());
+    assert_ne!(fresh.proof, first.proof);
+}
+
+#[tokio::test]
+async fn routed_agent_children_prove_target_lookahead_with_viewers_own_access() {
+    use aw_store_api::SessionBackend as _;
+
+    let (store, parent, branch, agent, _) = setup();
+    let owner = agent.actor();
+    let viewer = PrincipalId::new("internal:fixture:routed-lookahead").unwrap();
+    let target_info = store.agent_binding(owner, &parent.id, &branch.id).unwrap();
+    let target = turn_children_owner(&target_info);
+    let (s, b) = store.create(owner, "caller", binding()).unwrap();
+    let caller = turn_children_owner(&store.agent_binding(owner, &s.id, &b.id).unwrap());
+    let identity = agent.default_identity().unwrap();
+    let (_, handle) = store.activate(owner, &parent.id, &branch.id).unwrap();
+    handle
+        .begin(TurnStart {
+            turn_id: 1,
+            prompt: "delegate".into(),
+            identity: identity.clone(),
+        })
+        .await
+        .unwrap();
+    let (root, allocation) = reserve_child(&store, owner, &parent, &branch);
+    let (_, s, b) = store
+        .create_subagent_session(
+            owner,
+            &parent.id,
+            &branch.id,
+            1,
+            "child",
+            &"0".repeat(64),
+            &identity,
+            &root.id,
+            &allocation.id,
+            1,
+            "off",
+            None,
+            SubagentMode::Foreground,
+        )
+        .unwrap();
+    let child = turn_children_owner(&store.agent_binding(owner, &s.id, &b.id).unwrap());
+    let pager = JobRootPager::new("routed-lookahead".into()).unwrap();
+    let job = format!("{}/t:1/j:latest", target.canonical_ref());
+    store
+        .finite_job_exposure_reserve(owner, &target_info, pager.generation(), &job, 8)
+        .unwrap();
+    store
+        .finite_job_exposure_publish(owner, &target_info, pager.generation(), &job)
+        .unwrap();
+    let share = |agent, rights| set_children_view(&store, owner, &viewer, agent, rights);
+    for agent in [&caller, &target, &child] {
+        share(agent, SessionParticipationPermissions::VIEW_ONLY);
+    }
+    let cancel = CancellationToken::new();
+    let page = |cursor| {
+        pager.routed_agent_children_page(
+            &store,
+            &viewer,
+            &caller,
+            &target,
+            [2; 32],
+            1,
+            turn_children_request(1, cursor),
+            &cancel,
+            None,
+        )
+    };
+    let scope = |agents: &[&str]| {
+        pager.routed_agent_children_scope(
+            &store, &viewer, &caller, &target, [2; 32], 1, [1; 32], agents, &cancel,
+        )
+    };
+    let first = page(None).unwrap();
+    assert_eq!(first.page.items[0].reference, job);
+    assert!(first.statuses.is_empty());
+    assert!(first.lookahead_finite.is_none());
+    assert_eq!(
+        first.lookahead_agent.as_deref(),
+        Some(child.canonical_ref())
+    );
+    assert_eq!(first.proof, scope(&[child.canonical_ref()]).unwrap());
+    assert_ne!(first.proof, scope(&[]).unwrap());
+    assert!(scope(&[caller.canonical_ref()]).is_err());
+    let cursor = first.page.next_cursor.unwrap();
+    share(&child, SessionParticipationPermissions::default());
+    assert!(scope(&[child.canonical_ref()]).is_err());
+    let hidden = page(None).unwrap();
+    assert!(hidden.lookahead_agent.is_none() && hidden.page.next_cursor.is_none());
+    assert!(page(Some(cursor.clone())).unwrap().page.items.is_empty());
+    share(&child, SessionParticipationPermissions::VIEW_ONLY);
+    let resumed = page(Some(cursor)).unwrap();
+    assert_eq!(resumed.statuses[0].canonical_ref, child.canonical_ref());
+    assert_eq!(resumed.proof, scope(&[child.canonical_ref()]).unwrap());
+    assert_ne!(resumed.proof, first.proof);
+}
+
+fn create_turn_page_caller(store: &SessionStore, actor: &PrincipalId) -> AgentExecutionBinding {
+    use aw_store_api::SessionBackend as _;
+    let (s, b) = store.create(actor, "routed caller", binding()).unwrap();
+    turn_children_owner(&store.agent_binding(actor, &s.id, &b.id).unwrap())
+}
+
+mod agent_tree_tests {
+    use super::*;
+    use aw_store_api::SessionBackend as _;
+    use aw_tools::jobs_list::{AgentChildLifecycle, AgentChildStatus, AgentTreePage};
+
+    struct Edge {
+        agent: AgentExecutionBinding,
+        relation: SubagentInfo,
+        allocation: DelegationChildAllocationInfo,
+    }
+
+    struct Tree {
+        store: SessionStore,
+        identity: InvocationIdentity,
+        viewer: PrincipalId,
+        root: AgentExecutionBinding,
+        pager: JobRootPager,
+        cancel: CancellationToken,
+    }
+
+    impl Tree {
+        fn new(store: SessionStore) -> Self {
+            let identity = agent().0.default_identity().unwrap();
+            let (s, b) = store.create(&identity.actor, "root", binding()).unwrap();
+            let root =
+                turn_children_owner(&store.agent_binding(&identity.actor, &s.id, &b.id).unwrap());
+            let tree = Self {
+                store,
+                identity,
+                viewer: PrincipalId::new("internal:fixture:tree-viewer").unwrap(),
+                root,
+                pager: JobRootPager::new("agent-tree".into()).unwrap(),
+                cancel: CancellationToken::new(),
+            };
+            tree.share(&tree.root, SessionParticipationPermissions::VIEW_ONLY);
+            tree
+        }
+
+        fn share(&self, agent: &AgentExecutionBinding, rights: SessionParticipationPermissions) {
+            set_children_view(
+                &self.store,
+                &self.identity.actor,
+                &self.viewer,
+                agent,
+                rights,
+            );
+        }
+
+        async fn begin(&self, agent: &AgentExecutionBinding) {
+            let (_, journal) = self
+                .store
+                .activate(&self.identity.actor, agent.session_id(), agent.branch_id())
+                .unwrap();
+            journal
+                .begin(TurnStart {
+                    turn_id: 1,
+                    prompt: "delegate".into(),
+                    identity: self.identity.clone(),
+                })
+                .await
+                .unwrap();
+        }
+
+        fn delegate(&self, parent: Option<&Edge>, title: &str) -> Edge {
+            self.delegate_with_history(parent, title, None)
+        }
+
+        fn delegate_with_history(
+            &self,
+            parent: Option<&Edge>,
+            title: &str,
+            source: Option<&str>,
+        ) -> Edge {
+            let owner = &self.identity.actor;
+            let limits = DelegationLimits {
+                max_depth: 2,
+                ..delegation_limits()
+            };
+            let agent = parent.map_or(&self.root, |p| &p.agent);
+            let (s, b) = (agent.session_id(), agent.branch_id());
+            let (root, allocation) = match parent {
+                None => self
+                    .store
+                    .reserve_delegation_child(owner, s, b, 1, limits, None, 1),
+                Some(p) => self.store.reserve_delegation_descendant(
+                    owner,
+                    &p.allocation.root_id,
+                    &p.allocation.id,
+                    s,
+                    b,
+                    1,
+                    limits,
+                    None,
+                    &self.identity,
+                ),
+            }
+            .unwrap();
+            let digest = format!("{:x}", Sha256::digest(title));
+            let (relation, s, b) = self
+                .store
+                .create_agent_job_session(
+                    owner,
+                    s,
+                    b,
+                    1,
+                    title,
+                    &digest,
+                    &self.identity,
+                    &root.id,
+                    &allocation.id,
+                    allocation.depth,
+                    "off",
+                    None,
+                    SubagentMode::Foreground,
+                    title,
+                    &digest,
+                    source,
+                )
+                .unwrap();
+            let agent =
+                turn_children_owner(&self.store.agent_binding(owner, &s.id, &b.id).unwrap());
+            self.share(&agent, SessionParticipationPermissions::VIEW_ONLY);
+            Edge {
+                agent,
+                relation,
+                allocation,
+            }
+        }
+
+        async fn running_child(&self) -> Edge {
+            let child = self.delegate(None, "child");
+            self.store
+                .mark_subagent_running(&self.identity.actor, &child.relation.id)
+                .unwrap();
+            self.begin(&child.agent).await;
+            child
+        }
+
+        fn job(&self, agent: &AgentExecutionBinding, name: &str, publish: bool) -> String {
+            let job = format!("{}/t:1/j:{name}", agent.canonical_ref());
+            let owner = &self.identity.actor;
+            let binding = self
+                .store
+                .agent_binding(owner, agent.session_id(), agent.branch_id())
+                .unwrap();
+            self.store
+                .finite_job_exposure_reserve(owner, &binding, self.pager.generation(), &job, 16)
+                .unwrap();
+            if publish {
+                self.publish(agent, &job);
+            }
+            job
+        }
+
+        fn publish(&self, agent: &AgentExecutionBinding, job: &str) {
+            let owner = &self.identity.actor;
+            let binding = self
+                .store
+                .agent_binding(owner, agent.session_id(), agent.branch_id())
+                .unwrap();
+            self.store
+                .finite_job_exposure_publish(owner, &binding, self.pager.generation(), job)
+                .unwrap();
+        }
+
+        fn scope(&self, paths: &[Vec<String>]) -> aw_agent_core::Result<[u8; 32]> {
+            self.pager.agent_tree_scope(
+                &self.store,
+                &self.viewer,
+                &self.root,
+                None,
+                [1; 32],
+                None,
+                paths,
+                &[],
+                &self.cancel,
+            )
+        }
+
+        fn page(&self, limit: usize, after: Option<&str>, inclusive: bool) -> AgentTreePage {
+            let page = self
+                .pager
+                .agent_tree_page(
+                    &self.store,
+                    &self.viewer,
+                    &self.root,
+                    None,
+                    turn_children_request(limit, after.map(str::to_owned)),
+                    None,
+                    inclusive,
+                    &self.cancel,
+                )
+                .unwrap();
+            assert_eq!(self.scope(&paths(&page)).unwrap(), page.proof);
+            page
+        }
+    }
+
+    fn paths(page: &AgentTreePage) -> Vec<Vec<String>> {
+        page.items
+            .iter()
+            .chain(&page.lookahead)
+            .map(|r| r.path.clone())
+            .collect()
+    }
+
+    fn refs(page: &AgentTreePage) -> Vec<&str> {
+        page.items.iter().map(|r| r.reference.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn agent_tree_preorder_resumes_inside_subtree_and_rechecks_every_view() {
+        let tree = Tree::new(SessionStore::in_memory().unwrap());
+        tree.begin(&tree.root).await;
+        let oldest = tree.job(&tree.root, "oldest", true);
+        let sibling = tree.delegate(None, "older sibling").agent;
+        let child = tree.running_child().await;
+        let middle = tree.job(&child.agent, "middle", true);
+        let grandchild = tree.delegate(Some(&child), "grandchild").agent;
+        let newest = tree.job(&tree.root, "newest", true);
+        let leaf = tree.job(&grandchild, "leaf", true);
+        let graph = tree.job(&grandchild, "graph", true);
+        let (c, g, s) = (
+            child.agent.canonical_ref(),
+            grandchild.canonical_ref(),
+            sibling.canonical_ref(),
+        );
+        let all = tree.page(8, None, false);
+        assert!(!all.replayed && all.lookahead.is_none());
+        assert_eq!(
+            refs(&all),
+            [newest.as_str(), c, g, &graph, &leaf, &middle, s, &oldest]
+        );
+        let expected_paths: &[&[&str]] = &[&[], &[c], &[c, g], &[c, g], &[c, g], &[c], &[s], &[]];
+        for (row, path) in all.items.iter().zip(expected_paths) {
+            assert_eq!(row.path.as_slice(), *path);
+            let status = [c, g, s].contains(&row.reference.as_str()).then(|| {
+                let snapshot = tree.store.agent_get(&tree.viewer, &row.reference).unwrap();
+                AgentChildStatus {
+                    canonical_ref: snapshot.canonical_ref,
+                    revision: snapshot.rev,
+                    lifecycle: AgentChildLifecycle::Open,
+                }
+            });
+            assert_eq!(row.status, status);
+        }
+        let head = tree.page(1, None, false);
+        let next = head.lookahead.as_ref().unwrap();
+        assert_eq!(next.reference, c);
+        assert_eq!(next.path, [c]);
+        assert_ne!(
+            head.proof,
+            tree.scope(std::slice::from_ref(&head.items[0].path))
+                .unwrap()
+        );
+        let cursor = |i: usize| Some(all.items[i].after_cursor.as_str());
+        let deep = tree.page(1, cursor(2), false);
+        assert_eq!(refs(&deep), [graph.as_str()]);
+        assert_eq!(deep.lookahead.as_ref().unwrap().reference, leaf);
+        assert!(
+            tree.scope(&[vec![g.to_owned()]]).is_err(),
+            "no root -> grandchild edge"
+        );
+
+        let late = tree.job(&grandchild, "late", true);
+        let inside = tree.page(8, cursor(3), true);
+        assert!(inside.replayed);
+        assert_eq!(refs(&inside), [&graph, &leaf, &middle, s, &oldest]);
+        assert_eq!(
+            refs(&tree.page(8, cursor(2), false)),
+            [&graph, &leaf, &middle, s, &oldest]
+        );
+        assert_eq!(
+            refs(&tree.page(4, None, false)),
+            [newest.as_str(), c, g, &late]
+        );
+
+        tree.share(&child.agent, SessionParticipationPermissions::default());
+        assert!(
+            tree.store.agent_get(&tree.viewer, g).is_ok(),
+            "grandchild retains its independent View"
+        );
+        for p in [&head, &deep] {
+            assert!(tree.scope(&paths(p)).is_err());
+        }
+        for (after, inclusive) in [
+            (cursor(0), false),
+            (cursor(1), false),
+            (cursor(2), false),
+            (cursor(3), true),
+        ] {
+            let pruned = tree.page(8, after, inclusive);
+            assert!(!pruned.replayed && pruned.lookahead.is_none());
+            assert_eq!(refs(&pruned), [s, oldest.as_str()]);
+        }
+        assert_eq!(
+            refs(&tree.page(8, None, false)),
+            [newest.as_str(), s, &oldest]
+        );
+        tree.share(&child.agent, SessionParticipationPermissions::VIEW_ONLY);
+        for p in [&head, &deep] {
+            assert_ne!(tree.scope(&paths(p)).unwrap(), p.proof);
+        }
+        let again = tree.page(1, cursor(3), true);
+        assert!(again.replayed);
+        assert_eq!(refs(&again), [graph.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn agent_tree_final_scope_fences_exact_descendant_writer_in_proven_path() {
+        let tree = Tree::new(SessionStore::in_memory().unwrap());
+        tree.begin(&tree.root).await;
+        let sibling = tree.delegate(None, "sibling").agent;
+        let child = tree.running_child().await;
+        let grandchild = tree.delegate(Some(&child), "grandchild").agent;
+        let job = tree.job(&grandchild, "graph", true);
+        let first = tree.page(1, None, false);
+        let after_child = tree.page(1, Some(&first.items[0].after_cursor), false);
+        assert_eq!(after_child.lookahead.as_ref().unwrap().reference, job);
+        let paths = paths(&after_child);
+        let scope = |writers: &[(&AgentExecutionBinding, u64)]| {
+            tree.pager.agent_tree_scope(
+                &tree.store,
+                &tree.viewer,
+                &tree.root,
+                None,
+                [1; 32],
+                None,
+                &paths,
+                writers,
+                &tree.cancel,
+            )
+        };
+        let owner = &tree.identity.actor;
+        let ws = tree
+            .store
+            .session(owner, grandchild.session_id())
+            .unwrap()
+            .workspace_id;
+        let writer = tree.store.workspace_writer(owner, None, &ws).unwrap();
+        let epoch = writer.writer_epoch;
+        assert_eq!(scope(&[(&grandchild, epoch)]).unwrap(), after_child.proof);
+        let forged = AgentExecutionBinding::from_trusted_host(
+            grandchild.canonical_ref(),
+            sibling.session_id(),
+            sibling.branch_id(),
+        )
+        .unwrap();
+        for unrelated in [&sibling, &forged] {
+            assert!(scope(&[(unrelated, epoch)]).is_err());
+        }
+        let remote = routed_writer_peer(&tree.store, owner);
+        let transfer = |epoch, node: &str| {
+            tree.store
+                .failover_workspace_writer(owner, None, &ws, epoch, node, "test_transfer")
+                .unwrap()
+                .writer_epoch
+        };
+        let away = transfer(epoch, &remote);
+        assert!(scope(&[(&grandchild, away)]).is_err());
+        let returned = transfer(away, &writer.writer_node_id);
+        assert!(scope(&[(&grandchild, epoch)]).is_err());
+        assert_eq!(
+            scope(&[(&grandchild, returned)]).unwrap(),
+            after_child.proof
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_tree_cursor_and_proof_isolate_anchors_grants_writers_restore_and_cancel() {
+        let temp = Temp::new();
+        let tree = Tree::new(SessionStore::open(&temp.0).unwrap());
+        let (store, target, viewer) = (&tree.store, &tree.root, &tree.viewer);
+        let owner = &tree.identity.actor;
+        let caller = create_turn_page_caller(store, owner);
+        let other = create_turn_page_caller(store, owner);
+        for a in [&caller, &other] {
+            tree.share(a, SessionParticipationPermissions::VIEW_ONLY);
+        }
+        let older = tree.job(target, "older", true);
+        let job = tree.job(target, "graph", true);
+        let local = (target, None);
+        let routed = (&caller, Some((target, [2; 32], 1)));
+        let page = |who, (c, foreign), grant, writer, cursor, inclusive| {
+            tree.pager.agent_tree_page(
+                store,
+                who,
+                c,
+                foreign,
+                aw_tools::jobs_list::JobListRequest {
+                    authority_fingerprint: grant,
+                    ..turn_children_request(1, cursor)
+                },
+                writer,
+                inclusive,
+                &tree.cancel,
+            )
+        };
+        let scope = |(c, foreign), grant, writer, paths: &[Vec<String>]| {
+            tree.pager.agent_tree_scope(
+                store,
+                viewer,
+                c,
+                foreign,
+                grant,
+                writer,
+                paths,
+                &[],
+                &tree.cancel,
+            )
+        };
+        let grant = [1; 32];
+        let writer = Some(1);
+        let roots = [local, routed];
+        let first = roots.map(|r| page(viewer, r, grant, writer, None, false).unwrap());
+        let cursor = |i: usize| Some(first[i].items[0].after_cursor.clone());
+        for (i, root) in roots.into_iter().enumerate() {
+            let page_paths = paths(&first[i]);
+            assert_eq!(refs(&first[i]), [job.as_str()]);
+            assert_eq!(
+                scope(root, grant, writer, &page_paths).unwrap(),
+                first[i].proof
+            );
+            assert!(
+                page(viewer, root, grant, writer, cursor(i), true)
+                    .unwrap()
+                    .replayed
+            );
+            for (g, w) in [([3; 32], writer), (grant, None)] {
+                assert_ne!(scope(root, g, w, &page_paths).unwrap(), first[i].proof);
+                assert!(page(viewer, root, g, w, cursor(i), true).is_err());
+            }
+            assert!(page(owner, root, grant, writer, cursor(i), true).is_err());
+            assert!(page(viewer, roots[1 - i], grant, writer, cursor(i), true).is_err());
+            assert!(scope(root, grant, Some(2), &page_paths).is_err());
+            assert!(page(viewer, root, grant, Some(2), None, false).is_err());
+            assert!(page(viewer, root, grant, writer, None, true).is_err());
+        }
+        let routed_paths = paths(&first[1]);
+        for other_root in [
+            (&other, routed.1),
+            (&caller, Some((&other, [2; 32], 1))),
+            (&caller, Some((target, [3; 32], 1))),
+        ] {
+            assert_ne!(
+                scope(other_root, grant, writer, &routed_paths).unwrap(),
+                first[1].proof
+            );
+            assert!(page(viewer, other_root, grant, writer, cursor(1), true).is_err());
+        }
+        let forged = AgentExecutionBinding::from_trusted_host(
+            target.canonical_ref(),
+            other.session_id(),
+            other.branch_id(),
+        )
+        .unwrap();
+        for foreign in [
+            Some((target, [2; 32], 2)),
+            Some((&forged, [2; 32], 1)),
+            Some((&caller, [2; 32], 1)),
+        ] {
+            assert!(scope((&caller, foreign), grant, writer, &[]).is_err());
+            assert!(page(viewer, (&caller, foreign), grant, writer, None, false).is_err());
+        }
+        let children = |cursor| {
+            tree.pager
+                .agent_children_page(store, viewer, target, turn_children_request(1, cursor))
+        };
+        let direct = page(viewer, local, grant, None, None, false).unwrap();
+        assert!(children(Some(direct.items[0].after_cursor.clone())).is_err());
+        let child_cursor = children(None).unwrap().page.items[0].after_cursor.clone();
+        assert!(page(viewer, local, grant, None, Some(child_cursor), false).is_err());
+
+        let backup = temp.0.join("agent-tree.sqlite3");
+        store.backup(&backup).unwrap();
+        // The accessible older row is not a substitute for the requested replay.
+        let db = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+        assert_eq!(
+            db.execute(
+                "DELETE FROM job_exposure_current WHERE canonical_ref=?1",
+                [&job]
+            )
+            .unwrap(),
+            1
+        );
+        drop(db);
+        for (i, root) in roots.into_iter().enumerate() {
+            assert!(matches!(
+                page(viewer, root, grant, writer, cursor(i), true),
+                Err(Error::Denied(_))
+            ));
+            let after = page(viewer, root, grant, writer, cursor(i), false).unwrap();
+            assert!(!after.replayed);
+            assert_eq!(refs(&after), [older.as_str()]);
+        }
+        store.restore_backup(&backup).unwrap();
+        for (i, root) in roots.into_iter().enumerate() {
+            assert_ne!(
+                scope(root, grant, writer, &paths(&first[i])).unwrap(),
+                first[i].proof
+            );
+            assert!(page(viewer, root, grant, writer, cursor(i), true).is_err());
+        }
+        for revoked in [&caller, target] {
+            let before = page(viewer, routed, grant, writer, None, false).unwrap();
+            tree.share(revoked, SessionParticipationPermissions::default());
+            assert!(page(viewer, routed, grant, writer, None, false).is_err());
+            assert!(scope(routed, grant, writer, &routed_paths).is_err());
+            tree.share(revoked, SessionParticipationPermissions::VIEW_ONLY);
+            assert_ne!(
+                scope(routed, grant, writer, &routed_paths).unwrap(),
+                before.proof
+            );
+            assert!(page(
+                viewer,
+                routed,
+                grant,
+                writer,
+                Some(before.items[0].after_cursor.clone()),
+                true
+            )
+            .is_err());
+        }
+        tree.cancel.cancel();
+        for root in roots {
+            assert!(matches!(
+                page(viewer, root, grant, writer, None, false),
+                Err(Error::Cancelled)
+            ));
+            assert!(matches!(
+                scope(root, grant, writer, &[]),
+                Err(Error::Cancelled)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_tree_cut_requires_both_session_creation_and_original_admission() {
+        let temp = Temp::new();
+        let tree = Tree::new(SessionStore::open(&temp.0).unwrap());
+        tree.begin(&tree.root).await;
+        let sibling = tree.delegate(None, "older sibling").agent;
+        let child = tree.running_child().await;
+        let late = tree.job(&child.agent, "late-publication", false);
+
+        // Inheriting history gives a genuine commit strictly between creation and admission.
+        let edge = tree.delegate_with_history(
+            Some(&child),
+            "late admission",
+            Some(sibling.canonical_ref()),
+        );
+        let admitted = edge.agent;
+        let db = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+        // Normal creation + admission are atomic. Present a read-only prefix of the real
+        // log to the first page, with the live projections/Views intact. No rewritten facts.
+        let position = |kind, id: &str| -> u64 {
+            db.query_row(
+                "SELECT seq FROM commit_log WHERE kind=?1 AND entity_id=?2",
+                [kind, id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let cut = position("agent.history_inherited", admitted.canonical_ref());
+        assert!(position("session.created", admitted.session_id()) < cut);
+        assert!(cut < position("subagent.admitted", &edge.relation.id));
+        db.execute_batch(&format!(
+            "BEGIN; ALTER TABLE commit_log RENAME TO fixture_full_log;
+            CREATE VIEW commit_log AS SELECT * FROM fixture_full_log WHERE seq<={cut}; COMMIT;"
+        ))
+        .unwrap();
+        let first = tree.page(1, None, false);
+        assert_eq!(refs(&first), [child.agent.canonical_ref()]);
+        assert_eq!(
+            first.lookahead.as_ref().unwrap().reference,
+            sibling.canonical_ref()
+        );
+        db.execute_batch("BEGIN; DROP VIEW commit_log; ALTER TABLE fixture_full_log RENAME TO commit_log; COMMIT;").unwrap();
+        tree.publish(&child.agent, &late);
+        let after = tree.page(8, Some(&first.items[0].after_cursor), false);
+        assert_eq!(refs(&after), [sibling.canonical_ref()]);
+        assert!(after.lookahead.is_none() && !after.replayed);
+        assert_eq!(
+            refs(&tree.page(8, None, false)),
+            [
+                child.agent.canonical_ref(),
+                late.as_str(),
+                admitted.canonical_ref(),
+                sibling.canonical_ref()
+            ]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn turn_tree_resume_revisits_exact_publication_at_original_cut() {
+    use aw_store_api::SessionBackend as _;
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let (mut agent, _, _) = agent();
+    let viewer = agent.actor().clone();
+    let (s, b) = store.create(&viewer, "target", binding()).unwrap();
+    let (view, handle) = store.activate(&viewer, &s.id, &b.id).unwrap();
+    agent
+        .load_history(view.history, Some(Arc::new(handle)))
+        .unwrap();
+    for prompt in ["first", "second"] {
+        agent
+            .prompt(prompt, pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+    }
+    let info = store.agent_binding(&viewer, &s.id, &b.id).unwrap();
+    let target = turn_children_owner(&info);
+    let caller = create_turn_page_caller(&store, &viewer);
+    let pager = JobRootPager::new("turn-tree".into()).unwrap();
+    let cancel = CancellationToken::new();
+    let reserve = |name| {
+        let job = format!("{}/t:1/j:{name}", target.canonical_ref());
+        store
+            .finite_job_exposure_reserve(&viewer, &info, pager.generation(), &job, 8)
+            .unwrap();
+        job
+    };
+    let publish = |job: &str| {
+        store
+            .finite_job_exposure_publish(&viewer, &info, pager.generation(), job)
+            .unwrap();
+    };
+    let late = reserve("late");
+    let graph = reserve("graph");
+    let older = reserve("older");
+    let newer = reserve("newer");
+    for job in [&older, &graph, &newer] {
+        publish(job);
+    }
+
+    let local = (&target, None);
+    let routed = (&caller, Some((&target, [2; 32], 1)));
+    let page = |(caller, foreign), turn, cursor, inclusive| {
+        pager.turn_tree_page(
+            &store,
+            &viewer,
+            caller,
+            foreign,
+            turn,
+            turn_children_request(2, cursor),
+            Some(1),
+            inclusive,
+            &cancel,
+        )
+    };
+    let scope = |(caller, foreign)| {
+        pager.turn_tree_scope(
+            &store,
+            &viewer,
+            caller,
+            foreign,
+            1,
+            [1; 32],
+            Some(1),
+            &cancel,
+        )
+    };
+    let children = |(caller, foreign), cursor| match foreign {
+        Some((target, route, epoch)) => pager
+            .routed_turn_children_page(
+                &store,
+                &viewer,
+                caller,
+                target,
+                route,
+                epoch,
+                1,
+                turn_children_request(2, cursor),
+                Some(1),
+                &cancel,
+            )
+            .map(|p| p.page),
+        None => pager
+            .turn_children_page(&store, &viewer, caller, 1, turn_children_request(2, cursor))
+            .map(|p| p.0),
+    };
+    let first = [local, routed].map(|root| page(root, 1, None, false).unwrap());
+    publish(&late); // While the host is inside the already-listed Graph.
+    let cursors = first
+        .each_ref()
+        .map(|f| Some(f.page.items[1].after_cursor.clone()));
+    for (i, root) in [local, routed].into_iter().enumerate() {
+        let f = &first[i];
+        assert_eq!(scope(root).unwrap(), f.proof);
+        assert_eq!(f.page.items.len(), 2);
+        assert_eq!(f.page.items[0].reference, newer);
+        assert_eq!(f.page.items[1].reference, graph);
+        assert_eq!(f.lookahead_finite.as_deref(), Some(older.as_str()));
+        let cursor = || cursors[i].clone();
+        assert_eq!(f.page.next_cursor, cursor());
+        let inside = page(root, 1, cursor(), true).unwrap();
+        assert_eq!(inside.proof, f.proof);
+        assert_eq!(inside.page.items.len(), 2);
+        assert_eq!(inside.page.items[0].reference, graph);
+        assert_eq!(inside.page.items[1].reference, older);
+        assert!(inside.page.next_cursor.is_none() && inside.lookahead_finite.is_none());
+        let after = page(root, 1, cursor(), false).unwrap();
+        assert_eq!(after.page.items.len(), 1);
+        assert_eq!(after.page.items[0].reference, older);
+        assert_eq!(
+            page(root, 1, None, false).unwrap().page.items[0].reference,
+            late
+        );
+        assert_eq!(
+            page(root, 1, Some(f.page.items[0].after_cursor.clone()), false)
+                .unwrap()
+                .page
+                .items[0]
+                .reference,
+            graph
+        );
+        assert!(page(root, 1, None, true).is_err());
+        assert!(page(root, 2, cursor(), true).is_err());
+        assert!(page(root, 1, cursors[1 - i].clone(), true).is_err());
+        assert!(children(root, cursor()).is_err());
+        let child_cursor = children(root, None).unwrap().next_cursor;
+        assert!(page(root, 1, child_cursor, false).is_err());
+        for (writer, grant) in [(None, [1; 32]), (Some(1), [3; 32])] {
+            assert!(pager
+                .turn_tree_page(
+                    &store,
+                    &viewer,
+                    root.0,
+                    root.1,
+                    1,
+                    aw_tools::jobs_list::JobListRequest {
+                        authority_fingerprint: grant,
+                        ..turn_children_request(1, cursor())
+                    },
+                    writer,
+                    true,
+                    &cancel
+                )
+                .is_err());
+        }
+        let replacement = JobRootPager::new(pager.generation().into()).unwrap();
+        assert_ne!(
+            replacement
+                .turn_tree_scope(
+                    &store,
+                    &viewer,
+                    root.0,
+                    root.1,
+                    1,
+                    [1; 32],
+                    Some(1),
+                    &cancel
+                )
+                .unwrap(),
+            f.proof
+        );
+    }
+    assert!(page(
+        (&caller, Some((&target, [3; 32], 1))),
+        1,
+        cursors[1].clone(),
+        true
+    )
+    .is_err());
+
+    let backup = temp.0.join("tree.sqlite3");
+    store.backup(&backup).unwrap();
+    // Losing the projected anchor must not turn an inclusive seek into a seek
+    // to the next older Job, even if its original publication is perfectly valid.
+    let db = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+    assert_eq!(
+        db.execute(
+            "DELETE FROM job_exposure_current WHERE canonical_ref=?1",
+            [&graph]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    for (i, root) in [local, routed].into_iter().enumerate() {
+        assert!(matches!(
+            page(root, 1, cursors[i].clone(), true),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(
+            page(root, 1, cursors[i].clone(), false).unwrap().page.items[0].reference,
+            older
+        );
+        assert_eq!(scope(root).unwrap(), first[i].proof);
+    }
+    store.restore_backup(&backup).unwrap();
+    for (i, root) in [local, routed].into_iter().enumerate() {
+        assert_ne!(scope(root).unwrap(), first[i].proof);
+        assert!(page(root, 1, cursors[i].clone(), true).is_err());
+    }
+}
+
+#[tokio::test]
+async fn turn_tree_empty_rechecks_exact_views_disclosure_writers_and_cancel() {
+    use aw_store_api::SessionBackend as _;
+    let (store, s, b, mut agent, _) = setup();
+    agent
+        .prompt("empty", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let owner = agent.actor();
+    let viewer = PrincipalId::new("internal:fixture:turn-tree-reader").unwrap();
+    let target = turn_children_owner(&store.agent_binding(owner, &s.id, &b.id).unwrap());
+    let caller = create_turn_page_caller(&store, owner);
+    let share = |a, rights| set_children_view(&store, owner, &viewer, a, rights);
+    for a in [&caller, &target] {
+        share(a, SessionParticipationPermissions::VIEW_ONLY);
+    }
+    let pager = JobRootPager::new("empty-tree".into()).unwrap();
+    let cancel = CancellationToken::new();
+    let scope = |(caller, foreign), writer| {
+        pager.turn_tree_scope(
+            &store, &viewer, caller, foreign, 1, [1; 32], writer, &cancel,
+        )
+    };
+    let page = |(caller, foreign), writer| {
+        pager.turn_tree_page(
+            &store,
+            &viewer,
+            caller,
+            foreign,
+            1,
+            turn_children_request(1, None),
+            writer,
+            false,
+            &cancel,
+        )
+    };
+    let local = (&target, None);
+    let routed = (&caller, Some((&target, [2; 32], 1)));
+    for root in [local, routed] {
+        assert!(matches!(scope(root, Some(1)), Err(Error::Denied(_)))); // No Turn release.
+    }
+    store.grant(owner, &s.id, &viewer, Some(false)).unwrap();
+    for root in [local, routed] {
+        let empty = page(root, Some(1)).unwrap();
+        assert!(
+            empty.page.items.is_empty()
+                && empty.page.next_cursor.is_none()
+                && empty.lookahead_finite.is_none()
+        );
+        assert_eq!(empty.proof, scope(root, Some(1)).unwrap());
+        assert_ne!(empty.proof, scope(root, None).unwrap());
+        assert!(matches!(scope(root, Some(2)), Err(Error::Conflict(_))));
+        assert!(matches!(page(root, Some(2)), Err(Error::Conflict(_))));
+    }
+    let wrong_target_writer = (&caller, Some((&target, [2; 32], 2)));
+    assert!(matches!(
+        scope(wrong_target_writer, Some(1)),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        page(wrong_target_writer, Some(1)),
+        Err(Error::Conflict(_))
+    ));
+    for a in [&caller, &target] {
+        let prior = scope(routed, None).unwrap();
+        share(a, SessionParticipationPermissions::default());
+        assert!(matches!(scope(routed, None), Err(Error::Denied(_))));
+        assert!(matches!(page(routed, None), Err(Error::Denied(_))));
+        if a == &target {
+            assert!(scope(local, None).is_err());
+        }
+        share(a, SessionParticipationPermissions::VIEW_ONLY);
+        assert_ne!(scope(routed, None).unwrap(), prior);
+    }
+    cancel.cancel();
+    for root in [local, routed] {
+        assert!(matches!(scope(root, None), Err(Error::Cancelled)));
+        assert!(matches!(page(root, None), Err(Error::Cancelled)));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routed_turn_children_prove_publication_cut_lookahead_and_current_disclosure() {
+    use aw_store_api::SessionBackend as _;
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let (mut agent, _, _) = agent();
+    let owner = agent.actor().clone();
+    let viewer = PrincipalId::new("internal:fixture:routed-turn-viewer").unwrap();
+    let (s, b) = store.create(&owner, "target", binding()).unwrap();
+    let (view, handle) = store.activate(&owner, &s.id, &b.id).unwrap();
+    agent
+        .load_history(view.history, Some(Arc::new(handle)))
+        .unwrap();
+    for prompt in ["one", "two"] {
+        agent
+            .prompt(prompt, pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+    }
+    let info = store.agent_binding(&owner, &s.id, &b.id).unwrap();
+    let target = turn_children_owner(&info);
+    let caller = create_turn_page_caller(&store, &owner);
+    for a in [&target, &caller] {
+        set_children_view(
+            &store,
+            &owner,
+            &viewer,
+            a,
+            SessionParticipationPermissions::VIEW_ONLY,
+        );
+    }
+    let pager = JobRootPager::new("routed-turn-cut".into()).unwrap();
+    let cancel = CancellationToken::new();
+    let page = |turn, cursor, epoch| {
+        pager.routed_turn_children_page(
+            &store,
+            &viewer,
+            &caller,
+            &target,
+            [2; 32],
+            1,
+            turn,
+            turn_children_request(1, cursor),
+            epoch,
+            &cancel,
+        )
+    };
+    let scope = |turn, epoch| {
+        pager.routed_turn_children_scope(
+            &store, &viewer, &caller, &target, [2; 32], 1, turn, [1; 32], epoch, &cancel,
+        )
+    };
+    let reserve = |suffix| {
+        let job = format!("{}/{suffix}", target.canonical_ref());
+        store
+            .finite_job_exposure_reserve(&owner, &info, pager.generation(), &job, 8)
+            .unwrap();
+        job
+    };
+    let publish = |job: &str| {
+        store
+            .finite_job_exposure_publish(&owner, &info, pager.generation(), job)
+            .unwrap()
+    };
+    let late = reserve("t:1/j:late");
+    let older = reserve("t:1/j:older");
+    let newer = reserve("t:1/j:newer");
+    publish(&older);
+    publish(&newer);
+    publish(&reserve("t:2/j:other"));
+    publish(&reserve("t:3/j:no-run"));
+    assert!(matches!(scope(1, Some(1)), Err(Error::Denied(_)))); // Views alone are insufficient.
+    store.grant(&owner, &s.id, &viewer, Some(false)).unwrap();
+    assert!(matches!(page(3, None, Some(1)), Err(Error::Denied(_))));
+    assert!(matches!(scope(1, Some(2)), Err(Error::Conflict(_))));
+    let first = page(1, None, Some(1)).unwrap();
+    assert_eq!(first.proof, scope(1, Some(1)).unwrap());
+    assert_ne!(first.proof, scope(1, None).unwrap());
+    assert_eq!(first.page.items.len(), 1);
+    assert_eq!(first.page.items[0].reference, newer);
+    assert_eq!(first.lookahead_finite.as_deref(), Some(older.as_str()));
+    assert!(first.lookahead_agent.is_none() && first.statuses.is_empty());
+    let after = || Some(first.page.next_cursor.clone().unwrap());
+    publish(&late);
+    let last = page(1, after(), Some(1)).unwrap();
+    assert_eq!(last.page.items[0].reference, older);
+    assert!(last.lookahead_finite.is_none() && last.page.next_cursor.is_none());
+    assert_eq!(last.proof, first.proof);
+    assert_eq!(
+        page(1, None, Some(1)).unwrap().page.items[0].reference,
+        late
+    );
+    assert!(page(2, after(), Some(1)).is_err());
+    assert!(page(1, after(), None).is_err());
+    let local = |cursor| {
+        pager.turn_children_page(
+            &store,
+            &viewer,
+            &target,
+            1,
+            turn_children_request(1, cursor),
+        )
+    };
+    assert!(local(after()).is_err());
+    assert!(page(1, local(None).unwrap().0.next_cursor, Some(1)).is_err());
+
+    store.grant(&owner, &s.id, &viewer, None).unwrap();
+    assert!(matches!(scope(1, Some(1)), Err(Error::Denied(_))));
+    store.grant(&owner, &s.id, &viewer, Some(false)).unwrap();
+    assert_ne!(scope(1, Some(1)).unwrap(), first.proof);
+    assert!(page(1, after(), Some(1)).is_err());
+    let before = page(1, None, Some(1)).unwrap();
+    let backup = temp.0.join("routed-turn.sqlite3");
+    store.backup(&backup).unwrap();
+    store.restore_backup(&backup).unwrap();
+    assert_ne!(scope(1, Some(1)).unwrap(), before.proof);
+    assert!(page(1, before.page.next_cursor, Some(1)).is_err());
+    cancel.cancel();
+    assert!(matches!(page(1, None, Some(1)), Err(Error::Cancelled)));
+    assert!(matches!(scope(1, Some(1)), Err(Error::Cancelled)));
+}
+
+#[tokio::test]
+async fn routed_turn_children_legacy_prefix_binds_original_view_and_node_release() {
+    use aw_store_api::SessionBackend as _;
+    let (store, s, main, mut agent, _) = setup();
+    agent
+        .prompt("seed", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let owner = agent.actor();
+    let viewer = PrincipalId::new("internal:fixture:legacy-turn-reader").unwrap();
+    let caller = create_turn_page_caller(&store, owner);
+    let head = store.branches(owner, &s.id).unwrap()[0].head.clone();
+    let branch = store.fork(owner, &s.id, "with turn", &head).unwrap();
+    let sibling = store
+        .fork(owner, &s.id, "without turn", &s.root_node)
+        .unwrap();
+    let execution = |id: &str| turn_children_owner(&store.agent_binding(owner, &s.id, id).unwrap());
+    let (target, sibling, origin) = (
+        execution(&branch.id),
+        execution(&sibling.id),
+        execution(&main.id),
+    );
+    let share =
+        |a: &AgentExecutionBinding, rights| set_children_view(&store, owner, &viewer, a, rights);
+    for a in [&caller, &target, &sibling, &origin] {
+        share(a, SessionParticipationPermissions::VIEW_ONLY);
+    }
+    let release = |allowed| {
+        store
+            .context_grant_read(owner, &s.id, &viewer, allowed, vec![])
+            .unwrap()
+    };
+    release(true);
+    let pager = JobRootPager::new("routed-legacy".into()).unwrap();
+    let cancel = CancellationToken::new();
+    let page = |target: &AgentExecutionBinding, cursor| {
+        pager.routed_turn_children_page(
+            &store,
+            &viewer,
+            &caller,
+            target,
+            [2; 32],
+            1,
+            1,
+            turn_children_request(2, cursor),
+            None,
+            &cancel,
+        )
+    };
+    let scope = || {
+        pager.routed_turn_children_scope(
+            &store, &viewer, &caller, &target, [2; 32], 1, 1, [1; 32], None, &cancel,
+        )
+    };
+    let roots = [(&target, None), (&caller, Some((&target, [2; 32], 1)))];
+    let tree_scope = |(caller, foreign)| {
+        pager.turn_tree_scope(&store, &viewer, caller, foreign, 1, [1; 32], None, &cancel)
+    };
+    let inherited = roots.map(|(caller, foreign)| {
+        let tree = |cursor, writer, inclusive| {
+            pager.turn_tree_page(
+                &store,
+                &viewer,
+                caller,
+                foreign,
+                1,
+                turn_children_request(1, cursor),
+                writer,
+                inclusive,
+                &cancel,
+            )
+        };
+        let empty = tree(None, None, false).unwrap();
+        assert!(
+            empty.page.items.is_empty()
+                && empty.page.next_cursor.is_none()
+                && empty.lookahead_finite.is_none()
+        );
+        assert!(tree(Some("cursor".into()), None, true).is_err());
+        assert!(matches!(
+            tree(None, Some(2), false),
+            Err(Error::Conflict(_))
+        ));
+        empty.proof
+    });
+    assert!(matches!(page(&sibling, None), Err(Error::Denied(_))));
+    let empty = page(&target, None).unwrap();
+    assert!(
+        empty.page.items.is_empty()
+            && empty.page.next_cursor.is_none()
+            && empty.lookahead_finite.is_none()
+    );
+    assert!(page(&target, Some("cursor".into())).is_err());
+    store.create(owner, "unrelated", binding()).unwrap();
+    assert_eq!(scope().unwrap(), empty.proof);
+    assert_eq!(roots.map(|root| tree_scope(root).unwrap()), inherited);
+    release(false);
+    assert!(scope().is_err());
+    for root in roots {
+        assert!(tree_scope(root).is_err());
+    }
+    release(true);
+    for (root, before) in roots.into_iter().zip(inherited) {
+        assert_ne!(tree_scope(root).unwrap(), before);
+    }
+    let restored = scope().unwrap();
+    assert_ne!(restored, empty.proof);
+    share(&origin, SessionParticipationPermissions::default());
+    assert!(scope().is_err());
+    share(&origin, SessionParticipationPermissions::VIEW_ONLY);
+    assert_ne!(scope().unwrap(), restored);
+}
+
+#[tokio::test]
+async fn routed_turn_children_sealed_prefix_is_empty_and_grant_bound() {
+    use aw_store_api::SessionBackend as _;
+    let (store, s, b, mut agent, _) = setup();
+    agent
+        .prompt("seed", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let owner = agent.actor();
+    let viewer = PrincipalId::new("internal:fixture:sealed-turn-reader").unwrap();
+    let caller = create_turn_page_caller(&store, owner);
+    set_children_view(
+        &store,
+        owner,
+        &viewer,
+        &caller,
+        SessionParticipationPermissions::VIEW_ONLY,
+    );
+    let group = store
+        .create_principal_group(owner, None, "Readers", &[])
+        .unwrap();
+    let (dest, branch) = store
+        .create_agent_from_agent_history(
+            owner,
+            &s.id,
+            &b.id,
+            "fork",
+            binding(),
+            AgentHistoryForkAccess::Custom(vec![AgentCreateAccessGrant {
+                principal: group.reference,
+                permissions: AgentPermissions::VIEW_ONLY,
+            }]),
+        )
+        .unwrap();
+    let target_info = store.agent_binding(owner, &dest.id, &branch.id).unwrap();
+    let target = turn_children_owner(&target_info);
+    let members = |rev, readers: &[PrincipalId]| {
+        store
+            .edit_principal_group(
+                owner,
+                Some(&group.domain_handle),
+                &group.principal_handle,
+                None,
+                Some(readers),
+                rev,
+            )
+            .unwrap()
+            .rev
+    };
+    let pager = JobRootPager::new("routed-sealed".into()).unwrap();
+    let cancel = CancellationToken::new();
+    let page = |turn, cursor| {
+        pager.routed_turn_children_page(
+            &store,
+            &viewer,
+            &caller,
+            &target,
+            [2; 32],
+            1,
+            turn,
+            turn_children_request(1, cursor),
+            Some(1),
+            &cancel,
+        )
+    };
+    let scope = || {
+        pager.routed_turn_children_scope(
+            &store,
+            &viewer,
+            &caller,
+            &target,
+            [2; 32],
+            1,
+            1,
+            [1; 32],
+            Some(1),
+            &cancel,
+        )
+    };
+    let readers = std::slice::from_ref(&viewer);
+    let added = members(group.rev, readers);
+    let shadow = format!("{}/t:1/j:shadow", target.canonical_ref());
+    store
+        .finite_job_exposure_reserve(owner, &target_info, pager.generation(), &shadow, 8)
+        .unwrap();
+    store
+        .finite_job_exposure_publish(owner, &target_info, pager.generation(), &shadow)
+        .unwrap();
+    let empty = page(1, None).unwrap();
+    assert!(
+        empty.page.items.is_empty()
+            && empty.lookahead_finite.is_none()
+            && empty.page.next_cursor.is_none()
+    );
+    assert!(page(1, Some("cursor".into())).is_err());
+    assert!(page(2, None).is_err());
+    let roots = [(&target, None), (&caller, Some((&target, [2; 32], 1)))];
+    let tree_scope = |(caller, foreign)| {
+        pager.turn_tree_scope(
+            &store,
+            &viewer,
+            caller,
+            foreign,
+            1,
+            [1; 32],
+            Some(1),
+            &cancel,
+        )
+    };
+    let tree = |(caller, foreign)| {
+        pager.turn_tree_page(
+            &store,
+            &viewer,
+            caller,
+            foreign,
+            1,
+            turn_children_request(1, None),
+            Some(1),
+            false,
+            &cancel,
+        )
+    };
+    let empty_proof = |root| {
+        let page = tree(root).unwrap();
+        assert!(
+            page.page.items.is_empty()
+                && page.page.next_cursor.is_none()
+                && page.lookahead_finite.is_none()
+        );
+        assert_eq!(page.proof, tree_scope(root).unwrap());
+        page.proof
+    };
+    // The destination's published shadow is not the inherited Turn's execution.
+    let original = roots.map(empty_proof);
+    store.create(owner, "unrelated", binding()).unwrap();
+    assert_eq!(roots.map(|root| tree_scope(root).unwrap()), original);
+    assert_eq!(scope().unwrap(), empty.proof);
+    let removed = members(added, &[]);
+    assert!(scope().is_err());
+    for root in roots {
+        assert!(matches!(tree(root), Err(Error::Denied(_))));
+        assert!(matches!(tree_scope(root), Err(Error::Denied(_))));
+    }
+    members(removed, readers);
+    assert_ne!(scope().unwrap(), empty.proof);
+    for (root, before) in roots.into_iter().zip(original) {
+        assert_ne!(empty_proof(root), before);
+    }
+}
+
+#[tokio::test]
+async fn routed_turn_children_deny_composite_sealed_manifest_but_not_local_turns() {
+    use aw_store_api::SessionBackend as _;
+    // A real manual transfer carries a legacy_session dependency into the seal.
+    let (store, dep, dep_branch, mut agent, _) = setup();
+    let owner = agent.actor().clone();
+    agent
+        .prompt("dependency", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let (s, b) = store.create(&owner, "source", binding()).unwrap();
+    let plan = store
+        .context_prepare(
+            &owner,
+            PrepareContext {
+                target: TargetHead::from(&b),
+                sources: vec![SourceSelection {
+                    session_id: dep.id,
+                    branch: dep_branch.id,
+                    head: None,
+                    selection: Selection::Standalone,
+                }],
+                kind: PlanKind::Import,
+                focus: "summary".into(),
+                max_input_bytes: 65536,
+                max_output_bytes: 4096,
+                timeout_seconds: 10,
+            },
+        )
+        .unwrap();
+    let artifact = store
+        .context_manual(&owner, &plan.id, "manual", "source observation", None)
+        .unwrap();
+    store
+        .context_apply(
+            &owner,
+            ApplyContext {
+                artifact_id: artifact.id,
+                target: TargetHead::from(&b),
+                mode: ApplyMode::Append,
+                request_id: "attach".into(),
+                confirmed_disclosure: true,
+            },
+        )
+        .unwrap();
+    let (view, handle) = store.activate(&owner, &s.id, &b.id).unwrap();
+    agent
+        .load_history(view.history, Some(Arc::new(handle)))
+        .unwrap();
+    agent
+        .prompt("after transfer", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let (dest, branch) = store
+        .create_agent_from_agent_history(
+            &owner,
+            &s.id,
+            &b.id,
+            "sealed",
+            binding(),
+            AgentHistoryForkAccess::Private,
+        )
+        .unwrap();
+    let target = turn_children_owner(&store.agent_binding(&owner, &dest.id, &branch.id).unwrap());
+    let source = turn_children_owner(&store.agent_binding(&owner, &s.id, &b.id).unwrap());
+    let caller = create_turn_page_caller(&store, &owner);
+    let pager = JobRootPager::new("routed-legacy-session".into()).unwrap();
+    let cancel = CancellationToken::new();
+    let routed = |agent: &AgentExecutionBinding| {
+        pager.routed_turn_children_page(
+            &store,
+            &owner,
+            &caller,
+            agent,
+            [2; 32],
+            1,
+            1,
+            turn_children_request(1, None),
+            None,
+            &cancel,
+        )
+    };
+    for (caller, foreign) in [(&target, None), (&caller, Some((&target, [2; 32], 1)))] {
+        assert!(matches!(
+            pager.turn_tree_scope(&store, &owner, caller, foreign, 1, [1; 32], None, &cancel),
+            Err(Error::Denied("inherited Turn disclosure unavailable"))
+        ));
+    }
+    assert!(routed(&source).is_ok()); // original execution has a node disclosure generation
+    assert!(pager
+        .turn_children_page(&store, &owner, &target, 1, turn_children_request(1, None))
+        .unwrap()
+        .0
+        .items
+        .is_empty());
+    assert!(matches!(
+        routed(&target),
+        Err(Error::Denied("inherited Turn disclosure unavailable"))
+    ));
+    assert!(matches!(
+        pager.routed_turn_children_scope(
+            &store, &owner, &caller, &target, [2; 32], 1, 1, [1; 32], None, &cancel
+        ),
+        Err(Error::Denied("inherited Turn disclosure unavailable"))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn turn_children_page_rechecks_restore_view_and_immutable_parent() {
+    use aw_store_api::SessionBackend as _;
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let (mut agent, _, _) = agent();
+    let actor = agent.actor().clone();
+    let (session, branch) = store.create(&actor, "turn children", binding()).unwrap();
+    let (view, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
+    agent
+        .load_history(view.history, Some(Arc::new(handle)))
+        .unwrap();
+    for prompt in ["first", "second"] {
+        agent
+            .prompt(prompt, pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+    }
+    let origin = store
+        .agent_binding(&actor, &session.id, &branch.id)
+        .unwrap();
+    let owner = turn_children_owner(&origin);
+    let pager = JobRootPager::new("turn-restore".into()).unwrap();
+    let job = format!("{}/t:1/j:original", owner.canonical_ref());
+    store
+        .finite_job_exposure_reserve(&actor, &origin, pager.generation(), &job, 2)
+        .unwrap();
+    store
+        .finite_job_exposure_publish(&actor, &origin, pager.generation(), &job)
+        .unwrap();
+    let viewer = PrincipalId::new("internal:fixture:turn-viewer").unwrap();
+    let set_access = |rights| {
+        let rev = store
+            .agent_public_revision(&actor, &session.id, &branch.id)
+            .unwrap();
+        store
+            .set_agent_collaboration_access(&actor, &session.id, &branch.id, &viewer, rights, rev)
+            .unwrap();
+    };
+    let page = |principal: &PrincipalId, cursor| {
+        pager.turn_children_page(
+            &store,
+            principal,
+            &owner,
+            1,
+            turn_children_request(1, cursor),
+        )
+    };
+    let scope = || pager.turn_children_scope(&store, &viewer, &owner, 1, [1; 32]);
+    set_access(SessionParticipationPermissions::VIEW_ONLY);
+    assert!(
+        scope().is_err(),
+        "View alone cannot disclose the original Turn"
+    );
+    store
+        .grant(&actor, &session.id, &viewer, Some(false))
+        .unwrap();
+    let (initial, initial_scope) = page(&viewer, None).unwrap();
+    assert_eq!(initial_scope, scope().unwrap());
+    assert_eq!(initial.items[0].reference, job);
+    let before = initial.items[0].after_cursor.clone();
+    assert!(matches!(
+        page(&actor, Some(before.clone())),
+        Err(Error::Denied(_))
+    ));
+    set_access(SessionParticipationPermissions::default());
+    assert!(scope().is_err());
+    assert!(page(&viewer, Some(before.clone())).is_err());
+    set_access(SessionParticipationPermissions::VIEW_ONLY);
+    assert_ne!(scope().unwrap(), initial_scope);
+    assert!(matches!(page(&viewer, Some(before)), Err(Error::Denied(_))));
+
+    // Separate from Agent View: withdrawing and restoring the original Turn's
+    // history disclosure must invalidate even a still-authorized viewer's cursor.
+    let (before, before_scope) = page(&viewer, None).unwrap();
+    store.grant(&actor, &session.id, &viewer, None).unwrap();
+    assert!(scope().is_err());
+    store
+        .grant(&actor, &session.id, &viewer, Some(false))
+        .unwrap();
+    assert_ne!(scope().unwrap(), before_scope);
+    assert!(page(&viewer, Some(before.items[0].after_cursor.clone())).is_err());
+
+    let (before_restore, scope_before_restore) = page(&viewer, None).unwrap();
+    let agent_page = |cursor| {
+        pager.agent_children_page(&store, &viewer, &owner, turn_children_request(1, cursor))
+    };
+    let result = agent_page(None).unwrap();
+    let (agent_before, agent_scope_before) = (result.page, result.proof);
+    assert_eq!(agent_before.items[0].reference, job);
+    assert!(agent_page(Some(before_restore.items[0].after_cursor.clone())).is_err());
+    assert!(page(&viewer, Some(agent_before.items[0].after_cursor.clone())).is_err());
+    let backup = temp.0.join("turn-backup.sqlite3");
+    store.backup(&backup).unwrap();
+    store.restore_backup(&backup).unwrap();
+    assert!(matches!(
+        page(&viewer, Some(before_restore.items[0].after_cursor.clone())),
+        Err(Error::Denied(_))
+    ));
+    assert_ne!(scope().unwrap(), scope_before_restore);
+    assert!(agent_page(Some(agent_before.items[0].after_cursor.clone())).is_err());
+    assert_ne!(agent_page(None).unwrap().proof, agent_scope_before);
+    assert_eq!(page(&viewer, None).unwrap().0.items[0].reference, job);
+
+    // A plausible lookup projection cannot re-parent an original Job. Its
+    // publication seq is real, but neither immutable fact was for this ref.
+    let db = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+    let forged = format!("{}/t:2/j:original", owner.canonical_ref());
+    assert_eq!(
+        db.execute(
+            "UPDATE job_exposure_current SET canonical_ref=?1 WHERE canonical_ref=?2",
+            [&forged, &job]
+        )
+        .unwrap(),
+        1
+    );
+    assert!(
+        pager
+            .turn_children_scope(&store, &viewer, &owner, 2, [1; 32])
+            .is_ok(),
+        "scope-only revalidation does not read Jobs"
+    );
+    assert!(
+        agent_page(None).is_err(),
+        "Agent page must prove the immutable Job parent too"
+    );
+    assert!(pager
+        .turn_children_page(&store, &viewer, &owner, 2, turn_children_request(1, None))
+        .is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_children_rejects_oversized_raw_published_slice_before_commit_probes() {
+    use aw_store_api::SessionBackend as _;
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let (s, b) = store.create(&actor, "finite bound", binding()).unwrap();
+    let owner = turn_children_owner(&store.agent_binding(&actor, &s.id, &b.id).unwrap());
+    let pager = JobRootPager::new("raw-bound".into()).unwrap();
+    let page = || pager.agent_children_page(&store, &actor, &owner, turn_children_request(1, None));
+
+    // Simulate released reservations mis-marked as published. None has closure
+    // evidence or is even below the cutoff: counting matches after probes is unsafe.
+    let db = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+    let released = db
+        .execute(
+            "WITH RECURSIVE ids(i) AS (
+        VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<8193
+    ) INSERT INTO job_exposure_current(kind,generation,canonical_ref,domain_handle,identity_handle,
+        project_handle,session_id,branch_id,position,state,writer_epoch)
+      SELECT 'finite',?1,e.canonical_ref||'/t:1/j:'||i,e.domain_handle,e.identity_handle,
+        e.project_handle,e.session_id,e.branch_id,100000+i,'released',1
+      FROM job_exposure_current e,ids WHERE kind='agent' AND canonical_ref=?2",
+            [pager.generation(), owner.canonical_ref()],
+        )
+        .unwrap();
+    assert_eq!(released, 8193);
+    assert_eq!(
+        db.execute(
+            "UPDATE job_exposure_current SET state='published'
+        WHERE generation=?1 AND position < 108193",
+            [pager.generation()]
+        )
+        .unwrap(),
+        8192
+    );
+    assert!(page().unwrap().page.items.is_empty());
+    assert_eq!(
+        db.execute(
+            "UPDATE job_exposure_current SET state='published'
+        WHERE generation=?1 AND state='released'",
+            [pager.generation()]
+        )
+        .unwrap(),
+        1
+    );
+    assert!(matches!(page(), Err(Error::Limit(_))));
+}
+
+#[test]
+fn finite_list_scope_fences_local_writer_without_changing_direct_proof() {
+    use aw_store_api::SessionBackend as _;
+
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let (s, b) = store.create(&actor, "local Job", binding()).unwrap();
+    let binding = store.agent_binding(&actor, &s.id, &b.id).unwrap();
+    let owner = turn_children_owner(&binding);
+    let pager = JobRootPager::new("local-finite-writer".into()).unwrap();
+    let job = format!("{}/t:1/j:work", owner.canonical_ref());
+    let grant = [1; 32];
+    let cancel = CancellationToken::new();
+    let causal = CancellationToken::new();
+    let scope = |epoch| {
+        pager.finite_list_scope(
+            &store,
+            &actor,
+            &owner,
+            &job,
+            actor.as_str(),
+            grant,
+            epoch,
+            &cancel,
+            Some(&causal),
+        )
+    };
+    let writer = store
+        .workspace_writer(&actor, None, &s.workspace_id)
+        .unwrap();
+    let epoch = writer.writer_epoch;
+    store
+        .finite_job_exposure_reserve(&actor, &binding, pager.generation(), &job, 8)
+        .unwrap();
+    assert!(matches!(scope(Some(epoch)), Err(Error::Denied(_))));
+    store
+        .finite_job_exposure_publish(&actor, &binding, pager.generation(), &job)
+        .unwrap();
+    let direct = pager
+        .finite_children_scope(&store, &actor, &owner, &job, actor.as_str(), grant)
+        .unwrap();
+    assert_eq!(scope(None).unwrap(), direct);
+    let admitted = scope(Some(epoch)).unwrap();
+    assert_ne!(admitted, direct);
+    assert!(matches!(scope(Some(epoch + 1)), Err(Error::Conflict(_))));
+
+    let transfer = |epoch, node: &str| {
+        store
+            .failover_workspace_writer(&actor, None, &s.workspace_id, epoch, node, "test_transfer")
+            .unwrap()
+            .writer_epoch
+    };
+    let remote = transfer(epoch, &routed_writer_peer(&store, &actor));
+    assert!(matches!(scope(Some(epoch)), Err(Error::Denied(_))));
+    assert!(matches!(scope(Some(remote)), Err(Error::Denied(_))));
+    assert_eq!(scope(None).unwrap(), direct);
+    let returned = transfer(remote, &writer.writer_node_id);
+    assert!(matches!(scope(Some(epoch)), Err(Error::Conflict(_))));
+    assert_ne!(scope(Some(returned)).unwrap(), admitted);
+    assert_eq!(scope(None).unwrap(), direct);
+
+    causal.cancel();
+    assert!(matches!(scope(Some(returned)), Err(Error::Cancelled)));
+    cancel.cancel();
+    assert!(matches!(
+        pager.finite_list_scope(
+            &store,
+            &actor,
+            &owner,
+            &job,
+            actor.as_str(),
+            grant,
+            None,
+            &cancel,
+            None
+        ),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn finite_children_scope_rechecks_publication_original_actor_view_and_restore() {
+    use aw_store_api::SessionBackend as _;
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let owner = PrincipalId::new("local").unwrap();
+    let actor = PrincipalId::new("internal:fixture:graph-caller").unwrap();
+    let (session, branch) = store.create(&owner, "graph", binding()).unwrap();
+    let set_access = |rights| {
+        let rev = store
+            .agent_public_revision(&owner, &session.id, &branch.id)
+            .unwrap();
+        store
+            .set_agent_collaboration_access(&owner, &session.id, &branch.id, &actor, rights, rev)
+            .unwrap();
+    };
+    set_access(SessionParticipationPermissions::ALL);
+    let origin = store
+        .agent_binding(&actor, &session.id, &branch.id)
+        .unwrap();
+    let agent_ref = format!(
+        "/d:{}/i:{}/p:{}/a:{}",
+        origin.domain_handle, origin.identity_handle, origin.project_handle, origin.agent_handle
+    );
+    let execution =
+        AgentExecutionBinding::from_trusted_host(&agent_ref, &session.id, &branch.id).unwrap();
+    let root = format!("{agent_ref}/t:1/j:graph");
+    let pager = JobRootPager::new("graph-generation".into()).unwrap();
+    let scope = |viewer, grant| {
+        pager.finite_children_scope(&store, viewer, &execution, &root, actor.as_str(), grant)
+    };
+
+    assert!(matches!(scope(&actor, [1; 32]), Err(Error::Denied(_))));
+    store
+        .finite_job_exposure_reserve(&actor, &origin, pager.generation(), &root, 8)
+        .unwrap();
+    assert!(matches!(scope(&actor, [1; 32]), Err(Error::Denied(_))));
+    store
+        .finite_job_exposure_publish(&actor, &origin, pager.generation(), &root)
+        .unwrap();
+    let proof = scope(&actor, [1; 32]).unwrap();
+    assert_ne!(scope(&actor, [2; 32]).unwrap(), proof);
+    assert!(matches!(scope(&actor, [0; 32]), Err(Error::Denied(_))));
+    let owner_proof = scope(&owner, [1; 32]).unwrap();
+    assert_ne!(
+        owner_proof, proof,
+        "View is independent of producer but proofs are viewer-bound"
+    );
+    assert!(
+        matches!(
+            pager.finite_children_scope(&store, &owner, &execution, &root, owner.as_str(), [1; 32]),
+            Err(Error::Denied(_))
+        ),
+        "the viewer cannot substitute itself for the original producer"
+    );
+    assert!(matches!(
+        JobRootPager::new("other-generation".into())
+            .unwrap()
+            .finite_children_scope(&store, &actor, &execution, &root, actor.as_str(), [1; 32]),
+        Err(Error::Denied(_))
+    ));
+    store.create(&owner, "unrelated", binding()).unwrap();
+    assert_eq!(
+        scope(&actor, [1; 32]).unwrap(),
+        proof,
+        "unrelated commits are not a children high-water"
+    );
+
+    let backup = temp.0.join("snapshot.sqlite3");
+    store.backup(&backup).unwrap();
+    store.restore_backup(&backup).unwrap();
+    let restored = scope(&actor, [1; 32]).unwrap();
+    assert_ne!(restored, proof);
+    set_access(SessionParticipationPermissions::default());
+    assert!(
+        scope(&owner, [1; 32]).is_ok(),
+        "current View, not the producer's current permissions, authorizes metadata"
+    );
+    assert!(matches!(scope(&actor, [1; 32]), Err(Error::Denied(_))));
+    set_access(SessionParticipationPermissions::VIEW_ONLY);
+    assert_ne!(scope(&actor, [1; 32]).unwrap(), restored);
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_root_cursor_rechecks_restore_generation_and_live_view_rights() {
+    use aw_store_api::SessionBackend as _;
+    use aw_tools::jobs_list::JobListRequest;
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let (peer, peer_branch) = store.create(&actor, "peer", binding()).unwrap();
+    let (session, branch) = store.create(&actor, "caller", binding()).unwrap();
+    let origin = store
+        .agent_binding(&actor, &session.id, &branch.id)
+        .unwrap();
+    let pager = JobRootPager::new("restore-fixture".into()).unwrap();
+    let page = |caller: &PrincipalId, cursor| {
+        pager.page(
+            &store,
+            caller,
+            &origin,
+            JobListRequest {
+                cursor,
+                limit: 1,
+                authority_fingerprint: [1; 32],
+            },
+        )
+    };
+    let backup = temp.0.join("snapshot.sqlite3");
+    store.backup(&backup).unwrap();
+    let cursor = page(&actor, None).unwrap().next_cursor.unwrap();
+    let older = page(&actor, Some(cursor.clone())).unwrap().items[0]
+        .reference
+        .clone();
+    store.restore_backup(&backup).unwrap();
+    assert!(matches!(
+        page(&actor, Some(cursor)),
+        Err(aw_agent_core::Error::Denied(_))
+    ));
+    let current = page(&actor, None).unwrap().next_cursor.unwrap();
+    assert_eq!(
+        page(&actor, Some(current)).unwrap().items[0].reference,
+        older
+    );
+
+    let viewer = PrincipalId::new("internal:fixture:root-viewer").unwrap();
+    let set_view = |session: &str, branch: &str, rights| {
+        let rev = store
+            .agent_public_revision(&actor, session, branch)
+            .unwrap();
+        store
+            .set_agent_collaboration_access(&actor, session, branch, &viewer, rights, rev)
+            .unwrap();
+    };
+    set_view(
+        &session.id,
+        &branch.id,
+        SessionParticipationPermissions::VIEW_ONLY,
+    );
+    set_view(
+        &peer.id,
+        &peer_branch.id,
+        SessionParticipationPermissions::VIEW_ONLY,
+    );
+    let cursor = page(&viewer, None).unwrap().next_cursor.unwrap();
+    assert_eq!(
+        page(&viewer, Some(cursor.clone())).unwrap().items[0].reference,
+        older
+    );
+    set_view(
+        &peer.id,
+        &peer_branch.id,
+        SessionParticipationPermissions::default(),
+    );
+    assert!(page(&viewer, Some(cursor)).unwrap().items.is_empty());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced() {

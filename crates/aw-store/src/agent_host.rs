@@ -515,6 +515,32 @@ fn parent_if_visible(
     }
 }
 
+/// Compact Jobs status. The exposure key seeks the exact Agent; no parent,
+/// history, title, or active Turn projection is needed for this observation.
+pub(crate) fn list_status_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    canonical_ref: &str,
+) -> Result<(AgentLifecycle, u64, [u8; 32])> {
+    let (session, branch) = agent_owner::key_for_ref(connection, canonical_ref)?;
+    let access = agent_owner::authorize_permission(
+        connection,
+        actor,
+        agent_owner::AgentKey::new(&session, &branch),
+        AgentPermission::View,
+    )?;
+    let (state, revision): (String, u64) = db(connection.query_row(
+        "SELECT lifecycle,rev FROM agent_state_current WHERE session_id=?1 AND branch_id=?2",
+        params![session, branch],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ))?;
+    Ok((
+        AgentLifecycle::parse(&state)?,
+        revision,
+        access.access_generation,
+    ))
+}
+
 pub(crate) fn snapshot_in(
     connection: &Connection,
     actor: &PrincipalId,
