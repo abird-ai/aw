@@ -141,19 +141,17 @@ impl Default for JobRuntimeOptions {
     }
 }
 
-/// One finite payload read, borrowing its original invocation and namespace.
-/// Retains exact peer authority; later grants never reopen an in-flight read.
-pub(crate) struct JobPayloadRead<'a> {
+/// Borrowed namespace and exact Read grant; no guards cross host callbacks.
+struct JobReadScope<'a> {
     runtime: &'a JobRuntime,
     ctx: &'a ToolContext,
     generation: u64,
     host: Arc<JobHost>,
-    id: String,
     binding: ToolBindingSnapshot,
 }
 
-impl JobPayloadRead<'_> {
-    fn check_scope(&self) -> Result<()> {
+impl JobReadScope<'_> {
+    fn check_scope(&self, denied: &'static str) -> Result<()> {
         if self.ctx.cancellation.is_cancelled()
             || self
                 .ctx
@@ -172,34 +170,101 @@ impl JobPayloadRead<'_> {
             || !Arc::ptr_eq(&state.host, &self.host)
             || !state.scope.matches_context(self.ctx.scope.as_ref())
         {
-            return Err(Error::Denied("Job payload scope is no longer live"));
+            return Err(Error::Denied(denied));
         }
         state.host.bind_execution_owner(self.ctx)?;
         Ok(())
     }
 
-    pub(crate) fn check(&self) -> Result<()> {
-        self.check_scope()?;
+    fn check_binding(&self, denied: &'static str) -> Result<()> {
         self.runtime
             .authority
             .revalidate(&self.ctx.actor, &self.binding)
-            .map_err(|_| Error::Denied("Job payload authority is not live"))?;
+            .map_err(|_| Error::Denied(denied))
+    }
+
+    fn check_peer(&self, denied: &'static str) -> Result<()> {
+        self.check_binding(denied)?;
         match self.ctx.authorize_peer_tool(&self.binding) {
-            Err(Error::Denied(_)) => {
-                return Err(Error::Denied("Job payload authority is not live"));
-            }
-            result => result?,
+            Err(Error::Denied(_)) => Err(Error::Denied(denied)),
+            result => result,
         }
+    }
+
+    fn check_current(
+        &self,
+        scope_denied: &'static str,
+        authority_denied: &'static str,
+    ) -> Result<()> {
+        self.check_binding(authority_denied)?;
+        self.check_scope(scope_denied)
+    }
+}
+
+/// Status observation retains jobs_get independently of payload/producer grants.
+pub(crate) struct JobStatusRead<'a>(JobReadScope<'a>);
+
+impl JobStatusRead<'_> {
+    pub(crate) fn check(&self) -> Result<()> {
+        self.0.check_scope("Job status scope is no longer live")?;
+        self.0.check_peer("Job status authority is not live")?;
+        self.check_current()
+    }
+
+    /// Recheck after payload callbacks without introducing another callback.
+    pub(crate) fn check_current(&self) -> Result<()> {
+        self.0.check_current(
+            "Job status scope is no longer live",
+            "Job status authority is not live",
+        )
+    }
+
+    /// Check both Actor permissions together before disclosing a tail. Custom
+    /// gates must support conjunction; status alone retains its ordinary read
+    /// check. Producer proof remains preflight, outside the Actor gate.
+    pub(crate) fn check_delivery(&self, payload: Option<&JobPayloadRead<'_>>) -> Result<()> {
+        let Some(payload) = payload else {
+            return self.check();
+        };
+        self.0
+            .ctx
+            .with_peer_tool_commits(&[&self.0.binding, &payload.scope.binding], || Ok(()))?;
+        // The Actor guard has returned. No runtime lock is held under it, and
+        // these final checks cannot invoke another authority-changing callback.
+        self.check_current()?;
+        payload.check_current()
+    }
+}
+
+/// One finite payload read, borrowing its original invocation and namespace.
+/// Retains exact peer authority; later grants never reopen an in-flight read.
+pub(crate) struct JobPayloadRead<'a> {
+    scope: JobReadScope<'a>,
+    id: String,
+}
+
+impl JobPayloadRead<'_> {
+    pub(crate) fn check(&self) -> Result<()> {
+        self.scope
+            .check_scope("Job payload scope is no longer live")?;
+        self.scope.check_peer("Job payload authority is not live")?;
         // Gate and producer availability callbacks can change authority or
         // the namespace. Recheck afterward; retain no guard between checks.
-        if !self.host.payload_authorized(&self.ctx.actor, &self.id) {
+        if !self
+            .scope
+            .host
+            .payload_authorized(&self.scope.ctx.actor, &self.id)
+        {
             return Err(Error::Denied("Job payload authority is not live"));
         }
-        self.runtime
-            .authority
-            .revalidate(&self.ctx.actor, &self.binding)
-            .map_err(|_| Error::Denied("Job payload authority is not live"))?;
-        self.check_scope()
+        self.check_current()
+    }
+
+    pub(crate) fn check_current(&self) -> Result<()> {
+        self.scope.check_current(
+            "Job payload scope is no longer live",
+            "Job payload authority is not live",
+        )
     }
 }
 
@@ -388,6 +453,24 @@ impl JobRuntime {
         }))
     }
 
+    /// Bind status observation to its original namespace and exact jobs_get
+    /// grant. Output authority remains an independent optional read lifetime.
+    pub(crate) fn status_read<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        host: &Arc<JobHost>,
+    ) -> Result<JobStatusRead<'a>> {
+        let read = JobStatusRead(self.read_scope(
+            ctx,
+            host,
+            "jobs_get",
+            "Job status scope is no longer live",
+            "Job status authority is not live",
+        )?);
+        read.check()?;
+        Ok(read)
+    }
+
     /// Status access never grants retained-output access. Bind one read to the
     /// original namespace and exact jobs_read grant before any payload wait.
     pub(crate) fn payload_read<'a>(
@@ -396,27 +479,46 @@ impl JobRuntime {
         host: &Arc<JobHost>,
         id: &str,
     ) -> Result<JobPayloadRead<'a>> {
+        let read = JobPayloadRead {
+            scope: self.read_scope(
+                ctx,
+                host,
+                "jobs_read",
+                "Job payload scope is no longer live",
+                "Job payload authority is not live",
+            )?,
+            id: id.to_owned(),
+        };
+        read.check()?;
+        Ok(read)
+    }
+
+    fn read_scope<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        host: &Arc<JobHost>,
+        name: &str,
+        scope_denied: &'static str,
+        authority_denied: &'static str,
+    ) -> Result<JobReadScope<'a>> {
         let (generation, current) = self.current_host(ctx)?;
         if !Arc::ptr_eq(&current, host) {
-            return Err(Error::Denied("Job payload scope is no longer live"));
+            return Err(Error::Denied(scope_denied));
         }
         let binding = self
             .authority
-            .permitted_binding(&ctx.actor, "jobs_read")
-            .map_err(|_| Error::Denied("Job payload authority is not live"))?;
+            .permitted_binding(&ctx.actor, name)
+            .map_err(|_| Error::Denied(authority_denied))?;
         if binding.effect != aw_agent_core::ToolEffect::Read {
-            return Err(Error::Denied("Job payload authority is not live"));
+            return Err(Error::Denied(authority_denied));
         }
-        let read = JobPayloadRead {
+        Ok(JobReadScope {
             runtime: self,
             ctx,
             generation,
             host: current,
-            id: id.to_owned(),
             binding,
-        };
-        read.check()?;
-        Ok(read)
+        })
     }
 
     #[cfg(test)]
@@ -2284,6 +2386,134 @@ mod tests {
             live_step_gate: None,
         };
         (root, agent, runtime, ctx)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_status_read_keeps_exact_grant_and_namespace() {
+        let (root, mut agent, runtime, mut ctx) = shell_runtime_fixture();
+        let first = InvocationScope {
+            session_id: "status-a".into(),
+            branch_id: "main".into(),
+        };
+        let second = InvocationScope {
+            session_id: "status-b".into(),
+            branch_id: "main".into(),
+        };
+        runtime.replace_scope(None, Some(&first)).unwrap();
+        ctx.scope = Some(first.clone());
+        ctx.effect = ToolEffect::Control;
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:0",
+                &first.session_id,
+                &first.branch_id,
+            )
+            .unwrap(),
+        );
+        let host = runtime.host_for(&ctx).unwrap();
+        let original = runtime.status_read(&ctx, &host).unwrap();
+        for name in ["jobs_read", "read"] {
+            agent
+                .revoke_registered_source_tool(&ctx.actor, name, &ToolSource::trusted_host())
+                .unwrap();
+        }
+        original.check().unwrap();
+        agent
+            .revoke_registered_source_tool(&ctx.actor, "jobs_get", &ToolSource::trusted_host())
+            .unwrap();
+        agent
+            .permit_registered_host_tool(ctx.actor.clone(), "jobs_get")
+            .unwrap();
+        assert!(matches!(
+            original.check_current(),
+            Err(Error::Denied("Job status authority is not live"))
+        ));
+        let fresh = runtime.status_read(&ctx, &host).unwrap();
+        fresh.check_current().unwrap();
+
+        runtime.replace_scope(Some(&first), Some(&second)).unwrap();
+        runtime.replace_scope(Some(&second), Some(&first)).unwrap();
+        assert!(matches!(
+            fresh.check_current(),
+            Err(Error::Denied("Job status scope is no longer live"))
+        ));
+        assert!(matches!(
+            runtime.status_read(&ctx, &host),
+            Err(Error::Denied("Job status scope is no longer live"))
+        ));
+        let current = runtime.host_for(&ctx).unwrap();
+        assert!(!Arc::ptr_eq(&host, &current));
+        runtime
+            .status_read(&ctx, &current)
+            .unwrap()
+            .check()
+            .unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_status_read_checks_cancellation_without_callbacks_after_close() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountChecks(AtomicUsize);
+        impl aw_agent_core::control::AgentStepGate for CountChecks {
+            fn checkpoint<'a>(
+                &'a self,
+                _: u64,
+                _: u32,
+                _: aw_agent_core::control::AgentGatePoint,
+            ) -> aw_agent_core::JournalFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn allow_tool(
+                &self,
+                name: &str,
+                _: &ToolSource,
+                _: &ToolEffect,
+            ) -> aw_agent_core::Result<()> {
+                assert_eq!(name, "jobs_get");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let (root, _agent, runtime, mut ctx) = shell_runtime_fixture();
+        let gate = Arc::new(CountChecks(AtomicUsize::new(0)));
+        ctx.live_step_gate = Some(gate.clone());
+        let host = runtime.host_for(&ctx).unwrap();
+        let original = runtime.status_read(&ctx, &host).unwrap();
+        assert_eq!(gate.0.load(Ordering::SeqCst), 1);
+        runtime.close_owner(ctx.scope.as_ref()).await.unwrap();
+        original.check_current().unwrap();
+        assert_eq!(gate.0.load(Ordering::SeqCst), 1);
+        original.check().unwrap();
+        assert_eq!(gate.0.load(Ordering::SeqCst), 2);
+        ctx.cancellation.cancel();
+        assert!(matches!(original.check_current(), Err(Error::Cancelled)));
+
+        let mut causal = ctx.clone();
+        causal.cancellation = CancellationToken::new();
+        causal.execution_scope = Some(
+            aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
+                "/d:0/i:0/p:0/a:0/t:1/j:observer/n:1",
+                CancellationToken::new(),
+            )
+            .unwrap(),
+        );
+        let read = runtime.status_read(&causal, &host).unwrap();
+        causal
+            .execution_scope
+            .as_ref()
+            .unwrap()
+            .cancellation()
+            .cancel();
+        assert!(matches!(read.check_current(), Err(Error::Cancelled)));
+        let calls = gate.0.load(Ordering::SeqCst);
+        assert!(matches!(read.check(), Err(Error::Cancelled)));
+        assert_eq!(gate.0.load(Ordering::SeqCst), calls);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

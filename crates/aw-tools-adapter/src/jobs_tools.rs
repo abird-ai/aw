@@ -7,7 +7,8 @@ use crate::{
         AgentJobSubscribe, AgentSendInput, AgentSendMode, AgentWakeRecipient,
     },
     finite_job_ack::{append_finite_provenance, FiniteJobAckThrough, FiniteJobFinish},
-    finite_job_read::{conditional_snapshot, FiniteJobRead, JobReadEncoding},
+    finite_job_get::FiniteJobGet,
+    finite_job_read::{FiniteJobRead, JobReadEncoding},
     job_runtime::{ControlReplayDecision, ControlReplayReceipt, JobRuntime},
     Error, Result,
 };
@@ -69,14 +70,6 @@ pub(crate) enum JobsKind {
     Send,
     Cancel,
     Subscribe,
-}
-
-struct TailRequest<'a> {
-    id: &'a str,
-    node: Option<usize>,
-    kind: FiniteJobKind,
-    requested: Option<u64>,
-    budget: usize,
 }
 
 #[derive(Clone)]
@@ -386,132 +379,6 @@ impl JobsTool {
             Some(Value::Number(number)) => OutputPosition::Absolute(number.as_u64().unwrap_or(0)),
             _ => OutputPosition::Absolute(0),
         }
-    }
-
-    /// Only real Process streams can carry a status tail. A Graph root
-    /// retains a compact node/status tree, not a concatenation of logs.
-    fn process_tail_coordinate(
-        manager: &aw_tools::filesystem::job_manager::JobManager,
-        id: &str,
-        node: Option<usize>,
-        kind: FiniteJobKind,
-    ) -> Result<Option<usize>> {
-        if kind == FiniteJobKind::Process && node.is_none() {
-            return Ok(Some(1));
-        }
-        if let Some(node) = node {
-            let plans = manager
-                .plans(id)
-                .map_err(|_| Error::Denied("Job plan unavailable"))?;
-            if plans
-                .get(node.saturating_sub(1))
-                .is_some_and(|plan| plan.tool().is_shell())
-            {
-                return Ok(Some(node));
-            }
-        }
-        Ok(None)
-    }
-
-    fn append_process_tail(
-        &self,
-        ctx: &ToolContext,
-        host: &Arc<crate::job_host::JobHost>,
-        request: TailRequest<'_>,
-        content: &mut String,
-    ) -> Result<()> {
-        let TailRequest {
-            id,
-            node,
-            kind,
-            requested,
-            budget,
-        } = request;
-        let tail = requested.unwrap_or(self.runtime.job_profile().get_tail_default as u64) as usize;
-        if tail == 0 {
-            return Ok(());
-        }
-        let Some(coordinate) = Self::process_tail_coordinate(host.manager(), id, node, kind)?
-        else {
-            if requested.is_some() {
-                return Err(Error::Denied(
-                    "tail is supported only by Process Job streams",
-                ));
-            }
-            return Ok(());
-        };
-        let read = match self.runtime.payload_read(ctx, host, id) {
-            Ok(read) => read,
-            Err(Error::Denied(_)) => {
-                if requested.is_some() {
-                    return Err(Error::Denied("Job output tail is not currently authorized"));
-                }
-                content.push_str("\ntail=denied");
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        // Lossy UTF-8 can expand up to threefold. Reserve status/markers first;
-        // a small budget gives a truthful marker rather than an invalid reply.
-        let capacity = budget.saturating_sub(content.len().saturating_add(128)) / 3;
-        let take = tail.min(capacity);
-        if take == 0 {
-            content.push_str("\ntail=budget");
-            return Ok(());
-        }
-        let owner = host
-            .manager()
-            .job_output_owner(id)
-            .map_err(|_| Error::Denied("Job output owner unavailable"))?;
-        let output = host
-            .manager()
-            .process_tail_for_owner(id, coordinate, owner, take);
-        // Hold secret bytes in a local projection until the last live Actor
-        // Envelope and producer grant check. Never append before rechecking.
-        let mut projected = String::new();
-        match output {
-            Ok((stdout, stderr)) => {
-                for (stream, page) in [("stdout", stdout), ("stderr", stderr)] {
-                    if let Some(page) = page {
-                        let end = page.offset + page.bytes.len() as u64;
-                        projected.push_str(&format!(
-                            "\n{stream} [{}..{}]{}:",
-                            page.offset,
-                            end,
-                            if page.writer_finished { " eof" } else { "" }
-                        ));
-                        projected.push('\n');
-                        projected.push_str(&String::from_utf8_lossy(&page.bytes));
-                    }
-                }
-            }
-            Err(aw_tools::filesystem::job_manager::Error::OutputReleased) => {
-                projected.push_str("\ntail=released");
-            }
-            Err(aw_tools::filesystem::job_manager::Error::OutputMissing) => {
-                projected.push_str("\ntail=unavailable");
-            }
-            Err(_) => return Err(Error::Denied("Job output tail unavailable")),
-        }
-        if take < tail {
-            projected.push_str("\ntail=capped");
-        }
-        match read.check() {
-            Ok(()) => {}
-            Err(Error::Denied(_)) => {
-                if requested.is_some() {
-                    return Err(Error::Denied("Job output tail revoked before delivery"));
-                }
-                content.push_str("\ntail=denied");
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        }
-        if content.len().saturating_add(projected.len()) > budget {
-            return Err(Error::Limit("Job status and tail exceed result budget"));
-        }
-        content.push_str(&projected);
-        Ok(())
     }
 
     fn spec_for(&self) -> ToolSpec {
@@ -998,89 +865,21 @@ impl Tool for JobsTool {
                             return Ok(output);
                         }
                     }
-                    let (id, node) = host.resolve_job_ref(&reference)?;
-                    let kind = host
-                        .manager()
-                        .finite_kind(&id)
-                        .map_err(|_| Error::Denied("Job kind unavailable"))?;
-                    let snapshot = conditional_snapshot(
-                        &host,
-                        &id,
-                        node,
-                        revision,
-                        wait_ms,
-                        &ctx.cancellation,
-                    )
-                    .await?;
-                    let reference = host.job_ref(&id, node)?;
-                    let content = if let Some(node) = node {
-                        let plans = host
-                            .manager()
-                            .plans(&id)
-                            .map_err(|_| Error::Denied("Job plan is unavailable"))?;
-                        let kind = plans
-                            .get(node.saturating_sub(1))
-                            .ok_or(Error::Denied("Job node is unavailable"))?
-                            .tool()
-                            .name();
-                        let state = host
-                            .manager()
-                            .node_state(&id, node)
-                            .map_err(|_| Error::Denied("Job node is unavailable"))?;
-                        aw_tools::receipt::render_plain(
-                            aw_tools::receipt::Receipt::NodeStatus {
+                    self.runtime
+                        .get_finite_with_host(
+                            &ctx,
+                            &host,
+                            FiniteJobGet {
                                 reference: &reference,
-                                tool: kind,
-                                revision: snapshot.sequence,
-                                state,
-                                journal_unknown: snapshot.journal_unknown,
-                                terminal: if matches!(
-                                    state,
-                                    aw_tools::filesystem::job::NodeState::Terminal { .. }
-                                ) {
-                                    host.manager().process_terminal(&id, node).map_err(|_| {
-                                        Error::Protocol("Job Process terminal facts unavailable")
-                                    })?
-                                } else {
-                                    None
-                                },
+                                revision,
+                                wait_ms,
+                                tail: arguments
+                                    .get("tail")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|value| usize::try_from(value).ok()),
                             },
-                            aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES,
                         )
-                        .map_err(|_| Error::Protocol("cannot render typed compact node status"))?
-                    } else if snapshot.lifecycle == aw_tools::filesystem::job::Lifecycle::Terminal
-                        && snapshot.total == 1
-                    {
-                        aw_tools::receipt::render_plain(
-                            aw_tools::receipt::Receipt::JobStatus {
-                                reference: &reference,
-                                snapshot: &snapshot,
-                                terminal: host.manager().process_terminal(&id, 1).map_err(
-                                    |_| Error::Protocol("Job Process terminal facts unavailable"),
-                                )?,
-                                next: None,
-                            },
-                            aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES,
-                        )
-                        .map_err(|_| Error::Protocol("cannot render typed compact Job status"))?
-                    } else {
-                        Self::render_snapshot(&reference, &snapshot)?
-                    };
-                    let mut content = content;
-                    append_finite_provenance(&host, &id, budget, &mut content)?;
-                    self.append_process_tail(
-                        &ctx,
-                        &host,
-                        TailRequest {
-                            id: &id,
-                            node,
-                            kind,
-                            requested: arguments.get("tail").and_then(Value::as_u64),
-                            budget,
-                        },
-                        &mut content,
-                    )?;
-                    ToolOutput::text(content)
+                        .await?
                 }
                 JobsKind::Read => {
                     let reference = Self::reference(arguments, true)?.to_owned();

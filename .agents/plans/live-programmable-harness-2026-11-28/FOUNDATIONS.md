@@ -1674,7 +1674,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   checkpoint 9db1145. Through-ACK continues below; Finish is separate. Generic
   Tool invocation, callback expiry, causal limits and HP-1–3 remain open.
 
-### Implemented typed finite Through-ACK (uncommitted)
+### Implemented typed finite Through-ACK (`e434b0f`)
 
 - Public FiniteJobAckThrough and JobRuntime::ack_finite_through share the original
   finite jobs_ack offset-present operation. Native callers supply their original
@@ -1694,7 +1694,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   continues below. Generic invocation, callback expiry, causal limits and full
   HP-1–3 remain open.
 
-### Implemented typed finite Finish (uncommitted)
+### Implemented typed finite Finish (`e434b0f`)
 
 - FiniteJobFinish and JobRuntime::finish_finite expose explicit unread-output
   release through the original JobManager. The wire omitted-offset branch shares
@@ -1711,6 +1711,28 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - A real admitted public Control consumer proves unread release without jobs_read,
   independent jobs_ack revocation, journaled reconciliation, regrant and replay.
   Focused commands, corrections and remaining qualification are in TODO.
+
+### Implemented typed finite Job status (uncommitted)
+
+- FiniteJobGet/JobRuntime::get_finite share the original finite Get projection and
+  settle-or-deadline wait with JobsTool, retaining its original pre-router host.
+- Metadata captures the independent exact jobs_get Read grant and original
+  namespace/host/generation/execution owner across the wait. Original invocation
+  and causal cancellation end observation without cancelling the producer.
+- Metadata remains independent of jobs_read and producer grants, including after
+  close. Optional tails retain their original payload grant before waiting,
+  preserve default denial/explicit refusal and never create delivery credit.
+- Original Actor authority conjoins status and disclosed tail after callbacks.
+  Callback-free binding/scope checks follow; producer proof stays preflight.
+  Allow-only custom gates retain metadata access; tail disclosure needs their
+  explicit conjunction support. No broader atomic producer fence is claimed.
+- Whole-output validation includes provenance even with tail=0. The actual native
+  Finish consumer composes this public status operation from admitted Control.
+- Twenty focused tests and strict adapter/default-minimal CLI checks pass;
+  unchanged aw-tools/kernel/dependency cuts remain retained evidence. Exact
+  commands, source hashes, fixture corrections and current scope are in TODO.
+- Through-ACK and Finish are signed in e434b0f. Generic invocation, callback
+  expiry, root causal limits and full HP-1–3/V1–V7 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

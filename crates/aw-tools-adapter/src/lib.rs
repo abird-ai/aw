@@ -14,6 +14,7 @@ mod edit;
 pub mod events;
 mod exposure;
 pub mod finite_job_ack;
+pub mod finite_job_get;
 pub mod finite_job_read;
 pub mod job_host;
 pub mod job_runtime;

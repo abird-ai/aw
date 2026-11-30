@@ -2888,7 +2888,7 @@ Interrupted/no-output failure facts remain. AW's configured wait must narrow its
 built-in ceiling; a 2,000 ms fixture rejects 2,001 ms. Agent-history, legacy
 job_output, Control mutation and public callback-expiry contracts are separate.
 
-### Implemented typed finite Through-ACK (uncommitted)
+### Implemented typed finite Through-ACK (`e434b0f`)
 
 Public finite_job_ack exports FiniteJobAckThrough<'a> and the existing OutputStream.
 JobRuntime::ack_finite_through(&ToolContext, FiniteJobAckThrough) synchronously
@@ -2941,7 +2941,7 @@ paths claims a proven no-effect denial or authorizes automatic retry.
 Generic Tool invocation, Hook/Context execution ports, callback-completion expiry,
 complete root causal limits and Process ABI3 remain separate gates.
 
-### Implemented typed finite Finish (uncommitted)
+### Implemented typed finite Finish (`e434b0f`)
 
 Public finite_job_ack::FiniteJobFinish<'a> contains a borrowed reference and an
 optional OutputStream view. JobRuntime::finish_finite(&ToolContext, FiniteJobFinish)
@@ -2991,6 +2991,62 @@ Actual Agent admission, independent authority, unread release, original journale
 reconciliation and bounded native-to-wire replay are qualified in the latest TODO.
 DL-200 SPEC §27.5's older delivered-only shorthand describes Through-ACK; current
 Finish semantics are governed by the original owner and this explicit contract.
+
+### Implemented typed finite Job status (uncommitted)
+
+Public `finite_job_get::FiniteJobGet<'a>` carries a borrowed reference, optional
+revision, wait milliseconds and optional combined tail bytes.
+`JobRuntime::get_finite(&ToolContext, FiniteJobGet)` asynchronously returns the
+existing ToolOutput. Native callers need no JSON request or private manager wait.
+
+```rust
+use aw_tools_adapter::finite_job_get::FiniteJobGet;
+
+let status = runtime.get_finite(
+    &tool_context,
+    FiniteJobGet {
+        wait_ms: 2_000,
+        tail: Some(0),
+        ..FiniteJobGet::new(reference)
+    },
+).await?;
+```
+
+The finite wire Get branch delegates with its original pre-router host; Agent/Turn
+routing remains at the adapter edge. Revision is nonzero compatibility input, not
+a finite revision-triggered wait. Observation still ends on selected-node/root
+settlement, journal uncertainty, cancellation or deadline, never output arrival
+alone. Invocation and original causal cancellation stop observation promptly
+without cancelling the producer. Journal uncertainty is factual inspection,
+not reconciliation or known terminality.
+
+A small private borrowed read scope captures exact runtime generation/host,
+namespace, execution owner and the independent jobs_get Read binding before the
+wait. A same-name regrant or namespace A→B→A cannot reopen it. Metadata remains
+available without jobs_read or producer payload permission, including while the
+original owner is closing. An admitted Control context may compose this Read.
+
+Optional Process tails capture their own original jobs_read binding and producer
+proof before waiting. Default denied access stays tail=denied; explicit positive
+denied access refuses; tail=0 performs no payload access. Graph roots do not
+concatenate logs. Original combined-byte bounds, UTF-8 expansion reserve and
+budget/capped/released/unavailable markers remain. Status never grants delivered
+prefix credit and never ACKs.
+
+After tail/producer callbacks, final status-plus-tail authorization uses the
+original Actor gate's exact combined peer check, followed by callback-free exact
+binding/scope/cancellation checks. No runtime lock is held under that gate.
+Custom gates need conjunction support to disclose a tail; a default tail falls
+back to authorized metadata, while an explicit tail refuses. Metadata-only
+observation retains the ordinary Read gate contract. Producer proof remains
+preflight; this is not an atomic fence over producer authority or delivery.
+
+Configured reference/profile limits and the original ToolContext result budget
+apply to the whole status/provenance/tail projection, including tail=0.
+The actual admitted native Finish consumer now uses typed Get to observe
+settlement with zero delivery credit, then uses the original explicit Finish.
+Independent jobs_get revocation and original journaled reconciliation are tested.
+No owner, replay ledger, wire method, dependency or generic invocation port is added.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

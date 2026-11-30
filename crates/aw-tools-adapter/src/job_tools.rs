@@ -2374,6 +2374,19 @@ mod tests {
         ack: std::sync::atomic::AtomicBool,
     }
     impl aw_agent_core::control::AgentStepGate for LiveEnvelopeGate {
+        fn with_authorized_tool_commits(
+            &self,
+            bindings: &[&aw_agent_core::tool::ToolBindingSnapshot],
+            commit: &mut dyn FnMut() -> aw_agent_core::Result<()>,
+        ) -> aw_agent_core::Result<()> {
+            // This fixture always allows status; its mutable payload switch is
+            // the single authority fact used by combined status/tail projection.
+            for binding in bindings {
+                self.allow_tool(&binding.name, &binding.source, &binding.effect)?;
+            }
+            commit()
+        }
+
         fn with_authorized_tool_commit(
             &self,
             name: &str,
@@ -2404,6 +2417,7 @@ mod tests {
         ) -> aw_agent_core::Result<()> {
             use std::sync::atomic::Ordering;
             let ok = match name {
+                "jobs_get" if *effect == ToolEffect::Read => true,
                 "jobs_read" if *effect == ToolEffect::Read => self.read.load(Ordering::Acquire),
                 "jobs_ack" if *effect == ToolEffect::Control => self.ack.load(Ordering::Acquire),
                 _ => false,
@@ -3016,6 +3030,320 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_get_retains_status_and_tail_grants_across_wait() {
+        use crate::finite_job_get::FiniteJobGet;
+        use aw_tools::filesystem::job_manager::{Error as JobError, OutputStream};
+
+        for (peer, tail) in [
+            ("jobs_get", Some(0)),
+            ("jobs_read", Some(64)),
+            ("jobs_read", None),
+        ] {
+            let (root, mut agent, runtime, mut ctx, shell) = shell_fixture();
+            ctx.call_id = "native-get-grant-wait".into();
+            let handoff = JobShell::new(runtime.clone(), shell)
+                .execute(
+                    ctx.clone(),
+                    &json!({
+                        "command":"while [ ! -e release ]; do sleep 0.01; done; printf SECRET_GET",
+                        "background":true,"timeout_secs":5
+                    }),
+                )
+                .await
+                .unwrap();
+            let id = handoff_job_id(&handoff.content).to_owned();
+            let host = runtime.host_for(&ctx).unwrap();
+            let reference = host.job_ref(&id, None).unwrap().to_string();
+            let request = FiniteJobGet {
+                tail,
+                wait_ms: 2_000,
+                ..FiniteJobGet::new(&reference)
+            };
+            let output = {
+                let get = runtime.get_finite(&ctx, request);
+                tokio::pin!(get);
+                tokio::select! {
+                    biased;
+                    ready = &mut get => panic!("Get must await the unreleased Process: {ready:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                agent
+                    .revoke_registered_source_tool(&ctx.actor, peer, &ToolSource::trusted_host())
+                    .unwrap();
+                agent
+                    .permit_registered_host_tool(ctx.actor.clone(), peer)
+                    .unwrap();
+                fs::write(root.join("release"), "").unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(3), &mut get)
+                    .await
+                    .expect("settlement must wake native Get")
+            };
+            if peer == "jobs_read" && tail.is_none() {
+                let status = output.unwrap();
+                assert!(status.content.contains("tail=denied"), "{}", status.content);
+                assert!(!status.content.contains("SECRET_GET"));
+            } else {
+                assert!(matches!(output, Err(Error::Denied(_))), "{output:?}");
+            }
+            let fresh = runtime.get_finite(&ctx, request).await.unwrap();
+            assert!(fresh.content.contains("settled"), "{}", fresh.content);
+            if peer == "jobs_read" {
+                assert!(fresh.content.contains("SECRET_GET"), "{}", fresh.content);
+            } else {
+                assert!(!fresh.content.contains("SECRET_GET"));
+            }
+            let owner = host.manager().job_output_owner(&id).unwrap();
+            assert_eq!(
+                host.manager()
+                    .acknowledge_delivered_output(&id, 1, OutputStream::Stdout, owner, 1),
+                Err(JobError::InvalidOutput),
+                "status tails must not certify an ACK prefix"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_get_cancels_observation_without_cancelling_process() {
+        use crate::finite_job_get::FiniteJobGet;
+
+        let (root, _agent, runtime, mut ctx, shell) = shell_fixture();
+        ctx.call_id = "native-get-cancel-wait".into();
+        let handoff = JobShell::new(runtime.clone(), shell)
+            .execute(
+                ctx.clone(),
+                &json!({
+                    "command":"while [ ! -e release ]; do sleep 0.01; done; printf survived",
+                    "background":true,"timeout_secs":5
+                }),
+            )
+            .await
+            .unwrap();
+        let id = handoff_job_id(&handoff.content).to_owned();
+        let host = runtime.host_for(&ctx).unwrap();
+        let reference = host.job_ref(&id, None).unwrap().to_string();
+        for causal in [false, true] {
+            let mut observer = ctx.clone();
+            observer.cancellation = CancellationToken::new();
+            let cancellation = if causal {
+                let scope = aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
+                    "/d:0/i:0/p:0/a:0/t:1/j:observer/n:1",
+                    CancellationToken::new(),
+                )
+                .unwrap();
+                let cancellation = scope.cancellation().clone();
+                observer.execution_scope = Some(scope);
+                cancellation
+            } else {
+                observer.cancellation.clone()
+            };
+            let get = runtime.get_finite(
+                &observer,
+                FiniteJobGet {
+                    tail: Some(0),
+                    wait_ms: 2_000,
+                    ..FiniteJobGet::new(&reference)
+                },
+            );
+            tokio::pin!(get);
+            tokio::select! {
+                biased;
+                ready = &mut get => panic!("Get must await the unreleased Process: {ready:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            cancellation.cancel();
+            let output = tokio::time::timeout(std::time::Duration::from_millis(500), &mut get)
+                .await
+                .expect(
+                    "both invocation and causal cancellation must end the observation promptly",
+                );
+            assert!(matches!(output, Err(Error::Cancelled)), "{output:?}");
+            assert_eq!(
+                host.manager().get(&id).unwrap().lifecycle,
+                aw_tools::filesystem::job::Lifecycle::Running,
+                "observation cancellation cannot cancel the producer"
+            );
+        }
+        assert!(!ctx.cancellation.is_cancelled());
+        fs::write(root.join("release"), "").unwrap();
+        let status = runtime
+            .get_finite(
+                &ctx,
+                FiniteJobGet {
+                    tail: Some(0),
+                    wait_ms: 2_000,
+                    ..FiniteJobGet::new(&reference)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(status.content.contains("settled"), "{}", status.content);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_get_rejects_namespace_round_trip_after_wait() {
+        use crate::finite_job_get::FiniteJobGet;
+        use aw_agent_core::{InvocationScope, InvocationScopeLifecycle};
+
+        let (root, _agent, runtime, mut ctx, shell) = shell_fixture();
+        let first = InvocationScope {
+            session_id: "get-a".into(),
+            branch_id: "main".into(),
+        };
+        let second = InvocationScope {
+            session_id: "get-b".into(),
+            branch_id: "main".into(),
+        };
+        runtime.replace_scope(None, Some(&first)).unwrap();
+        ctx.scope = Some(first.clone());
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:0",
+                &first.session_id,
+                &first.branch_id,
+            )
+            .unwrap(),
+        );
+        ctx.call_id = "native-get-scope-wait".into();
+        let handoff = JobShell::new(runtime.clone(), shell)
+            .execute(
+                ctx.clone(),
+                &json!({
+                    "command":"while [ ! -e release ]; do sleep 0.01; done; printf retained",
+                    "background":true,"timeout_secs":5
+                }),
+            )
+            .await
+            .unwrap();
+        let id = handoff_job_id(&handoff.content).to_owned();
+        let host = runtime.host_for(&ctx).unwrap();
+        let reference = host.job_ref(&id, None).unwrap().to_string();
+        let get = runtime.get_finite(
+            &ctx,
+            FiniteJobGet {
+                tail: Some(0),
+                wait_ms: 2_000,
+                ..FiniteJobGet::new(&reference)
+            },
+        );
+        tokio::pin!(get);
+        tokio::select! {
+            biased;
+            ready = &mut get => panic!("Get must await the unreleased Process: {ready:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        fs::write(root.join("release"), "").unwrap();
+        let legacy = JobControl::new(runtime.clone(), JobToolKind::Get);
+        let _ = wait_terminal(&legacy, ctx.clone(), &id).await;
+        runtime.close_owner(Some(&first)).await.unwrap();
+        runtime.replace_scope(Some(&first), Some(&second)).unwrap();
+        runtime.replace_scope(Some(&second), Some(&first)).unwrap();
+        let output = get.await;
+        assert!(matches!(output, Err(Error::Denied(_))), "{output:?}");
+        assert!(
+            !Arc::ptr_eq(&host, &runtime.host_for(&ctx).unwrap()),
+            "matching scope text must not revive the captured host"
+        );
+        assert!(host.manager().get(&id).unwrap().is_known_terminal());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finite_get_metadata_is_independent_and_complete_budget_is_bounded() {
+        use crate::finite_job_get::FiniteJobGet;
+
+        let (root, mut agent, runtime, mut ctx) = fixture();
+        let handle = "a".repeat(64);
+        let canonical = format!("/d:{handle}/i:{handle}/p:{handle}/a:{handle}");
+        let binding = ctx.execution_owner.as_ref().unwrap();
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                &canonical,
+                binding.session_id(),
+                binding.branch_id(),
+            )
+            .unwrap(),
+        );
+        ctx.result_budget_bytes = 4096;
+        fs::write(root.join("a.txt"), "SECRET_METADATA".repeat(200)).unwrap();
+        let handoff = Batch::new(runtime.clone())
+            .execute(
+                ctx.clone(),
+                &json!({
+                    "ops":[["read",{"path":"a.txt","numbered":false}]],
+                    "background":true
+                }),
+            )
+            .await
+            .unwrap();
+        let id = handoff_job_id(&handoff.content).to_owned();
+        let host = runtime.host_for(&ctx).unwrap();
+        let reference = host.job_ref(&id, None).unwrap().to_string();
+        let request = FiniteJobGet {
+            tail: Some(0),
+            wait_ms: 2_000,
+            ..FiniteJobGet::new(&reference)
+        };
+        runtime.get_finite(&ctx, request).await.unwrap();
+        for peer in ["jobs_read", "read"] {
+            agent
+                .revoke_registered_source_tool(&ctx.actor, peer, &ToolSource::trusted_host())
+                .unwrap();
+        }
+        assert!(!host.payload_authorized(&ctx.actor, &id));
+        runtime.close_owner(ctx.scope.as_ref()).await.unwrap();
+        let status = runtime.get_finite(&ctx, request).await.unwrap();
+        assert!(status.content.contains("settled"), "{}", status.content);
+        assert!(status.content.contains("provenance="), "{}", status.content);
+        assert!(!status.content.contains("SECRET_METADATA"));
+        assert_result_has_no_delivery_credit(&host, &id);
+
+        status.validate_with_limit(4096).unwrap();
+        assert!(matches!(
+            status.validate_with_limit(512),
+            Err(Error::Limit(_))
+        ));
+        // 512 is a valid ToolContext ceiling. Mandatory original provenance
+        // alone must still fit; tail:0 cannot bypass the complete-result limit.
+        ctx.result_budget_bytes = 512;
+        assert!(matches!(
+            runtime.get_finite(&ctx, request).await,
+            Err(Error::Limit(_))
+        ));
+        ctx.result_budget_bytes = aw_agent_core::tool::MAX_TOOL_RESULT_BYTES;
+        let profile = runtime.job_profile();
+        assert!(matches!(
+            runtime
+                .get_finite(
+                    &ctx,
+                    FiniteJobGet {
+                        tail: Some(profile.get_tail_max + 1),
+                        ..request
+                    }
+                )
+                .await,
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            runtime
+                .get_finite(
+                    &ctx,
+                    FiniteJobGet {
+                        wait_ms: profile.get_wait_max_ms + 1,
+                        ..request
+                    }
+                )
+                .await,
+            Err(Error::Denied(_))
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
     struct ChangeOnRead(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
     impl aw_agent_core::control::AgentStepGate for ChangeOnRead {
@@ -3292,6 +3620,152 @@ mod tests {
         );
         gate.read.store(false, Ordering::Release);
         assert!(!runtime.payload_read_authorized(&ctx));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    struct StatusTailGateState {
+        read_checks: usize,
+        get_allowed: bool,
+    }
+
+    #[cfg(unix)]
+    struct RevokeStatusOnTail(std::sync::Mutex<StatusTailGateState>);
+
+    #[cfg(unix)]
+    impl aw_agent_core::control::AgentStepGate for RevokeStatusOnTail {
+        fn checkpoint<'a>(
+            &'a self,
+            _: u64,
+            _: u32,
+            _: aw_agent_core::control::AgentGatePoint,
+        ) -> aw_agent_core::JournalFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn allow_tool(
+            &self,
+            name: &str,
+            _: &ToolSource,
+            effect: &ToolEffect,
+        ) -> aw_agent_core::Result<()> {
+            let mut state = self.0.lock().unwrap();
+            let allowed = match (name, effect) {
+                ("jobs_get", ToolEffect::Read) => state.get_allowed,
+                ("jobs_read", ToolEffect::Read) => {
+                    state.read_checks += 1;
+                    if state.read_checks >= 2 {
+                        state.get_allowed = false;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            allowed.then_some(()).ok_or(Error::Denied(
+                "status Actor authority revoked by tail callback",
+            ))
+        }
+
+        fn with_authorized_tool_commits(
+            &self,
+            bindings: &[&aw_agent_core::tool::ToolBindingSnapshot],
+            commit: &mut dyn FnMut() -> aw_agent_core::Result<()>,
+        ) -> aw_agent_core::Result<()> {
+            let state = self.0.lock().unwrap();
+            if bindings.is_empty()
+                || bindings
+                    .iter()
+                    .any(|binding| match (binding.name.as_str(), &binding.effect) {
+                        ("jobs_get", ToolEffect::Read) => !state.get_allowed,
+                        ("jobs_read", ToolEffect::Read) => false,
+                        _ => true,
+                    })
+            {
+                return Err(Error::Denied(
+                    "combined status and tail Actor authority revoked",
+                ));
+            }
+            // Inspect one locked authority state; do not rerun the mutating
+            // preflight callback while checking the final conjunction.
+            commit()
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_get_tail_callback_cannot_revoke_mandatory_status_and_deliver() {
+        use crate::finite_job_get::FiniteJobGet;
+
+        let (root, _agent, runtime, mut ctx, shell) = shell_fixture();
+        ctx.call_id = "native-get-tail-revokes-status".into();
+        let handoff = JobShell::new(runtime.clone(), shell)
+            .execute(
+                ctx.clone(),
+                &json!({"command":"printf SECRET_STATUS_TAIL","background":true}),
+            )
+            .await
+            .unwrap();
+        let id = handoff_job_id(&handoff.content).to_owned();
+        let host = runtime.host_for(&ctx).unwrap();
+        let reference = host.job_ref(&id, None).unwrap().to_string();
+        let legacy = JobControl::new(runtime.clone(), JobToolKind::Get);
+        let _ = wait_terminal(&legacy, ctx.clone(), &id).await;
+        ctx.live_step_gate = Some(Arc::new(ChangeOnRead(std::sync::Mutex::new(None))));
+        let metadata = runtime
+            .get_finite(
+                &ctx,
+                FiniteJobGet {
+                    tail: Some(0),
+                    ..FiniteJobGet::new(&reference)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(metadata.content.contains("settled"), "{}", metadata.content);
+        assert!(!metadata.content.contains("SECRET_STATUS_TAIL"));
+        let default = runtime
+            .get_finite(&ctx, FiniteJobGet::new(&reference))
+            .await
+            .unwrap();
+        assert!(
+            default.content.contains("tail=denied"),
+            "{}",
+            default.content
+        );
+        assert!(!default.content.contains("SECRET_STATUS_TAIL"));
+        assert!(matches!(
+            runtime
+                .get_finite(
+                    &ctx,
+                    FiniteJobGet {
+                        tail: Some(64),
+                        ..FiniteJobGet::new(&reference)
+                    }
+                )
+                .await,
+            Err(Error::Denied(_))
+        ));
+        for tail in [Some(64), None] {
+            let gate = Arc::new(RevokeStatusOnTail(std::sync::Mutex::new(
+                StatusTailGateState {
+                    read_checks: 0,
+                    get_allowed: true,
+                },
+            )));
+            ctx.live_step_gate = Some(gate.clone());
+            let output = runtime
+                .get_finite(
+                    &ctx,
+                    FiniteJobGet {
+                        tail,
+                        ..FiniteJobGet::new(&reference)
+                    },
+                )
+                .await;
+            assert!(matches!(output, Err(Error::Denied(_))), "{output:?}");
+            let state = gate.0.lock().unwrap();
+            assert!(state.read_checks >= 2 && !state.get_allowed);
+        }
         let _ = fs::remove_dir_all(root);
     }
 

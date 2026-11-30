@@ -5,17 +5,17 @@
 - Co-author: ChatGPT GPT-6 Astra Pro
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
-- Verified signed HEAD: **`9db1145abcce328c48c7ade1f1046509d3d39a13`**
-- Subject: `feat(jobs): expose typed finite reads through the original owner`
-- Immediate preserved work: **validated, uncommitted typed finite Through-ACK and Finish**
-- Next boundary: **select the next concrete original-owner operation or native host consumer**
-- Latest turn: **typed Finish implementation and documentation; no commit, fetch or push**
+- Verified signed HEAD: **`e434b0fc76889a5681f6aa24311e670e3e1f5d79`**
+- Subject: `feat(jobs): expose typed finite output acknowledgment`
+- Immediate preserved work: **qualified, uncommitted typed finite Get**
+- Next boundary: **revalidate Get, then select the next concrete original-owner operation**
+- Latest turn: **user-authorized ACK/Finish commit and typed Get implementation; no fetch or push**
 
-**Latest executable checkpoint: [§15](#15-typed-finish-continuation).** It records
-23 passing focused tests and the current Finish boundary. §§0–14 and Appendices
-A–D retain the preceding documentation-entry snapshot and historical evidence;
-their old next-step/source-identity statements describe that earlier snapshot.
-Use §15 and the latest live-plan TODO for current source hashes and continuation.
+**Latest executable checkpoint: [§16](#16-signed-ackfinish-and-typed-get-continuation).**
+It records the signed ACK/Finish checkpoint, twenty passing focused tests and the
+new typed Get boundary. Sections 0–15 and Appendices A–D retain their dated entry
+snapshots and historical evidence. Use §16 and the latest live-plan TODO for current
+source hashes, exact scope and continuation.
 
 This is the current comprehensive orientation, design synthesis and continuation
 record. It carries the initial AW architecture, retained numbered-phase and
@@ -46,6 +46,7 @@ subpath or passing focused test does not close its broader foundation gate.
 - [13. Recovery rules and corrected incidents](#13-recovery-rules-and-corrected-incidents)
 - [14. Documentation checkpoint](#14-documentation-checkpoint)
 - [15. Typed Finish continuation](#15-typed-finish-continuation)
+- [16. Signed ACK/Finish and typed Get continuation](#16-signed-ackfinish-and-typed-get-continuation)
 - [Appendix A. Historical reading map](#appendix-a-historical-reading-map)
 - [Appendix B. All 143 retained original-plan records](#appendix-b-all-143-retained-original-plan-records)
 - [Appendix C. Exact 50-commit ledger](#appendix-c-exact-50-commit-ledger)
@@ -1252,7 +1253,7 @@ pre-rewrite material. Preserve the explicit completeness limits in Appendix A.
 
 ## 15. Typed Finish continuation
 
-This is the latest implementation checkpoint, superseding the earlier snapshot's
+This historical Finish implementation checkpoint superseded its entry snapshot's
 next-step and source-hash statements without discarding their evidence. Entry
 revalidation matched all seven Rust hashes in Appendix D, the sixteen-path owned
 scope and empty owned index. HEAD and recorded origin/main remain unchanged.
@@ -1327,6 +1328,99 @@ admitted old/new overlap, continuation/State retirement and full HP-1–3/V1–V
 remain open. DL-200 SPEC §27.5's delivered-only shorthand is historical relative
 to the explicit unread Finish contract. Coordinator reconciliation remains open;
 its root queue and plan were not modified.
+
+## 16. Signed ACK/Finish and typed Get continuation
+
+This is the latest executable checkpoint. Sections 0–15 and Appendices A–D retain
+their dated entry/historical evidence; this section and the latest live-plan TODO
+govern current source identities and continuation.
+
+### 16.1 User-authorized signed commit
+
+The exact sixteen-path Through-ACK/Finish checkpoint was revalidated and signed
+as `e434b0fc76889a5681f6aa24311e670e3e1f5d79`,
+`feat(jobs): expose typed finite output acknowledgment`, at
+**2026-11-30 11:21:05 +08:00**. Exact parent:
+`9db1145abcce328c48c7ade1f1046509d3d39a13`; tree:
+`3b71160ab75c4305d2f16e95491377682b960308`.
+
+Configured SSH signing succeeded. The configured allowed-signers file was absent,
+so verification used a temporary file containing the existing configured signing
+public key and principal; Git configuration was unchanged. Signature, exact parent,
+exact tree and exact sixteen-path set were verified before atomic main publication.
+Only those real index entries were advanced; unrelated staging stayed opaque.
+The original fifty-commit ledger remains unchanged; this is its next signed
+continuation, not a rewritten historical entry.
+
+### 16.2 Implemented native Get boundary
+
+- Public FiniteJobGet/JobRuntime::get_finite share finite status rendering, original
+  node/root settlement waits and bounded optional Process tails with JobsTool.
+  Agent/Turn routing stays at the wire edge, retaining the original captured host.
+- Exact jobs_get Read authority, original generation/host/scope/execution owner and
+  both cancellation sources are retained across waits and projection. Regrant and
+  A→B→A cannot revive an old observation. Cancelling Get does not cancel the Job.
+- Metadata does not require jobs_read or producer payload authority; closing
+  inspection remains available. An admitted Control consumer can compose Get.
+- Optional tails retain original jobs_read before waiting. Default denial stays
+  metadata plus tail=denied; explicit unauthorized tails refuse. Tails neither
+  certify a delivered prefix nor acknowledge any bytes.
+- Final combined status/tail Actor authority follows payload callbacks; subsequent
+  exact binding/scope checks are callback-free. Custom gates must support the
+  conjunction for tails; metadata-only reads retain ordinary Read gating. The
+  default tail can fall back to metadata if conjunction is unsupported.
+- Producer proof stays preflight. No broad atomic producer-authority or delivery
+  fence is claimed. Original journal uncertainty, same-node waits, profile limits,
+  provenance, tail markers and complete-result budgets remain.
+- The admitted native Finish consumer now waits through typed Get with tail=0,
+  proves zero delivery credit, and retains original journaled reconciliation after
+  independent Get or ACK denial. Signed ACK/Finish manager semantics are unchanged.
+
+### 16.3 Executed qualification and exact scope
+
+**20 distinct focused tests passed:** seven new status lifetime/Get cases, three
+preserved payload-lifetime cases, seven existing wait/tail/catalog/journal/Control
+regressions, and three public native read/ACK/Finish consumers. The custom-gate case
+was rerun after adding metadata/default-tail/explicit-tail compatibility coverage.
+Strict adapter Clippy and default/minimal CLI checks passed on Rust/Cargo 1.95.0.
+Minimal CLI retains only configured_agent_options/local_provider_account warnings.
+
+The first test launch omitted the fixture-required AW_BASH; rerunning with its
+existing installed path passed. The first budget fixture used a ceiling below the
+original 512-byte minimum; it now uses long original provenance and valid 512/4096
+ceilings. Review also caught and closed the cross-callback Actor Envelope gap
+before qualification. Production limits and original authority were not relaxed.
+
+Prior aw-tools Clippy, minimal aw-tools, kernel alloc and dependency cuts 94/249/1
+are retained evidence, not rerun here. Manifests/lock/toolchain, manager and typed
+ACK/read production source match signed HEAD. Pinned 1.98.1 and broader platform/
+workspace/performance gates remain unqualified.
+
+Current HEAD remains e434b0f on main, **25 ahead / 0 behind** recorded origin/main
+`f33c8c29219836ad76092e8ccc7b71d10bfed8f7`. The new uncommitted scope is
+**13 paths: six Rust plus seven docs; twelve tracked modifications and one new
+Rust file; owned index empty**. The latest TODO lists all paths, six source hashes,
+commands and six terminal, fully consumed/ACKed durable jobs. No fetch, push,
+second commit, tag, deployment, history rewrite, new branch or worktree occurred.
+Reserved UX/staging, unrelated work and the frozen physical Sandbox remain opaque.
+
+### 16.4 Next boundary
+
+Revalidate the latest TODO's exact thirteen-path scope and source hashes. Typed
+Get is the current qualified uncommitted slice. Preserve signed Through-ACK and
+Finish, original reconciliation, fixed Hooks first, exact unchanged dependencies,
+original CAS/replay/current authority and prompt self-MCP busy refusal.
+
+Choose the next concrete original-owner operation or actual native host consumer
+from the foundation queue. Typed Cancel needs a separate audit of original replay,
+target resolution, runner cancellation and factual unknown outcomes; no Cancel
+extraction or generic invocation is implemented by this checkpoint.
+
+Generic invocation, Hook/Context execution ports, callback expiry, root causal
+limits, broader Route/Strategy/State, independent auxiliary selection, admitted
+old/new overlap, continuation/State retirement and full HP-1–3/V1–V7 remain open.
+Commit only on a current user request, with configured signing and exact owned
+scope. This continuation record is not a new commit or push authorization.
 
 ## Appendix A. Historical reading map
 

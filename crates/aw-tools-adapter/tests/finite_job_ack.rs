@@ -3,6 +3,7 @@ use aw_tools::filesystem::job_manager::{OutputPosition, OutputStream};
 use aw_tools_adapter::{
     configure_with_runtime,
     finite_job_ack::{FiniteJobAckThrough, FiniteJobFinish},
+    finite_job_get::FiniteJobGet,
     finite_job_read::{FiniteJobRead, JobReadEncoding},
     job_runtime::JobRuntime,
     LocalToolOptions, ToolMode,
@@ -519,15 +520,31 @@ impl Tool for NativeFinish {
             let host = self.runtime.host_for(&ctx)?;
             let (id, coordinate) = host.resolve_job_ref(reference)?;
             assert_eq!(coordinate, Some(1));
-            // Observe only terminal metadata; never read or credit payload bytes.
-            let mut changes = host.manager().subscribe_changes(&id).unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while !host.manager().get(&id).unwrap().is_known_terminal() {
-                    changes.changed().await.unwrap();
-                }
-            })
-            .await
-            .expect("native result must settle");
+            // Public metadata observation retains independent jobs_get authority.
+            let status = self
+                .runtime
+                .get_finite(
+                    &ctx,
+                    FiniteJobGet {
+                        wait_ms: 2_000,
+                        tail: Some(0),
+                        ..FiniteJobGet::new(reference)
+                    },
+                )
+                .await;
+            if ordinal == 1 {
+                assert!(matches!(&status, Err(Error::Denied(_))));
+            }
+            let status = status?;
+            status.validate_with_limit(512)?;
+            assert!(!status.is_error);
+            assert!(
+                status.content.contains("settled rev="),
+                "{}",
+                status.content
+            );
+            assert!(status.content.contains("provenance="));
+            assert!(!status.content.contains("secret"));
             let owner = host.manager().job_output_owner(&id).unwrap();
             let before = host
                 .manager()
@@ -541,9 +558,10 @@ impl Tool for NativeFinish {
                 .unwrap();
             assert!(writer_finished);
             assert!(summary.retained_bytes > 0);
+            assert_eq!(summary.delivered_high_water, 0);
 
-            if ordinal == 1 {
-                // This fresh invocation has jobs_ack but still no jobs_read.
+            if ordinal == 2 {
+                // This fresh invocation has jobs_get/jobs_ack but still no jobs_read.
                 assert!(matches!(
                     self.runtime
                         .read_finite(&ctx, FiniteJobRead::new(reference))
@@ -695,14 +713,51 @@ async fn admitted_native_finish_releases_unread_output_with_independent_control_
     assert!(!agent.needs_reconciliation());
 
     agent
-        .permit_registered_host_tool(actor, "jobs_ack")
+        .revoke_registered_source_tool(&actor, "jobs_get", &ToolSource::trusted_host())
         .unwrap();
+    provider.enqueue([Reply::Finish, Reply::Done]);
+    let get_refused = agent
+        .prompt(
+            "wrapper grant cannot replace metadata authority",
+            pending::<()>(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 2);
+    assert_eq!(get_refused.outcome, Outcome::Failed);
+    let record = last_native_record(&journal, "finish_payload");
+    assert_eq!(record.status, ToolStatus::Interrupted);
+    assert!(record.output.is_none());
+    assert_eq!(
+        host.manager()
+            .output_owner_state(&id, 1, OutputStream::Result, owner)
+            .unwrap(),
+        unchanged
+    );
+    assert!(agent.needs_reconciliation());
+    let inspected_get = "Inspected original Job owner: revoked Get left unread output retained";
+    agent
+        .acknowledge_reconciliation(inspected_get)
+        .await
+        .unwrap();
+    assert_eq!(
+        journal.acknowledgements.lock().unwrap().as_slice(),
+        [inspected, inspected_get]
+    );
+    assert!(!agent.needs_reconciliation());
+
+    for name in ["jobs_get", "jobs_ack"] {
+        agent
+            .permit_registered_host_tool(actor.clone(), name)
+            .unwrap();
+    }
     provider.enqueue([Reply::Finish, Reply::Done]);
     let finished = agent
         .prompt("finish unread result", pending::<()>(), |_| Ok(()))
         .await
         .unwrap();
-    assert_eq!(entered.load(Ordering::SeqCst), 2);
+    assert_eq!(entered.load(Ordering::SeqCst), 3);
     assert_eq!(finished.outcome, Outcome::Completed);
     assert!(
         !last_native_record(&journal, "finish_payload")

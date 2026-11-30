@@ -6,7 +6,41 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
 
-## Current typed Finish implementation checkpoint — 2026-11-30
+## Current signed ACK/Finish and typed Get checkpoint — 2026-11-30
+
+The user-authorized sixteen-path checkpoint is signed as
+`e434b0fc76889a5681f6aa24311e670e3e1f5d79`
+(`feat(jobs): expose typed finite output acknowledgment`), exact parent
+`9db1145abcce328c48c7ade1f1046509d3d39a13`. Signature verification used the
+existing configured key/principal through a temporary allowed-signers file because
+the configured verification file was missing; signing/configuration were preserved.
+
+The new **typed finite Get slice is qualified and uncommitted**. Its public borrowed
+request shares original finite status/tail projection with the wire adapter,
+retaining exact jobs_get authority, namespace/owner and both cancellation sources
+across waits. Metadata remains independent of payload authority; optional tails
+retain original jobs_read and final combined Actor authority, with no delivery
+credit or ACK. Metadata-only custom read gates remain supported. Producer proof
+remains preflight. Actual admitted native Finish now composes typed Get.
+
+**20 focused tests**, strict adapter Clippy and default/minimal CLI checks passed.
+AW_BASH setup and an invalid below-minimum budget fixture were corrected; a reviewed
+cross-callback Actor gap was closed before final qualification. Unchanged aw-tools,
+kernel alloc and dependency checks remain retained evidence. Rust/Cargo 1.95.0;
+pinned 1.98.1 remains unqualified.
+
+Main is **25 ahead / 0 behind** recorded origin/main f33c8c2. Current scope is
+**13 paths: six Rust + seven docs; twelve tracked modifications, one new file,
+empty owned index**. All six owned durable jobs are terminal, fully read and ACKed.
+No push/fetch or second commit; unrelated/UX work and staging stayed opaque.
+
+Use [comprehensive §16](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#16-signed-ackfinish-and-typed-get-continuation)
+and the latest [live-plan TODO](../plans/live-programmable-harness-2026-11-28/TODO.md)
+for exact hashes, commands, paths and remaining gates. Revalidate this slice before
+selecting another concrete original-owner operation; typed Cancel still needs its
+own replay/cancellation/outcome audit. Broader HP-1–3/V1–V7 remain open.
+
+## Prior typed Finish implementation checkpoint — 2026-11-30
 
 Typed Through-ACK and Finish are validated and uncommitted. The current
 [comprehensive continuation §15](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#15-typed-finish-continuation)
