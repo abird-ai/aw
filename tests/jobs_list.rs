@@ -1,14 +1,14 @@
-//! Admitted native List over the original Store's mixed Agent/finite exposure.
+//! Admitted native Jobs over the original Store's mixed Agent/finite exposure.
 #![cfg(feature = "durable")]
 
-use aw::agent_jobs;
+use aw::{actor_owner::Service, agent_jobs};
 use aw_agent_core::*;
 use aw_store::{SessionBinding, SessionStore};
-use aw_store_api::SessionBackend as _;
+use aw_store_api::{AgentBindingInfo, SessionBackend as _};
 use aw_tools::filesystem::job_manager::OutputStream;
 use aw_tools_adapter::{
-    configure_with_runtime, job_runtime::JobRuntime, jobs_list::JobsList, LocalToolOptions,
-    ToolMode,
+    configure_with_runtime, finite_job_subscribe::FiniteJobSubscribe, job_host::JobHost,
+    job_runtime::JobRuntime, jobs_list::JobsList, LocalToolOptions, ToolMode,
 };
 use serde_json::{json, Value};
 use std::{
@@ -16,12 +16,34 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 struct Temp(PathBuf);
+impl Temp {
+    fn payload() -> Self {
+        let root = Self(std::env::temp_dir().join(format!(
+            "aw-native-jobs-list-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("payload.txt"), "private payload").unwrap();
+        root
+    }
+    fn binding(&self) -> SessionBinding {
+        SessionBinding {
+            working_directory: self.0.clone(),
+            tool_root: self.0.clone(),
+            system_prompt: "system".into(),
+            profile_hint: "fixture".into(),
+            model_hint: "model".into(),
+            destination_fingerprint: "0".repeat(64),
+        }
+    }
+}
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -30,7 +52,34 @@ impl Drop for Temp {
 
 struct Script {
     step: AtomicUsize,
-    finite: Arc<Mutex<Option<String>>>,
+    constructors: Vec<(&'static str, Value)>,
+    finite: Mutex<Vec<String>>,
+    next_call: Mutex<Option<(&'static str, Value)>>,
+}
+impl Script {
+    fn new(constructors: usize, second_read: &'static str) -> Arc<Self> {
+        let graph = json!({"background":true,"ops":[
+            ["read",{"path":"payload.txt","numbered":false}],
+            ["read",{"path":second_read,"numbered":false}]
+        ]});
+        Self::with_calls(vec![("batch", graph); constructors])
+    }
+    fn with_calls(constructors: Vec<(&'static str, Value)>) -> Arc<Self> {
+        Arc::new(Self {
+            step: AtomicUsize::new(0),
+            constructors,
+            finite: Mutex::default(),
+            next_call: Mutex::default(),
+        })
+    }
+    fn then(&self, name: &'static str, arguments: Value) {
+        assert!(self
+            .next_call
+            .lock()
+            .unwrap()
+            .replace((name, arguments))
+            .is_none());
+    }
 }
 impl Provider for Script {
     fn supports_tools(&self) -> bool {
@@ -53,39 +102,37 @@ impl Provider for Script {
     ) -> ModelFuture<'a> {
         Box::pin(async move {
             let step = self.step.fetch_add(1, Ordering::SeqCst);
-            let (name, arguments) = match step {
-                0 => (
-                    "batch",
-                    json!({"background":true,"ops":[["read",{"path":"payload.txt","numbered":false}]]}),
-                ),
-                2 => ("native_jobs_list", json!({})),
-                1 | 3 => {
-                    if step == 1 {
-                        let receipt = messages
-                            .iter()
-                            .rev()
-                            .find(|message| message.role == Role::Tool)
-                            .unwrap();
-                        assert!(receipt.content.contains("no-rerun"), "{}", receipt.content);
-                        *self.finite.lock().unwrap() = Some(
-                            receipt
-                                .content
-                                .split_whitespace()
-                                .next()
-                                .unwrap()
-                                .to_owned(),
-                        );
-                    }
-                    sink("done")?;
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            ..Default::default()
-                        },
+            if (1..=self.constructors.len()).contains(&step) {
+                let receipt = messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::Tool)
+                    .unwrap();
+                assert!(receipt.content.contains("no-rerun"), "{}", receipt.content);
+                self.finite.lock().unwrap().push(
+                    receipt
+                        .content
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+            // One model round per constructor fixes the publication order.
+            let call = self
+                .constructors
+                .get(step)
+                .cloned()
+                .or_else(|| self.next_call.lock().unwrap().take());
+            let Some((name, arguments)) = call else {
+                sink("done")?;
+                return Ok(ModelReply {
+                    meta: CompletionMeta {
+                        finish_reason: "stop".into(),
                         ..Default::default()
-                    });
-                }
-                _ => panic!("unexpected provider step"),
+                    },
+                    ..Default::default()
+                });
             };
             Ok(ModelReply {
                 meta: CompletionMeta {
@@ -103,9 +150,51 @@ impl Provider for Script {
     }
 }
 
+fn one(cursor: Option<&str>) -> JobsList<'_> {
+    JobsList {
+        cursor,
+        limit: Some(1),
+    }
+}
+
+async fn settled(host: &JobHost, finite: &str) -> Result<String> {
+    let (id, node) = host.resolve_job_ref(finite)?;
+    assert_eq!(node, None);
+    let mut changes = host.manager().subscribe_changes(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !host.manager().get(&id).unwrap().is_known_terminal() {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("original finite read must settle");
+    Ok(id)
+}
+
+fn assert_no_output_credit(host: &JobHost, id: &str) {
+    for node in 1..=host.manager().get(id).unwrap().total {
+        assert_stream_untouched(host, id, node, OutputStream::Result);
+    }
+}
+
+fn assert_stream_untouched(host: &JobHost, id: &str, node: usize, stream: OutputStream) {
+    let owner = host.manager().job_output_owner(id).unwrap();
+    let untouched = host
+        .manager()
+        .output_owner_state(id, node, stream, owner)
+        .unwrap();
+    assert_eq!(untouched.through, 0);
+    assert!(!untouched.acknowledged && !untouched.released);
+    let (summary, _) = host.manager().output_summary(id, node, stream).unwrap();
+    assert!(summary.retained_bytes > 0);
+    assert_eq!(summary.delivered_high_water, 0);
+}
+
 struct NativeList {
     runtime: Arc<JobRuntime>,
-    expected: Arc<Mutex<Vec<String>>>,
+    router: Arc<agent_jobs::Router>,
+    slot: Arc<aw_tools_adapter::agent_jobs::AgentJobRouterSlot>,
+    expected: Arc<OnceLock<(u64, [String; 5])>>,
     started: Arc<Mutex<Vec<String>>>,
     entered: Arc<AtomicUsize>,
 }
@@ -134,23 +223,17 @@ impl Tool for NativeList {
             assert!(self.started.lock().unwrap().contains(&ctx.call_id));
             assert_eq!(ctx.effect, ToolEffect::Read);
             assert_eq!(ctx.result_budget_bytes, 1024);
-            let expected = self.expected.lock().unwrap().clone();
-            assert_eq!(expected.len(), 3);
+            let (constructor_id, expected) = self.expected.get().unwrap();
+            let [idle, newer, older, child, running] = expected;
             assert_eq!(
                 ctx.execution_owner.as_ref().unwrap().canonical_ref(),
-                expected[2]
+                running.as_str()
             );
             let host = self.runtime.host_for(&ctx)?;
-            let (id, node) = host.resolve_job_ref(&expected[1])?;
-            assert_eq!(node, None);
-            let mut changes = host.manager().subscribe_changes(&id).unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !host.manager().get(&id).unwrap().is_known_terminal() {
-                    changes.changed().await.unwrap();
-                }
-            })
-            .await
-            .expect("original finite read must settle");
+            let mut jobs = Vec::new();
+            for finite in [newer, older] {
+                jobs.push(settled(&host, finite).await?);
+            }
 
             let mut foreign = ctx.clone();
             foreign
@@ -160,32 +243,30 @@ impl Tool for NativeList {
                 .branch_id
                 .push_str("-foreign");
             assert!(matches!(
-                self.runtime
-                    .list_jobs(
-                        &foreign,
-                        JobsList {
-                            cursor: None,
-                            limit: Some(1)
-                        }
-                    )
-                    .await,
+                self.runtime.list_jobs(&foreign, one(None)).await,
                 Err(Error::Denied(_))
             ));
             let mut cancelled = ctx.clone();
             cancelled.cancellation = CancellationToken::new();
             cancelled.cancellation.cancel();
             assert!(matches!(
-                self.runtime
-                    .list_jobs(
-                        &cancelled,
-                        JobsList {
-                            cursor: None,
-                            limit: Some(1)
-                        }
-                    )
-                    .await,
+                self.runtime.list_jobs(&cancelled, one(None)).await,
                 Err(Error::Cancelled)
             ));
+
+            let mut causal = ctx.clone();
+            causal.execution_scope = Some(ExecutionOwnershipScope::from_trusted_host(
+                running.as_str(),
+                cancelled.cancellation.clone(),
+            )?);
+            for stopped in [&cancelled, &causal] {
+                assert!(matches!(
+                    self.runtime
+                        .list_agent_children(stopped, ".", one(None))
+                        .await,
+                    Err(Error::Cancelled)
+                ));
+            }
 
             let mut cursor = None::<String>;
             let mut observed = Vec::new();
@@ -195,16 +276,7 @@ impl Tool for NativeList {
                     observed.len() < expected.len(),
                     "mixed cursor must progress"
                 );
-                let page = self
-                    .runtime
-                    .list_jobs(
-                        &ctx,
-                        JobsList {
-                            cursor: cursor.as_deref(),
-                            limit: Some(1),
-                        },
-                    )
-                    .await?;
+                let page = self.runtime.list_jobs(&ctx, one(cursor.as_deref())).await?;
                 page.validate_with_limit(1024)?;
                 assert!(!page.is_error && !page.truncated);
                 assert!(!page.content.contains("private payload"));
@@ -226,82 +298,306 @@ impl Tool for NativeList {
                 }
             };
             assert_eq!(
-                observed, expected,
+                observed,
+                expected[..],
                 "Store owns one interleaved exposure order"
             );
             assert!(rows[0].contains("agent idle"), "{}", rows[0]);
-            assert!(rows[1].contains("provenance="), "{}", rows[1]);
-            assert!(rows[2].contains("agent running"), "{}", rows[2]);
-            let owner = host.manager().job_output_owner(&id).unwrap();
-            let untouched = host
-                .manager()
-                .output_owner_state(&id, 1, OutputStream::Result, owner)
-                .unwrap();
-            assert_eq!(untouched.through, 0);
-            assert!(!untouched.acknowledged && !untouched.released);
-            let (summary, _) = host
-                .manager()
-                .output_summary(&id, 1, OutputStream::Result)
-                .unwrap();
-            assert!(summary.retained_bytes > 0);
-            assert_eq!(summary.delivered_high_water, 0);
+            for row in &rows[1..=2] {
+                assert!(row.contains("provenance="), "{row}");
+            }
+            assert!(rows[4].contains("agent running"), "{}", rows[4]);
+            let root_cursor = cursor.as_deref().unwrap();
+            let turn_children = |anchor: &str, cursor: Option<&str>| {
+                self.runtime.list_turn_children(&ctx, anchor, one(cursor))
+            };
+            let constructor = format!("t:{constructor_id}");
+            let turn_page = turn_children(&constructor, None)?;
+            turn_page.validate_with_limit(1024)?;
+            assert!(!turn_page.is_error && !turn_page.truncated);
+            let (row, turn_cursor) = turn_page.content.split_once("\nmore cursor=").unwrap();
+            assert_eq!(row, rows[1]); // newest Job, no payload or unrelated root
+            assert_eq!(
+                turn_children(&format!("t:{}", ctx.turn_id), None)?,
+                ToolOutput::text("")
+            );
+            for denied in [
+                format!("{idle}/{constructor}"),
+                format!("t:{}", ctx.turn_id + 1),
+            ] {
+                assert!(
+                    matches!(turn_children(&denied, None), Err(Error::Denied(_))),
+                    "{denied}"
+                );
+            }
+            let first = self.runtime.list_finite_children(&ctx, older, one(None))?;
+            let (row, graph_cursor) = first.content.split_once("\nmore cursor=").unwrap();
+            assert!(row.starts_with(&format!("{older}/n:1 read settled")));
+            assert!(!row.contains("private payload"));
+            for wrong in [root_cursor, graph_cursor] {
+                assert!(turn_children(&constructor, Some(wrong)).is_err());
+            }
+            let turn_resume = one(Some(turn_cursor));
+            assert!(self.runtime.list_jobs(&ctx, turn_resume).await.is_err());
+            assert!(self
+                .runtime
+                .list_finite_children(&ctx, older, turn_resume)
+                .is_err());
+            let agent_children = async |anchor: &str, cursor: Option<&str>| {
+                let page = self
+                    .runtime
+                    .list_agent_children(&ctx, anchor, one(cursor))
+                    .await?;
+                page.validate_with_limit(1024)?;
+                assert!(!page.is_error && !page.truncated);
+                assert!(!page.content.contains("private payload"));
+                Ok(page)
+            };
+            let agent_page = agent_children(".", None).await?;
+            let (row, agent_cursor) = agent_page.content.split_once("\nmore cursor=").unwrap();
+            assert_eq!(row, rows[1]);
+            let older_page = agent_children(running, Some(agent_cursor)).await?;
+            let (row, next) = older_page.content.split_once("\nmore cursor=").unwrap();
+            assert_eq!(row, rows[2]);
+            // Only the delegated Agent remains; lifecycle metadata, not a Turn/queue receipt.
+            let last_child = agent_children(".", Some(next)).await?;
+            assert!(
+                last_child
+                    .content
+                    .strip_prefix(&format!("{child} agent open rev="))
+                    .is_some_and(|rev| rev.parse::<std::num::NonZeroU64>().is_ok()),
+                "{}",
+                last_child.content
+            );
+            for cursor in [None, Some(agent_cursor)] {
+                assert!(matches!(
+                    agent_children(idle, cursor).await,
+                    Err(Error::Denied(_))
+                ));
+            }
+            for wrong in [root_cursor, turn_cursor, graph_cursor] {
+                assert!(agent_children(".", Some(wrong)).await.is_err());
+            }
+            assert!(turn_children(&constructor, Some(agent_cursor)).is_err());
+            assert!(self
+                .runtime
+                .list_jobs(&ctx, one(Some(agent_cursor)))
+                .await
+                .is_err());
+
+            // Same Graph and first Node, but children and tree are distinct traversals.
+            let tree = |cursor| self.runtime.list_finite_tree(&ctx, older, one(cursor));
+            let tree_first = tree(None).await?;
+            let (tree_row, tree_cursor) = continued(&tree_first);
+            assert_eq!(tree_row, continued(&first).0);
+            let tree_last = tree(Some(tree_cursor)).await?;
+            for wrong in [root_cursor, turn_cursor, agent_cursor, graph_cursor] {
+                assert!(tree(Some(wrong)).await.is_err());
+            }
+            let tree_resume = one(Some(tree_cursor));
+            assert!(self.runtime.list_jobs(&ctx, tree_resume).await.is_err());
+            assert!(turn_children(&constructor, Some(tree_cursor)).is_err());
+            assert!(agent_children(".", Some(tree_cursor)).await.is_err());
+            assert!(self
+                .runtime
+                .list_finite_children(&ctx, older, tree_resume)
+                .is_err());
+
+            self.slot.clear()?;
+            for cursor in [None, Some(agent_cursor)] {
+                assert!(matches!(
+                    agent_children(".", cursor).await,
+                    Err(Error::Denied(_))
+                ));
+            }
+            for cursor in [None, Some(turn_cursor)] {
+                assert!(
+                    turn_children(&constructor, cursor).is_err(),
+                    "Turn page without Store router"
+                );
+            }
+            // Detaching the durable authority cannot turn this into a local-only anchor.
+            assert!(self
+                .runtime
+                .list_finite_children(&ctx, older, JobsList::default())
+                .is_err());
+            self.slot.replace(self.router.clone())?;
+            // Reinstalling the same router cannot adopt the original tree publication.
+            for cursor in [None, Some(tree_cursor)] {
+                assert!(tree(cursor).await.is_err());
+            }
+            // Same Store cursor and Turn, now spelled canonically. No further page.
+            assert_eq!(
+                turn_children(&format!("{running}/{constructor}"), Some(turn_cursor))?,
+                ToolOutput::text(&rows[2])
+            );
+            let last_child =
+                self.runtime
+                    .list_finite_children(&ctx, older, one(Some(graph_cursor)))?;
+            assert!(last_child
+                .content
+                .starts_with(&format!("{older}/n:2 read settled")));
+            assert_eq!(tree_last, last_child);
+            assert_eq!(last_child.content.lines().count(), 1);
+            assert!(!last_child.content.contains("private payload"));
+            for id in jobs {
+                assert_no_output_credit(&host, &id);
+            }
             Ok(last)
         })
     }
 }
 
+struct Subscribe(Arc<JobRuntime>);
+impl Tool for Subscribe {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "native_subscribe".into(),
+            description: "Subscribe to the listed finite Job".into(),
+            parameters: json!({"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"],"additionalProperties":false}),
+            effect: ToolEffect::Control,
+        }
+    }
+    fn validate(&self, args: &Value) -> Result<()> {
+        args["ref"]
+            .as_str()
+            .map(|_| ())
+            .ok_or(Error::Denied("expected a Job ref"))
+    }
+    fn execute<'a>(&'a self, ctx: ToolContext, args: &'a Value) -> ToolFuture<'a> {
+        use aw_tools::job_event::{EventRule, JobEventKind, JobWakeMode};
+        Box::pin(async move {
+            self.0
+                .subscribe_finite(
+                    &ctx,
+                    FiniteJobSubscribe {
+                        reference: args["ref"].as_str().unwrap(),
+                        revision: None,
+                        rules: &[EventRule::new(JobEventKind::Result, JobWakeMode::Auto)],
+                    },
+                )
+                .await
+        })
+    }
+}
+struct FixtureWake;
+impl agent_jobs::LiveAgentWake for FixtureWake {
+    fn wake(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn agent_ref(binding: &AgentBindingInfo) -> String {
+    format!(
+        "/d:{}/i:{}/p:{}/a:{}",
+        binding.domain_handle,
+        binding.identity_handle,
+        binding.project_handle,
+        binding.agent_handle
+    )
+}
+
+fn delegate(
+    store: &SessionStore,
+    parent: &AgentBindingInfo,
+    turn: u64,
+    identity: &InvocationIdentity,
+    worktrees: Option<(&Temp, &Temp)>,
+) -> Result<AgentBindingInfo> {
+    let actor = &identity.actor;
+    let (root, allocation) = store.reserve_delegation_child(
+        actor,
+        &parent.session_id,
+        &parent.branch_id,
+        turn,
+        aw_store::DelegationLimits {
+            max_children_created: 1,
+            max_active_children: 1,
+            max_model_attempts: 8,
+            max_depth: 1,
+            deadline_seconds: 60,
+        },
+        None,
+        1,
+    )?;
+    let execution = if let Some((parent_root, child_root)) = worktrees {
+        let id = aw_store::new_subagent_execution_binding_id()?;
+        store.plan_subagent_execution_binding(
+            actor,
+            &id,
+            &parent.session_id,
+            &parent.branch_id,
+            turn,
+            &root.id,
+            &allocation.id,
+            "read-only",
+            &parent_root.0,
+            &child_root.0,
+            &"a".repeat(40),
+        )?;
+        Some(store.mark_subagent_execution_ready(actor, &id)?.id)
+    } else {
+        None
+    };
+    let (relation, child, branch) = store.create_subagent_session(
+        actor,
+        &parent.session_id,
+        &parent.branch_id,
+        turn,
+        "delegated child",
+        &"0".repeat(64),
+        identity,
+        &root.id,
+        &allocation.id,
+        1,
+        if execution.is_some() {
+            "read-only"
+        } else {
+            "off"
+        },
+        execution.as_deref(),
+        aw_store::SubagentMode::Background,
+    )?;
+    if execution.is_some() {
+        store.mark_subagent_running(actor, &relation.id)?;
+    }
+    store.agent_binding(actor, &child.id, &branch.id)
+}
+
 #[tokio::test]
 async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_status() {
-    let root = Temp(std::env::temp_dir().join(format!(
-        "aw-native-jobs-list-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-    )));
-    std::fs::create_dir(&root.0).unwrap();
-    std::fs::write(root.0.join("payload.txt"), "private payload").unwrap();
+    let root = Temp::payload();
     let actor = PrincipalId::new("local").unwrap();
     let store = SessionStore::in_memory().unwrap();
-    let binding = SessionBinding {
-        working_directory: root.0.clone(),
-        tool_root: root.0.clone(),
-        system_prompt: "system".into(),
-        profile_hint: "fixture".into(),
-        model_hint: "model".into(),
-        destination_fingerprint: "0".repeat(64),
-    };
+    let binding = root.binding();
     let (session, branch) = store
         .create(&actor, "first Agent", binding.clone())
         .unwrap();
     let first = store
         .agent_binding(&actor, &session.id, &branch.id)
         .unwrap();
-    let first_ref = format!(
-        "/d:{}/i:{}/p:{}/a:{}",
-        first.domain_handle, first.identity_handle, first.project_handle, first.agent_handle
-    );
+    let first_ref = agent_ref(&first);
     let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
     let options = LocalToolOptions::new(&root.0, ToolMode::ReadOnly);
-    options.agent_jobs.replace(router).unwrap();
-    let finite = Arc::new(Mutex::new(None));
-    let expected = Arc::new(Mutex::new(Vec::new()));
+    options.agent_jobs.replace(router.clone()).unwrap();
+    let script = Script::new(2, "payload.txt");
+    let expected = Arc::new(OnceLock::new());
     let started = Arc::new(Mutex::new(Vec::new()));
     let entered = Arc::new(AtomicUsize::new(0));
     let configured = configure_with_runtime(
-        Agent::builder(
-            Arc::new(Script {
-                step: AtomicUsize::new(0),
-                finite: finite.clone(),
-            }),
-            AgentOptions::new("fixture", "model"),
-        ),
+        Agent::builder(script.clone(), AgentOptions::new("fixture", "model")),
         actor.clone(),
         &options,
     )
     .unwrap();
+    let runtime = configured.job_runtime.unwrap();
     let mut agent = configured
         .builder
+        .tool(Subscribe(runtime.clone()))
         .tool(NativeList {
-            runtime: configured.job_runtime.unwrap(),
+            runtime,
+            router: router.clone(),
+            slot: options.agent_jobs.clone(),
             expected: expected.clone(),
             started: started.clone(),
             entered: entered.clone(),
@@ -318,27 +614,58 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
     agent
         .bind_execution_owner(store.agent_execution_binding(&actor, &first_ref).unwrap())
         .unwrap();
+    let mut child = None;
+    let identity = agent.default_identity().unwrap();
     let admitted = agent
-        .prompt("expose one finite Job", pending::<()>(), |_| Ok(()))
+        .prompt("expose two finite Jobs", pending::<()>(), |event| {
+            if let AgentEvent::Started { turn_id, .. } = event {
+                child = Some(agent_ref(&delegate(
+                    &store, &first, *turn_id, &identity, None,
+                )?));
+            }
+            Ok(())
+        })
         .await
         .unwrap();
     assert_eq!(admitted.outcome, Outcome::Completed);
-    let finite_ref = finite.lock().unwrap().clone().unwrap();
+    let [older, newer]: [String; 2] = script.finite.lock().unwrap().clone().try_into().unwrap();
+    assert_ne!(
+        older, newer,
+        "separate constructors must expose distinct Jobs"
+    );
 
-    let (second_session, second_branch) = store.create(&actor, "second Agent", binding).unwrap();
+    // The same Turn id exists under the second Agent, so its canonical anchor is
+    // unavailable because of the Agent boundary, not because the Turn is missing.
+    let (second_session, second_branch) = store
+        .create_agent_from_history_ref(
+            &actor,
+            &first_ref,
+            "second Agent",
+            binding,
+            aw_store::AgentHistoryForkAccess::Private,
+        )
+        .unwrap();
     let second = store
         .agent_binding(&actor, &second_session.id, &second_branch.id)
         .unwrap();
-    let second_ref = format!(
-        "/d:{}/i:{}/p:{}/a:{}",
-        second.domain_handle, second.identity_handle, second.project_handle, second.agent_handle
-    );
-    *expected.lock().unwrap() = vec![second_ref, finite_ref, first_ref];
+    expected
+        .set((
+            admitted.id,
+            [
+                agent_ref(&second),
+                newer,
+                older,
+                child.unwrap(),
+                first_ref.clone(),
+            ],
+        ))
+        .unwrap();
     for name in ["jobs_get", "jobs_read", "jobs_ack", "jobs_cancel"] {
         agent
             .revoke_registered_source_tool(&actor, name, &ToolSource::trusted_host())
             .unwrap();
     }
+    script.then("native_jobs_list", json!({}));
     let completed = agent
         .prompt("list original mixed owners", pending::<()>(), |event| {
             if let AgentEvent::ToolStarted { record, .. } = event {
@@ -371,4 +698,1187 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
         .unwrap()
         .validate_with_limit(1024)
         .unwrap();
+    // Use the listed finite root in a separate journaled Control Turn.
+    let owner =
+        aw::actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
+            .unwrap();
+    router
+        .register_live_owner_with_wake(
+            &first_ref,
+            owner,
+            Some(Arc::new(FixtureWake)),
+            agent.tool_binding_authority(),
+        )
+        .unwrap();
+    agent
+        .permit_registered_host_tool(actor.clone(), "native_subscribe")
+        .unwrap();
+    script.then(
+        "native_subscribe",
+        json!({"ref":script.finite.lock().unwrap()[0]}),
+    );
+    let turn = agent
+        .prompt("subscribe to future results only", pending::<()>(), |_| {
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(turn.outcome, Outcome::Completed);
+    let restored = store
+        .read_branch_view(&actor, &session.id, &branch.id)
+        .unwrap();
+    let record = &restored.history.turns.last().unwrap().tool_records[0];
+    assert_eq!(record.call.name, "native_subscribe");
+    assert_eq!(record.effect, ToolEffect::Control);
+    assert_eq!(record.status, ToolStatus::Succeeded);
+    assert!(record
+        .output
+        .as_ref()
+        .unwrap()
+        .content
+        .ends_with(" subscription=active generation=1"));
+}
+
+struct ControlledCaller {
+    owner: Service,
+    list: aw_agent_core::tool::ToolBindingSnapshot,
+    fingerprint: OnceLock<[u8; 32]>,
+}
+
+/// Admit each observation in the caller's Turn. Capture only the caller's own host
+/// so the test can inspect original output counters without issuing a Read.
+struct NativeChildren {
+    runtime: Arc<JobRuntime>,
+    own_host: Arc<OnceLock<Arc<JobHost>>>,
+    controlled: Arc<OnceLock<ControlledCaller>>,
+}
+impl Tool for NativeChildren {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "native_children".into(),
+            description: "List one page of children or a work tree".into(),
+            parameters: json!({"type":"object","properties":{"ref":{"type":"string"},"scope":{"enum":["tree"]},"cursor":{"type":"string"}},"required":["ref"],"additionalProperties":false}),
+            effect: ToolEffect::Read,
+        }
+    }
+    fn validate(&self, args: &Value) -> Result<()> {
+        if args["ref"].is_string()
+            && args.get("cursor").is_none_or(Value::is_string)
+            && args.get("scope").is_none_or(|scope| scope == "tree")
+            && args.as_object().is_some_and(|o| {
+                o.keys()
+                    .all(|k| matches!(k.as_str(), "ref" | "cursor" | "scope"))
+            })
+        {
+            Ok(())
+        } else {
+            Err(Error::Denied("expected anchor and optional cursor"))
+        }
+    }
+    fn execute<'a>(&'a self, ctx: ToolContext, args: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let host = self.runtime.host_for(&ctx)?;
+            assert!(Arc::ptr_eq(
+                self.own_host.get_or_init(|| host.clone()),
+                &host
+            ));
+            if let Some(caller) = self.controlled.get() {
+                // Check the real Dispatching Input, Session/branch, Actor and execution site.
+                caller.owner.verify_model_observation(&ctx)?;
+                let proof = ctx
+                    .capture_peer_tool_observation(&caller.list)?
+                    .expect("controlled dispatch must carry original Actor evidence");
+                assert_eq!(
+                    proof.writer_epoch(),
+                    Some(caller.owner.bound_peer_scope().4)
+                );
+                let key = proof.fingerprint();
+                assert_eq!(*caller.fingerprint.get_or_init(|| key), key);
+            }
+            let anchor = args["ref"].as_str().unwrap();
+            let page = one(args["cursor"].as_str());
+            let finite = anchor.starts_with("j:") || anchor.contains("/j:");
+            let turn = anchor.starts_with("t:") || anchor.contains("/t:");
+            let result = if args["scope"] == "tree" {
+                if finite {
+                    self.runtime.list_finite_tree(&ctx, anchor, page).await
+                } else if turn {
+                    self.runtime.list_turn_tree(&ctx, anchor, page).await
+                } else {
+                    self.runtime.list_agent_tree(&ctx, anchor, page).await
+                }
+            } else if finite {
+                self.runtime
+                    .list_finite_children_routed(&ctx, anchor, page)
+                    .await
+            } else if turn {
+                self.runtime
+                    .list_turn_children_routed(&ctx, anchor, page)
+                    .await
+            } else {
+                self.runtime.list_agent_children(&ctx, anchor, page).await
+            };
+            match result {
+                Ok(output) => {
+                    assert!(!output.is_error);
+                    Ok(output)
+                }
+                Err(Error::Denied(reason)) => Ok(ToolOutput::error(reason)),
+                Err(other) => Err(other),
+            }
+        })
+    }
+}
+
+fn continued(page: &ToolOutput) -> (&str, &str) {
+    assert!(!page.is_error, "{}", page.content);
+    page.content
+        .split_once("\nmore cursor=")
+        .expect("page and continuation")
+}
+
+struct JournalAgent {
+    agent: Agent,
+    script: Arc<Script>,
+    binding: AgentBindingInfo,
+    runtime: Arc<JobRuntime>,
+    host: Arc<JobHost>,
+    slot: Arc<aw_tools_adapter::agent_jobs::AgentJobRouterSlot>,
+    jobs: Vec<String>, // original manager ids, in constructor order
+    controlled: Arc<OnceLock<ControlledCaller>>,
+}
+impl JournalAgent {
+    async fn start(
+        root: &Temp,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        router: Arc<agent_jobs::Router>,
+        script: Arc<Script>,
+    ) -> Self {
+        let mut options = LocalToolOptions::new(&root.0, ToolMode::ReadOnly);
+        options.selected_tools = vec!["read".into(), "batch".into()];
+        Self::start_with_options(root, store, actor, router, script, options).await
+    }
+
+    async fn start_with_options(
+        root: &Temp,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        router: Arc<agent_jobs::Router>,
+        script: Arc<Script>,
+        options: LocalToolOptions,
+    ) -> Self {
+        let (session, branch) = store.create(actor, "list fixture", root.binding()).unwrap();
+        let binding = store.agent_binding(actor, &session.id, &branch.id).unwrap();
+        Self::start_bound(store, actor, router, script, options, binding).await
+    }
+
+    async fn start_bound(
+        store: &SessionStore,
+        actor: &PrincipalId,
+        router: Arc<agent_jobs::Router>,
+        script: Arc<Script>,
+        options: LocalToolOptions,
+        binding: AgentBindingInfo,
+    ) -> Self {
+        options.agent_jobs.replace(router).unwrap();
+        let configured = configure_with_runtime(
+            Agent::builder(script.clone(), AgentOptions::new("fixture", "model")).account(
+                AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
+                actor.clone(),
+                "local",
+            ),
+            actor.clone(),
+            &options,
+        )
+        .unwrap();
+        let runtime = configured.job_runtime.unwrap();
+        let own_host = Arc::new(OnceLock::new());
+        let controlled = Arc::new(OnceLock::new());
+        let mut agent = configured
+            .builder
+            .tool(NativeChildren {
+                runtime: runtime.clone(),
+                own_host: own_host.clone(),
+                controlled: controlled.clone(),
+            })
+            .build()
+            .unwrap();
+        agent
+            .permit_registered_host_tool(actor.clone(), "native_children")
+            .unwrap();
+        let (view, journal) = store
+            .activate(actor, &binding.session_id, &binding.branch_id)
+            .unwrap();
+        agent
+            .load_history(view.history, Some(Arc::new(journal)))
+            .unwrap();
+        agent
+            .bind_execution_owner(
+                store
+                    .agent_execution_binding(actor, &agent_ref(&binding))
+                    .unwrap(),
+            )
+            .unwrap();
+
+        script.then("native_children", json!({"ref":"."}));
+        let turn = agent
+            .prompt("publish finite work", pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+        assert_eq!(turn.id, 1); // Same Turn id in both journals.
+        let host = own_host.get().unwrap().clone();
+        let mut jobs = Vec::new();
+        let refs = script.finite.lock().unwrap().clone();
+        assert_eq!(refs.len(), script.constructors.len());
+        for r in refs {
+            jobs.push(settled(&host, &r).await.unwrap());
+        }
+        // Listing must not rely on the Graph constructor, node or payload grants.
+        let revoke = agent
+            .registered_tool_names()
+            .into_iter()
+            .filter(|n| !matches!(n.as_str(), "native_children" | "jobs_list"));
+        agent
+            .revoke_registered_source_tools(actor, revoke, &ToolSource::trusted_host())
+            .unwrap();
+        Self {
+            agent,
+            script,
+            binding,
+            runtime,
+            host,
+            slot: options.agent_jobs,
+            jobs,
+            controlled,
+        }
+    }
+
+    async fn children(&mut self, anchor: &str, cursor: Option<&str>) -> ToolOutput {
+        let mut args = json!({"ref":anchor});
+        if let Some(c) = cursor {
+            args["cursor"] = json!(c);
+        }
+        self.observe("native_children", args).await
+    }
+
+    async fn tree(&mut self, anchor: &str, cursor: Option<&str>) -> ToolOutput {
+        let mut args = json!({"ref":anchor,"scope":"tree"});
+        if let Some(c) = cursor {
+            args["cursor"] = json!(c);
+        }
+        self.observe("native_children", args).await
+    }
+
+    async fn observe(&mut self, name: &'static str, args: Value) -> ToolOutput {
+        self.script.then(name, args);
+        let turn = self
+            .agent
+            .prompt("observe one page", pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+        Self::output(name, &turn)
+    }
+
+    fn attach_owner(&self, store: &SessionStore) -> Service {
+        Service::attach_for_agent(
+            store.clone(),
+            &self.binding.session_id,
+            &self.binding.branch_id,
+            &self.agent,
+        )
+        .unwrap()
+    }
+
+    async fn controlled_page(&mut self, name: &'static str, args: Value) -> ToolOutput {
+        let owner = &self.controlled.get().unwrap().owner;
+        self.script.then(name, args);
+        let accepted = owner
+            .submit_bound_text(&self.agent, "observe one controlled page")
+            .unwrap();
+        let turn = owner
+            .run_once(&mut self.agent, |_| Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.id, accepted.admission.turn_id);
+        assert_eq!(
+            owner.fact(&accepted.admission.request_id).unwrap().state,
+            aw_store::InputAdmissionState::Settled
+        );
+        Self::output(name, &turn)
+    }
+
+    fn output(name: &str, turn: &Turn) -> ToolOutput {
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+        let [record] = turn.tool_records.as_slice() else {
+            panic!("expected one observation")
+        };
+        assert_eq!(record.call.name, name);
+        assert_eq!(record.effect, ToolEffect::Read);
+        let output = record.output.clone().unwrap();
+        assert_eq!(
+            record.status,
+            if output.is_error {
+                ToolStatus::Failed
+            } else {
+                ToolStatus::Succeeded
+            }
+        );
+        assert!(!output.truncated && !output.content.contains("private payload"));
+        output
+    }
+
+    fn flat_job(&self, job: usize) -> String {
+        self.host
+            .job_ref(&self.jobs[job], None)
+            .unwrap()
+            .to_string()
+    }
+
+    fn listed_job(&self, row: &str, job: usize) -> String {
+        assert_eq!(row.lines().count(), 1, "{row}");
+        let (status, provenance) = row.split_once(" provenance=").expect("finite Job status");
+        let displayed = status.split_whitespace().next().unwrap();
+        assert_eq!(displayed, self.flat_job(job));
+        let provenance: Value = serde_json::from_str(provenance).unwrap();
+        let canonical = agent_ref(&self.binding);
+        assert_eq!(provenance["agent"], canonical);
+        assert_eq!(provenance["actor"], self.agent.actor().as_str());
+        assert_eq!(provenance["turn"], 1);
+        assert_eq!(
+            provenance["job"],
+            format!("{canonical}/t:1/j:{}", self.jobs[job])
+        );
+        provenance["job"].as_str().unwrap().to_owned()
+    }
+
+    fn assert_node(&self, row: &str, graph: &str, job: usize, n: usize) {
+        let id = &self.jobs[job];
+        let original = self.host.manager().exposed_node_status(id, n).unwrap();
+        let aw_tools::filesystem::job::NodeState::Terminal { status, .. } = original.state else {
+            panic!("original Node did not settle")
+        };
+        assert_eq!(
+            row,
+            format!(
+                "{graph}/n:{n} {} settled rev={} outcome={}",
+                original.tool.name(),
+                original.revision,
+                status.primary.as_str()
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn journaled_local_tree_pages_in_canonical_ref_order_across_native_and_wire() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let graph = json!({"background":true,"ops":vec![json!(["read",{"path":"payload.txt"}]);10]});
+    let script = Script::with_calls(vec![("batch", graph)]);
+    let mut local = JournalAgent::start(&root, &store, &actor, router, script).await;
+    let graph = local.flat_job(0);
+    let first = local.tree(&graph, None).await;
+    let (row, after_one) = continued(&first);
+    local.assert_node(row, &graph, 0, 1);
+    let middle = local
+        .observe(
+            "jobs_list",
+            json!({"ref":graph,"scope":"tree","limit":8,"cursor":after_one}),
+        )
+        .await;
+    let (rows, after_eight) = continued(&middle);
+    let mut rows = rows.lines();
+    for n in [10, 2, 3, 4, 5, 6, 7, 8] {
+        local.assert_node(rows.next().unwrap(), &graph, 0, n);
+    }
+    assert!(rows.next().is_none());
+    let last = local.tree(&graph, Some(after_eight)).await;
+    local.assert_node(&last.content, &graph, 0, 9);
+    let page = local.tree(".", None).await;
+    let (job, agent_cursor) = continued(&page);
+    local.listed_job(job, 0);
+    let nodes = local
+        .observe(
+            "jobs_list",
+            json!({"scope":"tree","limit":10,"cursor":agent_cursor}),
+        )
+        .await;
+    let mut rows = nodes.content.lines();
+    for n in [1, 10, 2, 3, 4, 5, 6, 7, 8, 9] {
+        local.assert_node(rows.next().unwrap(), &graph, 0, n);
+    }
+    assert!(rows.next().is_none());
+    assert!(local.tree(".", Some(after_one)).await.is_error);
+    assert!(local.tree(&graph, Some(agent_cursor)).await.is_error);
+    assert_no_output_credit(&local.host, &local.jobs[0]);
+}
+
+#[tokio::test]
+async fn journaled_agent_tree_descends_registered_child_then_returns_to_parent_graph() {
+    let parent_root = Temp::payload();
+    let child_root = Temp::payload();
+    std::fs::write(child_root.0.join("binary.dat"), [0xff]).unwrap();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut parent = JournalAgent::start(
+        &parent_root,
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(1, "payload.txt"),
+    )
+    .await;
+    let parent_ref = agent_ref(&parent.binding);
+    let parent_graph = parent.flat_job(0);
+    let identity = parent.agent.default_identity().unwrap();
+    let mut delegated = None;
+    let turn = parent
+        .agent
+        .prompt("delegate a read-only child", pending::<()>(), |event| {
+            if let AgentEvent::Started { turn_id, .. } = event {
+                delegated = Some(delegate(
+                    &store,
+                    &parent.binding,
+                    *turn_id,
+                    &identity,
+                    Some((&parent_root, &child_root)),
+                )?);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(turn.outcome, Outcome::Completed);
+    let binding = delegated.unwrap();
+    let child_ref = agent_ref(&binding);
+
+    // Child admitted after the parent's Graph. Take the cut before its own Job publishes.
+    let before = parent.tree(".", None).await;
+    let (row, before_publication) = continued(&before);
+    assert!(
+        row.starts_with(&format!("{child_ref} agent open rev=")),
+        "{row}"
+    );
+    let session = store.session(&actor, &binding.session_id).unwrap();
+    assert_eq!(session.binding.tool_root, child_root.0);
+    let mut options = LocalToolOptions::new(&session.binding.tool_root, ToolMode::ReadOnly);
+    options.selected_tools = vec!["read".into(), "batch".into()];
+    let mut child = JournalAgent::start_bound(
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(1, "binary.dat"),
+        options,
+        binding,
+    )
+    .await;
+    assert_eq!(identity, child.agent.default_identity().unwrap());
+    assert!(!Arc::ptr_eq(&parent.host, &child.host));
+    let owner = child.attach_owner(&store);
+    router
+        .register_live_owner_with_jobs(
+            &child_ref,
+            owner.clone(),
+            None,
+            child.agent.tool_binding_authority(),
+            Some(&child.runtime),
+        )
+        .unwrap();
+    child
+        .agent
+        .revoke_registered_source_tool(&actor, "jobs_list", &ToolSource::trusted_host())
+        .unwrap();
+
+    let old = parent.tree(&parent_ref, Some(before_publication)).await;
+    parent.listed_job(continued(&old).0, 0);
+    let fresh = parent
+        .observe("jobs_list", json!({"scope":"tree","limit":2}))
+        .await;
+    let (rows, inside_child) = continued(&fresh);
+    let (child_row, child_job) = rows.split_once('\n').unwrap();
+    assert!(
+        child_row.starts_with(&format!("{child_ref} agent open rev=")),
+        "{child_row}"
+    );
+    let child_graph = child.listed_job(child_job, 0);
+
+    // Resume inside the child's Graph, then return to the parent's older Graph.
+    // Exact rows exclude Turns, the selected Agent itself, and duplicate parents.
+    let step = parent.tree(&parent_ref, Some(inside_child)).await;
+    let (first_node, after_node) = continued(&step);
+    child.assert_node(first_node, &child_graph, 0, 1);
+    let rest = parent
+        .observe(
+            "jobs_list",
+            json!({"ref":parent_ref,"scope":"tree","cursor":after_node,"limit":8}),
+        )
+        .await;
+    let mut rows = rest.content.lines();
+    let second = rows.next().unwrap();
+    child.assert_node(second, &child_graph, 0, 2);
+    assert!(second.ends_with("outcome=fail"));
+    parent.listed_job(rows.next().unwrap(), 0);
+    for n in 1..=2 {
+        parent.assert_node(rows.next().unwrap(), &parent_graph, 0, n);
+    }
+    assert!(rows.next().is_none());
+
+    // Matching rows or owner do not make other traversals interchangeable.
+    let children = parent.children(".", None).await;
+    let turn = parent.tree("t:1", None).await;
+    let graph = parent.tree(&parent_graph, None).await;
+    for other in [&children, &turn, &graph] {
+        assert!(parent.tree(".", Some(continued(other).1)).await.is_error);
+    }
+    assert!(parent.children(".", Some(inside_child)).await.is_error);
+    for wrong in [&child_ref, &child_graph, "t:1"] {
+        assert!(parent.tree(wrong, Some(inside_child)).await.is_error);
+    }
+
+    // The live parent cannot substitute its successful Node 2 for the retired child route.
+    assert!(router.clear_live_owner_if(&child_ref, &owner).unwrap());
+    assert!(parent.tree(".", Some(after_node)).await.is_error);
+    assert_eq!(
+        store
+            .read_branch_view(&actor, &child.binding.session_id, &child.binding.branch_id)
+            .unwrap()
+            .history
+            .turns
+            .len(),
+        1
+    );
+    for agent in [&parent, &child] {
+        assert_no_output_credit(&agent.host, &agent.jobs[0]);
+    }
+}
+
+#[tokio::test]
+async fn journaled_local_turn_tree_resumes_inside_graph_then_visits_next_job() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut local =
+        JournalAgent::start(&root, &store, &actor, router, Script::new(2, "payload.txt")).await;
+    let turn = format!("{}/t:1", agent_ref(&local.binding));
+    let newer = local.flat_job(1);
+    let older = local.flat_job(0);
+
+    let first = local.tree("t:1", None).await;
+    let (row, root_cursor) = continued(&first);
+    local.listed_job(row, 1);
+    let node = local
+        .observe(
+            "jobs_list",
+            json!({"ref":turn,"scope":"tree","limit":1,"cursor":root_cursor}),
+        )
+        .await;
+    let (row, inside) = continued(&node);
+    local.assert_node(row, &newer, 1, 1);
+    let node = local.tree("t:1", Some(inside)).await;
+    let (row, end_of_graph) = continued(&node);
+    local.assert_node(row, &newer, 1, 2);
+    let rest = local
+        .observe(
+            "jobs_list",
+            json!({"ref":turn,"scope":"tree","limit":3,"cursor":end_of_graph}),
+        )
+        .await;
+    let mut rows = rest.content.lines();
+    local.listed_job(rows.next().unwrap(), 0);
+    for n in 1..=2 {
+        local.assert_node(rows.next().unwrap(), &older, 0, n);
+    }
+    assert!(rows.next().is_none());
+
+    let children = local.children(&turn, None).await;
+    let finite_tree = local.tree(&newer, None).await;
+    let node_children = local.children(&newer, None).await;
+    for wrong in [&children, &finite_tree, &node_children] {
+        assert!(local.tree(&turn, Some(continued(wrong).1)).await.is_error);
+    }
+    assert!(local.children(&turn, Some(root_cursor)).await.is_error);
+    assert!(local.tree(&newer, Some(inside)).await.is_error);
+    assert!(local.children(&newer, Some(inside)).await.is_error);
+    assert_eq!(local.tree("t:2", None).await, ToolOutput::text(""));
+    assert!(local.tree("t:2", Some(inside)).await.is_error);
+    for id in &local.jobs {
+        assert_no_output_credit(&local.host, id);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn journaled_process_tree_is_empty_without_reading_streams() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut options = LocalToolOptions::new(&root.0, ToolMode::Trusted);
+    options.bash = std::env::var_os("AW_BASH")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from))
+        .or_else(|| {
+            [
+                "/bin/bash",
+                "/usr/bin/bash",
+                "/run/current-system/sw/bin/bash",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+        });
+    options.selected_tools = vec!["bash".into()];
+    let script = Script::with_calls(vec![(
+        "bash",
+        json!({"command":"printf stdout; printf stderr >&2","background":true}),
+    )]);
+    let mut local =
+        JournalAgent::start_with_options(&root, &store, &actor, router, script, options).await;
+    let process = local.flat_job(0);
+    assert_eq!(local.tree(&process, None).await, ToolOutput::text(""));
+    assert_eq!(
+        local
+            .observe("jobs_list", json!({"ref":process,"scope":"tree","limit":1}))
+            .await,
+        ToolOutput::text("")
+    );
+    // The enclosing Turn includes the Process row, never a synthetic Node.
+    let tree = local.tree("t:1", None).await;
+    local.listed_job(&tree.content, 0);
+    for stream in [
+        OutputStream::Result,
+        OutputStream::Stdout,
+        OutputStream::Stderr,
+    ] {
+        assert_stream_untouched(&local.host, &local.jobs[0], 1, stream);
+    }
+}
+
+#[tokio::test]
+async fn admitted_native_list_pages_children_of_the_original_foreign_live_agent() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let producer =
+        aw_store::stable_user_principal(&store.current_user(&actor).unwrap().user_id).unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut caller = JournalAgent::start(
+        &root,
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(1, "payload.txt"),
+    )
+    .await;
+    let target_router = Arc::new(router.for_actor(producer.clone()));
+    // Node 2 fails only on the target, at execution rather than Graph preflight.
+    std::fs::write(root.0.join("binary.dat"), [0xff]).unwrap();
+    let mut target = JournalAgent::start(
+        &root,
+        &store,
+        &producer,
+        target_router.clone(),
+        Script::new(2, "binary.dat"),
+    )
+    .await;
+    let canonical = agent_ref(&target.binding);
+    let relative = format!("a:{}", target.binding.agent_handle);
+    assert_ne!(canonical, agent_ref(&caller.binding));
+    assert!(!Arc::ptr_eq(&target.host, &caller.host));
+    let flat = target.flat_job(1);
+    let local = target.children(&flat, None).await;
+    let (row, target_cursor) = continued(&local);
+    target.assert_node(row, &flat, 1, 1);
+
+    let denied = caller.children(&canonical, None).await;
+    assert!(denied.is_error);
+    let owner = target.attach_owner(&store);
+    let authority = target.agent.tool_binding_authority();
+    let register = || {
+        target_router
+            .register_live_owner(&canonical, owner.clone(), authority.clone())
+            .unwrap();
+    };
+    register();
+    assert_eq!(caller.children(&relative, None).await, denied);
+    let attach = || {
+        target_router
+            .attach_finite_list_host(&canonical, &owner, &target.runtime)
+            .unwrap()
+    };
+    attach();
+    let first = caller.children(&canonical, None).await;
+    let (newer, cursor) = continued(&first);
+    let graph = target.listed_job(newer, 1);
+    // Still valid on the original target, but not in the caller's routed traversal.
+    assert!(caller.children(&graph, Some(target_cursor)).await.is_error);
+    target
+        .agent
+        .revoke_registered_source_tool(&producer, "jobs_list", &ToolSource::trusted_host())
+        .unwrap();
+    for name in ["jobs_list", "jobs_get", "jobs_read", "batch", "read"] {
+        assert!(
+            authority.permitted_binding(&producer, name).is_err(),
+            "{name}"
+        );
+    }
+    let resumed = caller.children(&relative, Some(cursor)).await;
+    let other_graph = target.listed_job(&resumed.content, 0);
+    let wire = json!({"ref":canonical,"scope":"children","limit":1,"cursor":cursor});
+    assert_eq!(caller.observe("jobs_list", wire.clone()).await, resumed);
+
+    let nodes = caller.children(&graph, None).await;
+    let (row, nodes_cursor) = continued(&nodes);
+    target.assert_node(row, &graph, 1, 1);
+    let wire_nodes = json!({"ref":graph,"scope":"children","limit":1,"cursor":nodes_cursor});
+    let last = caller.observe("jobs_list", wire_nodes.clone()).await;
+    target.assert_node(&last.content, &graph, 1, 2);
+    assert!(last.content.ends_with("outcome=fail"));
+
+    let journal = store
+        .read_branch_view(
+            &actor,
+            &caller.binding.session_id,
+            &caller.binding.branch_id,
+        )
+        .unwrap();
+    let mut turns = journal.history.turns.iter().rev();
+    for (name, args, output) in [
+        ("jobs_list", wire_nodes, &last),
+        ("native_children", json!({"ref":graph}), &nodes),
+        ("jobs_list", wire, &resumed),
+        (
+            "native_children",
+            json!({"ref":relative,"cursor":cursor}),
+            &resumed,
+        ),
+    ] {
+        let record = &turns.next().unwrap().tool_records[0];
+        assert_eq!(record.call.name, name);
+        assert_eq!(record.call.arguments, args);
+        assert_eq!(record.effect, ToolEffect::Read);
+        assert_eq!(record.status, ToolStatus::Succeeded);
+        assert_eq!(record.output.as_ref(), Some(output));
+    }
+
+    // Follow the target's exact published Graph, not the caller's successful reads.
+    let tree = caller
+        .observe("jobs_list", json!({"ref":graph,"scope":"tree","limit":1}))
+        .await;
+    let (row, tree_cursor) = continued(&tree);
+    target.assert_node(row, &graph, 1, 1);
+    let tree_last = caller.tree(&graph, Some(tree_cursor)).await;
+    target.assert_node(&tree_last.content, &graph, 1, 2);
+    assert!(tree_last.content.ends_with("outcome=fail"));
+    assert!(caller.children(&graph, Some(tree_cursor)).await.is_error);
+    assert!(caller.tree(&graph, Some(nodes_cursor)).await.is_error);
+    assert!(caller.tree(&other_graph, Some(tree_cursor)).await.is_error);
+
+    let own_graph = caller.flat_job(0);
+    let own_nodes = caller.children(&own_graph, None).await;
+    let (row, caller_cursor) = continued(&own_nodes);
+    caller.assert_node(row, &own_graph, 0, 1);
+    for wrong in [caller_cursor, cursor] {
+        assert!(caller.children(&graph, Some(wrong)).await.is_error);
+    }
+    for wrong in [&other_graph, &own_graph] {
+        assert!(caller.children(wrong, Some(nodes_cursor)).await.is_error);
+    }
+
+    let unavailable = caller
+        .children(&format!("{canonical}/t:1/j:absent"), None)
+        .await;
+    assert!(unavailable.is_error);
+    for wrong in [
+        graph.replace("/t:1/", "/t:2/"),
+        format!("{canonical}/t:1/{own_graph}"),
+        flat,
+    ] {
+        assert_eq!(caller.children(&wrong, None).await, unavailable, "{wrong}");
+    }
+
+    // A fresh caller grant cannot resume an old observation.
+    caller
+        .agent
+        .revoke_registered_source_tool(&actor, "jobs_list", &ToolSource::trusted_host())
+        .unwrap();
+    assert_eq!(caller.children(&canonical, None).await, denied);
+    assert_eq!(caller.children(&graph, None).await, unavailable);
+    assert!(caller.tree(&graph, None).await.is_error);
+    caller
+        .agent
+        .permit_registered_host_tool(actor.clone(), "jobs_list")
+        .unwrap();
+    assert_eq!(caller.children(&canonical, Some(cursor)).await, denied);
+    assert!(caller.tree(&graph, Some(tree_cursor)).await.is_error);
+    let fresh = caller.children(&relative, None).await;
+    let (newer, cursor) = continued(&fresh);
+    assert_eq!(target.listed_job(newer, 1), graph);
+    assert_eq!(
+        caller.children(&graph, Some(nodes_cursor)).await,
+        unavailable
+    );
+    let fresh_nodes = caller.children(&graph, None).await;
+    let (row, nodes_cursor) = continued(&fresh_nodes);
+    target.assert_node(row, &graph, 1, 1);
+
+    // Both Agents own Turn 1. Only the target's publications belong to this anchor.
+    let turn = format!("{canonical}/t:1");
+    let turn_page = caller.children(&turn, None).await;
+    let (row, turn_cursor) = continued(&turn_page);
+    assert_eq!(target.listed_job(row, 1), graph);
+    let wire_turn = json!({"ref":turn,"scope":"children","limit":1,"cursor":turn_cursor});
+    let last = caller.observe("jobs_list", wire_turn).await;
+    assert_eq!(target.listed_job(&last.content, 0), other_graph);
+    assert_eq!(caller.children(&turn, Some(turn_cursor)).await, last);
+    let own_turn = caller.children("t:1", None).await;
+    caller.listed_job(&own_turn.content, 0);
+
+    // Even without a producer grant, resume within the producer's failing
+    // Graph, not the caller's successful one. Keep the cursor for route ABA.
+    let page = caller
+        .observe("jobs_list", json!({"ref":turn,"scope":"tree","limit":2}))
+        .await;
+    let (rows, inside) = continued(&page);
+    let (job, node) = rows.split_once('\n').unwrap();
+    assert_eq!(target.listed_job(job, 1), graph);
+    target.assert_node(node, &graph, 1, 1);
+    let cross = caller
+        .observe(
+            "jobs_list",
+            json!({"ref":turn,"scope":"tree","limit":2,"cursor":inside}),
+        )
+        .await;
+    let (rows, _) = continued(&cross);
+    let (node, job) = rows.split_once('\n').unwrap();
+    target.assert_node(node, &graph, 1, 2);
+    assert!(node.ends_with("outcome=fail"));
+    assert_eq!(target.listed_job(job, 0), other_graph);
+
+    // Direct dispatch on the caller's alias uses only its own Read. Short and
+    // full Agent refs share the cursor; identical Turn-tree rows do not.
+    let page = caller.tree(&relative, None).await;
+    let (job, agent_cursor) = continued(&page);
+    assert_eq!(target.listed_job(job, 1), graph);
+    let page = caller
+        .observe(
+            "jobs_list",
+            json!({"ref":canonical,"scope":"tree","limit":2,"cursor":agent_cursor}),
+        )
+        .await;
+    let (rows, _) = continued(&page);
+    let (first, second) = rows.split_once('\n').unwrap();
+    target.assert_node(first, &graph, 1, 1);
+    target.assert_node(second, &graph, 1, 2);
+    assert!(caller.tree(&turn, Some(agent_cursor)).await.is_error);
+    assert!(caller.tree(&relative, Some(inside)).await.is_error);
+
+    // Turn 2 exists on the target (its local observation) but published nothing.
+    let empty = format!("{canonical}/t:2");
+    assert_eq!(caller.children(&empty, None).await, ToolOutput::text(""));
+    let missing = caller.children(&format!("{canonical}/t:3"), None).await;
+    assert!(missing.is_error);
+    let project = canonical.rsplit_once("/a:").unwrap().0;
+    for wrong in [
+        format!("{relative}/t:1"),
+        format!("{canonical}/t:01"),
+        format!("{project}/a:absent/t:1"),
+    ] {
+        assert!(caller.children(&wrong, None).await.is_error, "{wrong}");
+    }
+    for wrong in [cursor, nodes_cursor] {
+        assert!(caller.children(&turn, Some(wrong)).await.is_error);
+    }
+    for wrong in [canonical.as_str(), &graph, &empty, "t:1"] {
+        assert!(
+            caller.children(wrong, Some(turn_cursor)).await.is_error,
+            "{wrong}"
+        );
+    }
+
+    // Keep the actual Agent, runtime and owner alive. Only its route was retired.
+    assert!(target_router
+        .clear_live_owner_if(&canonical, &owner)
+        .unwrap());
+    assert_eq!(caller.children(&relative, None).await, denied);
+    assert_eq!(caller.children(&relative, Some(cursor)).await, denied);
+    assert_eq!(caller.children(&graph, None).await, unavailable);
+    for after in [None, Some(turn_cursor)] {
+        assert_eq!(caller.children(&turn, after).await, missing);
+    }
+    assert!(caller.tree(&turn, Some(inside)).await.is_error);
+    assert!(caller.tree(&relative, Some(agent_cursor)).await.is_error);
+    register();
+    attach();
+    assert!(caller.tree(&canonical, Some(agent_cursor)).await.is_error);
+    assert!(caller.tree(&turn, Some(inside)).await.is_error);
+    let fresh_tree = caller.tree(&turn, None).await;
+    assert_eq!(target.listed_job(continued(&fresh_tree).0, 1), graph);
+    assert_eq!(caller.children(&canonical, Some(cursor)).await, denied);
+    assert!(caller.children(&turn, Some(turn_cursor)).await.is_error);
+    let replaced = caller.children(&canonical, None).await;
+    assert_eq!(target.listed_job(continued(&replaced).0, 1), graph);
+    assert_eq!(
+        caller.children(&graph, Some(nodes_cursor)).await,
+        unavailable
+    );
+    let current = caller.children(&graph, None).await;
+    target.assert_node(continued(&current).0, &graph, 1, 1);
+
+    // Routing a view never changes `.` or appends a Turn to the producer.
+    let own = caller.children(".", None).await;
+    caller.listed_job(&own.content, 0);
+    assert_eq!(
+        store
+            .read_branch_view(
+                &producer,
+                &target.binding.session_id,
+                &target.binding.branch_id
+            )
+            .unwrap()
+            .history
+            .turns
+            .len(),
+        2 // constructor Turn + explicit target-local observation above
+    );
+    for original in [&target, &caller] {
+        for id in &original.jobs {
+            assert_no_output_credit(&original.host, id);
+        }
+    }
+
+    // A retained but unpublished Task, and a published but retired Task, are
+    // both unavailable. Stage the hidden Job in the real manager without running it.
+    let manager = target.host.manager();
+    let id = &target.jobs[1];
+    let hidden = "hidden-graph";
+    manager
+        .admit_task(
+            manager.graph(id).unwrap(),
+            manager.plans(id).unwrap(),
+            aw_tools::filesystem::job_manager::TaskAdmission {
+                id: hidden,
+                task: &manager.task_binding(id).unwrap(),
+                admission_sequence: 1,
+                width: 1,
+                exposed: false,
+            },
+        )
+        .unwrap();
+    let hidden_ref = target.host.execution_ref(hidden, None).unwrap().canonical();
+    assert_eq!(caller.children(&hidden_ref, None).await, unavailable);
+    manager.discard_unstarted(hidden).unwrap();
+    manager.expire_terminal(id).unwrap();
+    assert_eq!(caller.children(&graph, None).await, unavailable);
+
+    // Registered old host still owns the older exposed Graph, but its runtime moved on.
+    let scope = InvocationScope {
+        session_id: target.binding.session_id.clone(),
+        branch_id: target.binding.branch_id.clone(),
+    };
+    target.runtime.replace_scope(Some(&scope), None).unwrap();
+    assert_eq!(caller.children(&other_graph, None).await, unavailable);
+}
+
+#[tokio::test]
+async fn controlled_foreign_graph_cursor_resumes_on_the_same_actor_across_turns() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut caller = JournalAgent::start(
+        &root,
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(1, "payload.txt"),
+    )
+    .await;
+    let target = JournalAgent::start(
+        &root,
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(2, "payload.txt"),
+    )
+    .await;
+    let canonical = agent_ref(&target.binding);
+    let relative = format!("a:{}", target.binding.agent_handle);
+    let owner = target.attach_owner(&store);
+    let register = || {
+        router
+            .register_live_owner_with_jobs(
+                &canonical,
+                owner.clone(),
+                None,
+                target.agent.tool_binding_authority(),
+                Some(&target.runtime),
+            )
+            .unwrap()
+    };
+    register();
+    let controlled = ControlledCaller {
+        owner: caller.attach_owner(&store),
+        list: caller
+            .agent
+            .tool_binding_authority()
+            .permitted_binding(&actor, "jobs_list")
+            .unwrap(),
+        fingerprint: OnceLock::new(),
+    };
+    assert!(caller.controlled.set(controlled).is_ok());
+
+    let roots = caller
+        .controlled_page("native_children", json!({"ref":canonical}))
+        .await;
+    let graph = target.listed_job(continued(&roots).0, 1);
+    let turn = format!("{canonical}/t:1");
+    let jobs = caller
+        .controlled_page("native_children", json!({"ref":turn}))
+        .await;
+    let (newest, after) = continued(&jobs);
+    assert_eq!(target.listed_job(newest, 1), graph);
+    let turn_wire = json!({"ref":turn,"scope":"children","limit":1,"cursor":after});
+    let older = caller.controlled_page("jobs_list", turn_wire.clone()).await;
+    target.listed_job(&older.content, 0);
+
+    let first = caller
+        .controlled_page("native_children", json!({"ref":graph}))
+        .await;
+    let (row, cursor) = continued(&first);
+    target.assert_node(row, &graph, 1, 1);
+    let wire = json!({"ref":graph,"scope":"children","limit":1,"cursor":cursor});
+    let last = caller.controlled_page("jobs_list", wire.clone()).await;
+    target.assert_node(&last.content, &graph, 1, 2);
+
+    let local = caller.flat_job(0);
+    let local_tree = caller
+        .controlled_page("native_children", json!({"ref":local,"scope":"tree"}))
+        .await;
+    let (row, cursor) = continued(&local_tree);
+    caller.assert_node(row, &local, 0, 1);
+    let local_wire = json!({"ref":local,"scope":"tree","limit":1,"cursor":cursor});
+    let last = caller
+        .controlled_page("jobs_list", local_wire.clone())
+        .await;
+    caller.assert_node(&last.content, &local, 0, 2);
+
+    let tree = caller
+        .controlled_page("native_children", json!({"ref":graph,"scope":"tree"}))
+        .await;
+    let (row, tree_cursor) = continued(&tree);
+    target.assert_node(row, &graph, 1, 1);
+    let last = caller
+        .controlled_page(
+            "jobs_list",
+            json!({"ref":graph,"scope":"tree","limit":1,"cursor":tree_cursor}),
+        )
+        .await;
+    target.assert_node(&last.content, &graph, 1, 2);
+
+    // A controlled cursor remains usable inside a Graph across dispatches.
+    let first = caller
+        .controlled_page("native_children", json!({"ref":turn,"scope":"tree"}))
+        .await;
+    let (row, root_cursor) = continued(&first);
+    assert_eq!(target.listed_job(row, 1), graph);
+    let node = caller
+        .controlled_page(
+            "jobs_list",
+            json!({"ref":turn,"scope":"tree","limit":1,"cursor":root_cursor}),
+        )
+        .await;
+    let (row, inside) = continued(&node);
+    target.assert_node(row, &graph, 1, 1);
+    let turn_tree_wire = json!({"ref":turn,"scope":"tree","limit":1,"cursor":inside});
+    let resumed = caller
+        .controlled_page("jobs_list", turn_tree_wire.clone())
+        .await;
+    target.assert_node(continued(&resumed).0, &graph, 1, 2);
+
+    let own_turn = caller
+        .controlled_page("native_children", json!({"ref":"t:1","scope":"tree"}))
+        .await;
+    let (row, own_cursor) = continued(&own_turn);
+    caller.listed_job(row, 0);
+    for (anchor, wrong) in [("t:1", inside), (turn.as_str(), own_cursor)] {
+        assert!(
+            caller
+                .controlled_page(
+                    "native_children",
+                    json!({"ref":anchor,"scope":"tree","cursor":wrong})
+                )
+                .await
+                .is_error
+        );
+    }
+
+    // The same foreign Agent is addressable by short and canonical ref. Resume
+    // from a native controlled observation via the wire in a later dispatch.
+    let agent_tree = caller
+        .controlled_page("native_children", json!({"ref":relative,"scope":"tree"}))
+        .await;
+    let (row, agent_cursor) = continued(&agent_tree);
+    assert_eq!(target.listed_job(row, 1), graph);
+    let agent_wire = json!({"ref":canonical,"scope":"tree","limit":1,"cursor":agent_cursor});
+    let node = caller
+        .controlled_page("jobs_list", agent_wire.clone())
+        .await;
+    target.assert_node(continued(&node).0, &graph, 1, 1);
+
+    // Same caller, writer, ToolPolicy and target route; direct dispatch has no Actor evidence.
+    for (resume, reason) in [
+        (wire, "finite child anchor unavailable"),
+        (turn_wire, "Turn child anchor unavailable"),
+        (turn_tree_wire, "Turn tree anchor unavailable"),
+        (agent_wire, "Agent tree anchor unavailable"),
+        (local_wire, "finite child anchor unavailable"),
+    ] {
+        caller.script.then("jobs_list", resume);
+        let denied = caller
+            .agent
+            .prompt("resume without the Actor", pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(denied.outcome, Outcome::Failed);
+        assert!(
+            denied.error.as_deref().is_some_and(|e| e.contains(reason)),
+            "{:?}",
+            denied.error
+        );
+    }
+    // A live registration on the target's new slot cannot adopt its old publications.
+    assert!(router.clear_live_owner_if(&canonical, &owner).unwrap());
+    target.slot.replace(router.clone()).unwrap();
+    register();
+    for (anchor, after) in [
+        (&graph, None),
+        (&graph, Some(tree_cursor)),
+        (&turn, None),
+        (&turn, Some(inside)),
+        (&canonical, None),
+        (&relative, Some(agent_cursor)),
+    ] {
+        let mut args = json!({"ref":anchor,"scope":"tree"});
+        if let Some(cursor) = after {
+            args["cursor"] = json!(cursor);
+        }
+        assert!(
+            caller
+                .controlled_page("native_children", args)
+                .await
+                .is_error
+        );
+    }
+    assert_no_output_credit(&caller.host, &caller.jobs[0]);
+    for id in &target.jobs {
+        assert_no_output_credit(&target.host, id);
+    }
 }

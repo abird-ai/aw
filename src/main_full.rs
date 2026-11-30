@@ -5841,6 +5841,10 @@ impl Host {
         if self.agent.is_some() {
             return Ok(());
         }
+        // Prepare a private jobs slot: failed setup cannot replace the old
+        // Agent's router, and capturing the root must see its final slot epoch.
+        let mut build_tools = self.tools.clone();
+        build_tools.agent_jobs = Default::default();
         let configured = if self.settings.profile.oauth_connector.is_some() {
             #[cfg(feature = "oidc")]
             {
@@ -5856,7 +5860,7 @@ impl Host {
                 aw::configured_oauth_execution_with_runtime(
                     &self.settings,
                     &self.context,
-                    &self.tools,
+                    &build_tools,
                     store,
                     false,
                 )?
@@ -5868,9 +5872,9 @@ impl Host {
                 ));
             }
         } else {
-            aw::configured_execution_with_runtime(&self.settings, &self.context, &self.tools, web)?
+            aw::configured_execution_with_runtime(&self.settings, &self.context, &build_tools, web)?
         };
-        self.agent_job_runtime = configured.job_runtime.clone();
+        let job_runtime = configured.job_runtime;
         let mut agent = configured.agent;
         agent.set_pre_dispatch_retries(self.pre_dispatch_retries)?;
         if !self.mcp.is_empty() {
@@ -6077,13 +6081,7 @@ impl Host {
                 persistent.actor.clone(),
                 self.tools.limits.jobs.max_retained_jobs,
             )?);
-            self.agent_jobs_owner = None;
-            self.agent_close_owner = None;
-            self.agent_create_owner = None;
-            self.agent_state_port = None;
-            self.agent_inputs_owner = None;
-            self.control_port = None;
-            self.sandbox_owner = None;
+            build_tools.agent_jobs.replace(router.clone())?;
             if let Some(service) = stable_agent_service.as_ref() {
                 service.bind_agent_jobs_router(router.clone())?;
                 let agent_tool = service.agent_tool();
@@ -6151,10 +6149,12 @@ impl Host {
                     ))?
                     .canonical_ref()
                     .to_owned();
-                router.register_live_owner(
+                router.register_live_owner_with_jobs(
                     &canonical,
                     owner.clone(),
+                    None,
                     agent.tool_binding_authority(),
+                    job_runtime.as_ref(),
                 )?;
                 let current_project_ref = canonical
                     .rsplit_once("/a:")
@@ -6190,7 +6190,7 @@ impl Host {
                     execution_site: self.tools.execution_site.clone(),
                     settings: self.settings.clone(),
                     account_selector: self.account_selector.clone(),
-                    tools: self.tools.clone(),
+                    tools: build_tools.clone(),
                     router: router.clone(),
                 });
                 let control = control.with_creator(creator.clone())?;
@@ -6207,7 +6207,7 @@ impl Host {
                     persistent.actor.clone(),
                     canonical,
                     owner.clone(),
-                    self.agent_job_runtime.clone(),
+                    job_runtime.clone(),
                     router.clone(),
                 )?);
                 let closer = Arc::new(aw::agent_lifecycle::HostAgentClose::new(
@@ -6219,6 +6219,14 @@ impl Host {
                 self.control_port = Some(Arc::new(control.with_closer(closer.clone())?));
                 self.agent_close_owner = Some(closer);
                 self.agent_jobs_owner = Some(owner);
+            } else {
+                self.agent_jobs_owner = None;
+                self.agent_close_owner = None;
+                self.agent_create_owner = None;
+                self.agent_state_port = None;
+                self.agent_inputs_owner = None;
+                self.control_port = None;
+                self.sandbox_owner = None;
             }
             if local_event_controls && self.tools.mode != aw::ToolMode::Off {
                 self.tools.events.replace(router.clone())?;
@@ -6235,7 +6243,6 @@ impl Host {
             } else {
                 self.tools.events.clear()?;
             }
-            self.tools.agent_jobs.replace(router)?;
         } else {
             // Never leave a router/owner for a previously active SQLite Agent
             // when the rebuilt host is memory-only or uses another backend.
@@ -6246,13 +6253,15 @@ impl Host {
             self.agent_inputs_owner = None;
             self.control_port = None;
             self.sandbox_owner = None;
-            self.tools.agent_jobs.clear()?;
             self.tools.events.clear()?;
             self.tools.operation_router.clear()?;
             self.tools
                 .graph_host_tools
                 .remove(aw_tools::OperationId::Agent)?;
         }
+        self.tools.agent_jobs.clear()?;
+        self.tools.agent_jobs = build_tools.agent_jobs;
+        self.agent_job_runtime = job_runtime;
         self.agent = Some(agent);
         Ok(())
     }

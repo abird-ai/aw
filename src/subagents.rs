@@ -3117,11 +3117,12 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
         let (wake_handle, receiver, control) = live_agent_channel();
         let wake: Arc<dyn aw::agent_jobs::LiveAgentWake> = Arc::new(wake_handle);
         let canonical_ref = binding.canonical_ref().to_owned();
-        router.register_live_owner_with_wake(
+        router.register_live_owner_with_jobs(
             &canonical_ref,
             owner.clone(),
             Some(wake),
             prepared.agent.tool_binding_authority(),
+            prepared.job_runtime.as_ref(),
         )?;
         Ok(StableAgentRuntime {
             router,
@@ -3231,7 +3232,9 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             "cancelled",
             Some(reason),
         )?;
-        runtime.router.clear_live_owner(&runtime.canonical_ref)?;
+        runtime
+            .router
+            .clear_live_owner_if(&runtime.canonical_ref, &runtime.owner)?;
         Ok(())
     }
 
@@ -3250,7 +3253,9 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             "failed",
             Some(&bounded),
         );
-        let _ = runtime.router.clear_live_owner(&runtime.canonical_ref);
+        let _ = runtime
+            .router
+            .clear_live_owner_if(&runtime.canonical_ref, &runtime.owner);
     }
 
     fn spawn_stable_idle_worker(
@@ -3348,6 +3353,7 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
         let cleanup_id = prepared.info.id.clone();
         let cleanup_router = runtime_state.router.clone();
         let cleanup_ref = runtime_state.canonical_ref.clone();
+        let cleanup_owner = runtime_state.owner.clone();
         let (_principal, _session, cleanup_branch, _site, _epoch) =
             runtime_state.owner.bound_peer_scope();
         let cleanup_branch = cleanup_branch.to_owned();
@@ -3467,7 +3473,7 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                 "failed",
                 Some(&bounded),
             );
-            let _ = cleanup_router.clear_live_owner(&cleanup_ref);
+            let _ = cleanup_router.clear_live_owner_if(&cleanup_ref, &cleanup_owner);
             return Err(Error::Io(error));
         }
         match ready_rx.recv() {

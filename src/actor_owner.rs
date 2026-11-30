@@ -7,7 +7,7 @@
 use aw_agent_core::{
     control::{AgentSessionController, WriterEpochFence},
     runtime::{Delivery, HostRuntime},
-    tool::ToolBindingAuthority,
+    tool::{ToolBindingAuthority, WeakToolBindingAuthority},
     Agent, AgentEvent, AuthoritySegmentEvidence, Error, PrincipalId, ProviderAccounts,
     ProviderSelection, Result, Turn,
 };
@@ -237,6 +237,7 @@ pub struct Service {
     branch: String,
     site: String,
     controller: AgentSessionController,
+    agent_tools: Option<WeakToolBindingAuthority>,
     source_execution: Option<aw_store::SandboxExecution>,
     // Queue append and claim/ACK share this gate: a normal in-flight claim
     // must finish before send checks the original uncertainty flags.
@@ -351,6 +352,7 @@ impl Service {
             branch,
             site,
             controller,
+            agent_tools: None,
             source_execution: None,
             queue_admission: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(State::default())),
@@ -450,7 +452,7 @@ impl Service {
             "agent-session",
         )?;
         runtime.record_state(&owner, actor, Some(epoch), ActorState::Running)?;
-        let service = Self::new(
+        let mut service = Self::new(
             store,
             Arc::new(Mutex::new(runtime)),
             owner,
@@ -460,6 +462,7 @@ impl Service {
             branch,
         )?;
         service.verify_rpc_agent(agent)?;
+        service.agent_tools = Some(agent.tool_binding_authority().downgrade());
         Ok(service)
     }
 
@@ -2639,6 +2642,19 @@ impl Service {
     /// raw key is NEVER authority without current owner/Envelope/writer checks.
     pub(crate) fn bound_actor_key(&self) -> ActorKey {
         self.actor
+    }
+
+    /// A native source route would also need its original disclosure authority.
+    pub(crate) fn supports_list_tools(&self, tools: &ToolBindingAuthority) -> bool {
+        self.source_execution.is_none()
+            && self
+                .agent_tools
+                .as_ref()
+                .is_some_and(|original| original.belongs_to(tools))
+    }
+
+    pub(crate) fn shares_store(&self, store: &SessionStore) -> bool {
+        self.store.shares_owner(store)
     }
 
     pub fn bound_peer_scope(&self) -> (&PrincipalId, &str, &str, &str, u64) {

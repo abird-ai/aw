@@ -7,7 +7,8 @@
 use crate::{actor_owner, Error, Result};
 use aw_agent_core::{
     tool::{ToolBindingAuthority, ToolBindingSnapshot, ToolCapabilitySnapshot},
-    Outcome, PrincipalId, ToolContext, ToolEffect, ToolOutput, ToolSource, ToolStatus,
+    AgentExecutionBinding, Outcome, PrincipalId, ToolContext, ToolEffect, ToolOutput, ToolSource,
+    ToolStatus,
 };
 use aw_store::{QueueState, SessionStore, TurnFactProvenance};
 use aw_store_api::{AgentBindingInfo, SessionBackend, SessionView};
@@ -16,11 +17,12 @@ use aw_tools::{
     job_event::{JobEventDelivery, JobEventKind, JobWakeMode},
 };
 use aw_tools_adapter::agent_jobs::{
-    AgentEventFuture, AgentJobCancel, AgentJobFuture, AgentJobGet, AgentJobListFuture,
-    AgentJobListItem, AgentJobListPage, AgentJobListRequest, AgentJobRead, AgentJobRouter,
-    AgentJobSend, AgentJobSubscribe, AgentSendInput, AgentSendMode, AgentWakeRecipient,
-    FiniteExposureOwner,
+    AgentChildrenPage, AgentEventFuture, AgentJobCancel, AgentJobFuture, AgentJobGet,
+    AgentJobListFuture, AgentJobListRequest, AgentJobRead, AgentJobRouter, AgentJobSend,
+    AgentJobSubscribe, AgentSendInput, AgentSendMode, AgentWakeRecipient, FiniteExposureOwner,
 };
+use aw_tools_adapter::job_host::FiniteJobProvenance;
+use aw_tools_adapter::job_runtime::{AgentListHost, JobRuntime};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -32,6 +34,8 @@ use std::{
 
 const MAX_HISTORY_TURNS: usize = 200;
 const MAX_CURSOR_BYTES: usize = 512;
+const REGISTRY_POISONED: Error = Error::Storage("Agent jobs owner registry poisoned");
+const FOREIGN_UNAVAILABLE: Error = Error::Denied("foreign Agent child anchor unavailable");
 
 pub trait LiveAgentWake: Send + Sync {
     fn wake(&self) -> Result<()>;
@@ -50,6 +54,8 @@ struct LiveOwner {
     owner: actor_owner::Service,
     wake: Option<Arc<dyn LiveAgentWake>>,
     wake_authority: ToolBindingAuthority,
+    registration: Arc<()>,
+    list_host: Option<AgentListHost>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,7 +151,7 @@ pub struct Router {
     store: SessionStore,
     actor: PrincipalId,
     cursor_key: [u8; 32],
-    exposure_generation: String,
+    root_pages: Arc<aw_store::JobRootPager>,
     finite_capacity: usize,
     owners: Arc<Mutex<HashMap<String, LiveOwner>>>,
     wake_admissions: Arc<Mutex<HashMap<String, WakeAdmission>>>,
@@ -173,9 +179,13 @@ impl Router {
         let mut cursor_key = [0u8; 32];
         getrandom::fill(&mut cursor_key)
             .map_err(|_| Error::Storage("OS randomness unavailable for Agent history cursors"))?;
+        // The public namespace is not key material for a history cursor.
+        let mut namespace = Sha256::new();
+        namespace.update(b"aw-agent-job-list-namespace-v1\0");
+        namespace.update(cursor_key);
         let exposure_generation = format!(
             "jxg_{}",
-            cursor_key[..16]
+            namespace.finalize()[..16]
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
@@ -184,7 +194,7 @@ impl Router {
             store,
             actor,
             cursor_key,
-            exposure_generation,
+            root_pages: Arc::new(aw_store::JobRootPager::new(exposure_generation)?),
             finite_capacity,
             owners: Arc::new(Mutex::new(HashMap::new())),
             wake_admissions: Arc::new(Mutex::new(HashMap::new())),
@@ -201,7 +211,7 @@ impl Router {
             store: self.store.clone(),
             actor,
             cursor_key: self.cursor_key,
-            exposure_generation: self.exposure_generation.clone(),
+            root_pages: self.root_pages.clone(),
             finite_capacity: self.finite_capacity,
             owners: self.owners.clone(),
             wake_admissions: self.wake_admissions.clone(),
@@ -351,30 +361,20 @@ impl Router {
         wake: Option<Arc<dyn LiveAgentWake>>,
         wake_authority: ToolBindingAuthority,
     ) -> Result<()> {
-        let parsed = ExecutionRef::parse(canonical_agent_ref)
-            .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
-        let resolved = parsed
-            .resolve(None, None)
-            .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
-        if !resolved.suffix().is_empty() {
-            return Err(Error::Denied(
-                "live Agent owner registration needs an Agent root ref",
-            ));
-        }
-        let canonical = resolved.agent_ref().canonical();
-        self.owners
-            .lock()
-            .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?
-            .insert(
-                canonical.clone(),
-                LiveOwner {
-                    owner,
-                    wake,
-                    wake_authority,
-                },
-            );
-        self.reconcile_legacy_event_inputs(&canonical, true)?;
-        Ok(())
+        self.register_live_owner_with_jobs(canonical_agent_ref, owner, wake, wake_authority, None)
+    }
+
+    /// Capture any original finite metadata host before replacing a registration.
+    pub fn register_live_owner_with_jobs(
+        &self,
+        canonical: &str,
+        owner: actor_owner::Service,
+        wake: Option<Arc<dyn LiveAgentWake>>,
+        wake_authority: ToolBindingAuthority,
+        jobs: Option<&Arc<JobRuntime>>,
+    ) -> Result<()> {
+        self.install_live_owner(canonical, owner, wake, wake_authority, jobs, false)
+            .map(|_| ())
     }
 
     /// Reconstructible host/runtime activation may race exact replay. Install
@@ -388,82 +388,170 @@ impl Router {
         wake: Option<Arc<dyn LiveAgentWake>>,
         wake_authority: ToolBindingAuthority,
     ) -> Result<bool> {
-        let parsed = ExecutionRef::parse(canonical_agent_ref)
-            .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
-        let resolved = parsed
-            .resolve(None, None)
-            .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
-        if !resolved.suffix().is_empty() {
+        self.install_live_owner(canonical_agent_ref, owner, wake, wake_authority, None, true)
+    }
+
+    fn service_binding(
+        &self,
+        canonical: &str,
+        owner: &actor_owner::Service,
+    ) -> Result<AgentExecutionBinding> {
+        if Self::canonical_owner_ref(canonical)? != canonical {
             return Err(Error::Denied(
-                "live Agent owner registration needs an Agent root ref",
+                "live Agent Service requires a canonical root",
             ));
         }
-        let canonical = resolved.agent_ref().canonical();
-        let mut owners = self
-            .owners
-            .lock()
-            .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?;
-        if owners.contains_key(&canonical) {
+        let (actor, session, branch, _, _) = owner.bound_peer_scope();
+        if !owner.shares_store(&self.store) {
+            return Err(Error::Denied("live Agent Service belongs to another Store"));
+        }
+        let binding = self.store.agent_execution_binding(actor, canonical)?;
+        if binding.session_id() != session || binding.branch_id() != branch {
+            return Err(Error::Denied("live Agent Service binding mismatch"));
+        }
+        Ok(binding)
+    }
+
+    fn check_job_owner(
+        jobs: &JobRuntime,
+        tools: &ToolBindingAuthority,
+        owner: &actor_owner::Service,
+    ) -> Result<()> {
+        if !owner.supports_list_tools(tools) || !jobs.belongs_to_tools(tools) {
+            return Err(Error::Denied(
+                "finite list attachment requires the original source-free Agent tools",
+            ));
+        }
+        owner.verify_rpc_state()
+    }
+
+    pub(crate) fn install_live_owner(
+        &self,
+        canonical: &str,
+        owner: actor_owner::Service,
+        wake: Option<Arc<dyn LiveAgentWake>>,
+        wake_authority: ToolBindingAuthority,
+        jobs: Option<&Arc<JobRuntime>>,
+        if_absent: bool,
+    ) -> Result<bool> {
+        let binding = self.service_binding(canonical, &owner)?;
+        if if_absent && self.has_live_owner(canonical)? {
             return Ok(false);
         }
-        owners.insert(
-            canonical.clone(),
-            LiveOwner {
-                owner,
-                wake,
-                wake_authority,
-            },
-        );
+        let list_host = if let Some(jobs) = jobs {
+            Self::check_job_owner(jobs, &wake_authority, &owner)?;
+            Some(jobs.capture_list_host(&binding, self.root_pages.generation())?)
+        } else {
+            None
+        };
+        let registration = Arc::new(());
+        let live = LiveOwner {
+            owner,
+            wake,
+            wake_authority,
+            registration: registration.clone(),
+            list_host,
+        };
+        let mut owners = self.owners.lock().map_err(|_| REGISTRY_POISONED)?;
+        if if_absent && owners.contains_key(canonical) {
+            return Ok(false);
+        }
+        // Fence captured handles before the replacement can be observed.
+        if let Some(host) = owners.get(canonical).and_then(|l| l.list_host.as_ref()) {
+            host.retire_registration();
+        }
+        let replaced = owners.insert(canonical.into(), live.clone());
         drop(owners);
-        self.reconcile_legacy_event_inputs(&canonical, true)?;
+        drop(replaced);
+        if let Err(error) = self.reconcile_owner_inputs(canonical, &live, true) {
+            // Never remove a racing replacement, even with the very same Service.
+            self.clear_registration(canonical, |live| {
+                live.is_some_and(|l| Arc::ptr_eq(&l.registration, &registration))
+            })?;
+            return Err(error);
+        }
         Ok(true)
+    }
+
+    /// Attach metadata to this exact registration. Never invokes its wake or
+    /// acquires the runtime/Store under the owner registry lock.
+    pub fn attach_finite_list_host(
+        &self,
+        canonical: &str,
+        owner: &actor_owner::Service,
+        jobs: &Arc<JobRuntime>,
+    ) -> Result<()> {
+        self.attach_capabilities(canonical, owner, None, Some(jobs))
     }
 
     /// Attach a driver to the already-registered owner without replacing it.
     pub fn attach_live_wake(
         &self,
-        canonical_agent_ref: &str,
+        canonical: &str,
         owner: &actor_owner::Service,
         wake: Arc<dyn LiveAgentWake>,
     ) -> Result<()> {
-        let canonical = Self::canonical_owner_ref(canonical_agent_ref)?;
-        {
-            let mut owners = self
-                .owners
-                .lock()
-                .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?;
-            let live = owners.get_mut(&canonical).ok_or(Error::Conflict(
-                "Agent is not attached to a live queue/control owner",
-            ))?;
-            if !live.owner.same_instance(owner) {
-                return Err(Error::Conflict(
-                    "Agent live owner changed before driver attachment",
-                ));
-            }
-            if live.wake.is_some() {
-                return Err(Error::Conflict("Agent live owner already has a driver"));
-            }
-            live.wake = Some(wake.clone());
+        self.attach_capabilities(canonical, owner, Some(wake), None)
+    }
+
+    pub(crate) fn attach_capabilities(
+        &self,
+        canonical: &str,
+        owner: &actor_owner::Service,
+        wake: Option<Arc<dyn LiveAgentWake>>,
+        jobs: Option<&Arc<JobRuntime>>,
+    ) -> Result<()> {
+        let original = self.live_owner(canonical)?;
+        if !original.owner.same_instance(owner) {
+            return Err(Error::Conflict(
+                "Agent live owner changed before attachment",
+            ));
         }
-        // Reconciliation obtains the owner lock itself; leave startup work dormant.
-        if let Err(error) = self.reconcile_legacy_event_inputs(&canonical, false) {
-            let mut owners = self
-                .owners
-                .lock()
-                .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?;
-            let detached = owners
-                .get_mut(&canonical)
-                .filter(|live| {
-                    live.owner.same_instance(owner)
-                        && live
-                            .wake
-                            .as_ref()
-                            .is_some_and(|current| Arc::ptr_eq(current, &wake))
-                })
-                .and_then(|live| live.wake.take());
-            drop(owners);
-            drop(detached);
-            return Err(error);
+        if wake.is_some() && original.wake.is_some() {
+            return Err(Error::Conflict("Agent live owner already has a driver"));
+        }
+        let candidate = if let Some(jobs) = jobs {
+            let binding = self.service_binding(canonical, owner)?;
+            Self::check_job_owner(jobs, &original.wake_authority, owner)?;
+            match &original.list_host {
+                Some(current) => {
+                    if !current.matches_runtime(jobs) {
+                        return Err(Error::Conflict(
+                            "Agent registration has another finite host",
+                        ));
+                    }
+                    current.check()?;
+                    None
+                }
+                None => Some(jobs.capture_list_host(&binding, self.root_pages.generation())?),
+            }
+        } else {
+            None
+        };
+        if wake.is_some() {
+            // Reconcile only the original owner. Nothing has been published
+            // and startup never signals pending work.
+            self.reconcile_owner_inputs(canonical, &original, false)?;
+        }
+        let mut owners = self.owners.lock().map_err(|_| REGISTRY_POISONED)?;
+        let live = owners
+            .get_mut(canonical)
+            .filter(|l| Arc::ptr_eq(&l.registration, &original.registration))
+            .ok_or(Error::Conflict(
+                "Agent registration changed before attachment",
+            ))?;
+        if (wake.is_some() && live.wake.is_some())
+            || (candidate.is_some() && live.list_host.is_some())
+        {
+            return Err(Error::Conflict(
+                "Agent capabilities changed before attachment",
+            ));
+        }
+        if let Some(host) = candidate {
+            live.list_host = Some(host);
+        }
+        if let Some(wake) = wake {
+            live.wake = Some(wake);
         }
         Ok(())
     }
@@ -475,14 +563,19 @@ impl Router {
         owner: &actor_owner::Service,
     ) -> Result<bool> {
         let canonical = Self::canonical_owner_ref(canonical_agent_ref)?;
-        let mut owners = self
-            .owners
-            .lock()
-            .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?;
-        if !owners
-            .get(&canonical)
-            .is_some_and(|live| live.owner.same_instance(owner))
-        {
+        self.clear_registration(&canonical, |live| {
+            live.is_some_and(|l| l.owner.same_instance(owner))
+        })
+    }
+
+    fn clear_registration(
+        &self,
+        canonical: &str,
+        matches: impl FnOnce(Option<&LiveOwner>) -> bool,
+    ) -> Result<bool> {
+        let mut owners = self.owners.lock().map_err(|_| REGISTRY_POISONED)?;
+        let current = owners.get(canonical);
+        if !matches(current) {
             return Ok(false);
         }
         // Keep registration excluded through related cleanup. Acquire every lock
@@ -495,13 +588,17 @@ impl Router {
             .revision_watchers
             .lock()
             .map_err(|_| Error::Storage("Agent revision watcher registry poisoned"))?;
-        let removed = owners.remove(&canonical);
+        if let Some(host) = current.and_then(|l| l.list_host.as_ref()) {
+            host.retire_registration();
+        }
+        let removed = owners.remove(canonical);
         admissions.retain(|_, admission| admission.recipient_ref != canonical);
-        watchers.remove(&canonical);
+        let sender = watchers.remove(canonical);
         drop(watchers);
         drop(admissions);
         drop(owners);
-        // A wake implementation's destructor must not run under registry locks.
+        // Dropping a watch sender or wake implementation can wake other work.
+        drop(sender);
         drop(removed);
         Ok(true)
     }
@@ -537,6 +634,15 @@ impl Router {
         let Some(live) = self.live_owner_optional(canonical_agent_ref)? else {
             return Ok(0);
         };
+        self.reconcile_owner_inputs(canonical_agent_ref, &live, signal)
+    }
+
+    fn reconcile_owner_inputs(
+        &self,
+        canonical_agent_ref: &str,
+        live: &LiveOwner,
+        signal: bool,
+    ) -> Result<usize> {
         let inputs = self
             .store
             .legacy_event_inputs_for_recipient(canonical_agent_ref, 32)?;
@@ -562,16 +668,8 @@ impl Router {
     }
 
     pub fn clear_live_owner(&self, canonical_agent_ref: &str) -> Result<()> {
-        self.owners
-            .lock()
-            .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?
-            .remove(canonical_agent_ref);
-        self.retire_wake_recipient(canonical_agent_ref)?;
-        self.revision_watchers
-            .lock()
-            .map_err(|_| Error::Storage("Agent revision watcher registry poisoned"))?
-            .remove(canonical_agent_ref);
-        Ok(())
+        self.clear_registration(canonical_agent_ref, |_| true)
+            .map(|_| ())
     }
 
     fn retire_wake_recipient(&self, canonical_agent_ref: &str) -> Result<()> {
@@ -1352,6 +1450,151 @@ impl Router {
         Ok(ToolOutput::text(lines.join("\n")))
     }
 
+    fn children_owner<'a>(
+        &self,
+        ctx: &'a ToolContext,
+    ) -> Result<&'a aw_agent_core::AgentExecutionBinding> {
+        if ctx.actor != self.actor || ctx.identity.actor != self.actor {
+            return Err(Error::Denied(
+                "children caller differs from router principal",
+            ));
+        }
+        let owner = ctx
+            .execution_owner
+            .as_ref()
+            .ok_or(Error::Denied("children require an execution owner"))?;
+        if ctx.scope.as_ref().is_some_and(|scope| {
+            scope.session_id != owner.session_id() || scope.branch_id != owner.branch_id()
+        }) {
+            return Err(Error::Denied(
+                "children invocation scope differs from execution owner",
+            ));
+        }
+        Ok(owner)
+    }
+
+    fn foreign_children_owner<'a>(
+        &self,
+        ctx: &'a ToolContext,
+        target: &str,
+    ) -> Result<&'a AgentExecutionBinding> {
+        let owner = self.children_owner(ctx)?;
+        if ctx.scope.is_none() || owner.canonical_ref() == target {
+            return Err(FOREIGN_UNAVAILABLE);
+        }
+        Ok(owner)
+    }
+
+    fn registered_list_host(&self, canonical: &str) -> Result<AgentListHost> {
+        self.owners
+            .lock()
+            .map_err(|_| REGISTRY_POISONED)?
+            .get(canonical)
+            .and_then(|live| live.list_host.clone())
+            .ok_or(FOREIGN_UNAVAILABLE)
+    }
+
+    /// Pin the Service from this registration, not just one at the same coordinates.
+    /// Release the registry lock before checking the Store writer and Runtime Actor.
+    fn verify_foreign_writer(&self, ctx: &ToolContext, target: &AgentListHost) -> Result<u64> {
+        let canonical = target.binding().canonical_ref();
+        self.foreign_children_owner(ctx, canonical)?;
+        let owner = self
+            .owners
+            .lock()
+            .map_err(|_| REGISTRY_POISONED)?
+            .get(canonical)
+            .filter(|live| {
+                live.list_host
+                    .as_ref()
+                    .is_some_and(|h| h.id() == target.id())
+            })
+            .map(|live| live.owner.clone())
+            .ok_or(FOREIGN_UNAVAILABLE)?;
+        target.check()?;
+        owner.verify_rpc_state()?;
+        Ok(owner.bound_peer_scope().4)
+    }
+
+    /// Never hold the live registry over Store I/O. The Store repeats the writer
+    /// check inside its read transaction; a replacement registration cannot return it.
+    fn foreign_list_read<T>(
+        &self,
+        ctx: &ToolContext,
+        target: &AgentListHost,
+        read: impl FnOnce(&AgentExecutionBinding, u64) -> Result<T>,
+    ) -> Result<T> {
+        if ctx.cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let caller = self.foreign_children_owner(ctx, target.binding().canonical_ref())?;
+        let writer = self.verify_foreign_writer(ctx, target)?;
+        if ctx.cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let result = read(caller, writer)?;
+        self.check_foreign_list_host(ctx, target)?;
+        Ok(result)
+    }
+
+    fn tree_read<T>(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        read: impl FnOnce(
+            &AgentExecutionBinding,
+            Option<(&AgentExecutionBinding, [u8; 32], u64)>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(target) = target {
+            return self.foreign_list_read(ctx, target, |caller, writer| {
+                read(caller, Some((target.binding(), target.id(), writer)))
+            });
+        }
+        if ctx.scope.is_none() {
+            return Err(Error::Denied("tree listing requires a journaled caller"));
+        }
+        read(self.children_owner(ctx)?, None)
+    }
+
+    fn check_finite_parent(
+        owner: &AgentExecutionBinding,
+        provenance: &FiniteJobProvenance,
+    ) -> Result<()> {
+        // The Store validates the full canonical ref. Also reject disagreement
+        // between that route and the host's explicit original Agent/Turn.
+        if provenance.original_agent_ref != owner.canonical_ref()
+            || !provenance.canonical_job_ref.starts_with(&format!(
+                "{}/t:{}/j:",
+                owner.canonical_ref(),
+                provenance.original_turn
+            ))
+        {
+            return Err(Error::Denied(
+                "finite Job provenance differs from execution owner route",
+            ));
+        }
+        Ok(())
+    }
+
+    fn finite_scope_for(
+        &self,
+        ctx: &ToolContext,
+        owner: &AgentExecutionBinding,
+        provenance: &FiniteJobProvenance,
+        authority_fingerprint: [u8; 32],
+    ) -> Result<[u8; 32]> {
+        Self::check_finite_parent(owner, provenance)?;
+        self.root_pages.finite_children_scope(
+            &self.store,
+            &ctx.actor,
+            owner,
+            &provenance.canonical_job_ref,
+            &provenance.initiating_actor,
+            authority_fingerprint,
+        )
+    }
+
     fn finite_binding(&self, owner: &FiniteExposureOwner) -> Result<AgentBindingInfo> {
         if owner.actor != self.actor.as_str() {
             return Err(Error::Denied(
@@ -1375,91 +1618,6 @@ impl Router {
             ));
         }
         Ok(binding)
-    }
-
-    fn list_scope_fingerprint(&self, binding: &AgentBindingInfo) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(b"aw-agent-job-list-scope-v1\0");
-        for part in [
-            self.exposure_generation.as_bytes(),
-            binding.domain_handle.as_bytes(),
-            binding.identity_handle.as_bytes(),
-            binding.project_handle.as_bytes(),
-        ] {
-            hash.update((part.len() as u64).to_be_bytes());
-            hash.update(part);
-        }
-        hash.finalize().into()
-    }
-
-    fn list_cursor_mac(&self, payload: &[u8]) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(b"aw-agent-job-list-cursor-v1\0");
-        hash.update(self.cursor_key);
-        hash.update(payload);
-        hash.finalize().into()
-    }
-
-    fn encode_list_cursor(
-        &self,
-        binding: &AgentBindingInfo,
-        authority: [u8; 32],
-        position: u64,
-    ) -> Result<String> {
-        if position == 0 || authority == [0; 32] {
-            return Err(Error::Denied("invalid mixed Job-list cursor state"));
-        }
-        let mut payload = Vec::with_capacity(1 + 32 + 32 + 8);
-        payload.push(1);
-        payload.extend_from_slice(&self.list_scope_fingerprint(binding));
-        payload.extend_from_slice(&authority);
-        payload.extend_from_slice(&position.to_be_bytes());
-        let mac = self.list_cursor_mac(&payload);
-        payload.extend_from_slice(&mac);
-        let encoded = URL_SAFE_NO_PAD.encode(payload);
-        if encoded.len() > MAX_CURSOR_BYTES {
-            return Err(Error::Limit("mixed Job-list cursor exceeds bound"));
-        }
-        Ok(encoded)
-    }
-
-    fn decode_list_cursor(
-        &self,
-        encoded: &str,
-        binding: &AgentBindingInfo,
-        authority: [u8; 32],
-    ) -> Result<u64> {
-        if encoded.is_empty() || encoded.len() > MAX_CURSOR_BYTES {
-            return Err(Error::Denied("invalid mixed Job-list cursor"));
-        }
-        let bytes = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| Error::Denied("invalid mixed Job-list cursor"))?;
-        const PAYLOAD: usize = 1 + 32 + 32 + 8;
-        if bytes.len() != PAYLOAD + 32 {
-            return Err(Error::Denied("invalid mixed Job-list cursor"));
-        }
-        let (payload, supplied) = bytes.split_at(PAYLOAD);
-        if self.list_cursor_mac(payload).as_slice() != supplied {
-            return Err(Error::Denied("stale or unauthorized mixed Job-list cursor"));
-        }
-        if payload[0] != 1
-            || payload[1..33] != self.list_scope_fingerprint(binding)
-            || payload[33..65] != authority
-        {
-            return Err(Error::Denied(
-                "mixed Job-list cursor scope or authority changed",
-            ));
-        }
-        let position = u64::from_be_bytes(
-            payload[65..73]
-                .try_into()
-                .map_err(|_| Error::Denied("invalid mixed Job-list cursor"))?,
-        );
-        if position == 0 {
-            return Err(Error::Denied("invalid mixed Job-list cursor position"));
-        }
-        Ok(position)
     }
 
     fn authorize_parent_agent_control(
@@ -1893,10 +2051,10 @@ impl AgentJobRouter for Router {
         capacity: usize,
     ) -> Result<()> {
         let binding = self.finite_binding(owner)?;
-        self.store.finite_job_exposure_reserve(
+        self.store.finite_job_exposure_reserve_new(
             &self.actor,
             &binding,
-            &self.exposure_generation,
+            self.root_pages.generation(),
             canonical_ref,
             capacity.min(self.finite_capacity),
         )?;
@@ -1908,10 +2066,391 @@ impl AgentJobRouter for Router {
         self.store.finite_job_exposure_publish(
             &self.actor,
             &binding,
-            &self.exposure_generation,
+            self.root_pages.generation(),
             canonical_ref,
         )?;
         Ok(())
+    }
+
+    fn list_namespace(&self) -> Option<&str> {
+        Some(self.root_pages.generation())
+    }
+
+    fn foreign_list_host(&self, ctx: &ToolContext, target: &str) -> Result<AgentListHost> {
+        let caller = self.foreign_children_owner(ctx, target)?;
+        if self
+            .store
+            .agent_execution_binding(&ctx.actor, caller.canonical_ref())?
+            != *caller
+        {
+            return Err(FOREIGN_UNAVAILABLE);
+        }
+        // Authorize both exact Views before looking in the live registry. No
+        // resumption, fallback to our own finite host, or target wake.
+        let binding = self.store.agent_execution_binding(&ctx.actor, target)?;
+        let host = self.registered_list_host(target)?;
+        if host.binding() != &binding {
+            return Err(FOREIGN_UNAVAILABLE);
+        }
+        self.verify_foreign_writer(ctx, &host)?;
+        self.check_foreign_list_host(ctx, &host)?;
+        Ok(host)
+    }
+
+    fn check_foreign_list_host(&self, ctx: &ToolContext, target: &AgentListHost) -> Result<()> {
+        let canonical = target.binding().canonical_ref();
+        self.foreign_children_owner(ctx, canonical)?;
+        target.check()?;
+        if self.registered_list_host(canonical)?.id() != target.id() {
+            return Err(FOREIGN_UNAVAILABLE);
+        }
+        Ok(())
+    }
+
+    fn agent_tree_page(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        request: AgentJobListRequest,
+        caller_writer: Option<u64>,
+        inclusive: bool,
+    ) -> Result<aw_tools::jobs_list::AgentTreePage> {
+        self.tree_read(ctx, target, |caller, foreign| {
+            self.root_pages.agent_tree_page(
+                &self.store,
+                &ctx.actor,
+                caller,
+                foreign,
+                request,
+                caller_writer,
+                inclusive,
+                &ctx.cancellation,
+            )
+        })
+    }
+
+    fn agent_tree_scope(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        grant: [u8; 32],
+        caller_writer: Option<u64>,
+        paths: &[Vec<String>],
+        hosts: &[AgentListHost],
+    ) -> Result<[u8; 32]> {
+        if hosts.len() > aw_tools::filesystem::job_manager::MAX_JOB_LIST_PAGE + 1 {
+            return Err(Error::Limit("invalid Agent tree host count"));
+        }
+        self.tree_read(ctx, target, |caller, foreign| {
+            let mut writers = Vec::with_capacity(hosts.len());
+            for host in hosts {
+                if ctx.cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let writer = self.verify_foreign_writer(ctx, host)?;
+                writers.push((host.binding(), writer));
+            }
+            let proof = self.root_pages.agent_tree_scope(
+                &self.store,
+                &ctx.actor,
+                caller,
+                foreign,
+                grant,
+                caller_writer,
+                paths,
+                &writers,
+                &ctx.cancellation,
+            )?;
+            // Retirement fences are local; never recapture a host after the Store proof.
+            for host in hosts {
+                host.check()?;
+            }
+            Ok(proof)
+        })
+    }
+
+    fn turn_tree_page(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        turn: u64,
+        request: AgentJobListRequest,
+        caller_writer: Option<u64>,
+        inclusive: bool,
+    ) -> Result<AgentChildrenPage> {
+        self.tree_read(ctx, target, |caller, foreign| {
+            self.root_pages.turn_tree_page(
+                &self.store,
+                &ctx.actor,
+                caller,
+                foreign,
+                turn,
+                request,
+                caller_writer,
+                inclusive,
+                &ctx.cancellation,
+            )
+        })
+    }
+
+    fn turn_tree_scope(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        turn: u64,
+        grant: [u8; 32],
+        caller_writer: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        self.tree_read(ctx, target, |caller, foreign| {
+            self.root_pages.turn_tree_scope(
+                &self.store,
+                &ctx.actor,
+                caller,
+                foreign,
+                turn,
+                grant,
+                caller_writer,
+                &ctx.cancellation,
+            )
+        })
+    }
+
+    fn foreign_turn_children_page(
+        &self,
+        ctx: &ToolContext,
+        target: &AgentListHost,
+        turn: u64,
+        request: AgentJobListRequest,
+        caller_writer_epoch: Option<u64>,
+    ) -> Result<AgentChildrenPage> {
+        self.foreign_list_read(ctx, target, |caller, writer| {
+            self.root_pages.routed_turn_children_page(
+                &self.store,
+                &ctx.actor,
+                caller,
+                target.binding(),
+                target.id(),
+                writer,
+                turn,
+                request,
+                caller_writer_epoch,
+                &ctx.cancellation,
+            )
+        })
+    }
+
+    fn foreign_turn_children_scope(
+        &self,
+        ctx: &ToolContext,
+        target: &AgentListHost,
+        turn: u64,
+        grant: [u8; 32],
+        caller_writer_epoch: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        self.foreign_list_read(ctx, target, |caller, writer| {
+            self.root_pages.routed_turn_children_scope(
+                &self.store,
+                &ctx.actor,
+                caller,
+                target.binding(),
+                target.id(),
+                writer,
+                turn,
+                grant,
+                caller_writer_epoch,
+                &ctx.cancellation,
+            )
+        })
+    }
+
+    fn foreign_agent_children_page(
+        &self,
+        ctx: &ToolContext,
+        target: &AgentListHost,
+        request: AgentJobListRequest,
+    ) -> Result<AgentChildrenPage> {
+        self.foreign_list_read(ctx, target, |caller, writer| {
+            self.root_pages.routed_agent_children_page(
+                &self.store,
+                &ctx.actor,
+                caller,
+                target.binding(),
+                target.id(),
+                writer,
+                request,
+                &ctx.cancellation,
+                ctx.execution_scope
+                    .as_ref()
+                    .map(|s| s.cancellation())
+                    .as_ref(),
+            )
+        })
+    }
+
+    fn foreign_agent_children_scope(
+        &self,
+        ctx: &ToolContext,
+        target: &AgentListHost,
+        grant: [u8; 32],
+        agents: &[&str],
+    ) -> Result<[u8; 32]> {
+        self.foreign_list_read(ctx, target, |caller, writer| {
+            self.root_pages.routed_agent_children_scope(
+                &self.store,
+                &ctx.actor,
+                caller,
+                target.binding(),
+                target.id(),
+                writer,
+                grant,
+                agents,
+                &ctx.cancellation,
+            )
+        })
+    }
+
+    fn foreign_finite_children_scope(
+        &self,
+        ctx: &ToolContext,
+        target: &AgentListHost,
+        provenance: &FiniteJobProvenance,
+        grant: [u8; 32],
+        caller_writer_epoch: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        let owner = target.binding();
+        Self::check_finite_parent(owner, provenance)?;
+        self.foreign_list_read(ctx, target, |caller, writer| {
+            self.root_pages.routed_finite_children_scope(
+                &self.store,
+                &ctx.actor,
+                caller,
+                owner,
+                target.id(),
+                writer,
+                &provenance.canonical_job_ref,
+                &provenance.initiating_actor,
+                grant,
+                caller_writer_epoch,
+                &ctx.cancellation,
+            )
+        })
+    }
+
+    fn foreign_finite_scope(
+        &self,
+        ctx: &ToolContext,
+        target: &AgentListHost,
+        provenance: &FiniteJobProvenance,
+        grant: [u8; 32],
+    ) -> Result<()> {
+        // Per-row proof of the original producer/publication; the final page
+        // proof reauthorizes both Views and the writer in one Store snapshot.
+        self.check_foreign_list_host(ctx, target)?;
+        self.finite_scope_for(ctx, target.binding(), provenance, grant)?;
+        self.check_foreign_list_host(ctx, target)
+    }
+
+    fn agent_children_page(
+        &self,
+        ctx: &ToolContext,
+        request: AgentJobListRequest,
+    ) -> Result<AgentChildrenPage> {
+        self.root_pages.agent_children_page_cancellable(
+            &self.store,
+            &ctx.actor,
+            self.children_owner(ctx)?,
+            request,
+            &ctx.cancellation,
+            ctx.execution_scope
+                .as_ref()
+                .map(|s| s.cancellation())
+                .as_ref(),
+        )
+    }
+
+    fn agent_children_scope(
+        &self,
+        ctx: &ToolContext,
+        grant: [u8; 32],
+        agents: &[&str],
+    ) -> Result<[u8; 32]> {
+        self.root_pages.agent_children_scope_cancellable(
+            &self.store,
+            &ctx.actor,
+            self.children_owner(ctx)?,
+            grant,
+            agents,
+            &ctx.cancellation,
+        )
+    }
+
+    fn turn_children_page(
+        &self,
+        ctx: &ToolContext,
+        turn_id: u64,
+        request: AgentJobListRequest,
+    ) -> Result<(aw_tools::jobs_list::JobListPage, [u8; 32])> {
+        self.root_pages.turn_children_page(
+            &self.store,
+            &ctx.actor,
+            self.children_owner(ctx)?,
+            turn_id,
+            request,
+        )
+    }
+
+    fn turn_children_scope(
+        &self,
+        ctx: &ToolContext,
+        turn_id: u64,
+        grant: [u8; 32],
+    ) -> Result<[u8; 32]> {
+        self.root_pages.turn_children_scope(
+            &self.store,
+            &ctx.actor,
+            self.children_owner(ctx)?,
+            turn_id,
+            grant,
+        )
+    }
+
+    fn finite_list_scope(
+        &self,
+        ctx: &ToolContext,
+        provenance: &FiniteJobProvenance,
+        grant: [u8; 32],
+        caller_writer_epoch: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        let owner = self.children_owner(ctx)?;
+        Self::check_finite_parent(owner, provenance)?;
+        self.root_pages.finite_list_scope(
+            &self.store,
+            &ctx.actor,
+            owner,
+            &provenance.canonical_job_ref,
+            &provenance.initiating_actor,
+            grant,
+            caller_writer_epoch,
+            &ctx.cancellation,
+            ctx.execution_scope
+                .as_ref()
+                .map(|s| s.cancellation())
+                .as_ref(),
+        )
+    }
+
+    fn finite_children_scope(
+        &self,
+        ctx: &ToolContext,
+        provenance: &FiniteJobProvenance,
+        authority_fingerprint: [u8; 32],
+    ) -> Result<[u8; 32]> {
+        self.finite_scope_for(
+            ctx,
+            self.children_owner(ctx)?,
+            provenance,
+            authority_fingerprint,
+        )
     }
 
     fn release_unpublished_finite(
@@ -1923,7 +2462,7 @@ impl AgentJobRouter for Router {
         self.store.finite_job_exposure_release_unpublished(
             &self.actor,
             &binding,
-            &self.exposure_generation,
+            self.root_pages.generation(),
             canonical_ref,
         )
     }
@@ -1934,10 +2473,6 @@ impl AgentJobRouter for Router {
         request: AgentJobListRequest,
     ) -> AgentJobListFuture<'a> {
         Box::pin(async move {
-            if request.limit == 0 || request.limit > 256 || request.authority_fingerprint == [0; 32]
-            {
-                return Err(Error::Denied("invalid mixed Job-list request"));
-            }
             if ctx.actor != self.actor || ctx.identity.actor != self.actor {
                 return Err(Error::Denied(
                     "mixed Job-list principal differs from durable Session owner",
@@ -1946,43 +2481,9 @@ impl AgentJobRouter for Router {
             let current = Self::current_agent(ctx)?;
             let current_binding = self.binding_for_agent_ref(&current)?;
 
-            let cursor = request
-                .cursor
-                .as_deref()
-                .map(|cursor| {
-                    self.decode_list_cursor(cursor, &current_binding, request.authority_fingerprint)
-                })
-                .transpose()?;
-            let mut page = self.store.job_exposure_page(
-                &self.actor,
-                &current_binding,
-                &self.exposure_generation,
-                cursor,
-                request.limit.saturating_add(1),
-            )?;
-            let has_more = page.len() > request.limit;
-            if has_more {
-                page.truncate(request.limit);
-            }
-            let items = page
-                .iter()
-                .map(|item| {
-                    Ok(AgentJobListItem {
-                        reference: item.canonical_ref.clone(),
-                        after_cursor: self.encode_list_cursor(
-                            &current_binding,
-                            request.authority_fingerprint,
-                            item.position,
-                        )?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let next_cursor = if has_more {
-                items.last().map(|item| item.after_cursor.clone())
-            } else {
-                None
-            };
-            Ok(Some(AgentJobListPage { items, next_cursor }))
+            self.root_pages
+                .page(&self.store, &ctx.actor, &current_binding, request)
+                .map(Some)
         })
     }
 
@@ -2228,12 +2729,7 @@ impl AgentJobRouter for Router {
                 ));
             }
             self.publish_revision(&binding)?;
-            Ok(Some(ToolOutput::text(format!(
-                "{canonical} subscription={} generation={}{}",
-                if update.active { "active" } else { "cleared" },
-                update.generation,
-                if update.changed { "" } else { " unchanged" },
-            ))))
+            Ok(Some(ToolOutput::text(format!("{canonical} {update}"))))
         })
     }
 
@@ -2851,6 +3347,310 @@ mod tests {
         );
     }
 
+    #[test]
+    fn finite_route_requires_exact_store_service_tools_and_registration() {
+        let actor = PrincipalId::new("local").unwrap();
+        let store = SessionStore::in_memory().unwrap();
+        let (caller, caller_branch) = store.create(&actor, "caller", binding()).unwrap();
+        let caller = store
+            .agent_binding(&actor, &caller.id, &caller_branch.id)
+            .unwrap();
+        let ctx = context(&actor, &caller, ToolEffect::Read);
+        let (session, branch) = store.create(&actor, "target", binding()).unwrap();
+        let target = Router::canonical(
+            &store
+                .agent_binding(&actor, &session.id, &branch.id)
+                .unwrap(),
+        );
+        let router = Arc::new(Router::new(store.clone(), actor.clone(), 8).unwrap());
+        let mut tools = aw_tools_adapter::LocalToolOptions::new(
+            std::env::temp_dir(),
+            aw_tools_adapter::ToolMode::Off,
+        );
+        tools.selected_tools = vec!["jobs_subscribe".into()];
+        tools.agent_jobs.replace(router.clone()).unwrap();
+        let configure = || {
+            aw_tools_adapter::configure_with_runtime(
+                Agent::builder(
+                    Arc::new(HistoryProvider),
+                    AgentOptions::new("fixture", "model"),
+                ),
+                actor.clone(),
+                &tools,
+            )
+            .unwrap()
+        };
+        let configured = configure();
+        let jobs = configured.job_runtime.unwrap();
+        let mut agent = configured.builder.build().unwrap();
+        let (view, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
+        agent
+            .load_history(view.history, Some(Arc::new(journal)))
+            .unwrap();
+        agent
+            .bind_execution_owner(store.agent_execution_binding(&actor, &target).unwrap())
+            .unwrap();
+        let owner = || {
+            actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
+                .unwrap()
+        };
+        let original = owner();
+        let other_service = owner(); // same Store/session/branch, different live Actor
+        let authority = agent.tool_binding_authority();
+        let wake = Arc::new(CountingWake::default());
+        let capture = || router.foreign_list_host(&ctx, &target);
+        router
+            .register_live_owner_with_wake(
+                &target,
+                original.clone(),
+                Some(wake.clone()),
+                authority.clone(),
+            )
+            .unwrap();
+        assert!(
+            capture().is_err(),
+            "bare live owner cannot expose even an empty page"
+        );
+        assert!(router
+            .attach_finite_list_host(&target, &other_service, &jobs)
+            .is_err());
+        let independent = configure();
+        let other_tools = independent.builder.tool_binding_authority();
+        let other_jobs = independent.job_runtime.unwrap();
+        aw_agent_core::InvocationScopeLifecycle::replace_scope(
+            other_jobs.as_ref(),
+            None,
+            Some(&InvocationScope {
+                session_id: session.id.clone(),
+                branch_id: branch.id.clone(),
+            }),
+        )
+        .unwrap();
+        assert!(router
+            .attach_finite_list_host(&target, &original, &other_jobs)
+            .is_err());
+        assert!(capture().is_err());
+        router
+            .attach_finite_list_host(&target, &original, &jobs)
+            .unwrap();
+        let first = capture().unwrap();
+        let retained_first = first.clone();
+        router
+            .attach_finite_list_host(&target, &original, &jobs)
+            .unwrap();
+        assert_eq!(capture().unwrap().id(), first.id());
+        assert!(!router
+            .register_live_owner_with_wake_if_absent(
+                &target,
+                other_service.clone(),
+                None,
+                authority.clone()
+            )
+            .unwrap());
+        assert!(!router.clear_live_owner_if(&target, &other_service).unwrap());
+        assert!(router
+            .attach_finite_list_host(&target, &other_service, &jobs)
+            .is_err());
+        // A failed replacement cannot drop the existing registration or briefly
+        // install the independent registry's runtime at these coordinates.
+        assert!(router
+            .register_live_owner_with_jobs(
+                &target,
+                other_service.clone(),
+                None,
+                authority.clone(),
+                Some(&other_jobs)
+            )
+            .is_err());
+        assert!(router
+            .register_live_owner_with_jobs(
+                &target,
+                original.clone(),
+                None,
+                other_tools,
+                Some(&other_jobs)
+            )
+            .is_err());
+        assert_eq!(capture().unwrap().id(), first.id());
+        for invalid in [
+            ".",
+            "a:target",
+            &Router::canonical(&caller),
+            &format!("{target}/t:1"),
+        ] {
+            assert!(router
+                .register_live_owner(invalid, original.clone(), authority.clone())
+                .is_err());
+        }
+        let other_store =
+            Router::new(SessionStore::in_memory().unwrap(), actor.clone(), 8).unwrap();
+        assert!(other_store
+            .register_live_owner(&target, original.clone(), authority.clone())
+            .is_err());
+        assert!(router
+            .foreign_list_host(
+                &context(&actor, &caller, ToolEffect::Read),
+                &Router::canonical(&caller)
+            )
+            .is_err());
+        let mut unjournaled = ctx.clone();
+        unjournaled.scope = None;
+        assert!(router.foreign_list_host(&unjournaled, &target).is_err());
+        assert!(router
+            .check_foreign_list_host(&unjournaled, &first)
+            .is_err());
+        let mut impostor = ctx.clone();
+        impostor.execution_owner = Some(
+            AgentExecutionBinding::from_trusted_host(
+                Router::canonical(&caller),
+                session.id.clone(),
+                branch.id.clone(),
+            )
+            .unwrap(),
+        );
+        impostor.scope = Some(InvocationScope {
+            session_id: session.id.clone(),
+            branch_id: branch.id.clone(),
+        });
+        assert!(router.foreign_list_host(&impostor, &target).is_err());
+        retained_first.check().unwrap(); // rejected mutations did not retire the handle
+        let install_same = || {
+            router
+                .register_live_owner_with_jobs(
+                    &target,
+                    original.clone(),
+                    None,
+                    authority.clone(),
+                    Some(&jobs),
+                )
+                .unwrap();
+        };
+        install_same();
+        let second = capture().unwrap();
+        let retained_second = second.clone();
+        assert_ne!(first.id(), second.id());
+        assert!(router.check_foreign_list_host(&ctx, &first).is_err());
+        assert!(matches!(retained_first.check(), Err(Error::Denied(_))));
+        retained_second.check().unwrap();
+        assert!(router.clear_live_owner_if(&target, &original).unwrap());
+        assert!(matches!(retained_second.check(), Err(Error::Denied(_))));
+        assert!(router.check_foreign_list_host(&ctx, &second).is_err());
+        assert!(capture().is_err());
+        install_same();
+        capture().unwrap().check().unwrap();
+        for retired in [retained_first, retained_second] {
+            assert!(matches!(retired.check(), Err(Error::Denied(_))));
+        }
+        assert_eq!(wake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn finite_children_scope_requires_exact_caller_and_execution_binding() {
+        let actor = PrincipalId::new("local").unwrap();
+        let store = SessionStore::in_memory().unwrap();
+        let (session, branch) = store.create(&actor, "caller", binding()).unwrap();
+        let binding = store
+            .agent_binding(&actor, &session.id, &branch.id)
+            .unwrap();
+        let owner = FiniteExposureOwner {
+            canonical_agent_ref: Router::canonical(&binding),
+            actor: actor.as_str().into(),
+            session_id: session.id,
+            branch_id: branch.id,
+        };
+        let root = format!("{}/t:1/j:graph", owner.canonical_agent_ref);
+        let router = Router::new(store, actor.clone(), 8).unwrap();
+        router.reserve_finite(&owner, &root, 8).unwrap();
+        assert!(matches!(
+            router.reserve_finite(&owner, &root, 8),
+            Err(Error::Conflict(_))
+        ));
+        router.publish_finite(&owner, &root).unwrap();
+        assert!(matches!(
+            router.reserve_finite(&owner, &root, 8),
+            Err(Error::Conflict(_))
+        ));
+        let mut ctx = context(&actor, &binding, ToolEffect::Read);
+        let provenance = FiniteJobProvenance {
+            canonical_job_ref: root,
+            original_agent_ref: owner.canonical_agent_ref.clone(),
+            original_turn: 1,
+            initiating_actor: actor.as_str().into(),
+        };
+        let check = |ctx: &ToolContext| router.finite_children_scope(ctx, &provenance, [1; 32]);
+        let proof = check(&ctx).unwrap();
+        let list_scope = |epoch| router.finite_list_scope(&ctx, &provenance, [1; 32], epoch);
+        assert_eq!(list_scope(None).unwrap(), proof);
+        let epoch = router
+            .store
+            .workspace_writer(&actor, None, &session.workspace_id)
+            .unwrap()
+            .writer_epoch;
+        assert_ne!(list_scope(Some(epoch)).unwrap(), proof);
+        assert!(matches!(
+            list_scope(Some(epoch + 1)),
+            Err(Error::Conflict(_))
+        ));
+        for mismatch in [
+            FiniteJobProvenance {
+                initiating_actor: "internal:fixture:other".into(),
+                ..provenance.clone()
+            },
+            FiniteJobProvenance {
+                original_turn: 2,
+                ..provenance.clone()
+            },
+            FiniteJobProvenance {
+                original_agent_ref: "/d:0/i:0/p:0/a:other".into(),
+                ..provenance.clone()
+            },
+        ] {
+            assert!(matches!(
+                router.finite_list_scope(&ctx, &mismatch, [1; 32], None),
+                Err(Error::Denied(_))
+            ));
+            assert!(matches!(
+                router.finite_children_scope(&ctx, &mismatch, [1; 32]),
+                Err(Error::Denied(_))
+            ));
+        }
+        ctx.scope.as_mut().unwrap().session_id = "other-session".into();
+        assert!(matches!(check(&ctx), Err(Error::Denied(_))));
+        ctx.scope = None;
+        assert_eq!(check(&ctx).unwrap(), proof); // Exact explicit owner is still required.
+        ctx.execution_owner = None;
+        assert!(matches!(check(&ctx), Err(Error::Denied(_))));
+        for (canonical, session, branch) in [
+            (
+                "/d:0/i:0/p:0/a:other",
+                owner.session_id.as_str(),
+                owner.branch_id.as_str(),
+            ),
+            (
+                &owner.canonical_agent_ref,
+                "other-session",
+                owner.branch_id.as_str(),
+            ),
+            (
+                &owner.canonical_agent_ref,
+                owner.session_id.as_str(),
+                "main",
+            ), // name is not ID
+        ] {
+            ctx.execution_owner = Some(
+                aw_agent_core::AgentExecutionBinding::from_trusted_host(canonical, session, branch)
+                    .unwrap(),
+            );
+            assert!(matches!(check(&ctx), Err(Error::Denied(_))));
+        }
+        let other = PrincipalId::new("internal:fixture:other").unwrap();
+        ctx = context(&actor, &binding, ToolEffect::Read);
+        ctx.identity.actor = other.clone();
+        assert!(matches!(check(&ctx), Err(Error::Denied(_))));
+        ctx = context(&other, &binding, ToolEffect::Read);
+        assert!(matches!(check(&ctx), Err(Error::Denied(_))));
+    }
+
     #[tokio::test]
     async fn mixed_list_pages_interleave_agent_and_finite_positions_and_fence_cursor_authority() {
         let actor = PrincipalId::new("local").unwrap();
@@ -2867,6 +3667,8 @@ mod tests {
             session_id: first.session_id.clone(),
             branch_id: first.branch_id.clone(),
         };
+        let late = format!("{}/t:1/j:late", Router::canonical(&first));
+        router.reserve_finite(&finite_owner, &late, 8).unwrap();
         router
             .reserve_finite(&finite_owner, &finite_ref, 8)
             .unwrap();
@@ -2904,6 +3706,21 @@ mod tests {
             .clone()
             .expect("third older Agent root requires a continuation");
 
+        // Older reservation, newer publication: only a fresh list may see it.
+        router.publish_finite(&finite_owner, &late).unwrap();
+        let fresh = router
+            .list(
+                &ctx,
+                AgentJobListRequest {
+                    cursor: None,
+                    limit: 8,
+                    authority_fingerprint: authority,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(fresh.items.iter().any(|item| item.reference == late));
         let second_page = router
             .list(
                 &ctx,
@@ -2934,8 +3751,23 @@ mod tests {
                 .is_err(),
             "jobs_list authority rotation must invalidate old cursor"
         );
-        let mut tampered = cursor;
-        tampered.push('A');
+        assert!(
+            router
+                .list(
+                    &context(&actor, &second, ToolEffect::Read),
+                    AgentJobListRequest {
+                        cursor: Some(cursor.clone()),
+                        limit: 2,
+                        authority_fingerprint: authority,
+                    }
+                )
+                .await
+                .is_err(),
+            "same Project and grant do not retarget a cursor to another Agent"
+        );
+        let mut tampered = URL_SAFE_NO_PAD.decode(cursor).unwrap();
+        *tampered.last_mut().unwrap() ^= 1;
+        let tampered = URL_SAFE_NO_PAD.encode(tampered);
         assert!(
             router
                 .list(

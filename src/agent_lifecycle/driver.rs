@@ -295,9 +295,12 @@ impl BoundAgentDriver {
             return Err(Error::Denied("bound driver requires its original Agent"));
         }
         let (wake, receiver) = channel();
-        close
-            .router
-            .attach_live_wake(&close.canonical_ref, &close.owner, wake.clone())?;
+        close.router.attach_capabilities(
+            &close.canonical_ref,
+            &close.owner,
+            Some(wake.clone()),
+            close.jobs.as_ref(),
+        )?;
         Self::spawn_registered(agent, selection, close, wake, receiver, resolver)
     }
 
@@ -451,20 +454,15 @@ pub(super) fn activate(
 ) -> Result<Option<ActivatedHostAgent>> {
     close.owner.verify_rpc_agent(&agent)?;
     let (wake, receiver) = channel();
-    match close.router.register_live_owner_with_wake_if_absent(
+    if !close.router.install_live_owner(
         &close.canonical_ref,
         close.owner.clone(),
         Some(wake.clone()),
         agent.tool_binding_authority(),
-    ) {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
-        Err(error) => {
-            let _ = close
-                .router
-                .clear_live_owner_if(&close.canonical_ref, &close.owner);
-            return Err(error);
-        }
+        close.jobs.as_ref(),
+        true,
+    )? {
+        return Ok(None);
     }
     let driver =
         BoundAgentDriver::spawn_registered(agent, selection, close, wake.clone(), receiver, None)?;

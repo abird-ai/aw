@@ -679,6 +679,8 @@ impl HostAgentActivation {
         builder: aw_agent_core::AgentBuilder,
         mut tools: aw_tools_adapter::LocalToolOptions,
     ) -> Result<aw_tools_adapter::ConfiguredLocalTools> {
+        // The child's exact-actor facade must never retarget its parent's runtime.
+        tools.agent_jobs = Default::default();
         tools.agent_jobs.replace(self.router.clone())?;
         let event_slot = Arc::new(aw_tools_adapter::events::EventRouterSlot::default());
         event_slot.replace(self.router.clone())?;
