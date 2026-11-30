@@ -3110,7 +3110,7 @@ Get, accepted replay despite later revision changes, and unchanged output owners
 Exact source identities, commands and twenty-six focused tests are in TODO.
 Generic invocation, callback lifetime and broader foundation gates remain open.
 
-### Implemented typed finite Process input (uncommitted)
+### Implemented typed finite Process input (`05ac5f3`)
 
 `finite_job_send::{FiniteJobSend<'a>, FiniteJobInput<'a>}` exposes one borrowed
 Text or EOF request through `JobRuntime::send_finite(&ToolContext, request)`.
@@ -3170,6 +3170,71 @@ and observes exact retained byte count with jobs_read/jobs_ack absent. The lates
 TODO records focused queue/regrant/replay/failure tests and strict feature checks.
 Generic invocation, Hook/Context execution ports, callback expiry, causal limits,
 selection/State/retirement and full HP-1–3/V1–V7 remain open.
+
+### Implemented typed unified Job listing (uncommitted)
+
+`jobs_list::JobsList<'a>` and `JobRuntime::list_jobs(&ToolContext, request)`
+expose the existing metadata-only list of exposed Job roots, newest first.
+The request contains only an optional borrowed opaque cursor and optional limit.
+Cursor length is 1–512 bytes when present; limit is 1 through the configured host
+ceiling, defaulting to the smaller of that ceiling and 20. The model-facing
+jobs_list branch delegates to this same operation.
+
+```rust
+use aw_tools_adapter::jobs_list::JobsList;
+
+let page = runtime.list_jobs(
+    &tool_context,
+    JobsList {
+        cursor: previous_cursor.as_deref(),
+        limit: Some(3),
+    },
+).await?;
+// Status rows and any "more cursor=..." marker share the original result budget.
+```
+
+The original durable Store/router owns mixed Agent/finite exposure order and its
+opaque cursors. The standalone finite path uses the existing ExposureIndex and
+JobManager. Agent rows remain current projections from the captured original
+router; finite rows retain original status and canonical provenance. The operation
+creates no second index, status owner, replay ledger or authority registry.
+
+One JobListRead captures the exact independent jobs_list Read binding and original
+runtime generation, host, namespace and execution owner before router work. It
+checks original ToolPolicy and Actor authority before and after each awaited list
+or Agent-status observation and again before returning the completed projection.
+Invocation and causal cancellation interrupt observation. Regrant cannot reopen
+the captured grant or revive an old cursor. No authority/runtime guard crosses
+an await. The original router remains captured for the whole call; its Store and
+current ACL checks remain authoritative.
+
+Listing needs neither jobs_get nor jobs_read, jobs_ack, jobs_cancel or producer
+payload permission. It reads no payload, creates no delivered-prefix credit and
+does not acknowledge, release or cancel retained work. A native Read error keeps
+the original Agent's interrupted/no-output journal semantics; it is not a
+fabricated successful error receipt.
+
+Both paths use a cursor after each consumed root. The whole byte budget includes
+every emitted row, finite provenance, separators and continuation marker. A row
+that does not fit stays ahead of the returned cursor instead of being silently
+skipped. Known retired/unavailable finite roots consume their original position;
+unexpected owner/projection failures remain errors. With no consumed position,
+an oversized first row returns Limit rather than a nonadvancing cursor. If earlier
+unavailable positions were consumed, continuation may advance across those
+positions while retaining the unrendered live row for the next page.
+
+This preserves stable original ordering and current per-owner authorization; it
+does not establish an atomic snapshot across all owners or one atomic ACL
+publication boundary. Target-ref and query-scope selection, tree listing,
+publication high-water snapshots, restore semantics and ancestor migration remain
+open. Generic invocation, Hook/Context execution ports, callback expiry, root causal
+limits, broader selection/State/retirement and full HP-1–3/V1–V7 remain open.
+
+The latest [TODO checkpoint](TODO.md) records the admitted finite and actual
+Store/router mixed consumers, focused paging/authority/retirement cases, corrected
+fixture assumptions, executed validation versus retained evidence, and exact scope.
+Typed Process input is signed in 05ac5f3; earlier signed finite operations remain
+unchanged.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

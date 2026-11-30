@@ -1757,7 +1757,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - Get is signed in 60a2840; ACK/Finish remain signed in e434b0f. Broader native ports,
   callback expiry, causal limits, selection/State/retirement and HP-1–3 remain open.
 
-### Implemented typed finite Process input (uncommitted)
+### Implemented typed finite Process input (`05ac5f3`)
 
 - FiniteJobSend/FiniteJobInput/JobRuntime::send_finite share the original finite
   Text/EOF owner with jobs_send. Process root/node targeting, bounded bytes,
@@ -1780,6 +1780,38 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   is 5abaf42; signed Read/Get/Through-ACK/Finish remain unchanged. Generic ports,
   callback expiry, causal limits, broader selection/State/retirement and HP-1–3
   remain open.
+
+### Implemented typed unified Job listing (uncommitted)
+
+- JobsList/JobRuntime::list_jobs share the existing jobs_list cursor/limit contract:
+  exposed roots newest first, bounded opaque cursors and configured page ceiling.
+  The original durable Store/router owns mixed order; the existing ExposureIndex
+  and JobManager own the standalone finite path. No second list or lifecycle owner.
+- JobListRead retains independent exact jobs_list Read authority and original
+  namespace/generation/host/execution owner before router callbacks. ToolPolicy,
+  Actor authority and scope are rechecked around every awaited observation and
+  before disclosure; invocation and causal cancellation stop the read. Original
+  authority/runtime guards never cross awaits, and old grants/cursors cannot
+  revive through regrant.
+- Current Agent status/ACL projection stays with the captured original router;
+  finite status/provenance stays with its original Job owner. No jobs_get or
+  payload/producer grant is inferred or required. Listing adds no output read,
+  delivered-prefix credit, ACK, release or cancellation.
+- Shared byte-budget projection advances only after consumed roots. It reserves
+  continuation bytes, retains an unrendered live row ahead of the cursor, and
+  advances across known absent finite owners. An oversized first live row with
+  no consumed position returns Limit; unexpected owner/projection faults stay
+  errors. This fixes finite fallback paging that could skip budget-trimmed rows.
+- Listing preserves current per-owner access, not an atomic multi-owner snapshot
+  or atomic ACL publication boundary. Target ref/query scope/tree selection,
+  publication high-water snapshots, restore semantics and ancestor migration
+  remain open.
+- The latest [TODO checkpoint](TODO.md) owns executed validation versus retained
+  evidence, native finite/mixed consumers, corrected fixture assumptions and
+  exact scope. No uncompleted qualification is implied here. Process input is
+  signed in 05ac5f3; all earlier signed finite operations remain preserved.
+  Generic ports, callback expiry, root causal limits, broader selection/State/
+  retirement and full HP-1–3/V1–V7 remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

@@ -6,7 +6,41 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
 
-## Current signed Cancel and typed Send checkpoint — 2026-11-30
+## Current signed Send and typed List checkpoint — 2026-11-30
+
+The user-authorized seventeen-path Send checkpoint is signed as
+`05ac5f3ef4749d6ac5bd21e5bc79b1110077b92b`
+(`feat(jobs): expose typed finite input through the original owner`), exact parent
+`5abaf42f23ee8ff9c350fef80c6bfd7555e3e94f`. Configured signing, exact paths and
+unrelated staging were preserved; signature/tree/parent were verified.
+
+**Typed unified Jobs List is qualified and uncommitted.** The borrowed public
+request shares original finite/Agent exposure owners with jobs_list. Exact
+independent jobs_list Read, original namespace/owner and both cancellation sources
+survive router waits. Whole-budget pagination advances only past consumed roots,
+handles retired output and preserves earlier rows before an oversized later row.
+It grants no payload, delivery credit, ACK or release and adds no index/ledger.
+
+**17 focused tests passed (eight new)**, including an actual admitted native
+jobs_list-only 512-byte consumer and a real SessionStore/AW Router mixed consumer.
+Strict adapter Clippy and default/minimal CLI passed. The initial Read-denial
+fixture was corrected to original Interrupted/no-output semantics. Minimal retains
+two existing warnings. Prior unchanged aw-tools/kernel/dependency and Send-specific
+checks remain retained evidence. Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified.
+
+Main is **28 ahead / 0 behind** recorded origin/main f33c8c2. Current scope is
+**16 paths: nine Rust + seven docs; fourteen tracked modifications, two new files,
+empty owned index**. All five owned jobs are terminal, consumed and ACKed.
+No fetch/push or second commit; unrelated/UX staging and physical Sandbox remain
+untouched. Signed finite operations and original reconciliation remain intact.
+
+Use [comprehensive §19](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#19-signed-send-and-typed-list-continuation)
+and the latest [live-plan TODO](../plans/live-programmable-harness-2026-11-28/TODO.md)
+for exact hashes, commands, scope and next boundary. Revalidate List, then qualify
+typed finite Subscribe through the existing source-wake/replay owner. Broader
+List ref/scope/tree/high-water/restore contracts and full HP-1–3/V1–V7 remain open.
+
+## Prior signed Cancel and typed Send checkpoint — 2026-11-30
 
 The user-authorized fifteen-path Cancel checkpoint is signed as
 `5abaf42f23ee8ff9c350fef80c6bfd7555e3e94f`

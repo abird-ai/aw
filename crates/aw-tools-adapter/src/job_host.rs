@@ -68,6 +68,17 @@ pub struct FiniteJobProvenance {
     pub initiating_actor: String,
 }
 
+pub(crate) struct FiniteJobListItem {
+    /// A published position remains consumable after its status is retired.
+    pub snapshot: Option<Snapshot>,
+    pub after_cursor: String,
+}
+
+pub(crate) struct FiniteJobListPage {
+    pub items: Vec<FiniteJobListItem>,
+    pub next_cursor: Option<String>,
+}
+
 fn job_admission_error(error: JobManagerError) -> Error {
     match error {
         JobManagerError::Capacity => Error::Limit("live Job capacity exhausted"),
@@ -1147,6 +1158,60 @@ impl JobHost {
         Ok((id, node))
     }
 
+    /// Resolve one listed root without treating a failed manager as retention.
+    /// The general resolver keeps its existing disclosure/error contract.
+    pub(crate) fn list_job_snapshot(&self, requested: &str) -> Result<Option<Snapshot>> {
+        let (id, expected_turn) = if let Ok(flat) = JobRef::parse(requested) {
+            if flat.node().is_some() {
+                return Err(Error::Protocol(
+                    "jobs_list durable index contains descendant ref",
+                ));
+            }
+            (flat.job().as_str().to_owned(), None)
+        } else {
+            let parsed = ExecutionRef::parse(requested)
+                .map_err(|_| Error::Denied("invalid execution ref"))?;
+            let owner = self.bound_agent_ref()?;
+            let resolved = parsed
+                .resolve(Some(&owner), None)
+                .map_err(|_| Error::Denied("execution ref needs unavailable context"))?;
+            if resolved.agent_ref() != &owner {
+                return Err(Error::Denied("Job ref is outside the current Agent"));
+            }
+            match resolved.suffix() {
+                [ExecutionSegment::Turn(turn), ExecutionSegment::Job(job)] => {
+                    (job.as_str().to_owned(), Some(turn.as_str().to_owned()))
+                }
+                [ExecutionSegment::Turn(_), ExecutionSegment::Job(_), ExecutionSegment::Node(_)] => {
+                    return Err(Error::Protocol(
+                        "jobs_list durable index contains descendant ref",
+                    ))
+                }
+                _ => {
+                    return Err(Error::Denied(
+                        "finite Job ref must be j:<job>[/n:<coordinate>]",
+                    ))
+                }
+            }
+        };
+        let snapshot = match self.manager.get(&id) {
+            Ok(snapshot) => snapshot,
+            Err(JobManagerError::NotFound | JobManagerError::NotExposed) => return Ok(None),
+            Err(_) => return Err(Error::Protocol("published finite Job owner is unavailable")),
+        };
+        if let Some(expected_turn) = expected_turn {
+            let task = match self.manager.task_binding(&id) {
+                Ok(task) => task,
+                Err(JobManagerError::NotFound | JobManagerError::NotExposed) => return Ok(None),
+                Err(_) => return Err(Error::Protocol("published finite Job owner is unavailable")),
+            };
+            if expected_turn != task.turn_id.to_string() {
+                return Err(Error::Denied("Job ref Turn does not match retained Job"));
+            }
+        }
+        Ok(Some(snapshot))
+    }
+
     fn cursor_mac(&self, actor: &PrincipalId, payload: &[u8]) -> Result<[u8; 32]> {
         let binding = self
             .authority
@@ -1243,6 +1308,43 @@ impl JobHost {
             .map(|cursor| self.encode_list_cursor(actor, cursor))
             .transpose()?;
         Ok((jobs, next))
+    }
+
+    /// Preserve each original exposure position so a bounded renderer can stop
+    /// before an unconsumed row without skipping the rest of the fetched page.
+    pub(crate) fn list_jobs_page(
+        &self,
+        actor: &PrincipalId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<FiniteJobListPage> {
+        let cursor = cursor
+            .map(|value| self.decode_list_cursor(actor, value))
+            .transpose()?;
+        let (exposures, next_cursor) = self.exposure.list(cursor.as_ref(), limit)?;
+        let mut items = Vec::with_capacity(exposures.len());
+        for exposure in exposures {
+            let after_cursor = self.encode_list_cursor(actor, &exposure.cursor())?;
+            let snapshot = match exposure.owner {
+                ExposureOwner::Finite(id) => match self.manager.get(&id) {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(JobManagerError::NotFound | JobManagerError::NotExposed) => None,
+                    Err(_) => return Err(Error::Protocol("published finite Job owner is unavailable")),
+                },
+                ExposureOwner::Agent(_) => return Err(Error::Protocol(
+                    "Agent exposure reached finite Job projection before Agent routing was installed",
+                )),
+            };
+            items.push(FiniteJobListItem {
+                snapshot,
+                after_cursor,
+            });
+        }
+        let next_cursor = next_cursor
+            .as_ref()
+            .map(|cursor| self.encode_list_cursor(actor, cursor))
+            .transpose()?;
+        Ok(FiniteJobListPage { items, next_cursor })
     }
 
     fn input_binding(
@@ -4058,6 +4160,117 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn typed_jobs_list_host_preserves_every_position_across_retirement() {
+        let temp = Temp::new();
+        fs::write(temp.workspace.join("a.txt"), "list fixture\n").unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let agent = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        let host = host(&temp, &agent, Limits::default());
+        let mut ctx = context(&agent, actor.clone(), "list-root");
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            ctx.call_id = format!("list-root-{index}");
+            let prepared = host
+                .prepare(
+                    &ctx,
+                    &serde_json::json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+                )
+                .unwrap();
+            let id = host.admit(prepared).unwrap();
+            host.expose(&id).unwrap();
+            ids.push(id);
+        }
+        let full = host.list_jobs_page(&actor, None, 3).unwrap();
+        assert!(full.next_cursor.is_none());
+        assert_eq!(
+            full.items
+                .iter()
+                .map(|item| item.snapshot.as_ref().unwrap().id.clone())
+                .collect::<Vec<_>>(),
+            ids.iter().rev().cloned().collect::<Vec<_>>()
+        );
+        // Even the final fetched page can be cut at any rendered row. Resume
+        // from that row, never from the end of the larger fetched page.
+        let remaining = host
+            .list_jobs_page(&actor, Some(&full.items[0].after_cursor), 3)
+            .unwrap();
+        assert_eq!(remaining.items.len(), 2);
+        assert_eq!(remaining.items[0].snapshot.as_ref().unwrap().id, ids[1]);
+        assert_eq!(remaining.items[1].snapshot.as_ref().unwrap().id, ids[0]);
+
+        let flat = host.job_ref(&ids[1], None).unwrap().to_string();
+        let canonical = host.execution_ref(&ids[1], None).unwrap().canonical();
+        for reference in [&flat, &canonical] {
+            assert_eq!(
+                host.list_job_snapshot(reference).unwrap().unwrap().id,
+                ids[1]
+            );
+        }
+        assert!(matches!(
+            host.list_job_snapshot(&format!("{flat}/n:1")),
+            Err(Error::Protocol(
+                "jobs_list durable index contains descendant ref"
+            ))
+        ));
+        assert!(matches!(
+            host.list_job_snapshot(&canonical.replace("/t:1/", "/t:2/")),
+            Err(Error::Denied("Job ref Turn does not match retained Job"))
+        ));
+        assert!(matches!(
+            host.list_job_snapshot(&canonical.replace("/a:0/", "/a:other/")),
+            Err(Error::Denied("Job ref is outside the current Agent"))
+        ));
+        host.cancel(&ids[1]).unwrap();
+        let sequence = host.manager.current_sequence(&ids[1]).unwrap() + 1;
+        host.manager
+            .skip(&ids[1], 1, sequence, |_, _| Ok(()))
+            .unwrap();
+        host.manager.expire_terminal(&ids[1]).unwrap();
+        assert!(host.list_job_snapshot(&flat).unwrap().is_none());
+        assert!(host.list_job_snapshot(&canonical).unwrap().is_none());
+        let first = host.list_jobs_page(&actor, None, 1).unwrap();
+        assert_eq!(first.items[0].snapshot.as_ref().unwrap().id, ids[2]);
+        assert_eq!(
+            first.next_cursor.as_ref(),
+            Some(&first.items[0].after_cursor)
+        );
+        let retired = host
+            .list_jobs_page(&actor, first.next_cursor.as_deref(), 1)
+            .unwrap();
+        assert!(retired.items[0].snapshot.is_none());
+        assert_eq!(retired.items[0].after_cursor, full.items[1].after_cursor);
+        assert_eq!(
+            retired.next_cursor.as_ref(),
+            Some(&retired.items[0].after_cursor)
+        );
+        let last = host
+            .list_jobs_page(&actor, retired.next_cursor.as_deref(), 1)
+            .unwrap();
+        assert_eq!(last.items[0].snapshot.as_ref().unwrap().id, ids[0]);
+        assert!(last.next_cursor.is_none());
+        assert!(host
+            .list_jobs_page(&actor, Some(&last.items[0].after_cursor), 1)
+            .unwrap()
+            .items
+            .is_empty());
+        assert!(
+            matches!(
+                host.list_jobs(&actor, None, 3),
+                Err(Error::Protocol("published finite Job owner is unavailable"))
+            ),
+            "legacy status projection behavior remains unchanged"
+        );
+
+        host.exposure.publish_agent("/d:0/i:0/p:0/a:other").unwrap();
+        assert!(matches!(
+            host.list_jobs_page(&actor, None, 1),
+            Err(Error::Protocol(
+                "Agent exposure reached finite Job projection before Agent routing was installed"
+            ))
+        ));
     }
 
     fn pending_cancel_fixture(temp: &Temp) -> (Arc<JobHost>, String) {

@@ -8,6 +8,7 @@ use aw_tools_adapter::{
     finite_job_read::{FiniteJobRead, JobReadEncoding},
     finite_job_send::{FiniteJobInput, FiniteJobSend},
     job_runtime::JobRuntime,
+    jobs_list::JobsList,
     LocalToolOptions, ToolMode,
 };
 use serde_json::{json, Value};
@@ -77,6 +78,7 @@ enum Reply {
     Cancel,
     Send,
     SendEof,
+    List,
     Done,
 }
 struct Script {
@@ -164,6 +166,7 @@ impl Provider for Script {
                     };
                     (name, arguments)
                 }
+                Reply::List => ("list_payload", json!({})),
                 Reply::Done => {
                     sink("done")?;
                     return Ok(ModelReply {
@@ -1319,5 +1322,288 @@ async fn admitted_native_send_replays_text_and_eof_without_output_read_authority
             .unwrap()
             .is_error
     );
+    assert!(!agent.needs_reconciliation());
+}
+
+struct NativeList {
+    runtime: Arc<JobRuntime>,
+    journal: Arc<AuditJournal>,
+    entered: Arc<AtomicUsize>,
+    first_cursor: Arc<Mutex<Option<String>>>,
+}
+impl Tool for NativeList {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "list_payload".into(),
+            description: "List original finite Jobs without reading their output".into(),
+            parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
+            effect: ToolEffect::Read,
+        }
+    }
+    fn result_ceiling_bytes(&self) -> usize {
+        512
+    }
+    fn validate(&self, arguments: &Value) -> Result<()> {
+        if arguments
+            .as_object()
+            .is_some_and(|object| object.is_empty())
+        {
+            Ok(())
+        } else {
+            Err(Error::Denied("expected empty listing arguments"))
+        }
+    }
+    fn execute<'a>(&'a self, ctx: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            assert!(self.journal.entries.lock().unwrap().iter().any(|entry| {
+                matches!(entry, JournalEntry::ToolStarted { record, source: Some(_) }
+                    if record.call.id == ctx.call_id && record.call.name == "list_payload")
+            }));
+            assert_eq!(ctx.effect, ToolEffect::Read);
+            assert_eq!(ctx.result_budget_bytes, 512);
+            let ordinal = self.entered.fetch_add(1, Ordering::SeqCst);
+            // Original journal receipts survive a failed Read Turn; failed-Turn
+            // model context is intentionally not replayed by the Agent.
+            let expected = self
+                .journal
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .filter_map(|entry| match entry {
+                    JournalEntry::ToolFinished { record } if record.call.name == "batch" => {
+                        record.output.as_ref()
+                    }
+                    _ => None,
+                })
+                .map(|output| {
+                    assert!(output.content.contains("no-rerun"));
+                    output.content.split_whitespace().next().unwrap().to_owned()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(expected.len(), 3);
+            let host = self.runtime.host_for(&ctx)?;
+            for reference in &expected {
+                let (id, node) = host.resolve_job_ref(reference)?;
+                assert_eq!(node, None);
+                let mut changes = host.manager().subscribe_changes(&id).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while !host.manager().get(&id).unwrap().is_known_terminal() {
+                        changes.changed().await.unwrap();
+                    }
+                })
+                .await
+                .expect("original read Job must settle");
+            }
+            if ordinal == 0 {
+                let denied = self
+                    .runtime
+                    .list_jobs(
+                        &ctx,
+                        JobsList {
+                            cursor: None,
+                            limit: Some(3),
+                        },
+                    )
+                    .await;
+                assert!(matches!(&denied, Err(Error::Denied(_))));
+                return denied;
+            }
+            if ordinal == 2 {
+                let old = self.first_cursor.lock().unwrap().clone().unwrap();
+                assert!(
+                    matches!(
+                        self.runtime
+                            .list_jobs(
+                                &ctx,
+                                JobsList {
+                                    cursor: Some(&old),
+                                    limit: Some(3)
+                                }
+                            )
+                            .await,
+                        Err(Error::Denied(_))
+                    ),
+                    "regrant must not revive an old cursor"
+                );
+            }
+            let mut cursor = None::<String>;
+            let mut observed = Vec::new();
+            let mut pages = 0;
+            let last = loop {
+                pages += 1;
+                assert!(pages <= expected.len(), "cursor must make progress");
+                let page = self
+                    .runtime
+                    .list_jobs(
+                        &ctx,
+                        JobsList {
+                            cursor: cursor.as_deref(),
+                            limit: Some(3),
+                        },
+                    )
+                    .await?;
+                page.validate_with_limit(512)?;
+                assert!(!page.is_error && !page.truncated);
+                assert!(!page.content.contains("private payload"));
+                let mut next = None;
+                for row in page.content.lines() {
+                    if let Some(value) = row.strip_prefix("more cursor=") {
+                        next = Some(value.to_owned());
+                    } else {
+                        observed.push(row.split_whitespace().next().unwrap().to_owned());
+                        assert!(row.contains("provenance="));
+                    }
+                }
+                if pages == 1 && ordinal == 1 {
+                    *self.first_cursor.lock().unwrap() =
+                        Some(next.clone().expect("512-byte page must continue"));
+                }
+                match next {
+                    Some(next) => {
+                        assert_ne!(cursor.as_ref(), Some(&next));
+                        cursor = Some(next);
+                    }
+                    None => break page,
+                }
+            };
+            assert!(pages > 1, "result budget must exercise continuation");
+            assert_eq!(
+                observed, expected,
+                "every original exposed root appears exactly once"
+            );
+            for reference in &observed {
+                let (id, _) = host.resolve_job_ref(reference)?;
+                let owner = host.manager().job_output_owner(&id).unwrap();
+                let state = host
+                    .manager()
+                    .output_owner_state(&id, 1, OutputStream::Result, owner)
+                    .unwrap();
+                assert_eq!(state.through, 0);
+                assert!(!state.acknowledged && !state.released);
+                let (summary, _) = host
+                    .manager()
+                    .output_summary(&id, 1, OutputStream::Result)
+                    .unwrap();
+                assert_eq!(summary.delivered_high_water, 0);
+                assert!(summary.retained_bytes > 0);
+            }
+            Ok(last)
+        })
+    }
+}
+
+#[tokio::test]
+async fn admitted_native_list_pages_all_roots_with_only_its_exact_read_grant() {
+    let root = TempRoot::new();
+    fs::write(root.0.join("payload.txt"), "private payload").unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let journal = Arc::new(AuditJournal {
+        scope: InvocationScope {
+            session_id: "typed-jobs-list".into(),
+            branch_id: "main".into(),
+        },
+        entries: Mutex::new(Vec::new()),
+        acknowledgements: Mutex::new(Vec::new()),
+    });
+    let provider = Arc::new(Script {
+        replies: Mutex::new(VecDeque::new()),
+        reference: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    provider.enqueue([Reply::Batch, Reply::Batch, Reply::Batch, Reply::Done]);
+    let configured = configure_with_runtime(
+        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        actor.clone(),
+        &LocalToolOptions::new(&root.0, ToolMode::ReadOnly),
+    )
+    .unwrap();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let mut agent = configured
+        .builder
+        .tool(NativeList {
+            runtime: configured.job_runtime.unwrap(),
+            journal: journal.clone(),
+            entered: entered.clone(),
+            first_cursor: Arc::new(Mutex::new(None)),
+        })
+        .build()
+        .unwrap();
+    agent
+        .permit_registered_host_tool(actor.clone(), "list_payload")
+        .unwrap();
+    agent
+        .load_history(HistoryState::default(), Some(journal.clone()))
+        .unwrap();
+    agent
+        .bind_execution_owner(
+            AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:lister",
+                &journal.scope.session_id,
+                &journal.scope.branch_id,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for name in [
+        "jobs_list",
+        "jobs_get",
+        "jobs_read",
+        "jobs_ack",
+        "jobs_cancel",
+    ] {
+        agent
+            .revoke_registered_source_tool(&actor, name, &ToolSource::trusted_host())
+            .unwrap();
+    }
+    let exposed = agent
+        .prompt("expose three original Jobs", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(exposed.outcome, Outcome::Completed);
+    provider.enqueue([Reply::List, Reply::Done]);
+    let refused = agent
+        .prompt(
+            "listing needs its independent Read grant",
+            pending::<()>(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.outcome, Outcome::Failed);
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    let interrupted = last_native_record(&journal, "list_payload");
+    assert_eq!(interrupted.status, ToolStatus::Interrupted);
+    assert!(interrupted.output.is_none());
+    assert!(!agent.needs_reconciliation());
+
+    agent
+        .permit_registered_host_tool(actor.clone(), "jobs_list")
+        .unwrap();
+    provider.enqueue([Reply::List, Reply::Done]);
+    agent
+        .prompt(
+            "list every root without reading output",
+            pending::<()>(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 2);
+
+    agent
+        .revoke_registered_source_tool(&actor, "jobs_list", &ToolSource::trusted_host())
+        .unwrap();
+    agent
+        .permit_registered_host_tool(actor, "jobs_list")
+        .unwrap();
+    provider.enqueue([Reply::List, Reply::Done]);
+    let completed = agent
+        .prompt("old cursor must stay revoked", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 3);
+    assert_eq!(completed.outcome, Outcome::Completed);
     assert!(!agent.needs_reconciliation());
 }

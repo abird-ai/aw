@@ -44,6 +44,15 @@ pub(crate) struct ExposureItem {
     pub position: u64,
 }
 
+impl ExposureItem {
+    pub(crate) fn cursor(&self) -> ExposureCursor {
+        ExposureCursor {
+            position: self.position,
+            owner_key: self.owner.key(),
+        }
+    }
+}
+
 struct State {
     next_position: u64,
     entries: HashMap<String, Entry>,
@@ -210,11 +219,9 @@ impl ExposureIndex {
         let has_more = all.len() > limit;
         all.truncate(limit);
         let next = has_more.then(|| {
-            let last = all.last().expect("has_more implies one returned exposure");
-            ExposureCursor {
-                position: last.position,
-                owner_key: last.owner.key(),
-            }
+            all.last()
+                .expect("has_more implies one returned exposure")
+                .cursor()
         });
         Ok((all, next))
     }

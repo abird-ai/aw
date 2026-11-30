@@ -5,16 +5,16 @@
 - Co-author: ChatGPT GPT-6 Astra Pro
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
-- Verified signed HEAD: **`5abaf42f23ee8ff9c350fef80c6bfd7555e3e94f`**
-- Subject: `feat(jobs): expose typed finite cancellation through the original owner`
-- Immediate preserved work: **qualified, uncommitted typed finite Send**
-- Next boundary: **revalidate Send, then select the next concrete original-owner operation**
-- Latest turn: **user-authorized Cancel commit and typed Send implementation; no fetch or push**
+- Verified signed HEAD: **`05ac5f3ef4749d6ac5bd21e5bc79b1110077b92b`**
+- Subject: `feat(jobs): expose typed finite input through the original owner`
+- Immediate preserved work: **qualified, uncommitted typed unified Jobs List**
+- Next boundary: **revalidate List, then qualify typed finite Subscribe through its original owner**
+- Latest turn: **user-authorized Send commit and typed List implementation; no fetch or push**
 
-**Latest executable checkpoint: [§18](#18-signed-cancel-and-typed-send-continuation).**
-It records the signed Cancel checkpoint, twenty-five passing focused tests and
-typed Send through original stdin/replay owners. Sections 0–17 and Appendices A–D
-retain dated snapshots and history. Use §18 and the latest live-plan TODO for
+**Latest executable checkpoint: [§19](#19-signed-send-and-typed-list-continuation).**
+It records the signed Send checkpoint, seventeen passing focused tests and typed
+List through original finite/Agent exposure owners. Sections 0–18 and Appendices
+A–D retain dated snapshots and history. Use §19 and the latest live-plan TODO for
 current source identities, exact scope and continuation.
 
 This is the current comprehensive orientation, design synthesis and continuation
@@ -49,6 +49,7 @@ subpath or passing focused test does not close its broader foundation gate.
 - [16. Signed ACK/Finish and typed Get continuation](#16-signed-ackfinish-and-typed-get-continuation)
 - [17. Signed Get and typed Cancel continuation](#17-signed-get-and-typed-cancel-continuation)
 - [18. Signed Cancel and typed Send continuation](#18-signed-cancel-and-typed-send-continuation)
+- [19. Signed Send and typed List continuation](#19-signed-send-and-typed-list-continuation)
 - [Appendix A. Historical reading map](#appendix-a-historical-reading-map)
 - [Appendix B. All 143 retained original-plan records](#appendix-b-all-143-retained-original-plan-records)
 - [Appendix C. Exact 50-commit ledger](#appendix-c-exact-50-commit-ledger)
@@ -1516,8 +1517,8 @@ user request; this record supplies no push/deploy authorization.
 
 ## 18. Signed Cancel and typed Send continuation
 
-This is the current executable checkpoint. Sections 0–17 and Appendices A–D
-retain their dated history; §18 and the latest live-plan TODO govern current work.
+This is the retained Send implementation checkpoint. Its dated evidence remains;
+§19 and the latest live-plan TODO govern current work.
 
 ### 18.1 User-authorized commit
 
@@ -1620,6 +1621,133 @@ Fixed host Hooks first, exact unchanged dependencies, original CAS/replay/curren
 authority and active-Turn self-MCP busy refusal remain. Commit only on a current
 user request with configured signing, expected parent and exact owned paths.
 
+
+## 19. Signed Send and typed List continuation
+
+This is the current executable checkpoint. Sections 0–18 and Appendices A–D
+retain their dated history; §19 and the latest live-plan TODO govern current work.
+
+### 19.1 User-authorized commit
+
+The prior seventeen-path Send checkpoint and all ten source hashes matched.
+The user-authorized commit is `05ac5f3ef4749d6ac5bd21e5bc79b1110077b92b`,
+`feat(jobs): expose typed finite input through the original owner`,
+at **2026-11-30 12:53:05 +08:00** (Git records 04:53:05Z).
+
+Exact parent: `5abaf42f23ee8ff9c350fef80c6bfd7555e3e94f`.
+Exact tree: `7e88527b7b059f5445fdd66edc52ad7d68f82f78`.
+Configured SSH signing was preserved. The existing configured public key/principal
+verified the signature through a temporary allowed-signers file without changing
+Git configuration. Exact parent/tree/path and unchanged source checks preceded
+atomic main publication. Only the seventeen owned real-index entries advanced;
+unrelated staging remained opaque. No fetch or push occurred.
+
+### 19.2 Implemented boundary
+
+- Public borrowed `JobsList<'a> { cursor, limit }` and
+  `JobRuntime::list_jobs(&ToolContext, request)` share unified exposed-root listing
+  with JobsKind::List. The wire edge passes its already captured original host.
+  Defaults remain min(20, configured ceiling); cursors remain opaque and bounded.
+- `JobListRead` captures independent exact jobs_list Read, original generation,
+  host, namespace and execution owner before router callbacks. It checks the
+  original Actor gate and exact binding before and after each awaited list/get,
+  observes invocation and causal cancellation promptly, and checks before output.
+  Metadata needs no jobs_get/jobs_read/jobs_ack or producer payload grant.
+- One retained original AgentJobRouter supplies mixed Store ordering and each
+  Agent's current owner projection/ACL checks. The finite fallback retains the
+  original ExposureIndex, cursor encoding/MAC and ownership. No second index,
+  ledger, scheduler, all-owner atomic snapshot or new authority owner is added.
+- Each original root now carries its own continuation position. Whole content
+  bytes include provenance and continuation; a non-fitting row stays ahead of the
+  returned cursor, including on the final fetched page. With no consumed position,
+  an oversized first live row yields Limit. Known expired/unexposed roots advance; inaccessible mixed
+  references retain their original non-disclosing skip behavior. Unexpected
+  manager failures remain errors through the narrow listing lookup.
+- A finite row's later provenance Limit stops before that row while retaining
+  fitting earlier rows. A failed projection rechecks the original manager so
+  retention between status/provenance reads consumes only known missing output.
+  Legacy JobHost::list_jobs and the general reference resolver are unchanged.
+- Listing grants no payload bytes, delivered-prefix credit, ACK, release or
+  Process effect. Signed Read/Through-ACK/Finish/Get/Cancel/Send and original
+  Interrupted Control reconciliation remain intact.
+
+### 19.3 Executed qualification and corrections
+
+**17 distinct focused tests passed (eight new):** five grouped typed List tests;
+one host cursor/retirement/reference test; three original exposure-index tests;
+one original limit/schema test; five admitted native consumers in finite_job_ack;
+one admitted native read consumer; and one new real Store-backed mixed consumer.
+
+The 512-byte adapter consumer proves exact jobs_list-only authority, complete
+newest-first pages and untouched payload/credit/ACK. The durable consumer uses
+the actual SessionStore, AW Router, Agent and Store journal; its 1024-byte bound
+accommodates original canonical identity and cursor size. It observes Agent B,
+finite Job, Agent A in original publication order, including idle/running current
+Agent status, and restores the successful native Read from the original journal.
+Grouped tests cover exact grant revoke/regrant, namespace A→B→A, parked router
+list/get, both cancellation sources, final-page truncation, unavailable roots,
+oversized first/later rows and native/wire parity.
+
+Strict adapter library Clippy with -D warnings and default/minimal CLI checks
+passed. Minimal retains only configured_agent_options/local_provider_account
+warnings. Rust/Cargo 1.95.0 were re-read; pinned 1.98.1 remains unqualified.
+
+The initial adapter consumer incorrectly expected a denial error receipt. An
+entered Read returning Err is recorded by the original Agent as Interrupted with
+no output, unlike a known Control refusal receipt. Its fixture now exposes roots
+in a completed prior Turn and derives expected refs from original AuditJournal
+receipts, preserving failed-Turn context rules and no Read reconciliation.
+Extraction-only unused import/budget warnings were removed. Review closed the
+later-row Limit and status/provenance retirement gaps, preserved unexpected owner
+errors, and retained the wire edge's original host. Final qualification passed
+after these corrections; no output ceiling or authority requirement was relaxed.
+
+Prior Send-specific queue/core/Process tests, strict aw-tools/minimal aw-tools,
+kernel alloc and dependency cuts 94/249/1 remain retained evidence, not reruns.
+Manifests, lock/toolchain, original manager, core/Process and signed finite operation
+modules are unchanged. Wider workspace/platform/performance qualification remains
+open.
+
+### 19.4 Exact Git state, scope and continuation
+
+HEAD is `05ac5f3ef4749d6ac5bd21e5bc79b1110077b92b` on main, **28 ahead / 0 behind**
+recorded origin/main `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`.
+Typed List is qualified and uncommitted: **16 paths, nine Rust + seven docs;
+fourteen tracked modifications, two new files, empty owned index**.
+All five owned durable jobs are terminal, fully consumed and ACKed. No owned job
+remains live. Exact source identities and job IDs are in the latest plan TODO.
+No second commit, fetch/push, tag/release/deployment, new branch/worktree or history
+rewrite. Unrelated work/staging stays opaque; reserved UX and physical Sandbox
+remain untouched. Historical Appendices A–D and November 29 handoffs are preserved.
+
+First revalidate this exact List slice. Its delivered contract is exposed roots
+with cursor/limit. DL-200 ref/scope=children|tree|turns selection, publication
+high-water snapshots, Store restore fencing and full tuple/ancestor migration
+remain open; no atomic multi-owner or final combined ACL snapshot is claimed.
+
+The next bounded candidate is typed finite Subscribe through the original
+JobHost::subscribe_finite/SourceEventBook owner. Qualify original canonical rules,
+host-minted recipient, exact jobs_subscribe Control and namespace/cancellation
+through commit, producer preflight and existing replay before extracting it.
+The source audit identified a pre-recipient denial replay case requiring a test:
+the Ready branch expects recipient fields even when an earlier denial had none.
+Wake-recipient minting persists original Store admission; claim-before-mint and
+admitted Control order therefore matter. Preserve canonical event-order/Auto/rev
+replay normalization and the original stored recipient, source-book generation,
+terminal checkpoint and later receiver ACL/Input admission. Qualify lock order:
+the existing blocking subscribe method calls producer authority while holding
+transition custody, so do not wrap it blindly in new authority/runtime guards.
+Use original preflight plus compatible nonblocking commit composition; preserve
+factual installed/cleared generation after later projection failure. Do not claim
+an atomic Store/JobHost transaction or broader producer fence. Keep this separate
+from generic events_subscribe, event registries and dispatch ports.
+
+Generic invocation, Hook/Context execution ports, callback expiry, root causal
+limits, broader Route/Strategy/State, independent auxiliary selection, admitted
+old/new overlap, continuation/State retirement and full HP-1–3/V1–V7 remain open.
+Fixed host Hooks first, exact unchanged dependencies, original CAS/replay/current
+authority and active-Turn self-MCP busy refusal remain. Commit only on a current
+user request with configured signing, expected parent and exact owned paths.
 
 ## Appendix A. Historical reading map
 

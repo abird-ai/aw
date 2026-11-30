@@ -5999,6 +5999,693 @@ mod tests {
         );
     }
 
+    async fn settled_list_job(
+        runtime: &Arc<JobRuntime>,
+        ctx: &mut ToolContext,
+        call: &str,
+    ) -> String {
+        ctx.call_id = call.into();
+        let started = Batch::new(runtime.clone())
+            .execute(
+                ctx.clone(),
+                &json!({
+                    "ops":[["read",{"path":"a.txt","numbered":false}]],
+                    "background":true
+                }),
+            )
+            .await
+            .unwrap();
+        let id = handoff_job_id(&started.content).to_owned();
+        let host = runtime.host_for(ctx).unwrap();
+        let reference = host.job_ref(&id, None).unwrap().to_string();
+        runtime
+            .get_finite(
+                ctx,
+                crate::finite_job_get::FiniteJobGet {
+                    tail: Some(0),
+                    wait_ms: 2_000,
+                    ..crate::finite_job_get::FiniteJobGet::new(&reference)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(host.manager().get(&id).unwrap().is_known_terminal());
+        id
+    }
+
+    #[tokio::test]
+    async fn native_jobs_list_pages_complete_status_without_payload_or_producer_grants() {
+        use crate::jobs_list::JobsList;
+
+        let (root, mut agent, runtime, mut ctx) = fixture();
+        ctx.effect = ToolEffect::Read;
+        let empty = runtime
+            .list_jobs(
+                &ctx,
+                JobsList {
+                    cursor: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(empty.content.is_empty());
+        agent
+            .revoke_registered_source_tool(&ctx.actor, "jobs_list", &ToolSource::trusted_host())
+            .unwrap();
+        assert!(
+            matches!(
+                runtime
+                    .list_jobs(
+                        &ctx,
+                        JobsList {
+                            cursor: None,
+                            limit: None
+                        }
+                    )
+                    .await,
+                Err(Error::Denied(_))
+            ),
+            "even an empty first page requires jobs_list"
+        );
+        agent
+            .permit_registered_host_tool(ctx.actor.clone(), "jobs_list")
+            .unwrap();
+
+        fs::write(root.join("a.txt"), "SECRET_LIST_PAYLOAD".repeat(200)).unwrap();
+        let mut ids = Vec::new();
+        for index in 0..4 {
+            ids.push(settled_list_job(&runtime, &mut ctx, &format!("list-job-{index}")).await);
+        }
+        let host = runtime.host_for(&ctx).unwrap();
+        let expected = ids
+            .iter()
+            .rev()
+            .map(|id| host.job_ref(id, None).unwrap().to_string())
+            .collect::<Vec<_>>();
+        for peer in ["read", "jobs_read", "jobs_get", "jobs_ack"] {
+            agent
+                .revoke_registered_source_tool(&ctx.actor, peer, &ToolSource::trusted_host())
+                .unwrap();
+        }
+        runtime.close_owner(ctx.scope.as_ref()).await.unwrap();
+        assert!(!host.payload_authorized(&ctx.actor, &ids[0]));
+        ctx.result_budget_bytes = 512;
+        let wire =
+            crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::List);
+        let mut cursor: Option<String> = None;
+        let mut first_cursor = None;
+        let mut observed = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = runtime
+                .list_jobs(
+                    &ctx,
+                    JobsList {
+                        cursor: cursor.as_deref(),
+                        limit: Some(4),
+                    },
+                )
+                .await
+                .unwrap();
+            page.validate_with_limit(512).unwrap();
+            assert!(!page.content.contains("SECRET_LIST_PAYLOAD"));
+            assert_eq!(
+                wire.execute(ctx.clone(), &json!({"cursor":cursor,"limit":4}))
+                    .await
+                    .unwrap(),
+                page
+            );
+            let mut next = None;
+            for line in page.content.lines() {
+                if let Some(value) = line.strip_prefix("more cursor=") {
+                    next = Some(value.to_owned());
+                } else {
+                    assert!(line.contains("provenance="), "{line}");
+                    observed.push(line.split_whitespace().next().unwrap().to_owned());
+                }
+            }
+            pages += 1;
+            assert!(pages <= ids.len(), "List must make bounded row progress");
+            if first_cursor.is_none() {
+                first_cursor = next.clone();
+            }
+            let Some(next) = next else { break };
+            assert_ne!(cursor.as_deref(), Some(next.as_str()));
+            cursor = Some(next);
+        }
+        assert!(
+            pages > 1,
+            "the valid small budget must exercise continuation fitting"
+        );
+        assert_eq!(
+            observed, expected,
+            "no returned cursor may skip an unrendered root"
+        );
+        for id in &ids {
+            assert_result_has_no_delivery_credit(&host, id);
+        }
+        for limit in [0, runtime.job_list_limit() + 1] {
+            assert!(matches!(
+                runtime
+                    .list_jobs(
+                        &ctx,
+                        JobsList {
+                            cursor: None,
+                            limit: Some(limit)
+                        }
+                    )
+                    .await,
+                Err(Error::Denied(_))
+            ));
+        }
+        let long_cursor = "x".repeat(513);
+        for cursor in ["", long_cursor.as_str()] {
+            assert!(matches!(
+                runtime
+                    .list_jobs(
+                        &ctx,
+                        JobsList {
+                            cursor: Some(cursor),
+                            limit: None
+                        }
+                    )
+                    .await,
+                Err(Error::Denied(_))
+            ));
+        }
+        agent
+            .revoke_registered_source_tool(&ctx.actor, "jobs_list", &ToolSource::trusted_host())
+            .unwrap();
+        agent
+            .permit_registered_host_tool(ctx.actor.clone(), "jobs_list")
+            .unwrap();
+        assert!(
+            matches!(
+                runtime
+                    .list_jobs(
+                        &ctx,
+                        JobsList {
+                            cursor: first_cursor.as_deref(),
+                            limit: Some(4)
+                        }
+                    )
+                    .await,
+                Err(Error::Denied(_))
+            ),
+            "a replacement grant cannot revive the original cursor"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn native_jobs_list_oversized_singleton_never_becomes_empty_success() {
+        use crate::jobs_list::JobsList;
+
+        let (root, _agent, runtime, mut ctx) = fixture();
+        let handle = "a".repeat(64);
+        let canonical = format!("/d:{handle}/i:{handle}/p:{handle}/a:{handle}");
+        let binding = ctx.execution_owner.as_ref().unwrap();
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                &canonical,
+                binding.session_id(),
+                binding.branch_id(),
+            )
+            .unwrap(),
+        );
+        ctx.result_budget_bytes = 4096;
+        let id = settled_list_job(&runtime, &mut ctx, "list-large-provenance").await;
+        ctx.effect = ToolEffect::Read;
+        let full = runtime
+            .list_jobs(
+                &ctx,
+                JobsList {
+                    cursor: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(full.content.contains(&id));
+        assert!(matches!(
+            full.validate_with_limit(512),
+            Err(Error::Limit(_))
+        ));
+        ctx.result_budget_bytes = 512;
+        assert!(
+            matches!(
+                runtime
+                    .list_jobs(
+                        &ctx,
+                        JobsList {
+                            cursor: None,
+                            limit: None
+                        }
+                    )
+                    .await,
+                Err(Error::Limit(_))
+            ),
+            "an oversized final root must not disappear into an empty success"
+        );
+        let wire = crate::jobs_tools::JobsTool::new(runtime, crate::jobs_tools::JobsKind::List);
+        assert!(matches!(
+            wire.execute(ctx, &json!({})).await,
+            Err(Error::Limit(_))
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    struct ListRouterFixture {
+        references: Vec<String>,
+        rows: std::collections::HashMap<String, ToolOutput>,
+        park: Option<&'static str>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl ListRouterFixture {
+        fn new(rows: Vec<(String, Option<ToolOutput>)>, park: Option<&'static str>) -> Self {
+            Self {
+                references: rows
+                    .iter()
+                    .map(|(reference, _)| reference.clone())
+                    .collect(),
+                rows: rows
+                    .into_iter()
+                    .filter_map(|(reference, row)| row.map(|row| (reference, row)))
+                    .collect(),
+                park,
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    impl crate::agent_jobs::AgentJobRouter for ListRouterFixture {
+        fn list<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            request: crate::agent_jobs::AgentJobListRequest,
+        ) -> crate::agent_jobs::AgentJobListFuture<'a> {
+            Box::pin(async move {
+                assert_ne!(request.authority_fingerprint, [0; 32]);
+                if self.park == Some("list") {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                let start = request
+                    .cursor
+                    .as_deref()
+                    .map(|cursor| {
+                        cursor
+                            .strip_prefix("list-after-")
+                            .unwrap()
+                            .parse::<usize>()
+                            .unwrap()
+                    })
+                    .unwrap_or(0);
+                let end = start
+                    .saturating_add(request.limit)
+                    .min(self.references.len());
+                let items = (start..end)
+                    .map(|index| crate::agent_jobs::AgentJobListItem {
+                        reference: self.references[index].clone(),
+                        after_cursor: format!("list-after-{}", index + 1),
+                    })
+                    .collect();
+                Ok(Some(crate::agent_jobs::AgentJobListPage {
+                    items,
+                    next_cursor: (end < self.references.len()).then(|| format!("list-after-{end}")),
+                }))
+            })
+        }
+
+        fn get<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            request: crate::agent_jobs::AgentJobGet,
+        ) -> crate::agent_jobs::AgentJobFuture<'a> {
+            Box::pin(async move {
+                if self.park == Some("get") {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(self.rows.get(&request.reference).cloned())
+            })
+        }
+
+        fn read<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            _: crate::agent_jobs::AgentJobRead,
+        ) -> crate::agent_jobs::AgentJobFuture<'a> {
+            Box::pin(async { panic!("List must not read payload") })
+        }
+
+        fn send<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            _: crate::agent_jobs::AgentJobSend,
+        ) -> crate::agent_jobs::AgentJobFuture<'a> {
+            Box::pin(async { panic!("List must not send input") })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            _: crate::agent_jobs::AgentJobCancel,
+        ) -> crate::agent_jobs::AgentJobFuture<'a> {
+            Box::pin(async { panic!("List must not cancel work") })
+        }
+    }
+
+    fn routed_list_fixture(
+        router: Arc<ListRouterFixture>,
+    ) -> (PathBuf, Agent, Arc<JobRuntime>, ToolContext) {
+        let (root, agent, _runtime, mut ctx) = fixture();
+        let slot = Arc::new(crate::agent_jobs::AgentJobRouterSlot::default());
+        slot.replace(router).unwrap();
+        let runtime = JobRuntime::new_with_native_tools_bounded(
+            Arc::new(aw_platform::scoped_fs::Root::open(&root).unwrap()),
+            agent.tool_binding_authority(),
+            crate::LocalToolLimits::default(),
+            crate::LocalToolConcurrency::default(),
+            crate::job_runtime::JobRuntimeOptions {
+                agent_jobs: slot,
+                ..Default::default()
+            },
+            vec![aw_tools::filesystem::schema::Tool::Read],
+        )
+        .unwrap();
+        let (session, branch) = runtime.test_scope_identity();
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:0",
+                session,
+                branch,
+            )
+            .unwrap(),
+        );
+        ctx.effect = ToolEffect::Read;
+        (root, agent, runtime, ctx)
+    }
+
+    #[tokio::test]
+    async fn native_jobs_list_router_waits_retain_grant_namespace_and_cancellation() {
+        use crate::jobs_list::JobsList;
+        use aw_agent_core::{InvocationScope, InvocationScopeLifecycle};
+
+        for (park, change) in [
+            ("list", "grant"),
+            ("get", "grant"),
+            ("get", "namespace"),
+            ("list", "invocation"),
+            ("get", "causal"),
+        ] {
+            let router = Arc::new(ListRouterFixture::new(
+                vec![(
+                    "/d:0/i:0/p:0/a:visible".into(),
+                    Some(ToolOutput::text("PRIVATE_LIST_STATUS")),
+                )],
+                Some(park),
+            ));
+            let (root, mut agent, runtime, mut ctx) = routed_list_fixture(router.clone());
+            let first = InvocationScope {
+                session_id: "list-a".into(),
+                branch_id: "main".into(),
+            };
+            let second = InvocationScope {
+                session_id: "list-b".into(),
+                branch_id: "main".into(),
+            };
+            runtime.replace_scope(None, Some(&first)).unwrap();
+            ctx.scope = Some(first.clone());
+            ctx.execution_owner = Some(
+                aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                    "/d:0/i:0/p:0/a:0",
+                    &first.session_id,
+                    &first.branch_id,
+                )
+                .unwrap(),
+            );
+            let cancellation = if change == "causal" {
+                let scope = aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
+                    "/d:0/i:0/p:0/a:0/t:1/j:list-observer/n:1",
+                    CancellationToken::new(),
+                )
+                .unwrap();
+                let cancellation = scope.cancellation().clone();
+                ctx.execution_scope = Some(scope);
+                cancellation
+            } else {
+                ctx.cancellation.clone()
+            };
+            let old_host = runtime.host_for(&ctx).unwrap();
+            let list = runtime.list_jobs(
+                &ctx,
+                JobsList {
+                    cursor: None,
+                    limit: None,
+                },
+            );
+            tokio::pin!(list);
+            tokio::select! {
+                biased;
+                result = &mut list => panic!("List must reach the parked {park} callback: {result:?}"),
+                _ = router.entered.notified() => {}
+            }
+            match change {
+                "grant" => {
+                    agent
+                        .revoke_registered_source_tool(
+                            &ctx.actor,
+                            "jobs_list",
+                            &ToolSource::trusted_host(),
+                        )
+                        .unwrap();
+                    agent
+                        .permit_registered_host_tool(ctx.actor.clone(), "jobs_list")
+                        .unwrap();
+                    router.release.notify_one();
+                }
+                "namespace" => {
+                    runtime.close_owner(Some(&first)).await.unwrap();
+                    runtime.replace_scope(Some(&first), Some(&second)).unwrap();
+                    runtime.replace_scope(Some(&second), Some(&first)).unwrap();
+                    assert!(!Arc::ptr_eq(&old_host, &runtime.host_for(&ctx).unwrap()));
+                    router.release.notify_one();
+                }
+                _ => cancellation.cancel(),
+            }
+            let output = tokio::time::timeout(std::time::Duration::from_millis(500), &mut list)
+                .await
+                .expect("List observation must end promptly without releasing a cancelled router");
+            if matches!(change, "invocation" | "causal") {
+                assert!(
+                    matches!(output, Err(Error::Cancelled)),
+                    "{park}/{change}: {output:?}"
+                );
+            } else {
+                assert!(
+                    matches!(output, Err(Error::Denied(_))),
+                    "{park}/{change}: {output:?}"
+                );
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_jobs_list_later_finite_projection_limit_keeps_unconsumed_cursor() {
+        use crate::jobs_list::JobsList;
+
+        let (root, agent, _runtime, mut ctx) = fixture();
+        let slot = Arc::new(crate::agent_jobs::AgentJobRouterSlot::default());
+        let runtime = JobRuntime::new_with_native_tools_bounded(
+            Arc::new(aw_platform::scoped_fs::Root::open(&root).unwrap()),
+            agent.tool_binding_authority(),
+            crate::LocalToolLimits::default(),
+            crate::LocalToolConcurrency::default(),
+            crate::job_runtime::JobRuntimeOptions {
+                agent_jobs: slot.clone(),
+                ..Default::default()
+            },
+            vec![aw_tools::filesystem::schema::Tool::Read],
+        )
+        .unwrap();
+        let (session, branch) = runtime.test_scope_identity();
+        let handle = "a".repeat(64);
+        let canonical = format!("/d:{handle}/i:{handle}/p:{handle}/a:{handle}");
+        ctx.execution_owner = Some(
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(&canonical, session, branch)
+                .unwrap(),
+        );
+        ctx.result_budget_bytes = 4096;
+        let oldest = settled_list_job(&runtime, &mut ctx, "list-later-finite-oldest").await;
+        let older = settled_list_job(&runtime, &mut ctx, "list-later-finite-older").await;
+        let host = runtime.host_for(&ctx).unwrap();
+        let older_ref = host.job_ref(&older, None).unwrap().to_string();
+        let oldest_ref = host.job_ref(&oldest, None).unwrap().to_string();
+        let compact_ref = "/d:0/i:0/p:0/a:compact";
+        let compact = format!("{compact_ref} idle");
+        // One mixed exposure page can contain a short Agent status followed by
+        // a finite row whose mandatory original provenance alone is too large.
+        slot.replace(Arc::new(ListRouterFixture::new(
+            vec![
+                (compact_ref.into(), Some(ToolOutput::text(compact.clone()))),
+                (older_ref.clone(), None),
+                (oldest_ref.clone(), None),
+            ],
+            None,
+        )))
+        .unwrap();
+        ctx.effect = ToolEffect::Read;
+        ctx.result_budget_bytes = 512;
+        let wire =
+            crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::List);
+        let first = runtime
+            .list_jobs(
+                &ctx,
+                JobsList {
+                    cursor: None,
+                    limit: Some(3),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            first.content,
+            format!("{compact}\nmore cursor=list-after-1")
+        );
+        first.validate_with_limit(512).unwrap();
+        assert_eq!(
+            wire.execute(ctx.clone(), &json!({"limit":3}))
+                .await
+                .unwrap(),
+            first
+        );
+        assert!(matches!(
+            runtime
+                .list_jobs(
+                    &ctx,
+                    JobsList {
+                        cursor: Some("list-after-1"),
+                        limit: Some(3)
+                    }
+                )
+                .await,
+            Err(Error::Limit(_))
+        ));
+        assert!(matches!(
+            wire.execute(ctx.clone(), &json!({"cursor":"list-after-1","limit":3}))
+                .await,
+            Err(Error::Limit(_))
+        ));
+        ctx.result_budget_bytes = 4096;
+        let continued = runtime
+            .list_jobs(
+                &ctx,
+                JobsList {
+                    cursor: Some("list-after-1"),
+                    limit: Some(3),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            continued
+                .content
+                .lines()
+                .map(|line| line.split_whitespace().next().unwrap())
+                .collect::<Vec<_>>(),
+            [older_ref.as_str(), oldest_ref.as_str()],
+            "larger-budget continuation must return every unconsumed finite root once"
+        );
+        assert!(continued
+            .content
+            .lines()
+            .all(|line| { line.contains("provenance=") && line.len() > 512 }));
+        assert_eq!(
+            wire.execute(ctx, &json!({"cursor":"list-after-1","limit":3}))
+                .await
+                .unwrap(),
+            continued
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn native_jobs_list_mixed_skipped_roots_advance_without_skipping_oversized_row() {
+        use crate::jobs_list::JobsList;
+
+        let large_ref = "/d:0/i:0/p:0/a:large";
+        let small_ref = "/d:0/i:0/p:0/a:small";
+        let large = format!("{large_ref} status={}", "x".repeat(600));
+        let small = format!("{small_ref} idle");
+        let router = Arc::new(ListRouterFixture::new(
+            vec![
+                ("j:unavailable".into(), None),
+                (large_ref.into(), Some(ToolOutput::text(large.clone()))),
+                (small_ref.into(), Some(ToolOutput::text(small.clone()))),
+            ],
+            None,
+        ));
+        let (root, _agent, runtime, mut ctx) = routed_list_fixture(router);
+        ctx.result_budget_bytes = 512;
+        let first = runtime
+            .list_jobs(
+                &ctx,
+                JobsList {
+                    cursor: None,
+                    limit: Some(3),
+                },
+            )
+            .await
+            .unwrap();
+        first.validate_with_limit(512).unwrap();
+        assert_eq!(
+            first.content, "more cursor=list-after-1",
+            "consume the unavailable root, but never advance past the oversized live row"
+        );
+        assert!(
+            matches!(
+                runtime
+                    .list_jobs(
+                        &ctx,
+                        JobsList {
+                            cursor: Some("list-after-1"),
+                            limit: Some(3)
+                        }
+                    )
+                    .await,
+                Err(Error::Limit(_))
+            ),
+            "a cursor at an oversized first live row must fail, not loop"
+        );
+        ctx.result_budget_bytes = 1024;
+        let continued = runtime
+            .list_jobs(
+                &ctx,
+                JobsList {
+                    cursor: Some("list-after-1"),
+                    limit: Some(3),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(continued.content, format!("{large}\n{small}"));
+        continued.validate_with_limit(1024).unwrap();
+        let wire = crate::jobs_tools::JobsTool::new(runtime, crate::jobs_tools::JobsKind::List);
+        assert_eq!(
+            wire.execute(ctx, &json!({"cursor":"list-after-1","limit":3}))
+                .await
+                .unwrap(),
+            continued
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn job_list_schema_and_default_narrow_to_runtime_retention_limit() {
         let (root, agent, _runtime, ctx) = fixture();

@@ -22,6 +22,7 @@ mod job_control;
 pub mod job_host;
 pub mod job_runtime;
 pub mod job_tools;
+pub mod jobs_list;
 mod jobs_tools;
 mod lifecycle;
 mod mutate;

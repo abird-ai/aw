@@ -3,22 +3,22 @@
 
 use crate::{
     agent_jobs::{
-        AgentJobCancel, AgentJobGet, AgentJobListRequest, AgentJobRead, AgentJobSend,
-        AgentJobSubscribe, AgentSendInput, AgentSendMode, AgentWakeRecipient,
+        AgentJobCancel, AgentJobGet, AgentJobRead, AgentJobSend, AgentJobSubscribe, AgentSendInput,
+        AgentSendMode, AgentWakeRecipient,
     },
-    finite_job_ack::{append_finite_provenance, FiniteJobAckThrough, FiniteJobFinish},
+    finite_job_ack::{FiniteJobAckThrough, FiniteJobFinish},
     finite_job_cancel::FiniteJobCancel,
     finite_job_get::FiniteJobGet,
     finite_job_read::{FiniteJobRead, JobReadEncoding},
     finite_job_send::{FiniteJobInput, FiniteJobSend},
     job_control,
     job_runtime::{ControlReplayDecision, JobRuntime},
+    jobs_list::JobsList,
     Error, Result,
 };
 use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
 use aw_tools::{
-    execution_ref::JobRef,
-    filesystem::job_manager::{OutputPosition, OutputStream, Snapshot, MAX_JOB_LIST_PAGE},
+    filesystem::job_manager::{OutputPosition, OutputStream, MAX_JOB_LIST_PAGE},
     job_event::{EventRule, EventRuleSet, JobEventKind, JobWakeMode},
 };
 use serde_json::{json, Value};
@@ -259,19 +259,6 @@ impl JobsTool {
         }
     }
 
-    fn render_snapshot(reference: &JobRef, snapshot: &Snapshot) -> Result<String> {
-        aw_tools::receipt::render_plain(
-            aw_tools::receipt::Receipt::JobStatus {
-                reference,
-                snapshot,
-                terminal: None,
-                next: None,
-            },
-            aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES,
-        )
-        .map_err(|_| Error::Protocol("cannot render typed compact Job status"))
-    }
-
     fn control_fingerprint(
         operation: &str,
         canonical_ref: &str,
@@ -471,15 +458,21 @@ impl Tool for JobsTool {
                 {
                     return Err(Error::Denied("cursor must be a string"));
                 }
-                if let Some(limit) = arguments.get("limit").filter(|value| !value.is_null()) {
-                    let limit = limit
-                        .as_u64()
-                        .and_then(|value| usize::try_from(value).ok())
-                        .ok_or(Error::Denied("invalid jobs_list limit"))?;
-                    if !(1..=self.runtime.job_list_limit()).contains(&limit) {
-                        return Err(Error::Denied("jobs_list limit exceeds host ceiling"));
-                    }
+                let limit = arguments
+                    .get("limit")
+                    .filter(|value| !value.is_null())
+                    .map(|value| {
+                        value
+                            .as_u64()
+                            .and_then(|value| usize::try_from(value).ok())
+                            .ok_or(Error::Denied("invalid jobs_list limit"))
+                    })
+                    .transpose()?;
+                JobsList {
+                    cursor: arguments.get("cursor").and_then(Value::as_str),
+                    limit,
                 }
+                .validate(self.runtime.job_list_limit())?;
             }
             JobsKind::Get => {
                 Self::object(arguments, &["ref", "rev", "wait_ms", "tail"])?;
@@ -636,138 +629,28 @@ impl Tool for JobsTool {
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
             self.validate(arguments)?;
-            let budget = if self.kind == JobsKind::Read {
-                ctx.extended_result_budget(aw_agent_core::tool::MAX_AGENT_TOOL_RESULT_BYTES)?
+            if self.kind == JobsKind::Read {
+                ctx.extended_result_budget(aw_agent_core::tool::MAX_AGENT_TOOL_RESULT_BYTES)?;
             } else {
-                ctx.result_budget(self.runtime.result_limit())?
-            };
+                ctx.result_budget(self.runtime.result_limit())?;
+            }
             let host = self.runtime.host_for(&ctx)?;
             let output = match self.kind {
                 JobsKind::List => {
-                    let limit = arguments
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .and_then(|value| usize::try_from(value).ok())
-                        .unwrap_or_else(|| self.runtime.job_list_limit().min(20));
-                    let cursor = arguments.get("cursor").and_then(Value::as_str);
-                    if let Some(router) = self.runtime.agent_jobs_router()? {
-                        let authority_fingerprint =
-                            host.jobs_list_authority_fingerprint(&ctx.actor)?;
-                        if let Some(page) = router
-                            .list(
-                                &ctx,
-                                AgentJobListRequest {
-                                    cursor: cursor.map(str::to_owned),
-                                    limit,
-                                    authority_fingerprint,
-                                },
-                            )
-                            .await?
-                        {
-                            let mut rows = Vec::new();
-                            // Advance only across roots actually consumed from
-                            // this page. Reusing the input cursor on a tight
-                            // first live row would create a non-advancing loop.
-                            let mut advanced_cursor: Option<String> = None;
-                            let mut stopped_early = false;
-                            for (index, item) in page.items.iter().enumerate() {
-                                let row = if let Some(output) = router
-                                    .get(
-                                        &ctx,
-                                        AgentJobGet {
-                                            reference: item.reference.clone(),
-                                            revision: None,
-                                            wait_ms: 0,
-                                        },
-                                    )
-                                    .await?
-                                {
-                                    Some(output.content)
-                                } else {
-                                    match host.resolve_job_ref(&item.reference) {
-                                        Ok((id, None)) => match host.manager().get(&id) {
-                                            Ok(snapshot) => {
-                                                let reference = host.job_ref(&id, None)?;
-                                                let mut row =
-                                                    Self::render_snapshot(&reference, &snapshot)?;
-                                                append_finite_provenance(
-                                                    &host, &id, budget, &mut row,
-                                                )?;
-                                                Some(row)
-                                            }
-                                            Err(_) => None,
-                                        },
-                                        Ok((_, Some(_))) => {
-                                            return Err(Error::Protocol(
-                                                "jobs_list durable index contains descendant ref",
-                                            ))
-                                        }
-                                        Err(Error::Denied(_)) => None,
-                                        Err(error) => return Err(error),
-                                    }
-                                };
-                                let more_after =
-                                    index + 1 < page.items.len() || page.next_cursor.is_some();
-                                if let Some(row) = row {
-                                    let mut candidate = rows.clone();
-                                    candidate.push(row.clone());
-                                    if more_after {
-                                        candidate
-                                            .push(format!("more cursor={}", item.after_cursor));
-                                    }
-                                    if candidate.join("\n").len() > budget {
-                                        stopped_early = true;
-                                        break;
-                                    }
-                                    rows.push(row);
-                                }
-                                advanced_cursor = Some(item.after_cursor.clone());
-                            }
-
-                            let has_more = stopped_early || page.next_cursor.is_some();
-                            if has_more {
-                                let continuation = advanced_cursor.ok_or(Error::Limit(
-                                    "one jobs_list row cannot fit configured result ceiling",
-                                ))?;
-                                let marker = format!("more cursor={continuation}");
-                                let mut candidate = rows.clone();
-                                candidate.push(marker.clone());
-                                if candidate.join("\n").len() > budget {
-                                    return Err(Error::Limit(
-                                        "jobs_list continuation cannot fit configured result ceiling",
-                                    ));
-                                }
-                                rows.push(marker);
-                            }
-                            return Ok(ToolOutput::text(rows.join("\n")));
-                        }
-                    }
-
-                    let (jobs, next) = host.list_jobs(&ctx.actor, cursor, limit)?;
-                    let mut rows = Vec::new();
-                    for snapshot in jobs {
-                        let reference = host.job_ref(&snapshot.id, None)?;
-                        let mut row = Self::render_snapshot(&reference, &snapshot)?;
-                        append_finite_provenance(&host, &snapshot.id, budget, &mut row)?;
-                        let mut candidate = rows.clone();
-                        candidate.push(row.clone());
-                        if let Some(cursor) = &next {
-                            candidate.push(format!("more cursor={cursor}"));
-                        }
-                        if candidate.join("\n").len() > budget {
-                            break;
-                        }
-                        rows.push(row);
-                    }
-                    if rows.is_empty() && next.is_some() {
-                        return Err(Error::Limit(
-                            "one jobs_list row cannot fit configured result ceiling",
-                        ));
-                    }
-                    if let Some(cursor) = next {
-                        rows.push(format!("more cursor={cursor}"));
-                    }
-                    ToolOutput::text(rows.join("\n"))
+                    return self
+                        .runtime
+                        .list_jobs_with_host(
+                            &ctx,
+                            &host,
+                            JobsList {
+                                cursor: arguments.get("cursor").and_then(Value::as_str),
+                                limit: arguments
+                                    .get("limit")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|value| usize::try_from(value).ok()),
+                            },
+                        )
+                        .await;
                 }
                 JobsKind::Get => {
                     let reference = Self::reference(arguments, true)?.to_owned();

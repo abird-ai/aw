@@ -201,6 +201,43 @@ impl JobScope<'_> {
     }
 }
 
+/// One unified metadata read retains its original jobs_list grant and namespace.
+pub(crate) struct JobListRead<'a>(JobScope<'a>);
+
+impl JobListRead<'_> {
+    pub(crate) fn check(&self) -> Result<()> {
+        self.0.check_scope("Job list scope is no longer live")?;
+        self.0.check_peer("Job list authority is not live")?;
+        self.0.check_current(
+            "Job list scope is no longer live",
+            "Job list authority is not live",
+        )
+    }
+
+    pub(crate) async fn observe<T>(
+        &self,
+        observation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.check()?;
+        let ctx = self.0.ctx;
+        let causal_cancelled = async {
+            if let Some(scope) = &ctx.execution_scope {
+                scope.cancellation().cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
+            _ = causal_cancelled => return Err(Error::Cancelled),
+            result = observation => result,
+        };
+        self.check()?;
+        result
+    }
+}
+
 /// Status observation retains jobs_get independently of payload/producer grants.
 pub(crate) struct JobStatusRead<'a>(JobScope<'a>);
 
@@ -674,6 +711,23 @@ impl JobRuntime {
             }),
             runner_change: tokio::sync::Notify::new(),
         }))
+    }
+
+    pub(crate) fn list_read<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        host: &Arc<JobHost>,
+    ) -> Result<JobListRead<'a>> {
+        let read = JobListRead(self.operation_scope(
+            ctx,
+            host,
+            "jobs_list",
+            aw_agent_core::ToolEffect::Read,
+            "Job list scope is no longer live",
+            "Job list authority is not live",
+        )?);
+        read.check()?;
+        Ok(read)
     }
 
     /// Bind status observation to its original namespace and exact jobs_get
