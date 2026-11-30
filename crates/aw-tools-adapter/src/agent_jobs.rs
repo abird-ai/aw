@@ -5,7 +5,7 @@
 //! it carries no authority and every request must revalidate the supplied
 //! ToolContext at the authoritative owner.
 
-use crate::{Error, Result};
+use crate::{job_runtime::AgentListHost, Error, Result};
 use aw_agent_core::{ToolContext, ToolOutput};
 use aw_tools::job_event::{EventRuleSet, JobEventDelivery};
 use serde_json::Value;
@@ -27,26 +27,12 @@ pub struct FiniteExposureOwner {
     pub branch_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentJobListRequest {
-    pub cursor: Option<String>,
-    pub limit: usize,
-    pub authority_fingerprint: [u8; 32],
-}
+pub use aw_tools::jobs_list::{
+    JobListItem as AgentJobListItem, JobListPage as AgentJobListPage,
+    JobListRequest as AgentJobListRequest,
+};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentJobListItem {
-    pub reference: String,
-    /// Cursor that resumes strictly after this exact root.
-    pub after_cursor: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentJobListPage {
-    pub items: Vec<AgentJobListItem>,
-    /// Present only when additional roots exist after the returned page.
-    pub next_cursor: Option<String>,
-}
+pub use aw_tools::jobs_list::{AgentChildLifecycle, AgentChildStatus, AgentChildrenPage};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentJobGet {
@@ -141,6 +127,216 @@ pub trait AgentJobRouter: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Original exposure generation shared by authenticated facades of this Store pager.
+    /// Navigation identity only: knowing it never authorizes a read.
+    fn list_namespace(&self) -> Option<&str> {
+        None
+    }
+
+    /// Only an explicitly registered target can supply its finite metadata host.
+    /// Retire its AgentListHost witness before replacing/removing the registration.
+    fn foreign_list_host(&self, _ctx: &ToolContext, _target: &str) -> Result<AgentListHost> {
+        Err(Error::Denied("foreign Agent child anchor unavailable"))
+    }
+
+    /// One Store cut across delegation admissions and finite publications.
+    fn agent_tree_page(
+        &self,
+        _ctx: &ToolContext,
+        _target: Option<&AgentListHost>,
+        _request: AgentJobListRequest,
+        _caller_writer: Option<u64>,
+        _inclusive: bool,
+    ) -> Result<aw_tools::jobs_list::AgentTreePage> {
+        Err(Error::Denied(
+            "Agent tree requires its original Store owner",
+        ))
+    }
+
+    /// Last disclosure fence: every returned/continuation path and every
+    /// participating finite host's original writer, including on empty pages.
+    fn agent_tree_scope(
+        &self,
+        _ctx: &ToolContext,
+        _target: Option<&AgentListHost>,
+        _grant: [u8; 32],
+        _caller_writer: Option<u64>,
+        _paths: &[Vec<String>],
+        _hosts: &[AgentListHost],
+    ) -> Result<[u8; 32]> {
+        Err(Error::Denied(
+            "Agent tree requires its original Store owner",
+        ))
+    }
+
+    /// One Turn's original publications at a fixed cut. Inclusive resume starts
+    /// at the position authenticated by the cursor (inside a Graph).
+    fn turn_tree_page(
+        &self,
+        _ctx: &ToolContext,
+        _target: Option<&AgentListHost>,
+        _turn: u64,
+        _request: AgentJobListRequest,
+        _caller_writer: Option<u64>,
+        _inclusive: bool,
+    ) -> Result<AgentChildrenPage> {
+        Err(Error::Denied("Turn tree requires its original Store owner"))
+    }
+
+    /// Last authoritative Turn check; if routed, verify the original registration
+    /// and target writer across this read. No router callbacks follow this proof.
+    fn turn_tree_scope(
+        &self,
+        _ctx: &ToolContext,
+        _target: Option<&AgentListHost>,
+        _turn: u64,
+        _grant: [u8; 32],
+        _caller_writer: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        Err(Error::Denied("Turn tree requires its original Store owner"))
+    }
+
+    fn foreign_turn_children_page(
+        &self,
+        _ctx: &ToolContext,
+        _target: &AgentListHost,
+        _turn: u64,
+        _request: AgentJobListRequest,
+        _caller_writer_epoch: Option<u64>,
+    ) -> Result<AgentChildrenPage> {
+        Err(Error::Denied("foreign Turn child anchor unavailable"))
+    }
+
+    fn foreign_turn_children_scope(
+        &self,
+        _ctx: &ToolContext,
+        _target: &AgentListHost,
+        _turn: u64,
+        _grant: [u8; 32],
+        _caller_writer_epoch: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        Err(Error::Denied("foreign Turn child anchor unavailable"))
+    }
+
+    fn foreign_agent_children_page(
+        &self,
+        _ctx: &ToolContext,
+        _target: &AgentListHost,
+        _request: AgentJobListRequest,
+    ) -> Result<AgentChildrenPage> {
+        Err(Error::Denied("foreign Agent child anchor unavailable"))
+    }
+
+    fn foreign_agent_children_scope(
+        &self,
+        _ctx: &ToolContext,
+        _target: &AgentListHost,
+        _grant: [u8; 32],
+        _agents: &[&str],
+    ) -> Result<[u8; 32]> {
+        Err(Error::Denied("foreign Agent child anchor unavailable"))
+    }
+
+    fn foreign_finite_scope(
+        &self,
+        _ctx: &ToolContext,
+        _target: &AgentListHost,
+        _provenance: &crate::job_host::FiniteJobProvenance,
+        _grant: [u8; 32],
+    ) -> Result<()> {
+        Err(Error::Denied("foreign Agent child anchor unavailable"))
+    }
+
+    /// One atomic proof for a caller-selected foreign Job, including both Views,
+    /// the live target writer and the immutable original finite publication.
+    fn foreign_finite_children_scope(
+        &self,
+        _ctx: &ToolContext,
+        _target: &AgentListHost,
+        _provenance: &crate::job_host::FiniteJobProvenance,
+        _grant: [u8; 32],
+        _caller_writer_epoch: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        Err(Error::Denied("foreign finite Job children unavailable"))
+    }
+
+    /// Final live registration check. No Store waits or user callbacks.
+    fn check_foreign_list_host(&self, _ctx: &ToolContext, _target: &AgentListHost) -> Result<()> {
+        Err(Error::Denied("foreign Agent child anchor unavailable"))
+    }
+
+    /// Direct creator/delegation edges and published finite roots of the caller's Agent.
+    fn agent_children_page(
+        &self,
+        _ctx: &ToolContext,
+        _request: AgentJobListRequest,
+    ) -> Result<AgentChildrenPage> {
+        Err(Error::Denied("Agent children require a Store owner"))
+    }
+
+    /// Recheck parent and every listed child Agent under current View.
+    fn agent_children_scope(
+        &self,
+        _ctx: &ToolContext,
+        _grant: [u8; 32],
+        _agents: &[&str],
+    ) -> Result<[u8; 32]> {
+        Err(Error::Denied("Agent children require a Store owner"))
+    }
+
+    /// Current Agent's Turn only. No fallback: the Store owns local/inherited history.
+    fn turn_children_page(
+        &self,
+        _ctx: &ToolContext,
+        _turn_id: u64,
+        _request: AgentJobListRequest,
+    ) -> Result<(AgentJobListPage, [u8; 32])> {
+        Err(Error::Denied("Turn children require a history owner"))
+    }
+
+    /// Recheck the page's Turn visibility and origin after status projection.
+    fn turn_children_scope(
+        &self,
+        _ctx: &ToolContext,
+        _turn_id: u64,
+        _grant: [u8; 32],
+    ) -> Result<[u8; 32]> {
+        Err(Error::Denied("Turn children require a history owner"))
+    }
+
+    /// Reauthorize this exact published finite root for a children page. The
+    /// opaque proof binds its publication and current Store restore generation.
+    fn finite_children_scope(
+        &self,
+        _ctx: &ToolContext,
+        _provenance: &crate::job_host::FiniteJobProvenance,
+        _authority_fingerprint: [u8; 32],
+    ) -> Result<[u8; 32]> {
+        Err(Error::Denied(
+            "finite child listing unavailable for this router",
+        ))
+    }
+
+    /// Proof for this exact local finite Job. A controlled caller's original
+    /// writer must be checked by the same owner as its View and publication.
+    fn finite_list_scope(
+        &self,
+        ctx: &ToolContext,
+        provenance: &crate::job_host::FiniteJobProvenance,
+        grant: [u8; 32],
+        caller_writer_epoch: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        crate::jobs_list::check_scan(ctx)?;
+        if caller_writer_epoch.is_some() {
+            return Err(Error::Denied(
+                "finite listing cannot verify the caller writer",
+            ));
+        }
+        let proof = self.finite_children_scope(ctx, provenance, grant)?;
+        crate::jobs_list::check_scan(ctx)?;
+        Ok(proof)
+    }
+
     /// Resolve one control target exactly once on first admission. Returning
     /// None means the ref belongs to the finite Job owner instead.
     fn resolve_control_ref(&self, _ctx: &ToolContext, _reference: &str) -> Result<Option<String>> {
@@ -188,16 +384,15 @@ pub trait AgentJobRouter: Send + Sync {
 /// Stable host composition slot shared across Agent rebuilds. Replacing the
 /// router does not authorize anything: the newly installed router still has to
 /// authenticate/authorize every ToolContext and target itself.
+#[derive(Default)]
 pub struct AgentJobRouterSlot {
-    inner: RwLock<Option<Arc<dyn AgentJobRouter>>>,
+    inner: RwLock<RouterRegistration>,
 }
 
-impl Default for AgentJobRouterSlot {
-    fn default() -> Self {
-        Self {
-            inner: RwLock::new(None),
-        }
-    }
+#[derive(Default)]
+struct RouterRegistration {
+    epoch: u64,
+    current: Option<Arc<dyn AgentJobRouter>>,
 }
 
 impl std::fmt::Debug for AgentJobRouterSlot {
@@ -205,7 +400,7 @@ impl std::fmt::Debug for AgentJobRouterSlot {
         let installed = self
             .inner
             .read()
-            .map(|guard| guard.is_some())
+            .map(|guard| guard.current.is_some())
             .unwrap_or(true);
         f.debug_struct("AgentJobRouterSlot")
             .field("installed", &installed)
@@ -215,37 +410,54 @@ impl std::fmt::Debug for AgentJobRouterSlot {
 
 impl AgentJobRouterSlot {
     pub fn replace(&self, router: Arc<dyn AgentJobRouter>) -> Result<()> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?;
-        *guard = Some(router);
-        Ok(())
+        self.install(Some(router))
     }
 
     pub fn clear(&self) -> Result<()> {
-        let mut guard = self
+        self.install(None)
+    }
+
+    fn install(&self, router: Option<Arc<dyn AgentJobRouter>>) -> Result<()> {
+        let mut state = self
             .inner
             .write()
             .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?;
-        *guard = None;
+        state.epoch = state
+            .epoch
+            .checked_add(1)
+            .ok_or(Error::Limit("Agent Job router epochs exhausted"))?;
+        let old = std::mem::replace(&mut state.current, router);
+        drop(state);
+        drop(old);
         Ok(())
     }
 
     pub fn is_installed(&self) -> Result<bool> {
-        Ok(self
+        Ok(self.current()?.is_some())
+    }
+
+    pub(crate) fn capture(&self) -> Result<(u64, Option<Arc<dyn AgentJobRouter>>)> {
+        let state = self
             .inner
             .read()
-            .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?
-            .is_some())
+            .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?;
+        Ok((state.epoch, state.current.clone()))
+    }
+
+    pub(crate) fn matches(&self, epoch: u64, router: &Arc<dyn AgentJobRouter>) -> Result<bool> {
+        let state = self
+            .inner
+            .read()
+            .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?;
+        Ok(state.epoch == epoch
+            && state
+                .current
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, router)))
     }
 
     pub(crate) fn current(&self) -> Result<Option<Arc<dyn AgentJobRouter>>> {
-        Ok(self
-            .inner
-            .read()
-            .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?
-            .clone())
+        Ok(self.capture()?.1)
     }
 
     pub fn deliver_source_events<'a>(

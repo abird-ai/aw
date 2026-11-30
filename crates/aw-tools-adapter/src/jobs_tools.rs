@@ -12,7 +12,7 @@ use crate::{
     finite_job_send::{FiniteJobInput, FiniteJobSend},
     job_control,
     job_runtime::{ControlReplayDecision, JobRuntime},
-    jobs_list::JobsList,
+    jobs_list::{JobsList, ListAnchor},
     Error, Result,
 };
 use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
@@ -106,6 +106,35 @@ impl JobsTool {
             return Err(Error::Denied("invalid execution ref"));
         }
         Ok(reference)
+    }
+
+    fn list_request(arguments: &Value) -> Result<(Option<ListAnchor<'_>>, JobsList<'_>)> {
+        Self::object(arguments, &["ref", "scope", "cursor", "limit"])?;
+        let reference = arguments
+            .get("ref")
+            .map(|_| Self::reference(arguments, false))
+            .transpose()?;
+        let anchor = match arguments.get("scope").map(Value::as_str) {
+            None if reference.is_none() => None, // Legacy mixed roots.
+            None | Some(Some("children")) => Some(ListAnchor::parse(reference.unwrap_or("."))?),
+            Some(Some("tree")) => Some(ListAnchor::tree(reference.unwrap_or("."))?),
+            _ => return Err(Error::Denied("unsupported jobs_list scope")),
+        };
+        let cursor = arguments
+            .get("cursor")
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_str().ok_or(Error::Denied("cursor must be a string")))
+            .transpose()?;
+        let limit = arguments
+            .get("limit")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or(Error::Denied("invalid jobs_list limit"))
+            })
+            .transpose()?;
+        Ok((anchor, JobsList { cursor, limit }))
     }
 
     fn revision(arguments: &Value) -> Result<Option<u64>> {
@@ -278,8 +307,9 @@ impl JobsTool {
         let spec = match self.kind {
             JobsKind::List => ToolSpec {
                 name: "jobs_list".into(),
-                description: "List recent exposed Jobs newest first with stable opaque cursor paging. Status only; never reads or acknowledges retained output.".into(),
+                description: "Without ref or scope, list recent exposed Jobs. An Agent's work children are its visible delegated Agents and published finite Jobs, newest publication first. A Turn lists its published finite Jobs; an inherited Turn has none. A Graph lists Nodes in canonical ref order; a Process has none. Use . for the current Agent, or the full canonical ref for another Agent's Turn or finite Job. Foreign finite work is observed on its original live host. Status only; never reads or acknowledges output.".into(),
                 parameters: json!({"type":"object","properties":{
+                    "ref":ref_schema, "scope":{"type":"string","enum":["children","tree"],"description":"children is the default for an explicit ref. tree visits each visible work subtree before the next sibling, excluding the anchor and all Turns. With tree alone the anchor is the current Agent."},
                     "cursor":{"type":["string","null"],"minLength":1,"maxLength":512},
                     "limit":{"type":["integer","null"],"minimum":1,"maximum":self.runtime.job_list_limit().min(MAX_JOB_LIST_PAGE)}
                 },"additionalProperties":false}),
@@ -422,30 +452,9 @@ impl Tool for JobsTool {
 
     fn validate(&self, arguments: &Value) -> Result<()> {
         match self.kind {
-            JobsKind::List => {
-                Self::object(arguments, &["cursor", "limit"])?;
-                if arguments
-                    .get("cursor")
-                    .is_some_and(|value| !value.is_null() && value.as_str().is_none())
-                {
-                    return Err(Error::Denied("cursor must be a string"));
-                }
-                let limit = arguments
-                    .get("limit")
-                    .filter(|value| !value.is_null())
-                    .map(|value| {
-                        value
-                            .as_u64()
-                            .and_then(|value| usize::try_from(value).ok())
-                            .ok_or(Error::Denied("invalid jobs_list limit"))
-                    })
-                    .transpose()?;
-                JobsList {
-                    cursor: arguments.get("cursor").and_then(Value::as_str),
-                    limit,
-                }
-                .validate(self.runtime.job_list_limit())?;
-            }
+            JobsKind::List => Self::list_request(arguments)?
+                .1
+                .validate(self.runtime.job_list_limit())?,
             JobsKind::Get => {
                 Self::object(arguments, &["ref", "rev", "wait_ms", "tail"])?;
                 let _ = Self::reference(arguments, true)?;
@@ -609,20 +618,30 @@ impl Tool for JobsTool {
             let host = self.runtime.host_for(&ctx)?;
             let output = match self.kind {
                 JobsKind::List => {
-                    return self
-                        .runtime
-                        .list_jobs_with_host(
-                            &ctx,
-                            &host,
-                            JobsList {
-                                cursor: arguments.get("cursor").and_then(Value::as_str),
-                                limit: arguments
-                                    .get("limit")
-                                    .and_then(Value::as_u64)
-                                    .and_then(|value| usize::try_from(value).ok()),
-                            },
-                        )
-                        .await;
+                    let (anchor, page) = Self::list_request(arguments)?;
+                    return match anchor {
+                        Some(ListAnchor::AgentTree(anchor)) => {
+                            self.runtime
+                                .list_agent_tree_with_host(&ctx, &host, anchor, page)
+                                .await
+                        }
+                        Some(ListAnchor::TurnTree(anchor)) => {
+                            self.runtime
+                                .list_turn_tree_with_host(&ctx, &host, anchor, page)
+                                .await
+                        }
+                        Some(ListAnchor::Owner(anchor)) => {
+                            self.runtime
+                                .list_owner_children_with_host(&ctx, &host, anchor, page)
+                                .await
+                        }
+                        Some(ListAnchor::Finite(reference, traversal)) => {
+                            self.runtime
+                                .list_finite_with_host(&ctx, &host, reference, page, traversal)
+                                .await
+                        }
+                        None => self.runtime.list_jobs_with_host(&ctx, &host, page).await,
+                    };
                 }
                 JobsKind::Get => {
                     let reference = Self::reference(arguments, true)?.to_owned();

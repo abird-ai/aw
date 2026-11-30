@@ -10,10 +10,11 @@ use crate::{
 };
 use aw_agent_core::tool::{ToolBindingAuthority, ToolBindingSnapshot, ToolCapabilitySnapshot};
 use aw_agent_core::{
-    CancellationToken, InvocationScope, InvocationScopeLifecycle, ToolContext, ToolOutput,
+    AgentExecutionBinding, CancellationToken, InvocationScope, InvocationScopeLifecycle,
+    ToolContext, ToolOutput,
 };
 use aw_tools::{
-    filesystem::job_manager::{Limits, Snapshot},
+    filesystem::job_manager::{FiniteJobKind, Limits, Snapshot},
     job_event::EventRuleSet,
 };
 use futures_util::FutureExt as _;
@@ -22,7 +23,10 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,16 +250,45 @@ impl JobScope<'_> {
 }
 
 /// One unified metadata read retains its original jobs_list grant and namespace.
-pub(crate) struct JobListRead<'a>(JobScope<'a>);
+pub(crate) struct JobListRead<'a> {
+    scope: JobScope<'a>,
+    registration: aw_agent_core::tool::ToolSelection,
+}
 
 impl JobListRead<'_> {
     pub(crate) fn check(&self) -> Result<()> {
-        self.0.check_scope("Job list scope is no longer live")?;
-        self.0.check_peer("Job list authority is not live")?;
-        self.0.check_current(
+        self.scope.check_scope("Job list scope is no longer live")?;
+        self.scope.check_peer("Job list authority is not live")?;
+        self.scope.check_current(
             "Job list scope is no longer live",
             "Job list authority is not live",
         )
+    }
+
+    pub(crate) fn binding(&self) -> &ToolBindingSnapshot {
+        &self.scope.binding
+    }
+
+    /// Full revalidation calls Tool::is_available. After the Store proof use
+    /// only cached registration identity and the original exact grant generation.
+    pub(crate) fn check_current(&self) -> Result<()> {
+        self.registration.revalidate()?;
+        let binding = &self.scope.binding;
+        let grant = self.scope.runtime.authority.permitted_capability_binding(
+            &self.scope.ctx.actor,
+            &binding.name,
+            &binding.source,
+            &binding.effect,
+        )?;
+        if grant.authority_revision != binding.authority_revision
+            || grant.execution_site != binding.execution_site
+        {
+            return Err(Error::Denied("Job list authority is not live"));
+        }
+        self.scope.check_cancellation()?;
+        let state = self.scope.runtime.try_state()?;
+        self.scope
+            .check_locked(&state, "Job list scope is no longer live")
     }
 
     pub(crate) async fn observe<T>(
@@ -263,7 +296,17 @@ impl JobListRead<'_> {
         observation: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
         self.check()?;
-        let ctx = self.0.ctx;
+        let result = self.wait(observation).await;
+        self.check()?;
+        result
+    }
+
+    /// Cancel either kind of wait without introducing a callback after a disclosure proof.
+    pub(crate) async fn wait<T>(
+        &self,
+        observation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let ctx = self.scope.ctx;
         let causal_cancelled = async {
             if let Some(scope) = &ctx.execution_scope {
                 scope.cancellation().cancelled().await;
@@ -271,14 +314,12 @@ impl JobListRead<'_> {
                 std::future::pending::<()>().await;
             }
         };
-        let result = tokio::select! {
+        tokio::select! {
             biased;
-            _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
-            _ = causal_cancelled => return Err(Error::Cancelled),
+            _ = ctx.cancellation.cancelled() => Err(Error::Cancelled),
+            _ = causal_cancelled => Err(Error::Cancelled),
             result = observation => result,
-        };
-        self.check()?;
-        result
+        }
     }
 }
 
@@ -572,6 +613,108 @@ impl JobSendControl<'_> {
     }
 }
 
+/// Weak identity of the finite host installed at trusted Agent registration.
+/// Neither this handle nor its cursor identity grants access to a target.
+#[derive(Clone)]
+pub struct AgentListHost {
+    runtime: Weak<JobRuntime>,
+    generation: u64,
+    host: Weak<JobHost>,
+    router: Weak<dyn crate::agent_jobs::AgentJobRouter>,
+    epoch: u64,
+    binding: AgentExecutionBinding,
+    retired: Arc<AtomicBool>,
+    id: [u8; 32],
+}
+
+impl AgentListHost {
+    const STALE: Error = Error::Denied("target Agent list host is no longer registered");
+
+    pub fn binding(&self) -> &AgentExecutionBinding {
+        &self.binding
+    }
+
+    pub fn id(&self) -> [u8; 32] {
+        self.id
+    }
+
+    /// The registry must retire this witness under its lock before removing
+    /// or replacing this registration. Old readers can check it without a callback.
+    pub fn retire_registration(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    /// Registration identity only; equivalent Session labels do not suffice.
+    pub fn matches_runtime(&self, runtime: &Arc<JobRuntime>) -> bool {
+        std::ptr::eq(self.runtime.as_ptr(), Arc::as_ptr(runtime))
+    }
+
+    /// Local fence; the namespace label is immutable for this router registration.
+    pub fn check(&self) -> Result<()> {
+        let runtime = self.runtime.upgrade().ok_or(Self::STALE)?;
+        let router = self.router.upgrade().ok_or(Self::STALE)?;
+        let state = runtime.try_state()?;
+        self.check_locked(&runtime, &state, &router)
+    }
+
+    fn check_locked(
+        &self,
+        runtime: &JobRuntime,
+        state: &State,
+        router: &Arc<dyn crate::agent_jobs::AgentJobRouter>,
+    ) -> Result<()> {
+        if state.generation != self.generation
+            || !self.host.ptr_eq(&Arc::downgrade(&state.host))
+            || !matches!(&state.scope, LiveScope::Journal(scope)
+                if scope.session_id == self.binding.session_id()
+                && scope.branch_id == self.binding.branch_id())
+            || !runtime.agent_jobs.matches(self.epoch, router)?
+            || self.retired.load(Ordering::Acquire)
+        {
+            return Err(Self::STALE);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn host(&self) -> Result<Arc<JobHost>> {
+        let runtime = self.runtime.upgrade().ok_or(Self::STALE)?;
+        let router = self.router.upgrade().ok_or(Self::STALE)?;
+        let state = runtime
+            .state
+            .lock()
+            .map_err(|_| Error::Protocol("Job runtime state poisoned"))?;
+        self.check_locked(&runtime, &state, &router)?;
+        Ok(state.host.clone())
+    }
+
+    /// A missing manager row is retired only with the original routed publication.
+    pub(crate) fn check_publication(&self, reference: &str) -> Result<()> {
+        if !self.is_published(reference)? {
+            return Err(Error::Conflict(
+                "finite Job publication pending; retry page",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Even an unrendered continuation must not announce a Job that is still
+    /// between publication and manager exposure. A proven retired position is OK.
+    pub(crate) fn check_lookahead(&self, reference: &str) -> Result<()> {
+        self.check_publication(reference)?;
+        self.host()?
+            .list_published_job_snapshot(reference)
+            .map(drop)
+    }
+
+    pub(crate) fn is_published(&self, reference: &str) -> Result<bool> {
+        let published = self
+            .host()?
+            .is_list_publication(&self.binding, self.epoch, reference)?;
+        self.check()?;
+        Ok(published)
+    }
+}
+
 pub struct JobRuntime {
     root: Option<Arc<aw_platform::scoped_fs::Root>>,
     source_graph: Option<std::sync::Weak<dyn crate::native_filesystem::SourceGraphExecutor>>,
@@ -766,19 +909,84 @@ impl JobRuntime {
         }))
     }
 
+    /// Check the live owner's original registry, not a structurally similar grant.
+    pub fn belongs_to_tools(&self, authority: &ToolBindingAuthority) -> bool {
+        self.authority.downgrade().belongs_to(authority)
+    }
+
+    pub(crate) fn list_router_slot(&self) -> &crate::agent_jobs::AgentJobRouterSlot {
+        &self.agent_jobs
+    }
+
+    /// Call only at original host registration with the target's Store-derived
+    /// binding, never in response to a list observer. No target tool call needed.
+    pub fn capture_list_host(
+        self: &Arc<Self>,
+        owner: &AgentExecutionBinding,
+        expected_namespace: &str,
+    ) -> Result<AgentListHost> {
+        if self.source_graph.is_some() {
+            return Err(Error::Denied(
+                "source-native Graph list disclosure is unavailable",
+            ));
+        }
+        let (generation, host) = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| Error::Protocol("Job runtime state poisoned"))?;
+            (state.generation, Arc::downgrade(&state.host))
+        };
+        let (epoch, router) = self.agent_jobs.capture()?;
+        let router = router.ok_or(AgentListHost::STALE)?;
+        if expected_namespace.is_empty() || router.list_namespace() != Some(expected_namespace) {
+            return Err(AgentListHost::STALE);
+        }
+        let mut id = [0; 32];
+        getrandom::fill(&mut id).map_err(|_| Error::Config("OS randomness unavailable".into()))?;
+        if id == [0; 32] {
+            return Err(Error::Conflict("invalid Agent list registration identity"));
+        }
+        let handle = AgentListHost {
+            runtime: Arc::downgrade(self),
+            generation,
+            host,
+            router: Arc::downgrade(&router),
+            epoch,
+            binding: owner.clone(),
+            retired: Arc::new(AtomicBool::new(false)),
+            id,
+        };
+        // The label callback ran without guards. Recheck the original identities
+        // before installing the immutable owner on a possibly untouched host.
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Protocol("Job runtime state poisoned"))?;
+        handle.check_locked(self, &state, &router)?;
+        state.host.bind_agent_ref(owner)?;
+        Ok(handle)
+    }
+
     pub(crate) fn list_read<'a>(
         &'a self,
         ctx: &'a ToolContext,
         host: &Arc<JobHost>,
     ) -> Result<JobListRead<'a>> {
-        let read = JobListRead(self.operation_scope(
+        let registration = self.authority.select_tools(&["jobs_list"])?;
+        let scope = self.operation_scope(
             ctx,
             host,
             "jobs_list",
             aw_agent_core::ToolEffect::Read,
             "Job list scope is no longer live",
             "Job list authority is not live",
-        )?);
+        )?;
+        registration.revalidate()?;
+        let read = JobListRead {
+            scope,
+            registration,
+        };
         read.check()?;
         Ok(read)
     }
@@ -1517,8 +1725,18 @@ impl JobRuntime {
         ops: &Value,
         expose: bool,
     ) -> Result<StartedJob> {
+        self.start_finite(ctx, ops, expose, FiniteJobKind::Graph)
+    }
+
+    fn start_finite(
+        self: &Arc<Self>,
+        ctx: &ToolContext,
+        ops: &Value,
+        expose: bool,
+        kind: FiniteJobKind,
+    ) -> Result<StartedJob> {
         let (generation, host) = self.current_host_for_admission(ctx)?;
-        let prepared = host.prepare(ctx, ops)?;
+        let prepared = host.prepare_finite(ctx, ops, kind)?;
         let token = CancellationToken::new();
         let id = {
             let mut state = self
@@ -1547,16 +1765,17 @@ impl JobRuntime {
         Ok(StartedJob { id, host, task })
     }
 
-    fn start_graph_with_initial_wake(
+    fn start_finite_with_initial_wake(
         self: &Arc<Self>,
         ctx: &ToolContext,
         ops: &Value,
         expose: bool,
         wake: InitialWake,
+        kind: FiniteJobKind,
     ) -> Result<StartedJob> {
         self.revalidate_initial_wake(ctx, &wake)?;
         let (generation, host) = self.current_host_for_admission(ctx)?;
-        let prepared = host.prepare(ctx, ops)?;
+        let prepared = host.prepare_finite(ctx, ops, kind)?;
         let reservation = host.reserve_graph_admission(ctx, expose)?;
         let token = CancellationToken::new();
         let id = {
@@ -1596,24 +1815,40 @@ impl JobRuntime {
         Ok(StartedJob { id, host, task })
     }
 
-    /// Replay-safe model-facing Graph constructor. The live replay claim is
-    /// committed before Job admission and before any root node can start.
+    /// Replay-safe Graph constructor. Memory-only callers commit replay
+    /// identity before exposure or root execution.
     pub fn start_replay(
         self: &Arc<Self>,
         ctx: &ToolContext,
         ops: &Value,
         expose: bool,
     ) -> Result<StartDecision> {
+        self.start_finite_replay(ctx, ops, expose, FiniteJobKind::Graph, None)
+    }
+
+    pub(crate) fn start_finite_replay(
+        self: &Arc<Self>,
+        ctx: &ToolContext,
+        ops: &Value,
+        expose: bool,
+        kind: FiniteJobKind,
+        wake: Option<InitialWake>,
+    ) -> Result<StartDecision> {
+        if let Some(wake) = wake {
+            return self.start_replay_with_initial_wake(ctx, ops, expose, wake, kind);
+        }
         // A journaled AW invocation already has a durable outer ToolStarted
         // replay/fencing identity. Do not create a redundant per-Job replay
         // ledger entry for it; the same outer journal prevents redispatch after
         // process replacement or response loss. Memory-only callers have no
         // such authority and use the bounded live JobManager replay ledger.
         if ctx.scope.is_some() {
-            return self.start_graph(ctx, ops, expose).map(StartDecision::New);
+            return self
+                .start_finite(ctx, ops, expose, kind)
+                .map(StartDecision::New);
         }
         let (generation, host) = self.current_host_for_admission(ctx)?;
-        let prepared = host.prepare(ctx, ops)?;
+        let prepared = host.prepare_finite(ctx, ops, kind)?;
         let namespace = format!(
             "job-create:{}:{}",
             ctx.scope
@@ -1670,22 +1905,23 @@ impl JobRuntime {
         }
     }
 
-    pub(crate) fn start_replay_with_initial_wake(
+    fn start_replay_with_initial_wake(
         self: &Arc<Self>,
         ctx: &ToolContext,
         ops: &Value,
         expose: bool,
         wake: InitialWake,
+        kind: FiniteJobKind,
     ) -> Result<StartDecision> {
         self.revalidate_initial_wake(ctx, &wake)?;
         if ctx.scope.is_some() {
             return self
-                .start_graph_with_initial_wake(ctx, ops, expose, wake)
+                .start_finite_with_initial_wake(ctx, ops, expose, wake, kind)
                 .map(StartDecision::New);
         }
 
         let (generation, host) = self.current_host_for_admission(ctx)?;
-        let prepared = host.prepare(ctx, ops)?;
+        let prepared = host.prepare_finite(ctx, ops, kind)?;
         let namespace = format!(
             "job-create:{}:{}",
             ctx.scope
@@ -1764,16 +2000,10 @@ impl JobRuntime {
             self.revalidate_initial_wake(ctx, wake)?;
         }
         let Some(router) = self.graph_policy.current()? else {
-            return match initial_wake {
-                Some(wake) => self.start_replay_with_initial_wake(ctx, ops, expose, wake),
-                None => self.start_replay(ctx, ops, expose),
-            };
+            return self.start_finite_replay(ctx, ops, expose, FiniteJobKind::Graph, initial_wake);
         };
         if ctx.scope.is_none() {
-            return match initial_wake {
-                Some(wake) => self.start_replay_with_initial_wake(ctx, ops, expose, wake),
-                None => self.start_replay(ctx, ops, expose),
-            };
+            return self.start_finite_replay(ctx, ops, expose, FiniteJobKind::Graph, initial_wake);
         }
 
         let (generation, host) = self.current_host_for_admission(ctx)?;
@@ -1818,7 +2048,12 @@ impl JobRuntime {
             }
         }
 
-        let prepared = match host.prepare_with_footprints(ctx, &decision.graph, &overrides) {
+        let prepared = match host.prepare_with_footprints(
+            ctx,
+            &decision.graph,
+            &overrides,
+            FiniteJobKind::Graph,
+        ) {
             Ok(prepared) => prepared,
             Err(error) => {
                 let _ = router.abandon_preseal(reservation.id());
@@ -2084,6 +2319,8 @@ mod tests {
 
     #[derive(Default)]
     struct ReplayRouter {
+        kind_probe: Option<Arc<aw_tools::filesystem::job_manager::JobManager>>,
+        published_kinds: Mutex<HashMap<String, FiniteJobKind>>,
         parent: std::sync::Mutex<String>,
         seen_refs: std::sync::Mutex<Vec<String>>,
         subscribe_calls: std::sync::atomic::AtomicUsize,
@@ -2093,6 +2330,30 @@ mod tests {
     }
 
     impl crate::agent_jobs::AgentJobRouter for ReplayRouter {
+        fn publish_finite(
+            &self,
+            _: &crate::agent_jobs::FiniteExposureOwner,
+            reference: &str,
+        ) -> Result<()> {
+            if let Some(manager) = &self.kind_probe {
+                let id = reference.rsplit_once("/j:").unwrap().1;
+                self.published_kinds
+                    .lock()
+                    .unwrap()
+                    .entry(id.into())
+                    .or_insert_with(|| {
+                        assert!(matches!(
+                            manager.get(id),
+                            Err(aw_tools::filesystem::job_manager::Error::NotExposed)
+                        ));
+                        manager
+                            .finite_kind(id)
+                            .expect("kind must precede first publication")
+                    });
+            }
+            Ok(())
+        }
+
         fn resolve_control_ref(
             &self,
             _ctx: &ToolContext,
@@ -2576,7 +2837,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let first = runtime
-            .start_replay_with_initial_wake(&ctx, &graph, false, wake)
+            .start_replay_with_initial_wake(&ctx, &graph, false, wake, FiniteJobKind::Graph)
             .unwrap();
         let StartDecision::New(started) = first else {
             panic!("first constructor wake must create one Job")
@@ -2596,7 +2857,7 @@ mod tests {
 
         let same = runtime.prepare_initial_wake(&ctx, rules).unwrap().unwrap();
         match runtime
-            .start_replay_with_initial_wake(&ctx, &graph, false, same)
+            .start_replay_with_initial_wake(&ctx, &graph, false, same, FiniteJobKind::Graph)
             .unwrap()
         {
             StartDecision::Existing { id, .. } => assert_eq!(id, first_id),
@@ -2620,7 +2881,7 @@ mod tests {
             .unwrap();
         assert!(
             runtime
-                .start_replay_with_initial_wake(&ctx, &graph, false, changed)
+                .start_replay_with_initial_wake(&ctx, &graph, false, changed, FiniteJobKind::Graph)
                 .is_err(),
             "wake rules are constructor replay semantics"
         );
@@ -2749,6 +3010,10 @@ mod tests {
                 false,
             )
             .unwrap();
+        assert_eq!(
+            started.host.manager().finite_kind(&started.id),
+            Ok(FiniteJobKind::Graph)
+        );
         let snapshot = started.task.await.unwrap().unwrap();
         assert_eq!(snapshot.finished, 1);
         assert!(started.host.manager().get(&started.id).is_err());
@@ -3162,6 +3427,58 @@ mod tests {
         let calls = gate.0.load(Ordering::SeqCst);
         assert!(matches!(read.check(), Err(Error::Cancelled)));
         assert_eq!(gate.0.load(Ordering::SeqCst), calls);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_publication_has_native_graph_or_original_handoff_kind() {
+        use crate::job_tools::{Batch, JobShell};
+        use serde_json::json;
+
+        let (root, _agent, runtime, mut ctx) = shell_runtime_fixture();
+        let host = runtime.host_for(&ctx).unwrap();
+        let probe = Arc::new(ReplayRouter {
+            kind_probe: Some(host.manager().clone()),
+            ..Default::default()
+        });
+        runtime.agent_jobs.replace(probe.clone()).unwrap();
+        let native = runtime
+            .start_graph(&ctx, &json!({"ops":[["read",{"path":"a.txt"}]]}), true)
+            .unwrap();
+        assert_eq!(
+            probe.published_kinds.lock().unwrap()[&native.id],
+            FiniteJobKind::Graph
+        );
+        native.task.await.unwrap().unwrap();
+
+        // Identical shell node, two different constructors. A tool or width
+        // heuristic cannot distinguish these at the handoff boundary.
+        let args = json!({"command":"true"});
+        let shell = Arc::new(shell::NativeShell::new(root.clone(), bash_executable()).unwrap());
+        let direct = JobShell::new(runtime.clone(), shell);
+        let batch = Batch::new(runtime.clone());
+        for (tool, arguments, kind) in [
+            (
+                &direct as &dyn aw_agent_core::Tool,
+                json!({"command":"true", "background":true}),
+                FiniteJobKind::Process,
+            ),
+            (
+                &batch,
+                json!({"ops":[["bash",args]], "background":true}),
+                FiniteJobKind::Graph,
+            ),
+        ] {
+            ctx.call_id = tool.spec().name;
+            ctx.effect = tool.spec().effect;
+            let receipt = tool.execute(ctx.clone(), &arguments).await.unwrap();
+            assert!(!receipt.is_error, "{}", receipt.content);
+            let reference = receipt.content.split_whitespace().next().unwrap();
+            let (id, _) = host.resolve_job_ref(reference).unwrap();
+            assert_eq!(probe.published_kinds.lock().unwrap()[&id], kind);
+        }
+        runtime.close_owner(None).await.unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -3937,6 +4254,10 @@ mod graph_policy_tests {
         let StartDecision::New(started) = started else {
             panic!("fresh valid Graph must receive one new Job")
         };
+        assert_eq!(
+            started.host.manager().finite_kind(&started.id),
+            Ok(FiniteJobKind::Graph)
+        );
         let snapshot = started.task.await.unwrap().unwrap();
         assert_eq!(snapshot.finished, 1);
         let _ = fs::remove_dir_all(root);

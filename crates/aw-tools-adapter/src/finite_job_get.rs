@@ -9,8 +9,10 @@ use crate::{
 };
 use aw_agent_core::{ToolContext, ToolOutput};
 use aw_tools::filesystem::{
-    job::{Lifecycle, NodeState},
-    job_manager::{FiniteJobKind, JobManager, Snapshot, MAX_COMPACT_JOB_STATUS_BYTES},
+    job::Lifecycle,
+    job_manager::{
+        Error as JobError, FiniteJobKind, JobManager, Snapshot, MAX_COMPACT_JOB_STATUS_BYTES,
+    },
 };
 use std::sync::Arc;
 
@@ -108,7 +110,10 @@ impl JobRuntime {
             snapshot = conditional_snapshot(host, &id, node, revision, wait_ms, &ctx.cancellation) => snapshot?,
         };
         status.check()?;
-        let mut content = render_status(host, &id, node, &snapshot)?;
+        let mut content = match node {
+            Some(coordinate) => render_node_status(host, &id, coordinate)?,
+            None => render_job_status(host, &id, &snapshot)?,
+        };
         append_finite_provenance(host, &id, budget, &mut content)?;
         // Keep optional bytes local until status and tail share the original
         // Actor's final authority check. Producer proof remains preflight.
@@ -130,63 +135,49 @@ impl JobRuntime {
     }
 }
 
-fn render_status(
-    host: &JobHost,
-    id: &str,
-    node: Option<usize>,
-    snapshot: &Snapshot,
-) -> Result<String> {
-    let reference = host.job_ref(id, node)?;
-    if let Some(node) = node {
-        let plans = host
-            .manager()
-            .plans(id)
-            .map_err(|_| Error::Denied("Job plan is unavailable"))?;
-        let tool = plans
-            .get(node.saturating_sub(1))
-            .ok_or(Error::Denied("Job node is unavailable"))?
-            .tool()
-            .name();
-        let state = host
-            .manager()
-            .node_state(id, node)
-            .map_err(|_| Error::Denied("Job node is unavailable"))?;
-        aw_tools::receipt::render_plain(
-            aw_tools::receipt::Receipt::NodeStatus {
-                reference: &reference,
-                tool,
-                revision: snapshot.sequence,
-                state,
-                journal_unknown: snapshot.journal_unknown,
-                terminal: if matches!(state, NodeState::Terminal { .. }) {
-                    host.manager()
-                        .process_terminal(id, node)
-                        .map_err(|_| Error::Protocol("Job Process terminal facts unavailable"))?
-                } else {
-                    None
-                },
+pub(crate) fn render_node_status(host: &JobHost, id: &str, coordinate: usize) -> Result<String> {
+    let reference = host.job_ref(id, Some(coordinate))?;
+    let status = host
+        .manager()
+        .exposed_node_status(id, coordinate)
+        .map_err(|err| match err {
+            JobError::NotFound | JobError::NotExposed | JobError::InvalidPlans => {
+                Error::Denied("Job node is unavailable")
+            }
+            _ => Error::Protocol("invalid exposed Job node status"),
+        })?;
+    aw_tools::receipt::render_plain(
+        aw_tools::receipt::Receipt::NodeStatus {
+            reference: &reference,
+            tool: status.tool.name(),
+            revision: status.revision,
+            state: status.state,
+            journal_unknown: status.journal_unknown,
+            terminal: status.terminal,
+        },
+        MAX_COMPACT_JOB_STATUS_BYTES,
+    )
+    .map_err(|_| Error::Protocol("cannot render typed compact node status"))
+}
+
+fn render_job_status(host: &JobHost, id: &str, snapshot: &Snapshot) -> Result<String> {
+    let reference = host.job_ref(id, None)?;
+    aw_tools::receipt::render_plain(
+        aw_tools::receipt::Receipt::JobStatus {
+            reference: &reference,
+            snapshot,
+            terminal: if snapshot.lifecycle == Lifecycle::Terminal && snapshot.total == 1 {
+                host.manager()
+                    .process_terminal(id, 1)
+                    .map_err(|_| Error::Protocol("Job Process terminal facts unavailable"))?
+            } else {
+                None
             },
-            MAX_COMPACT_JOB_STATUS_BYTES,
-        )
-        .map_err(|_| Error::Protocol("cannot render typed compact node status"))
-    } else {
-        aw_tools::receipt::render_plain(
-            aw_tools::receipt::Receipt::JobStatus {
-                reference: &reference,
-                snapshot,
-                terminal: if snapshot.lifecycle == Lifecycle::Terminal && snapshot.total == 1 {
-                    host.manager()
-                        .process_terminal(id, 1)
-                        .map_err(|_| Error::Protocol("Job Process terminal facts unavailable"))?
-                } else {
-                    None
-                },
-                next: None,
-            },
-            MAX_COMPACT_JOB_STATUS_BYTES,
-        )
-        .map_err(|_| Error::Protocol("cannot render typed compact Job status"))
-    }
+            next: None,
+        },
+        MAX_COMPACT_JOB_STATUS_BYTES,
+    )
+    .map_err(|_| Error::Protocol("cannot render typed compact Job status"))
 }
 
 /// A Graph root projects status, never a concatenation of node logs.
@@ -196,21 +187,15 @@ fn process_tail_coordinate(
     node: Option<usize>,
     kind: FiniteJobKind,
 ) -> Result<Option<usize>> {
-    if kind == FiniteJobKind::Process && node.is_none() {
-        return Ok(Some(1));
+    match node {
+        Some(coordinate) => match manager.exposed_node_status(id, coordinate) {
+            Ok(status) if status.tool.is_shell() => Ok(Some(coordinate)),
+            Ok(_) | Err(JobError::InvalidPlans) => Ok(None),
+            Err(_) => Err(Error::Denied("Job plan unavailable")),
+        },
+        None if kind == FiniteJobKind::Process => Ok(Some(1)),
+        None => Ok(None),
     }
-    if let Some(node) = node {
-        let plans = manager
-            .plans(id)
-            .map_err(|_| Error::Denied("Job plan unavailable"))?;
-        if plans
-            .get(node.saturating_sub(1))
-            .is_some_and(|plan| plan.tool().is_shell())
-        {
-            return Ok(Some(node));
-        }
-    }
-    Ok(None)
 }
 
 enum StatusTail<'a> {

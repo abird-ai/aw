@@ -5,7 +5,10 @@
 #[cfg(all(test, feature = "conformance"))]
 use crate::{binary, edit, lifecycle, patch, search, text};
 use crate::{
-    exposure::{ExposureCursor, ExposureIndex, ExposureOwner},
+    exposure::{
+        AgentTreeCursors, ExposureCursor, ExposureCursors, ExposureIndex, ExposureItem,
+        ExposureOwner, FiniteOrigin, TurnTreeCursors,
+    },
     process, shell, Error, Result,
 };
 use aw_agent_core::tool::{ToolBindingAuthority, ToolBindingSnapshot};
@@ -22,9 +25,9 @@ use aw_tools::{
         batch::{Graph, NodeTool, Status},
         job::NodeState,
         job_manager::{
-            plan_graph, semantic_hash, Error as JobManagerError, JobManager, Limits, NodePlan,
-            NodePolicy, OutputAck, OutputOwner, OutputPage, OutputStream, ProcessSettlement,
-            ReplayDecision, ReplayPersist, ReservedExposedTaskAdmission, SemanticBudget, Snapshot,
+            plan_graph, semantic_hash, Error as JobManagerError, FiniteJobKind, JobManager, Limits,
+            NodePlan, NodePolicy, OutputAck, OutputOwner, OutputPage, OutputStream,
+            ProcessSettlement, ReplayDecision, ReplayPersist, SemanticBudget, Snapshot,
             StartRequest, TaskAdmission,
         },
         schema::Tool as CoreTool,
@@ -37,6 +40,7 @@ use aw_tools::{
     task_fence::TaskIdentity,
     ToolEffect as CoreEffect,
 };
+#[cfg(test)]
 use base64::Engine as _;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde_json::Value;
@@ -77,6 +81,20 @@ pub(crate) struct FiniteJobListItem {
 pub(crate) struct FiniteJobListPage {
     pub items: Vec<FiniteJobListItem>,
     pub next_cursor: Option<String>,
+}
+
+enum ListRefSource {
+    Caller,
+    PublishedPage,
+}
+
+// A caller-selected anchor must not distinguish hidden from missing.
+fn listed_owner<T>(lookup: std::result::Result<T, JobManagerError>) -> Result<Option<T>> {
+    match lookup {
+        Ok(value) => Ok(Some(value)),
+        Err(JobManagerError::NotFound | JobManagerError::NotExposed) => Ok(None),
+        Err(_) => Err(Error::Protocol("published finite Job owner is unavailable")),
+    }
 }
 
 fn job_admission_error(error: JobManagerError) -> Error {
@@ -158,6 +176,7 @@ impl GraphParallelism {
 
 #[derive(Clone, Debug)]
 pub struct PreparedJob {
+    kind: FiniteJobKind,
     graph: Graph,
     plans: Vec<NodePlan>,
     task: TaskIdentity,
@@ -236,6 +255,7 @@ pub struct JobHost {
     session: String,
     branch: String,
     root_binding: [u8; 32],
+    list_cursor_key: [u8; 32],
     agent_ref: Mutex<Option<AgentRef>>,
     transition_gate: Mutex<()>,
     control_gate: tokio::sync::Mutex<()>,
@@ -419,7 +439,7 @@ fn core_effect(effect: &aw_agent_core::ToolEffect) -> CoreEffect {
     }
 }
 
-fn binding_hash(actor: &PrincipalId, binding: &ToolBindingSnapshot) -> [u8; 32] {
+pub(crate) fn binding_hash(actor: &PrincipalId, binding: &ToolBindingSnapshot) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"aw-tools-adapter-job-authority-v1\0");
     for part in [
@@ -717,6 +737,9 @@ impl JobHost {
         hash.update((branch.len() as u64).to_le_bytes());
         hash.update(branch.as_bytes());
         let root_binding = hash.finalize().into();
+        let mut list_cursor_key = [0; 32];
+        getrandom::fill(&mut list_cursor_key)
+            .map_err(|_| Error::Config("OS randomness unavailable".into()))?;
         Ok(Self {
             manager: Arc::new(
                 JobManager::new(tool_limits.jobs)
@@ -732,6 +755,7 @@ impl JobHost {
             session,
             branch,
             root_binding,
+            list_cursor_key,
             agent_ref: Mutex::new(None),
             transition_gate: Mutex::new(()),
             control_gate: tokio::sync::Mutex::new(()),
@@ -927,12 +951,19 @@ impl JobHost {
                 "Job execution owner differs from the bound Session/branch",
             ));
         }
+        self.bind_agent_ref(binding)
+    }
+
+    pub(crate) fn bind_agent_ref(
+        &self,
+        binding: &aw_agent_core::AgentExecutionBinding,
+    ) -> Result<AgentRef> {
         let parsed = ExecutionRef::parse(binding.canonical_ref())
             .map_err(|_| Error::Denied("invalid canonical Agent execution owner"))?;
         let resolved = parsed
             .resolve(None, None)
             .map_err(|_| Error::Denied("invalid canonical Agent execution owner"))?;
-        if !resolved.suffix().is_empty() {
+        if !resolved.suffix().is_empty() || resolved.canonical() != binding.canonical_ref() {
             return Err(Error::Denied("Job execution owner must be an Agent root"));
         }
         let owner = resolved.agent_ref().clone();
@@ -1011,15 +1042,17 @@ impl JobHost {
         id: &str,
         task: &TaskIdentity,
     ) -> Result<(crate::agent_jobs::FiniteExposureOwner, String)> {
-        self.exposure.reserve_finite(id)?;
         let identity = self.finite_exposure_identity(id, task)?;
-        if let Some(router) = self.agent_jobs.current()? {
+        let (epoch, router) = self.agent_jobs.capture()?;
+        let origin = self.finite_origin(&identity.1, router.as_ref().map(|_| epoch));
+        self.exposure.reserve_finite(id, origin)?;
+        if let Some(router) = router {
             if let Err(error) = router.reserve_finite(
                 &identity.0,
                 &identity.1,
                 self.tool_limits.jobs.max_retained_jobs,
             ) {
-                let _ = self.exposure.release_unpublished_finite(id);
+                let _ = self.exposure.release_unpublished_finite(id, origin);
                 return Err(error);
             }
         }
@@ -1028,10 +1061,14 @@ impl JobHost {
 
     fn publish_finite_exposure(&self, id: &str) -> Result<()> {
         let (owner, reference) = self.finite_exposure_for_id(id)?;
-        if let Some(router) = self.agent_jobs.current()? {
+        let (epoch, router) = self.agent_jobs.capture()?;
+        let origin = self.finite_origin(&reference, router.as_ref().map(|_| epoch));
+        // Never send a reservation to a different Store (including slot ABA).
+        self.exposure.check_reservation(id, origin)?;
+        if let Some(router) = router {
             router.publish_finite(&owner, &reference)?;
         }
-        self.exposure.publish_finite(id)?;
+        self.exposure.publish_finite(id, origin)?;
         Ok(())
     }
 
@@ -1041,11 +1078,17 @@ impl JobHost {
         owner: &crate::agent_jobs::FiniteExposureOwner,
         reference: &str,
     ) -> Result<()> {
-        self.exposure.release_unpublished_finite(id)?;
-        if let Some(router) = self.agent_jobs.current()? {
-            router.release_unpublished_finite(owner, reference)?;
-        }
-        Ok(())
+        let Some(original_epoch) = self
+            .exposure
+            .release_unpublished_finite(id, self.finite_origin(reference, None))?
+        else {
+            return Ok(());
+        };
+        let (epoch, router) = self.agent_jobs.capture()?;
+        let router = router
+            .filter(|_| epoch == original_epoch)
+            .ok_or(Error::Denied("finite Job reservation router changed"))?;
+        router.release_unpublished_finite(owner, reference)
     }
 
     fn discard_unstarted_with_exposure(&self, id: &str) -> Result<()> {
@@ -1058,6 +1101,52 @@ impl JobHost {
             events.terminal_committed.remove(&reference);
         }
         self.release_unpublished_finite_exposure(id, &owner, &reference)
+    }
+
+    fn finite_origin(&self, reference: &str, route: Option<u64>) -> FiniteOrigin {
+        FiniteOrigin::new(&self.list_cursor_key, reference, route)
+    }
+
+    pub(crate) fn check_finite_origin(
+        &self,
+        id: &str,
+        canonical: &str,
+        epoch: Option<u64>,
+    ) -> Result<()> {
+        self.exposure
+            .check_reservation(id, self.finite_origin(canonical, epoch))
+    }
+
+    pub(crate) fn is_list_publication(
+        &self,
+        owner: &aw_agent_core::AgentExecutionBinding,
+        epoch: u64,
+        reference: &str,
+    ) -> Result<bool> {
+        const UNAVAILABLE: Error = Error::Denied("target finite Job publication unavailable");
+        let resolved = ExecutionRef::parse(reference)
+            .and_then(|r| r.resolve(None, None))
+            .map_err(|_| UNAVAILABLE)?;
+        let [ExecutionSegment::Turn(_), ExecutionSegment::Job(job)] = resolved.suffix() else {
+            return Err(UNAVAILABLE);
+        };
+        if resolved.agent_ref().canonical() != owner.canonical_ref()
+            || resolved.canonical() != reference
+        {
+            return Err(UNAVAILABLE);
+        }
+        self.exposure
+            .is_routed_publication(job.as_str(), self.finite_origin(reference, Some(epoch)))
+    }
+
+    /// Bind foreign-list continuations to this observing host and router slot.
+    pub(crate) fn routed_list_fingerprint(&self, grant: [u8; 32], epoch: u64) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"aw-routed-list-observer-v1\0");
+        hash.update(self.list_cursor_key);
+        hash.update(grant);
+        hash.update(epoch.to_le_bytes());
+        hash.finalize().into()
     }
 
     pub fn jobs_list_authority_fingerprint(&self, actor: &PrincipalId) -> Result<[u8; 32]> {
@@ -1112,17 +1201,27 @@ impl JobHost {
             .manager
             .task_binding(id)
             .map_err(|_| Error::Denied("Job routing identity is unavailable"))?;
-        let agent = self.bound_agent_ref()?;
-        if task.session != self.session || task.branch != self.branch || task.turn_id == 0 {
+        self.provenance_for_task(id, &task)
+    }
+
+    pub(crate) fn list_job_provenance(&self, id: &str) -> Result<Option<FiniteJobProvenance>> {
+        listed_owner(self.manager.task_binding(id))?
+            .map(|task| self.provenance_for_task(id, &task))
+            .transpose()
+    }
+
+    fn provenance_for_task(&self, id: &str, task: &TaskIdentity) -> Result<FiniteJobProvenance> {
+        if task.turn_id == 0 {
             return Err(Error::Denied(
                 "finite Job provenance differs from bound Agent task identity",
             ));
         }
+        let (owner, canonical_job_ref) = self.finite_exposure_identity(id, task)?;
         Ok(FiniteJobProvenance {
-            canonical_job_ref: self.execution_ref(id, None)?.canonical(),
-            original_agent_ref: agent.canonical(),
+            canonical_job_ref,
+            original_agent_ref: owner.canonical_agent_ref,
             original_turn: task.turn_id,
-            initiating_actor: task.actor,
+            initiating_actor: owner.actor,
         })
     }
 
@@ -1177,9 +1276,18 @@ impl JobHost {
         Ok((id, node))
     }
 
-    /// Resolve one listed root without treating a failed manager as retention.
-    /// The general resolver keeps its existing disclosure/error contract.
+    /// Resolve a caller-selected finite anchor. A hidden Job appears missing.
     pub(crate) fn list_job_snapshot(&self, requested: &str) -> Result<Option<Snapshot>> {
+        self.list_snapshot(requested, ListRefSource::Caller)
+    }
+
+    /// Only for a finite row from an authorized Store page, never a caller's anchor.
+    /// Publication can precede manager exposure; retry without consuming that row.
+    pub(crate) fn list_published_job_snapshot(&self, reference: &str) -> Result<Option<Snapshot>> {
+        self.list_snapshot(reference, ListRefSource::PublishedPage)
+    }
+
+    fn list_snapshot(&self, requested: &str, source: ListRefSource) -> Result<Option<Snapshot>> {
         let (id, expected_turn) = if let Ok(flat) = JobRef::parse(requested) {
             if flat.node().is_some() {
                 return Err(Error::Protocol(
@@ -1213,87 +1321,84 @@ impl JobHost {
                 }
             }
         };
-        let snapshot = match self.manager.get(&id) {
-            Ok(snapshot) => snapshot,
-            Err(JobManagerError::NotFound | JobManagerError::NotExposed) => return Ok(None),
-            Err(_) => return Err(Error::Protocol("published finite Job owner is unavailable")),
+        let snapshot = match (source, self.manager.get(&id)) {
+            (_, Ok(snapshot)) => Ok(Some(snapshot)),
+            (ListRefSource::PublishedPage, Err(JobManagerError::NotExposed)) => Err(
+                Error::Conflict("published finite Job is not yet exposed; retry page"),
+            ),
+            (_, lookup) => return listed_owner(lookup),
         };
+        // Verify even a pending publication belongs to the referenced Turn.
         if let Some(expected_turn) = expected_turn {
-            let task = match self.manager.task_binding(&id) {
-                Ok(task) => task,
-                Err(JobManagerError::NotFound | JobManagerError::NotExposed) => return Ok(None),
-                Err(_) => return Err(Error::Protocol("published finite Job owner is unavailable")),
+            let Some(task) = listed_owner(self.manager.task_binding(&id))? else {
+                return Ok(None);
             };
             if expected_turn != task.turn_id.to_string() {
                 return Err(Error::Denied("Job ref Turn does not match retained Job"));
             }
         }
-        Ok(Some(snapshot))
+        snapshot
     }
 
-    fn cursor_mac(&self, actor: &PrincipalId, payload: &[u8]) -> Result<[u8; 32]> {
-        let binding = self
-            .authority
-            .permitted_binding(actor, "jobs_list")
-            .map_err(|_| Error::Denied("jobs_list authority is not live"))?;
-        let mut hash = Sha256::new();
-        hash.update(b"aw-jobs-list-cursor-v2\0");
-        hash.update(self.root_binding);
-        hash.update(binding_hash(actor, &binding));
-        hash.update(payload);
-        Ok(hash.finalize().into())
+    pub(crate) fn agent_tree_cursors(
+        &self,
+        canonical_agent: &str,
+        grant: &[u8; 32],
+    ) -> AgentTreeCursors {
+        AgentTreeCursors::new(&self.list_cursor_key, canonical_agent, grant)
     }
 
-    fn encode_list_cursor(&self, actor: &PrincipalId, cursor: &ExposureCursor) -> Result<String> {
-        let key = cursor.owner_key.as_bytes();
-        let mut payload = Vec::with_capacity(10 + key.len() + 32);
-        payload.extend_from_slice(&cursor.position.to_le_bytes());
-        payload.extend_from_slice(&(key.len() as u16).to_le_bytes());
-        payload.extend_from_slice(key);
-        let mac = self.cursor_mac(actor, &payload)?;
-        payload.extend_from_slice(&mac);
-        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload))
+    pub(crate) fn turn_tree_cursors(
+        &self,
+        canonical_turn: &str,
+        grant: &[u8; 32],
+    ) -> TurnTreeCursors {
+        TurnTreeCursors::new(&self.list_cursor_key, canonical_turn, grant)
     }
 
-    fn decode_list_cursor(&self, actor: &PrincipalId, encoded: &str) -> Result<ExposureCursor> {
-        if encoded.is_empty() || encoded.len() > 512 {
-            return Err(Error::Denied("invalid jobs_list cursor"));
+    pub(crate) fn finite_list_cursors(
+        &self,
+        traversal: crate::jobs_list::FiniteTraversal,
+        id: &str,
+        canonical: &str,
+        grant: &[u8; 32],
+        durable: Option<[u8; 32]>,
+    ) -> Result<ExposureCursors> {
+        Ok(ExposureCursors::new(&self.list_cursor_key, grant).finite(
+            traversal,
+            canonical,
+            self.exposure.finite_publication(id, durable.is_some())?,
+            durable,
+        ))
+    }
+
+    fn with_list_page<T>(
+        &self,
+        actor: &PrincipalId,
+        cursor: Option<&str>,
+        limit: usize,
+        project: impl FnOnce(&ExposureCursors, Vec<ExposureItem>, Option<ExposureCursor>) -> Result<T>,
+    ) -> Result<T> {
+        let grant = self.jobs_list_authority_fingerprint(actor)?;
+        let scope = ExposureCursors::new(&self.list_cursor_key, &grant);
+        let cursor = cursor.map(|encoded| scope.decode(encoded)).transpose()?;
+        let (items, next) = self.exposure.list(cursor.as_ref(), limit)?;
+        let result = project(&scope, items, next);
+        if self.jobs_list_authority_fingerprint(actor)? != grant {
+            return Err(Error::Denied(
+                "jobs_list authority changed during projection",
+            ));
         }
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| Error::Denied("invalid jobs_list cursor"))?;
-        if bytes.len() < 42 {
-            return Err(Error::Denied("invalid jobs_list cursor"));
-        }
-        let payload_len = bytes.len() - 32;
-        let (payload, supplied_mac) = bytes.split_at(payload_len);
-        if self.cursor_mac(actor, payload)?.as_slice() != supplied_mac {
-            return Err(Error::Denied("jobs_list cursor is stale or unauthorized"));
-        }
-        let position = u64::from_le_bytes(
-            payload[0..8]
-                .try_into()
-                .map_err(|_| Error::Denied("invalid jobs_list cursor"))?,
-        );
-        let key_len = u16::from_le_bytes(
-            payload[8..10]
-                .try_into()
-                .map_err(|_| Error::Denied("invalid jobs_list cursor"))?,
-        ) as usize;
-        if position == 0 || payload.len() != 10 + key_len {
-            return Err(Error::Denied("invalid jobs_list cursor"));
-        }
-        let owner_key = std::str::from_utf8(&payload[10..])
-            .map_err(|_| Error::Denied("invalid jobs_list cursor"))?
-            .to_owned();
-        if owner_key.is_empty() || owner_key.len() > 2048 || owner_key.chars().any(char::is_control)
-        {
-            return Err(Error::Denied("invalid jobs_list cursor"));
-        }
-        Ok(ExposureCursor {
-            position,
-            owner_key,
-        })
+        result
+    }
+
+    fn exposed_snapshot(&self, owner: ExposureOwner) -> Result<Option<Snapshot>> {
+        let ExposureOwner::Finite(id) = owner else {
+            return Err(Error::Protocol(
+                "Agent exposure reached finite Job projection before Agent routing was installed",
+            ));
+        };
+        listed_owner(self.manager.get(&id))
     }
 
     pub fn list_jobs(
@@ -1302,31 +1407,16 @@ impl JobHost {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<Snapshot>, Option<String>)> {
-        let cursor = cursor
-            .map(|value| self.decode_list_cursor(actor, value))
-            .transpose()?;
-        let (items, next_cursor) = self.exposure.list(cursor.as_ref(), limit)?;
-        let mut jobs = Vec::with_capacity(items.len());
-        for item in items {
-            match item.owner {
-                ExposureOwner::Finite(id) => {
-                    let snapshot = self.manager.get(&id).map_err(|_| {
-                        Error::Protocol("published finite Job owner is unavailable")
-                    })?;
-                    jobs.push(snapshot);
-                }
-                ExposureOwner::Agent(_) => {
-                    return Err(Error::Protocol(
-                        "Agent exposure reached finite Job projection before Agent routing was installed",
-                    ));
-                }
+        self.with_list_page(actor, cursor, limit, |scope, items, next| {
+            let mut jobs = Vec::with_capacity(items.len());
+            for item in items {
+                let snapshot = self
+                    .exposed_snapshot(item.owner)?
+                    .ok_or(Error::Protocol("published finite Job owner is unavailable"))?;
+                jobs.push(snapshot);
             }
-        }
-        let next = next_cursor
-            .as_ref()
-            .map(|cursor| self.encode_list_cursor(actor, cursor))
-            .transpose()?;
-        Ok((jobs, next))
+            Ok((jobs, next.map(|c| scope.encode(c))))
+        })
     }
 
     /// Preserve each original exposure position so a bounded renderer can stop
@@ -1337,33 +1427,20 @@ impl JobHost {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<FiniteJobListPage> {
-        let cursor = cursor
-            .map(|value| self.decode_list_cursor(actor, value))
-            .transpose()?;
-        let (exposures, next_cursor) = self.exposure.list(cursor.as_ref(), limit)?;
-        let mut items = Vec::with_capacity(exposures.len());
-        for exposure in exposures {
-            let after_cursor = self.encode_list_cursor(actor, &exposure.cursor())?;
-            let snapshot = match exposure.owner {
-                ExposureOwner::Finite(id) => match self.manager.get(&id) {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(JobManagerError::NotFound | JobManagerError::NotExposed) => None,
-                    Err(_) => return Err(Error::Protocol("published finite Job owner is unavailable")),
-                },
-                ExposureOwner::Agent(_) => return Err(Error::Protocol(
-                    "Agent exposure reached finite Job projection before Agent routing was installed",
-                )),
-            };
-            items.push(FiniteJobListItem {
-                snapshot,
-                after_cursor,
-            });
-        }
-        let next_cursor = next_cursor
-            .as_ref()
-            .map(|cursor| self.encode_list_cursor(actor, cursor))
-            .transpose()?;
-        Ok(FiniteJobListPage { items, next_cursor })
+        self.with_list_page(actor, cursor, limit, |scope, exposures, next| {
+            let mut items = Vec::with_capacity(exposures.len());
+            for exposure in exposures {
+                items.push(FiniteJobListItem {
+                    snapshot: self.exposed_snapshot(exposure.owner)?,
+                    after_cursor: scope.encode(exposure.cursor),
+                });
+            }
+            let next_cursor = items
+                .last()
+                .filter(|_| next.is_some())
+                .map(|row| row.after_cursor.clone());
+            Ok(FiniteJobListPage { items, next_cursor })
+        })
     }
 
     fn input_binding(
@@ -1709,8 +1786,18 @@ impl JobHost {
         self.compile_graph(graph_input).map(|_| ())
     }
 
+    /// Prepare a Graph, including when it contains only one shell node.
     pub fn prepare(&self, ctx: &ToolContext, graph_input: &Value) -> Result<PreparedJob> {
-        self.prepare_with_footprints(ctx, graph_input, &BTreeMap::new())
+        self.prepare_finite(ctx, graph_input, FiniteJobKind::Graph)
+    }
+
+    pub(crate) fn prepare_finite(
+        &self,
+        ctx: &ToolContext,
+        graph_input: &Value,
+        kind: FiniteJobKind,
+    ) -> Result<PreparedJob> {
+        self.prepare_with_footprints(ctx, graph_input, &BTreeMap::new(), kind)
     }
 
     pub(crate) fn prepare_with_footprints(
@@ -1718,6 +1805,7 @@ impl JobHost {
         ctx: &ToolContext,
         graph_input: &Value,
         overrides: &BTreeMap<u32, aw_tools::filesystem::footprint::Footprint>,
+        kind: FiniteJobKind,
     ) -> Result<PreparedJob> {
         let task = self.task_identity(ctx)?;
         let graph = self.compile_graph(graph_input)?;
@@ -1726,6 +1814,7 @@ impl JobHost {
             .map_err(|_| Error::Denied("Job semantic identity failed"))?;
         let width = self.parallelism.width(&graph);
         Ok(PreparedJob {
+            kind,
             graph,
             plans,
             task,
@@ -1734,9 +1823,9 @@ impl JobHost {
         })
     }
 
-    fn admit_with_id(&self, id: &str, prepared: PreparedJob) -> Result<()> {
+    fn admit_with_id(&self, id: &str, prepared: PreparedJob, exposed: bool) -> Result<()> {
         self.manager
-            .admit_task(
+            .admit_pending_finite_task(
                 prepared.graph,
                 prepared.plans,
                 TaskAdmission {
@@ -1744,23 +1833,10 @@ impl JobHost {
                     task: &prepared.task,
                     admission_sequence: 1,
                     width: prepared.width,
-                    exposed: false,
+                    exposed,
                 },
-            )
-            .map_err(job_admission_error)
-    }
-
-    fn reserve_exposed_with_id(&self, id: &str, prepared: PreparedJob) -> Result<()> {
-        self.manager
-            .admit_reserved_exposed_task(
-                prepared.graph,
-                prepared.plans,
-                ReservedExposedTaskAdmission {
-                    id,
-                    task: &prepared.task,
-                    admission_sequence: 1,
-                    width: prepared.width,
-                },
+                prepared.kind,
+                None,
             )
             .map_err(job_admission_error)
     }
@@ -1826,7 +1902,7 @@ impl JobHost {
                 "pre-seal Graph policy changed the owning Task identity",
             ));
         }
-        let admission = self.manager.admit_pre_reserved_task(
+        let admission = self.manager.admit_pre_reserved_task_with_kind(
             prepared.graph,
             prepared.plans,
             TaskAdmission {
@@ -1836,6 +1912,7 @@ impl JobHost {
                 width: prepared.width,
                 exposed: reservation.exposed,
             },
+            Some(prepared.kind),
         );
         if let Err(error) = admission {
             let _ = self.manager.release_task_admission(&reservation.id);
@@ -1878,7 +1955,7 @@ impl JobHost {
     pub fn admit(&self, prepared: PreparedJob) -> Result<String> {
         let id = new_job_id()?;
         let (owner, reference) = self.reserve_finite_exposure(&id, &prepared.task)?;
-        if let Err(error) = self.admit_with_id(&id, prepared) {
+        if let Err(error) = self.admit_with_id(&id, prepared, false) {
             let _ = self.release_unpublished_finite_exposure(&id, &owner, &reference);
             return Err(error);
         }
@@ -1888,7 +1965,7 @@ impl JobHost {
     pub fn admit_exposed(&self, prepared: PreparedJob) -> Result<String> {
         let id = new_job_id()?;
         let (owner, reference) = self.reserve_finite_exposure(&id, &prepared.task)?;
-        if let Err(error) = self.reserve_exposed_with_id(&id, prepared) {
+        if let Err(error) = self.admit_with_id(&id, prepared, true) {
             let _ = self.release_unpublished_finite_exposure(&id, &owner, &reference);
             return Err(error);
         }
@@ -1941,6 +2018,28 @@ impl JobHost {
         )
     }
 
+    fn existing_replay(
+        &self,
+        id: String,
+        kind: FiniteJobKind,
+        expose: bool,
+    ) -> Result<AdmissionDecision> {
+        // Keep the original replay fingerprint; check the retained constructor
+        // before promoting even a matching single-node Graph or Process.
+        match self.manager.finite_kind(&id) {
+            Ok(original) if original == kind => {}
+            Ok(_) => return Err(Error::Denied("replayed Job kind changed")),
+            Err(JobManagerError::InvalidPlans) => {
+                return Err(Error::Protocol("replayed Job kind unavailable"))
+            }
+            Err(_) => return Ok(AdmissionDecision::Unknown),
+        }
+        if expose {
+            self.expose(&id)?;
+        }
+        Ok(AdmissionDecision::Existing(id))
+    }
+
     fn admit_replay_with_visibility(
         &self,
         prepared: PreparedJob,
@@ -1950,6 +2049,7 @@ impl JobHost {
         actor: Option<&PrincipalId>,
         initial_wake: Option<(&str, &str, EventRuleSet)>,
     ) -> Result<AdmissionDecision> {
+        let kind = prepared.kind;
         let semantics = prepared.replay_semantic_hash(
             initial_wake
                 .as_ref()
@@ -1960,20 +2060,13 @@ impl JobHost {
             .lookup_replay(namespace, request_id, semantics)
             .map_err(replay_state_error)?
         {
-            return Ok(match existing {
-                ReplayDecision::Existing { job_id }
-                    if self.manager.runtime_snapshot(&job_id).is_ok() =>
-                {
-                    if reserve_exposed {
-                        self.expose(&job_id)?;
-                    }
-                    AdmissionDecision::Existing(job_id)
+            return match existing {
+                ReplayDecision::Existing { job_id } => {
+                    self.existing_replay(job_id, kind, reserve_exposed)
                 }
-                ReplayDecision::Existing { .. } | ReplayDecision::Unknown => {
-                    AdmissionDecision::Unknown
-                }
+                ReplayDecision::Unknown => Ok(AdmissionDecision::Unknown),
                 ReplayDecision::New { .. } => unreachable!("lookup never creates replay work"),
-            });
+            };
         }
 
         let proposed = new_job_id()?;
@@ -1981,11 +2074,7 @@ impl JobHost {
         // before committing replay identity or starting any root.
         let (exposure_owner, exposure_ref) =
             self.reserve_finite_exposure(&proposed, &prepared.task)?;
-        let admission = if reserve_exposed {
-            self.reserve_exposed_with_id(&proposed, prepared)
-        } else {
-            self.admit_with_id(&proposed, prepared)
-        };
+        let admission = self.admit_with_id(&proposed, prepared, reserve_exposed);
         if let Err(error) = admission {
             let _ =
                 self.release_unpublished_finite_exposure(&proposed, &exposure_owner, &exposure_ref);
@@ -2006,14 +2095,7 @@ impl JobHost {
         match decision {
             ReplayDecision::Existing { job_id } => {
                 self.discard_unstarted_with_exposure(&proposed)?;
-                if self.manager.runtime_snapshot(&job_id).is_ok() {
-                    if reserve_exposed {
-                        self.expose(&job_id)?;
-                    }
-                    Ok(AdmissionDecision::Existing(job_id))
-                } else {
-                    Ok(AdmissionDecision::Unknown)
-                }
+                self.existing_replay(job_id, kind, reserve_exposed)
             }
             ReplayDecision::Unknown => {
                 self.discard_unstarted_with_exposure(&proposed)?;
@@ -2108,37 +2190,37 @@ impl JobHost {
         let semantics = semantic_hash(&graph, &plans)
             .map_err(|_| Error::Denied("restart semantic identity failed"))?;
         let width = self.parallelism.width(&graph);
+        let kind = self
+            .manager
+            .finite_kind(source_id)
+            .map_err(|_| Error::Denied("restart source Job kind unavailable"))?;
         let namespace = format!("restart:{}:{source_id}", self.session);
         if let Some(existing) = self
             .manager
             .lookup_replay(&namespace, &ctx.call_id, semantics)
             .map_err(replay_state_error)?
         {
-            return Ok(match existing {
-                ReplayDecision::Existing { job_id }
-                    if self.manager.runtime_snapshot(&job_id).is_ok() =>
-                {
-                    AdmissionDecision::Existing(job_id)
-                }
-                ReplayDecision::Existing { .. } | ReplayDecision::Unknown => {
-                    AdmissionDecision::Unknown
-                }
+            return match existing {
+                ReplayDecision::Existing { job_id } => self.existing_replay(job_id, kind, false),
+                ReplayDecision::Unknown => Ok(AdmissionDecision::Unknown),
                 ReplayDecision::New { .. } => unreachable!("lookup never creates replay work"),
-            });
+            };
         }
 
         let proposed = new_job_id()?;
         self.manager
-            .restart_reserved_exposed_task(
-                source_id,
+            .admit_pending_finite_task(
                 graph,
                 plans,
-                ReservedExposedTaskAdmission {
+                TaskAdmission {
                     id: &proposed,
                     task: &task,
                     admission_sequence: 1,
                     width,
+                    exposed: true,
                 },
+                kind,
+                Some(source_id),
             )
             .map_err(job_admission_error)?;
         let decision =
@@ -2160,11 +2242,7 @@ impl JobHost {
                 self.manager
                     .discard_unstarted(&proposed)
                     .map_err(|_| Error::Protocol("duplicate restart provisional cleanup failed"))?;
-                if self.manager.runtime_snapshot(&job_id).is_ok() {
-                    Ok(AdmissionDecision::Existing(job_id))
-                } else {
-                    Ok(AdmissionDecision::Unknown)
-                }
+                self.existing_replay(job_id, kind, false)
             }
             ReplayDecision::Unknown => {
                 self.manager
@@ -4182,6 +4260,485 @@ mod tests {
     }
 
     #[test]
+    fn turn_tree_cursor_cannot_move_to_an_identically_configured_host() {
+        let temp = Temp::new();
+        let actor = PrincipalId::new("local").unwrap();
+        let agent = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        let original = host(&temp, &agent, Limits::default());
+        let replacement = host(&temp, &agent, Limits::default());
+        let grant = original.jobs_list_authority_fingerprint(&actor).unwrap();
+        assert_eq!(
+            grant,
+            replacement.jobs_list_authority_fingerprint(&actor).unwrap()
+        );
+        let turn = "/d:0/i:0/p:0/a:0/t:1";
+        let token = original
+            .turn_tree_cursors(turn, &grant)
+            .encode("sealed", None, "")
+            .unwrap();
+        assert!(original
+            .turn_tree_cursors(turn, &grant)
+            .decode(&token)
+            .is_ok());
+        assert!(replacement
+            .turn_tree_cursors(turn, &grant)
+            .decode(&token)
+            .is_err());
+    }
+
+    #[test]
+    fn fallback_list_projection_cannot_rebind_a_cursor_to_a_replacement_grant() {
+        let temp = Temp::new();
+        let actor = PrincipalId::new("local").unwrap();
+        let mut agent = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        let host = host(&temp, &agent, Limits::default());
+        for id in ["first", "second"] {
+            let origin = host.finite_origin(id, None);
+            host.exposure.reserve_finite(id, origin).unwrap();
+            host.exposure.publish_finite(id, origin).unwrap();
+        }
+        let page = host.with_list_page(&actor, None, 1, |scope, _, next| {
+            agent
+                .revoke_registered_source_tool(&actor, "jobs_list", &ToolSource::trusted_host())
+                .unwrap();
+            agent
+                .permit_registered_host_tool(actor.clone(), "jobs_list")
+                .unwrap();
+            Ok(scope.encode(next.unwrap()))
+        });
+        assert!(matches!(
+            page,
+            Err(Error::Denied(
+                "jobs_list authority changed during projection"
+            ))
+        ));
+    }
+
+    #[test]
+    fn fallback_list_cut_excludes_delayed_publication_on_page_and_row_resume() {
+        let temp = Temp::new();
+        let actor = PrincipalId::new("local").unwrap();
+        let agent = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        let host = host(&temp, &agent, Limits::default());
+        fs::write(temp.workspace.join("a.txt"), "page cut\n").unwrap();
+        let mut ctx = context(&agent, actor.clone(), "page-cut");
+        let ids = (0..4)
+            .map(|i| {
+                ctx.call_id = format!("page-cut-{i}");
+                let job = host
+                    .prepare(
+                        &ctx,
+                        &serde_json::json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+                    )
+                    .unwrap();
+                let id = host.admit(job).unwrap();
+                if i != 1 {
+                    host.expose(&id).unwrap();
+                }
+                id
+            })
+            .collect::<Vec<_>>();
+        let (_, next) = host.list_jobs(&actor, None, 2).unwrap();
+        let next = next.unwrap();
+        let mut corrupt = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&next)
+            .unwrap();
+        corrupt[0] ^= 1;
+        let corrupt = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(corrupt);
+        assert!(host.list_jobs(&actor, Some(&corrupt), 2).is_err());
+        let replacement = self::host(&temp, &agent, Limits::default());
+        assert!(matches!(
+            replacement.list_jobs(&actor, Some(&next), 2),
+            Err(Error::Denied("jobs_list cursor is stale or unauthorized"))
+        ));
+        let full = host.list_jobs_page(&actor, None, 4).unwrap();
+        host.expose(&ids[1]).unwrap();
+
+        let (tail, end) = host.list_jobs(&actor, Some(&next), 4).unwrap();
+        assert_eq!(
+            tail.iter().map(|row| &row.id).collect::<Vec<_>>(),
+            [&ids[0]]
+        );
+        assert!(end.is_none());
+        let rows = host
+            .list_jobs_page(&actor, Some(&full.items[0].after_cursor), 4)
+            .unwrap();
+        assert_eq!(
+            rows.items
+                .iter()
+                .map(|row| &row.snapshot.as_ref().unwrap().id)
+                .collect::<Vec<_>>(),
+            [&ids[2], &ids[0]]
+        );
+        let (fresh, _) = host.list_jobs(&actor, None, 4).unwrap();
+        assert_eq!(
+            fresh.iter().map(|row| &row.id).collect::<Vec<_>>(),
+            ids.iter().rev().collect::<Vec<_>>()
+        );
+    }
+
+    // Single-row Store stand-in: the router makes only the exact reserved ref
+    // observable on publication. Job admission, exposure and lookup are real.
+    #[derive(Default)]
+    struct PublicationProbe {
+        reserved: std::sync::OnceLock<(crate::agent_jobs::FiniteExposureOwner, String)>,
+        published: std::sync::OnceLock<String>,
+        labels: AtomicUsize,
+    }
+
+    impl crate::agent_jobs::AgentJobRouter for PublicationProbe {
+        fn list_namespace(&self) -> Option<&str> {
+            self.labels.fetch_add(1, Ordering::Relaxed);
+            Some("fixture-store")
+        }
+
+        fn reserve_finite(
+            &self,
+            owner: &crate::agent_jobs::FiniteExposureOwner,
+            reference: &str,
+            _: usize,
+        ) -> Result<()> {
+            self.reserved
+                .set((owner.clone(), reference.into()))
+                .unwrap();
+            Ok(())
+        }
+
+        fn publish_finite(
+            &self,
+            owner: &crate::agent_jobs::FiniteExposureOwner,
+            reference: &str,
+        ) -> Result<()> {
+            let (reserved_owner, reserved_ref) = self.reserved.get().unwrap();
+            assert_eq!((owner, reference), (reserved_owner, reserved_ref.as_str()));
+            self.published.set(reserved_ref.clone()).unwrap();
+            Ok(())
+        }
+
+        fn get<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            _: crate::agent_jobs::AgentJobGet,
+        ) -> crate::agent_jobs::AgentJobFuture<'a> {
+            unreachable!()
+        }
+        fn read<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            _: crate::agent_jobs::AgentJobRead,
+        ) -> crate::agent_jobs::AgentJobFuture<'a> {
+            unreachable!()
+        }
+        fn send<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            _: crate::agent_jobs::AgentJobSend,
+        ) -> crate::agent_jobs::AgentJobFuture<'a> {
+            unreachable!()
+        }
+        fn cancel<'a>(
+            &'a self,
+            _: &'a ToolContext,
+            _: crate::agent_jobs::AgentJobCancel,
+        ) -> crate::agent_jobs::AgentJobFuture<'a> {
+            unreachable!()
+        }
+    }
+
+    fn list_runtime(temp: &Temp, agent: &Agent) -> Arc<crate::job_runtime::JobRuntime> {
+        crate::job_runtime::JobRuntime::new(
+            Arc::new(aw_platform::scoped_fs::Root::open(&temp.workspace).unwrap()),
+            agent.tool_binding_authority(),
+            crate::LocalToolLimits::default().jobs,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn agent_list_host_pins_trusted_registration_not_a_context_or_grant() {
+        use aw_agent_core::{AgentExecutionBinding, InvocationScopeLifecycle};
+        let temp = Temp::new();
+        let actor = PrincipalId::new("local").unwrap();
+        let agent_a = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        let agent_b = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        let runtime = list_runtime(&temp, &agent_a);
+        let other = list_runtime(&temp, &agent_b);
+        assert!(runtime.belongs_to_tools(&agent_a.tool_binding_authority()));
+        assert!(!runtime.belongs_to_tools(&agent_b.tool_binding_authority()));
+        let ctx = context(&agent_a, actor, "unused");
+        let owner = ctx.execution_owner.as_ref().unwrap();
+        let capture = || runtime.capture_list_host(owner, "fixture-store");
+        let slot = runtime.list_router_slot();
+        let store = Arc::new(PublicationProbe::default());
+        slot.replace(store.clone()).unwrap();
+        assert!(capture().is_err()); // memory, not Journal
+        runtime.replace_scope(None, ctx.scope.as_ref()).unwrap();
+        for (session, branch) in [("other", "main"), ("session-a", "other")] {
+            let wrong =
+                AgentExecutionBinding::from_trusted_host(owner.canonical_ref(), session, branch)
+                    .unwrap();
+            assert!(runtime.capture_list_host(&wrong, "fixture-store").is_err());
+        }
+        assert!(runtime.capture_list_host(owner, "wrong-store").is_err());
+        let first = capture().unwrap(); // no tool invocation has bound this host
+        assert_eq!(first.binding(), owner);
+        assert_ne!(first.id(), [0; 32]);
+        assert_eq!(first.id(), first.clone().id());
+        assert!(first.matches_runtime(&runtime));
+        assert!(!first.matches_runtime(&other));
+        let wrong = AgentExecutionBinding::from_trusted_host(
+            "/d:0/i:0/p:0/a:other",
+            owner.session_id(),
+            owner.branch_id(),
+        )
+        .unwrap();
+        assert!(runtime.capture_list_host(&wrong, "fixture-store").is_err());
+        let labels = store.labels.load(Ordering::Relaxed);
+        first.check().unwrap();
+        let host = first.host().unwrap();
+        assert_eq!(labels, store.labels.load(Ordering::Relaxed));
+        let epoch = slot.capture().unwrap().0;
+        let fingerprint = host.routed_list_fingerprint([1; 32], epoch);
+        assert_ne!(fingerprint, host.routed_list_fingerprint([2; 32], epoch));
+        slot.clear().unwrap();
+        assert!(first.check().is_err());
+        assert!(capture().is_err());
+        slot.replace(store.clone()).unwrap();
+        assert!(first.check().is_err()); // identical Arc, new slot epoch
+        let reattached = capture().unwrap();
+        assert_ne!(first.id(), reattached.id());
+        assert_ne!(
+            fingerprint,
+            host.routed_list_fingerprint([1; 32], slot.capture().unwrap().0)
+        );
+        slot.replace(Arc::new(PublicationProbe::default())).unwrap();
+        assert!(reattached.check().is_err()); // different router, same namespace label
+        let replaced = capture().unwrap();
+        assert_ne!(reattached.id(), replaced.id());
+        runtime.replace_scope(ctx.scope.as_ref(), None).unwrap();
+        runtime.replace_scope(None, ctx.scope.as_ref()).unwrap();
+        assert!(replaced.check().is_err()); // same Journal and slot, new manager
+        let fresh = capture().unwrap();
+        assert!(!Arc::ptr_eq(&host, &fresh.host().unwrap()));
+        assert_ne!(
+            fingerprint,
+            fresh
+                .host()
+                .unwrap()
+                .routed_list_fingerprint([1; 32], epoch)
+        );
+        let weak = Arc::downgrade(&fresh.host().unwrap());
+        drop(runtime);
+        assert!(weak.upgrade().is_none());
+        assert!(fresh.check().is_err());
+    }
+
+    #[test]
+    fn agent_list_host_denies_source_native_graph_before_router_callbacks() {
+        use crate::native_filesystem::{
+            SourceGraphExecutor, SourceGraphNodeFuture, SourceGraphNodeRequest,
+        };
+        use aw_agent_core::InvocationScopeLifecycle;
+        struct UnusedSource;
+        impl crate::operation_router::OperationRouter for UnusedSource {
+            fn execute<'a>(
+                &'a self,
+                _: aw_tools::OperationId,
+                _: ToolContext,
+                _: &'a Value,
+                _: Arc<dyn AgentTool>,
+            ) -> aw_agent_core::ToolFuture<'a> {
+                unreachable!()
+            }
+        }
+        impl SourceGraphExecutor for UnusedSource {
+            fn execute_node<'a>(
+                &'a self,
+                _: SourceGraphNodeRequest<'a>,
+            ) -> SourceGraphNodeFuture<'a> {
+                unreachable!()
+            }
+            fn settle_node(
+                &self,
+                _: &ToolContext,
+                _: &aw_tools::filesystem::job_manager::RunningNode,
+                _: aw_tools::filesystem::job::Transition,
+            ) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let temp = Temp::new();
+        let actor = PrincipalId::new("local").unwrap();
+        let agent = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        let ctx = context(&agent, actor, "unused");
+        let runtime = crate::job_runtime::JobRuntime::new_source_graph(
+            agent.tool_binding_authority(),
+            Default::default(),
+            Default::default(),
+            vec![CoreTool::Read],
+            Arc::new(UnusedSource),
+        )
+        .unwrap();
+        runtime.replace_scope(None, ctx.scope.as_ref()).unwrap();
+        let store = Arc::new(PublicationProbe::default());
+        runtime.list_router_slot().replace(store.clone()).unwrap();
+        assert!(matches!(
+            runtime.capture_list_host(ctx.execution_owner.as_ref().unwrap(), "fixture-store"),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(store.labels.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn agent_list_host_rejects_local_rows_and_changed_reservation_router() {
+        use aw_agent_core::InvocationScopeLifecycle;
+        let temp = Temp::new();
+        let actor = PrincipalId::new("local").unwrap();
+        let agent = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        fs::write(temp.workspace.join("a.txt"), "fixture").unwrap();
+        let ctx = context(&agent, actor, "local-admission");
+        let owner = ctx.execution_owner.as_ref().unwrap();
+        let runtime = list_runtime(&temp, &agent);
+        runtime.replace_scope(None, ctx.scope.as_ref()).unwrap();
+        let host = runtime.host_for(&ctx).unwrap();
+        let prepare = || {
+            host.prepare(
+                &ctx,
+                &serde_json::json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+            )
+            .unwrap()
+        };
+        let local = host.admit_exposed(prepare()).unwrap();
+        let local_ref = host.execution_ref(&local, None).unwrap().canonical();
+        let first = Arc::new(PublicationProbe::default());
+        let slot = runtime.list_router_slot();
+        slot.replace(first.clone()).unwrap();
+        let capture = || runtime.capture_list_host(owner, "fixture-store").unwrap();
+        let handle = capture();
+        assert!(host
+            .list_published_job_snapshot(&local_ref)
+            .unwrap()
+            .is_some());
+        assert!(handle.check_publication(&local_ref).is_err());
+        assert!(host.expose(&local).is_err()); // cannot republish a local row as routed
+        let pending = host.admit(prepare()).unwrap();
+        let pending_ref = host.execution_ref(&pending, None).unwrap().canonical();
+        let replacement = Arc::new(PublicationProbe::default());
+        slot.replace(replacement.clone()).unwrap();
+        assert!(host.expose(&pending).is_err());
+        assert!(replacement.published.get().is_none());
+        assert!(capture().check_publication(&pending_ref).is_err());
+        slot.replace(first.clone()).unwrap();
+        assert!(host.expose(&pending).is_err());
+        assert!(first.published.get().is_none());
+    }
+
+    #[test]
+    fn published_finite_lookup_retries_without_disclosing_a_hidden_anchor() {
+        use aw_agent_core::InvocationScopeLifecycle;
+        let temp = Temp::new();
+        fs::write(temp.workspace.join("a.txt"), "fixture").unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let mut agent = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        let mut ctx = context(&agent, actor, "publish-before-expose");
+        let runtime = list_runtime(&temp, &agent);
+        runtime.replace_scope(None, ctx.scope.as_ref()).unwrap();
+        let host = runtime.host_for(&ctx).unwrap();
+        let store = Arc::new(PublicationProbe::default());
+        host.agent_jobs.replace(store.clone()).unwrap();
+        let owner = ctx.execution_owner.as_ref().unwrap().clone();
+        let route = runtime.capture_list_host(&owner, "fixture-store").unwrap();
+        let prepared = host
+            .prepare(
+                &ctx,
+                &serde_json::json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+            )
+            .unwrap();
+        let id = host.admit(prepared).unwrap();
+        // Stop between the production publish and expose steps; no sleeps or runner.
+        host.manager.reserve_exposed(&id).unwrap();
+        assert!(store.published.get().is_none());
+        let reserved = &store.reserved.get().unwrap().1;
+        assert!(matches!(
+            route.check_publication(reserved),
+            Err(Error::Conflict(_))
+        ));
+        host.publish_finite_exposure(&id).unwrap();
+        let row = store.published.get().unwrap();
+        route.check_publication(row).unwrap();
+        assert!(matches!(
+            route.check_lookahead(row),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            host.list_published_job_snapshot(row),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            host.list_published_job_snapshot(&row.replace("/t:1/", "/t:2/")),
+            Err(Error::Denied(_))
+        ));
+
+        ctx.effect = ToolEffect::Read;
+        let flat = host.job_ref(&id, None).unwrap().to_string();
+        for reference in [row.as_str(), &flat, "j:missing"] {
+            assert!(host.list_job_snapshot(reference).unwrap().is_none());
+            assert!(matches!(
+                runtime.list_finite_children(&ctx, reference, Default::default()),
+                Err(Error::Denied("finite child anchor unavailable"))
+            ));
+        }
+        host.manager.expose(&id).unwrap();
+        route.check_lookahead(row).unwrap();
+        assert_eq!(
+            host.list_published_job_snapshot(row).unwrap().unwrap().id,
+            id
+        );
+
+        agent
+            .revoke_registered_source_tool(&ctx.actor, "jobs_list", &ToolSource::trusted_host())
+            .unwrap();
+        for reference in [row.as_str(), "j:missing"] {
+            assert!(matches!(
+                runtime.list_finite_children(&ctx, reference, Default::default()),
+                Err(Error::Denied("Job list authority is not live"))
+            ));
+        }
+
+        let other = list_runtime(&temp, &agent);
+        other.replace_scope(None, ctx.scope.as_ref()).unwrap();
+        other.list_router_slot().replace(store.clone()).unwrap();
+        let unrelated = other.capture_list_host(&owner, "fixture-store").unwrap();
+        assert!(unrelated
+            .host()
+            .unwrap()
+            .list_published_job_snapshot(row)
+            .unwrap()
+            .is_none());
+        assert!(unrelated.check_publication(row).is_err()); // not this manager's retired row
+        host.cancel(&id).unwrap();
+        let sequence = host.manager.current_sequence(&id).unwrap() + 1;
+        host.manager.skip(&id, 1, sequence, |_, _| Ok(())).unwrap();
+        host.manager.expire_terminal(&id).unwrap();
+        assert!(host.list_published_job_snapshot(row).unwrap().is_none());
+        route.check_lookahead(row).unwrap(); // genuine retirement
+        for wrong in [
+            &flat,
+            &format!("{row}/n:1"),
+            &row.replace("/t:1/", "/t:2/"),
+            &row.replace("/a:0/", "/a:1/"),
+        ] {
+            assert!(route.check_publication(wrong).is_err());
+        }
+        // The shared index survives Journal ABA, not the host that published this row.
+        runtime.replace_scope(ctx.scope.as_ref(), None).unwrap();
+        runtime.replace_scope(None, ctx.scope.as_ref()).unwrap();
+        let replacement = runtime.capture_list_host(&owner, "fixture-store").unwrap();
+        assert!(route.check_publication(row).is_err());
+        assert!(replacement.check_publication(row).is_err());
+    }
+
+    #[test]
     fn typed_jobs_list_host_preserves_every_position_across_retirement() {
         let temp = Temp::new();
         fs::write(temp.workspace.join("a.txt"), "list fixture\n").unwrap();
@@ -4250,6 +4807,10 @@ mod tests {
         host.manager.expire_terminal(&ids[1]).unwrap();
         assert!(host.list_job_snapshot(&flat).unwrap().is_none());
         assert!(host.list_job_snapshot(&canonical).unwrap().is_none());
+        assert!(host
+            .list_published_job_snapshot(&canonical)
+            .unwrap()
+            .is_none());
         let first = host.list_jobs_page(&actor, None, 1).unwrap();
         assert_eq!(first.items[0].snapshot.as_ref().unwrap().id, ids[2]);
         assert_eq!(
@@ -5082,6 +5643,17 @@ mod tests {
         assert!(matches!(
             host.manager().get(&id),
             Err(aw_tools::filesystem::job_manager::Error::NotExposed)
+        ));
+        let mismatch = host
+            .prepare_finite(&ctx, &graph, FiniteJobKind::Process)
+            .unwrap();
+        assert!(matches!(
+            host.admit_replay_exposed(mismatch, "session-a", &ctx.call_id),
+            Err(Error::Denied("replayed Job kind changed"))
+        ));
+        assert!(matches!(
+            host.manager().get(&id),
+            Err(JobManagerError::NotExposed)
         ));
         let duplicate = host.prepare(&ctx, &graph).unwrap();
         assert_eq!(

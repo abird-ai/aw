@@ -1,21 +1,29 @@
 //! Typed metadata listing through the original finite and Agent Job owners.
 
+mod agent_tree;
+mod finite_children;
+mod routed;
+mod turn_tree;
+
 use crate::{
-    agent_jobs::{AgentJobGet, AgentJobListRequest},
-    finite_job_ack::append_finite_provenance,
-    job_host::JobHost,
-    job_runtime::JobRuntime,
+    agent_jobs::{
+        AgentChildLifecycle, AgentChildrenPage, AgentJobGet, AgentJobListPage, AgentJobListRequest,
+        AgentJobRouter,
+    },
+    finite_job_ack::append_provenance_value,
+    job_host::{FiniteJobProvenance, JobHost},
+    job_runtime::{AgentListHost, JobListRead, JobRuntime},
     Error, Result,
 };
 use aw_agent_core::{ToolContext, ToolOutput};
 use aw_tools::{
-    execution_ref::JobRef,
-    filesystem::job_manager::{Error as JobManagerError, Snapshot},
+    execution_ref::{ExecutionRef, ExecutionSegment, JobRef},
+    filesystem::job_manager::Snapshot,
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
-/// Original exposed roots, newest first. Cursors remain opaque and bound to
-/// their original owner and authority; the configured host ceiling bounds limit.
+/// Page options for mixed roots, direct children or a work tree. Cursors are
+/// opaque and scoped to the original traversal, owner and authority.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JobsList<'a> {
     pub cursor: Option<&'a str>,
@@ -40,12 +48,151 @@ impl JobsList<'_> {
     }
 }
 
-/// Both original indexes supply a cursor after each consumed root. A row that
-/// does not fit remains ahead of that cursor; unavailable roots still advance.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FiniteTraversal {
+    Children,
+    Tree,
+}
+
+pub(crate) enum ListAnchor<'a> {
+    Finite(&'a str, FiniteTraversal),
+    Owner(OwnerAnchor),
+    TurnTree(OwnerAnchor),
+    AgentTree(OwnerAnchor),
+}
+
+/// An explicit Agent or Turn resolved against the captured execution owner.
+pub(crate) struct OwnerAnchor {
+    reference: ExecutionRef,
+    turn: Option<u64>,
+}
+
+fn turn_number(handle: &str) -> Option<u64> {
+    let id = handle.parse::<i64>().ok()?;
+    (id > 0 && id.to_string() == handle).then_some(id as u64)
+}
+
+impl<'a> ListAnchor<'a> {
+    pub(crate) fn tree(reference: &'a str) -> Result<Self> {
+        Self::classify(reference, FiniteTraversal::Tree)
+    }
+
+    pub(crate) fn parse(reference: &'a str) -> Result<Self> {
+        Self::classify(reference, FiniteTraversal::Children)
+    }
+
+    fn classify(reference: &'a str, traversal: FiniteTraversal) -> Result<Self> {
+        const INVALID: Error =
+            Error::Denied("jobs_list requires an Agent, Turn or finite Job root");
+        if JobRef::parse(reference).is_ok_and(|r| r.node().is_none()) {
+            return Ok(Self::Finite(reference, traversal));
+        }
+        let parsed = ExecutionRef::parse(reference).map_err(|_| INVALID)?;
+        // Classify syntax here; resolve the actual owner only on the captured host.
+        let turn = if reference == "." {
+            None
+        } else {
+            match parsed.resolve(None, None).map_err(|_| INVALID)?.suffix() {
+                [] if parsed.is_canonical() || reference.starts_with("a:") => None,
+                [ExecutionSegment::Turn(_), ExecutionSegment::Job(_)] => {
+                    return Ok(Self::Finite(reference, traversal))
+                }
+                [ExecutionSegment::Turn(t)] => Some(turn_number(t.as_str()).ok_or(INVALID)?),
+                _ => return Err(INVALID),
+            }
+        };
+        let anchor = OwnerAnchor {
+            reference: parsed,
+            turn,
+        };
+        Ok(match traversal {
+            FiniteTraversal::Children => Self::Owner(anchor),
+            FiniteTraversal::Tree if turn.is_some() => Self::TurnTree(anchor),
+            FiniteTraversal::Tree => Self::AgentTree(anchor),
+        })
+    }
+}
+
+fn canonical_agent(reference: &str) -> bool {
+    ExecutionRef::parse(reference).is_ok_and(|r| {
+        r.is_canonical() && r.resolve(None, None).is_ok_and(|r| r.suffix().is_empty())
+    })
+}
+
+fn turn_job(anchor: &str, reference: &str) -> bool {
+    reference
+        .strip_prefix(anchor)
+        .and_then(|suffix| suffix.strip_prefix('/'))
+        .is_some_and(|r| JobRef::parse(r).is_ok_and(|job| job.node().is_none()))
+}
+
+// Classify every row, even beyond a budget stop. Bare Agent refs need the
+// Store's creator-edge proof; they are not descendants by ref spelling.
+fn validate_child_page<'a>(
+    page: &'a AgentJobListPage,
+    anchor: &str,
+    is_turn: bool,
+    input: Option<&str>,
+    limit: usize,
+) -> Result<Vec<&'a str>> {
+    if page.items.len() > limit {
+        return Err(Error::Protocol("child page exceeds requested limit"));
+    }
+    let prefix = format!("{anchor}/");
+    let mut agents = Vec::new();
+    let mut refs = HashSet::new();
+    let mut cursors = HashSet::new();
+    for item in &page.items {
+        let reference = item.reference.as_str();
+        let valid = if is_turn {
+            turn_job(anchor, reference)
+        } else if let Some(relative) = reference.strip_prefix(&prefix) {
+            relative
+                .strip_prefix("t:")
+                .and_then(|r| r.split_once('/'))
+                .is_some_and(|(turn, job)| {
+                    turn_number(turn).is_some()
+                        && JobRef::parse(job).is_ok_and(|j| j.node().is_none())
+                })
+        } else if reference != anchor && canonical_agent(reference) {
+            agents.push(reference);
+            true
+        } else {
+            false
+        };
+        if !valid || !refs.insert(reference) {
+            return Err(Error::Protocol("invalid or repeated child ref"));
+        }
+        let after = item.after_cursor.as_str();
+        if after.is_empty()
+            || after.len() > 512
+            || !after.bytes().all(|b| b.is_ascii_graphic())
+            || Some(after) == input
+            || !cursors.insert(after)
+        {
+            return Err(Error::Protocol("invalid or repeated child cursor"));
+        }
+    }
+    if page.next_cursor.as_ref().is_some_and(|next| {
+        page.items
+            .last()
+            .is_none_or(|item| &item.after_cursor != next)
+    }) {
+        return Err(Error::Protocol("inconsistent child continuation"));
+    }
+    Ok(agents)
+}
+
+enum ListRow {
+    Status(String),
+    Retired,
+    TooLarge,
+}
+
 struct ListOutput {
     rows: Vec<String>,
     bytes: usize,
-    after: Option<String>,
+    continuation: Option<(usize, String)>,
     stopped: bool,
     budget: usize,
 }
@@ -55,61 +202,59 @@ impl ListOutput {
         Self {
             rows: Vec::new(),
             bytes: 0,
-            after: None,
+            continuation: None,
             stopped: false,
             budget,
         }
     }
 
-    fn consume(
-        &mut self,
-        row: Result<Option<String>>,
-        after: &str,
-        more_after: bool,
-    ) -> Result<bool> {
-        let row = match row {
-            Ok(row) => row,
-            Err(Error::Limit(_)) => {
-                self.stopped = true;
-                return Ok(false);
+    fn consume(&mut self, row: ListRow, after: &str) -> bool {
+        let separator = usize::from(!self.rows.is_empty());
+        match row {
+            ListRow::Status(row) if separator + row.len() <= self.budget - self.bytes => {
+                self.bytes += separator + row.len();
+                self.rows.push(row);
             }
-            Err(error) => return Err(error),
-        };
-        if let Some(row) = row {
-            let bytes = self.bytes + usize::from(!self.rows.is_empty()) + row.len();
-            let marker = if more_after {
-                1 + "more cursor=".len() + after.len()
-            } else {
-                0
-            };
-            if bytes + marker > self.budget {
+            ListRow::Retired => {}
+            _ => {
                 self.stopped = true;
-                return Ok(false);
+                return false;
             }
-            self.rows.push(row);
-            self.bytes = bytes;
         }
-        self.after = Some(after.to_owned());
-        Ok(true)
+        // Remember only the latest prefix that could carry a marker. At EOF
+        // all rows can fit without one, even with trailing retired positions.
+        if self.bytes + usize::from(!self.rows.is_empty()) + "more cursor=".len() + after.len()
+            <= self.budget
+        {
+            self.continuation = Some((self.rows.len(), after.to_owned()));
+        }
+        true
     }
 
     fn finish(mut self, has_more: bool) -> Result<ToolOutput> {
         if has_more || self.stopped {
-            let after = self.after.ok_or(Error::Limit(
-                "one jobs_list row cannot fit configured result ceiling",
-            ))?;
-            let marker = format!("more cursor={after}");
-            if self.bytes + usize::from(!self.rows.is_empty()) + marker.len() > self.budget {
-                return Err(Error::Limit(
-                    "jobs_list continuation cannot fit configured result ceiling",
-                ));
-            }
-            self.rows.push(marker);
+            let (count, after) = self
+                .continuation
+                .ok_or(Error::Limit("no jobs_list prefix fits with continuation"))?;
+            self.rows.truncate(count);
+            self.rows.push(format!("more cursor={after}"));
         }
         let output = ToolOutput::text(self.rows.join("\n"));
         output.validate_with_limit(self.budget)?;
         Ok(output)
     }
+}
+
+fn agent_status(s: &crate::agent_jobs::AgentChildStatus) -> ListRow {
+    let state = match s.lifecycle {
+        AgentChildLifecycle::Open => "open",
+        AgentChildLifecycle::Closing => "closing",
+        AgentChildLifecycle::Closed => "closed",
+    };
+    ListRow::Status(format!(
+        "{} agent {state} rev={}",
+        s.canonical_ref, s.revision
+    ))
 }
 
 fn render_snapshot(reference: &JobRef, snapshot: &Snapshot) -> Result<String> {
@@ -125,26 +270,464 @@ fn render_snapshot(reference: &JobRef, snapshot: &Snapshot) -> Result<String> {
     .map_err(|_| Error::Protocol("cannot render typed compact Job status"))
 }
 
-fn finite_row(host: &JobHost, snapshot: &Snapshot, budget: usize) -> Result<Option<String>> {
-    let projection = (|| {
-        let reference = host.job_ref(&snapshot.id, None)?;
-        let mut row = render_snapshot(&reference, snapshot)?;
-        append_finite_provenance(host, &snapshot.id, budget, &mut row)?;
-        Ok(row)
-    })();
-    match projection {
-        Ok(row) => Ok(Some(row)),
-        // Retention can retire the original owner between status and provenance.
-        // Only known absence consumes that position; unexpected failures stay errors.
-        Err(error) => match host.manager().get(&snapshot.id) {
-            Err(JobManagerError::NotFound | JobManagerError::NotExposed) => Ok(None),
-            Err(_) => Err(Error::Protocol("published finite Job owner is unavailable")),
-            Ok(_) => Err(error),
-        },
+fn finite_row(
+    host: &JobHost,
+    snapshot: &Snapshot,
+    budget: usize,
+    verify: impl FnOnce(&FiniteJobProvenance) -> Result<()>,
+) -> Result<ListRow> {
+    let Some(provenance) = host.list_job_provenance(&snapshot.id)? else {
+        return Ok(ListRow::Retired);
+    };
+    verify(&provenance)?;
+    render_finite_row(host, snapshot, &provenance, budget)
+}
+
+fn render_finite_row(
+    host: &JobHost,
+    snapshot: &Snapshot,
+    provenance: &FiniteJobProvenance,
+    budget: usize,
+) -> Result<ListRow> {
+    let reference = host.job_ref(&snapshot.id, None)?;
+    let mut row = render_snapshot(&reference, snapshot)?;
+    match append_provenance_value(provenance, budget, &mut row) {
+        Ok(()) => Ok(ListRow::Status(row)),
+        Err(Error::Limit(_)) => Ok(ListRow::TooLarge),
+        Err(error) => Err(error),
     }
 }
 
+struct OwnerListing<'a> {
+    runtime: &'a JobRuntime,
+    ctx: &'a ToolContext,
+    host: &'a JobHost,
+    read: JobListRead<'a>,
+    router: Arc<dyn AgentJobRouter>,
+    router_epoch: u64,
+    foreign: Option<String>,
+    plan: ChildPagePlan,
+}
+
+// A verifier diagnostic is not disclosable until the concrete tree anchor
+// has been proved. Cancellation is about the caller, not the target.
+fn private_tree_proof(error: Error, unavailable: Error) -> Error {
+    match error {
+        Error::Cancelled => error,
+        _ => unavailable,
+    }
+}
+
+fn private_child_error(is_turn: bool, error: Error) -> Error {
+    match error {
+        Error::Denied(_) if is_turn => Error::Denied("Turn child anchor unavailable"),
+        Error::Denied(_) => Error::Denied("Agent child anchor unavailable"),
+        other => other,
+    }
+}
+
+#[derive(Clone)]
+struct ChildPagePlan {
+    target: String,
+    turn: Option<u64>,
+    query: AgentJobListRequest,
+    budget: usize,
+}
+
+impl ChildPagePlan {
+    fn project<'a>(
+        &self,
+        ctx: &ToolContext,
+        result: &'a AgentChildrenPage,
+        host: &JobHost,
+        route: Option<&AgentListHost>,
+        mut verify: impl FnMut(&FiniteJobProvenance) -> Result<()>,
+    ) -> Result<(ListOutput, Vec<&'a str>)> {
+        check_scan(ctx)?;
+        let AgentChildrenPage {
+            page,
+            statuses,
+            lookahead_agent,
+            ..
+        } = result;
+        let mut agents = validate_child_page(
+            page,
+            &self.target,
+            self.turn.is_some(),
+            self.query.cursor.as_deref(),
+            self.query.limit,
+        )?;
+        if statuses.len() != agents.len()
+            || statuses
+                .iter()
+                .zip(&agents)
+                .any(|(s, r)| s.canonical_ref != **r || s.revision == 0)
+        {
+            return Err(Error::Protocol("invalid child Agent statuses"));
+        }
+        if let Some(extra) = lookahead_agent.as_deref() {
+            if self.turn.is_some()
+                || page.next_cursor.is_none()
+                || extra == self.target
+                || agents.contains(&extra)
+                || !canonical_agent(extra)
+            {
+                return Err(Error::Protocol("invalid child Agent lookahead"));
+            }
+            agents.push(extra);
+        }
+        if let Some(route) = route {
+            // A continuation reveals a child, even when the byte budget stops projection.
+            let extra = result.lookahead_finite.as_deref();
+            if page.next_cursor.is_some() != (lookahead_agent.is_some() || extra.is_some())
+                || extra.is_some_and(|r| {
+                    lookahead_agent.is_some() || page.items.iter().any(|i| i.reference == r)
+                })
+            {
+                return Err(Error::Protocol("invalid routed child lookahead"));
+            }
+            if self.turn.is_some() && extra.is_some_and(|r| !turn_job(&self.target, r)) {
+                return Err(Error::Protocol("invalid Turn child lookahead"));
+            }
+            for r in page
+                .items
+                .iter()
+                .map(|i| i.reference.as_str())
+                .filter(|r| !canonical_agent(r))
+            {
+                check_scan(ctx)?;
+                route.check_publication(r)?;
+            }
+            if let Some(r) = extra {
+                check_scan(ctx)?;
+                route.check_lookahead(r)?;
+            }
+        } else if result.lookahead_finite.is_some() {
+            return Err(Error::Protocol("unexpected routed child lookahead"));
+        }
+        let mut statuses = statuses.iter().peekable();
+        let mut output = ListOutput::new(self.budget);
+        for item in &page.items {
+            check_scan(ctx)?;
+            let row = if let Some(s) = statuses.next_if(|s| s.canonical_ref == item.reference) {
+                agent_status(s)
+            } else {
+                match host.list_published_job_snapshot(&item.reference)? {
+                    None => ListRow::Retired,
+                    Some(snapshot) => finite_row(host, &snapshot, self.budget, |p| {
+                        if p.canonical_job_ref != item.reference {
+                            return Err(Error::Denied("finite child differs from original Task"));
+                        }
+                        verify(p)
+                    })?,
+                }
+            };
+            if !output.consume(row, &item.after_cursor) {
+                break;
+            }
+        }
+        Ok((output, agents))
+    }
+}
+
+impl OwnerListing<'_> {
+    fn project<'a>(
+        &self,
+        result: &'a AgentChildrenPage,
+        route: Option<&AgentListHost>,
+        mut verify: impl FnMut(&FiniteJobProvenance) -> Result<()>,
+    ) -> Result<(ListOutput, Vec<&'a str>)> {
+        self.read.check()?;
+        let routed = route.map(AgentListHost::host).transpose()?;
+        let host = match (self.foreign.is_some(), routed.as_deref()) {
+            (true, Some(original)) => original,
+            (false, None) => self.host,
+            _ => return Err(Error::Protocol("child page has the wrong finite host")),
+        };
+        self.plan.project(self.ctx, result, host, route, |p| {
+            self.read.check()?;
+            verify(p)
+        })
+    }
+
+    fn disclose(
+        &self,
+        output: ListOutput,
+        has_more: bool,
+        current: [u8; 32],
+        proof: [u8; 32],
+    ) -> Result<ToolOutput> {
+        if current != proof
+            || !self
+                .runtime
+                .list_router_slot()
+                .matches(self.router_epoch, &self.router)?
+        {
+            return Err(Error::Denied("child listing authority changed"));
+        }
+        self.read.check_current()?;
+        output.finish(has_more)
+    }
+
+    fn list_turn(&self, id: u64) -> Result<ToolOutput> {
+        let (page, proof) =
+            self.router
+                .turn_children_page(self.ctx, id, self.plan.query.clone())?;
+        let result = AgentChildrenPage {
+            page,
+            proof,
+            statuses: Vec::new(),
+            lookahead_agent: None,
+            lookahead_finite: None,
+        };
+        let grant = self.plan.query.authority_fingerprint;
+        let (output, _) = self.project(&result, None, |p| {
+            self.router
+                .finite_children_scope(self.ctx, p, grant)
+                .map(|_| ())
+        })?;
+        self.read.check()?;
+        let current = self.router.turn_children_scope(self.ctx, id, grant)?;
+        self.disclose(output, result.page.next_cursor.is_some(), current, proof)
+    }
+
+    async fn list_agent(&self) -> Result<ToolOutput> {
+        let query = self.plan.query.clone();
+        let target = self.foreign.clone();
+        let (result, route) = self
+            .read
+            .observe(on_store_worker(
+                &self.router,
+                self.ctx,
+                move |router, ctx| match target {
+                    None => Ok((router.agent_children_page(ctx, query)?, None)),
+                    Some(reference) => {
+                        let route = router.foreign_list_host(ctx, &reference)?;
+                        if route.binding().canonical_ref() != reference {
+                            return Err(Error::Denied("foreign Agent route changed"));
+                        }
+                        route.check()?;
+                        let page = router.foreign_agent_children_page(ctx, &route, query)?;
+                        Ok((page, Some(route)))
+                    }
+                },
+            ))
+            .await?;
+        let mut facts = Vec::new();
+        let (output, agents) = self.project(&result, route.as_ref(), |p| {
+            facts.push(p.clone());
+            Ok(())
+        })?;
+        let agents: Vec<String> = agents.into_iter().map(str::to_owned).collect();
+        let grant = self.plan.query.authority_fingerprint;
+        self.read.check()?;
+        // No peer/availability callbacks after this final Store proof.
+        let captured = route.clone();
+        let current = self
+            .read
+            .wait(on_store_worker(
+                &self.router,
+                self.ctx,
+                move |router, ctx| {
+                    for p in &facts {
+                        check_scan(ctx)?;
+                        match &captured {
+                            Some(target) => router.foreign_finite_scope(ctx, target, p, grant)?,
+                            None => {
+                                router.finite_children_scope(ctx, p, grant)?;
+                            }
+                        }
+                    }
+                    let refs: Vec<_> = agents.iter().map(String::as_str).collect();
+                    match &captured {
+                        Some(target) => {
+                            router.foreign_agent_children_scope(ctx, target, grant, &refs)
+                        }
+                        None => router.agent_children_scope(ctx, grant, &refs),
+                    }
+                },
+            ))
+            .await?;
+        if let Some(target) = route {
+            self.router.check_foreign_list_host(self.ctx, &target)?;
+            target.check()?;
+        }
+        self.disclose(
+            output,
+            result.page.next_cursor.is_some(),
+            current,
+            result.proof,
+        )
+    }
+}
+
+pub(crate) fn check_scan(ctx: &ToolContext) -> Result<()> {
+    if ctx.cancellation.is_cancelled()
+        || ctx
+            .execution_scope
+            .as_ref()
+            .is_some_and(|s| s.cancellation().is_cancelled())
+    {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
+async fn on_store_worker<T: Send + 'static>(
+    router: &Arc<dyn AgentJobRouter>,
+    ctx: &ToolContext,
+    fetch: impl FnOnce(&dyn AgentJobRouter, &ToolContext) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let router = router.clone();
+    // Forward cancellation and dropped futures to this read only, never to the caller.
+    struct Scan(aw_agent_core::CancellationToken);
+    impl Drop for Scan {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let scan = Scan(aw_agent_core::CancellationToken::new());
+    let mut ctx = ctx.clone();
+    ctx.cancellation = scan.0.clone();
+    tokio::runtime::Handle::try_current()
+        .map_err(|_| Error::Protocol("Job listing requires an async runtime"))?
+        .spawn_blocking(move || {
+            check_scan(&ctx)?;
+            fetch(router.as_ref(), &ctx)
+        })
+        .await
+        .map_err(|_| Error::Protocol("Job listing worker unavailable"))?
+}
+
 impl JobRuntime {
+    /// Direct published finite Jobs of one Store-backed Turn of the current
+    /// Agent. An authorized inherited Turn has no destination-local children.
+    pub fn list_turn_children(
+        &self,
+        ctx: &ToolContext,
+        reference: &str,
+        page: JobsList<'_>,
+    ) -> Result<ToolOutput> {
+        let ListAnchor::Owner(anchor) = ListAnchor::parse(reference)? else {
+            return Err(Error::Denied("expected a Turn anchor"));
+        };
+        let id = anchor.turn.ok_or(Error::Denied("expected a Turn anchor"))?;
+        let host = self.host_for(ctx)?;
+        self.owner_listing(ctx, &host, anchor, page)
+            .and_then(|listing| {
+                if listing.foreign.is_some() {
+                    Err(Error::Denied(
+                        "synchronous Turn children require the current Agent",
+                    ))
+                } else {
+                    listing.list_turn(id)
+                }
+            })
+            .map_err(|e| private_child_error(true, e))
+    }
+
+    /// Direct delegated Agents and published finite Jobs. A foreign Agent needs
+    /// its own live, registered Job host; its tool grants are never borrowed.
+    pub async fn list_agent_children(
+        &self,
+        ctx: &ToolContext,
+        reference: &str,
+        page: JobsList<'_>,
+    ) -> Result<ToolOutput> {
+        let ListAnchor::Owner(anchor) = ListAnchor::parse(reference)? else {
+            return Err(Error::Denied("expected an Agent anchor"));
+        };
+        if anchor.turn.is_some() {
+            return Err(Error::Denied("expected an Agent anchor"));
+        }
+        let host = self.host_for(ctx)?;
+        self.list_owner_children_with_host(ctx, &host, anchor, page)
+            .await
+    }
+
+    pub(crate) async fn list_owner_children_with_host(
+        &self,
+        ctx: &ToolContext,
+        host: &Arc<JobHost>,
+        anchor: OwnerAnchor,
+        request: JobsList<'_>,
+    ) -> Result<ToolOutput> {
+        let turn = anchor.turn;
+        let private = |e| private_child_error(turn.is_some(), e);
+        let listing = self
+            .owner_listing(ctx, host, anchor, request)
+            .map_err(private)?;
+        match turn {
+            Some(id) => match &listing.foreign {
+                Some(target) => listing.list_foreign_turn(target.clone(), id).await,
+                None => listing.list_turn(id),
+            },
+            None => listing.list_agent().await,
+        }
+        .map_err(private)
+    }
+
+    fn owner_listing<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        host: &'a Arc<JobHost>,
+        anchor: OwnerAnchor,
+        request: JobsList<'_>,
+    ) -> Result<OwnerListing<'a>> {
+        request.validate(self.job_list_limit())?;
+        let budget = ctx.result_budget(self.result_limit())?;
+        let read = self.list_read(ctx, host)?;
+        let owner = host.bind_execution_owner(ctx)?;
+        let target = anchor
+            .reference
+            .resolve(Some(&owner), None)
+            .map_err(|_| Error::Denied("invalid children anchor"))?;
+        let foreign = target.agent_ref() != &owner;
+        if foreign && ctx.scope.is_none() {
+            return Err(Error::Denied(
+                "foreign Agent observation requires a journaled caller",
+            ));
+        }
+        if foreign
+            && anchor.turn.is_some()
+            && (!anchor.reference.is_canonical()
+                || anchor.reference.requested() != target.canonical())
+        {
+            return Err(Error::Denied(
+                "foreign Turn requires its exact canonical ref",
+            ));
+        }
+        let (router_epoch, router) = self.list_router_slot().capture()?;
+        let router = router.ok_or(Error::Denied("children require a Store owner"))?;
+        let grant = crate::job_host::binding_hash(&ctx.actor, read.binding());
+        let query = AgentJobListRequest {
+            cursor: request.cursor.map(str::to_owned),
+            limit: request
+                .limit
+                .unwrap_or_else(|| self.job_list_limit().min(20)),
+            authority_fingerprint: if foreign {
+                host.routed_list_fingerprint(grant, router_epoch)
+            } else {
+                grant
+            },
+        };
+        Ok(OwnerListing {
+            runtime: self,
+            ctx,
+            host,
+            read,
+            router,
+            router_epoch,
+            foreign: foreign.then(|| target.agent_ref().canonical()),
+            plan: ChildPagePlan {
+                target: target.canonical(),
+                turn: anchor.turn,
+                query,
+                budget,
+            },
+        })
+    }
+
     /// Observe original finite/Agent metadata under independent jobs_list Read
     /// authority. This never reads payload, grants delivery credit or acknowledges it.
     pub async fn list_jobs(&self, ctx: &ToolContext, request: JobsList<'_>) -> Result<ToolOutput> {
@@ -181,7 +764,7 @@ impl JobRuntime {
                 .await?
             {
                 let mut projection = ListOutput::new(budget);
-                for (index, item) in page.items.iter().enumerate() {
+                for item in &page.items {
                     let row = if let Some(output) = read
                         .observe(router.get(
                             ctx,
@@ -193,19 +776,15 @@ impl JobRuntime {
                         ))
                         .await?
                     {
-                        Ok(Some(output.content))
+                        ListRow::Status(output.content)
                     } else {
-                        match host.list_job_snapshot(&item.reference) {
-                            Ok(Some(snapshot)) => finite_row(host, &snapshot, budget),
-                            Ok(None) | Err(Error::Denied(_)) => Ok(None),
-                            Err(error) => Err(error),
+                        match host.list_published_job_snapshot(&item.reference) {
+                            Ok(Some(snapshot)) => finite_row(host, &snapshot, budget, |_| Ok(()))?,
+                            Ok(None) | Err(Error::Denied(_)) => ListRow::Retired,
+                            Err(error) => return Err(error),
                         }
                     };
-                    if !projection.consume(
-                        row,
-                        &item.after_cursor,
-                        index + 1 < page.items.len() || page.next_cursor.is_some(),
-                    )? {
+                    if !projection.consume(row, &item.after_cursor) {
                         break;
                     }
                 }
@@ -217,21 +796,80 @@ impl JobRuntime {
 
         let page = host.list_jobs_page(&ctx.actor, request.cursor, limit)?;
         let mut projection = ListOutput::new(budget);
-        for (index, item) in page.items.iter().enumerate() {
+        for item in &page.items {
             let row = match item.snapshot.as_ref() {
-                Some(snapshot) => finite_row(host, snapshot, budget),
-                None => Ok(None),
+                Some(snapshot) => finite_row(host, snapshot, budget, |_| Ok(()))?,
+                None => ListRow::Retired,
             };
-            if !projection.consume(
-                row,
-                &item.after_cursor,
-                index + 1 < page.items.len() || page.next_cursor.is_some(),
-            )? {
+            if !projection.consume(row, &item.after_cursor) {
                 break;
             }
         }
         let output = projection.finish(page.next_cursor.is_some())?;
         read.check()?;
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod turn_page_tests {
+    use super::*;
+    use crate::agent_jobs::AgentJobListItem;
+
+    #[test]
+    fn validates_direct_refs_and_opaque_progress_before_projection() {
+        let turn = "/d:0/i:0/p:0/a:0/t:7";
+        let item = |job, after: &str| AgentJobListItem {
+            reference: format!("{turn}/j:{job}"),
+            after_cursor: after.into(),
+        };
+        let page = AgentJobListPage {
+            items: vec![item("a", "first"), item("b", "last")],
+            next_cursor: Some("last".into()),
+        };
+        validate_child_page(&page, turn, true, Some("input"), 2).unwrap();
+        let invalid = |p| {
+            assert!(matches!(
+                validate_child_page(&p, turn, true, Some("input"), 2),
+                Err(Error::Protocol(_))
+            ))
+        };
+        for after in [
+            "",
+            "input",
+            "first",
+            "x y",
+            "a\nb",
+            "b\r",
+            "x\t",
+            "é",
+            "\x7f",
+            &"z".repeat(513),
+        ] {
+            let mut p = page.clone();
+            p.items[1].after_cursor = after.into();
+            p.next_cursor = None;
+            invalid(p);
+        }
+        for reference in [
+            format!("{turn}/j:a"),
+            format!("{turn}/j:b/n:1"),
+            "t:7/j:b".into(),
+            "j:b".into(),
+        ] {
+            let mut p = page.clone();
+            p.items[1].reference = reference;
+            invalid(p);
+        }
+        let mut p = page.clone();
+        p.next_cursor = Some("first".into());
+        invalid(p);
+        let mut p = page.clone();
+        p.items.clear();
+        invalid(p);
+        let mut p = page;
+        p.items.push(item("c", "third"));
+        p.next_cursor = None;
+        invalid(p);
     }
 }

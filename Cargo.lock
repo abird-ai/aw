@@ -796,6 +796,7 @@ version = "0.15.0"
 dependencies = [
  "anyhow",
  "aw-agent-core",
+ "aw-agent-kernel",
  "aw-platform",
  "aw-process",
  "aw-terminal",
@@ -804,6 +805,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "globset",
+ "hmac",
  "ignore",
  "regex",
  "serde",
