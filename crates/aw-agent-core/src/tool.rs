@@ -1483,6 +1483,41 @@ fn revalidate_binding_view(
     Ok(())
 }
 
+fn revalidate_capability_view(
+    view: &BindingView,
+    actor: &PrincipalId,
+    binding: &ToolCapabilitySnapshot,
+) -> Result<()> {
+    if binding.execution_site != view.policy.execution_site {
+        return Err(Error::Denied("captured capability execution site changed"));
+    }
+    let descriptor = Capability::new(
+        &binding.name,
+        binding.source.as_kernel()?,
+        kernel_effect(&binding.effect),
+    )
+    .map_err(|_| Error::Denied("invalid exact capability"))?;
+    let permitted = view.policy.source_grants.get(actor).is_some_and(|grants| {
+        grants
+            .iter()
+            .any(|grant| grant.permits(actor.as_str(), &view.policy.execution_site, &descriptor))
+    });
+    if !permitted {
+        return Err(Error::Denied("captured capability is no longer granted"));
+    }
+    let key = binding_key(
+        actor,
+        &binding.name,
+        &binding.source,
+        &binding.effect,
+        &binding.execution_site,
+    );
+    if view.generations.get(&key).copied() != Some(binding.authority_revision) {
+        return Err(Error::Denied("captured capability generation changed"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 struct BindingView {
     registry: ToolRegistry,
@@ -1778,34 +1813,7 @@ impl ToolBindingAuthority {
             .view
             .read()
             .map_err(|_| Error::Denied("tool binding authority poisoned"))?;
-        if binding.execution_site != view.policy.execution_site {
-            return Err(Error::Denied("captured capability execution site changed"));
-        }
-        let descriptor = Capability::new(
-            &binding.name,
-            binding.source.as_kernel()?,
-            kernel_effect(&binding.effect),
-        )
-        .map_err(|_| Error::Denied("invalid exact capability"))?;
-        let permitted = view.policy.source_grants.get(actor).is_some_and(|grants| {
-            grants.iter().any(|grant| {
-                grant.permits(actor.as_str(), &view.policy.execution_site, &descriptor)
-            })
-        });
-        if !permitted {
-            return Err(Error::Denied("captured capability is no longer granted"));
-        }
-        let key = binding_key(
-            actor,
-            &binding.name,
-            &binding.source,
-            &binding.effect,
-            &binding.execution_site,
-        );
-        if view.generations.get(&key).copied() != Some(binding.authority_revision) {
-            return Err(Error::Denied("captured capability generation changed"));
-        }
-        Ok(())
+        revalidate_capability_view(&view, actor, binding)
     }
 
     /// Wait until this exact captured binding is no longer live. Unrelated
@@ -1854,7 +1862,19 @@ impl ToolBindingAuthority {
         bindings: &[&ToolBindingSnapshot],
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        if bindings.is_empty() {
+        self.with_revalidated_authority(actor, bindings, &[], commit)
+    }
+
+    /// Fence exact Tool and non-model capability grants under the same original
+    /// publication guard. The synchronous commit must not await or reenter it.
+    pub fn with_revalidated_authority<T>(
+        &self,
+        actor: &PrincipalId,
+        bindings: &[&ToolBindingSnapshot],
+        capabilities: &[&ToolCapabilitySnapshot],
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if bindings.is_empty() && capabilities.is_empty() {
             return Err(Error::Denied("empty tool authority fence"));
         }
         let view = self
@@ -1864,6 +1884,9 @@ impl ToolBindingAuthority {
             .map_err(|_| Error::Denied("tool binding authority poisoned"))?;
         for binding in bindings {
             revalidate_binding_view(&view, actor, binding)?;
+        }
+        for capability in capabilities {
+            revalidate_capability_view(&view, actor, capability)?;
         }
         commit()
     }
@@ -2431,6 +2454,168 @@ mod binding_authority_tests {
         assert!(current.authority_revision > original.authority_revision);
         assert!(authority.revalidate(&actor, &original).is_err());
         authority.revalidate(&actor, &current).unwrap();
+    }
+
+    struct SendTool;
+    impl Tool for SendTool {
+        fn spec(&self) -> ToolSpec {
+            let mut spec = ReadTool("jobs_send").spec();
+            spec.effect = ToolEffect::Control;
+            spec
+        }
+        fn validate(&self, _: &Value) -> Result<()> {
+            Ok(())
+        }
+        fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+            Box::pin(async { Ok(ToolOutput::text("unused Send fixture")) })
+        }
+    }
+
+    fn input_authority_fixture() -> (PrincipalId, ToolRegistry, ToolPolicy, ToolBindingAuthority) {
+        let actor = PrincipalId::new("input-actor").unwrap();
+        let mut registry = ToolRegistry::default();
+        registry.register(Arc::new(SendTool)).unwrap();
+        let mut policy = ToolPolicy::default();
+        for name in ["jobs_send", "process.input"] {
+            policy
+                .permit_host(actor.clone(), name, &ToolEffect::Control)
+                .unwrap();
+        }
+        let authority = ToolBindingAuthority::default();
+        authority.publish(&registry, &policy).unwrap();
+        (actor, registry, policy, authority)
+    }
+
+    #[test]
+    fn mixed_authority_fence_rejects_regranted_tool_or_capability_before_commit() {
+        for changed in ["jobs_send", "process.input"] {
+            let (actor, registry, mut policy, authority) = input_authority_fixture();
+            let binding = authority.permitted_binding(&actor, "jobs_send").unwrap();
+            let capability = authority
+                .permitted_capability_binding(
+                    &actor,
+                    "process.input",
+                    &ToolSource::trusted_host(),
+                    &ToolEffect::Control,
+                )
+                .unwrap();
+            let entered = AtomicUsize::new(0);
+            let commit = || {
+                entered.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            };
+            authority
+                .with_revalidated_authority(&actor, &[&binding], &[&capability], commit)
+                .unwrap();
+            assert_eq!(entered.load(Ordering::SeqCst), 1);
+
+            policy.revoke_source(&actor, changed, &ToolSource::trusted_host());
+            authority.publish(&registry, &policy).unwrap();
+            assert!(authority
+                .with_revalidated_authority(&actor, &[&binding], &[&capability], commit)
+                .is_err());
+            policy
+                .permit_host(actor.clone(), changed, &ToolEffect::Control)
+                .unwrap();
+            authority.publish(&registry, &policy).unwrap();
+            assert!(authority
+                .with_revalidated_authority(&actor, &[&binding], &[&capability], commit)
+                .is_err());
+            assert_eq!(
+                entered.load(Ordering::SeqCst),
+                1,
+                "replacement grant must not revive an original mixed commit"
+            );
+            if changed == "jobs_send" {
+                authority
+                    .revalidate_capability(&actor, &capability)
+                    .unwrap();
+            } else {
+                authority.revalidate(&actor, &binding).unwrap();
+            }
+
+            let current_binding = authority.permitted_binding(&actor, "jobs_send").unwrap();
+            let current_capability = authority
+                .permitted_capability_binding(
+                    &actor,
+                    "process.input",
+                    &ToolSource::trusted_host(),
+                    &ToolEffect::Control,
+                )
+                .unwrap();
+            authority
+                .with_revalidated_authority(
+                    &actor,
+                    &[&current_binding],
+                    &[&current_capability],
+                    commit,
+                )
+                .unwrap();
+            assert_eq!(entered.load(Ordering::SeqCst), 2);
+            assert!(authority
+                .with_revalidated_authority(&actor, &[], &[], commit)
+                .is_err());
+            assert_eq!(entered.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[test]
+    fn mixed_authority_fence_serializes_capability_revocation_publication() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let (actor, registry, mut policy, authority) = input_authority_fixture();
+        let binding = authority.permitted_binding(&actor, "jobs_send").unwrap();
+        let capability = authority
+            .permitted_capability_binding(
+                &actor,
+                "process.input",
+                &ToolSource::trusted_host(),
+                &ToolEffect::Control,
+            )
+            .unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let guarded = {
+            let authority = authority.clone();
+            let actor = actor.clone();
+            let binding = binding.clone();
+            let capability = capability.clone();
+            thread::spawn(move || {
+                authority
+                    .with_revalidated_authority(&actor, &[&binding], &[&capability], || {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(())
+                    })
+                    .unwrap()
+            })
+        };
+        entered_rx.recv().unwrap();
+        policy.revoke_source(&actor, "process.input", &ToolSource::trusted_host());
+        let (published_tx, published_rx) = mpsc::channel();
+        let publisher = {
+            let authority = authority.clone();
+            thread::spawn(move || {
+                authority.publish(&registry, &policy).unwrap();
+                published_tx.send(()).unwrap();
+            })
+        };
+        let blocked = published_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err();
+        release_tx.send(()).unwrap();
+        guarded.join().unwrap();
+        publisher.join().unwrap();
+        assert!(
+            blocked,
+            "capability publication crossed the original mixed authority commit"
+        );
+        authority.revalidate(&actor, &binding).unwrap();
+        assert!(authority
+            .with_revalidated_authority(&actor, &[&binding], &[&capability], || -> Result<()> {
+                panic!("revoked input capability must refuse before commit")
+            })
+            .is_err());
     }
 
     #[test]

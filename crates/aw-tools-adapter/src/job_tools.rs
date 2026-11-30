@@ -3769,6 +3769,554 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
+    async fn interactive_send_job(
+        runtime: &Arc<JobRuntime>,
+        ctx: &mut ToolContext,
+        shell: Arc<shell::NativeShell>,
+    ) -> (Arc<crate::job_host::JobHost>, String, String) {
+        use crate::finite_job_read::{FiniteJobRead, OutputPosition, OutputStream};
+
+        let handoff = JobShell::new(runtime.clone(), shell)
+            .execute(
+                ctx.clone(),
+                &json!({
+                    "command":"printf ready >&2; exec 2>&-; cat",
+                    "background":true,"interactive":true,"timeout_secs":8
+                }),
+            )
+            .await
+            .unwrap();
+        let id = handoff_job_id(&handoff.content).to_owned();
+        let host = runtime.host_for(ctx).unwrap();
+        let reference = host.job_ref(&id, None).unwrap().to_string();
+        let ready = runtime
+            .read_finite(
+                ctx,
+                FiniteJobRead {
+                    view: Some(OutputStream::Stderr),
+                    limit: Some(64),
+                    wait_ms: 2_000,
+                    ..FiniteJobRead::new(&reference)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready.content, "ready");
+        let eof = runtime
+            .read_finite(
+                ctx,
+                FiniteJobRead {
+                    view: Some(OutputStream::Stderr),
+                    position: OutputPosition::Absolute(5),
+                    limit: Some(64),
+                    wait_ms: 2_000,
+                    ..FiniteJobRead::new(&reference)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(eof.content.is_empty(), "{}", eof.content);
+        ctx.effect = ToolEffect::Control;
+        (host, id, reference)
+    }
+
+    #[cfg(unix)]
+    async fn finish_send_process(
+        runtime: &Arc<JobRuntime>,
+        ctx: &mut ToolContext,
+        host: &crate::job_host::JobHost,
+        id: &str,
+        reference: &str,
+    ) -> Vec<u8> {
+        use crate::{
+            finite_job_get::FiniteJobGet,
+            finite_job_send::{FiniteJobInput, FiniteJobSend},
+        };
+
+        ctx.call_id = "send-final-eof".into();
+        runtime
+            .send_finite(ctx, FiniteJobSend::new(reference, FiniteJobInput::Eof))
+            .await
+            .unwrap();
+        runtime
+            .get_finite(
+                ctx,
+                FiniteJobGet {
+                    tail: Some(0),
+                    wait_ms: 2_000,
+                    ..FiniteJobGet::new(reference)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(host.manager().get(id).unwrap().is_known_terminal());
+        host.manager()
+            .output_page(id, 1, OutputStream::Stdout, 0, 4096)
+            .unwrap()
+            .bytes
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_send_queued_control_revalidates_grants_and_cancellation() {
+        use crate::finite_job_send::{FiniteJobInput, FiniteJobSend};
+
+        for change in ["jobs_send", "process.input", "invocation", "causal"] {
+            let (root, mut agent, runtime, mut ctx, shell) = shell_fixture();
+            agent
+                .permit_host_capability(ctx.actor.clone(), "process.input", &ToolEffect::Control)
+                .unwrap();
+            let (host, id, reference) = interactive_send_job(&runtime, &mut ctx, shell).await;
+            ctx.call_id = format!("send-queued-{change}");
+            let mut observer = ctx.clone();
+            observer.cancellation = CancellationToken::new();
+            let cancellation = if change == "causal" {
+                let scope = aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
+                    "/d:0/i:0/p:0/a:0/t:1/j:observer/n:1",
+                    CancellationToken::new(),
+                )
+                .unwrap();
+                let cancellation = scope.cancellation().clone();
+                observer.execution_scope = Some(scope);
+                cancellation
+            } else {
+                observer.cancellation.clone()
+            };
+            let before = host.manager().get(&id).unwrap().sequence;
+            let lock = host.test_control_lock().await;
+            let request = FiniteJobSend::new(&reference, FiniteJobInput::Text("rejected\n"));
+            let output = {
+                let send = runtime.send_finite(&observer, request);
+                tokio::pin!(send);
+                tokio::select! {
+                    biased;
+                    ready = &mut send => panic!("Send must wait for the original control queue: {ready:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                let duplicate = runtime.send_finite(&observer, request).await.unwrap();
+                assert!(
+                    duplicate.is_error && duplicate.content.contains("unknown"),
+                    "{}",
+                    duplicate.content
+                );
+                match change {
+                    "jobs_send" => {
+                        agent
+                            .revoke_registered_source_tool(
+                                &ctx.actor,
+                                "jobs_send",
+                                &ToolSource::trusted_host(),
+                            )
+                            .unwrap();
+                        agent
+                            .permit_registered_host_tool(ctx.actor.clone(), "jobs_send")
+                            .unwrap();
+                    }
+                    "process.input" => {
+                        agent
+                            .revoke_host_capability(&ctx.actor, "process.input")
+                            .unwrap();
+                        agent
+                            .permit_host_capability(
+                                ctx.actor.clone(),
+                                "process.input",
+                                &ToolEffect::Control,
+                            )
+                            .unwrap();
+                    }
+                    _ => cancellation.cancel(),
+                }
+                drop(lock);
+                tokio::time::timeout(std::time::Duration::from_secs(2), &mut send)
+                    .await
+                    .expect("queued Send must recheck original authority")
+            };
+            match change {
+                "invocation" | "causal" => {
+                    assert!(matches!(output, Err(Error::Cancelled)), "{output:?}");
+                }
+                _ => {
+                    let denied = output.unwrap();
+                    assert!(denied.is_error, "{}", denied.content);
+                }
+            }
+            assert_eq!(
+                host.manager().get(&id).unwrap().sequence,
+                before,
+                "refused queued input must reserve no revision"
+            );
+            ctx.call_id = format!("send-fresh-{change}");
+            let accepted = runtime
+                .send_finite(
+                    &ctx,
+                    FiniteJobSend::new(&reference, FiniteJobInput::Text("kept\n")),
+                )
+                .await
+                .unwrap();
+            assert!(!accepted.is_error, "{}", accepted.content);
+            let bytes = finish_send_process(&runtime, &mut ctx, &host, &id, &reference).await;
+            assert_eq!(bytes, b"kept\n", "refused bytes must not reach stdin");
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_send_preserves_typed_input_revision_and_wire_replay() {
+        use crate::finite_job_send::{FiniteJobInput, FiniteJobSend};
+
+        let (root, mut agent, runtime, mut ctx, shell) = shell_fixture();
+        let (host, id, reference) = interactive_send_job(&runtime, &mut ctx, shell).await;
+        let initial = host.manager().get(&id).unwrap().sequence;
+        ctx.call_id = "send-missing-capability".into();
+        let denied = runtime
+            .send_finite(
+                &ctx,
+                FiniteJobSend::new(&reference, FiniteJobInput::Text("denied\n")),
+            )
+            .await
+            .unwrap();
+        assert!(denied.is_error, "{}", denied.content);
+        assert_eq!(host.manager().get(&id).unwrap().sequence, initial);
+        agent
+            .permit_host_capability(ctx.actor.clone(), "process.input", &ToolEffect::Control)
+            .unwrap();
+        ctx.call_id = "send-stale".into();
+        let stale = runtime
+            .send_finite(
+                &ctx,
+                FiniteJobSend {
+                    revision: Some(initial + 1),
+                    ..FiniteJobSend::new(&reference, FiniteJobInput::Text("stale\n"))
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            stale.is_error && stale.content.contains("conflict"),
+            "{}",
+            stale.content
+        );
+        assert_eq!(host.manager().get(&id).unwrap().sequence, initial);
+        let oversized = "é".repeat(32_769);
+        assert!(matches!(
+            runtime
+                .send_finite(
+                    &ctx,
+                    FiniteJobSend::new(&reference, FiniteJobInput::Text(&oversized))
+                )
+                .await,
+            Err(Error::Denied(_))
+        ));
+
+        ctx.call_id = "send-native-exact".into();
+        let request = FiniteJobSend {
+            revision: Some(initial),
+            ..FiniteJobSend::new(&reference, FiniteJobInput::Text("A\n"))
+        };
+        let first = runtime.send_finite(&ctx, request).await.unwrap();
+        assert!(!first.is_error, "{}", first.content);
+        let after = host.manager().get(&id).unwrap().sequence;
+        assert!(after > initial);
+        assert_eq!(runtime.send_finite(&ctx, request).await.unwrap(), first);
+        let wire =
+            crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Send);
+        let equivalent = json!({"input":{"text":"A\n"},"ref":reference,"rev":initial});
+        assert_eq!(wire.execute(ctx.clone(), &equivalent).await.unwrap(), first);
+        assert!(matches!(
+            wire.execute(
+                ctx.clone(),
+                &json!({"input":{"text":"A\n"},"ref":reference,"rev":initial,"mode":null})
+            )
+            .await,
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(host.manager().get(&id).unwrap().sequence, after);
+
+        ctx.call_id = "send-wire-null".into();
+        let original = json!({"input":{"text":"B\n"},"ref":reference,"rev":null,"mode":null});
+        let second = wire.execute(ctx.clone(), &original).await.unwrap();
+        assert!(!second.is_error, "{}", second.content);
+        assert_eq!(wire.execute(ctx.clone(), &original).await.unwrap(), second);
+        for changed in [
+            json!({"input":{"text":"B\n"},"ref":reference,"mode":null}),
+            json!({"input":{"text":"B\n"},"ref":reference,"rev":null}),
+            json!({"input":{"text":"B\n"},"ref":reference,"rev":null,"mode":"auto"}),
+        ] {
+            assert!(matches!(
+                wire.execute(ctx.clone(), &changed).await,
+                Err(Error::Denied(_))
+            ));
+        }
+        ctx.call_id = "send-empty-text".into();
+        let empty = runtime
+            .send_finite(
+                &ctx,
+                FiniteJobSend::new(&reference, FiniteJobInput::Text("")),
+            )
+            .await
+            .unwrap();
+        assert!(!empty.is_error, "{}", empty.content);
+        assert_eq!(
+            host.manager().get(&id).unwrap().lifecycle,
+            aw_tools::filesystem::job::Lifecycle::Running,
+            "empty Text must not close stdin"
+        );
+        ctx.call_id = "send-unsupported-mode".into();
+        let mode = wire
+            .execute(
+                ctx.clone(),
+                &json!({"input":{"text":"wrong\n"},"ref":reference,"mode":"queue"}),
+            )
+            .await
+            .unwrap();
+        assert!(mode.is_error, "{}", mode.content);
+
+        ctx.call_id = "send-explicit-node".into();
+        let node = host.job_ref(&id, Some(1)).unwrap().to_string();
+        let node_request = FiniteJobSend::new(&node, FiniteJobInput::Text("C\n"));
+        let explicit = runtime.send_finite(&ctx, node_request).await.unwrap();
+        assert!(!explicit.is_error, "{}", explicit.content);
+        assert!(explicit.content.starts_with(&node));
+        assert_eq!(
+            wire.execute(ctx.clone(), &json!({"input":{"text":"C\n"},"ref":node}),)
+                .await
+                .unwrap(),
+            explicit,
+        );
+        let bytes = finish_send_process(&runtime, &mut ctx, &host, &id, &reference).await;
+        assert_eq!(bytes, b"A\nB\nC\n");
+        let replay_eof = wire
+            .execute(ctx.clone(), &json!({"input":{"eof":true},"ref":reference}))
+            .await
+            .unwrap();
+        assert!(!replay_eof.is_error, "{}", replay_eof.content);
+
+        // A real Graph keeps its own target rule before Process-only mode
+        // validation, even when its native node has already settled.
+        fs::write(root.join("graph-input.txt"), "graph").unwrap();
+        ctx.call_id = "send-graph-constructor".into();
+        let graph = Batch::new(runtime.clone())
+            .execute(
+                ctx.clone(),
+                &json!({
+                    "ops":[["read",{"path":"graph-input.txt","numbered":false}]],
+                    "background":true
+                }),
+            )
+            .await
+            .unwrap();
+        let graph_id = handoff_job_id(&graph.content).to_owned();
+        let graph_ref = host.job_ref(&graph_id, None).unwrap().to_string();
+        runtime
+            .get_finite(
+                &ctx,
+                crate::finite_job_get::FiniteJobGet {
+                    tail: Some(0),
+                    wait_ms: 2_000,
+                    ..crate::finite_job_get::FiniteJobGet::new(&graph_ref)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(host.manager().get(&graph_id).unwrap().is_known_terminal());
+        let graph_revision = host.manager().get(&graph_id).unwrap().sequence;
+        ctx.call_id = "send-graph-root-native".into();
+        let graph_denied = runtime
+            .send_finite(
+                &ctx,
+                FiniteJobSend::new(&graph_ref, FiniteJobInput::Text("wrong")),
+            )
+            .await
+            .unwrap();
+        assert!(graph_denied.is_error, "{}", graph_denied.content);
+        assert!(
+            graph_denied
+                .content
+                .contains("Graph jobs_send requires an interactive node ref"),
+            "{}",
+            graph_denied.content
+        );
+        ctx.call_id = "send-graph-root-mode".into();
+        let graph_mode = wire
+            .execute(
+                ctx,
+                &json!({"input":{"text":"wrong"},"ref":graph_ref,"mode":"queue"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(graph_mode, graph_denied);
+        assert_eq!(
+            host.manager().get(&graph_id).unwrap().sequence,
+            graph_revision
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    struct CancelAfterSend(CancellationToken);
+
+    #[cfg(unix)]
+    impl aw_agent_core::control::AgentStepGate for CancelAfterSend {
+        fn checkpoint<'a>(
+            &'a self,
+            _: u64,
+            _: u32,
+            _: aw_agent_core::control::AgentGatePoint,
+        ) -> aw_agent_core::JournalFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn allow_tool(&self, _: &str, _: &ToolSource, _: &ToolEffect) -> aw_agent_core::Result<()> {
+            Ok(())
+        }
+
+        fn with_authorized_tool_commit(
+            &self,
+            name: &str,
+            _: &ToolSource,
+            _: &ToolEffect,
+            commit: &mut dyn FnMut() -> aw_agent_core::Result<()>,
+        ) -> aw_agent_core::Result<()> {
+            commit()?;
+            if name == "jobs_send" {
+                self.0.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_send_interrupted_after_handoff_stays_unknown_without_resubmission() {
+        use crate::finite_job_send::{FiniteJobInput, FiniteJobSend};
+
+        let (root, mut agent, runtime, mut ctx, shell) = shell_fixture();
+        agent
+            .permit_host_capability(ctx.actor.clone(), "process.input", &ToolEffect::Control)
+            .unwrap();
+        let (host, id, reference) = interactive_send_job(&runtime, &mut ctx, shell).await;
+        let initial = host.manager().get(&id).unwrap().sequence;
+        let mut interrupted = ctx.clone();
+        interrupted.call_id = "send-interrupted-after-handoff".into();
+        interrupted.cancellation = CancellationToken::new();
+        interrupted.live_step_gate =
+            Some(Arc::new(CancelAfterSend(interrupted.cancellation.clone())));
+        let request = FiniteJobSend::new(&reference, FiniteJobInput::Text("submitted-once\n"));
+        // This current-thread runtime cannot run the Process receiver between
+        // the synchronous handoff and the gate's cancellation. The reply is
+        // still pending, so cancellation cannot establish a no-effect outcome.
+        let result = runtime.send_finite(&interrupted, request).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Transport(
+                    "Process input outcome uncertain; inspect before retry"
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(host.manager().get(&id).unwrap().sequence > initial);
+        assert!(!ctx.cancellation.is_cancelled());
+        interrupted.live_step_gate = None;
+        interrupted.cancellation = CancellationToken::new();
+        let replay = runtime.send_finite(&interrupted, request).await.unwrap();
+        assert!(replay.is_error);
+        assert_eq!(
+            replay.content,
+            "unknown jobs_send outcome; do not retry automatically"
+        );
+        let wire =
+            crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Send);
+        assert_eq!(
+            wire.execute(
+                interrupted,
+                &json!({"input":{"text":"submitted-once\n"},"ref":reference}),
+            )
+            .await
+            .unwrap(),
+            replay,
+        );
+        let bytes = finish_send_process(&runtime, &mut ctx, &host, &id, &reference).await;
+        assert_eq!(
+            bytes, b"submitted-once\n",
+            "Unknown replay must not resubmit"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finite_send_committed_reply_survives_projection_and_actor_gate_failure() {
+        use crate::finite_job_send::{FiniteJobInput, FiniteJobSend};
+
+        for fail_gate in [false, true] {
+            let (root, mut agent, runtime, mut ctx, shell) = shell_fixture();
+            agent
+                .permit_host_capability(ctx.actor.clone(), "process.input", &ToolEffect::Control)
+                .unwrap();
+            let handle = "a".repeat(64);
+            let canonical = format!("/d:{handle}/i:{handle}/p:{handle}/a:{handle}");
+            let binding = ctx.execution_owner.as_ref().unwrap();
+            ctx.execution_owner = Some(
+                aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                    &canonical,
+                    binding.session_id(),
+                    binding.branch_id(),
+                )
+                .unwrap(),
+            );
+            ctx.result_budget_bytes = 4096;
+            let (host, id, reference) = interactive_send_job(&runtime, &mut ctx, shell).await;
+            ctx.call_id = "send-factual-completion".into();
+            if fail_gate {
+                ctx.live_step_gate = Some(Arc::new(ChangeOnCancel {
+                    change: std::sync::Mutex::new(None),
+                    fail_after: true,
+                }));
+            } else {
+                ctx.result_budget_bytes = 512;
+            }
+            let request = FiniteJobSend::new(&reference, FiniteJobInput::Text("single\n"));
+            let result = runtime.send_finite(&ctx, request).await;
+            let first = if fail_gate {
+                let output = result.unwrap();
+                assert!(!output.is_error, "{}", output.content);
+                Some(output)
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::Transport(
+                            "Job input committed; receipt unavailable; inspect before retry"
+                        ))
+                    ),
+                    "{result:?}"
+                );
+                None
+            };
+            ctx.live_step_gate = None;
+            ctx.result_budget_bytes = 4096;
+            let replay = runtime.send_finite(&ctx, request).await.unwrap();
+            if let Some(first) = first {
+                assert_eq!(replay, first);
+            } else {
+                assert!(replay.is_error);
+                assert_eq!(
+                    replay.content,
+                    "Job input committed; receipt unavailable; inspect before retry"
+                );
+            }
+            let bytes = finish_send_process(&runtime, &mut ctx, &host, &id, &reference).await;
+            assert_eq!(
+                bytes, b"single\n",
+                "factual reply replay must not write twice"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
     fn exposed_cancel_job(
         runtime: &Arc<JobRuntime>,
         ctx: &ToolContext,

@@ -8,7 +8,7 @@ use crate::{
     job_host::{GraphParallelism, JobHost, JobHostConfig},
     shell, Error, Result,
 };
-use aw_agent_core::tool::{ToolBindingAuthority, ToolBindingSnapshot};
+use aw_agent_core::tool::{ToolBindingAuthority, ToolBindingSnapshot, ToolCapabilitySnapshot};
 use aw_agent_core::{
     CancellationToken, InvocationScope, InvocationScopeLifecycle, ToolContext, ToolOutput,
 };
@@ -372,6 +372,125 @@ impl JobCancelControl<'_> {
     }
 }
 
+/// Exact jobs_send and process.input grants retained across routing and queue
+/// waits. The original Process owner still performs asynchronous OS writes.
+pub(crate) struct JobSendControl<'a> {
+    scope: JobScope<'a>,
+    capability: ToolCapabilitySnapshot,
+}
+
+impl JobSendControl<'_> {
+    pub(crate) fn check(&self) -> Result<()> {
+        self.scope
+            .check_scope("Job input scope is no longer live")?;
+        self.scope
+            .check_peer("Job input Control authority is not live")?;
+        self.scope
+            .runtime
+            .authority
+            .revalidate_capability(&self.scope.ctx.actor, &self.capability)
+            .map_err(|_| Error::Denied("process.input authority is no longer live"))?;
+        self.scope.check_current(
+            "Job input scope is no longer live",
+            "Job input Control authority is not live",
+        )
+    }
+
+    pub(crate) async fn send(
+        &self,
+        id: &str,
+        coordinate: usize,
+        revision: Option<u64>,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.check()?;
+        let ctx = self.scope.ctx;
+        let causal_cancelled = || async {
+            if let Some(scope) = &ctx.execution_scope {
+                scope.cancellation().cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let prepared = tokio::select! {
+            biased;
+            _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
+            _ = causal_cancelled() => return Err(Error::Cancelled),
+            prepared = self.scope.host.prepare_send_control(&ctx.actor, id, coordinate, bytes) => prepared?,
+        };
+        prepared.check(&ctx.actor)?;
+        self.check()?;
+        let node_binding = prepared.binding.clone();
+        let mut outcome = None;
+        let guarded = self.scope.runtime.authority.with_revalidated_authority(
+            &ctx.actor,
+            &[&self.scope.binding, &node_binding],
+            &[&self.capability],
+            || {
+                ctx.with_peer_tool_commit(&self.scope.binding, || {
+                    outcome =
+                        Some((|| {
+                            // Admission checks authority under state. Avoid waiting
+                            // in the reverse order under this publication fence.
+                            let state =
+                                self.scope.runtime.state.try_lock().map_err(
+                                    |error| match error {
+                                        std::sync::TryLockError::WouldBlock => {
+                                            Error::Conflict("Job namespace is busy; retry input")
+                                        }
+                                        std::sync::TryLockError::Poisoned(_) => {
+                                            Error::Protocol("Job runtime state poisoned")
+                                        }
+                                    },
+                                )?;
+                            if state.generation != self.scope.generation
+                                || !Arc::ptr_eq(&state.host, &self.scope.host)
+                                || !state.scope.matches_context(ctx.scope.as_ref())
+                            {
+                                return Err(Error::Denied("Job input scope is no longer live"));
+                            }
+                            state.host.bind_execution_owner(ctx)?;
+                            if ctx.cancellation.is_cancelled()
+                                || ctx
+                                    .execution_scope
+                                    .as_ref()
+                                    .is_some_and(|scope| scope.cancellation().is_cancelled())
+                            {
+                                return Err(Error::Cancelled);
+                            }
+                            prepared.commit(revision)
+                        })());
+                    Ok(())
+                })
+            },
+        );
+        // Once the gate entered, the original handoff result remains factual
+        // even if a custom gate fails on return. Observe the sole Process reply
+        // before classifying a successfully submitted operation.
+        let committed = match outcome {
+            Some(outcome) => outcome?,
+            None if guarded.is_err() => {
+                return Err(Error::Denied(
+                    "Job input Control or Actor Envelope revoked before handoff",
+                ))
+            }
+            None => {
+                return Err(Error::Protocol(
+                    "Job input gate returned without executing its commit",
+                ))
+            }
+        };
+        // No authority/runtime guard crosses this await. A completed owner reply
+        // is factual; interruption while it is pending cannot prove no effect.
+        tokio::select! {
+            biased;
+            result = committed.wait() => result,
+            _ = ctx.cancellation.cancelled() => Err(Error::Transport("Process input outcome uncertain; inspect before retry")),
+            _ = causal_cancelled() => Err(Error::Transport("Process input outcome uncertain; inspect before retry")),
+        }
+    }
+}
+
 pub struct JobRuntime {
     root: Option<Arc<aw_platform::scoped_fs::Root>>,
     source_graph: Option<std::sync::Weak<dyn crate::native_filesystem::SourceGraphExecutor>>,
@@ -596,6 +715,39 @@ impl JobRuntime {
             "Job cancellation scope is no longer live",
             "Job cancellation authority is not live",
         )?);
+        control.check()?;
+        Ok(control)
+    }
+
+    /// Retain both independent input grants before routing or an async wait.
+    pub(crate) fn send_control_scope<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        host: &Arc<JobHost>,
+    ) -> Result<JobSendControl<'a>> {
+        if ctx.effect != aw_agent_core::ToolEffect::Control {
+            return Err(Error::Denied(
+                "Job input requires an admitted Control operation",
+            ));
+        }
+        let scope = self.operation_scope(
+            ctx,
+            host,
+            "jobs_send",
+            aw_agent_core::ToolEffect::Control,
+            "Job input scope is no longer live",
+            "Job input Control authority is not live",
+        )?;
+        let capability = self
+            .authority
+            .permitted_capability_binding(
+                &ctx.actor,
+                "process.input",
+                &aw_agent_core::ToolSource::trusted_host(),
+                &aw_agent_core::ToolEffect::Control,
+            )
+            .map_err(|_| Error::Denied("process.input authority is not live"))?;
+        let control = JobSendControl { scope, capability };
         control.check()?;
         Ok(control)
     }

@@ -17,6 +17,7 @@ pub mod finite_job_ack;
 pub mod finite_job_cancel;
 pub mod finite_job_get;
 pub mod finite_job_read;
+pub mod finite_job_send;
 mod job_control;
 pub mod job_host;
 pub mod job_runtime;

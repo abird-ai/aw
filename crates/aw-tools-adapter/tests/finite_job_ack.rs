@@ -6,6 +6,7 @@ use aw_tools_adapter::{
     finite_job_cancel::FiniteJobCancel,
     finite_job_get::FiniteJobGet,
     finite_job_read::{FiniteJobRead, JobReadEncoding},
+    finite_job_send::{FiniteJobInput, FiniteJobSend},
     job_runtime::JobRuntime,
     LocalToolOptions, ToolMode,
 };
@@ -70,9 +71,12 @@ impl TurnJournal for AuditJournal {
 enum Reply {
     Batch,
     Process,
+    InteractiveProcess,
     Ack,
     Finish,
     Cancel,
+    Send,
+    SendEof,
     Done,
 }
 struct Script {
@@ -119,11 +123,26 @@ impl Provider for Script {
                         "background":true,"timeout_secs":10
                     }),
                 ),
-                control @ (Reply::Ack | Reply::Finish | Reply::Cancel) => {
-                    let (name, suffix) = match control {
-                        Reply::Finish => ("finish_payload", "/n:1"),
-                        Reply::Cancel => ("cancel_payload", ""),
-                        _ => ("ack_payload", "/n:1"),
+                Reply::InteractiveProcess => (
+                    "bash",
+                    // Close the readiness stream so its short tail reaches the Job owner.
+                    // Stdout remains open until EOF and then proves exactly-once input.
+                    json!({
+                        "command":"printf ready >&2; exec 2>&-; while IFS= read -r line; do printf '%s\\n' \"$line\"; done",
+                        "background":true,"interactive":true,"timeout_secs":10
+                    }),
+                ),
+                control @ (Reply::Ack
+                | Reply::Finish
+                | Reply::Cancel
+                | Reply::Send
+                | Reply::SendEof) => {
+                    let (name, suffix, eof) = match control {
+                        Reply::Finish => ("finish_payload", "/n:1", false),
+                        Reply::Cancel => ("cancel_payload", "", false),
+                        Reply::Send => ("send_payload", "", false),
+                        Reply::SendEof => ("send_payload", "", true),
+                        _ => ("ack_payload", "/n:1", false),
                     };
                     let mut reference = self.reference.lock().unwrap();
                     if reference.is_none() {
@@ -138,7 +157,12 @@ impl Provider for Script {
                             receipt.content.split_whitespace().next().unwrap()
                         ));
                     }
-                    (name, json!({"ref":reference.as_deref().unwrap()}))
+                    let arguments = if eof {
+                        json!({"ref":reference.as_deref().unwrap(),"eof":true})
+                    } else {
+                        json!({"ref":reference.as_deref().unwrap()})
+                    };
+                    (name, arguments)
                 }
                 Reply::Done => {
                     sink("done")?;
@@ -1032,6 +1056,265 @@ async fn admitted_native_cancel_retains_original_replay_and_unacknowledged_outpu
     assert_eq!(finished.outcome, Outcome::Completed);
     assert!(
         !last_native_record(&journal, "cancel_payload")
+            .output
+            .unwrap()
+            .is_error
+    );
+    assert!(!agent.needs_reconciliation());
+}
+
+#[cfg(unix)]
+struct NativeSend {
+    runtime: Arc<JobRuntime>,
+    journal: Arc<AuditJournal>,
+    entered: Arc<AtomicUsize>,
+}
+#[cfg(unix)]
+impl Tool for NativeSend {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "send_payload".into(),
+            description: "Send finite Process input through its original owner".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{"ref":{"type":"string"},"eof":{"type":"boolean"}},
+                "required":["ref"],
+                "additionalProperties":false
+            }),
+            effect: ToolEffect::Control,
+        }
+    }
+    fn result_ceiling_bytes(&self) -> usize {
+        512
+    }
+    fn validate(&self, arguments: &Value) -> Result<()> {
+        if arguments.as_object().is_some_and(|object| {
+            (object.len() == 1
+                || (object.len() == 2 && object.get("eof").and_then(Value::as_bool) == Some(true)))
+                && object.get("ref").is_some_and(Value::is_string)
+        }) {
+            Ok(())
+        } else {
+            Err(Error::Denied("expected finite Job ref and optional EOF"))
+        }
+    }
+    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            const INPUT: &str = "native input\n";
+            assert!(self.journal.entries.lock().unwrap().iter().any(|entry| {
+                matches!(entry, JournalEntry::ToolStarted { record, source: Some(_) }
+                    if record.call.id == ctx.call_id && record.call.name == "send_payload")
+            }));
+            assert_eq!(ctx.effect, ToolEffect::Control);
+            assert_eq!(ctx.result_budget_bytes, 512);
+            let ordinal = self.entered.fetch_add(1, Ordering::SeqCst);
+            let eof = arguments
+                .get("eof")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            assert_eq!(eof, ordinal == 2);
+            let reference = arguments["ref"].as_str().unwrap();
+            let host = self.runtime.host_for(&ctx)?;
+            let (id, node) = host.resolve_job_ref(reference)?;
+            assert_eq!(node, None);
+            let mut changes = host.manager().subscribe_changes(&id).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !host
+                    .manager()
+                    .output_summary(&id, 1, OutputStream::Stderr)
+                    .is_ok_and(|(summary, closed)| summary.retained_bytes == 5 && closed)
+                {
+                    changes.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("interactive Process must close its readiness stream");
+            let before = host.manager().get(&id).unwrap();
+            assert_eq!(
+                before.lifecycle,
+                aw_tools::filesystem::job::Lifecycle::Running
+            );
+            assert_eq!(before.stop_reason, None);
+            let owner = host.manager().job_output_owner(&id).unwrap();
+            let untouched = host
+                .manager()
+                .output_owner_state(&id, 1, OutputStream::Stdout, owner)
+                .unwrap();
+            assert_eq!(untouched.through, 0);
+            assert!(!untouched.acknowledged && !untouched.released);
+            let request = || FiniteJobSend {
+                reference,
+                revision: Some(before.sequence),
+                input: if eof {
+                    FiniteJobInput::Eof
+                } else {
+                    FiniteJobInput::Text(INPUT)
+                },
+            };
+            let receipt = self.runtime.send_finite(&ctx, request()).await?;
+            receipt.validate_with_limit(512)?;
+            if ordinal == 0 {
+                assert!(receipt.is_error);
+                assert!(receipt.content.contains("denied"));
+                assert_eq!(
+                    self.runtime.send_finite(&ctx, request()).await?,
+                    receipt,
+                    "known denied input replays without writing"
+                );
+                assert_eq!(host.manager().get(&id).unwrap().sequence, before.sequence);
+            } else {
+                assert!(!receipt.is_error, "{}", receipt.content);
+                assert!(receipt.content.contains("provenance="));
+                assert!(!ctx.cancellation.is_cancelled());
+                if eof {
+                    self.runtime
+                        .get_finite(
+                            &ctx,
+                            FiniteJobGet {
+                                wait_ms: 2_000,
+                                tail: Some(0),
+                                ..FiniteJobGet::new(reference)
+                            },
+                        )
+                        .await?;
+                    assert!(host.manager().get(&id).unwrap().is_known_terminal());
+                } else {
+                    assert_eq!(
+                        host.manager().get(&id).unwrap().sequence,
+                        before.sequence + 1
+                    );
+                }
+                let after = host.manager().get(&id).unwrap();
+                assert_eq!(
+                    self.runtime.send_finite(&ctx, request()).await?,
+                    receipt,
+                    "exact input replay preserves its receipt despite a stale revision"
+                );
+                assert_eq!(host.manager().get(&id).unwrap().sequence, after.sequence);
+            }
+            assert_eq!(
+                host.manager()
+                    .output_owner_state(&id, 1, OutputStream::Stdout, owner)
+                    .unwrap(),
+                untouched,
+                "input and replay must not acknowledge retained output"
+            );
+            let (summary, closed) = host
+                .manager()
+                .output_summary(&id, 1, OutputStream::Stdout)
+                .unwrap();
+            assert_eq!(summary.delivered_high_water, 0);
+            if eof {
+                assert!(closed);
+                assert_eq!(summary.total_bytes, INPUT.len() as u64);
+                assert_eq!(summary.retained_bytes, INPUT.len() as u64);
+            }
+            Ok(receipt)
+        })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn admitted_native_send_replays_text_and_eof_without_output_read_authority() {
+    let root = TempRoot::new();
+    let actor = PrincipalId::new("local").unwrap();
+    let journal = Arc::new(AuditJournal {
+        scope: InvocationScope {
+            session_id: "typed-finite-send".into(),
+            branch_id: "main".into(),
+        },
+        entries: Mutex::new(Vec::new()),
+        acknowledgements: Mutex::new(Vec::new()),
+    });
+    let provider = Arc::new(Script {
+        replies: Mutex::new(VecDeque::new()),
+        reference: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    provider.enqueue([Reply::InteractiveProcess, Reply::Send, Reply::Done]);
+    let mut options = LocalToolOptions::new(&root.0, ToolMode::Trusted);
+    options.process_input = true;
+    options.bash = std::env::var_os("AW_BASH").map(PathBuf::from).or_else(|| {
+        ["/bin/bash", "/usr/bin/bash"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file())
+    });
+    assert!(
+        options.bash.is_some(),
+        "native Process fixture requires Bash"
+    );
+    let configured = configure_with_runtime(
+        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        actor.clone(),
+        &options,
+    )
+    .unwrap();
+    let runtime = configured.job_runtime.unwrap();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let mut agent = configured
+        .builder
+        .tool(NativeSend {
+            runtime,
+            journal: journal.clone(),
+            entered: entered.clone(),
+        })
+        .build()
+        .unwrap();
+    agent
+        .permit_registered_host_tool(actor.clone(), "send_payload")
+        .unwrap();
+    agent
+        .load_history(HistoryState::default(), Some(journal.clone()))
+        .unwrap();
+    agent
+        .bind_execution_owner(
+            AgentExecutionBinding::from_trusted_host(
+                "/d:0/i:0/p:0/a:sender",
+                &journal.scope.session_id,
+                &journal.scope.branch_id,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for name in ["jobs_read", "jobs_ack", "jobs_send"] {
+        agent
+            .revoke_registered_source_tool(&actor, name, &ToolSource::trusted_host())
+            .unwrap();
+    }
+    agent
+        .prompt(
+            "input requires its independent grant",
+            pending::<()>(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    assert!(
+        last_native_record(&journal, "send_payload")
+            .output
+            .unwrap()
+            .is_error
+    );
+    assert!(!agent.needs_reconciliation());
+    agent
+        .permit_registered_host_tool(actor, "jobs_send")
+        .unwrap();
+    provider.enqueue([Reply::Send, Reply::SendEof, Reply::Done]);
+    let finished = agent
+        .prompt(
+            "send one line, then EOF, without reading output",
+            pending::<()>(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entered.load(Ordering::SeqCst), 3);
+    assert_eq!(finished.outcome, Outcome::Completed);
+    assert!(
+        !last_native_record(&journal, "send_payload")
             .output
             .unwrap()
             .is_error

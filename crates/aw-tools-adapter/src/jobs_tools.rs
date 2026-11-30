@@ -10,6 +10,7 @@ use crate::{
     finite_job_cancel::FiniteJobCancel,
     finite_job_get::FiniteJobGet,
     finite_job_read::{FiniteJobRead, JobReadEncoding},
+    finite_job_send::{FiniteJobInput, FiniteJobSend},
     job_control,
     job_runtime::{ControlReplayDecision, JobRuntime},
     Error, Result,
@@ -17,9 +18,7 @@ use crate::{
 use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
 use aw_tools::{
     execution_ref::JobRef,
-    filesystem::job_manager::{
-        FiniteJobKind, OutputPosition, OutputStream, Snapshot, MAX_JOB_LIST_PAGE,
-    },
+    filesystem::job_manager::{OutputPosition, OutputStream, Snapshot, MAX_JOB_LIST_PAGE},
     job_event::{EventRule, EventRuleSet, JobEventKind, JobWakeMode},
 };
 use serde_json::{json, Value};
@@ -938,6 +937,7 @@ impl Tool for JobsTool {
                     match claim {
                         ControlReplayDecision::Existing(receipt) => {
                             if let Some(canonical) = receipt.canonical_ref.as_deref() {
+                                let finite_control = self.runtime.send_control_scope(&ctx, &host);
                                 let authorized =
                                     if let Some(router) = self.runtime.agent_jobs_router()? {
                                         router.resolve_control_ref(&ctx, canonical)?.is_some()
@@ -945,7 +945,12 @@ impl Tool for JobsTool {
                                         false
                                     };
                                 if !authorized {
-                                    let _ = host.resolve_job_ref(canonical)?;
+                                    return self.runtime.replay_finite_send_with_scope(
+                                        &ctx,
+                                        &host,
+                                        receipt,
+                                        finite_control,
+                                    );
                                 }
                             }
                             receipt.output
@@ -954,6 +959,7 @@ impl Tool for JobsTool {
                             "unknown jobs_send outcome; do not retry automatically",
                         ),
                         ControlReplayDecision::New(key) => {
+                            let finite_control = self.runtime.send_control_scope(&ctx, &host);
                             let router = self.runtime.agent_jobs_router()?;
                             let agent_target = match router.as_ref() {
                                 Some(router) => {
@@ -1006,87 +1012,24 @@ impl Tool for JobsTool {
                                     )?,
                                 }
                             } else {
-                                let (id, node) = match host.resolve_job_ref(&requested_ref) {
-                                    Ok(value) => value,
-                                    Err(error) => {
-                                        return job_control::finish_control_error(
-                                            &self.runtime,
-                                            key,
-                                            None,
-                                            error,
-                                        )
-                                    }
+                                let input = match &input {
+                                    AgentSendInput::Text(text) => FiniteJobInput::Text(text),
+                                    AgentSendInput::Eof => FiniteJobInput::Eof,
                                 };
-                                let canonical_ref = host.job_ref(&id, node)?;
-                                let canonical = canonical_ref.to_string();
-                                self.runtime.bind_control_replay_target(key, &canonical)?;
-                                let kind = match host.manager().finite_kind(&id) {
-                                    Ok(kind) => kind,
-                                    Err(_) => {
-                                        return job_control::finish_control_error(
-                                            &self.runtime,
-                                            key,
-                                            Some(&canonical),
-                                            Error::Denied("Job kind is unavailable"),
-                                        )
-                                    }
-                                };
-                                let coordinate = match (kind, node) {
-                                    (FiniteJobKind::Process, None) => 1,
-                                    (_, Some(node)) => node,
-                                    (FiniteJobKind::Graph, None) => {
-                                        return job_control::finish_control_error(
-                                            &self.runtime,
-                                            key,
-                                            Some(&canonical),
-                                            Error::Denied(
-                                                "Graph jobs_send requires an interactive node ref",
-                                            ),
-                                        )
-                                    }
-                                };
-                                if mode != AgentSendMode::Auto {
-                                    return job_control::finish_control_error(
-                                        &self.runtime,
+                                self.runtime
+                                    .send_finite_claimed(
+                                        &ctx,
+                                        &host,
+                                        FiniteJobSend {
+                                            reference: &requested_ref,
+                                            revision,
+                                            input,
+                                        },
                                         key,
-                                        Some(&canonical),
-                                        Error::Denied("Process jobs_send supports only mode=auto"),
-                                    );
-                                }
-                                let (bytes, eof) = match &input {
-                                    AgentSendInput::Text(text) => {
-                                        (Some(text.as_bytes().to_vec()), false)
-                                    }
-                                    AgentSendInput::Eof => (None, true),
-                                };
-                                match host
-                                    .send_process_input(
-                                        &ctx.actor, &id, coordinate, revision, bytes, eof,
+                                        finite_control,
+                                        mode,
                                     )
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        let snapshot = host.manager().get(&id).map_err(|_| {
-                                            Error::Protocol("Job disappeared after jobs_send")
-                                        })?;
-                                        let mut content =
-                                            format!("{canonical} rev={} ok", snapshot.sequence);
-                                        append_finite_provenance(&host, &id, budget, &mut content)?;
-                                        let output = ToolOutput::text(content);
-                                        job_control::finish_control_output(
-                                            &self.runtime,
-                                            key,
-                                            Some(&canonical),
-                                            output,
-                                        )
-                                    }
-                                    Err(error) => job_control::finish_control_error(
-                                        &self.runtime,
-                                        key,
-                                        Some(&canonical),
-                                        error,
-                                    )?,
-                                }
+                                    .await?
                             }
                         }
                     }

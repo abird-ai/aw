@@ -690,29 +690,79 @@ pub struct ProcessInput {
 }
 
 impl ProcessInput {
-    pub async fn write(&self, bytes: Vec<u8>) -> Result<()> {
-        if bytes.len() > MAX_STDIN_WRITE {
+    pub fn same_channel(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
+    /// Reserve capacity in the original owner's queue without submitting input.
+    /// Some bytes is a write (including empty bytes); None is stdin EOF.
+    pub async fn prepare(&self, bytes: Option<Vec<u8>>) -> Result<PreparedProcessInput> {
+        if bytes
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() > MAX_STDIN_WRITE)
+        {
             return Err(Error::Limit("process input exceeds 64KiB"));
         }
-        let (reply, result) = oneshot::channel();
-        self.tx
-            .send(InputCommand::Write { bytes, reply })
+        let permit = self
+            .tx
+            .clone()
+            .reserve_owned()
             .await
             .map_err(|_| Error::InputClosed("process input is closed"))?;
-        result
-            .await
-            .map_err(|_| Error::OwnerGone("process input owner disappeared"))?
+        Ok(PreparedProcessInput { permit, bytes })
+    }
+
+    pub async fn write(&self, bytes: Vec<u8>) -> Result<()> {
+        self.prepare(Some(bytes)).await?.commit().wait().await
     }
 
     pub async fn close(&self) -> Result<()> {
+        self.prepare(None).await?.commit().wait().await
+    }
+}
+
+/// Unsubmitted input and one reservation in the original Process queue.
+/// Dropping it releases capacity without sending bytes or EOF.
+#[must_use = "prepared input has no effect until committed"]
+pub struct PreparedProcessInput {
+    permit: mpsc::OwnedPermit<InputCommand>,
+    bytes: Option<Vec<u8>>,
+}
+
+impl PreparedProcessInput {
+    /// Hand input to its original Process owner synchronously. Completion of
+    /// the later OS write or EOF belongs to the returned original-owner reply.
+    pub fn commit(self) -> ProcessInputReceipt {
         let (reply, result) = oneshot::channel();
-        self.tx
-            .send(InputCommand::Close { reply })
-            .await
-            .map_err(|_| Error::InputClosed("process input is closed"))?;
-        result
-            .await
-            .map_err(|_| Error::OwnerGone("process input owner disappeared"))?
+        let command = match self.bytes {
+            Some(bytes) => InputCommand::Write { bytes, reply },
+            None => InputCommand::Close { reply },
+        };
+        let owner = self.permit.send(command);
+        ProcessInputReceipt { result, owner }
+    }
+}
+
+/// Completion from the original Process owner after input handoff. Dropping
+/// this receipt does not retract the command; errors may follow partial writes.
+#[must_use = "the Process input completion has not been observed"]
+pub struct ProcessInputReceipt {
+    result: oneshot::Receiver<Result<()>>,
+    owner: mpsc::Sender<InputCommand>,
+}
+
+impl ProcessInputReceipt {
+    pub async fn wait(self) -> Result<()> {
+        let Self { mut result, owner } = self;
+        // An owned permit can enqueue after receiver drop, leaving the reply
+        // buffered behind a surviving sender. Observe original owner loss too;
+        // an already available factual response takes priority over closure.
+        tokio::select! {
+            biased;
+            response = &mut result => response
+                .map_err(|_| Error::OwnerGone("process input owner disappeared"))?,
+            _ = owner.closed() => Err(Error::OwnerGone("process input owner disappeared")),
+        }
     }
 }
 
@@ -1464,6 +1514,163 @@ fn reconcile_stop(mut record: StopRecord, status: Option<&ExitStatus>, force: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prepared_process_input_publishes_only_at_commit() {
+        let (input, mut receiver) = process_input_channel();
+        assert!(input.same_channel(&input.clone()));
+        assert!(!input.same_channel(&process_input_channel().0));
+        for bytes in [Some(vec![1, 2, 3]), Some(Vec::new()), None] {
+            let expected = bytes.clone();
+            let prepared = input.prepare(bytes).await.unwrap();
+            assert!(matches!(
+                receiver.rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            let receipt = prepared.commit();
+            match (expected, receiver.rx.recv().await.unwrap()) {
+                (Some(expected), InputCommand::Write { bytes, reply }) => {
+                    assert_eq!(bytes, expected);
+                    reply.send(Ok(())).unwrap();
+                }
+                (None, InputCommand::Close { reply }) => reply.send(Ok(())).unwrap(),
+                _ => panic!("input preparation changed write versus EOF semantics"),
+            }
+            receipt.wait().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_process_input_drop_releases_capacity_without_handoff() {
+        let (input, mut receiver) = process_input_channel();
+        let mut reservations = Vec::new();
+        for _ in 0..PROCESS_INPUT_QUEUE {
+            reservations.push(input.prepare(None).await.unwrap());
+        }
+        assert!(matches!(
+            receiver.rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(reservations.pop());
+        let replacement = timeout(Duration::from_secs(1), input.prepare(Some(vec![7])))
+            .await
+            .expect("dropping uncommitted input must return original queue capacity")
+            .unwrap();
+        assert!(matches!(
+            receiver.rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(replacement);
+        drop(reservations);
+        assert!(matches!(
+            receiver.rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn prepared_process_input_waits_on_original_queue_and_validates_before_wait() {
+        let (input, mut receiver) = process_input_channel();
+        let mut receipts = Vec::new();
+        for index in 0..PROCESS_INPUT_QUEUE {
+            receipts.push(
+                input
+                    .prepare(Some(vec![index as u8]))
+                    .await
+                    .unwrap()
+                    .commit(),
+            );
+        }
+        let pending = input.prepare(Some(vec![255]));
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("full original queue must block preparation"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(matches!(
+            timeout(
+                Duration::from_secs(1),
+                input.prepare(Some(vec![0; MAX_STDIN_WRITE + 1]))
+            )
+            .await
+            .expect("oversized input must fail before waiting for capacity"),
+            Err(Error::Limit(_))
+        ));
+        let InputCommand::Write { bytes, reply } = receiver.rx.recv().await.unwrap() else {
+            panic!("expected first queued write")
+        };
+        assert_eq!(bytes, [0]);
+        reply.send(Ok(())).unwrap();
+        let prepared = timeout(Duration::from_secs(1), &mut pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receiver.rx.len(), PROCESS_INPUT_QUEUE - 1);
+        receipts.push(prepared.commit());
+        for expected in (1..PROCESS_INPUT_QUEUE)
+            .map(|index| index as u8)
+            .chain([255])
+        {
+            let InputCommand::Write { bytes, reply } = receiver.rx.recv().await.unwrap() else {
+                panic!("expected queued write")
+            };
+            assert_eq!(bytes, [expected]);
+            reply.send(Ok(())).unwrap();
+        }
+        for receipt in receipts {
+            receipt.wait().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_process_input_preserves_closed_owner_boundaries() {
+        let (input, receiver) = process_input_channel();
+        drop(receiver);
+        assert!(matches!(
+            input.prepare(Some(vec![1])).await,
+            Err(Error::InputClosed(_))
+        ));
+        assert!(matches!(
+            input.prepare(None).await,
+            Err(Error::InputClosed(_))
+        ));
+
+        let (input, receiver) = process_input_channel();
+        let prepared = input.prepare(None).await.unwrap();
+        drop(receiver);
+        assert!(matches!(
+            timeout(Duration::from_secs(1), prepared.commit().wait())
+                .await
+                .expect("receiver loss must settle the committed input receipt"),
+            Err(Error::OwnerGone(_))
+        ));
+
+        let (input, mut receiver) = process_input_channel();
+        let receipt = input.prepare(Some(vec![1])).await.unwrap().commit();
+        let InputCommand::Write { reply, .. } = receiver.rx.recv().await.unwrap() else {
+            panic!("expected queued write")
+        };
+        reply
+            .send(Err(Error::InputClosed("interrupted owner write")))
+            .unwrap();
+        assert!(matches!(
+            receipt.wait().await,
+            Err(Error::InputClosed("interrupted owner write"))
+        ));
+
+        let (input, mut receiver) = process_input_channel();
+        let receipt = input.prepare(None).await.unwrap().commit();
+        let InputCommand::Close { reply } = receiver.rx.recv().await.unwrap() else {
+            panic!("expected queued EOF")
+        };
+        reply.send(Ok(())).unwrap();
+        drop(receiver);
+        timeout(Duration::from_secs(1), receipt.wait())
+            .await
+            .expect("available factual response wins over subsequent owner closure")
+            .unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

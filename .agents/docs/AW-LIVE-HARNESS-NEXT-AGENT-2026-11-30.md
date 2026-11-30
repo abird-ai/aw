@@ -3,7 +3,7 @@
 Use **dotlink---l5 as the ONLY source-authoring connector**.
 
 Continue AW in `/home/pvl/spaces/abird/src/aw`, existing `main`.
-Typed finite Get is signed. The latest typed finite Cancel slice is qualified
+Typed finite Cancel is signed. The latest typed finite Send slice is qualified
 and uncommitted.
 
 ## 1. Acquire complete context
@@ -14,115 +14,115 @@ Read in order, relative to AW:
 2. `.agents/plans/README.md`, then only the active DL-200 ownership line
    in `.agents/plans/TODO.md`.
 3. `.agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md`
-   — §§0–17 first, then Appendices A–D. §17 is current; earlier sections retain
-   their dated snapshots/history. These cover original architecture, 143 retained
-   plan records, 50 exact historical live-harness commits and both later signed
-   continuations, original decisions and open gates.
+   — §§0–18 first, then Appendices A–D. §18 is current; earlier sections retain
+   dated snapshots/history: original architecture, 143 retained plan records,
+   50 exact historical live-harness commits and three later signed continuations.
 4. `.agents/plans/live-programmable-harness-2026-11-28/README.md`.
 5. That plan's DESIGN.md, IMPLEMENTATION.md, FOUNDATIONS.md, API_AND_PROTOCOLS.md
-   and TODO.md, including its latest checkpoint and exact eight source hashes.
+   and TODO.md, including the latest checkpoint and exact ten source hashes.
 6. That plan's AUTHORING.md and LEARNING_AND_DELIVERY.md.
 7. Relevant DL-200 README.md, SPEC.md, IMPLEMENTATION.md and TODO.md under
    `.agents/plans/dl200-unified-jobs-agent-events-2026-11-20/`.
 8. Actual affected source/tests, exact scoped worktree/index state and owned jobs.
 
-Follow the comprehensive historical links for the original AW/runtime/portable
-design, 143 retained records, DL-150/DL-200 chain, three bridge implementations and
-the exact original 50-commit ledger. Old recovery "next" instructions are historical;
-live source and §17 govern.
+Follow the comprehensive historical links for original AW/runtime/portable design,
+143 retained records, the DL-150/DL-200 chain, three bridge implementations and all
+50 original exact commit identities. Old recovery next instructions are historical;
+current source and §18 govern.
 
 ## 2. Exact preserved checkpoint
 
-Signed HEAD: `60a28403b798a2e40e42decefbbf1098bb649b8a`.
-
-Subject: `feat(jobs): expose typed finite status through the original owner`.
-
-Exact parent: `e434b0fc76889a5681f6aa24311e670e3e1f5d79`.
-Exact tree: `e7804f9936db996f022d18f34c063f25f22d337b`.
-Author/committer time: **2026-11-30 11:45:11 +08:00**.
-Main is **26 ahead / 0 behind** recorded origin/main
+Signed HEAD: `5abaf42f23ee8ff9c350fef80c6bfd7555e3e94f`.
+Subject: `feat(jobs): expose typed finite cancellation through the original owner`.
+Exact parent: `60a28403b798a2e40e42decefbbf1098bb649b8a`.
+Exact tree: `2db2ce222aa5b5c460c56a4a344927e32a85c900`.
+Author/committer time: **2026-11-30 12:20:37 +08:00**.
+Main is **27 ahead / 0 behind** recorded origin/main
 `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`; no fetch or push.
 
-The exact thirteen-path Get checkpoint was committed with configured SSH signing,
-then exact signature/tree/parent/paths verified before main publication. A temporary
-allowed-signers file used the existing configured public key/principal without
-changing Git configuration. Only owned index entries advanced; others stayed opaque.
+All fifteen prior paths and eight source hashes matched before the authorized
+Cancel commit. Configured SSH signing, exact parent/tree/path verification and
+atomic main publication were preserved. Only owned index entries advanced;
+unrelated staging stayed opaque. The temporary verification file used the existing
+configured public key/principal without changing configuration.
 
-Current **uncommitted** scope is fifteen paths: eight Rust + seven docs,
-thirteen tracked modifications, two new Rust modules and an empty owned index.
-The latest TODO lists all paths and current SHA-256 identities. Rust:
+Current **uncommitted** scope is seventeen paths: ten Rust + seven docs,
+sixteen tracked modifications, one new Rust module and an empty owned index.
+The latest TODO lists every path and SHA-256 identity. Rust:
 
-- `crates/aw-tools-adapter/src/finite_job_cancel.rs` (new)
-- `crates/aw-tools-adapter/src/job_control.rs` (new private shared helpers)
+- `crates/aw-agent-core/src/tool.rs`
+- `crates/aw-process/src/lib.rs`
+- `crates/aw-tools-adapter/src/finite_job_send.rs` (new)
 - `crates/aw-tools-adapter/src/job_host.rs`
 - `crates/aw-tools-adapter/src/job_runtime.rs`
 - `crates/aw-tools-adapter/src/job_tools.rs`
 - `crates/aw-tools-adapter/src/jobs_tools.rs`
 - `crates/aw-tools-adapter/src/lib.rs`
+- `crates/aw-tools-adapter/src/process.rs`
 - `crates/aw-tools-adapter/tests/finite_job_ack.rs`
 
-**26 distinct focused tests passed**, plus strict adapter Clippy and default/minimal
-CLI checks. Minimal retains two existing warnings. The native readiness fixture was
-corrected to close stdout after its short write, flushing original output while the
-Process remained running; production buffering and deadline were unchanged.
-Router revoke/regrant and expired factual replay review gaps were fixed and tested.
+**25 distinct focused tests passed (12 new)**, plus strict core/Process/adapter
+Clippy and default/minimal CLI. Minimal retains two existing warnings. An initial
+owner-loss wait hung and was cancelled; original queue closure now resolves it,
+with an available factual response taking precedence. Review also corrected
+post-handoff Actor-error reply loss and Graph/mode validation order. Final tests
+cover exact grants, queue waits, replay, actual Process bytes, EOF, uncertainty and
+factual post-success failures. All six owned jobs are terminal, consumed and ACKed.
 
-Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified. Prior strict aw-tools/minimal
-aw-tools/kernel alloc and dependency cuts 94/249/1 remain retained evidence, not
-reruns. Manifests/lock/toolchain, original manager and signed finite ACK/Get/Read
-production modules are unchanged. All six owned durable jobs are terminal, fully
-consumed and ACKed; exact IDs are in TODO.
+Rust/Cargo 1.95.0; pinned 1.98.1 remains unqualified. Earlier aw-tools/minimal
+aw-tools/kernel alloc and dependency cuts 94/249/1 are retained evidence. Manifests/
+lock/toolchain, original manager and signed Read/ACK/Finish/Get/Cancel modules are
+unchanged. Broader workspace/platform/performance qualification remains open.
 
-## 3. Continue from typed Cancel
+## 3. Continue from typed Send
 
-First revalidate this exact scope and hashes. Read FiniteJobCancel,
-JobRuntime::cancel_finite / cancel_control_scope / cancel_checked,
-JobCancelControl, PreparedCancelControl and the JobsKind::Cancel delegation.
-The existing control replay owner remains the sole ledger. Native and wire callers
-share finite semantics; Agent/Turn routing remains at the adapter edge.
+First revalidate the exact scope and hashes. Read FiniteJobSend, JobSendControl,
+JobRuntime::send_control_scope, PreparedSendControl, ProcessInput::prepare and
+ProcessInputReceipt::wait, the original mixed authority fence, JobsKind::Send,
+and their actual focused/native tests.
 
-Preserve Pending/Ready/Unknown, claim-before-resolution order, literal request
-identity, wire omitted-versus-null rev distinction and original canonical target.
-Native None means omitted rev. Pending/Unknown must never repeat an effect.
-Known pre-effect denials use original error ToolOutput receipts; interrupted
-Control still needs original journaled host reconciliation.
+Preserve original Pending/Ready/Unknown replay and claim-before-resolution order.
+Native requests borrow Text or EOF plus optional nonzero revision; native Auto is
+implicit. Native serialization is input/ref/rev; wire null/omitted/explicit-mode
+identities remain distinct. Finite Graph roots refuse before mode validation;
+explicit interactive node refs and Process root node 1 preserve current behavior.
+Agent modes/routing remain at the original edge. Pending/Unknown never resubmit.
 
-Exact jobs_cancel Control and original namespace/generation/host/execution owner
-are captured before Actor/router callbacks and async original host queue preparation.
-Invocation and causal cancellation stop queued requests before effect. Authority/
-Actor commit uses nonblocking original runtime and transition locks; it preserves
-optional revision validation, original revision reservation/manager intent and
-the original selected runner token. No payload/producer-read grant is required.
+Capture exact jobs_send Control, independent process.input capability and original
+namespace/generation/host/execution owner/cancellation before callbacks and waits.
+Retain the original Process endpoint. Reserve original queue capacity outside
+synchronous authority/runtime guards; submit the original command synchronously
+under the existing Tool/capability/Actor and nonblocking namespace/transition/
+registry fences. Keep the original async control queue across the response wait.
+Do not add another ledger or queue.
 
-Intent is not terminal settlement or output release. Original Process stop/reap/
-drain and Job settlement remain owners. No delivery credit or ACK is created.
-After revision reservation, ambiguous failures remain Unknown. Known committed
-intent plus snapshot/projection failure retains factual Ready receipts; their
-static facts remain available after row expiry with current original scope and
-Control authorization. Ordinary Ready receipts still resolve the stored target.
-Do not turn a committed effect into a fresh retry.
+Authority fencing ends at handoff to the original Process owner. Actual OS writes
+are asynchronous and can partially complete. Producer runtime proof remains
+preflight; the exact node Tool publication fence does not make all shell/runtime
+proof atomic. Never classify post-handoff InputClosed as known no-effect Denied.
+Caller interruption after handoff retains Unknown even if the Process later writes.
+A ready original response wins over later owner closure or Actor-gate return error.
 
-The public admitted native consumer proves denied/replayed/fresh authorized Cancel,
-typed Get terminal observation, exact accepted replay across later revisions and
-unchanged retained output. Signed Through-ACK/Finish/Get/Read must remain intact:
-original delivered-prefix/OutputOwner/monotonic ACK rules; explicit unread Finish;
-all-target validation and journal fences; captured Get grants/cancellation and
-whole-output budgets; factual committed/uncertain outcomes. Producer proof in
-ACK/Get remains preflight, not a broad atomic producer-authority fence.
+Successful write/EOF followed by snapshot/provenance/budget failure retains a
+factual committed Ready result. Static facts remain replayable after row expiry
+under current original namespace/Control; ordinary receipts resolve the stored
+target. Original journaled host reconciliation still governs Interrupted Control.
+Send grants no output read, delivered-prefix credit, ACK or retained-output release.
 
-Choose the next concrete original-owner operation/native consumer. Finite Send
-is a candidate after auditing JobsKind::Send and JobHost::send_process_input.
-Preserve original replay/optional revision, Process stdin ownership, independent
-jobs_send Control and factual partial/uncertain write outcomes. The Cancel fence
-does not make async stdin writes atomic.
+Preserve signed Through-ACK/Finish/Get/Read/Cancel: original delivered-prefix proof,
+OutputOwner, monotonic ACK and replay; explicit unread Finish with all-target
+validation/stable locking/journal fences; factual logical completion after partial
+cleanup; captured Get status/payload authority; original Cancel intent/runner owner.
+Through-ACK/Get producer proof remains preflight, not a broader atomic fence.
 
-Do not repeat resolved ordered-Hook/accessor/rollback/resolver work. Preserve fixed
-host Hooks first, exact unchanged dependencies, original CAS/replay/current authority
-and prompt self-MCP busy refusal during its active Turn.
+Select the next concrete original-owner operation or actual native consumer from
+the foundation queue. Do not repeat resolved ordered-Hook/accessor/rollback/resolver
+work. Fixed host Hooks first, exact unchanged dependencies, original CAS/replay/
+current authority and active-Turn self-MCP busy refusal remain.
 
-Generic invocation, Hook/Context ports, callback expiry, root causal limits, broader
-Route/Strategy/State, independent auxiliary selection, admitted old/new overlap,
-continuation/State retirement and full HP-1–3/V1–V7 remain open.
+Generic invocation, Hook/Context execution ports, callback expiry, root causal
+limits, broader Route/Strategy/State, independent auxiliary selection, admitted
+old/new overlap, continuation/State retirement and full HP-1–3/V1–V7 remain open.
 
 ## 4. Operating constraints
 
@@ -130,8 +130,8 @@ L5 only; no new branch/worktree. Never list, read, modify or inspect staging for
 `.agents/plans/ux/**`. Preserve unrelated work and frozen physical Sandbox.
 Original Agent/TurnMachine/journals/Store/Input/Jobs/Process/authority remain owners.
 
-Keep Rust simple, elegant, composable and reusable. Use focused meaningful validation.
-Work for about 30 minutes and checkpoint at a coherent boundary.
+Keep Rust simple, elegant, composable and reusable. Use focused meaningful
+validation. Work for about 30 minutes and checkpoint at a coherent boundary.
 
 Commit only when the current user requests it, preserving configured signing,
 expected parent and exact owned paths. Do not push, tag, release, publish, deploy

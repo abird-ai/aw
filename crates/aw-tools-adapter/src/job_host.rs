@@ -305,6 +305,98 @@ impl PreparedCancelControl<'_> {
     }
 }
 
+/// One original stdin endpoint and queue reservation, prepared outside the
+/// synchronous authority fences. The original control queue orders its reply.
+pub(crate) struct PreparedSendControl<'a> {
+    host: &'a JobHost,
+    id: String,
+    coordinate: usize,
+    input: process::ProcessInput,
+    pub(crate) binding: ToolBindingSnapshot,
+    prepared: process::PreparedProcessInput,
+    control: tokio::sync::MutexGuard<'a, ()>,
+}
+
+pub(crate) struct CommittedSendControl<'a> {
+    receipt: process::ProcessInputReceipt,
+    _control: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl CommittedSendControl<'_> {
+    pub(crate) async fn wait(self) -> Result<()> {
+        self.receipt.wait().await
+    }
+}
+
+impl<'a> PreparedSendControl<'a> {
+    pub(crate) fn check(&self, actor: &PrincipalId) -> Result<()> {
+        let current = self.host.input_binding(actor, &self.id, self.coordinate)?;
+        if current != self.binding {
+            return Err(Error::Denied("Process input node authority changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit(self, expected_revision: Option<u64>) -> Result<CommittedSendControl<'a>> {
+        let _transition = self
+            .host
+            .transition_gate
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    Error::Conflict("Job transition is in progress")
+                }
+                std::sync::TryLockError::Poisoned(_) => {
+                    Error::Protocol("Job transition gate poisoned")
+                }
+            })?;
+        let inputs = self
+            .host
+            .process_inputs
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    Error::Conflict("Process input registry is busy")
+                }
+                std::sync::TryLockError::Poisoned(_) => {
+                    Error::Protocol("Process input registry poisoned")
+                }
+            })?;
+        if !inputs
+            .get(&(self.id.clone(), self.coordinate))
+            .is_some_and(|input| input.same_channel(&self.input))
+        {
+            return Err(Error::Denied("Original Process stdin is no longer open"));
+        }
+        let before = self
+            .host
+            .manager
+            .get(&self.id)
+            .map_err(|_| Error::Denied("Process Job is not exposed or missing"))?;
+        if expected_revision.is_some_and(|expected| expected != before.sequence) {
+            return Err(Error::Conflict("stale Job revision"));
+        }
+        if before.journal_unknown {
+            return Err(Error::Conflict(
+                "Job effect is unknown; reconcile before input",
+            ));
+        }
+        if before.lifecycle != aw_tools::filesystem::job::Lifecycle::Running {
+            return Err(Error::Denied("Process Job is not running"));
+        }
+        self.host
+            .manager
+            .compare_and_bump_revision(&self.id, expected_revision)
+            .map_err(|_| Error::Conflict("Job input revision could not be reserved"))?;
+        // From here the existing Process queue owns the request. A missing or
+        // failed reply cannot prove that no bytes reached the child.
+        Ok(CommittedSendControl {
+            receipt: self.prepared.commit(),
+            _control: self.control,
+        })
+    }
+}
+
 struct PreparedGraphNodeExecutor {
     host: Arc<JobHost>,
     ctx: ToolContext,
@@ -1153,6 +1245,50 @@ impl JobHost {
         Ok((jobs, next))
     }
 
+    fn input_binding(
+        &self,
+        actor: &PrincipalId,
+        id: &str,
+        coordinate: usize,
+    ) -> Result<ToolBindingSnapshot> {
+        self.manager
+            .plans(id)
+            .ok()
+            .and_then(|plans| plans.get(coordinate.saturating_sub(1)).cloned())
+            .and_then(|plan| self.current_binding(actor, id, &plan))
+            .ok_or(Error::Denied(
+                "Process input authority is not live for this shell node",
+            ))
+    }
+
+    pub(crate) async fn prepare_send_control(
+        &self,
+        actor: &PrincipalId,
+        id: &str,
+        coordinate: usize,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<PreparedSendControl<'_>> {
+        let binding = self.input_binding(actor, id, coordinate)?;
+        let input = self
+            .process_inputs
+            .lock()
+            .map_err(|_| Error::Protocol("Process input registry poisoned"))?
+            .get(&(id.to_owned(), coordinate))
+            .cloned()
+            .ok_or(Error::Denied("Process stdin is not open"))?;
+        let control = self.control_gate.lock().await;
+        let prepared = input.prepare(bytes).await?;
+        Ok(PreparedSendControl {
+            host: self,
+            id: id.to_owned(),
+            coordinate,
+            input,
+            binding,
+            prepared,
+            control,
+        })
+    }
+
     pub async fn send_process_input(
         &self,
         actor: &PrincipalId,
@@ -1167,48 +1303,27 @@ impl JobHost {
                 "process input requires exactly one of bytes or close",
             ));
         }
-        let _control = self.control_gate.lock().await;
-        let snapshot = self
-            .manager
-            .get(id)
-            .map_err(|_| Error::Denied("Process Job is not exposed or missing"))?;
-        if snapshot.lifecycle != aw_tools::filesystem::job::Lifecycle::Running {
-            return Err(Error::Denied("Process Job is not running"));
-        }
-        // jobs_send's own Control grant is checked by Agent dispatch. Process
-        // input is a separate non-model host capability and remains revocable
-        // independently from the original shell launch binding.
-        self.authority
-            .permits_capability(
+        let capability = self
+            .authority
+            .permitted_capability_binding(
                 actor,
                 "process.input",
                 &aw_agent_core::ToolSource::trusted_host(),
                 &aw_agent_core::ToolEffect::Control,
             )
             .map_err(|_| Error::Denied("process.input authority is not live"))?;
-        if !self.node_live(actor, id, coordinate) {
-            return Err(Error::Denied(
-                "Process input authority is not live for this shell node",
-            ));
-        }
-        let input = self
-            .process_inputs
-            .lock()
-            .map_err(|_| Error::Protocol("Process input registry poisoned"))?
-            .get(&(id.to_owned(), coordinate))
-            .cloned()
-            .ok_or(Error::Denied("Process stdin is not open"))?;
-        // Authorization/target existence failures above are no-effect and do
-        // not advance public state. Compare-and-act linearizes immediately
-        // before bytes/EOF are handed to the sole Process owner.
-        self.manager
-            .compare_and_bump_revision(id, expected_revision)
-            .map_err(|_| Error::Conflict("stale Job revision"))?;
-        if let Some(bytes) = bytes {
-            input.write(bytes).await
-        } else {
-            input.close().await
-        }
+        let prepared = self
+            .prepare_send_control(actor, id, coordinate, bytes)
+            .await?;
+        prepared.check(actor)?;
+        let binding = prepared.binding.clone();
+        let committed = self.authority.with_revalidated_authority(
+            actor,
+            &[&binding],
+            &[&capability],
+            || prepared.commit(expected_revision),
+        )?;
+        committed.wait().await
     }
 
     fn task_identity(&self, ctx: &ToolContext) -> Result<TaskIdentity> {

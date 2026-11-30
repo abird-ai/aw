@@ -5,17 +5,17 @@
 - Co-author: ChatGPT GPT-6 Astra Pro
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
-- Verified signed HEAD: **`60a28403b798a2e40e42decefbbf1098bb649b8a`**
-- Subject: `feat(jobs): expose typed finite status through the original owner`
-- Immediate preserved work: **qualified, uncommitted typed finite Cancel**
-- Next boundary: **revalidate Cancel, then qualify the next concrete original-owner operation**
-- Latest turn: **user-authorized Get commit and typed Cancel implementation; no fetch or push**
+- Verified signed HEAD: **`5abaf42f23ee8ff9c350fef80c6bfd7555e3e94f`**
+- Subject: `feat(jobs): expose typed finite cancellation through the original owner`
+- Immediate preserved work: **qualified, uncommitted typed finite Send**
+- Next boundary: **revalidate Send, then select the next concrete original-owner operation**
+- Latest turn: **user-authorized Cancel commit and typed Send implementation; no fetch or push**
 
-**Latest executable checkpoint: [§17](#17-signed-get-and-typed-cancel-continuation).**
-It records the signed Get checkpoint, twenty-six passing focused tests and the new
-Cancel boundary. Sections 0–16 and Appendices A–D retain their dated entry snapshots
-and historical evidence. Use §17 and the latest live-plan TODO for current source
-hashes, exact scope and continuation.
+**Latest executable checkpoint: [§18](#18-signed-cancel-and-typed-send-continuation).**
+It records the signed Cancel checkpoint, twenty-five passing focused tests and
+typed Send through original stdin/replay owners. Sections 0–17 and Appendices A–D
+retain dated snapshots and history. Use §18 and the latest live-plan TODO for
+current source identities, exact scope and continuation.
 
 This is the current comprehensive orientation, design synthesis and continuation
 record. It carries the initial AW architecture, retained numbered-phase and
@@ -48,6 +48,7 @@ subpath or passing focused test does not close its broader foundation gate.
 - [15. Typed Finish continuation](#15-typed-finish-continuation)
 - [16. Signed ACK/Finish and typed Get continuation](#16-signed-ackfinish-and-typed-get-continuation)
 - [17. Signed Get and typed Cancel continuation](#17-signed-get-and-typed-cancel-continuation)
+- [18. Signed Cancel and typed Send continuation](#18-signed-cancel-and-typed-send-continuation)
 - [Appendix A. Historical reading map](#appendix-a-historical-reading-map)
 - [Appendix B. All 143 retained original-plan records](#appendix-b-all-143-retained-original-plan-records)
 - [Appendix C. Exact 50-commit ledger](#appendix-c-exact-50-commit-ledger)
@@ -1511,6 +1512,114 @@ old/new overlap, continuation/State retirement and full HP-1–3/V1–V7 remain 
 Fixed Hooks first, exact unchanged dependencies, original CAS/replay/current
 authority and self-MCP busy refusal remain. A new commit still needs a current
 user request; this record supplies no push/deploy authorization.
+
+
+## 18. Signed Cancel and typed Send continuation
+
+This is the current executable checkpoint. Sections 0–17 and Appendices A–D
+retain their dated history; §18 and the latest live-plan TODO govern current work.
+
+### 18.1 User-authorized commit
+
+The prior fifteen-path Cancel checkpoint and all eight source hashes matched.
+The user-authorized commit is `5abaf42f23ee8ff9c350fef80c6bfd7555e3e94f`,
+`feat(jobs): expose typed finite cancellation through the original owner`,
+at **2026-11-30 12:20:37 +08:00**.
+
+Exact parent: `60a28403b798a2e40e42decefbbf1098bb649b8a`.
+Exact tree: `2db2ce222aa5b5c460c56a4a344927e32a85c900`.
+Configured SSH signing was preserved. Signature verification used the existing
+configured public key/principal in a temporary allowed-signers file; Git config
+was unchanged. Exact tree/parent/path and source checks preceded atomic main
+publication. Only the fifteen owned real-index entries advanced. Unrelated
+staging remained opaque. No fetch or push occurred.
+
+### 18.2 Implemented boundary
+
+- Public borrowed FiniteJobSend/FiniteJobInput and JobRuntime::send_finite share
+  finite Text/EOF with JobsKind::Send. Process roots map to node 1; explicit
+  interactive nodes retain their owner. Graph roots refuse before mode validation.
+  Text is bounded to 64 KiB; empty text is distinct from EOF. Native mode is Auto.
+- Original control replay retains Pending/Ready/Unknown, literal request identity
+  and canonical target. Lookup precedes resolution/admission. Native input/ref/rev
+  serialization matches the existing wire hash; raw null/omitted/mode distinctions
+  remain at the wire edge. Agent routing remains at its original owner.
+- Exact jobs_send Control, independent process.input capability and original
+  namespace/generation/host/owner/cancellation are captured before router callbacks
+  and async waits. One original authority publication guard checks both grants
+  plus the original node Tool; original Actor and nonblocking state/transition/
+  input-registry guards fence revision reservation and same-endpoint handoff.
+- Original Process queue reservation is inert and cancellable before commit.
+  Its synchronous permit sends the original command/reply; the original Process
+  alone writes stdin or closes it. No authority/runtime guard crosses an await.
+  The original async control queue remains held during the response wait.
+- Handoff is fenced; OS writes can partially complete. Producer runtime proof
+  remains preflight, and no broader atomic shell-runtime fence is claimed.
+  Post-handoff errors/interruption, including InputClosed, remain Transport/Unknown.
+  An available factual Process reply wins over subsequent queue-owner closure;
+  an Actor gate error after handoff cannot discard that reply.
+- Successful input plus later status/provenance/budget failure stores factual
+  committed Ready output. Static completion survives row expiry under current
+  original scope/authority. Interrupted Control still needs original journaled
+  host reconciliation. No input ledger, output read grant, delivery credit, ACK
+  or output release is introduced.
+
+### 18.3 Executed qualification and corrections
+
+**25 distinct focused tests passed (12 new):** four original-queue preparation/
+owner-loss tests; two mixed Tool/capability authority tests; four grouped Send
+tests; one adapter error-boundary test; eight preserved Cancel tests; the original
+stdin-boundary test; and five admitted native consumers across finite_job_ack and
+finite_job_read. The latter includes the new admitted native Text/replay/EOF
+consumer with jobs_read/jobs_ack absent. Grouped Send cases cover exact regrant,
+queued invocation/causal cancellation, Pending replay, revision and UTF-8 bounds,
+native/wire identity, Process node/Graph root behavior, factual projection and
+Actor-gate failures, and post-handoff cancellation/Unknown with exactly one write.
+
+Strict Clippy passed for aw-agent-core, aw-process and aw-tools-adapter libraries
+with no default features and -D warnings. Default and minimal CLI checks passed;
+minimal retains only configured_agent_options/local_provider_account warnings.
+Rust/Cargo 1.95.0 were re-read. Pinned 1.98.1 remains unqualified.
+
+The initial Process test exposed a real receiver-loss hang: an owned permit could
+outlive the receiver, while another sender retained an undeliverable reply. The
+receipt now observes the original sender's closed signal and prioritizes an
+already available owner response. The cancelled initial job was consumed/ACKed;
+all four Process tests then passed. An unused extraction import was removed.
+Review also corrected discarded factual replies after Actor gate return failure
+and restored Graph/kind validation before finite mode refusal. Final focused and
+strict checks passed after those corrections; no authority or output limit relaxed.
+
+Prior strict aw-tools/minimal aw-tools/kernel alloc and dependency cuts 94/249/1
+remain retained evidence, not reruns. Manifests, lock/toolchain, original manager
+and signed finite Read/Through-ACK/Finish/Get/Cancel modules remain unchanged.
+Broader workspace/platform/performance and pinned-toolchain qualification stay open.
+
+### 18.4 Exact Git state, scope and continuation
+
+HEAD is `5abaf42f23ee8ff9c350fef80c6bfd7555e3e94f` on main, **27 ahead / 0 behind**
+recorded origin/main `f33c8c29219836ad76092e8ccc7b71d10bfed8f7`.
+Typed Send is qualified and uncommitted: **17 paths, ten Rust + seven docs;
+sixteen tracked modifications, one new Rust module, empty owned index**.
+All six owned durable jobs are terminal, fully consumed and ACKed. No owned job
+remains live. Exact source identities and job IDs are in the latest plan TODO.
+No fetch/push, second commit, tag/release/deployment, new branch/worktree or history
+rewrite. Unrelated work/staging stays opaque; reserved UX and physical Sandbox
+remain untouched. Historical Appendices A–D and November 29 handoffs are preserved.
+
+Revalidate this exact Send slice before the next commit or continuation. Preserve
+its queue handoff/response distinction, exact captured grants/namespace, original
+replay and factual versus uncertain outcomes. Preserve all signed finite operations
+and original reconciliation. Select the next concrete original-owner operation or
+actual native consumer from the foundation queue; Send is not a generic execution port.
+
+Generic invocation, Hook/Context execution ports, callback expiry, root causal
+limits, broader Route/Strategy/State, independent auxiliary selection, admitted
+old/new overlap, continuation/State retirement and full HP-1–3/V1–V7 remain open.
+Fixed host Hooks first, exact unchanged dependencies, original CAS/replay/current
+authority and active-Turn self-MCP busy refusal remain. Commit only on a current
+user request with configured signing, expected parent and exact owned paths.
+
 
 ## Appendix A. Historical reading map
 

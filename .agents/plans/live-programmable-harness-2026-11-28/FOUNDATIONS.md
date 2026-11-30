@@ -1734,7 +1734,7 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
 - Through-ACK and Finish are signed in e434b0f. Generic invocation, callback
   expiry, root causal limits and full HP-1–3/V1–V7 remain open.
 
-### Implemented typed finite Job cancellation (uncommitted)
+### Implemented typed finite Job cancellation (`5abaf42`)
 
 - FiniteJobCancel/JobRuntime::cancel_finite expose original revision-checked finite
   cancellation under borrowed Control context and independent jobs_cancel.
@@ -1756,6 +1756,30 @@ cuts and dependency checks. Exact current validation is recorded in [TODO](TODO.
   so the original short-output buffer flushes at EOF; production buffering is unchanged.
 - Get is signed in 60a2840; ACK/Finish remain signed in e434b0f. Broader native ports,
   callback expiry, causal limits, selection/State/retirement and HP-1–3 remain open.
+
+### Implemented typed finite Process input (uncommitted)
+
+- FiniteJobSend/FiniteJobInput/JobRuntime::send_finite share the original finite
+  Text/EOF owner with jobs_send. Process root/node targeting, bounded bytes,
+  optional revision and original request/canonical replay identity remain.
+- Exact jobs_send and independent process.input snapshots retain original scope,
+  host, generation, owner and cancellation before routing and queue waits.
+  One original authority guard fences those grants plus the selected node Tool;
+  nonblocking original state/transition/registry locks retain the same endpoint.
+- The existing Process queue now separates inert capacity reservation from
+  synchronous command submission and async original-owner completion. No second
+  queue or ledger is added; no synchronous authority/runtime guard crosses await.
+- Handoff is fenced; OS writes may partially complete. Post-handoff failures and
+  interruption remain uncertain, never a known no-effect InputClosed denial.
+  Factual replies win over later owner closure or post-commit Actor-gate errors.
+- Successful input plus later receipt/status failure retains committed Ready replay.
+  Send grants no output read, delivery credit, ACK or release. The admitted native
+  consumer proves text/replay/EOF without jobs_read/jobs_ack authority.
+- Original producer runtime proof remains preflight. The latest TODO records
+  executed qualification and corrected queue-owner-loss behavior. Signed Cancel
+  is 5abaf42; signed Read/Get/Through-ACK/Finish remain unchanged. Generic ports,
+  callback expiry, causal limits, broader selection/State/retirement and HP-1–3
+  remain open.
 
 ### Implemented original Hook reservation custody (`dfa016a`)
 

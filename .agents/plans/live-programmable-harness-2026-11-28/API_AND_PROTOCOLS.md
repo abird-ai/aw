@@ -3048,7 +3048,7 @@ settlement with zero delivery credit, then uses the original explicit Finish.
 Independent jobs_get revocation and original journaled reconciliation are tested.
 No owner, replay ledger, wire method, dependency or generic invocation port is added.
 
-### Implemented typed finite Job cancellation (uncommitted)
+### Implemented typed finite Job cancellation (`5abaf42`)
 
 Public `finite_job_cancel::FiniteJobCancel<'a>` contains a borrowed explicit Job
 reference and optional nonzero revision. The async
@@ -3109,6 +3109,67 @@ denial replay, fresh revision-checked intent, terminal observation through typed
 Get, accepted replay despite later revision changes, and unchanged output ownership.
 Exact source identities, commands and twenty-six focused tests are in TODO.
 Generic invocation, callback lifetime and broader foundation gates remain open.
+
+### Implemented typed finite Process input (uncommitted)
+
+`finite_job_send::{FiniteJobSend<'a>, FiniteJobInput<'a>}` exposes one borrowed
+Text or EOF request through `JobRuntime::send_finite(&ToolContext, request)`.
+Text is bounded to 64 KiB of UTF-8 bytes, including empty text; EOF is explicit.
+The optional nonzero revision remains the original compare-and-act precondition.
+Process roots select node 1; explicit interactive finite nodes retain their original
+stdin endpoint; Graph roots refuse. Native Send represents mode=auto. Existing
+Agent scheduling modes remain at the wire edge with their existing owner.
+
+```rust
+use aw_tools_adapter::finite_job_send::{FiniteJobInput, FiniteJobSend};
+
+let receipt = runtime.send_finite(
+    &tool_context,
+    FiniteJobSend::new(reference, FiniteJobInput::Text("hello\n")),
+).await?;
+// Inspect receipt.is_error. EOF is a separate admitted invocation.
+```
+
+The original Control replay ledger retains Pending/Ready/Unknown and canonical
+targets. Lookup precedes contextual resolution and effect admission. Native
+fingerprints match the existing input/ref/rev field order; native None omits rev.
+Wire omitted/null/explicit-auto mode and omitted/null revision identities remain
+separate. Pending or Unknown never cause another write. No new input ledger,
+scheduler, registry or outcome owner is introduced.
+
+Exact independent jobs_send Control and non-model process.input capability snapshots,
+original generation/host/namespace/execution owner and cancellation are captured
+before router callbacks and async queue waits. Producer node runtime proof remains
+preflight. Final handoff checks the exact original shell Tool publication alongside
+jobs_send and process.input under one existing Tool authority read guard, then the
+original Actor gate and nonblocking runtime/transition/input-registry locks. The
+registry must still hold the captured Process endpoint. Both cancellation sources
+are checked before revision reservation and input submission.
+
+`aw-process::ProcessInput::prepare` reserves capacity in the existing bounded queue;
+it submits no input. Dropping preparation releases capacity. Synchronous commit
+uses that permit to send the original Write/Close command and response channel.
+No authority/runtime guard crosses an await. The original async control queue
+orders Send versus Cancel through the response wait. This fences handoff to the
+original Process owner; it does not make asynchronous OS writes atomic or establish
+a broader atomic shell-runtime proof.
+
+The Process response remains authoritative. Receipt waiting prioritizes a completed
+response, then observes original queue-owner loss. Interruption, timeout, closure or
+I/O failure after handoff may follow partial writes and therefore remain uncertain
+Transport/Unknown, including the original InputClosed error. A gate error after
+handoff cannot discard an available factual Process response. Successful write/EOF
+followed by missing status, provenance or budget failure stores a static committed
+Ready result before returning Transport. These facts can replay after row expiry
+under current original scope and authority; ordinary receipts resolve their target.
+Interrupted Control still requires original journaled host reconciliation.
+
+Input never grants output access, delivery credit, ACK or output release. The admitted
+native consumer sends text once, replays it, closes stdin through a new invocation,
+and observes exact retained byte count with jobs_read/jobs_ack absent. The latest
+TODO records focused queue/regrant/replay/failure tests and strict feature checks.
+Generic invocation, Hook/Context execution ports, callback expiry, causal limits,
+selection/State/retirement and full HP-1–3/V1–V7 remain open.
 
 ### Implemented original Hook continuation consumption (`dfa016a`)
 

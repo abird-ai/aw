@@ -36,12 +36,36 @@ use aw_tools::{execution_stop::ExecutionLifecycleEvent, filesystem::runner::Occu
 pub(crate) struct ProcessInput(aw_process::ProcessInput);
 
 impl ProcessInput {
-    pub async fn write(&self, bytes: Vec<u8>) -> crate::Result<()> {
-        self.0.write(bytes).await.map_err(map_process_error)
+    pub fn same_channel(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
     }
 
-    pub async fn close(&self) -> crate::Result<()> {
-        self.0.close().await.map_err(map_process_error)
+    pub async fn prepare(&self, bytes: Option<Vec<u8>>) -> crate::Result<PreparedProcessInput> {
+        self.0
+            .prepare(bytes)
+            .await
+            .map(PreparedProcessInput)
+            .map_err(map_process_error)
+    }
+}
+
+pub(crate) struct PreparedProcessInput(aw_process::PreparedProcessInput);
+
+impl PreparedProcessInput {
+    pub fn commit(self) -> ProcessInputReceipt {
+        ProcessInputReceipt(self.0.commit())
+    }
+}
+
+pub(crate) struct ProcessInputReceipt(aw_process::ProcessInputReceipt);
+
+impl ProcessInputReceipt {
+    pub async fn wait(self) -> crate::Result<()> {
+        // Even InputClosed can follow an interrupted partial write. Once the
+        // command is handed off, no owner failure proves a no-effect denial.
+        self.0.wait().await.map_err(|_| {
+            crate::Error::Transport("Process input outcome uncertain; inspect before retry")
+        })
     }
 }
 
@@ -1344,6 +1368,26 @@ impl PtyProcess {
 mod tests {
     use super::*;
     use std::future::pending;
+
+    #[tokio::test]
+    async fn process_input_distinguishes_prepare_refusal_from_committed_owner_loss() {
+        for bytes in [Some(b"input".to_vec()), None] {
+            let (input, receiver) = process_input_channel();
+            drop(receiver);
+            assert!(matches!(
+                input.prepare(bytes.clone()).await,
+                Err(crate::Error::Denied(_))
+            ));
+
+            let (input, receiver) = process_input_channel();
+            let prepared = input.prepare(bytes).await.unwrap();
+            drop(receiver);
+            let result = tokio::time::timeout(Duration::from_secs(1), prepared.commit().wait())
+                .await
+                .expect("original Process owner loss must wake the committed reply");
+            assert!(matches!(result, Err(crate::Error::Transport(_))));
+        }
+    }
 
     #[derive(Default)]
     struct RecordingEventSink(Mutex<Vec<ExecutionLifecycleEvent>>);
