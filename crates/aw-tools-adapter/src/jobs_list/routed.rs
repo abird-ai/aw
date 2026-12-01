@@ -1,9 +1,10 @@
 //! Original-host metadata reads for foreign Turn and finite Job anchors.
 use super::{check_scan, AgentJobRouter, AgentListHost, JobHost, JobRuntime, JobsList, ListAnchor};
-use crate::{Error, Result};
+use crate::{job_host::FiniteJobProvenance, Error, Result};
 use aw_agent_core::{
     control::PeerToolObservation, tool::ToolBindingSnapshot, ToolContext, ToolOutput,
 };
+use aw_tools::filesystem::job_manager::Snapshot;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -60,6 +61,43 @@ impl ListObserver {
         self.actor
             .as_ref()
             .map_or(Ok(()), PeerToolObservation::check_current)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct FiniteListHost {
+    pub(super) host: Arc<JobHost>,
+    pub(super) route: Option<AgentListHost>,
+}
+
+impl FiniteListHost {
+    pub(super) fn foreign(
+        router: &dyn AgentJobRouter,
+        ctx: &ToolContext,
+        owner: &str,
+    ) -> Result<Self> {
+        let route = router.foreign_list_host(ctx, owner)?;
+        if route.binding().canonical_ref() != owner {
+            return Err(Error::Denied("foreign finite owner changed"));
+        }
+        let host = route.host()?;
+        Ok(Self {
+            host,
+            route: Some(route),
+        })
+    }
+
+    pub(super) fn retained(
+        &self,
+        reference: &str,
+    ) -> Result<Option<(Snapshot, FiniteJobProvenance)>> {
+        let Some(snapshot) = self.host.list_published_job_snapshot(reference)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .host
+            .list_job_provenance(&snapshot.id)?
+            .map(|p| (snapshot, p)))
     }
 }
 

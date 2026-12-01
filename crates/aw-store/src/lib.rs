@@ -191,8 +191,8 @@ pub use host_operation::{
 };
 pub use identity_continuity::*;
 pub use job_exposure::{
-    FiniteExposure, FiniteExposureState, JobRootPager, PreparedTurnTimeline, TurnPageDecision,
-    TurnTimelineItem, TurnTimelinePage,
+    FiniteExposure, FiniteExposureState, JobRootPager, PreparedRootPage, PreparedTurnTimeline,
+    TurnPageDecision, TurnTimelineItem, TurnTimelinePage,
 };
 pub use journal::{SessionHandle, SessionOperationGuard};
 pub use model_agent_pause::{

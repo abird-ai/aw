@@ -4,6 +4,7 @@
 //! remains the only live queue/control owner. This router is a thin resolver and
 //! sanitizer; it stores no duplicate Agent lifecycle or transcript state.
 
+mod mixed_roots;
 mod turn_timeline;
 
 use crate::{actor_owner, Error, Result};
@@ -2058,6 +2059,10 @@ impl AgentJobRouter for Router {
             canonical_ref,
         )?;
         Ok(())
+    }
+
+    fn mixed_root_reader(&self) -> Option<&dyn aw_tools_adapter::agent_jobs::MixedRootReader> {
+        Some(self)
     }
 
     fn list_namespace(&self) -> Option<&str> {

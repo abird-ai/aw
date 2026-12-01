@@ -1,7 +1,10 @@
 //! Agent work trees. The Store proves every path at one cut; only a finite
 //! publication's original host can supply its status and immutable Graph width.
 use super::{
-    canonical_agent, check_scan, finite_children::TreeJob, on_store_worker, routed::ListObserver,
+    canonical_agent, check_scan,
+    finite_children::TreeJob,
+    on_store_worker,
+    routed::{FiniteListHost, ListObserver},
     turn_number, AgentJobRouter, AgentListHost, ChildPagePlan, FiniteJobProvenance, JobHost,
     JobRuntime, JobsList, ListAnchor, ListOutput, ListRow, OwnerAnchor,
 };
@@ -12,7 +15,6 @@ use crate::{
 use aw_agent_core::{ToolContext, ToolOutput};
 use aw_tools::{
     execution_ref::JobRef,
-    filesystem::job_manager::Snapshot,
     jobs_list::{AgentTreePage, MAX_AGENT_TREE_DEPTH},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -94,35 +96,7 @@ fn paths(
     Ok(paths)
 }
 
-#[derive(Clone)]
-struct TreeHost {
-    host: Arc<JobHost>,
-    route: Option<AgentListHost>,
-}
-
-impl TreeHost {
-    fn foreign(router: &dyn AgentJobRouter, ctx: &ToolContext, owner: &str) -> Result<Self> {
-        let route = router.foreign_list_host(ctx, owner).map_err(unproven)?;
-        if route.binding().canonical_ref() != owner {
-            return Err(UNAVAILABLE);
-        }
-        let host = route.host().map_err(unproven)?;
-        Ok(Self {
-            host,
-            route: Some(route),
-        })
-    }
-
-    fn retained(&self, reference: &str) -> Result<Option<(Snapshot, FiniteJobProvenance)>> {
-        let Some(snapshot) = self.host.list_published_job_snapshot(reference)? else {
-            return Ok(None);
-        };
-        Ok(self
-            .host
-            .list_job_provenance(&snapshot.id)?
-            .map(|p| (snapshot, p)))
-    }
-
+impl FiniteListHost {
     fn proof(
         &self,
         router: &dyn AgentJobRouter,
@@ -149,7 +123,7 @@ impl TreeHost {
 }
 
 struct Publication {
-    owner: TreeHost,
+    owner: FiniteListHost,
     provenance: FiniteJobProvenance,
     proof: [u8; 32],
 }
@@ -157,8 +131,8 @@ struct Publication {
 struct Window {
     observer: ListObserver,
     epoch: u64,
-    root: TreeHost,
-    hosts: BTreeMap<String, TreeHost>,
+    root: FiniteListHost,
+    hosts: BTreeMap<String, FiniteListHost>,
     facts: Vec<Publication>,
 }
 
@@ -192,7 +166,7 @@ impl Window {
             let owner = match self.hosts.get(name) {
                 Some(h) => h.clone(),
                 None => {
-                    let h = TreeHost::foreign(router, ctx, name)?;
+                    let h = FiniteListHost::foreign(router, ctx, name).map_err(unproven)?;
                     self.hosts.insert(name.clone(), h.clone());
                     h
                 }
@@ -337,7 +311,7 @@ impl JobRuntime {
         let epoch = listing.router_epoch;
         let caller_grant = caller
             .routed_list_fingerprint(crate::job_host::binding_hash(&ctx.actor, &binding), epoch);
-        let caller = TreeHost {
+        let caller = FiniteListHost {
             host: caller.clone(),
             route: None,
         };
@@ -358,7 +332,9 @@ impl JobRuntime {
                     .ok_or(UNAVAILABLE)?
                     .canonical_ref();
                 let root = match foreign {
-                    Some(target) => TreeHost::foreign(router, ctx, &target)?,
+                    Some(target) => {
+                        FiniteListHost::foreign(router, ctx, &target).map_err(unproven)?
+                    }
                     None => caller.clone(),
                 };
                 let cursors = root.host.agent_tree_cursors(&plan.target, &observer.grant);

@@ -112,6 +112,29 @@ pub trait TurnListDraft: Send {
     ) -> Result<()>;
 }
 
+/// Optional owner of durable project-wide listings. Old ref-only routers need
+/// not implement this port; their pages cannot route foreign finite Jobs.
+pub trait MixedRootReader {
+    fn prepare(
+        &self,
+        ctx: &ToolContext,
+        request: AgentJobListRequest,
+        writer: Option<u64>,
+    ) -> Result<Box<dyn MixedRootDraft>>;
+}
+
+/// Private bounded preview, consumed by the final Store check.
+pub trait MixedRootDraft: Send {
+    fn row(&self, index: usize) -> Option<aw_tools::jobs_list::MixedRoot<'_>>;
+    fn agent_status(&self, ctx: &ToolContext, index: usize) -> Result<String>;
+    fn finish(
+        self: Box<Self>,
+        ctx: &ToolContext,
+        examined: usize,
+        hosts: &[AgentListHost],
+    ) -> Result<()>;
+}
+
 /// AW-hosted authoritative Agent/Turn router. Returning Ok(None) means the
 /// reference is not an Agent/Turn resource owned by this router and the adapter
 /// may continue with finite-Job resolution.
@@ -140,6 +163,10 @@ pub trait AgentJobRouter: Send + Sync {
         _request: AgentJobListRequest,
     ) -> AgentJobListFuture<'a> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn mixed_root_reader(&self) -> Option<&dyn MixedRootReader> {
+        None
     }
 
     /// Original exposure generation shared by authenticated facades of this Store pager.

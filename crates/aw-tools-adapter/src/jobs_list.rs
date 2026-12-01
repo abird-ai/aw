@@ -2,6 +2,7 @@
 
 mod agent_tree;
 mod finite_children;
+mod mixed_roots;
 mod routed;
 mod turn_timeline;
 mod turn_tree;
@@ -288,7 +289,7 @@ fn finite_row(
     let Some(provenance) = host.list_job_provenance(&snapshot.id)? else {
         return Ok(ListRow::Retired);
     };
-    let row = render_finite_row(host, snapshot, &provenance, budget);
+    let row = render_finite_row(host, snapshot, &provenance, budget, false);
     record(provenance)?;
     row
 }
@@ -298,9 +299,18 @@ fn render_finite_row(
     snapshot: &Snapshot,
     provenance: &FiniteJobProvenance,
     budget: usize,
+    qualified: bool,
 ) -> Result<ListRow> {
     let reference = host.job_ref(&snapshot.id, None)?;
     let mut row = render_snapshot(&reference, snapshot)?;
+    if qualified {
+        // A flat ref would select the caller's manager, not this one.
+        let (turn, _) = provenance
+            .canonical_job_ref
+            .rsplit_once('/')
+            .ok_or(Error::Protocol("invalid finite provenance"))?;
+        row = format!("{turn}/{row}");
+    }
     match append_provenance_value(provenance, budget, &mut row) {
         Ok(()) => Ok(ListRow::Status(row)),
         Err(Error::Limit(_)) => Ok(ListRow::TooLarge),
@@ -821,47 +831,78 @@ impl JobRuntime {
         let read = self.list_read(ctx, host)?;
         // Retain this original router for the whole observation. Its Store/ACL
         // checks remain authoritative; listing is not an atomic all-owner snapshot.
-        if let Some(router) = self.agent_jobs_router()? {
-            let authority_fingerprint = host.jobs_list_authority_fingerprint(&ctx.actor)?;
-            if let Some(page) = read
-                .observe(router.list(
-                    ctx,
-                    AgentJobListRequest {
-                        cursor: request.cursor.map(str::to_owned),
-                        limit,
-                        authority_fingerprint,
-                    },
-                ))
-                .await?
-            {
+        let (epoch, router) = self.list_router_slot().capture()?;
+        if let Some(router) = router {
+            let authority_fingerprint = crate::job_host::binding_hash(&ctx.actor, read.binding());
+            let query = AgentJobListRequest {
+                cursor: request.cursor.map(str::to_owned),
+                limit,
+                authority_fingerprint,
+            };
+            if router.mixed_root_reader().is_some() {
+                return self
+                    .list_observed_roots(ctx, host, &read, router, epoch, query, budget)
+                    .await;
+            }
+            if let Some(page) = read.observe(router.list(ctx, query.clone())).await? {
                 let mut projection = ListOutput::new(budget);
                 for item in &page.items {
-                    let row = if let Some(output) = read
-                        .observe(router.get(
-                            ctx,
-                            AgentJobGet {
-                                reference: item.reference.clone(),
-                                revision: None,
-                                wait_ms: 0,
-                            },
-                        ))
-                        .await?
-                    {
-                        ListRow::Status(output.content)
+                    let row = if canonical_agent(&item.reference) {
+                        let status = read
+                            .observe(router.get(
+                                ctx,
+                                AgentJobGet {
+                                    reference: item.reference.clone(),
+                                    revision: None,
+                                    wait_ms: 0,
+                                },
+                            ))
+                            .await?
+                            .ok_or(Error::Denied("mixed Agent status unavailable"))?;
+                        ListRow::Status(status.content)
                     } else {
-                        match host.list_published_job_snapshot(&item.reference) {
-                            Ok(Some(snapshot)) => finite_row(host, &snapshot, budget, |_| Ok(()))?,
-                            Ok(None) | Err(Error::Denied(_)) => ListRow::Retired,
-                            Err(error) => return Err(error),
+                        if item.reference.contains("/j:") {
+                            host.check_list_lookahead(&item.reference, None)?;
+                        }
+                        match host.list_published_job_snapshot(&item.reference)? {
+                            Some(snapshot) => finite_row(host, &snapshot, budget, |_| Ok(()))?,
+                            None => ListRow::Retired,
                         }
                     };
                     if !projection.consume(row, &item.after_cursor) {
                         break;
                     }
                 }
-                let output = projection.finish(page.next_cursor.is_some())?;
+                // A ref-only backend owns its Agent statuses, not a foreign finite
+                // manager. Inspect the omitted ref before exposing its continuation.
+                let more = page.next_cursor.is_some();
+                if let Some(cursor) = page.next_cursor.filter(|_| !projection.stopped) {
+                    let next = read
+                        .observe(router.list(
+                            ctx,
+                            AgentJobListRequest {
+                                cursor: Some(cursor),
+                                limit: 1,
+                                ..query
+                            },
+                        ))
+                        .await?
+                        .ok_or(Error::Denied("mixed Job page unavailable"))?;
+                    let extra = next
+                        .items
+                        .first()
+                        .ok_or(Error::Denied("mixed Job page unavailable"))?;
+                    if extra.reference.contains("/j:") {
+                        host.check_list_lookahead(&extra.reference, None)?;
+                    } else if !canonical_agent(&extra.reference) {
+                        host.list_published_job_snapshot(&extra.reference)?;
+                    }
+                }
                 read.check()?;
-                return Ok(output);
+                if !self.list_router_slot().matches(epoch, &router)? {
+                    return Err(Error::Denied("mixed Job page unavailable"));
+                }
+                return projection.finish(more);
             }
         }
 

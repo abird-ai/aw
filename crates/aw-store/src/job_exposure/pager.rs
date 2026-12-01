@@ -1,6 +1,9 @@
 //! Stateless continuations for work listings and Store timeline references.
 //! The snapshot cutoff controls membership, not current authority.
 
+#[path = "mixed_roots.rs"]
+mod mixed_roots;
+pub use mixed_roots::PreparedRootPage;
 #[path = "agent_edges.rs"]
 mod agent_edges;
 #[path = "agent_page.rs"]
@@ -271,59 +274,18 @@ impl JobRootPager {
         binding: &AgentBindingInfo,
         request: JobListRequest,
     ) -> Result<JobListPage> {
-        if !(1..=aw_tools::filesystem::job_manager::MAX_JOB_LIST_PAGE).contains(&request.limit)
-            || request.authority_fingerprint == [0; 32]
-        {
-            return Err(Error::Denied("invalid mixed Job-list request"));
-        }
-        let (scope, through, rows) = {
-            let mut connection = store.connection()?;
-            let tx = db(connection.transaction())?;
-            let actual = authoritative_binding(&tx, actor, binding)?;
-            let store_scope = StoreScope::load(&tx)?;
-            let scope: [u8; 32] = self
-                .caller_scope(
-                    b"aw-mixed-root-page-v2\0",
-                    &store_scope,
-                    actor,
-                    &actual,
-                    request.authority_fingerprint,
-                )
-                .finalize()
-                .into();
-            let (through, range) = match request.cursor.as_deref() {
-                None => (
-                    StorePos::tail(&tx)?,
-                    RootRange {
-                        before: None,
-                        published_through: None,
-                    },
-                ),
-                Some(cursor) => {
-                    let (head, before) = self.decode(cursor, &scope)?;
-                    (
-                        head,
-                        RootRange {
-                            before: Some(before),
-                            published_through: Some(head),
-                        },
-                    )
-                }
-            };
-            // First-page rows and head share one SQLite snapshot. On resume we
-            // read current ACLs and require actual publication by that same head.
-            let rows = mixed_projection_page(
-                &tx,
-                actor,
-                &actual,
-                &self.generation,
-                range,
-                request.limit + 1,
-            )?;
-            db(tx.commit())?;
-            (scope, through, rows)
-        };
-        self.seal_page(&scope, through, rows, request.limit)
+        let mut connection = store.connection()?;
+        let tx = db(connection.transaction())?;
+        let actual = authoritative_binding(&tx, actor, binding)?;
+        let window = self.root_window(&tx, actor, &actual, &request, None, None)?;
+        db(tx.commit())?;
+        drop(connection);
+        self.seal_page(
+            &window.scope,
+            window.through,
+            window.rows.into_iter().map(|r| r.item).collect(),
+            request.limit,
+        )
     }
 
     // Both direct-child slices order by unique original commit positions.

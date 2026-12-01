@@ -99,8 +99,13 @@ impl TreeJob<'_> {
             return Err(Error::Denied("invalid tree Node coordinate"));
         }
         if after.is_none() {
-            let row =
-                super::render_finite_row(self.host, self.snapshot, self.provenance, out.budget)?;
+            let row = super::render_finite_row(
+                self.host,
+                self.snapshot,
+                self.provenance,
+                out.budget,
+                false,
+            )?;
             if !out.consume(row, &token(next.map(|_| 0))?) {
                 return Ok(false);
             }

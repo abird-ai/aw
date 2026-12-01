@@ -8,7 +8,8 @@
 
 mod pager;
 pub use pager::{
-    JobRootPager, PreparedTurnTimeline, TurnPageDecision, TurnTimelineItem, TurnTimelinePage,
+    JobRootPager, PreparedRootPage, PreparedTurnTimeline, TurnPageDecision, TurnTimelineItem,
+    TurnTimelinePage,
 };
 
 use crate::store_scope::StorePos;
@@ -687,8 +688,21 @@ fn payload(
     }
 }
 
+// Private selection evidence; raw position callers receive only the public item.
+#[derive(PartialEq, Eq)]
+struct SelectedRoot {
+    item: JobExposureListItem,
+    session: String,
+    branch: String,
+    view: [u8; 32],
+    // Agent state revision, or current workspace writer epoch for a finite host.
+    owner_epoch: u64,
+    producer: Option<String>,
+}
+
 #[derive(Clone, Copy)]
-struct RootRange {
+struct RootRange<'a> {
+    cancel: Option<&'a aw_agent_core::CancellationToken>,
     before: Option<u64>,
     // A resumed traversal must also prove when a finite reservation became public.
     published_through: Option<StorePos>,
@@ -700,9 +714,9 @@ fn visible_projection_page(
     binding: &AgentBindingInfo,
     kind: &str,
     generation: &str,
-    range: RootRange,
+    range: RootRange<'_>,
     limit: usize,
-) -> Result<Vec<JobExposureListItem>> {
+) -> Result<Vec<SelectedRoot>> {
     let actor_user = crate::user_for_principal(c, actor)?;
     let mut ceiling = range
         .before
@@ -715,7 +729,11 @@ fn visible_projection_page(
     let batch = limit.clamp(32, 257);
     let mut out = Vec::with_capacity(limit);
     let mut query = db(c.prepare_cached(
-        "SELECT e.canonical_ref,e.position,e.session_id,e.branch_id
+        "SELECT e.canonical_ref,e.position,e.session_id,e.branch_id,
+                CASE WHEN e.kind='agent' THEN a.rev ELSE (
+                    SELECT w.writer_epoch FROM sessions s JOIN workspace_writer_state w ON w.workspace_id=s.workspace_id WHERE s.id=e.session_id
+                ) END,
+                CASE WHEN e.kind='finite' THEN (SELECT r.actor FROM commit_log r WHERE r.seq=e.position) END
              FROM job_exposure_current e
              JOIN agent_state_current a
                ON a.session_id=e.session_id AND a.branch_id=e.branch_id
@@ -790,13 +808,18 @@ fn visible_projection_page(
                     row.get::<_, u64>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, u64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         ))?;
         let mut fetched = 0usize;
         let mut last_position = None;
         for row in rows {
-            let (canonical_ref, position, session_id, branch_id) = db(row)?;
+            if range.cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err(Error::Cancelled);
+            }
+            let (canonical_ref, position, session_id, branch_id, owner_epoch, producer) = db(row)?;
             fetched += 1;
             last_position = Some(position);
             match crate::agent_owner::authorize_access(
@@ -805,10 +828,22 @@ fn visible_projection_page(
                 crate::agent_owner::AgentKey::new(&session_id, &branch_id),
                 crate::SessionParticipationAction::View,
             ) {
-                Ok(_) => out.push(JobExposureListItem {
-                    canonical_ref,
-                    position,
-                }),
+                Ok(access) => {
+                    if (kind == "finite") != producer.is_some() {
+                        return Err(Error::Storage("invalid mixed Job reservation actor"));
+                    }
+                    out.push(SelectedRoot {
+                        item: JobExposureListItem {
+                            canonical_ref,
+                            position,
+                        },
+                        session: session_id,
+                        branch: branch_id,
+                        view: access.access_generation,
+                        owner_epoch,
+                        producer,
+                    });
+                }
                 Err(Error::Denied(_)) => {}
                 Err(error) => return Err(error),
             }
@@ -832,18 +867,15 @@ fn mixed_projection_page(
     actor: &PrincipalId,
     actual: &AgentBindingInfo,
     generation: &str,
-    range: RootRange,
+    range: RootRange<'_>,
     limit: usize,
-) -> Result<Vec<JobExposureListItem>> {
+) -> Result<Vec<SelectedRoot>> {
     let mut rows = visible_projection_page(tx, actor, actual, "agent", "", range, limit)?;
     rows.extend(visible_projection_page(
         tx, actor, actual, "finite", generation, range, limit,
     )?);
-    rows.sort_by(|a, b| {
-        b.position
-            .cmp(&a.position)
-            .then_with(|| a.canonical_ref.cmp(&b.canonical_ref))
-    });
+    // The exposure index enforces unique Store positions.
+    rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.item.position));
     rows.truncate(limit);
     Ok(rows)
 }
@@ -915,11 +947,12 @@ impl SessionStore {
             RootRange {
                 before,
                 published_through: None,
+                cancel: None,
             },
             limit,
         )?;
         db(tx.commit())?;
-        Ok(rows)
+        Ok(rows.into_iter().map(|r| r.item).collect())
     }
 
     pub fn finite_job_exposure_reserve(

@@ -5516,6 +5516,89 @@ fn finite_children_scope_rechecks_publication_original_actor_view_and_restore() 
     assert_ne!(scope(&actor, [1; 32]).unwrap(), restored);
 }
 
+#[test]
+fn mixed_root_draft_rechecks_foreign_publication_view_and_writer_before_release() {
+    use aw_store_api::SessionBackend as _;
+    let (store, s, b, agent, _) = setup();
+    let owner = agent.actor();
+    let caller = turn_children_owner(&store.agent_binding(owner, &s.id, &b.id).unwrap());
+    let (s, b) = store.create(owner, "producer", binding()).unwrap();
+    let binding = store.agent_binding(owner, &s.id, &b.id).unwrap();
+    let target = turn_children_owner(&binding);
+    let viewer = PrincipalId::new("internal:fixture:mixed-viewer").unwrap();
+    let view = SessionParticipationPermissions::VIEW_ONLY;
+    for a in [&caller, &target] {
+        set_children_view(&store, owner, &viewer, a, view);
+    }
+    let pager = JobRootPager::new("mixed-proof".into()).unwrap();
+    let cancel = CancellationToken::new();
+    for job in ["older", "newer"] {
+        let r = format!("{}/t:1/j:{job}", target.canonical_ref());
+        store
+            .finite_job_exposure_reserve(owner, &binding, pager.generation(), &r, 8)
+            .unwrap();
+        store
+            .finite_job_exposure_publish(owner, &binding, pager.generation(), &r)
+            .unwrap();
+    }
+    let prepare = || {
+        pager
+            .prepare_root_page(
+                &store,
+                &viewer,
+                &caller,
+                turn_children_request(1, None),
+                None,
+                &cancel,
+            )
+            .unwrap()
+    };
+    let finish = |draft, w| {
+        pager.finish_root_page(&store, &viewer, &caller, draft, 2, &[(&target, w)], &cancel)
+    };
+    let writer = store
+        .workspace_writer(owner, None, &s.workspace_id)
+        .unwrap();
+    let epoch = writer.writer_epoch;
+    let draft = prepare();
+    assert!(draft.row(0).unwrap().after_cursor.is_some());
+    assert!(draft.row(1).unwrap().after_cursor.is_none());
+    assert_eq!(draft.row(1).unwrap().producer, Some(owner.as_str()));
+    finish(draft, epoch).unwrap();
+    assert!(pager
+        .finish_root_page(&store, &viewer, &caller, prepare(), 2, &[], &cancel)
+        .is_err());
+    let before = prepare();
+    set_children_view(
+        &store,
+        owner,
+        &viewer,
+        &target,
+        SessionParticipationPermissions::default(),
+    );
+    set_children_view(&store, owner, &viewer, &target, view);
+    assert!(finish(before, epoch).is_err());
+    let before = prepare();
+    let peer = routed_writer_peer(&store, owner);
+    let transfer = |expected, node: &str| {
+        store
+            .failover_workspace_writer(
+                owner,
+                None,
+                &s.workspace_id,
+                expected,
+                node,
+                "test_transfer",
+            )
+            .unwrap()
+            .writer_epoch
+    };
+    let remote = transfer(epoch, &peer);
+    let back = transfer(remote, &writer.writer_node_id);
+    assert!(finish(before, back).is_err());
+    finish(prepare(), back).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn mixed_root_cursor_rechecks_restore_generation_and_live_view_rights() {

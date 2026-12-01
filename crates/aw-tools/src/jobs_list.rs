@@ -21,6 +21,15 @@ pub struct JobListPage {
     pub next_cursor: Option<String>,
 }
 
+/// Private mixed-root preview. The first omitted root has no cursor of its own.
+#[derive(Clone, Copy)]
+pub struct MixedRoot<'a> {
+    pub reference: &'a str,
+    pub after_cursor: Option<&'a str>,
+    /// None for Agent roots; otherwise the original reservation actor.
+    pub producer: Option<&'a str>,
+}
+
 /// List exposes lifecycle only, not the child's title, queue, history or output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentChildStatus {

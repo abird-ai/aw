@@ -9723,22 +9723,26 @@ mod tests {
                 .unwrap(),
         );
         ctx.turn_id = 7;
+        ListRouterFixture::new(Vec::new(), None).install(&runtime);
         let id = settled_list_job(&runtime, &mut ctx, "turn-list-budget").await;
         let host = runtime.host_for(&ctx).unwrap();
+        ListRouterFixture::new(vec![(format!("{owner}/t:7/j:{id}"), None)], None).install(&runtime);
         let expected = runtime.list_jobs(&ctx, JobsList::default()).await.unwrap();
-        ListRouterFixture::new(Vec::new(), None).install(&runtime);
         let prepare = || {
             host.prepare(&ctx, &json!({"ops":[["read",{"path":"a.txt"}]]}))
                 .unwrap()
         };
         let pending = host.admit(prepare()).unwrap();
         let pending = host.execution_ref(&pending, None).unwrap().canonical();
-        let gone = host.admit_exposed(prepare()).unwrap();
-        host.run_graph(&ctx, &gone, CancellationToken::new())
-            .await
-            .unwrap();
-        let retired = host.execution_ref(&gone, None).unwrap().canonical();
-        host.manager().expire_terminal(&gone).unwrap();
+        let mut retired = Vec::new();
+        for _ in 0..2 {
+            let gone = host.admit_exposed(prepare()).unwrap();
+            host.run_graph(&ctx, &gone, CancellationToken::new())
+                .await
+                .unwrap();
+            retired.push(host.execution_ref(&gone, None).unwrap().canonical());
+            host.manager().expire_terminal(&gone).unwrap();
+        }
         let live = format!("{owner}/t:7/j:{id}");
         assert!(expected.content.contains(&live));
         ctx.result_budget_bytes = expected.content.len();
@@ -9752,14 +9756,15 @@ mod tests {
         for result in [
             runtime.list_agent_children(&ctx, ".", one).await,
             runtime.list_turn_children(&ctx, "t:7", one),
+            runtime.list_jobs(&ctx, one).await,
         ] {
             assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
         }
         slot.replace(Arc::new(ListRouterFixture::new(
             vec![
-                (format!("{owner}/t:7/j:retired0"), None),
+                (retired[0].clone(), None),
                 (live.clone(), None),
-                (retired, None),
+                (retired[1].clone(), None),
             ],
             None,
         )))

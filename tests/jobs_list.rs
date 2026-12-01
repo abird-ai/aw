@@ -439,6 +439,20 @@ impl Tool for NativeList {
                 .list_finite_children(&ctx, older, JobsList::default())
                 .is_err());
             self.slot.replace(self.router.clone())?;
+            // Same Store and original local manager: flat rows and old v2 cursors remain usable.
+            let mut small = ctx.clone();
+            small.result_budget_bytes = 512;
+            let limited = self.runtime.list_jobs(&small, JobsList::default()).await?;
+            let (body, after) = continued(&limited);
+            let count = body.lines().count();
+            assert!((1..rows.len()).contains(&count));
+            assert_eq!(body, rows[..count].join("\n"));
+            let next = self.runtime.list_jobs(&ctx, one(Some(after))).await?;
+            assert_eq!(next.content.lines().next(), Some(rows[count].as_str()));
+            assert_eq!(
+                self.runtime.list_jobs(&ctx, one(Some(root_cursor))).await?,
+                last
+            );
             // Reinstalling the same router cannot adopt the original tree publication.
             for cursor in [None, Some(tree_cursor)] {
                 assert!(tree(cursor).await.is_err());
@@ -1532,6 +1546,121 @@ async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {
         "{}",
         status.content
     );
+}
+
+#[tokio::test]
+async fn mixed_roots_require_the_foreign_manager_for_rows_and_continuations() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let viewer = PrincipalId::new("local").unwrap();
+    let producer =
+        aw_store::stable_user_principal(&store.current_user(&viewer).unwrap().user_id).unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), viewer.clone(), 8).unwrap());
+    let mut caller = JournalAgent::start(
+        &root,
+        &store,
+        &viewer,
+        router.clone(),
+        Script::new(1, "payload.txt"),
+    )
+    .await;
+    let target_router = Arc::new(router.for_actor(producer.clone()));
+    let mut target = JournalAgent::start(
+        &root,
+        &store,
+        &producer,
+        target_router.clone(),
+        Script::new(1, "payload.txt"),
+    )
+    .await;
+    assert!(!Arc::ptr_eq(&target.host, &caller.host));
+    let canonical = agent_ref(&target.binding);
+    let local = target.children(".", None).await;
+    let graph = target.listed_job(&local.content, 0);
+    let expected = format!("{canonical}/t:1/{}", local.content);
+    let (s, b) = store
+        .create(&viewer, "newest visible Agent", root.binding())
+        .unwrap();
+    let newest = agent_ref(&store.agent_binding(&viewer, &s.id, &b.id).unwrap());
+
+    // The foreign Job is the lookahead at limit 1 and a returned row at limit 8.
+    for limit in [1, 8] {
+        caller
+            .expect_denied(
+                "jobs_list",
+                json!({"limit":limit}),
+                "mixed Job page unavailable",
+            )
+            .await;
+    }
+    target
+        .agent
+        .revoke_registered_source_tool(&producer, "jobs_list", &ToolSource::trusted_host())
+        .unwrap();
+    let authority = target.agent.tool_binding_authority();
+    for name in ["jobs_list", "jobs_get", "jobs_read"] {
+        assert!(authority.permitted_binding(&producer, name).is_err());
+    }
+    let owner = target.attach_owner(&store);
+    target_router
+        .register_live_owner_with_jobs(
+            &canonical,
+            owner.clone(),
+            None,
+            authority,
+            Some(&target.runtime),
+        )
+        .unwrap();
+
+    let first = caller.observe("jobs_list", json!({"limit":1})).await;
+    let (top, cursor) = continued(&first);
+    assert!(top.starts_with(&format!("{newest} agent idle ")), "{top}");
+    let next = caller
+        .observe("jobs_list", json!({"limit":1,"cursor":cursor}))
+        .await;
+    assert_eq!(continued(&next).0, expected);
+    let wide = caller.observe("jobs_list", json!({"limit":8})).await;
+    let refs: Vec<_> = wide
+        .content
+        .lines()
+        .map(|row| row.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(
+        refs,
+        [
+            &newest,
+            &graph,
+            &canonical,
+            &caller.flat_job(0),
+            &agent_ref(&caller.binding)
+        ]
+    );
+    for a in [&caller, &target] {
+        assert_no_output_credit(&a.host, &a.jobs[0]);
+    }
+
+    // Only expiry on the proven manager permits skipping this position.
+    target
+        .host
+        .manager()
+        .expire_terminal(&target.jobs[0])
+        .unwrap();
+    let retired = caller
+        .observe("jobs_list", json!({"limit":8,"cursor":cursor}))
+        .await;
+    assert_eq!(retired.content.lines().count(), 3);
+    assert!(retired.content.starts_with(&format!("{canonical} agent ")));
+    assert!(!retired.content.contains(&graph));
+    assert!(target_router
+        .clear_live_owner_if(&canonical, &owner)
+        .unwrap());
+    caller
+        .expect_denied(
+            "jobs_list",
+            json!({"cursor":cursor}),
+            "mixed Job page unavailable",
+        )
+        .await;
 }
 
 #[tokio::test]
