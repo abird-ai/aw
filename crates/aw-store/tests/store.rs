@@ -4810,12 +4810,22 @@ async fn routed_turn_children_deny_composite_sealed_manifest_but_not_local_turns
         ));
     }
     assert!(routed(&source).is_ok()); // original execution has a node disclosure generation
-    assert!(pager
-        .turn_children_page(&store, &owner, &target, 1, turn_children_request(1, None))
-        .unwrap()
-        .0
-        .items
-        .is_empty());
+    let point = |agent: &AgentExecutionBinding| {
+        store.committed_turn_fact(
+            &owner,
+            caller.canonical_ref(),
+            &format!("{}/t:1", agent.canonical_ref()),
+        )
+    };
+    assert!(point(&source).is_ok());
+    assert!(matches!(
+        point(&target),
+        Err(Error::Denied("committed Turn fact unavailable"))
+    ));
+    assert!(matches!(
+        pager.turn_children_page(&store, &owner, &target, 1, turn_children_request(1, None)),
+        Err(Error::Denied("inherited Turn disclosure unavailable"))
+    ));
     assert!(matches!(
         routed(&target),
         Err(Error::Denied("inherited Turn disclosure unavailable"))
@@ -8716,6 +8726,11 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
     assert_eq!(observation.status, TurnStatus::Completed);
     assert_eq!(observation.attachment, TurnAttachment::Conflict);
     assert!(!observation.provider_dispatch_unknown);
+    let fact = store
+        .committed_turn_fact(&actor, &agent_ref, &turn_ref)
+        .unwrap();
+    assert!(!fact.inherited);
+    assert_eq!(fact.provenance.unwrap().original_agent, agent_ref);
     let result = observation.result.unwrap();
     assert_eq!(result.answer, &public_answer[..MAX_TURN_ANSWER_BYTES - 1]);
     assert!(result.answer_truncated);

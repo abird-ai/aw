@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod source;
 mod turn_children;
-pub(crate) use turn_children::{routed_turn_children_origin, turn_children_origin};
+mod turn_fact;
+pub(crate) use turn_children::turn_children_origin;
+pub use turn_fact::CommittedTurnFact;
 
 const MANIFEST_FANOUT: usize = 64;
 const MAX_MANIFEST_INPUTS: usize = 16_384;
@@ -81,10 +83,11 @@ struct ManifestEntry {
     reference: String,
 }
 
-fn hash_parts(domain: &[u8], parts: impl IntoIterator<Item = Vec<u8>>) -> String {
+fn hash_parts<B: AsRef<[u8]>>(domain: &[u8], parts: impl IntoIterator<Item = B>) -> String {
     let mut hash = Sha256::new();
     hash.update(domain);
     for part in parts {
+        let part = part.as_ref();
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
@@ -92,10 +95,7 @@ fn hash_parts(domain: &[u8], parts: impl IntoIterator<Item = Vec<u8>>) -> String
 }
 
 fn hash_strings<'a>(domain: &[u8], parts: impl IntoIterator<Item = &'a str>) -> String {
-    hash_parts(
-        domain,
-        parts.into_iter().map(|part| part.as_bytes().to_vec()),
-    )
+    hash_parts(domain, parts.into_iter().map(str::as_bytes))
 }
 
 fn raw_node_digest(connection: &Connection, session: &str, node: &str) -> Result<String> {
@@ -650,31 +650,32 @@ fn inherited_span_chain_checked(
     Ok(chain)
 }
 
-fn verified_span_nodes(
+/// Validate the immutable ordered links without materializing backing payloads.
+fn verified_span_directory(
     connection: &Connection,
     span: &str,
-) -> Result<(String, String, Vec<crate::Node>)> {
-    let (source_agent, backing_session, content_digest): (String, String, String) = db(connection.query_row(
-        "SELECT source_agent_ref,backing_session_id,content_digest FROM history_spans WHERE span_id=?1",
+    remaining: usize,
+) -> Result<Vec<(usize, String, String)>> {
+    let content_digest: String = db(connection.query_row(
+        "SELECT content_digest FROM history_spans WHERE span_id=?1",
         [span],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |r| r.get(0),
     ))?;
     let mut query = db(connection.prepare(
         "SELECT ordinal,node_id,node_digest FROM history_span_nodes
          WHERE span_id=?1 ORDER BY ordinal LIMIT ?2",
     ))?;
-    let rows = db(query.query_map(
-        params![span, (crate::MAX_SESSION_NODES + 1) as i64],
-        |row| {
+    let rows = db(
+        query.query_map(params![span, (remaining + 1) as i64], |row| {
             Ok((
                 row.get::<_, usize>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
             ))
-        },
-    ))?;
+        }),
+    )?;
     let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    if rows.len() > crate::MAX_SESSION_NODES {
+    if rows.len() > remaining {
         return Err(Error::Limit("HistorySpan exceeds projection bound"));
     }
     if rows
@@ -691,6 +692,19 @@ fn verified_span_nodes(
             "HistorySpan ordered membership digest changed",
         ));
     }
+    Ok(rows)
+}
+
+fn verified_span_nodes(
+    connection: &Connection,
+    span: &str,
+) -> Result<(String, String, Vec<crate::Node>)> {
+    let (source_agent, backing_session): (String, String) = db(connection.query_row(
+        "SELECT source_agent_ref,backing_session_id FROM history_spans WHERE span_id=?1",
+        [span],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ))?;
+    let rows = verified_span_directory(connection, span, crate::MAX_SESSION_NODES)?;
     let mut nodes = Vec::with_capacity(rows.len());
     for (_, node_id, expected_digest) in rows {
         let actual_digest = raw_node_digest(connection, &backing_session, &node_id)?;
@@ -916,11 +930,11 @@ fn seal_boundary_in(
         local_manifest
     };
 
-    let content_digest = hash_parts(
+    let content_digest = hash_strings(
         b"aw-history-span-content-v1\0",
         projected
             .iter()
-            .flat_map(|(node, digest)| [node.as_bytes().to_vec(), digest.as_bytes().to_vec()]),
+            .flat_map(|(node, digest)| [node.as_str(), digest.as_str()]),
     );
     let provenance_digest = hash_strings(
         b"aw-history-span-provenance-v1\0",
@@ -1079,22 +1093,32 @@ fn canonical_turn_id(handle: &str) -> Result<u64> {
 
 // Match only nodes in this immutable span, not an ordinal in the backing
 // Agent's live journal (which may already extend past the sealed boundary).
-fn span_turn_node(connection: &Connection, span: &str, turn_id: u64) -> Result<Option<String>> {
+fn span_turn_member(
+    connection: &Connection,
+    span: &str,
+    turn_id: u64,
+    remaining: &mut usize,
+) -> Result<Option<(String, String)>> {
+    // A real backing Turn linked after the seal is not history membership.
+    // Verify all ordered links, including an apparently empty/missing point.
+    *remaining -= verified_span_directory(connection, span, *remaining)?.len();
     let mut query = db(connection.prepare_cached(
-        "SELECT h.node_id FROM history_spans s
+        "SELECT s.backing_session_id,h.node_id FROM history_spans s
          CROSS JOIN history_span_nodes h ON h.span_id=s.span_id
          CROSS JOIN nodes n ON n.id=h.node_id AND n.session_id=s.backing_session_id
          WHERE s.span_id=?1 AND n.kind='turn' AND json_extract(n.payload,'$.id')=?2
          LIMIT 2",
     ))?;
     let mut rows = db(query.query(params![span, turn_id]))?;
-    let node = db(rows.next())?.map(|row| db(row.get(0))).transpose()?;
+    let member = db(rows.next())?
+        .map(|row| -> Result<_> { Ok((db(row.get(0))?, db(row.get(1))?)) })
+        .transpose()?;
     if db(rows.next())?.is_some() {
         return Err(Error::Storage(
             "HistoryBase contains duplicate Turn ordinal",
         ));
     }
-    Ok(node)
+    Ok(member)
 }
 
 fn inherited_turn_boundary(
@@ -1116,12 +1140,15 @@ fn inherited_turn_boundary(
             [&base],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ))?;
-        let (backing_session, backing_branch): (String, String) = db(connection.query_row(
-            "SELECT backing_session_id,backing_branch_id FROM history_spans WHERE span_id=?1",
-            [&span],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ))?;
-        if let Some(node) = span_turn_node(connection, &span, turn_id)? {
+        let mut span_limit = crate::MAX_SESSION_NODES;
+        if let Some((backing_session, node)) =
+            span_turn_member(connection, &span, turn_id, &mut span_limit)?
+        {
+            let backing_branch: String = db(connection.query_row(
+                "SELECT backing_branch_id FROM history_spans WHERE span_id=?1",
+                [&span],
+                |row| row.get(0),
+            ))?;
             let base = seal_boundary_in(
                 connection,
                 &backing_session,
@@ -2689,6 +2716,9 @@ mod tests {
     };
     use std::path::PathBuf;
 
+    mod turn_fact;
+    mod turn_timeline;
+
     fn binding() -> SessionBinding {
         SessionBinding {
             working_directory: PathBuf::from("/tmp"),
@@ -2722,7 +2752,13 @@ mod tests {
     ) -> Result<(bool, [u8; 32])> {
         let mut c = store.connection()?;
         let tx = db(c.transaction())?;
-        turn_children_origin(&tx, viewer, &branch.session_id, &branch.id, turn)
+        turn_children_origin(
+            &tx,
+            viewer,
+            agent_owner::AgentKey::new(&branch.session_id, &branch.id),
+            turn,
+            &|| Ok(()),
+        )
     }
 
     async fn start_turn(handle: &crate::SessionHandle, actor: &PrincipalId, turn: u64) {
@@ -2777,10 +2813,7 @@ mod tests {
         );
         assert!(children_origin(&store, &owner, &main, 2).is_err());
         let shared = store.fork(&owner, &s.id, "shared prefix", &node).unwrap();
-        assert_eq!(
-            children_origin(&store, &owner, &shared, 1).unwrap(),
-            (false, [0; 32])
-        );
+        assert!(!children_origin(&store, &owner, &shared, 1).unwrap().0);
         let unshared = store
             .fork(&owner, &s.id, "empty prefix", &s.root_node)
             .unwrap();
@@ -2844,10 +2877,8 @@ mod tests {
             assert!(!grant_covers(&c, &grant, "user", &user).unwrap());
             assert!(!grant_covers_reader(&c, &grant, "other-domain", &user).unwrap());
         }
-        assert_eq!(
-            children_origin(&store, &reader, &fork, 1).unwrap(),
-            (false, [0; 32])
-        );
+        let (local, before) = children_origin(&store, &reader, &fork, 1).unwrap();
+        assert!(!local);
         assert!(children_origin(&store, &reader, &main, 1).is_err());
         let removed = set_members(&[], added);
         assert!(children_origin(&store, &reader, &fork, 1).is_err());
@@ -2861,10 +2892,9 @@ mod tests {
         .unwrap());
         set_members(member, removed);
         assert_eq!(grant, current_grant());
-        assert_eq!(
-            children_origin(&store, &reader, &fork, 1).unwrap(),
-            (false, [0; 32])
-        );
+        let (local, after) = children_origin(&store, &reader, &fork, 1).unwrap();
+        assert!(!local);
+        assert_ne!(before, after, "regrant cannot release an old empty result");
         assert!(children_origin(&store, &reader, &main, 1).is_err());
     }
 
@@ -2894,10 +2924,7 @@ mod tests {
             .unwrap();
         // The reader can see the exact sealed prefix, not the backing Agent.
         assert!(children_origin(&store, &reader, &main, 1).is_err());
-        assert_eq!(
-            children_origin(&store, &reader, &fork, 1).unwrap(),
-            (false, [0; 32])
-        );
+        assert!(!children_origin(&store, &reader, &fork, 1).unwrap().0);
         start_turn(&handle, &owner, 2).await;
         finish_turn(&handle, &owner, 2).await;
         assert!(children_origin(&store, &reader, &fork, 2).is_err());
@@ -2920,11 +2947,24 @@ mod tests {
             let mut c = store.connection().unwrap();
             let tx = c.transaction().unwrap();
             tx.execute("UPDATE agent_state_current SET history_grant_id=NULL WHERE session_id=?1 AND branch_id=?2", params![dest.id, fork.id]).unwrap();
-            assert!(turn_children_origin(&tx, &owner, &dest.id, &fork.id, 1).is_err());
+            assert!(turn_children_origin(
+                &tx,
+                &owner,
+                agent_owner::AgentKey::new(&dest.id, &fork.id),
+                1,
+                &|| Ok(())
+            )
+            .is_err());
             assert!(
-                turn_children_origin(&tx, &owner, &dest.id, &fork.id, 2)
-                    .unwrap()
-                    .0,
+                turn_children_origin(
+                    &tx,
+                    &owner,
+                    agent_owner::AgentKey::new(&dest.id, &fork.id),
+                    2,
+                    &|| Ok(())
+                )
+                .unwrap()
+                .0,
                 "the prefix grant is not needed for an independently authorized local continuation"
             );
         }
@@ -2939,6 +2979,15 @@ mod tests {
         assert!(matches!(
             children_origin(&store, &owner, &fork, 1),
             Err(Error::Storage(_))
+        ));
+        let target = agent_owner::canonical_ref(
+            &store.connection().unwrap(),
+            agent_owner::AgentKey::new(&dest.id, &fork.id),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.committed_turn_fact(&owner, &target, &format!("{target}/t:1")),
+            Err(Error::Denied("committed Turn fact unavailable"))
         ));
     }
 

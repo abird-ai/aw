@@ -28,6 +28,7 @@ impl JobRootPager {
         owner: &AgentExecutionBinding,
         turn_id: u64,
         grant: [u8; 32],
+        cancel: &CancellationToken,
     ) -> Result<TurnAnchor> {
         if turn_id == 0 || grant == [0; 32] {
             return Err(Error::Denied("invalid Turn children anchor"));
@@ -36,9 +37,9 @@ impl JobRootPager {
         let (local, disclosure_generation) = crate::history_owner::turn_children_origin(
             tx,
             viewer,
-            &binding.session_id,
-            &binding.branch_id,
+            crate::agent_owner::AgentKey::new(&binding.session_id, &binding.branch_id),
             turn_id,
+            &|| check_cancelled(cancel, None),
         )?;
         let mut hash = self.caller_scope(
             b"aw-turn-children-v1\0",
@@ -69,14 +70,14 @@ impl JobRootPager {
     ) -> Result<TurnAnchor> {
         let (authority, domain): (_, &[u8]) = match listing {
             TurnListing::Children(owner) => {
-                return self.turn_anchor(tx, viewer, owner, turn, grant)
+                return self.turn_anchor(tx, viewer, owner, turn, grant, cancel)
             }
             TurnListing::RoutedChildren(a) => (a, b"aw-routed-turn-children-v1\0"),
             TurnListing::Tree(a) => (a, b"aw-turn-tree-v1\0"),
         };
         let (binding, mut hash) =
             self.children_authority_anchor(tx, viewer, authority, grant, domain, cancel)?;
-        let (local, disclosure) = crate::history_owner::routed_turn_children_origin(
+        let (local, disclosure) = crate::history_owner::turn_children_origin(
             tx,
             viewer,
             crate::agent_owner::AgentKey::new(&binding.session_id, &binding.branch_id),

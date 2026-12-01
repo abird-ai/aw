@@ -24,7 +24,7 @@ pub enum TurnStatus {
 }
 
 impl TurnStatus {
-    fn parse(value: &str) -> Result<Self> {
+    pub(crate) fn parse(value: &str) -> Result<Self> {
         match value {
             "running" => Ok(Self::Running),
             "completed" => Ok(Self::Completed),
@@ -180,18 +180,29 @@ pub(crate) fn authorize_read_in(
     })
 }
 
-/// Original Turn projection and the node whose disclosure was checked.
-pub(crate) fn turn_in(
+/// Point status for an exact local execution. Node IDs stay private; a final
+/// pointer is evidence of retention, not permission to release an answer.
+pub(crate) struct TurnMetadata {
+    pub status: TurnStatus,
+    pub attachment: TurnAttachment,
+    pub provider_dispatch_unknown: bool,
+    disclosure_node: String,
+    has_result: bool,
+}
+
+/// Does not select the final Turn payload. Requires both exact Agent Views
+/// for this caller in this read transaction and independently checks node
+/// disclosure. Not an admission position or proof of inherited membership.
+pub(crate) fn metadata_in(
     connection: &Connection,
     caller: &PrincipalId,
     authority: &ReadAuthority,
-    canonical_turn_ref: &str,
     turn_id: u64,
-) -> Result<(Option<AgentTurnView>, Option<String>)> {
+) -> Result<Option<TurnMetadata>> {
     let session = &authority.session;
     // SQLite owns positive signed integer IDs; both View gates already ran.
     let Ok(stored_turn_id) = i64::try_from(turn_id) else {
-        return Ok((None, None));
+        return Ok(None);
     };
     let row: Option<(String, String, String, Option<String>, String)> = db(connection
         .query_row(
@@ -211,27 +222,54 @@ pub(crate) fn turn_in(
         )
         .optional())?;
     let Some((status, attachment, prompt_node, final_node, dispatch_state)) = row else {
-        return Ok((None, None));
+        return Ok(None);
     };
-    let disclosure_node = final_node.as_deref().unwrap_or(&prompt_node);
+    let has_result = final_node.is_some();
+    let disclosure_node = final_node.unwrap_or(prompt_node);
     // Retain imported/derived source gates even after a checkpoint.
-    context::authorize_node(connection, session, disclosure_node, caller)?;
+    context::authorize_node(connection, session, &disclosure_node, caller)?;
     let provider_dispatch_unknown = match dispatch_state.as_str() {
         "unknown" => true,
         "admitted" | "provider_started" | "provider_settled" => false,
         _ => return Err(Error::Storage("invalid original Turn dispatch state")),
     };
-    let observation = AgentTurnView {
-        execution_ref: canonical_turn_ref.to_owned(),
+    Ok(Some(TurnMetadata {
         status: TurnStatus::parse(&status)?,
         attachment: TurnAttachment::parse(&attachment)?,
         provider_dispatch_unknown,
-        result: final_node
-            .as_deref()
-            .map(|node| result_in(connection, session, node, turn_id))
-            .transpose()?,
+        disclosure_node,
+        has_result,
+    }))
+}
+
+/// Original Turn projection and the node whose disclosure was checked.
+pub(crate) fn turn_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    authority: &ReadAuthority,
+    canonical_turn_ref: &str,
+    turn_id: u64,
+) -> Result<(Option<AgentTurnView>, Option<String>)> {
+    let Some(metadata) = metadata_in(connection, caller, authority, turn_id)? else {
+        return Ok((None, None));
     };
-    Ok((Some(observation), Some(disclosure_node.to_owned())))
+    let observation = AgentTurnView {
+        execution_ref: canonical_turn_ref.to_owned(),
+        status: metadata.status,
+        attachment: metadata.attachment,
+        provider_dispatch_unknown: metadata.provider_dispatch_unknown,
+        result: if metadata.has_result {
+            Some(result_in(
+                connection,
+                &authority.session,
+                &metadata.disclosure_node,
+                turn_id,
+            )?)
+        } else {
+            None
+        },
+    };
+    Ok((Some(observation), Some(metadata.disclosure_node)))
 }
 
 impl SessionStore {

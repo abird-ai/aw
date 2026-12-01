@@ -183,7 +183,7 @@ use fs2::FileExt;
 pub use harness_binding::{
     HarnessActivationCommit, HarnessActivationStart, HarnessBinding, PreparedHarnessActivation,
 };
-pub use history_owner::{AgentHistoryForkAccess, TurnFactProvenance};
+pub use history_owner::{AgentHistoryForkAccess, CommittedTurnFact, TurnFactProvenance};
 pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
     HostControlStart, HostOperationReceipt, PreparedAgentCancel, PreparedAgentSend,

@@ -3,49 +3,43 @@
 
 use super::*;
 
-/// True only for the requested Agent's own durable execution. A retained
-/// original result is independent of attachment/compaction. An imported node
-/// alone does not prove execution. False means an authorized *actual* prefix
-/// member, never merely a missing run. Local pages must bind the returned
-/// original disclosure generation as well as the Agent access generation.
-/// Inherited results have no continuation; their all-zero bytes are not a
-/// generation and must not be used for a cursor. Neither confers Job authority.
+pub(super) enum MemberOrigin {
+    Local(Option<String>), // running prompt has no immutable result yet
+    Legacy(String),
+    Sealed { session: String, node: String },
+}
+
+pub(super) struct TurnMember {
+    pub(super) origin: MemberOrigin,
+    scope: [u8; 32],
+}
+
+impl TurnMember {
+    fn children(self) -> (bool, [u8; 32]) {
+        (matches!(self.origin, MemberOrigin::Local(_)), self.scope)
+    }
+}
+
+/// Local execution or proven inherited membership, with the current disclosure
+/// generation. An inherited Turn has no local edges or cursor, but even that
+/// empty answer needs the same generation at final verification.
 pub(crate) fn turn_children_origin(
     connection: &Connection,
     viewer: &PrincipalId,
-    session: &str,
-    branch: &str,
+    agent: agent_owner::AgentKey<'_>,
     turn_id: u64,
+    checkpoint: &dyn Fn() -> Result<()>,
 ) -> Result<(bool, [u8; 32])> {
-    children_origin_in(
-        connection,
-        viewer,
-        agent_owner::AgentKey::new(session, branch),
-        turn_id,
-        false,
-        &|| Ok(()),
-    )
+    turn_member_in(connection, viewer, agent, turn_id, checkpoint).map(TurnMember::children)
 }
 
-/// A routed caller revalidates even the disclosure that a proven prefix is empty.
-pub(crate) fn routed_turn_children_origin(
+pub(super) fn turn_member_in(
     connection: &Connection,
     viewer: &PrincipalId,
     agent: agent_owner::AgentKey<'_>,
     turn_id: u64,
     checkpoint: &dyn Fn() -> Result<()>,
-) -> Result<(bool, [u8; 32])> {
-    children_origin_in(connection, viewer, agent, turn_id, true, checkpoint)
-}
-
-fn children_origin_in(
-    connection: &Connection,
-    viewer: &PrincipalId,
-    agent: agent_owner::AgentKey<'_>,
-    turn_id: u64,
-    bind_inherited: bool,
-    checkpoint: &dyn Fn() -> Result<()>,
-) -> Result<(bool, [u8; 32])> {
+) -> Result<TurnMember> {
     let (session, branch) = (agent.session, agent.branch);
     agent_owner::authorize_permission(
         connection,
@@ -57,12 +51,12 @@ fn children_origin_in(
         return Err(Error::Denied("Turn unavailable"));
     }
     checkpoint()?;
-    let sealed = sealed_prefix_scope(
+    let sealed = sealed_prefix_member(
         connection,
         viewer,
         agent,
         turn_id,
-        bind_inherited,
+        crate::MAX_SESSION_NODES,
         checkpoint,
     )?;
     checkpoint()?;
@@ -78,13 +72,8 @@ fn children_origin_in(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional())?;
-    let prefix_only = || {
-        sealed
-            .map(|scope| (false, scope))
-            .ok_or(Error::Denied("Turn unavailable"))
-    };
     let Some((origin, run, status, prompt, result)) = run else {
-        return prefix_only();
+        return sealed.ok_or(Error::Denied("Turn unavailable"));
     };
     let local = origin == branch;
     let origin_view = if !local {
@@ -94,7 +83,7 @@ fn children_origin_in(
             shared = branch_contains_node(connection, agent, node)?;
         }
         if !shared {
-            return prefix_only();
+            return sealed.ok_or(Error::Denied("Turn unavailable"));
         }
         Some(
             agent_owner::authorize_permission(
@@ -135,9 +124,6 @@ fn children_origin_in(
         return Err(Error::Denied("Turn lacks an exact prompt or result"));
     }
     if let Some(view) = origin_view {
-        if !bind_inherited {
-            return Ok((false, [0; 32]));
-        }
         let mut hash = Sha256::new();
         hash.update(b"aw-legacy-turn-prefix-v1\0");
         hash.update(view);
@@ -148,41 +134,32 @@ fn children_origin_in(
             Some(node),
         )?);
         hash.update(node.as_bytes());
-        Ok((false, hash.finalize().into()))
+        let scope = hash.finalize().into();
+        Ok(TurnMember {
+            origin: MemberOrigin::Legacy(result.ok_or(Error::Denied("missing legacy result"))?),
+            scope,
+        })
     } else {
-        Ok((
-            true,
-            context::observation_generation(connection, viewer, session, Some(node))?,
-        ))
+        let scope = context::observation_generation(connection, viewer, session, Some(node))?;
+        Ok(TurnMember {
+            origin: MemberOrigin::Local(result),
+            scope,
+        })
     }
 }
 
-fn sealed_prefix_scope(
+pub(super) fn sealed_prefix_member(
     connection: &Connection,
     viewer: &PrincipalId,
     agent: agent_owner::AgentKey<'_>,
     turn_id: u64,
-    bind_inherited: bool,
+    mut remaining: usize,
     checkpoint: &dyn Fn() -> Result<()>,
-) -> Result<Option<[u8; 32]>> {
-    let (current, grant, domain): (Option<String>, Option<String>, String) = db(connection
-        .query_row(
-            "SELECT history_base_id,history_grant_id,domain_handle FROM agent_state_current
-         WHERE session_id=?1 AND branch_id=?2",
-            params![agent.session, agent.branch],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ))?;
-    let Some(base) = inherited_base_for_branch_checked(
-        connection,
-        current.as_deref(),
-        agent.session,
-        agent.branch,
-        checkpoint,
-    )?
-    else {
+) -> Result<Option<TurnMember>> {
+    let Some(prefix) = inherited_prefix(connection, agent, checkpoint)? else {
         return Ok(None);
     };
-    let base = base_row(connection, &base)?;
+    let base = &prefix.base;
     // Only an exclusion fence: the immutable boundary cannot contain a Turn
     // at/after its next ordinal. This never proves *existence* or execution;
     // the caller still needs the original run and node. Do not use the live
@@ -190,56 +167,36 @@ fn sealed_prefix_scope(
     if turn_id >= base.next_turn {
         return Ok(None);
     }
-    // Authorize this destination's immutable disclosure, not a read of the
-    // source Agent's current history. A group grant follows its membership
-    // in the destination Domain; the manifest still gates the actual viewer.
-    let reference = agent_owner::canonical_ref(connection, agent)?;
-    let grant = grant.ok_or(Error::Denied("missing HistoryGrant"))?;
-    let bound: bool = db(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM history_grants g JOIN history_bases b ON b.base_id=g.base_id
-         WHERE g.grant_id=?1 AND g.base_id=?2 AND g.destination_agent_ref=?3
-           AND g.manifest_digest=b.manifest_digest)",
-        params![grant, current, reference],
-        |r| r.get(0),
-    ))?;
-    let user =
-        user_for_principal(connection, viewer)?.ok_or(Error::Denied("inactive history viewer"))?;
-    if !bound || !grant_covers_reader(connection, &grant, &domain, &user)? {
-        return Err(Error::Denied("inherited Turn outside current HistoryGrant"));
-    }
-    let mut hash = Sha256::new();
-    hash.update(b"aw-sealed-turn-prefix-v1\0");
-    if !matches!(
-        authorize_manifest_reader_in(
-            connection,
-            viewer,
-            &base.manifest_digest,
-            checkpoint,
-            bind_inherited.then_some(&mut hash)
-        )?,
-        DisclosureAuthorization::Allow { .. }
-    ) {
-        return Err(Error::Denied("inherited Turn disclosure unavailable"));
-    }
-    let mut found = false;
+    let witness = authorize_prefix(connection, viewer, agent, &prefix, checkpoint)?;
+    let mut found = None;
     for span in inherited_span_chain_checked(connection, &base.id, checkpoint)? {
         checkpoint()?;
-        if span_turn_node(connection, &span, turn_id)?.is_some() {
-            if found {
+        if let Some((session, node)) = span_turn_member(connection, &span, turn_id, &mut remaining)?
+        {
+            if found.is_some() {
                 return Err(Error::Storage(
                     "Turn ordinal occurs in multiple inherited spans",
                 ));
             }
-            found = true;
+            found = Some(MemberOrigin::Sealed { session, node });
         }
     }
-    if !found {
-        return Ok(None);
-    }
-    if !bind_inherited {
-        return Ok(Some([0; 32]));
-    }
+    let Some(origin) = found else { return Ok(None) };
     checkpoint()?;
+    Ok(Some(TurnMember {
+        origin,
+        scope: prefix_generation(connection, &prefix, witness)?,
+    }))
+}
+
+pub(super) fn prefix_generation(
+    connection: &Connection,
+    prefix: &InheritedPrefix,
+    witness: (Sha256, String, String),
+) -> Result<[u8; 32]> {
+    let base = &prefix.base;
+    let domain = &prefix.domain;
+    let (mut hash, grant, user) = witness;
     for part in [&base.id, &base.manifest_digest, &grant, &user] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
@@ -260,7 +217,93 @@ fn sealed_prefix_scope(
         hash.update(group.as_bytes());
         hash.update(rev.to_be_bytes());
     }
-    Ok(Some(hash.finalize().into()))
+    Ok(hash.finalize().into())
+}
+
+pub(super) struct InheritedPrefix {
+    pub(super) base: HistoryBaseRef,
+    current: String,
+    grant: Option<String>,
+    domain: String,
+}
+
+pub(super) fn inherited_prefix(
+    connection: &Connection,
+    agent: agent_owner::AgentKey<'_>,
+    checkpoint: &dyn Fn() -> Result<()>,
+) -> Result<Option<InheritedPrefix>> {
+    let (current, grant, domain): (Option<String>, Option<String>, String) = db(connection
+        .query_row(
+            "SELECT history_base_id,history_grant_id,domain_handle FROM agent_state_current
+         WHERE session_id=?1 AND branch_id=?2",
+            params![agent.session, agent.branch],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ))?;
+    let Some(base) = inherited_base_for_branch_checked(
+        connection,
+        current.as_deref(),
+        agent.session,
+        agent.branch,
+        checkpoint,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(InheritedPrefix {
+        base: base_row(connection, &base)?,
+        current: current.ok_or(Error::Storage("missing current history base"))?,
+        grant,
+        domain,
+    }))
+}
+
+pub(super) fn authorize_prefix(
+    connection: &Connection,
+    viewer: &PrincipalId,
+    agent: agent_owner::AgentKey<'_>,
+    prefix: &InheritedPrefix,
+    checkpoint: &dyn Fn() -> Result<()>,
+) -> Result<(Sha256, String, String)> {
+    let InheritedPrefix {
+        current,
+        grant,
+        domain,
+        base,
+    } = prefix;
+    // Authorize this destination's immutable disclosure, not a read of the
+    // source Agent's current history. A group grant follows its membership
+    // in the destination Domain; the manifest still gates the actual viewer.
+    let reference = agent_owner::canonical_ref(connection, agent)?;
+    let grant = grant
+        .as_deref()
+        .ok_or(Error::Denied("missing HistoryGrant"))?;
+    let bound: bool = db(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history_grants g JOIN history_bases b ON b.base_id=g.base_id
+         WHERE g.grant_id=?1 AND g.base_id=?2 AND g.destination_agent_ref=?3
+           AND g.manifest_digest=b.manifest_digest)",
+        params![grant, current, reference],
+        |r| r.get(0),
+    ))?;
+    let user =
+        user_for_principal(connection, viewer)?.ok_or(Error::Denied("inactive history viewer"))?;
+    if !bound || !grant_covers_reader(connection, grant, domain, &user)? {
+        return Err(Error::Denied("inherited Turn outside current HistoryGrant"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"aw-sealed-turn-prefix-v1\0");
+    if !matches!(
+        authorize_manifest_reader_in(
+            connection,
+            viewer,
+            &base.manifest_digest,
+            checkpoint,
+            Some(&mut hash)
+        )?,
+        DisclosureAuthorization::Allow { .. }
+    ) {
+        return Err(Error::Denied("inherited Turn disclosure unavailable"));
+    }
+    Ok((hash, grant.to_owned(), user))
 }
 
 #[cfg(test)]
