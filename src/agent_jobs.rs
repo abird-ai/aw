@@ -1957,12 +1957,13 @@ impl Router {
         Ok(admission)
     }
 
-    fn revision_receiver(
+    fn observe_revision(
         &self,
         binding: &AgentBindingInfo,
-    ) -> Result<tokio::sync::watch::Receiver<u64>> {
+        current: u64,
+        wait: bool,
+    ) -> Result<Option<tokio::sync::watch::Receiver<u64>>> {
         let canonical = Self::canonical(binding);
-        let current = self.revision(binding)?;
         let mut watchers = self
             .revision_watchers
             .lock()
@@ -1971,29 +1972,25 @@ impl Router {
             if *sender.borrow() != current {
                 sender.send_replace(current);
             }
-            return Ok(sender.subscribe());
+            return Ok(wait.then(|| sender.subscribe()));
         }
-        if watchers.len() >= self.finite_capacity.clamp(64, 8_192) {
-            return Err(Error::Limit("Agent revision watcher capacity exhausted"));
+        if !wait {
+            return Ok(None);
+        }
+        let capacity = self.finite_capacity.clamp(64, 8_192);
+        if watchers.len() >= capacity {
+            watchers.retain(|_, sender| sender.receiver_count() != 0);
+            if watchers.len() >= capacity {
+                return Err(Error::Limit("Agent revision watcher capacity exhausted"));
+            }
         }
         let (sender, receiver) = tokio::sync::watch::channel(current);
         watchers.insert(canonical, sender);
-        Ok(receiver)
+        Ok(Some(receiver))
     }
 
     fn publish_revision(&self, binding: &AgentBindingInfo) -> Result<()> {
-        let canonical = Self::canonical(binding);
-        let current = self.revision(binding)?;
-        if let Some(sender) = self
-            .revision_watchers
-            .lock()
-            .map_err(|_| Error::Storage("Agent revision watcher registry poisoned"))?
-            .get(&canonical)
-        {
-            if *sender.borrow() != current {
-                sender.send_replace(current);
-            }
-        }
+        self.observe_revision(binding, self.revision(binding)?, false)?;
         Ok(())
     }
 
@@ -2525,12 +2522,13 @@ impl AgentJobRouter for Router {
             let binding = match &target {
                 Target::Agent { binding, .. } | Target::Turn { binding, .. } => binding,
             };
-            let mut revision = self.revision_receiver(binding)?;
             let mut snapshot = self.snapshot(&target)?;
             let baseline = request.revision.unwrap_or(snapshot.0);
-            if snapshot.0 == baseline && request.wait_ms != 0 {
+            let should_wait = snapshot.0 == baseline && request.wait_ms != 0;
+            if let Some(mut revision) = self.observe_revision(binding, snapshot.0, should_wait)? {
                 let wait = Duration::from_millis(request.wait_ms);
-                if *revision.borrow() == baseline {
+                // Registration follows the snapshot. Close the gap at the original owner.
+                if self.revision(binding)? == baseline {
                     tokio::select! {
                         biased;
                         _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
@@ -3058,6 +3056,65 @@ mod tests {
         }
     }
 
+    async fn assert_waiting(wait: &mut AgentJobFuture<'_>) {
+        tokio::select! {
+            biased;
+            result = wait => panic!("expected a pending revision wait: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn jobs_get_reserves_watcher_capacity_only_for_live_waits() {
+        let actor = PrincipalId::new("internal:fixture:wait-capacity").unwrap();
+        let store = SessionStore::in_memory().unwrap();
+        let router = Router::new(store.clone(), actor.clone(), 64).unwrap();
+        let (session, branch) = store.create(&actor, "observer", binding()).unwrap();
+        let origin = store
+            .agent_binding(&actor, &session.id, &branch.id)
+            .unwrap();
+        let ctx = context(&actor, &origin, ToolEffect::Read);
+        let get = |reference, revision, wait_ms| {
+            router.get(
+                &ctx,
+                AgentJobGet {
+                    reference,
+                    revision,
+                    wait_ms,
+                },
+            )
+        };
+        let baseline = router.revision(&origin).unwrap();
+        let current = store
+            .set_agent_title(&actor, &session.id, &branch.id, baseline, "changed")
+            .unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let (s, b) = store.create(&actor, "wait target", binding()).unwrap();
+            let target = store.agent_binding(&actor, &s.id, &b.id).unwrap();
+            let mut wait = get(Router::canonical(&target), None, 5_000);
+            assert_waiting(&mut wait).await;
+            held.push(wait);
+        }
+        assert!(matches!(
+            get(".".into(), Some(current), 5_000).await,
+            Err(Error::Limit("Agent revision watcher capacity exhausted"))
+        ));
+        for (rev, wait_ms) in [(Some(current), 0), (Some(baseline), 5_000)] {
+            let status = get(".".into(), rev, wait_ms).await.unwrap().unwrap();
+            assert!(status.content.contains(&format!("rev={current}")));
+        }
+
+        // Abandon one wait without retiring its Agent. Only its slot may be reused.
+        drop(held.pop().unwrap());
+        let mut wait = get(".".into(), Some(current), 5_000);
+        assert_waiting(&mut wait).await;
+        let watchers = router.revision_watchers.lock().unwrap();
+        assert_eq!(watchers.len(), 64);
+        assert!(watchers.values().all(|sender| sender.receiver_count() == 1));
+    }
+
     #[tokio::test]
     async fn jobs_get_wait_wakes_on_authoritative_agent_revision_without_polling() {
         let actor = PrincipalId::new("internal:fixture:wait-owner").unwrap();
@@ -3071,22 +3128,16 @@ mod tests {
         let baseline = store
             .agent_public_revision(&actor, &session.id, &branch.id)
             .unwrap();
-        let wait_router = router.clone();
         let wait_ctx = context(&actor, &binding_info, ToolEffect::Read);
-        let waiter = tokio::spawn(async move {
-            wait_router
-                .get(
-                    &wait_ctx,
-                    AgentJobGet {
-                        reference: ".".into(),
-                        revision: Some(baseline),
-                        wait_ms: 5_000,
-                    },
-                )
-                .await
-                .unwrap()
-                .unwrap()
-        });
+        let mut waiter = router.get(
+            &wait_ctx,
+            AgentJobGet {
+                reference: ".".into(),
+                revision: Some(baseline),
+                wait_ms: 5_000,
+            },
+        );
+        assert_waiting(&mut waiter).await;
 
         store
             .set_agent_title(
@@ -3106,6 +3157,7 @@ mod tests {
         let observed = tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .expect("revision signal must wake jobs_get without polling")
+            .unwrap()
             .unwrap();
         assert!(observed.content.contains(&format!("rev={current}")));
     }

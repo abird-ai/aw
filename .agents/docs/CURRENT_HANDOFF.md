@@ -6,7 +6,7 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
 
-**Current:** [Signed Jobs status and mixed-root checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md#signed-jobs-status-and-mixed-root-checkpoint). Exact branch status, queue attribution, live Store seeks and original-manager mixed roots are signed locally through implementation commit `ca2ed9f`. No push.
+**Current:** [Signed status and mixed-root checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md#signed-jobs-status-and-mixed-root-checkpoint) is on local `main` at `d8b2ab0` (five verified signatures, 21 owned paths; not pushed). The next [revision-wait capacity fix](../plans/live-programmable-harness-2026-11-28/TODO.md#revision-wait-capacity-in-jobs_get) keeps immediate status reads independent of waiter capacity. Verified locally; no push.
 
 ## Prior signed Send and typed List checkpoint — 2026-11-30
 
