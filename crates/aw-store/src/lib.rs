@@ -183,13 +183,17 @@ use fs2::FileExt;
 pub use harness_binding::{
     HarnessActivationCommit, HarnessActivationStart, HarnessBinding, PreparedHarnessActivation,
 };
+pub use history_owner::turn_order::TurnTimelineStatus;
 pub use history_owner::{AgentHistoryForkAccess, CommittedTurnFact, TurnFactProvenance};
 pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
     HostControlStart, HostOperationReceipt, PreparedAgentCancel, PreparedAgentSend,
 };
 pub use identity_continuity::*;
-pub use job_exposure::{FiniteExposure, FiniteExposureState, JobRootPager};
+pub use job_exposure::{
+    FiniteExposure, FiniteExposureState, JobRootPager, PreparedTurnTimeline, TurnPageDecision,
+    TurnTimelineItem, TurnTimelinePage,
+};
 pub use journal::{SessionHandle, SessionOperationGuard};
 pub use model_agent_pause::{
     model_agent_pause_id, ModelAgentPauseFact, ModelAgentPauseRequest, ModelAgentPauseState,

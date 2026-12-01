@@ -1,4 +1,4 @@
-//! Stateless continuations for mixed Job roots and direct work children.
+//! Stateless continuations for work listings and Store timeline references.
 //! The snapshot cutoff controls membership, not current authority.
 
 #[path = "agent_edges.rs"]
@@ -11,6 +11,11 @@ mod agent_tree;
 mod agent_tree_cursor;
 #[path = "turn_page.rs"]
 mod turn_page;
+#[path = "turn_timeline.rs"]
+mod turn_timeline;
+pub use turn_timeline::{
+    PreparedTurnTimeline, TurnPageDecision, TurnTimelineItem, TurnTimelinePage,
+};
 
 use super::{
     authoritative_binding, entity_key, latest, mixed_projection_page, provenance_from_ref,
@@ -346,13 +351,7 @@ impl JobRootPager {
     ) -> Result<JobListPage> {
         let more = rows.len() > limit;
         rows.truncate(limit);
-        // GCM with random 96-bit IVs: at most 2^32 seals per key. Reserve once
-        // per bounded page; never expose a shared activity counter in a token.
-        self.remaining_seals
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                n.checked_sub(rows.len() as u32)
-            })
-            .map_err(|_| Error::Limit("Job list cursor key exhausted"))?;
+        self.reserve_seals(rows.len())?;
         let items = rows
             .into_iter()
             .map(|row| {
@@ -398,15 +397,33 @@ impl JobRootPager {
         hash
     }
 
+    fn reserve_seals(&self, count: usize) -> Result<()> {
+        // GCM with random 96-bit IVs: at most 2^32 seals per key. Reserve once
+        // per bounded page; never expose a shared activity counter in a token.
+        self.remaining_seals
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_sub(u32::try_from(count).ok()?)
+            })
+            .map_err(|_| Error::Limit("Job list cursor key exhausted"))?;
+        Ok(())
+    }
+
     // Do not disclose global Store activity through a plaintext commit tail.
     // Fixed-size nonce | encrypted (through, before) | authentication tag.
     fn encode(&self, scope: &[u8; 32], through: StorePos, before: u64) -> Result<String> {
-        let mut raw = [0; TOKEN_LEN];
+        let mut frame = [0; POSITIONS_LEN];
+        frame[..8].copy_from_slice(&through.get().to_be_bytes());
+        frame[8..].copy_from_slice(&before.to_be_bytes());
+        self.seal_frame::<TOKEN_LEN>(scope, &frame)
+    }
+
+    // Caller reserves the shared random-IV seal budget for the entire page.
+    fn seal_frame<const RAW: usize>(&self, scope: &[u8; 32], frame: &[u8]) -> Result<String> {
+        let mut raw = [0; RAW];
         let (nonce, body) = raw.split_first_chunk_mut::<NONCE_LEN>().unwrap();
         getrandom::fill(nonce).map_err(|_| Error::Storage("cannot mint Job list cursor"))?;
-        let (positions, tag) = body.split_at_mut(POSITIONS_LEN);
-        positions[..8].copy_from_slice(&through.get().to_be_bytes());
-        positions[8..].copy_from_slice(&before.to_be_bytes());
+        let (positions, tag) = body.split_at_mut(frame.len());
+        positions.copy_from_slice(frame);
         let mac = self
             .key
             .seal_in_place_separate_tag(
@@ -419,22 +436,30 @@ impl JobRootPager {
         Ok(URL_SAFE_NO_PAD.encode(raw))
     }
 
+    fn open_frame<const RAW: usize, const FRAME: usize>(
+        &self,
+        cursor: &str,
+        scope: &[u8; 32],
+    ) -> Option<[u8; FRAME]> {
+        let mut raw = [0; RAW];
+        if Some(cursor.len()) != base64::encoded_len(RAW, false)
+            || URL_SAFE_NO_PAD.decode_slice(cursor, &mut raw) != Ok(RAW)
+        {
+            return None;
+        }
+        let (nonce, body) = raw.split_first_chunk_mut::<NONCE_LEN>()?;
+        self.key
+            .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(scope), body)
+            .ok()?
+            .try_into()
+            .ok()
+    }
+
     fn decode(&self, cursor: &str, scope: &[u8; 32]) -> Result<(StorePos, u64)> {
         const STALE: Error = Error::Denied("invalid or stale mixed Job-list cursor");
-        let mut raw = [0; TOKEN_LEN];
-        if Some(cursor.len()) != base64::encoded_len(TOKEN_LEN, false)
-            || URL_SAFE_NO_PAD
-                .decode_slice(cursor, &mut raw)
-                .map_err(|_| STALE)?
-                != raw.len()
-        {
-            return Err(STALE);
-        }
-        let (nonce, body) = raw.split_first_chunk_mut::<NONCE_LEN>().unwrap();
         let positions = self
-            .key
-            .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(scope), body)
-            .map_err(|_| STALE)?;
+            .open_frame::<TOKEN_LEN, POSITIONS_LEN>(cursor, scope)
+            .ok_or(STALE)?;
         let (through, before) = positions.split_at(8);
         let through = u64::from_be_bytes(through.try_into().map_err(|_| STALE)?);
         let before = u64::from_be_bytes(before.try_into().map_err(|_| STALE)?);

@@ -69,3 +69,17 @@ pub struct AgentChildrenPage {
     pub lookahead_finite: Option<String>,
     pub proof: [u8; 32],
 }
+
+/// Host reports how much of the draft affected rendering. Store does not
+/// calculate wire sizes. A rewound or too-large row still counts as examined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnPageDecision {
+    /// Return all prepared rows and their natural continuation (or EOF).
+    Full,
+    /// The last examined row did not fit. Returned rows may rewind further
+    /// for the marker; zero requests a limit diagnostic, never a cursor.
+    RowLimit { returned: usize, examined: usize },
+    /// All requested rows fit alone but adding the natural continuation did
+    /// not. Recheck every measured row AND the concrete next candidate.
+    MarkerLimit { returned: usize },
+}

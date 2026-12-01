@@ -192,6 +192,20 @@ async fn turn_timeline_retry_shares_operation_not_admission_or_branch() {
     let _binding = second.bind_retry_operation_scoped(op.clone()).unwrap();
     start_turn(&second, &actor, 2).await;
     finish_turn(&second, &actor, 2).await;
+    for (b, turn) in [(&main, 1), (&fork, 2)] {
+        let reference = agent_owner::canonical_ref(&store.connection().unwrap(), key(b)).unwrap();
+        assert_eq!(
+            store
+                .turn_timeline_order(
+                    &actor,
+                    &reference,
+                    &reference,
+                    &aw_agent_core::CancellationToken::new()
+                )
+                .unwrap(),
+            [format!("{reference}/t:{turn}")]
+        );
+    }
     let mut c = store.connection().unwrap();
     let tx = c.transaction().unwrap();
     let cut = StorePos::tail(&tx).unwrap().get();

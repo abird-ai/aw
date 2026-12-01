@@ -3301,6 +3301,22 @@ async fn observed_children_fence_caller_writer_on_page_resume_and_disclosure() {
     };
     let modes = ["local Agent", "foreign Agent", "local Turn"];
     let admitted = Some(caller_writer.writer_epoch);
+    let timeline = |cursor, epoch| {
+        pager.turn_timeline_page(
+            &store,
+            actor,
+            &caller,
+            None,
+            turn_children_request(1, cursor),
+            epoch,
+            &cancel,
+        )
+    };
+    let fixed = timeline(None, admitted)
+        .unwrap()
+        .items
+        .remove(0)
+        .after_cursor;
     for mode in modes {
         let (empty, proof) = page(mode, admitted, None).unwrap();
         assert!(empty.items.is_empty());
@@ -3336,10 +3352,44 @@ async fn observed_children_fence_caller_writer_on_page_resume_and_disclosure() {
             .unwrap()
             .writer_epoch
     };
+    let q = turn_children_request(1, None);
+    let prepare = || {
+        pager
+            .prepare_turn_timeline(
+                &store,
+                actor,
+                &caller,
+                Some((&target, [2; 32], target_writer)),
+                q.clone(),
+                admitted,
+                &cancel,
+            )
+            .unwrap()
+    };
+    let finish = |epoch, plan| {
+        pager.finish_turn_timeline(
+            &store,
+            actor,
+            &caller,
+            Some((&target, [2; 32], target_writer)),
+            &q,
+            epoch,
+            plan,
+            aw_store::TurnPageDecision::Full,
+            &cancel,
+        )
+    };
+    let old = prepare();
+    let back = prepare();
     let remote = transfer(
         caller_writer.writer_epoch,
         &routed_writer_peer(&store, actor),
     );
+    assert!(matches!(
+        finish(admitted, old),
+        Err(Error::Denied("Turn timeline page unavailable"))
+    ));
+    assert!(timeline(Some(fixed.clone()), admitted).is_err());
     for (mode, cursor, _, direct) in &pages {
         for epoch in [admitted, Some(remote)] {
             assert!(page(mode, epoch, None).is_err());
@@ -3349,6 +3399,12 @@ async fn observed_children_fence_caller_writer_on_page_resume_and_disclosure() {
         assert_eq!(scope(mode, None).unwrap(), *direct);
     }
     let returned = Some(transfer(remote, &caller_writer.writer_node_id));
+    assert!(matches!(
+        finish(returned, back),
+        Err(Error::Denied("Turn timeline page unavailable"))
+    ));
+    assert!(timeline(Some(fixed), returned).is_err());
+    assert!(timeline(None, returned).is_ok());
     for (mode, cursor, proof, direct) in pages {
         assert!(scope(mode, admitted).is_err());
         assert!(page(mode, admitted, None).is_err());
@@ -3463,11 +3519,52 @@ fn routed_agent_children_recheck_target_writer_on_empty_pages_resume_and_proofs(
             .unwrap()
             .writer_epoch
     };
+    let q = turn_children_request(1, None);
+    let prepare = |writer| {
+        pager
+            .prepare_turn_timeline(
+                &store,
+                owner,
+                &caller,
+                Some((&target, [2; 32], writer)),
+                q.clone(),
+                Some(1),
+                &cancel,
+            )
+            .unwrap()
+    };
+    let finish = |writer, plan| {
+        pager.finish_turn_timeline(
+            &store,
+            owner,
+            &caller,
+            Some((&target, [2; 32], writer)),
+            &q,
+            Some(1),
+            plan,
+            aw_store::TurnPageDecision::Full,
+            &cancel,
+        )
+    };
+    let old = prepare(epoch);
+    let back = prepare(epoch);
     let remote = transfer(epoch, &node);
+    assert!(matches!(
+        finish(epoch, old),
+        Err(Error::Denied("Turn timeline page unavailable"))
+    ));
     assert!(page(remote, None).is_err());
     assert!(proof(remote).is_err());
     assert!(matches!(finite(remote, job), Err(Error::Denied(_))));
     let returned = transfer(remote, &writer.writer_node_id);
+    assert!(matches!(
+        finish(returned, back),
+        Err(Error::Denied("Turn timeline page unavailable"))
+    ));
+    assert!(finish(returned, prepare(returned))
+        .unwrap()
+        .items
+        .is_empty());
     assert!(page(epoch, None).is_err());
     assert!(proof(epoch).is_err());
     assert!(matches!(finite(epoch, job), Err(Error::Conflict(_))));
@@ -4624,6 +4721,18 @@ async fn routed_turn_children_legacy_prefix_binds_original_view_and_node_release
     release(true);
     let pager = JobRootPager::new("routed-legacy".into()).unwrap();
     let cancel = CancellationToken::new();
+    let order = || {
+        store.turn_timeline_order(
+            &viewer,
+            caller.canonical_ref(),
+            target.canonical_ref(),
+            &cancel,
+        )
+    };
+    assert_eq!(
+        order().unwrap(),
+        [format!("{}/t:1", target.canonical_ref())]
+    );
     let page = |target: &AgentExecutionBinding, cursor| {
         pager.routed_turn_children_page(
             &store,
@@ -4661,6 +4770,20 @@ async fn routed_turn_children_legacy_prefix_binds_original_view_and_node_release
     let tree_scope = |(caller, foreign)| {
         pager.turn_tree_scope(&store, &viewer, caller, foreign, 1, [1; 32], None, &cancel)
     };
+    let timeline = |cursor| {
+        pager.turn_timeline_page(
+            &store,
+            &viewer,
+            &caller,
+            Some((&target, [2; 32], 1)),
+            turn_children_request(1, cursor),
+            None,
+            &cancel,
+        )
+    };
+    let initial = timeline(None).unwrap().items.remove(0).after_cursor;
+    let end = |token: &String| timeline(Some(token.clone())).map(|p| p.items.is_empty());
+    assert!(end(&initial).unwrap());
     let inherited = roots.map(|(caller, foreign)| {
         let tree = |cursor, writer, inclusive| {
             pager.turn_tree_page(
@@ -4699,14 +4822,23 @@ async fn routed_turn_children_legacy_prefix_binds_original_view_and_node_release
     store.create(owner, "unrelated", binding()).unwrap();
     assert_eq!(scope().unwrap(), empty.proof);
     assert_eq!(roots.map(|root| tree_scope(root).unwrap()), inherited);
+    assert!(end(&initial).unwrap());
     assert_eq!(local_scope().unwrap(), local_before.proof);
     release(false);
     assert!(local_scope().is_err());
+    assert!(end(&initial).is_err());
+    assert!(matches!(
+        order(),
+        Err(Error::Denied("Turn timeline order unavailable"))
+    ));
     assert!(scope().is_err());
     for root in roots {
         assert!(tree_scope(root).is_err());
     }
     release(true);
+    assert!(end(&initial).is_err());
+    let renewed = timeline(None).unwrap().items.remove(0).after_cursor;
+    assert!(end(&renewed).unwrap());
     for (root, before) in roots.into_iter().zip(inherited) {
         assert_ne!(tree_scope(root).unwrap(), before);
     }
@@ -4715,10 +4847,21 @@ async fn routed_turn_children_legacy_prefix_binds_original_view_and_node_release
     let restored = scope().unwrap();
     assert_ne!(restored, empty.proof);
     share(&origin, SessionParticipationPermissions::default());
+    assert!(end(&renewed).is_err());
+    assert!(matches!(
+        order(),
+        Err(Error::Denied("Turn timeline order unavailable"))
+    ));
     assert!(scope().is_err());
     share(&origin, SessionParticipationPermissions::VIEW_ONLY);
+    assert!(end(&renewed).is_err());
+    assert!(timeline(None).is_ok());
     assert_ne!(scope().unwrap(), restored);
     assert_ne!(local_scope().unwrap(), local_restored);
+    assert_eq!(
+        order().unwrap(),
+        [format!("{}/t:1", target.canonical_ref())]
+    );
 }
 
 #[tokio::test]
@@ -4960,6 +5103,15 @@ async fn routed_turn_children_deny_composite_sealed_manifest_but_not_local_turns
         ));
     }
     assert!(routed(&source).is_ok()); // original execution has a node disclosure generation
+    assert!(matches!(
+        store.turn_timeline_order(
+            &owner,
+            caller.canonical_ref(),
+            target.canonical_ref(),
+            &cancel
+        ),
+        Err(Error::Denied("Turn timeline order unavailable"))
+    ));
     let point = |agent: &AgentExecutionBinding| {
         store.committed_turn_fact(
             &owner,
@@ -8876,9 +9028,35 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
     assert_eq!(observation.status, TurnStatus::Completed);
     assert_eq!(observation.attachment, TurnAttachment::Conflict);
     assert!(!observation.provider_dispatch_unknown);
+    assert_eq!(
+        store
+            .turn_timeline_order(&actor, &agent_ref, &agent_ref, &CancellationToken::new())
+            .unwrap(),
+        [turn_ref.clone()],
+        "a retained result need not be the branch head"
+    );
     let fact = store
         .committed_turn_fact(&actor, &agent_ref, &turn_ref)
         .unwrap();
+    let timeline = JobRootPager::new("paid-result".into())
+        .unwrap()
+        .turn_timeline_snapshot(
+            &store,
+            &actor,
+            &turn_children_owner(&binding),
+            None,
+            turn_children_request(1, None),
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(timeline.next_cursor.is_none());
+    assert_eq!(timeline.items.len(), 1);
+    assert_eq!(
+        timeline.items[0].status,
+        aw_store::TurnTimelineStatus::Local(TurnStatus::Completed)
+    );
+    assert_eq!(timeline.items[0].fact.as_ref(), Some(&fact));
     assert!(!fact.inherited);
     assert_eq!(fact.provenance.unwrap().original_agent, agent_ref);
     let result = observation.result.unwrap();

@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) mod source;
 mod turn_children;
 mod turn_fact;
+pub(crate) mod turn_order;
 pub(crate) use turn_children::turn_children_origin;
 pub use turn_fact::CommittedTurnFact;
 
@@ -2717,6 +2718,8 @@ mod tests {
     use std::path::PathBuf;
 
     mod turn_fact;
+    mod turn_order;
+    mod turn_pages;
     mod turn_timeline;
 
     fn binding() -> SessionBinding {
@@ -2988,6 +2991,15 @@ mod tests {
         assert!(matches!(
             store.committed_turn_fact(&owner, &target, &format!("{target}/t:1")),
             Err(Error::Denied("committed Turn fact unavailable"))
+        ));
+        assert!(matches!(
+            store.turn_timeline_order(
+                &owner,
+                &target,
+                &target,
+                &aw_agent_core::CancellationToken::new()
+            ),
+            Err(Error::Denied("Turn timeline order unavailable"))
         ));
     }
 

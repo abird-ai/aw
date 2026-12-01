@@ -7,7 +7,9 @@
 //! JobManager.
 
 mod pager;
-pub use pager::JobRootPager;
+pub use pager::{
+    JobRootPager, PreparedTurnTimeline, TurnPageDecision, TurnTimelineItem, TurnTimelinePage,
+};
 
 use crate::store_scope::StorePos;
 use crate::{
