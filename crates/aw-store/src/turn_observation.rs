@@ -11,6 +11,33 @@ use serde::{Deserialize, Serialize};
 /// Maximum UTF-8 bytes of public answer returned by one Turn observation.
 pub const MAX_TURN_ANSWER_BYTES: usize = 64 * 1024;
 
+/// Turn allocation is Session-wide; execution custody is branch-local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentBranchActivity {
+    pub next_turn: u64,
+    /// An unresolved active-run pointer still excludes idle history reads.
+    pub has_active_run: bool,
+    pub active_turn: Option<u64>,
+}
+
+pub(super) fn running_turn_in(
+    c: &Connection,
+    session: &str,
+    branch: &str,
+    run: Option<&str>,
+) -> Result<Option<u64>> {
+    let Some(run) = run else {
+        return Ok(None);
+    };
+    db(c.query_row(
+        "SELECT turn_id FROM runs
+         WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running'",
+        params![run, session, branch],
+        |row| row.get(0),
+    )
+    .optional())
+}
+
 /// Original durable run status, independent of attachment or provider uncertainty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -273,6 +300,40 @@ pub(crate) fn turn_in(
 }
 
 impl SessionStore {
+    /// Read one exact branch's activity under both the Session tree and Agent View gates.
+    pub fn agent_branch_activity(
+        &self,
+        actor: &PrincipalId,
+        session: &str,
+        branch: &str,
+    ) -> Result<AgentBranchActivity> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        context::authorize_tree(&tx, session, actor)?;
+        let (next_turn, run): (u64, Option<String>) = db(tx
+            .query_row(
+                "SELECT s.next_turn,b.active_run FROM branches b JOIN sessions s ON s.id=b.session_id
+                 WHERE b.id=?1 AND b.session_id=?2",
+                params![branch, session],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional())?
+        .ok_or(Error::Denied("Agent branch is unavailable"))?;
+        agent_owner::authorize_permission(
+            &tx,
+            actor,
+            agent_owner::AgentKey::new(session, branch),
+            AgentPermission::View,
+        )?;
+        let active_turn = running_turn_in(&tx, session, branch, run.as_deref())?;
+        db(tx.commit())?;
+        Ok(AgentBranchActivity {
+            next_turn,
+            has_active_run: run.is_some(),
+            active_turn,
+        })
+    }
+
     /// Observe an exact canonical Turn using fresh origin, target and original
     /// context disclosure authority in one read transaction.
     ///

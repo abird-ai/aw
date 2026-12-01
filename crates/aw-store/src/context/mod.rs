@@ -520,22 +520,6 @@ pub(crate) fn history_from_projected_nodes(
             _ => context_blocks.push(block(c, &n, turns.len())?),
         }
     }
-    let imported: i64 = db(c.query_row(
-        "SELECT import_review_needed FROM sessions WHERE id=?1",
-        [&s.id],
-        |r| r.get(0),
-    ))?;
-    let physical_root = key(&s.binding)?;
-    let active: i64 =
-        if crate::subagents::model_only_child_can_ignore_parent_hazard(c, &s.id, &physical_root)? {
-            0
-        } else {
-            db(c.query_row(
-                "SELECT count(*) FROM hazards WHERE root_key=?1 AND state<>'settled'",
-                [&physical_root],
-                |r| r.get(0),
-            ))?
-        };
     Ok(HistoryState {
         version: 2,
         turns,
@@ -544,8 +528,28 @@ pub(crate) fn history_from_projected_nodes(
         summary,
         compacted_through: 0,
         summary_provenance_sha256: None,
-        needs_reconciliation: active > 0 || imported != 0,
+        needs_reconciliation: needs_reconciliation_in(c, s)?,
     })
+}
+
+pub(crate) fn needs_reconciliation_in(c: &Connection, s: &SessionInfo) -> Result<bool> {
+    let imported: i64 = db(c.query_row(
+        "SELECT import_review_needed FROM sessions WHERE id=?1",
+        [&s.id],
+        |r| r.get(0),
+    ))?;
+    let physical_root = key(&s.binding)?;
+    let hazard: bool =
+        if crate::subagents::model_only_child_can_ignore_parent_hazard(c, &s.id, &physical_root)? {
+            false
+        } else {
+            db(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hazards WHERE root_key=?1 AND state<>'settled')",
+                [&physical_root],
+                |r| r.get(0),
+            ))?
+        };
+    Ok(hazard || imported != 0)
 }
 
 pub(crate) fn projected_history(

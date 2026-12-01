@@ -272,7 +272,8 @@ pub use subagents::*;
 #[cfg(feature = "pipelines")]
 pub use teams::*;
 pub use turn_observation::{
-    AgentTurnResult, AgentTurnView, TurnAttachment, TurnStatus, MAX_TURN_ANSWER_BYTES,
+    AgentBranchActivity, AgentTurnResult, AgentTurnView, TurnAttachment, TurnStatus,
+    MAX_TURN_ANSWER_BYTES,
 };
 pub use types::*;
 pub use vault_grants::{
@@ -1582,10 +1583,7 @@ impl SessionStore {
         session_in(&c, session)
     }
 
-    /// Monotonic public revision for one authoritative Agent Session/branch.
-    /// It derives from the existing immutable Session audit stream, so queue,
-    /// control, journal and reconciliation facts can advance observation without
-    /// creating a second Agent lifecycle table.
+    /// Session-authorized run lookup. Accepts either a branch ID or name.
     pub fn active_turn_for_branch(
         &self,
         actor: &PrincipalId,
@@ -1595,18 +1593,7 @@ impl SessionStore {
         let c = self.connection()?;
         context::authorize_tree(&c, session, actor)?;
         let branch = branch_in(&c, session, branch)?;
-        let Some(run) = branch.active_run else {
-            return Ok(None);
-        };
-        let turn: Option<u64> = db(c
-            .query_row(
-                "SELECT turn_id FROM runs
-                 WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running'",
-                params![run, session, branch.id],
-                |row| row.get(0),
-            )
-            .optional())?;
-        Ok(turn)
+        turn_observation::running_turn_in(&c, session, &branch.id, branch.active_run.as_deref())
     }
 
     pub fn authorize_agent_permission(
@@ -2166,21 +2153,7 @@ impl SessionStore {
     ) -> Result<SessionView> {
         let mut connection = self.connection()?;
         let c = db(connection.transaction_with_behavior(TransactionBehavior::Deferred))?;
-        let branch = branch_in(&c, session_id, branch_id)?;
-        if branch.id != branch_id {
-            return Err(Error::Denied("Agent view requires an exact branch ID"));
-        }
-        agent_owner::authorize_access(
-            &c,
-            actor,
-            agent_owner::AgentKey::new(session_id, branch_id),
-            SessionParticipationAction::View,
-        )?;
-        if branch.active_run.is_some() {
-            return Err(Error::Conflict(
-                "branch has an active or unreconciled owner run",
-            ));
-        }
+        let branch = idle_agent_branch_in(&c, actor, session_id, branch_id)?;
         let session = session_in(&c, session_id)?;
         let history = history_in(&c, &session, &branch)?;
         Conversation::from_history(session.binding.system_prompt.clone(), &history)?;
@@ -2189,6 +2162,20 @@ impl SessionStore {
             branch,
             history,
         })
+    }
+
+    /// The idle branch's reconciliation flag, without reading conversation history.
+    /// This observation is not admission, hazard settlement or history validation.
+    pub fn idle_agent_needs_reconciliation(
+        &self,
+        actor: &PrincipalId,
+        session_id: &str,
+        branch_id: &str,
+    ) -> Result<bool> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        idle_agent_branch_in(&tx, actor, session_id, branch_id)?;
+        context::needs_reconciliation_in(&tx, &session_in(&tx, session_id)?)
     }
 
     pub fn activate(
@@ -5276,6 +5263,30 @@ pub(crate) fn nodes_in(c: &Connection, session: &str) -> Result<Vec<Node>> {
         .collect::<rusqlite::Result<Vec<_>>>())?;
     ids.iter().map(|n| node_in(c, session, n)).collect()
 }
+fn idle_agent_branch_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    session_id: &str,
+    branch_id: &str,
+) -> Result<BranchInfo> {
+    let branch = branch_in(c, session_id, branch_id)?;
+    if branch.id != branch_id {
+        return Err(Error::Denied("Agent view requires an exact branch ID"));
+    }
+    agent_owner::authorize_access(
+        c,
+        actor,
+        agent_owner::AgentKey::new(session_id, branch_id),
+        SessionParticipationAction::View,
+    )?;
+    if branch.active_run.is_some() {
+        return Err(Error::Conflict(
+            "branch has an active or unreconciled owner run",
+        ));
+    }
+    Ok(branch)
+}
+
 fn read_branch_view_in(
     c: &Connection,
     actor: &PrincipalId,
@@ -5908,8 +5919,68 @@ mod session_view_regressions {
     }
 
     #[test]
+    fn branch_activity_needs_both_gates_and_never_loads_a_sibling() {
+        let (store, owner, session, branch) = read_fixture();
+        let member = PrincipalId::new("activity-reader").unwrap();
+        let sibling = store
+            .fork(&owner, &session.id, "sibling", &session.root_node)
+            .unwrap();
+        let read = |viewer, id: &str| store.agent_branch_activity(viewer, &session.id, id);
+        let idle = AgentBranchActivity {
+            next_turn: session.next_turn,
+            has_active_run: false,
+            active_turn: None,
+        };
+        assert_eq!(read(&owner, &sibling.id).unwrap(), idle);
+        assert!(matches!(read(&owner, &branch.name), Err(Error::Denied(_))));
+        store
+            .grant(&owner, &session.id, &member, Some(false))
+            .unwrap();
+        assert!(store.session(&member, &session.id).is_ok());
+        assert!(matches!(read(&member, &branch.id), Err(Error::Denied(_))));
+        let rev = store
+            .agent_public_revision(&owner, &session.id, &branch.id)
+            .unwrap();
+        store
+            .set_agent_collaboration_access(
+                &owner,
+                &session.id,
+                &branch.id,
+                &member,
+                SessionParticipationPermissions::VIEW_ONLY,
+                rev,
+            )
+            .unwrap();
+        assert_eq!(read(&member, &branch.id).unwrap(), idle);
+        store.grant(&owner, &session.id, &member, None).unwrap();
+        store
+            .authorize_agent_access(
+                &member,
+                &session.id,
+                &branch.id,
+                SessionParticipationAction::View,
+            )
+            .unwrap();
+        assert!(matches!(read(&member, &branch.id), Err(Error::Denied(_))));
+
+        // A directory read trips on the sibling. The exact branch read must not.
+        store.connection().unwrap().execute_batch(
+            "CREATE TEMP VIEW branches AS SELECT id,session_id,name,head,revision,created_at,
+             CASE WHEN name='sibling' THEN json('not-json') ELSE active_run END AS active_run FROM main.branches"
+        ).unwrap();
+        assert!(store.branches(&owner, &session.id).is_err());
+        assert_eq!(read(&owner, &branch.id).unwrap(), idle);
+    }
+
+    #[test]
     fn branch_view_preserves_active_run_fence_and_inspectable_unreconciled_history() {
         let (store, actor, session, branch) = read_fixture();
+        let flag =
+            |viewer, id: &str| store.idle_agent_needs_reconciliation(viewer, &session.id, id);
+        assert!(!flag(&actor, &branch.id).unwrap());
+        assert!(matches!(flag(&actor, &branch.name), Err(Error::Denied(_))));
+        let other = PrincipalId::new("no-agent-view").unwrap();
+        assert!(matches!(flag(&other, &branch.id), Err(Error::Denied(_))));
         {
             let c = store.connection().unwrap();
             c.execute(
@@ -5922,6 +5993,17 @@ mod session_view_regressions {
             store.read_branch_view(&actor, &session.id, &branch.id),
             Err(Error::Conflict(_))
         ));
+        assert!(matches!(flag(&actor, &branch.id), Err(Error::Conflict(_))));
+        assert_eq!(
+            store
+                .agent_branch_activity(&actor, &session.id, &branch.id)
+                .unwrap(),
+            AgentBranchActivity {
+                next_turn: session.next_turn,
+                has_active_run: true,
+                active_turn: None
+            }
+        );
         assert!(store.branches(&actor, &session.id).unwrap()[0]
             .active_run
             .is_some());
@@ -5953,6 +6035,16 @@ mod session_view_regressions {
                 .history
                 .needs_reconciliation
         );
+
+        // Fail every payload projection without changing any durable node.
+        store.connection().unwrap().execute_batch(
+            "CREATE TEMP VIEW nodes AS SELECT seq,id,session_id,parent_id,kind,actor,created_at,
+             json('not-json') AS payload FROM main.nodes",
+        ).unwrap();
+        assert!(flag(&actor, &branch.id).unwrap());
+        assert!(store
+            .read_agent_branch_view(&actor, &session.id, &branch.id)
+            .is_err());
     }
 
     #[test]

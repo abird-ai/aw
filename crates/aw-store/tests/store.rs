@@ -8079,9 +8079,16 @@ async fn possible_write_recovery_blocks_other_sessions_at_same_root() {
             .history
             .needs_reconciliation
     );
+    let idle_blocked = || {
+        store
+            .idle_agent_needs_reconciliation(&actor, &other.id, &branch.id)
+            .unwrap()
+    };
+    assert!(idle_blocked());
     h.acknowledge("manually inspected this workspace".into())
         .await
         .unwrap();
+    assert!(!idle_blocked());
     assert!(
         !store
             .activate(&actor, &other.id, &branch.id)

@@ -315,6 +315,11 @@ impl Tool for NativeList {
                 assert!(row.contains("provenance="), "{row}");
             }
             assert!(rows[4].contains("agent running"), "{}", rows[4]);
+            assert!(
+                rows[4].contains(&format!(" current_turn=t:{} ", ctx.turn_id)),
+                "{}",
+                rows[4]
+            );
             let root_cursor = cursor.as_deref().unwrap();
             let turn_children = |anchor: &str, cursor: Option<&str>| {
                 self.runtime.list_turn_children(&ctx, anchor, one(cursor))

@@ -864,31 +864,27 @@ impl Router {
     }
 
     fn snapshot(&self, target: &Target) -> Result<(u64, String)> {
+        let (Target::Agent { binding, .. } | Target::Turn { binding, .. }) = target;
+        let activity = self.store.agent_branch_activity(
+            &self.actor,
+            &binding.session_id,
+            &binding.branch_id,
+        )?;
         match target {
-            Target::Agent { canonical, binding } => {
-                let session = self.store.session(&self.actor, &binding.session_id)?;
-                let branch = self
-                    .store
-                    .branches(&self.actor, &binding.session_id)?
-                    .into_iter()
-                    .find(|branch| branch.id == binding.branch_id)
-                    .ok_or(Error::Denied("Agent branch is unavailable"))?;
-                let active_turn = self.store.active_turn_for_branch(
-                    &self.actor,
-                    &binding.session_id,
-                    &binding.branch_id,
-                )?;
-                let needs_reconciliation = if branch.active_run.is_none() {
-                    self.view(&self.actor, binding)?
-                        .history
-                        .needs_reconciliation
+            Target::Agent { canonical, .. } => {
+                let needs_reconciliation = if !activity.has_active_run {
+                    self.store.idle_agent_needs_reconciliation(
+                        &self.actor,
+                        &binding.session_id,
+                        &binding.branch_id,
+                    )?
                 } else {
                     false
                 };
                 let revision = self.revision(binding)?;
                 let (state, queued) =
-                    self.agent_state(binding, branch.active_run.is_some(), needs_reconciliation)?;
-                let current_turn = active_turn.unwrap_or(session.next_turn);
+                    self.agent_state(binding, activity.has_active_run, needs_reconciliation)?;
+                let current_turn = activity.active_turn.unwrap_or(activity.next_turn);
                 Ok((
                     revision,
                     format!(
@@ -897,25 +893,10 @@ impl Router {
                 ))
             }
             Target::Turn {
-                canonical,
-                binding,
-                turn,
+                canonical, turn, ..
             } => {
-                let session = self.store.session(&self.actor, &binding.session_id)?;
-                let branch = self
-                    .store
-                    .branches(&self.actor, &binding.session_id)?
-                    .into_iter()
-                    .find(|branch| branch.id == binding.branch_id)
-                    .ok_or(Error::Denied("Agent branch is unavailable"))?;
                 let revision = self.revision(binding)?;
-                let active_turn = self.store.active_turn_for_branch(
-                    &self.actor,
-                    &binding.session_id,
-                    &binding.branch_id,
-                )?;
-
-                if active_turn == Some(*turn) {
+                if activity.active_turn == Some(*turn) {
                     let cancelling = self
                         .store
                         .actor_control_list(&self.actor, &binding.session_id)?
@@ -942,7 +923,7 @@ impl Router {
 
                 // A queued future Input is observable even while an earlier Turn
                 // is active. It is waiting, never a synthetic blocked Turn.
-                if *turn == session.next_turn {
+                if *turn == activity.next_turn {
                     let waiting = self.queue_facts(binding)?.iter().any(|fact| {
                         matches!(
                             fact.state,
@@ -957,7 +938,7 @@ impl Router {
                 // Transcript history is read only once this branch has no active
                 // owner run; active execution ownership is never acquired for
                 // observation.
-                if branch.active_run.is_none() {
+                if !activity.has_active_run {
                     let view = self.view(&self.actor, binding)?;
                     if let Some(record) =
                         view.history.turns.iter().find(|record| record.id == *turn)
@@ -3750,8 +3731,10 @@ mod tests {
             .reserve_finite(&finite_owner, &finite_ref, 8)
             .unwrap();
 
+        // A history-only import is listed, but its Agent status stays blocked pending review.
+        let export = store.export_jsonl(&actor, &first_session.id).unwrap();
         let (second_session, second_branch) =
-            store.create(&actor, "second Agent", binding()).unwrap();
+            store.import_jsonl(&actor, &export, binding()).unwrap();
         let second = store
             .agent_binding(&actor, &second_session.id, &second_branch.id)
             .unwrap();
@@ -3776,6 +3759,29 @@ mod tests {
             first_page.items[0].reference,
             Router::canonical(&second),
             "newer Agent creation must sort above an earlier finite reservation"
+        );
+        let reference = &first_page.items[0].reference;
+        let status = router
+            .get(
+                &ctx,
+                AgentJobGet {
+                    reference: reference.clone(),
+                    revision: None,
+                    wait_ms: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = store
+            .agent_public_revision(&actor, &second_session.id, &second_branch.id)
+            .unwrap();
+        assert_eq!(
+            status.content,
+            format!(
+                "{reference} agent blocked rev={revision} current_turn=t:{} queued=0",
+                second_session.next_turn
+            )
         );
         assert_eq!(first_page.items[1].reference, finite_ref);
         let cursor = first_page
