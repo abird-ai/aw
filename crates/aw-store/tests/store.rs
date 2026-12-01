@@ -177,10 +177,38 @@ fn mixed_job_exposure_positions_interleave_agents_and_finite_jobs_without_duplic
     let second_position = store.agent_job_exposure_position(&actor, &second).unwrap();
     assert!(second_position > reserved.position);
 
+    let live = |before| {
+        store
+            .job_exposure_page(&actor, &first, "generation-a", before, 1)
+            .unwrap()
+    };
+    let pager = JobRootPager::new("generation-a".into()).unwrap();
+    let fixed = |cursor| {
+        pager
+            .page(
+                &store,
+                &actor,
+                &first,
+                aw_tools::jobs_list::JobListRequest {
+                    cursor,
+                    limit: 1,
+                    authority_fingerprint: [1; 32],
+                },
+            )
+            .unwrap()
+    };
+    let boundary = live(None)[0].position;
+    assert_eq!(boundary, second_position);
+    let cursor = fixed(None).next_cursor.unwrap();
+
     let published = store
         .finite_job_exposure_publish(&actor, &first, "generation-a", &finite_ref)
         .unwrap();
     assert_eq!(published.state, FiniteExposureState::Published);
+    assert_eq!(live(Some(boundary))[0].canonical_ref, finite_ref);
+    let resumed = fixed(Some(cursor));
+    assert_eq!(resumed.items[0].reference, first_agent_ref);
+    assert!(resumed.next_cursor.is_none());
     assert_eq!(
         published.position, reserved.position,
         "publication must retain its pre-effect reservation position"
@@ -5551,6 +5579,13 @@ fn mixed_root_cursor_rechecks_restore_generation_and_live_view_rights() {
         &peer_branch.id,
         SessionParticipationPermissions::VIEW_ONLY,
     );
+    let live = |before| {
+        store
+            .job_exposure_page(&viewer, &origin, "restore-fixture", before, 1)
+            .unwrap()
+    };
+    let before = Some(live(None)[0].position);
+    assert_eq!(live(before)[0].canonical_ref, older);
     let cursor = page(&viewer, None).unwrap().next_cursor.unwrap();
     assert_eq!(
         page(&viewer, Some(cursor.clone())).unwrap().items[0].reference,
@@ -5562,6 +5597,7 @@ fn mixed_root_cursor_rechecks_restore_generation_and_live_view_rights() {
         SessionParticipationPermissions::default(),
     );
     assert!(page(&viewer, Some(cursor)).unwrap().items.is_empty());
+    assert!(live(before).is_empty());
 }
 
 #[cfg(unix)]

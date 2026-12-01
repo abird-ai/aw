@@ -828,16 +828,16 @@ fn visible_projection_page(
 }
 
 fn mixed_projection_page(
-    connection: &rusqlite::Connection,
+    tx: &rusqlite::Transaction<'_>,
     actor: &PrincipalId,
     actual: &AgentBindingInfo,
     generation: &str,
     range: RootRange,
     limit: usize,
 ) -> Result<Vec<JobExposureListItem>> {
-    let mut rows = visible_projection_page(connection, actor, actual, "agent", "", range, limit)?;
+    let mut rows = visible_projection_page(tx, actor, actual, "agent", "", range, limit)?;
     rows.extend(visible_projection_page(
-        connection, actor, actual, "finite", generation, range, limit,
+        tx, actor, actual, "finite", generation, range, limit,
     )?);
     rows.sort_by(|a, b| {
         b.position
@@ -885,6 +885,10 @@ impl SessionStore {
         Ok(binding)
     }
 
+    /// Live Store seek in descending exposure order. Each call reads one snapshot;
+    /// `before` is an exclusive position, not a publication cut or an access grant.
+    /// A reservation published between calls can appear below an earlier position.
+    /// For fixed-cut Jobs traversal use [`JobRootPager::page`].
     pub fn job_exposure_page(
         &self,
         actor: &PrincipalId,
@@ -900,10 +904,11 @@ impl SessionStore {
         if before == Some(0) {
             return Err(Error::Denied("invalid mixed Job exposure page cursor"));
         }
-        let connection = self.connection()?;
-        let actual = authoritative_binding(&connection, actor, binding)?;
-        mixed_projection_page(
-            &connection,
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let actual = authoritative_binding(&tx, actor, binding)?;
+        let rows = mixed_projection_page(
+            &tx,
             actor,
             &actual,
             generation,
@@ -912,7 +917,9 @@ impl SessionStore {
                 published_through: None,
             },
             limit,
-        )
+        )?;
+        db(tx.commit())?;
+        Ok(rows)
     }
 
     pub fn finite_job_exposure_reserve(
