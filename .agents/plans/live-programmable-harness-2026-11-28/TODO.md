@@ -7609,3 +7609,62 @@ Local `main`, base `f9afafd`; 42 owned paths. Implementation commits in dependen
 | `45913c6` | Native and wire Turn timeline listing | 11 journaled CLI tests |
 
 `job-3782-1235`, Rust/Cargo 1.95.0, locked/offline. The attribution generation field is first consumed by the pager in the third unit. Earlier sections record the broader final-source checks and their limits. Signed local checkpoint only; no push or release.
+
+## Live Store position compatibility
+
+Keep `SessionStore::job_exposure_page`: it is public, although its only in-tree caller at `26dbb00` is a Store test. Its exclusive numeric position seeks **current** visible roots in reservation/Agent-creation order. A reservation published between calls may appear below the prior position. The authenticated `JobRootPager::page` cursor excludes that late publication. Neither kind of continuation grants View.
+
+The [raw page](../../../crates/aw-store/src/job_exposure.rs) now checks the binding and reads both projections in one SQLite read transaction per call; the shared helper requires a transaction. No change to the API, wire format, cursor, schema or cross-call semantics.
+
+**Verified** (`job-3782-1265`, Rust/Cargo 1.95.0, locked/offline): 2 Store `--test store mixed_` tests and 11 default CLI `--test jobs_list` tests passed; strict `aw-store --lib` Clippy and scoped rustfmt passed. The two Store fixtures compare late publication and View revocation across both APIs. No concurrent-writer stress or workspace-wide run.
+
+**Next review finding:** mixed-root Agent rows still call `router.get` in [the adapter](../../../crates/aw-tools-adapter/src/jobs_list.rs). The [durable Agent snapshot](../../../src/agent_jobs.rs) rebuilds idle branch history to obtain `needs_reconciliation`; only status is returned. A metadata-only replacement must preserve idle/running/blocked state, revision, current Turn, queue count and their authority. The child-list lifecycle alone is not equivalent. This finding is separate from the position fix.
+
+## Idle Agent status without history projection
+
+Mixed-root List and root Get use the same [durable Agent status renderer](../../../src/agent_jobs.rs). It now calls `SessionStore::idle_agent_needs_reconciliation` instead of rebuilding the branch history to read one flag. The [Store read](../../../crates/aw-store/src/lib.rs) shares the full view’s exact branch ID, current Agent View and no-active-run checks in a read transaction. The [shared flag](../../../crates/aw-store/src/context/mod.rs) uses import review and unsettled hazards at the binding’s physical root, including the existing model-only child exception. No history node payload is needed. This is not history validation, admission or reconciliation.
+
+No change to root state precedence, current Turn, revision, queued count, Queue/Control ownership, history Read, Turn Get or cursor bytes. The entire multi-owner root row is not a new atomic snapshot.
+
+**Verified** (Rust/Cargo 1.95.0, locked/offline; `job-3782-1298`, `job-3782-1308`):
+- 5 Store branch-view tests and 1 recovered-write test. A payload-read trap fails full history but not the flag. A real unsettled write blocks a different idle Session at the same root until explicit acknowledgement by the original owner.
+- 6 CLI library router tests, including an imported Agent with the exact blocked status row; 11 journaled Jobs tests each in default and durable-only builds; 1 recursive model-only delegation test. The initial binary router filter selected zero tests; the 6 ran on the library target.
+- Strict Store lib Clippy and scoped rustfmt/whitespace passed. CLI lib Clippy retained the existing `DriverCommand` size warning; durable-only retained its existing dead-code warnings. No workspace-wide or performance qualification.
+
+**Next local review:** follow a finite Job owned by another Agent through the mixed-root page. The Store selects project-visible references; the adapter tries the caller’s finite host and treats a denied lookup like retirement. Verify returned and first-omitted rows against the original owner before changing behavior. Keep flat local refs and cursor bytes unchanged.
+
+## Mixed-root foreign finite Job review
+
+At `26dbb00` the selector-free list asked the caller’s JobHost about another Agent’s finite Job, treated the denial as retirement and discarded the first omitted ref. Two journaled Agents reproduced both the missing Graph on a wide page and a resume that returned only a new marker (`job-3782-1318`). That was an omission, not a demonstrated payload leak; the 15 compatibility controls in `job-3782-1320` did not cover it.
+
+**Fixed locally:**
+- [x] The [Store draft](../../../crates/aw-store/src/job_exposure/mixed_roots.rs) keeps the ordered window and its first omitted ref at the original publication cut. Before release it rechecks the examined prefix, any relied-on EOF, current View, finite publication, relevant writer epochs and access to rendered Agent metadata. The raw position API, v2 cursor domain, format and seek order are unchanged.
+- [x] The [mixed renderer](../../../crates/aw-tools-adapter/src/jobs_list/mixed_roots.rs) uses the existing registered host and original manager for each examined foreign Job, including lookahead and byte decisions. Only proven retirement advances without a row. Missing registration denies the page; pending exposure requires retry. Foreign rows use canonical refs, caller-local rows stay flat. After the final Store check only local visibility, registration, observer, router slot and caller Read checks remain. No new directory, target grant, payload read or output credit.
+
+**Verification** — Rust/Cargo 1.95.0, `--locked --offline` (`job-3782-1376`):
+- 3 Store `--test store mixed_` cases, including View revoke/regrant and writer transfer/return between prepare and finish.
+- 367 adapter tests (`-p aw-tools-adapter --no-default-features`), including pending lookahead, real manager expiry and byte-limit rewind.
+- 6 CLI library router tests; 12 journaled `--test jobs_list` cases each with default and durable-only features. The two-host regression checks detached lookahead **and** returned row, resume and fresh wide order, absence of target List/Get/Read grants, untouched result streams and retirement. The native mixed listing also resumes a byte-limited prefix after reinstalling the same local router.
+- Strict Store/tools library and adapter all-target Clippy passed; CLI lib Clippy retained its existing `DriverCommand` size warning. Durable-only retained two existing dead-code warnings. Scoped rustfmt and whitespace checks passed.
+
+Unstaged on `26dbb00` alongside the live-position and idle-status changes. No schema change, commit or push. The page is not an atomic snapshot of every manager; no concurrent-writer stress, pinned-toolchain, workspace-wide or release qualification.
+
+## Exact branch activity for Agent and Turn status
+
+- [x] Mixed List and Agent/Turn Get no longer enumerate and hydrate every sibling branch to find one known branch ID. [`SessionStore::agent_branch_activity`](../../../crates/aw-store/src/turn_observation.rs) reads the Session's next Turn, the branch's active-run marker and its matching running Turn in one transaction. Requires both Session tree disclosure and exact Agent View. The name-or-ID Session lookup keeps its original policy and shares the running-Turn predicate.
+- [x] The [status renderer](../../../src/agent_jobs.rs) keeps an unresolved active-run marker distinct from idle: no settled history read just because the running Turn could not be found. Revision, queue/control, idle reconciliation and settled history still come from their original owners. This is not an atomic snapshot across them; no wire, cursor or schema change.
+- **Verified** on Rust/Cargo 1.95.0, locked/offline (`job-3782-1397`, `job-3782-1401`): 1 Store `--lib branch_activity` test (either gate alone denies; a test-only sibling projection error breaks directory enumeration but not the exact read), 5 `--lib branch_view_` tests including an unresolved active run, 6 CLI router and 4 actor-owner Jobs tests including Turn cancellation. All 12 journaled `--test jobs_list` cases passed each under default and durable-only features; the running Agent row reports the actual admitted Turn ID.
+- Strict Store library Clippy and scoped rustfmt/whitespace passed. CLI library Clippy and durable-only build retain the existing size/dead-code warnings. No end-to-end latency measurement or workspace-wide qualification. Unstaged on `26dbb00`.
+
+## Exact queue attribution in Jobs status
+
+- [x] Fixed a false `queued=1` on an empty Agent branch when its sibling had a pending Input (reproduced in `job-3782-1420`). Agent List/Get now count outstanding Inputs for the exact Session and branch across recipient sites. Session-wide inspection can still make that Agent **blocked**; it does not add the sibling’s Input to its count.
+- [x] Turn Get reports `waiting` for the observed next Turn only when a queue fact on that branch targets it. Pending Auto follows the observed allocator; pending Exact must match. Claimed/Accepted Auto stays on its claimed Turn. The [queue fact predicates](../../../crates/aw-store/src/actor_queue.rs) share pending-target matching with Claim. No change to acquisition, delivery, replay, grants, cursor bytes or the wire format.
+- **Verified** (Rust/Cargo 1.95.0, locked/offline; `job-3782-1427`, `job-3782-1433`): 5 Store `aw_p6_9b2_queue_` tests, 4 CLI actor-owner Jobs and 6 router tests. All 13 journaled `--test jobs_list` cases passed each with default and durable-only features. The two-branch test shows sibling and later-exact Inputs do not imply a waiting Turn; matching Inputs do. List/Get left all three Inputs pending. A subsequent explicit sibling claim blocked the other Agent without changing its queue count.
+- Strict Store library Clippy and scoped rustfmt/whitespace passed; CLI library Clippy and durable-only retain their existing warnings. The queue read remains owner-only and does not reserve a Turn or create a cross-owner atomic status snapshot. Local and unstaged on `26dbb00`.
+
+## Signed Jobs status and mixed-root checkpoint
+
+- [x] Four local signed implementation commits on `26dbb00`: `941adaf` exact branch activity and idle reconciliation; `5e955d3` branch/Turn queue attribution; `906ab3b` transactional live position seeks; `ca2ed9f` fixed-cut mixed roots through the original manager. Shared evidence is in this plan and the current handoff.
+- [x] Exercised each actual implementation tree in order (Rust/Cargo 1.95.0, locked/offline, `job-3782-1447`): branch activity and journaled mixed Agent status (2); journaled queue attribution (1); Store mixed position/restore (2); journaled foreign-manager mixed roots (1). Wider feature and Clippy runs for the combined implementation are recorded above.
+- Verified implementation signatures against the configured host signer. Scope: 19 Rust paths and two Markdown files; no push, release or wider qualification.
