@@ -117,6 +117,7 @@ impl JobsTool {
         let anchor = match arguments.get("scope").map(Value::as_str) {
             None if reference.is_none() => None, // Legacy mixed roots.
             None | Some(Some("children")) => Some(ListAnchor::parse(reference.unwrap_or("."))?),
+            Some(Some("turns")) => Some(ListAnchor::turns(reference.unwrap_or("."))?),
             Some(Some("tree")) => Some(ListAnchor::tree(reference.unwrap_or("."))?),
             _ => return Err(Error::Denied("unsupported jobs_list scope")),
         };
@@ -309,7 +310,7 @@ impl JobsTool {
                 name: "jobs_list".into(),
                 description: "Without ref or scope, list recent exposed Jobs. An Agent's work children are its visible delegated Agents and published finite Jobs, newest publication first. A Turn lists its published finite Jobs; an inherited Turn has none. A Graph lists Nodes in canonical ref order; a Process has none. Use . for the current Agent, or the full canonical ref for another Agent's Turn or finite Job. Foreign finite work is observed on its original live host. Status only; never reads or acknowledges output.".into(),
                 parameters: json!({"type":"object","properties":{
-                    "ref":ref_schema, "scope":{"type":"string","enum":["children","tree"],"description":"children is the default for an explicit ref. tree visits each visible work subtree before the next sibling, excluding the anchor and all Turns. With tree alone the anchor is the current Agent."},
+                    "ref":ref_schema, "scope":{"type":"string","enum":["children","tree","turns"],"description":"turns lists the selected Agent Turn timeline, newest admission first. children is the default for an explicit ref. tree visits each visible work subtree before the next sibling, excluding the anchor and all Turns. With tree or turns alone the anchor is the current Agent."},
                     "cursor":{"type":["string","null"],"minLength":1,"maxLength":512},
                     "limit":{"type":["integer","null"],"minimum":1,"maximum":self.runtime.job_list_limit().min(MAX_JOB_LIST_PAGE)}
                 },"additionalProperties":false}),
@@ -620,6 +621,11 @@ impl Tool for JobsTool {
                 JobsKind::List => {
                     let (anchor, page) = Self::list_request(arguments)?;
                     return match anchor {
+                        Some(ListAnchor::Turns(anchor)) => {
+                            self.runtime
+                                .list_agent_turns_with_host(&ctx, &host, anchor, page)
+                                .await
+                        }
                         Some(ListAnchor::AgentTree(anchor)) => {
                             self.runtime
                                 .list_agent_tree_with_host(&ctx, &host, anchor, page)

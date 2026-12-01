@@ -97,6 +97,21 @@ pub struct AgentWakeRecipient {
 
 pub type AgentEventFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
+/// Host-private draft. Rows are for byte measurement only; finish consumes
+/// the original Store plan. No callback or plan belongs in a wire cursor.
+pub trait TurnListDraft: Send {
+    fn row_count(&self) -> usize;
+    fn has_more(&self) -> bool;
+    fn row(&self, index: usize) -> Result<(String, &str)>;
+    /// Success authorizes the specified boundary (including zero fit), not
+    /// release without the caller's remaining callback-free host fences.
+    fn finish(
+        self: Box<Self>,
+        ctx: &ToolContext,
+        decision: aw_tools::jobs_list::TurnPageDecision,
+    ) -> Result<()>;
+}
+
 /// AW-hosted authoritative Agent/Turn router. Returning Ok(None) means the
 /// reference is not an Agent/Turn resource owned by this router and the adapter
 /// may continue with finite-Job resolution.
@@ -137,6 +152,18 @@ pub trait AgentJobRouter: Send + Sync {
     /// Retire its AgentListHost witness before replacing/removing the registration.
     fn foreign_list_host(&self, _ctx: &ToolContext, _target: &str) -> Result<AgentListHost> {
         Err(Error::Denied("foreign Agent child anchor unavailable"))
+    }
+
+    fn prepare_turn_list(
+        &self,
+        _ctx: &ToolContext,
+        _target: Option<&AgentListHost>,
+        _request: AgentJobListRequest,
+        _caller_writer: Option<u64>,
+    ) -> Result<Box<dyn TurnListDraft>> {
+        Err(Error::Denied(
+            "Turn timeline requires its original Store owner",
+        ))
     }
 
     /// One Store cut across delegation admissions and finite publications.

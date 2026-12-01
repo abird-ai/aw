@@ -755,7 +755,14 @@ struct ControlledCaller {
 
 /// Admit each observation in the caller's Turn. Capture only the caller's own host
 /// so the test can inspect original output counters without issuing a Read.
+#[derive(Clone, Copy)]
+struct TimelineWindow {
+    limit: usize,
+    bytes: usize,
+}
+
 struct NativeChildren {
+    window: Arc<Mutex<TimelineWindow>>,
     runtime: Arc<JobRuntime>,
     own_host: Arc<OnceLock<Arc<JobHost>>>,
     controlled: Arc<OnceLock<ControlledCaller>>,
@@ -764,15 +771,17 @@ impl Tool for NativeChildren {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "native_children".into(),
-            description: "List one page of children or a work tree".into(),
-            parameters: json!({"type":"object","properties":{"ref":{"type":"string"},"scope":{"enum":["tree"]},"cursor":{"type":"string"}},"required":["ref"],"additionalProperties":false}),
+            description: "List one page of children, work tree or Turn timeline".into(),
+            parameters: json!({"type":"object","properties":{"ref":{"type":"string"},"scope":{"enum":["tree","turns"]},"cursor":{"type":"string"}},"required":["ref"],"additionalProperties":false}),
             effect: ToolEffect::Read,
         }
     }
     fn validate(&self, args: &Value) -> Result<()> {
         if args["ref"].is_string()
             && args.get("cursor").is_none_or(Value::is_string)
-            && args.get("scope").is_none_or(|scope| scope == "tree")
+            && args
+                .get("scope")
+                .is_none_or(|scope| scope == "tree" || scope == "turns")
             && args.as_object().is_some_and(|o| {
                 o.keys()
                     .all(|k| matches!(k.as_str(), "ref" | "cursor" | "scope"))
@@ -807,7 +816,21 @@ impl Tool for NativeChildren {
             let page = one(args["cursor"].as_str());
             let finite = anchor.starts_with("j:") || anchor.contains("/j:");
             let turn = anchor.starts_with("t:") || anchor.contains("/t:");
-            let result = if args["scope"] == "tree" {
+            let result = if args["scope"] == "turns" {
+                let window = *self.window.lock().unwrap();
+                let mut ctx = ctx;
+                ctx.result_budget_bytes = ctx.result_budget_bytes.min(window.bytes);
+                self.runtime
+                    .list_agent_turns(
+                        &ctx,
+                        anchor,
+                        JobsList {
+                            limit: Some(window.limit),
+                            ..page
+                        },
+                    )
+                    .await
+            } else if args["scope"] == "tree" {
                 if finite {
                     self.runtime.list_finite_tree(&ctx, anchor, page).await
                 } else if turn {
@@ -846,6 +869,7 @@ fn continued(page: &ToolOutput) -> (&str, &str) {
 }
 
 struct JournalAgent {
+    window: Arc<Mutex<TimelineWindow>>,
     agent: Agent,
     script: Arc<Script>,
     binding: AgentBindingInfo,
@@ -903,9 +927,14 @@ impl JournalAgent {
         let runtime = configured.job_runtime.unwrap();
         let own_host = Arc::new(OnceLock::new());
         let controlled = Arc::new(OnceLock::new());
+        let window = Arc::new(Mutex::new(TimelineWindow {
+            limit: 1,
+            bytes: usize::MAX,
+        }));
         let mut agent = configured
             .builder
             .tool(NativeChildren {
+                window: window.clone(),
                 runtime: runtime.clone(),
                 own_host: own_host.clone(),
                 controlled: controlled.clone(),
@@ -918,6 +947,7 @@ impl JournalAgent {
         let (view, journal) = store
             .activate(actor, &binding.session_id, &binding.branch_id)
             .unwrap();
+        let first_local = view.session.next_turn;
         agent
             .load_history(view.history, Some(Arc::new(journal)))
             .unwrap();
@@ -935,7 +965,7 @@ impl JournalAgent {
             .await
             .unwrap();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
-        assert_eq!(turn.id, 1); // Same Turn id in both journals.
+        assert_eq!(turn.id, first_local);
         let host = own_host.get().unwrap().clone();
         let mut jobs = Vec::new();
         let refs = script.finite.lock().unwrap().clone();
@@ -952,6 +982,7 @@ impl JournalAgent {
             .revoke_registered_source_tools(actor, revoke, &ToolSource::trusted_host())
             .unwrap();
         Self {
+            window,
             agent,
             script,
             binding,
@@ -1910,5 +1941,362 @@ async fn controlled_foreign_graph_cursor_resumes_on_the_same_actor_across_turns(
     assert_no_output_credit(&caller.host, &caller.jobs[0]);
     for id in &target.jobs {
         assert_no_output_credit(&target.host, id);
+    }
+}
+
+#[tokio::test]
+async fn journaled_turn_timeline_resumes_in_both_directions_without_adopting_later_admissions() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut local =
+        JournalAgent::start(&root, &store, &actor, router, Script::new(1, "payload.txt")).await;
+    let canonical = agent_ref(&local.binding);
+    let relative = format!("a:{}", local.binding.agent_handle);
+    local.children(".", None).await; // Turn 2 already committed before first page.
+    let first = local
+        .observe("jobs_list", json!({"scope":"turns","limit":1}))
+        .await;
+    let (running, c3) = continued(&first);
+    assert!(
+        running.starts_with(&format!("{canonical}/t:3 turn running rev=")),
+        "{running}"
+    );
+    assert!(!running.contains("history_fact_id") && !running.contains("provenance"));
+    let second = local
+        .observe(
+            "native_children",
+            json!({"scope":"turns","ref":relative,"cursor":c3}),
+        )
+        .await;
+    let (row, c2) = continued(&second);
+    assert!(
+        row.starts_with(&format!("{canonical}/t:2 turn completed rev=")),
+        "{row}"
+    );
+    assert!(row.contains("history_fact_id=tf1_") && row.contains(" inherited=false "));
+    let last = local
+        .observe(
+            "jobs_list",
+            json!({"scope":"turns","ref":canonical,"cursor":c2}),
+        )
+        .await;
+    assert!(last
+        .content
+        .starts_with(&format!("{canonical}/t:1 turn completed rev=")));
+    assert_eq!(last.content.lines().count(), 1);
+    let fact = store
+        .committed_turn_fact(&actor, &canonical, &format!("{canonical}/t:1"))
+        .unwrap();
+    assert!(last.content.contains(&fact.history_fact_id));
+    let (_, raw) = last.content.split_once(" provenance=").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(raw).unwrap(),
+        json!(fact.provenance.unwrap())
+    );
+    assert!(local.tree(".", Some(c3)).await.is_error);
+    let fresh = local
+        .observe("native_children", json!({"scope":"turns","ref":"."}))
+        .await;
+    assert!(continued(&fresh)
+        .0
+        .starts_with(&format!("{canonical}/t:7 turn running ")));
+    assert_no_output_credit(&local.host, &local.jobs[0]);
+}
+
+#[tokio::test]
+async fn controlled_foreign_turn_timeline_binds_observer_and_registration_not_target_tool_grants() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut caller = JournalAgent::start(
+        &root,
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(1, "payload.txt"),
+    )
+    .await;
+    let mut target = JournalAgent::start(
+        &root,
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(1, "payload.txt"),
+    )
+    .await;
+    let canonical = agent_ref(&target.binding);
+    let relative = format!("a:{}", target.binding.agent_handle);
+    target.children(".", None).await;
+    let owner = target.attach_owner(&store);
+    let auth = target.agent.tool_binding_authority();
+    target
+        .agent
+        .revoke_registered_source_tool(&actor, "jobs_list", &ToolSource::trusted_host())
+        .unwrap();
+    for name in ["jobs_list", "jobs_get", "jobs_read", "read", "batch"] {
+        assert!(auth.permitted_binding(&actor, name).is_err())
+    }
+    let controlled = ControlledCaller {
+        owner: caller.attach_owner(&store),
+        list: caller
+            .agent
+            .tool_binding_authority()
+            .permitted_binding(&actor, "jobs_list")
+            .unwrap(),
+        fingerprint: OnceLock::new(),
+    };
+    assert!(caller.controlled.set(controlled).is_ok());
+    let args = json!({"scope":"turns","ref":relative});
+    let denied = caller
+        .controlled_page("native_children", args.clone())
+        .await;
+    assert_eq!(denied, ToolOutput::error("Turn timeline page unavailable"));
+    let register = || {
+        router
+            .register_live_owner_with_jobs(
+                &canonical,
+                owner.clone(),
+                None,
+                auth.clone(),
+                Some(&target.runtime),
+            )
+            .unwrap()
+    };
+    register();
+    let first = caller
+        .controlled_page("native_children", args.clone())
+        .await;
+    let (row, cursor) = continued(&first);
+    assert!(row.starts_with(&format!("{canonical}/t:2 turn completed ")));
+    let resume = json!({"ref":canonical,"scope":"turns","cursor":cursor,"limit":1});
+    let last = caller.controlled_page("jobs_list", resume.clone()).await;
+    assert!(last
+        .content
+        .starts_with(&format!("{canonical}/t:1 turn completed ")));
+    assert!(!last.content.contains("more cursor="));
+    // Direct call has the same writer and tool grant, but no Actor/Envelope.
+    caller.script.then("jobs_list", resume);
+    let direct = caller
+        .agent
+        .prompt("resume without Actor", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(direct.outcome, Outcome::Failed);
+    assert!(direct
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("Turn timeline page unavailable"));
+    assert!(router.clear_live_owner_if(&canonical, &owner).unwrap());
+    register();
+    assert_eq!(
+        caller
+            .controlled_page(
+                "native_children",
+                json!({"ref":relative,"scope":"turns","cursor":cursor})
+            )
+            .await,
+        denied
+    );
+    assert!(
+        continued(&caller.controlled_page("native_children", args).await)
+            .0
+            .starts_with(&format!("{canonical}/t:2 "))
+    );
+    assert_no_output_credit(&target.host, &target.jobs[0]);
+    assert_no_output_credit(&caller.host, &caller.jobs[0]);
+}
+
+#[tokio::test]
+async fn sealed_turn_timeline_releases_destination_fact_without_source_attribution() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let owner = PrincipalId::new("local").unwrap();
+    let viewer = PrincipalId::new("timeline-viewer").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), owner.clone(), 8).unwrap());
+    let source = JournalAgent::start(
+        &root,
+        &store,
+        &owner,
+        router.clone(),
+        Script::new(0, "payload.txt"),
+    )
+    .await;
+    let group = store
+        .create_principal_group(&owner, None, "fork readers", std::slice::from_ref(&viewer))
+        .unwrap();
+    let (session, b) = store
+        .create_agent_from_agent_history(
+            &owner,
+            &source.binding.session_id,
+            &source.binding.branch_id,
+            "sealed",
+            root.binding(),
+            aw_store::AgentHistoryForkAccess::Custom(vec![aw_store::AgentCreateAccessGrant {
+                principal: group.reference,
+                permissions: aw_store::AgentPermissions::VIEW_ONLY,
+            }]),
+        )
+        .unwrap();
+    let target_router = Arc::new(router.for_actor(session.owner.clone()));
+    let target = JournalAgent::start_bound(
+        &store,
+        &session.owner,
+        target_router.clone(),
+        Script::new(0, "payload.txt"),
+        LocalToolOptions::new(&root.0, ToolMode::ReadOnly),
+        store
+            .agent_binding(&session.owner, &session.id, &b.id)
+            .unwrap(),
+    )
+    .await;
+    let canonical = agent_ref(&target.binding);
+    let source_ref = agent_ref(&source.binding);
+    let original = store
+        .committed_turn_fact(&owner, &source_ref, &format!("{source_ref}/t:1"))
+        .unwrap();
+    target_router
+        .register_live_owner_with_jobs(
+            &canonical,
+            target.attach_owner(&store),
+            None,
+            target.agent.tool_binding_authority(),
+            Some(&target.runtime),
+        )
+        .unwrap();
+    let mut caller = JournalAgent::start(
+        &root,
+        &store,
+        &viewer,
+        Arc::new(router.for_actor(viewer.clone())),
+        Script::new(0, "payload.txt"),
+    )
+    .await;
+    let first = caller
+        .observe("native_children", json!({"ref":canonical,"scope":"turns"}))
+        .await;
+    // Agent View and a HistoryGrant cover the sealed prefix, not a later
+    // destination-local execution. Complete coverage cannot silently skip it.
+    assert_eq!(first, ToolOutput::error("Turn timeline page unavailable"));
+    let caller_ref = agent_ref(&caller.binding);
+    let inherited = store
+        .committed_turn_fact(&viewer, &caller_ref, &format!("{canonical}/t:1"))
+        .unwrap();
+    assert_eq!(inherited.history_fact_id, original.history_fact_id);
+    assert!(inherited.provenance.is_none());
+    assert!(store
+        .committed_turn_fact(&viewer, &caller_ref, &format!("{canonical}/t:2"))
+        .is_err());
+    store
+        .grant(&session.owner, &session.id, &viewer, Some(false))
+        .unwrap();
+    store
+        .committed_turn_fact(&viewer, &caller_ref, &format!("{canonical}/t:2"))
+        .unwrap();
+    let first = caller
+        .observe("native_children", json!({"ref":canonical,"scope":"turns"}))
+        .await;
+    let (local, after) = continued(&first);
+    assert!(local.starts_with(&format!("{canonical}/t:2 turn completed ")));
+    assert!(local.contains("inherited=false"));
+    let last = caller
+        .observe(
+            "jobs_list",
+            json!({"ref":canonical,"scope":"turns","cursor":after}),
+        )
+        .await;
+    assert!(last
+        .content
+        .starts_with(&format!("{canonical}/t:1 turn completed ")));
+    assert!(
+        last.content.ends_with(&format!(
+            "history_fact_id={} inherited=true",
+            original.history_fact_id
+        )),
+        "{}",
+        last.content
+    );
+    assert!(!last.content.contains(&source_ref) && !last.content.contains("provenance"));
+    // Fact identity is not an alternate anchor or a way back to the source.
+    assert!(
+        caller
+            .observe(
+                "native_children",
+                json!({"ref":original.history_fact_id,"scope":"turns"})
+            )
+            .await
+            .is_error
+    );
+    assert!(
+        caller
+            .observe("native_children", json!({"ref":source_ref,"scope":"turns"}))
+            .await
+            .is_error
+    );
+}
+
+#[tokio::test]
+async fn journaled_turn_timeline_rewinds_real_rows_for_marker_and_row_limits() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut target = JournalAgent::start(
+        &root,
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(0, "payload.txt"),
+    )
+    .await;
+    let mut caller = JournalAgent::start(
+        &root,
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(0, "payload.txt"),
+    )
+    .await;
+    let canonical = agent_ref(&target.binding);
+    for _ in 1..4 {
+        target.children(".", None).await;
+    }
+    router
+        .register_live_owner_with_jobs(
+            &canonical,
+            target.attach_owner(&store),
+            None,
+            target.agent.tool_binding_authority(),
+            Some(&target.runtime),
+        )
+        .unwrap();
+    let whole = caller
+        .observe("jobs_list", json!({"scope":"turns","ref":canonical}))
+        .await;
+    let rows: Vec<_> = whole.content.lines().collect();
+    assert_eq!(rows.len(), 4);
+    let exact = rows[..2].join("\n").len() + "\nmore cursor=".len() + 112;
+    assert!(exact > 512 && rows[2].len() > 125);
+    for (limit, bytes, returned) in [(2, exact, 2), (2, exact - 1, 1), (4, exact - 1, 1)] {
+        *caller.window.lock().unwrap() = TimelineWindow { limit, bytes };
+        let native = caller
+            .observe("native_children", json!({"ref":canonical,"scope":"turns"}))
+            .await;
+        let (body, cursor) = continued(&native);
+        assert_eq!(cursor.len(), 112);
+        assert_eq!(body, rows[..returned].join("\n"));
+        if bytes == exact {
+            assert_eq!(native.content.len(), exact)
+        }
+        let rest = caller
+            .observe(
+                "jobs_list",
+                json!({"ref":canonical,"scope":"turns","cursor":cursor}),
+            )
+            .await;
+        assert_eq!(rest.content, rows[returned..].join("\n"));
     }
 }

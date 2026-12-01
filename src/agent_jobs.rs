@@ -4,6 +4,8 @@
 //! remains the only live queue/control owner. This router is a thin resolver and
 //! sanitizer; it stores no duplicate Agent lifecycle or transcript state.
 
+mod turn_timeline;
+
 use crate::{actor_owner, Error, Result};
 use aw_agent_core::{
     tool::{ToolBindingAuthority, ToolBindingSnapshot, ToolCapabilitySnapshot},
@@ -2119,6 +2121,16 @@ impl AgentJobRouter for Router {
         Ok(())
     }
 
+    fn prepare_turn_list(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        request: AgentJobListRequest,
+        caller_writer: Option<u64>,
+    ) -> Result<Box<dyn aw_tools_adapter::agent_jobs::TurnListDraft>> {
+        turn_timeline::prepare(self, ctx, target, request, caller_writer)
+    }
+
     fn agent_tree_page(
         &self,
         ctx: &ToolContext,
@@ -3474,6 +3486,29 @@ mod tests {
             .unwrap();
         let first = capture().unwrap();
         let retained_first = first.clone();
+        // An authorized empty Turn timeline is still a disclosure. Pin the
+        // caller writer and this registration across the two Store reads.
+        let timeline = |writer| {
+            router.prepare_turn_list(
+                &ctx,
+                Some(&first),
+                AgentJobListRequest {
+                    cursor: None,
+                    limit: 1,
+                    authority_fingerprint: [8; 32],
+                },
+                Some(writer),
+            )
+        };
+        let writer = original.bound_peer_scope().4; // same workspace, same writer
+        assert!(timeline(writer + 1).is_err());
+        let empty = timeline(writer).unwrap();
+        assert_eq!(empty.row_count(), 0);
+        assert!(!empty.has_more());
+        empty
+            .finish(&ctx, aw_store::TurnPageDecision::Full)
+            .unwrap();
+        let stale_empty = timeline(writer).unwrap();
         router
             .attach_finite_list_host(&target, &original, &jobs)
             .unwrap();
@@ -3566,6 +3601,9 @@ mod tests {
         };
         install_same();
         let second = capture().unwrap();
+        assert!(stale_empty
+            .finish(&ctx, aw_store::TurnPageDecision::Full)
+            .is_err());
         let retained_second = second.clone();
         assert_ne!(first.id(), second.id());
         assert!(router.check_foreign_list_host(&ctx, &first).is_err());

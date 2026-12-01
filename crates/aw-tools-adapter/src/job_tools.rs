@@ -1353,6 +1353,7 @@ impl Tool for JobControl {
 
 #[cfg(test)]
 mod tests {
+    mod turn_list;
     use super::*;
     use crate::agent_jobs::{
         AgentChildLifecycle, AgentChildStatus, AgentChildrenPage, AgentJobListItem,
@@ -6083,7 +6084,7 @@ mod tests {
             crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::List);
         assert_eq!(
             wire.spec().parameters["properties"]["scope"]["enum"],
-            json!(["children", "tree"])
+            json!(["children", "tree", "turns"])
         );
         // Prepare without running nodes: membership is fixed at publication, not settlement.
         let prepare = |count, kind| {
@@ -6205,6 +6206,7 @@ mod tests {
         for args in [
             json!({"ref":format!("{graph_ref}/n:1")}),
             json!({"ref":graph_ref,"scope":"turns"}),
+            json!({"ref":"t:1","scope":"turns"}),
         ] {
             assert!(wire.validate(&args).is_err());
         }
@@ -6610,6 +6612,7 @@ mod tests {
     }
 
     struct ListRouterFixture {
+        turn_list: Option<turn_list::Probe>,
         agent_tree: Option<Arc<AgentTreePager>>,
         tree: Option<Arc<TurnTreePager>>,
         foreign_turn: Option<TurnPageProof>,
@@ -6795,6 +6798,7 @@ mod tests {
 
         fn new(rows: Vec<(String, Option<ToolOutput>)>, park: Option<&'static str>) -> Self {
             Self {
+                turn_list: None,
                 agent_tree: None,
                 tree: None,
                 finite_parent: None,
@@ -6821,6 +6825,29 @@ mod tests {
     }
 
     impl crate::agent_jobs::AgentJobRouter for ListRouterFixture {
+        fn prepare_turn_list(
+            &self,
+            ctx: &ToolContext,
+            target: Option<&AgentListHost>,
+            _: AgentJobListRequest,
+            writer: Option<u64>,
+        ) -> Result<Box<dyn crate::agent_jobs::TurnListDraft>> {
+            assert_eq!(
+                writer,
+                ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
+            );
+            assert_eq!(
+                target.map(AgentListHost::id),
+                self.registered_target
+                    .as_ref()
+                    .map(|r| r.lock().unwrap().id())
+            );
+            let draft = self
+                .turn_list
+                .clone()
+                .expect("unexpected Turn timeline request");
+            draft.prepare()
+        }
         fn list_namespace(&self) -> Option<&str> {
             Some(LIST_NAMESPACE)
         }
@@ -7487,7 +7514,7 @@ mod tests {
                 Err(Error::Denied(_))
             ));
         }
-        assert!(wire.validate(&json!({"ref":".","scope":"turns"})).is_err());
+        wire.validate(&json!({"ref":".","scope":"turns"})).unwrap();
         wire.validate(&json!({"scope":"tree"})).unwrap();
         for anchor in [".", "a:0", OWNER, LIST_TARGET] {
             wire.validate(&json!({"ref":anchor,"scope":"tree"}))

@@ -3,6 +3,7 @@
 mod agent_tree;
 mod finite_children;
 mod routed;
+mod turn_timeline;
 mod turn_tree;
 
 use crate::{
@@ -59,6 +60,7 @@ pub(crate) enum ListAnchor<'a> {
     Owner(OwnerAnchor),
     TurnTree(OwnerAnchor),
     AgentTree(OwnerAnchor),
+    Turns(OwnerAnchor),
 }
 
 /// An explicit Agent or Turn resolved against the captured execution owner.
@@ -73,6 +75,13 @@ fn turn_number(handle: &str) -> Option<u64> {
 }
 
 impl<'a> ListAnchor<'a> {
+    pub(crate) fn turns(reference: &'a str) -> Result<Self> {
+        match Self::parse(reference)? {
+            Self::Owner(anchor) if anchor.turn.is_none() => Ok(Self::Turns(anchor)),
+            _ => Err(Error::Denied("Turn timeline requires an Agent anchor")),
+        }
+    }
+
     pub(crate) fn tree(reference: &'a str) -> Result<Self> {
         Self::classify(reference, FiniteTraversal::Tree)
     }
