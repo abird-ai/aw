@@ -2958,7 +2958,10 @@ fn routed_agent_children_bind_both_exact_views_route_and_restore() {
         };
         assert!(matches!(own(after()), Err(Error::Denied(_))));
         let own = own(None).unwrap();
-        assert!(own.lookahead_finite.is_none());
+        assert_eq!(
+            own.lookahead_finite.as_deref(),
+            (agent == &target).then_some(older.as_str())
+        );
         assert_ne!(own.proof, first.proof);
         assert!(page(
             &caller,
@@ -3229,6 +3232,134 @@ fn routed_finite_children_scope_fences_admitted_caller_writer_epoch() {
     assert!(matches!(scope(Some(epoch)), Err(Error::Conflict(_))));
     assert_ne!(scope(Some(returned)).unwrap(), admitted);
     assert_eq!(scope(None).unwrap(), direct);
+}
+
+#[tokio::test]
+async fn observed_children_fence_caller_writer_on_page_resume_and_disclosure() {
+    use aw_store_api::SessionBackend as _;
+    let (store, s, b, mut agent, _) = setup();
+    agent
+        .prompt("one", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let actor = agent.actor();
+    let local = store.agent_binding(actor, &s.id, &b.id).unwrap();
+    let caller = turn_children_owner(&local);
+    // Move only the caller's workspace, never the routed parent or its writer.
+    let ws = store.create_workspace(actor, None, "other").unwrap();
+    let (other, branch) = store
+        .create_in_workspace(actor, "other", binding(), None, Some(&ws.id), None)
+        .unwrap();
+    let foreign = store.agent_binding(actor, &other.id, &branch.id).unwrap();
+    let target = turn_children_owner(&foreign);
+    let caller_writer = store
+        .workspace_writer(actor, None, &s.workspace_id)
+        .unwrap();
+    let target_writer = store
+        .workspace_writer(actor, None, &ws.id)
+        .unwrap()
+        .writer_epoch;
+    let pager = JobRootPager::new("children-writers".into()).unwrap();
+    let cancel = CancellationToken::new();
+    let route = |mode| (mode == "foreign Agent").then_some((&target, [2; 32], target_writer));
+    let page = |mode, epoch, cursor| {
+        let request = turn_children_request(1, cursor);
+        if mode == "local Turn" {
+            pager
+                .observed_turn_children_page(&store, actor, &caller, 1, request, epoch, &cancel)
+                .map(|p| (p.page, p.proof))
+        } else {
+            pager
+                .observed_agent_children_page(
+                    &store,
+                    actor,
+                    &caller,
+                    route(mode),
+                    epoch,
+                    request,
+                    &cancel,
+                    None,
+                )
+                .map(|p| (p.page, p.proof))
+        }
+    };
+    let scope = |mode, epoch| {
+        if mode == "local Turn" {
+            pager.observed_turn_children_scope(&store, actor, &caller, 1, [1; 32], epoch, &cancel)
+        } else {
+            pager.observed_agent_children_scope(
+                &store,
+                actor,
+                &caller,
+                route(mode),
+                epoch,
+                [1; 32],
+                &[],
+                &cancel,
+            )
+        }
+    };
+    let modes = ["local Agent", "foreign Agent", "local Turn"];
+    let admitted = Some(caller_writer.writer_epoch);
+    for mode in modes {
+        let (empty, proof) = page(mode, admitted, None).unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(scope(mode, admitted).unwrap(), proof);
+        assert_ne!(scope(mode, None).unwrap(), proof);
+    }
+    for (binding, owner) in [(&local, &caller), (&foreign, &target)] {
+        for name in ["one", "two"] {
+            let job = format!("{}/t:1/j:{name}", owner.canonical_ref());
+            store
+                .finite_job_exposure_reserve(actor, binding, pager.generation(), &job, 8)
+                .unwrap();
+            store
+                .finite_job_exposure_publish(actor, binding, pager.generation(), &job)
+                .unwrap();
+        }
+    }
+    let pages = modes.map(|mode| {
+        let (first, proof) = page(mode, admitted, None).unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(scope(mode, admitted).unwrap(), proof);
+        assert!(page(mode, admitted, Some(cursor.clone()))
+            .unwrap()
+            .0
+            .next_cursor
+            .is_none());
+        assert!(page(mode, None, Some(cursor.clone())).is_err());
+        (mode, cursor, proof, scope(mode, None).unwrap())
+    });
+    let transfer = |epoch, node: &str| {
+        store
+            .failover_workspace_writer(actor, None, &s.workspace_id, epoch, node, "test_transfer")
+            .unwrap()
+            .writer_epoch
+    };
+    let remote = transfer(
+        caller_writer.writer_epoch,
+        &routed_writer_peer(&store, actor),
+    );
+    for (mode, cursor, _, direct) in &pages {
+        for epoch in [admitted, Some(remote)] {
+            assert!(page(mode, epoch, None).is_err());
+            assert!(page(mode, epoch, Some(cursor.clone())).is_err());
+            assert!(scope(mode, epoch).is_err());
+        }
+        assert_eq!(scope(mode, None).unwrap(), *direct);
+    }
+    let returned = Some(transfer(remote, &caller_writer.writer_node_id));
+    for (mode, cursor, proof, direct) in pages {
+        assert!(scope(mode, admitted).is_err());
+        assert!(page(mode, admitted, None).is_err());
+        assert!(page(mode, returned, Some(cursor)).is_err());
+        assert_ne!(scope(mode, returned).unwrap(), proof);
+        assert_eq!(
+            page(mode, returned, None).unwrap().1,
+            scope(mode, returned).unwrap()
+        );
+        assert_eq!(scope(mode, None).unwrap(), direct);
+    }
 }
 
 #[test]
@@ -4512,6 +4643,20 @@ async fn routed_turn_children_legacy_prefix_binds_original_view_and_node_release
             &store, &viewer, &caller, &target, [2; 32], 1, 1, [1; 32], None, &cancel,
         )
     };
+    let local_scope =
+        || pager.observed_turn_children_scope(&store, &viewer, &target, 1, [1; 32], None, &cancel);
+    let local_before = pager
+        .observed_turn_children_page(
+            &store,
+            &viewer,
+            &target,
+            1,
+            turn_children_request(1, None),
+            None,
+            &cancel,
+        )
+        .unwrap();
+    assert!(local_before.page.items.is_empty() && local_before.page.next_cursor.is_none());
     let roots = [(&target, None), (&caller, Some((&target, [2; 32], 1)))];
     let tree_scope = |(caller, foreign)| {
         pager.turn_tree_scope(&store, &viewer, caller, foreign, 1, [1; 32], None, &cancel)
@@ -4554,7 +4699,9 @@ async fn routed_turn_children_legacy_prefix_binds_original_view_and_node_release
     store.create(owner, "unrelated", binding()).unwrap();
     assert_eq!(scope().unwrap(), empty.proof);
     assert_eq!(roots.map(|root| tree_scope(root).unwrap()), inherited);
+    assert_eq!(local_scope().unwrap(), local_before.proof);
     release(false);
+    assert!(local_scope().is_err());
     assert!(scope().is_err());
     for root in roots {
         assert!(tree_scope(root).is_err());
@@ -4563,12 +4710,15 @@ async fn routed_turn_children_legacy_prefix_binds_original_view_and_node_release
     for (root, before) in roots.into_iter().zip(inherited) {
         assert_ne!(tree_scope(root).unwrap(), before);
     }
+    let local_restored = local_scope().unwrap();
+    assert_ne!(local_restored, local_before.proof);
     let restored = scope().unwrap();
     assert_ne!(restored, empty.proof);
     share(&origin, SessionParticipationPermissions::default());
     assert!(scope().is_err());
     share(&origin, SessionParticipationPermissions::VIEW_ONLY);
     assert_ne!(scope().unwrap(), restored);
+    assert_ne!(local_scope().unwrap(), local_restored);
 }
 
 #[tokio::test]

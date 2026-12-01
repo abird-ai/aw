@@ -284,6 +284,68 @@ pub trait AgentJobRouter: Send + Sync {
         Err(Error::Denied("Agent children require a Store owner"))
     }
 
+    /// Original observer and optional admitted writer; legacy routers can only
+    /// serve pages without a durable caller writer. Scope must enforce the same epoch.
+    fn observed_agent_children_page(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        request: AgentJobListRequest,
+        writer: Option<u64>,
+    ) -> Result<AgentChildrenPage> {
+        if writer.is_some() {
+            return Err(Error::Denied("Agent children cannot verify caller writer"));
+        }
+        match target {
+            Some(target) => self.foreign_agent_children_page(ctx, target, request),
+            None => self.agent_children_page(ctx, request),
+        }
+    }
+
+    fn observed_agent_children_scope(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        grant: [u8; 32],
+        agents: &[&str],
+        writer: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        if writer.is_some() {
+            return Err(Error::Denied("Agent children cannot verify caller writer"));
+        }
+        match target {
+            Some(target) => self.foreign_agent_children_scope(ctx, target, grant, agents),
+            None => self.agent_children_scope(ctx, grant, agents),
+        }
+    }
+
+    /// A continuation needs its original finite lookahead; a legacy ref-only
+    /// page cannot supply that witness or attest an inherited empty result.
+    fn observed_turn_children_page(
+        &self,
+        _ctx: &ToolContext,
+        _turn: u64,
+        _request: AgentJobListRequest,
+        _writer: Option<u64>,
+    ) -> Result<AgentChildrenPage> {
+        Err(Error::Denied(
+            "Turn children require observed Store membership",
+        ))
+    }
+
+    fn observed_turn_children_scope(
+        &self,
+        ctx: &ToolContext,
+        turn: u64,
+        grant: [u8; 32],
+        writer: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        if writer.is_some() {
+            return Err(Error::Denied("Turn children cannot verify caller writer"));
+        }
+        self.turn_children_scope(ctx, turn, grant)
+    }
+
     /// Current Agent's Turn only. No fallback: the Store owns local/inherited history.
     fn turn_children_page(
         &self,

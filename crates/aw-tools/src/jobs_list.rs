@@ -65,7 +65,7 @@ pub struct AgentChildrenPage {
     pub page: JobListPage,
     pub statuses: Vec<AgentChildStatus>,
     pub lookahead_agent: Option<String>,
-    /// Routed reads check the continuation's first finite publication on its original host.
+    /// First omitted finite publication; the original host must qualify the continuation.
     pub lookahead_finite: Option<String>,
     pub proof: [u8; 32],
 }

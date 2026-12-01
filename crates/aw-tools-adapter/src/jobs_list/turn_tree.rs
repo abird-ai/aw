@@ -29,7 +29,7 @@ fn private(e: Error) -> Error {
 // Without a successful original proof, even a verifier/limit diagnostic
 // can distinguish an empty Turn from one containing a Job. Never treat it as EOF.
 fn unproven(error: Error) -> Error {
-    super::private_tree_proof(error, UNAVAILABLE)
+    super::private_proof(error, UNAVAILABLE)
 }
 
 struct TurnRead {

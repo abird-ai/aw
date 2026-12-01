@@ -700,10 +700,8 @@ impl AgentListHost {
     /// Even an unrendered continuation must not announce a Job that is still
     /// between publication and manager exposure. A proven retired position is OK.
     pub(crate) fn check_lookahead(&self, reference: &str) -> Result<()> {
-        self.check_publication(reference)?;
         self.host()?
-            .list_published_job_snapshot(reference)
-            .map(drop)
+            .check_list_lookahead(reference, Some(self.epoch))
     }
 
     pub(crate) fn is_published(&self, reference: &str) -> Result<bool> {

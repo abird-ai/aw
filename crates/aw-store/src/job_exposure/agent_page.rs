@@ -15,17 +15,6 @@ use rusqlite::Transaction;
 use std::cmp::Reverse;
 
 /// A route changes the parent of the query, never the execution caller or viewer.
-struct AgentChildrenContext<'a> {
-    caller: &'a AgentExecutionBinding,
-    routed: Option<RoutedAgent<'a>>,
-}
-
-struct RoutedAgent<'a> {
-    target: &'a AgentExecutionBinding,
-    route: [u8; 32],
-    writer_epoch: u64,
-}
-
 pub(super) struct ChildrenAuthority<'a> {
     pub caller: &'a AgentExecutionBinding,
     pub foreign: Option<(&'a AgentExecutionBinding, [u8; 32], u64)>,
@@ -33,11 +22,11 @@ pub(super) struct ChildrenAuthority<'a> {
 }
 
 impl JobRootPager {
-    fn agent_anchor(
+    fn agent_view_anchor(
         &self,
         tx: &Transaction<'_>,
         viewer: &PrincipalId,
-        context: AgentChildrenContext<'_>,
+        authority: &ChildrenAuthority<'_>,
         grant: [u8; 32],
     ) -> Result<(AgentBindingInfo, [u8; 32])> {
         if grant == [0; 32] {
@@ -45,11 +34,11 @@ impl JobRootPager {
                 "missing Agent children authority fingerprint",
             ));
         }
-        let domain: &[u8] = match &context.routed {
-            Some(routed) if routed.route == [0; 32] => {
+        let domain: &[u8] = match authority.foreign {
+            Some((_, route, _)) if route == [0; 32] => {
                 return Err(Error::Denied("missing Agent children route incarnation"));
             }
-            Some(routed) if routed.target == context.caller => {
+            Some((target, _, _)) if target == authority.caller => {
                 return Err(Error::Denied(
                     "routed Agent children require a foreign target",
                 ));
@@ -57,23 +46,22 @@ impl JobRootPager {
             Some(_) => b"aw-routed-agent-children-v1\0",
             None => b"aw-agent-children-v1\0",
         };
-        let (caller, access_generation) = exact_view_binding(tx, viewer, context.caller)?;
+        let (caller, access_generation) = exact_view_binding(tx, viewer, authority.caller)?;
         let mut hash = self.caller_scope(domain, &StoreScope::load(tx)?, viewer, &caller, grant);
         // A replacement pager must not reproduce a page proof, even if its
         // caller reused the same finite exposure generation label.
         hash.update(self.instance);
         hash.update(access_generation);
-        let parent = if let Some(routed) = context.routed {
-            let target = routed.target;
+        let parent = if let Some((target, route, writer_epoch)) = authority.foreign {
             let (parent, target_generation) = exact_view_binding(tx, viewer, target)?;
             // The writer can transfer after the host verifies the live route.
             crate::workspace_writer::verify_writer_epoch_for_session(
                 tx,
                 target.session_id(),
-                routed.writer_epoch,
+                writer_epoch,
             )?;
-            hash.update(routed.route);
-            hash.update(routed.writer_epoch.to_be_bytes());
+            hash.update(route);
+            hash.update(writer_epoch.to_be_bytes());
             for part in [
                 target.session_id(),
                 target.branch_id(),
@@ -90,6 +78,28 @@ impl JobRootPager {
         Ok((parent, hash.finalize().into()))
     }
 
+    fn direct_children_anchor(
+        &self,
+        tx: &Transaction<'_>,
+        viewer: &PrincipalId,
+        authority: ChildrenAuthority<'_>,
+        grant: [u8; 32],
+        cancel: &CancellationToken,
+    ) -> Result<(AgentBindingInfo, [u8; 32])> {
+        if authority.caller_writer.is_none() {
+            return self.agent_view_anchor(tx, viewer, &authority, grant);
+        }
+        let (binding, hash) = self.children_authority_anchor(
+            tx,
+            viewer,
+            authority,
+            grant,
+            b"aw-admitted-agent-children-v1\0",
+            cancel,
+        )?;
+        Ok((binding, hash.finalize().into()))
+    }
+
     pub(super) fn children_authority_anchor(
         &self,
         tx: &Transaction<'_>,
@@ -99,21 +109,7 @@ impl JobRootPager {
         domain: &[u8],
         cancel: &CancellationToken,
     ) -> Result<(AgentBindingInfo, Sha256)> {
-        let (binding, anchor) = self.agent_anchor(
-            tx,
-            viewer,
-            AgentChildrenContext {
-                caller: authority.caller,
-                routed: authority
-                    .foreign
-                    .map(|(target, route, writer_epoch)| RoutedAgent {
-                        target,
-                        route,
-                        writer_epoch,
-                    }),
-            },
-            grant,
-        )?;
+        let (binding, anchor) = self.agent_view_anchor(tx, viewer, &authority, grant)?;
         check_cancelled(cancel, None)?;
         let mut hash = Sha256::new();
         hash.update(domain);
@@ -200,17 +196,7 @@ impl JobRootPager {
         agents: &[&str],
         cancel: &CancellationToken,
     ) -> Result<[u8; 32]> {
-        self.agent_children_scope_in(
-            store,
-            viewer,
-            AgentChildrenContext {
-                caller: owner,
-                routed: None,
-            },
-            grant,
-            agents,
-            cancel,
-        )
+        self.observed_agent_children_scope(store, viewer, owner, None, None, grant, agents, cancel)
     }
 
     /// Recheck both exact Views and the target's disclosed children (including
@@ -228,28 +214,26 @@ impl JobRootPager {
         agents: &[&str],
         cancel: &CancellationToken,
     ) -> Result<[u8; 32]> {
-        self.agent_children_scope_in(
+        self.observed_agent_children_scope(
             store,
             viewer,
-            AgentChildrenContext {
-                caller,
-                routed: Some(RoutedAgent {
-                    target,
-                    route,
-                    writer_epoch,
-                }),
-            },
+            caller,
+            Some((target, route, writer_epoch)),
+            None,
             grant,
             agents,
             cancel,
         )
     }
 
-    fn agent_children_scope_in(
+    #[allow(clippy::too_many_arguments)]
+    pub fn observed_agent_children_scope(
         &self,
         store: &SessionStore,
         viewer: &PrincipalId,
-        context: AgentChildrenContext<'_>,
+        caller: &AgentExecutionBinding,
+        foreign: Option<(&AgentExecutionBinding, [u8; 32], u64)>,
+        caller_writer: Option<u64>,
         grant: [u8; 32],
         agents: &[&str],
         cancel: &CancellationToken,
@@ -265,7 +249,17 @@ impl JobRootPager {
         let mut connection = store.connection()?;
         check_cancelled(cancel, None)?;
         let tx = db(connection.transaction())?;
-        let (binding, anchor) = self.agent_anchor(&tx, viewer, context, grant)?;
+        let (binding, anchor) = self.direct_children_anchor(
+            &tx,
+            viewer,
+            ChildrenAuthority {
+                caller,
+                foreign,
+                caller_writer,
+            },
+            grant,
+            cancel,
+        )?;
         let mut hash = page_proof(anchor);
         for reference in agents {
             check_cancelled(cancel, None)?;
@@ -303,17 +297,7 @@ impl JobRootPager {
         cancel: &CancellationToken,
         causal: Option<&CancellationToken>,
     ) -> Result<AgentChildrenPage> {
-        self.agent_children_page_in(
-            store,
-            viewer,
-            AgentChildrenContext {
-                caller: owner,
-                routed: None,
-            },
-            request,
-            cancel,
-            causal,
-        )
+        self.observed_agent_children_page(store, viewer, owner, None, None, request, cancel, causal)
     }
 
     /// List the routed target's direct work under the viewer's own authority.
@@ -331,28 +315,26 @@ impl JobRootPager {
         cancel: &CancellationToken,
         causal: Option<&CancellationToken>,
     ) -> Result<AgentChildrenPage> {
-        self.agent_children_page_in(
+        self.observed_agent_children_page(
             store,
             viewer,
-            AgentChildrenContext {
-                caller,
-                routed: Some(RoutedAgent {
-                    target,
-                    route,
-                    writer_epoch,
-                }),
-            },
+            caller,
+            Some((target, route, writer_epoch)),
+            None,
             request,
             cancel,
             causal,
         )
     }
 
-    fn agent_children_page_in(
+    #[allow(clippy::too_many_arguments)]
+    pub fn observed_agent_children_page(
         &self,
         store: &SessionStore,
         viewer: &PrincipalId,
-        context: AgentChildrenContext<'_>,
+        caller: &AgentExecutionBinding,
+        foreign: Option<(&AgentExecutionBinding, [u8; 32], u64)>,
+        caller_writer: Option<u64>,
         request: JobListRequest,
         cancel: &CancellationToken,
         causal: Option<&CancellationToken>,
@@ -364,9 +346,17 @@ impl JobRootPager {
         let mut connection = store.connection()?;
         check_cancelled(cancel, causal)?;
         let tx = db(connection.transaction())?;
-        let routed = context.routed.is_some();
-        let (binding, anchor) =
-            self.agent_anchor(&tx, viewer, context, request.authority_fingerprint)?;
+        let (binding, anchor) = self.direct_children_anchor(
+            &tx,
+            viewer,
+            ChildrenAuthority {
+                caller,
+                foreign,
+                caller_writer,
+            },
+            request.authority_fingerprint,
+            cancel,
+        )?;
         let (through, ceiling) = self.child_range(&tx, request.cursor.as_deref(), &anchor)?;
         let take = request.limit + 1;
         let agents = direct_agent_children(
@@ -420,7 +410,7 @@ impl JobRootPager {
                     generation
                 };
                 bind_agent(&mut hash, reference, generation);
-            } else if routed && index == request.limit {
+            } else if index == request.limit {
                 // The host must verify this publication before disclosing a continuation.
                 lookahead_finite = Some(row.canonical_ref.clone());
             }

@@ -1533,7 +1533,7 @@ impl Router {
             return Err(Error::Cancelled);
         }
         let result = read(caller, writer)?;
-        self.check_foreign_list_host(ctx, target)?;
+        target.check()?;
         Ok(result)
     }
 
@@ -1546,13 +1546,25 @@ impl Router {
             Option<(&AgentExecutionBinding, [u8; 32], u64)>,
         ) -> Result<T>,
     ) -> Result<T> {
+        if ctx.scope.is_none() {
+            return Err(Error::Denied("tree listing requires a journaled caller"));
+        }
+        self.children_read(ctx, target, read)
+    }
+
+    fn children_read<T>(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        read: impl FnOnce(
+            &AgentExecutionBinding,
+            Option<(&AgentExecutionBinding, [u8; 32], u64)>,
+        ) -> Result<T>,
+    ) -> Result<T> {
         if let Some(target) = target {
             return self.foreign_list_read(ctx, target, |caller, writer| {
                 read(caller, Some((target.binding(), target.id(), writer)))
             });
-        }
-        if ctx.scope.is_none() {
-            return Err(Error::Denied("tree listing requires a journaled caller"));
         }
         read(self.children_owner(ctx)?, None)
     }
@@ -2269,22 +2281,7 @@ impl AgentJobRouter for Router {
         target: &AgentListHost,
         request: AgentJobListRequest,
     ) -> Result<AgentChildrenPage> {
-        self.foreign_list_read(ctx, target, |caller, writer| {
-            self.root_pages.routed_agent_children_page(
-                &self.store,
-                &ctx.actor,
-                caller,
-                target.binding(),
-                target.id(),
-                writer,
-                request,
-                &ctx.cancellation,
-                ctx.execution_scope
-                    .as_ref()
-                    .map(|s| s.cancellation())
-                    .as_ref(),
-            )
-        })
+        self.observed_agent_children_page(ctx, Some(target), request, None)
     }
 
     fn foreign_agent_children_scope(
@@ -2294,19 +2291,7 @@ impl AgentJobRouter for Router {
         grant: [u8; 32],
         agents: &[&str],
     ) -> Result<[u8; 32]> {
-        self.foreign_list_read(ctx, target, |caller, writer| {
-            self.root_pages.routed_agent_children_scope(
-                &self.store,
-                &ctx.actor,
-                caller,
-                target.binding(),
-                target.id(),
-                writer,
-                grant,
-                agents,
-                &ctx.cancellation,
-            )
-        })
+        self.observed_agent_children_scope(ctx, Some(target), grant, agents, None)
     }
 
     fn foreign_finite_children_scope(
@@ -2355,17 +2340,7 @@ impl AgentJobRouter for Router {
         ctx: &ToolContext,
         request: AgentJobListRequest,
     ) -> Result<AgentChildrenPage> {
-        self.root_pages.agent_children_page_cancellable(
-            &self.store,
-            &ctx.actor,
-            self.children_owner(ctx)?,
-            request,
-            &ctx.cancellation,
-            ctx.execution_scope
-                .as_ref()
-                .map(|s| s.cancellation())
-                .as_ref(),
-        )
+        self.observed_agent_children_page(ctx, None, request, None)
     }
 
     fn agent_children_scope(
@@ -2374,12 +2349,87 @@ impl AgentJobRouter for Router {
         grant: [u8; 32],
         agents: &[&str],
     ) -> Result<[u8; 32]> {
-        self.root_pages.agent_children_scope_cancellable(
+        self.observed_agent_children_scope(ctx, None, grant, agents, None)
+    }
+
+    fn observed_agent_children_page(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        request: AgentJobListRequest,
+        writer: Option<u64>,
+    ) -> Result<AgentChildrenPage> {
+        self.children_read(ctx, target, |caller, foreign| {
+            self.root_pages.observed_agent_children_page(
+                &self.store,
+                &ctx.actor,
+                caller,
+                foreign,
+                writer,
+                request,
+                &ctx.cancellation,
+                ctx.execution_scope
+                    .as_ref()
+                    .map(|s| s.cancellation())
+                    .as_ref(),
+            )
+        })
+    }
+
+    fn observed_agent_children_scope(
+        &self,
+        ctx: &ToolContext,
+        target: Option<&AgentListHost>,
+        grant: [u8; 32],
+        agents: &[&str],
+        writer: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        self.children_read(ctx, target, |caller, foreign| {
+            self.root_pages.observed_agent_children_scope(
+                &self.store,
+                &ctx.actor,
+                caller,
+                foreign,
+                writer,
+                grant,
+                agents,
+                &ctx.cancellation,
+            )
+        })
+    }
+
+    fn observed_turn_children_page(
+        &self,
+        ctx: &ToolContext,
+        turn: u64,
+        request: AgentJobListRequest,
+        writer: Option<u64>,
+    ) -> Result<AgentChildrenPage> {
+        self.root_pages.observed_turn_children_page(
             &self.store,
             &ctx.actor,
             self.children_owner(ctx)?,
+            turn,
+            request,
+            writer,
+            &ctx.cancellation,
+        )
+    }
+
+    fn observed_turn_children_scope(
+        &self,
+        ctx: &ToolContext,
+        turn: u64,
+        grant: [u8; 32],
+        writer: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        self.root_pages.observed_turn_children_scope(
+            &self.store,
+            &ctx.actor,
+            self.children_owner(ctx)?,
+            turn,
             grant,
-            agents,
+            writer,
             &ctx.cancellation,
         )
     }
@@ -2390,13 +2440,8 @@ impl AgentJobRouter for Router {
         turn_id: u64,
         request: AgentJobListRequest,
     ) -> Result<(aw_tools::jobs_list::JobListPage, [u8; 32])> {
-        self.root_pages.turn_children_page(
-            &self.store,
-            &ctx.actor,
-            self.children_owner(ctx)?,
-            turn_id,
-            request,
-        )
+        self.observed_turn_children_page(ctx, turn_id, request, None)
+            .map(|p| (p.page, p.proof))
     }
 
     fn turn_children_scope(
@@ -2405,13 +2450,7 @@ impl AgentJobRouter for Router {
         turn_id: u64,
         grant: [u8; 32],
     ) -> Result<[u8; 32]> {
-        self.root_pages.turn_children_scope(
-            &self.store,
-            &ctx.actor,
-            self.children_owner(ctx)?,
-            turn_id,
-            grant,
-        )
+        self.observed_turn_children_scope(ctx, turn_id, grant, None)
     }
 
     fn finite_list_scope(

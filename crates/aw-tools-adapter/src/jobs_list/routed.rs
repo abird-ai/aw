@@ -1,8 +1,5 @@
 //! Original-host metadata reads for foreign Turn and finite Job anchors.
-use super::{
-    check_scan, on_store_worker, AgentJobRouter, AgentListHost, JobHost, JobRuntime, JobsList,
-    ListAnchor, OwnerListing,
-};
+use super::{check_scan, AgentJobRouter, AgentListHost, JobHost, JobRuntime, JobsList, ListAnchor};
 use crate::{Error, Result};
 use aw_agent_core::{
     control::PeerToolObservation, tool::ToolBindingSnapshot, ToolContext, ToolOutput,
@@ -24,16 +21,33 @@ impl ListObserver {
         domain: &[u8],
     ) -> Result<Self> {
         let actor = ctx.capture_peer_tool_observation(binding)?;
+        Ok(Self::bind(actor, caller_grant, domain))
+    }
+
+    // Trusted direct children keep their original cursor bytes. Controlled
+    // dispatch must bind the captured incarnation, even without a writer.
+    pub(super) fn children(
+        ctx: &ToolContext,
+        binding: &ToolBindingSnapshot,
+        grant: [u8; 32],
+    ) -> Result<Self> {
+        match ctx.capture_peer_tool_observation(binding)? {
+            None => Ok(Self { actor: None, grant }),
+            actor => Ok(Self::bind(actor, grant, b"aw-controlled-children-v1\0")),
+        }
+    }
+
+    fn bind(actor: Option<PeerToolObservation>, caller_grant: [u8; 32], domain: &[u8]) -> Self {
         let mut hash = Sha256::new();
         hash.update(domain);
         hash.update(caller_grant);
         if let Some(actor) = &actor {
             hash.update(actor.fingerprint());
         }
-        Ok(Self {
+        Self {
             actor,
             grant: hash.finalize().into(),
-        })
+        }
     }
 
     pub(super) fn writer(&self) -> Option<u64> {
@@ -79,16 +93,6 @@ impl ForeignRead {
             observer,
         })
     }
-
-    pub(super) fn check_current(
-        &self,
-        router: &dyn AgentJobRouter,
-        ctx: &ToolContext,
-    ) -> Result<()> {
-        router.check_foreign_list_host(ctx, &self.route)?;
-        self.route.check()?;
-        self.observer.check_current()
-    }
 }
 
 impl JobRuntime {
@@ -109,83 +113,5 @@ impl JobRuntime {
         let host = self.host_for(ctx)?;
         self.list_owner_children_with_host(ctx, &host, anchor, page)
             .await
-    }
-}
-
-impl OwnerListing<'_> {
-    pub(super) async fn list_foreign_turn(&self, target: String, turn: u64) -> Result<ToolOutput> {
-        let binding = self.read.binding().clone();
-        let mut plan = self.plan.clone();
-        let (live, proof, output) = self
-            .read
-            .observe(on_store_worker(
-                &self.router,
-                self.ctx,
-                move |router, ctx| {
-                    let live = Arc::new(ForeignRead::capture(
-                        router,
-                        ctx,
-                        &target,
-                        &binding,
-                        plan.query.authority_fingerprint,
-                        b"aw-foreign-turn-observer-v1\0",
-                    )?);
-                    plan.query.authority_fingerprint = live.observer.grant;
-                    let result = router.foreign_turn_children_page(
-                        ctx,
-                        &live.route,
-                        turn,
-                        plan.query.clone(),
-                        live.observer.writer(),
-                    )?;
-                    // Even projection errors (e.g. an oversized singleton) can disclose
-                    // membership. Hold them until both the Turn and observer pass again.
-                    let output = plan
-                        .project(ctx, &result, &live.host, Some(&live.route), |p| {
-                            check_scan(ctx)?;
-                            router.foreign_finite_scope(ctx, &live.route, p, live.observer.grant)
-                        })
-                        .and_then(|(output, _)| output.finish(result.page.next_cursor.is_some()));
-                    Ok((live, result.proof, output))
-                },
-            ))
-            .await?;
-        if !self
-            .runtime
-            .list_router_slot()
-            .matches(self.router_epoch, &self.router)?
-        {
-            return Err(Error::Denied("Turn child listing authority changed"));
-        }
-        let captured = live.clone();
-        let current = self
-            .read
-            .wait(on_store_worker(
-                &self.router,
-                self.ctx,
-                move |router, ctx| {
-                    router.foreign_turn_children_scope(
-                        ctx,
-                        &captured.route,
-                        turn,
-                        captured.observer.grant,
-                        captured.observer.writer(),
-                    )
-                },
-            ))
-            .await?;
-        if current != proof {
-            return Err(Error::Denied("Turn child listing authority changed"));
-        }
-        live.check_current(self.router.as_ref(), self.ctx)?;
-        if !self
-            .runtime
-            .list_router_slot()
-            .matches(self.router_epoch, &self.router)?
-        {
-            return Err(Error::Denied("Turn child listing authority changed"));
-        }
-        self.read.check_current()?;
-        output
     }
 }

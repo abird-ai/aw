@@ -255,11 +255,8 @@ impl SelectedFinite {
         }
     }
 
-    fn check_current(&self, router: Option<&dyn AgentJobRouter>, ctx: &ToolContext) -> Result<()> {
+    fn check_current(&self) -> Result<()> {
         if let Some(route) = &self.route {
-            router
-                .ok_or(UNAVAILABLE)?
-                .check_foreign_list_host(ctx, route)?;
             route.check()?;
         }
         self.root.check_live()?;
@@ -294,18 +291,22 @@ impl JobRuntime {
         page.validate(self.job_list_limit())?;
         let read = self.list_read(ctx, host)?;
         let nodes = NodePage::new(self, ctx, page, FiniteTraversal::Children)?;
-        // Do not distinguish a hidden anchor from a missing one through a Store
-        // View/provenance denial. Storage and protocol failures remain errors.
-        let root = FiniteRoot::lookup(host.clone(), reference).map_err(private_anchor)?;
-        let grant = host.jobs_list_authority_fingerprint(&ctx.actor)?;
+        let private = |e| super::private_proof(e, UNAVAILABLE);
+        let grant = crate::job_host::binding_hash(&ctx.actor, read.binding());
+        let observer = ListObserver::children(ctx, read.binding(), grant).map_err(private)?;
+        let root = FiniteRoot::lookup(host.clone(), reference).map_err(private)?;
         let (epoch, router) = self.list_router_slot().capture()?;
+        let grant = observer.grant;
         let proof = || {
             read.check()?;
-            router
-                .as_ref()
-                .map(|r| r.finite_children_scope(ctx, &root.provenance, grant))
-                .transpose()
-                .map_err(private_anchor)
+            match &router {
+                Some(r) => r
+                    .finite_list_scope(ctx, &root.provenance, grant, observer.writer())
+                    .map(Some)
+                    .map_err(private),
+                None if observer.writer().is_none() => Ok(None),
+                None => Err(UNAVAILABLE),
+            }
         };
         let publication = proof()?;
         let output = nodes.project(ctx, &root, &grant, publication, false);
@@ -314,9 +315,10 @@ impl JobRuntime {
         if !same_router || refreshed != publication {
             return Err(Error::Denied("finite child listing authority changed"));
         }
-        root.check_live().map_err(private_anchor)?;
+        root.check_live().map_err(private)?;
+        observer.check_current().map_err(private_anchor)?;
         read.check_current()?;
-        output
+        output.map_err(private_anchor)
     }
 
     /// List direct Nodes of a local Job or an exact canonical Job on another live Agent.
@@ -392,10 +394,7 @@ impl JobRuntime {
             .routed_list_fingerprint(crate::job_host::binding_hash(&ctx.actor, &binding), epoch);
         let caller = caller.clone();
         let requested = reference.to_owned();
-        let proof_error = move |e| match traversal {
-            FiniteTraversal::Tree => super::private_tree_proof(e, UNAVAILABLE),
-            FiniteTraversal::Children => private_anchor(e),
-        };
+        let proof_error = |e| super::private_proof(e, UNAVAILABLE);
         let prepare = move |router: Option<&dyn AgentJobRouter>, ctx: &ToolContext| {
             let (host, observer, route) = if let Some(target) = target {
                 let live = ForeignRead::capture(
@@ -417,20 +416,22 @@ impl JobRuntime {
                 )?;
                 (caller, observer, None)
             };
-            let root = FiniteRoot::lookup(host, &requested)?;
+            let root = FiniteRoot::lookup(host, &requested).map_err(proof_error)?;
             if let Some(route) = &route {
                 if root.provenance.canonical_job_ref != requested
-                    || !route.is_published(&requested)?
+                    || !route.is_published(&requested).map_err(proof_error)?
                 {
                     return Err(UNAVAILABLE);
                 }
             } else {
                 // A replacement router must not adopt another registration's publication.
-                root.host.check_finite_origin(
-                    &root.id,
-                    &root.provenance.canonical_job_ref,
-                    router.map(|_| epoch),
-                )?;
+                root.host
+                    .check_finite_origin(
+                        &root.id,
+                        &root.provenance.canonical_job_ref,
+                        router.map(|_| epoch),
+                    )
+                    .map_err(proof_error)?;
             }
             let anchor = Arc::new(SelectedFinite {
                 root,
@@ -465,6 +466,9 @@ impl JobRuntime {
             let captured = anchor.clone();
             let current = read
                 .wait(on_store_worker(router, ctx, move |r, ctx| {
+                    if let Some(route) = &captured.route {
+                        r.check_foreign_list_host(ctx, route).map_err(proof_error)?;
+                    }
                     captured.scope(Some(r), ctx).map_err(proof_error)
                 }))
                 .await
@@ -473,9 +477,12 @@ impl JobRuntime {
                 return Err(UNAVAILABLE);
             }
         }
-        anchor
-            .check_current(router.as_deref(), ctx)
-            .map_err(proof_error)?;
+        // Namespace contention is retryable on qualified children; never expose a
+        // diagnostic from a failed Store/route verifier.
+        anchor.check_current().map_err(|e| match traversal {
+            FiniteTraversal::Children => private_anchor(e),
+            FiniteTraversal::Tree => proof_error(e),
+        })?;
         if self.list_router_slot().capture()?.0 != epoch {
             return Err(UNAVAILABLE);
         }

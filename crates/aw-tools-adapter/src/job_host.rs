@@ -1136,7 +1136,30 @@ impl JobHost {
             return Err(UNAVAILABLE);
         }
         self.exposure
-            .is_routed_publication(job.as_str(), self.finite_origin(reference, Some(epoch)))
+            .is_list_publication(job.as_str(), self.finite_origin(reference, Some(epoch)))
+    }
+
+    /// Store-authenticated lookahead only. A missing manager entry is retirement
+    /// only after proving the original publication, including its exact ref.
+    pub(crate) fn check_list_lookahead(&self, reference: &str, epoch: Option<u64>) -> Result<()> {
+        let (_, id) = reference
+            .rsplit_once("/j:")
+            .ok_or(Error::Denied("invalid finite lookahead"))?;
+        if !self
+            .exposure
+            .is_list_publication(id, self.finite_origin(reference, epoch))?
+        {
+            return Err(Error::Conflict(
+                "finite Job publication pending; retry page",
+            ));
+        }
+        match self.manager.check_exposed(id) {
+            Ok(()) | Err(JobManagerError::NotFound) => Ok(()),
+            Err(JobManagerError::NotExposed) => Err(Error::Conflict(
+                "published finite Job is not yet exposed; retry page",
+            )),
+            Err(_) => Err(Error::Protocol("published finite Job owner is unavailable")),
+        }
     }
 
     /// Bind foreign-list continuations to this observing host and router slot.
@@ -4666,6 +4689,10 @@ mod tests {
         host.publish_finite_exposure(&id).unwrap();
         let row = store.published.get().unwrap();
         route.check_publication(row).unwrap();
+        assert!(matches!(
+            host.check_list_lookahead(row, None),
+            Err(Error::Conflict(_))
+        ));
         assert!(matches!(
             route.check_lookahead(row),
             Err(Error::Conflict(_))

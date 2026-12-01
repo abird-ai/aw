@@ -24,7 +24,7 @@ use std::{
 const UNAVAILABLE: Error = Error::Denied("Agent tree anchor unavailable");
 
 fn unproven(e: Error) -> Error {
-    super::private_tree_proof(e, UNAVAILABLE)
+    super::private_proof(e, UNAVAILABLE)
 }
 
 fn private(e: Error) -> Error {

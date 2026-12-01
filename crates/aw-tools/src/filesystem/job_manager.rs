@@ -1968,13 +1968,22 @@ impl JobManager {
         Ok(managed.change.subscribe())
     }
 
-    pub fn get(&self, id: &str) -> Result<Snapshot, Error> {
+    fn with_exposed<T>(&self, id: &str, read: impl FnOnce(&ManagedJob) -> T) -> Result<T, Error> {
         let state = self.state.lock().map_err(|_| Error::Poisoned)?;
         let managed = state.jobs.get(id).ok_or(Error::NotFound)?;
         if !managed.visibility.is_exposed() {
             return Err(Error::NotExposed);
         }
-        Ok(Self::snapshot(id, managed))
+        Ok(read(managed))
+    }
+
+    pub fn get(&self, id: &str) -> Result<Snapshot, Error> {
+        self.with_exposed(id, |managed| Self::snapshot(id, managed))
+    }
+
+    /// Visibility only; no status projection or output observation.
+    pub fn check_exposed(&self, id: &str) -> Result<(), Error> {
+        self.with_exposed(id, |_| ())
     }
 
     /// Host-runtime status for the same live Job, including optimistic hidden

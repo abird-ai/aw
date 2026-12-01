@@ -18,20 +18,28 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 struct Temp(PathBuf);
 impl Temp {
     fn payload() -> Self {
-        let root = Self(std::env::temp_dir().join(format!(
-            "aw-native-jobs-list-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        )));
-        std::fs::create_dir(&root.0).unwrap();
-        std::fs::write(root.0.join("payload.txt"), "private payload").unwrap();
-        root
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("aw-native-jobs-list-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    // Arm cleanup only for a directory this fixture actually created.
+                    let root = Self(dir);
+                    std::fs::write(root.0.join("payload.txt"), "private payload").unwrap();
+                    return root;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create Jobs fixture: {e}"),
+            }
+        }
     }
     fn binding(&self) -> SessionBinding {
         SessionBinding {
@@ -1739,6 +1747,12 @@ async fn controlled_foreign_graph_cursor_resumes_on_the_same_actor_across_turns(
         .controlled_page("native_children", json!({"ref":canonical}))
         .await;
     let graph = target.listed_job(continued(&roots).0, 1);
+    let agent_children =
+        json!({"ref":relative, "scope":"children", "limit":1,"cursor":continued(&roots).1});
+    let older = caller
+        .controlled_page("jobs_list", agent_children.clone())
+        .await;
+    target.listed_job(&older.content, 0);
     let turn = format!("{canonical}/t:1");
     let jobs = caller
         .controlled_page("native_children", json!({"ref":turn}))
@@ -1759,6 +1773,20 @@ async fn controlled_foreign_graph_cursor_resumes_on_the_same_actor_across_turns(
     target.assert_node(&last.content, &graph, 1, 2);
 
     let local = caller.flat_job(0);
+    let local_nodes = caller
+        .controlled_page("native_children", json!({"ref":local}))
+        .await;
+    let (row, cursor) = continued(&local_nodes);
+    caller.assert_node(row, &local, 0, 1);
+    let local_children = json!({"ref":local,"scope":"children","limit":1,"cursor":cursor});
+    let last = caller
+        .controlled_page("jobs_list", local_children.clone())
+        .await;
+    caller.assert_node(&last.content, &local, 0, 2);
+    let own_turn_jobs = caller
+        .controlled_page("native_children", json!({"ref":"t:1"}))
+        .await;
+    caller.listed_job(&own_turn_jobs.content, 0);
     let local_tree = caller
         .controlled_page("native_children", json!({"ref":local,"scope":"tree"}))
         .await;
@@ -1835,6 +1863,8 @@ async fn controlled_foreign_graph_cursor_resumes_on_the_same_actor_across_turns(
 
     // Same caller, writer, ToolPolicy and target route; direct dispatch has no Actor evidence.
     for (resume, reason) in [
+        (agent_children, "Agent child anchor unavailable"),
+        (local_children, "finite child anchor unavailable"),
         (wire, "finite child anchor unavailable"),
         (turn_wire, "Turn child anchor unavailable"),
         (turn_tree_wire, "Turn tree anchor unavailable"),

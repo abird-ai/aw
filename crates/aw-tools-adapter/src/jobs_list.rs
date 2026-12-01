@@ -274,13 +274,14 @@ fn finite_row(
     host: &JobHost,
     snapshot: &Snapshot,
     budget: usize,
-    verify: impl FnOnce(&FiniteJobProvenance) -> Result<()>,
+    record: impl FnOnce(FiniteJobProvenance) -> Result<()>,
 ) -> Result<ListRow> {
     let Some(provenance) = host.list_job_provenance(&snapshot.id)? else {
         return Ok(ListRow::Retired);
     };
-    verify(&provenance)?;
-    render_finite_row(host, snapshot, &provenance, budget)
+    let row = render_finite_row(host, snapshot, &provenance, budget);
+    record(provenance)?;
+    row
 }
 
 fn render_finite_row(
@@ -301,7 +302,7 @@ fn render_finite_row(
 struct OwnerListing<'a> {
     runtime: &'a JobRuntime,
     ctx: &'a ToolContext,
-    host: &'a JobHost,
+    host: &'a Arc<JobHost>,
     read: JobListRead<'a>,
     router: Arc<dyn AgentJobRouter>,
     router_epoch: u64,
@@ -309,19 +310,26 @@ struct OwnerListing<'a> {
     plan: ChildPagePlan,
 }
 
-// A verifier diagnostic is not disclosable until the concrete tree anchor
+// A verifier diagnostic is not disclosable until the selected anchor
 // has been proved. Cancellation is about the caller, not the target.
-fn private_tree_proof(error: Error, unavailable: Error) -> Error {
+fn private_proof(error: Error, unavailable: Error) -> Error {
     match error {
         Error::Cancelled => error,
         _ => unavailable,
     }
 }
 
+fn child_unavailable(is_turn: bool) -> Error {
+    if is_turn {
+        Error::Denied("Turn child anchor unavailable")
+    } else {
+        Error::Denied("Agent child anchor unavailable")
+    }
+}
+
 fn private_child_error(is_turn: bool, error: Error) -> Error {
     match error {
-        Error::Denied(_) if is_turn => Error::Denied("Turn child anchor unavailable"),
-        Error::Denied(_) => Error::Denied("Agent child anchor unavailable"),
+        Error::Denied(_) => child_unavailable(is_turn),
         other => other,
     }
 }
@@ -334,16 +342,21 @@ struct ChildPagePlan {
     budget: usize,
 }
 
+// Keep even projection errors private until the actual anchor, observer and
+// publication owners pass. Sync and async callers differ only in scheduling.
+struct ChildDraft {
+    observer: routed::ListObserver,
+    route: Option<AgentListHost>,
+    turn: Option<u64>,
+    proof: [u8; 32],
+    agents: Vec<String>,
+    jobs: Vec<FiniteJobProvenance>,
+    more: bool,
+    output: Result<ListOutput>,
+}
+
 impl ChildPagePlan {
-    fn project<'a>(
-        &self,
-        ctx: &ToolContext,
-        result: &'a AgentChildrenPage,
-        host: &JobHost,
-        route: Option<&AgentListHost>,
-        mut verify: impl FnMut(&FiniteJobProvenance) -> Result<()>,
-    ) -> Result<(ListOutput, Vec<&'a str>)> {
-        check_scan(ctx)?;
+    fn agents<'a>(&self, result: &'a AgentChildrenPage) -> Result<Vec<&'a str>> {
         let AgentChildrenPage {
             page,
             statuses,
@@ -376,19 +389,36 @@ impl ChildPagePlan {
             }
             agents.push(extra);
         }
+        Ok(agents)
+    }
+
+    fn project(
+        &self,
+        ctx: &ToolContext,
+        result: &AgentChildrenPage,
+        host: &JobHost,
+        route: Option<&AgentListHost>,
+        mut record: impl FnMut(FiniteJobProvenance) -> Result<()>,
+    ) -> Result<ListOutput> {
+        check_scan(ctx)?;
+        let AgentChildrenPage {
+            page,
+            statuses,
+            lookahead_agent,
+            ..
+        } = result;
+        let extra = result.lookahead_finite.as_deref();
+        if page.next_cursor.is_some() != (lookahead_agent.is_some() || extra.is_some())
+            || extra.is_some_and(|r| {
+                lookahead_agent.is_some() || page.items.iter().any(|i| i.reference == r)
+            })
+        {
+            return Err(Error::Protocol("invalid child lookahead"));
+        }
+        if self.turn.is_some() && extra.is_some_and(|r| !turn_job(&self.target, r)) {
+            return Err(Error::Protocol("invalid Turn child lookahead"));
+        }
         if let Some(route) = route {
-            // A continuation reveals a child, even when the byte budget stops projection.
-            let extra = result.lookahead_finite.as_deref();
-            if page.next_cursor.is_some() != (lookahead_agent.is_some() || extra.is_some())
-                || extra.is_some_and(|r| {
-                    lookahead_agent.is_some() || page.items.iter().any(|i| i.reference == r)
-                })
-            {
-                return Err(Error::Protocol("invalid routed child lookahead"));
-            }
-            if self.turn.is_some() && extra.is_some_and(|r| !turn_job(&self.target, r)) {
-                return Err(Error::Protocol("invalid Turn child lookahead"));
-            }
             for r in page
                 .items
                 .iter()
@@ -398,12 +428,13 @@ impl ChildPagePlan {
                 check_scan(ctx)?;
                 route.check_publication(r)?;
             }
-            if let Some(r) = extra {
-                check_scan(ctx)?;
-                route.check_lookahead(r)?;
+        }
+        if let Some(r) = extra {
+            check_scan(ctx)?;
+            match route {
+                Some(route) => route.check_lookahead(r)?,
+                None => host.check_list_lookahead(r, None)?,
             }
-        } else if result.lookahead_finite.is_some() {
-            return Err(Error::Protocol("unexpected routed child lookahead"));
         }
         let mut statuses = statuses.iter().peekable();
         let mut output = ListOutput::new(self.budget);
@@ -418,7 +449,7 @@ impl ChildPagePlan {
                         if p.canonical_job_ref != item.reference {
                             return Err(Error::Denied("finite child differs from original Task"));
                         }
-                        verify(p)
+                        record(p)
                     })?,
                 }
             };
@@ -426,138 +457,174 @@ impl ChildPagePlan {
                 break;
             }
         }
-        Ok((output, agents))
+        Ok(output)
+    }
+
+    fn prepare(
+        &self,
+        router: &dyn AgentJobRouter,
+        ctx: &ToolContext,
+        host: &JobHost,
+        binding: &aw_agent_core::tool::ToolBindingSnapshot,
+        foreign: Option<&str>,
+    ) -> Result<ChildDraft> {
+        let mut query = self.query.clone();
+        let grant = query.authority_fingerprint;
+        let observer = if self.turn.is_some() && foreign.is_some() {
+            // Preserve the established foreign-Turn cursor domain.
+            routed::ListObserver::capture(ctx, binding, grant, b"aw-foreign-turn-observer-v1\0")?
+        } else {
+            routed::ListObserver::children(ctx, binding, grant)?
+        };
+        query.authority_fingerprint = observer.grant;
+        let route = foreign
+            .map(|target| {
+                let route = router.foreign_list_host(ctx, target)?;
+                if route.binding().canonical_ref() != target {
+                    return Err(Error::Denied("foreign child route changed"));
+                }
+                route.check()?;
+                Ok(route)
+            })
+            .transpose()?;
+        let writer = observer.writer();
+        let page = match (self.turn, route.as_ref()) {
+            (Some(id), Some(route)) => {
+                router.foreign_turn_children_page(ctx, route, id, query, writer)?
+            }
+            (Some(id), None) => router.observed_turn_children_page(ctx, id, query, writer)?,
+            (None, route) => router.observed_agent_children_page(ctx, route, query, writer)?,
+        };
+        let target = route.as_ref().map(AgentListHost::host).transpose()?;
+        let mut agents = Vec::new();
+        let mut jobs = Vec::new();
+        let output = self.agents(&page).and_then(|refs| {
+            agents.extend(refs.into_iter().map(str::to_owned));
+            self.project(
+                ctx,
+                &page,
+                target.as_deref().unwrap_or(host),
+                route.as_ref(),
+                |p| {
+                    jobs.push(p);
+                    Ok(())
+                },
+            )
+        });
+        Ok(ChildDraft {
+            observer,
+            route,
+            turn: self.turn,
+            proof: page.proof,
+            agents,
+            jobs,
+            more: page.page.next_cursor.is_some(),
+            output,
+        })
+    }
+}
+
+impl ChildDraft {
+    fn verify(self, router: &dyn AgentJobRouter, ctx: &ToolContext) -> Result<Self> {
+        let grant = self.observer.grant;
+        let writer = self.observer.writer();
+        let route = self.route.as_ref();
+        for p in &self.jobs {
+            check_scan(ctx)?;
+            match route {
+                Some(r) => router.foreign_finite_scope(ctx, r, p, grant)?,
+                None => {
+                    router.finite_children_scope(ctx, p, grant)?;
+                }
+            }
+        }
+        if let Some(r) = route {
+            router.check_foreign_list_host(ctx, r)?;
+        }
+        let scope = match (self.turn, route) {
+            (Some(id), Some(r)) => router.foreign_turn_children_scope(ctx, r, id, grant, writer)?,
+            (Some(id), None) => router.observed_turn_children_scope(ctx, id, grant, writer)?,
+            (None, r) => {
+                let refs: Vec<_> = self.agents.iter().map(String::as_str).collect();
+                router.observed_agent_children_scope(ctx, r, grant, &refs, writer)?
+            }
+        };
+        if scope != self.proof {
+            return Err(child_unavailable(self.turn.is_some()));
+        }
+        Ok(self)
     }
 }
 
 impl OwnerListing<'_> {
-    fn project<'a>(
-        &self,
-        result: &'a AgentChildrenPage,
-        route: Option<&AgentListHost>,
-        mut verify: impl FnMut(&FiniteJobProvenance) -> Result<()>,
-    ) -> Result<(ListOutput, Vec<&'a str>)> {
-        self.read.check()?;
-        let routed = route.map(AgentListHost::host).transpose()?;
-        let host = match (self.foreign.is_some(), routed.as_deref()) {
-            (true, Some(original)) => original,
-            (false, None) => self.host,
-            _ => return Err(Error::Protocol("child page has the wrong finite host")),
-        };
-        self.plan.project(self.ctx, result, host, route, |p| {
-            self.read.check()?;
-            verify(p)
-        })
-    }
-
-    fn disclose(
-        &self,
-        output: ListOutput,
-        has_more: bool,
-        current: [u8; 32],
-        proof: [u8; 32],
-    ) -> Result<ToolOutput> {
-        if current != proof
-            || !self
-                .runtime
-                .list_router_slot()
-                .matches(self.router_epoch, &self.router)?
+    fn disclose(&self, draft: ChildDraft) -> Result<ToolOutput> {
+        if let Some(r) = draft.route {
+            r.check()?;
+        }
+        draft.observer.check_current()?;
+        if !self
+            .runtime
+            .list_router_slot()
+            .matches(self.router_epoch, &self.router)?
         {
             return Err(Error::Denied("child listing authority changed"));
         }
         self.read.check_current()?;
-        output.finish(has_more)
+        draft.output?.finish(draft.more)
     }
 
-    fn list_turn(&self, id: u64) -> Result<ToolOutput> {
-        let (page, proof) =
-            self.router
-                .turn_children_page(self.ctx, id, self.plan.query.clone())?;
-        let result = AgentChildrenPage {
-            page,
-            proof,
-            statuses: Vec::new(),
-            lookahead_agent: None,
-            lookahead_finite: None,
-        };
-        let grant = self.plan.query.authority_fingerprint;
-        let (output, _) = self.project(&result, None, |p| {
-            self.router
-                .finite_children_scope(self.ctx, p, grant)
-                .map(|_| ())
-        })?;
+    fn list_local_turn(&self) -> Result<ToolOutput> {
+        let private = |e| private_proof(e, child_unavailable(true));
         self.read.check()?;
-        let current = self.router.turn_children_scope(self.ctx, id, grant)?;
-        self.disclose(output, result.page.next_cursor.is_some(), current, proof)
-    }
-
-    async fn list_agent(&self) -> Result<ToolOutput> {
-        let query = self.plan.query.clone();
-        let target = self.foreign.clone();
-        let (result, route) = self
-            .read
-            .observe(on_store_worker(
-                &self.router,
+        let draft = self
+            .plan
+            .prepare(
+                self.router.as_ref(),
                 self.ctx,
-                move |router, ctx| match target {
-                    None => Ok((router.agent_children_page(ctx, query)?, None)),
-                    Some(reference) => {
-                        let route = router.foreign_list_host(ctx, &reference)?;
-                        if route.binding().canonical_ref() != reference {
-                            return Err(Error::Denied("foreign Agent route changed"));
-                        }
-                        route.check()?;
-                        let page = router.foreign_agent_children_page(ctx, &route, query)?;
-                        Ok((page, Some(route)))
-                    }
-                },
-            ))
-            .await?;
-        let mut facts = Vec::new();
-        let (output, agents) = self.project(&result, route.as_ref(), |p| {
-            facts.push(p.clone());
-            Ok(())
-        })?;
-        let agents: Vec<String> = agents.into_iter().map(str::to_owned).collect();
-        let grant = self.plan.query.authority_fingerprint;
+                self.host,
+                self.read.binding(),
+                None,
+            )
+            .map_err(private)?;
         self.read.check()?;
-        // No peer/availability callbacks after this final Store proof.
-        let captured = route.clone();
-        let current = self
-            .read
-            .wait(on_store_worker(
-                &self.router,
-                self.ctx,
-                move |router, ctx| {
-                    for p in &facts {
-                        check_scan(ctx)?;
-                        match &captured {
-                            Some(target) => router.foreign_finite_scope(ctx, target, p, grant)?,
-                            None => {
-                                router.finite_children_scope(ctx, p, grant)?;
-                            }
-                        }
-                    }
-                    let refs: Vec<_> = agents.iter().map(String::as_str).collect();
-                    match &captured {
-                        Some(target) => {
-                            router.foreign_agent_children_scope(ctx, target, grant, &refs)
-                        }
-                        None => router.agent_children_scope(ctx, grant, &refs),
-                    }
-                },
-            ))
-            .await?;
-        if let Some(target) = route {
-            self.router.check_foreign_list_host(self.ctx, &target)?;
-            target.check()?;
-        }
         self.disclose(
-            output,
-            result.page.next_cursor.is_some(),
-            current,
-            result.proof,
+            draft
+                .verify(self.router.as_ref(), self.ctx)
+                .map_err(private)?,
         )
+    }
+
+    async fn list_children(&self) -> Result<ToolOutput> {
+        let is_turn = self.plan.turn.is_some();
+        let private = |e| private_proof(e, child_unavailable(is_turn));
+        let (plan, target, host, binding) = (
+            self.plan.clone(),
+            self.foreign.clone(),
+            self.host.clone(),
+            self.read.binding().clone(),
+        );
+        let draft = self
+            .read
+            .observe(on_store_worker(&self.router, self.ctx, move |r, ctx| {
+                plan.prepare(r, ctx, &host, &binding, target.as_deref())
+            }))
+            .await
+            .map_err(private)?;
+        if !self
+            .runtime
+            .list_router_slot()
+            .matches(self.router_epoch, &self.router)?
+        {
+            return Err(child_unavailable(is_turn));
+        }
+        let draft = self
+            .read
+            .wait(on_store_worker(&self.router, self.ctx, move |r, ctx| {
+                draft.verify(r, ctx)
+            }))
+            .await
+            .map_err(private)?;
+        self.disclose(draft)
     }
 }
 
@@ -611,7 +678,9 @@ impl JobRuntime {
         let ListAnchor::Owner(anchor) = ListAnchor::parse(reference)? else {
             return Err(Error::Denied("expected a Turn anchor"));
         };
-        let id = anchor.turn.ok_or(Error::Denied("expected a Turn anchor"))?;
+        if anchor.turn.is_none() {
+            return Err(Error::Denied("expected a Turn anchor"));
+        }
         let host = self.host_for(ctx)?;
         self.owner_listing(ctx, &host, anchor, page)
             .and_then(|listing| {
@@ -620,7 +689,7 @@ impl JobRuntime {
                         "synchronous Turn children require the current Agent",
                     ))
                 } else {
-                    listing.list_turn(id)
+                    listing.list_local_turn()
                 }
             })
             .map_err(|e| private_child_error(true, e))
@@ -657,14 +726,7 @@ impl JobRuntime {
         let listing = self
             .owner_listing(ctx, host, anchor, request)
             .map_err(private)?;
-        match turn {
-            Some(id) => match &listing.foreign {
-                Some(target) => listing.list_foreign_turn(target.clone(), id).await,
-                None => listing.list_turn(id),
-            },
-            None => listing.list_agent().await,
-        }
-        .map_err(private)
+        listing.list_children().await.map_err(private)
     }
 
     fn owner_listing<'a>(

@@ -9,7 +9,7 @@ use aw_tools::{filesystem::job_manager::MAX_JOB_LIST_PAGE, jobs_list::AgentChild
 use rusqlite::{params, Transaction};
 
 enum TurnListing<'a> {
-    Children(&'a AgentExecutionBinding),
+    Children(&'a AgentExecutionBinding, Option<u64>),
     RoutedChildren(ChildrenAuthority<'a>),
     Tree(ChildrenAuthority<'a>),
 }
@@ -69,8 +69,21 @@ impl JobRootPager {
         cancel: &CancellationToken,
     ) -> Result<TurnAnchor> {
         let (authority, domain): (_, &[u8]) = match listing {
-            TurnListing::Children(owner) => {
-                return self.turn_anchor(tx, viewer, owner, turn, grant, cancel)
+            TurnListing::Children(owner, writer) => {
+                let mut anchor = self.turn_anchor(tx, viewer, owner, turn, grant, cancel)?;
+                if let Some(epoch) = writer {
+                    crate::workspace_writer::verify_writer_epoch_for_session(
+                        tx,
+                        owner.session_id(),
+                        epoch,
+                    )?;
+                    let mut hash = super::Sha256::new();
+                    hash.update(b"aw-admitted-turn-children-v1\0");
+                    hash.update(anchor.scope);
+                    hash.update(epoch.to_be_bytes());
+                    anchor.scope = hash.finalize().into();
+                }
+                return Ok(anchor);
             }
             TurnListing::RoutedChildren(a) => (a, b"aw-routed-turn-children-v1\0"),
             TurnListing::Tree(a) => (a, b"aw-turn-tree-v1\0"),
@@ -241,13 +254,35 @@ impl JobRootPager {
         turn_id: u64,
         grant: [u8; 32],
     ) -> Result<[u8; 32]> {
+        self.observed_turn_children_scope(
+            store,
+            actor,
+            owner,
+            turn_id,
+            grant,
+            None,
+            &CancellationToken::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observed_turn_children_scope(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        owner: &AgentExecutionBinding,
+        turn_id: u64,
+        grant: [u8; 32],
+        caller_writer: Option<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<[u8; 32]> {
         self.turn_listing_scope(
             store,
             actor,
-            TurnListing::Children(owner),
+            TurnListing::Children(owner, caller_writer),
             turn_id,
             grant,
-            &CancellationToken::new(),
+            cancel,
         )
     }
 
@@ -259,16 +294,38 @@ impl JobRootPager {
         turn_id: u64,
         request: JobListRequest,
     ) -> Result<(JobListPage, [u8; 32])> {
-        let result = self.turn_listing_page(
+        self.observed_turn_children_page(
             store,
             actor,
-            TurnListing::Children(owner),
+            owner,
+            turn_id,
+            request,
+            None,
+            &CancellationToken::new(),
+        )
+        .map(|p| (p.page, p.proof))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observed_turn_children_page(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        owner: &AgentExecutionBinding,
+        turn_id: u64,
+        request: JobListRequest,
+        caller_writer: Option<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<AgentChildrenPage> {
+        self.turn_listing_page(
+            store,
+            actor,
+            TurnListing::Children(owner, caller_writer),
             turn_id,
             request,
             false,
-            &CancellationToken::new(),
-        )?;
-        Ok((result.page, result.proof))
+            cancel,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

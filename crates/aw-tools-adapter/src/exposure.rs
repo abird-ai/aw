@@ -385,15 +385,23 @@ impl ExposureIndex {
         self.state()?.finite(id, origin).map(drop)
     }
 
-    pub(crate) fn is_routed_publication(&self, id: &str, origin: FiniteOrigin) -> Result<bool> {
-        if origin.route.is_none() {
-            return Err(Error::Denied(
-                "finite Job publication needs its original router",
-            ));
-        }
+    /// A Store-listed local row needs the original host/ref, not a particular
+    /// slot incarnation. Routed reads additionally pin the publication epoch.
+    pub(crate) fn is_list_publication(&self, id: &str, origin: FiniteOrigin) -> Result<bool> {
         let state = self.state()?;
-        let handle = state.finite(id, origin)?;
-        Ok(state.entries[&handle].published_at != 0)
+        let entry = state
+            .owners
+            .get(&ExposureOwner::Finite(id.to_owned()))
+            .map(|h| &state.entries[h])
+            .filter(|e| {
+                e.origin.is_some_and(|o| {
+                    o.route.is_some()
+                        && o.producer == origin.producer
+                        && origin.route.is_none_or(|epoch| o.route == Some(epoch))
+                })
+            })
+            .ok_or(Error::Denied("finite Job publication origin unavailable"))?;
+        Ok(entry.published_at != 0)
     }
 
     pub(crate) fn finite_publication(&self, id: &str, routed: bool) -> Result<Handle> {
@@ -727,16 +735,18 @@ mod tests {
     fn routed_reservation_cannot_publish_as_local_after_detach() {
         let index = ExposureIndex::new(1).unwrap();
         index.reserve_finite("j", ROUTED).unwrap();
-        assert!(!index.is_routed_publication("j", ROUTED).unwrap());
+        assert!(!index.is_list_publication("j", ROUTED).unwrap());
         assert!(index.publish_finite("j", LOCAL).is_err());
         assert!(index.list(None, 1).unwrap().0.is_empty());
         assert!(index.reserve_finite("other", LOCAL).is_err());
         index.publish_finite("j", ROUTED).unwrap();
         assert!(index.finite_publication("j", false).is_err());
         assert!(index.finite_publication("j", true).is_ok());
-        assert!(index.is_routed_publication("j", ROUTED).unwrap());
+        assert!(index.is_list_publication("j", ROUTED).unwrap());
+        // Inspection of a Store-listed row is not publication authority.
+        assert!(index.is_list_publication("j", LOCAL).unwrap());
+        assert!(index.publish_finite("j", LOCAL).is_err());
         for collision in [
-            LOCAL,
             FiniteOrigin {
                 route: Some(2),
                 ..ROUTED
@@ -748,9 +758,8 @@ mod tests {
         ] {
             assert!(index.reserve_finite("j", collision).is_err());
             assert!(index.publish_finite("j", collision).is_err());
-            assert!(index.is_routed_publication("j", collision).is_err());
+            assert!(index.is_list_publication("j", collision).is_err());
         }
-        assert!(index.is_routed_publication("j", ROUTED).unwrap());
     }
 
     #[test]

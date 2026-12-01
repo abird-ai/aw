@@ -6658,6 +6658,16 @@ mod tests {
             }
         }
 
+        fn next_local_finite(&self, page: &AgentJobListPage) -> Option<String> {
+            let next = page
+                .next_cursor
+                .as_ref()?
+                .strip_prefix("list-after-")?
+                .parse::<usize>()
+                .ok()?;
+            self.references.get(next).cloned()
+        }
+
         fn install(self, runtime: &JobRuntime) {
             runtime.list_router_slot().replace(Arc::new(self)).unwrap();
         }
@@ -6823,7 +6833,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .clone();
-            if self.agent_tree.is_some() || self.tree.is_some() {
+            if self.agent_tree.is_some()
+                || self.tree.is_some()
+                || self.park == Some("check-capture")
+            {
                 (self.on_children)(ListStage::Capture)?;
             }
             Ok(route)
@@ -6923,9 +6936,10 @@ mod tests {
                 return self.tree_finite_scope(ctx, None, p, grant, writer);
             }
             crate::jobs_list::check_scan(ctx)?;
-            if writer.is_some() {
-                return Err(Error::Denied("no fixture writer verifier"));
-            }
+            assert_eq!(
+                writer,
+                ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
+            );
             let proof = self.finite_children_scope(ctx, p, grant)?;
             crate::jobs_list::check_scan(ctx)?;
             Ok(proof)
@@ -7068,6 +7082,83 @@ mod tests {
             agents: &[&str],
         ) -> Result<[u8; 32]> {
             self.agent_children_scope(ctx, grant, agents)
+        }
+
+        fn observed_agent_children_page(
+            &self,
+            ctx: &ToolContext,
+            target: Option<&AgentListHost>,
+            request: AgentJobListRequest,
+            writer: Option<u64>,
+        ) -> Result<AgentChildrenPage> {
+            assert_eq!(
+                writer,
+                ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
+            );
+            match target {
+                Some(target) => self.foreign_agent_children_page(ctx, target, request),
+                None => {
+                    let mut page = self.agent_children_page(ctx, request)?;
+                    if page.lookahead_agent.is_none() {
+                        page.lookahead_finite = self.next_local_finite(&page.page);
+                    }
+                    Ok(page)
+                }
+            }
+        }
+
+        fn observed_agent_children_scope(
+            &self,
+            ctx: &ToolContext,
+            target: Option<&AgentListHost>,
+            grant: [u8; 32],
+            agents: &[&str],
+            writer: Option<u64>,
+        ) -> Result<[u8; 32]> {
+            assert_eq!(
+                writer,
+                ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
+            );
+            match target {
+                Some(target) => self.foreign_agent_children_scope(ctx, target, grant, agents),
+                None => self.agent_children_scope(ctx, grant, agents),
+            }
+        }
+
+        fn observed_turn_children_page(
+            &self,
+            ctx: &ToolContext,
+            turn: u64,
+            request: AgentJobListRequest,
+            writer: Option<u64>,
+        ) -> Result<AgentChildrenPage> {
+            assert_eq!(
+                writer,
+                ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
+            );
+            let (page, proof) = self.turn_children_page(ctx, turn, request)?;
+            let lookahead_finite = self.next_local_finite(&page);
+            Ok(AgentChildrenPage {
+                page,
+                proof,
+                statuses: Vec::new(),
+                lookahead_agent: None,
+                lookahead_finite,
+            })
+        }
+
+        fn observed_turn_children_scope(
+            &self,
+            ctx: &ToolContext,
+            turn: u64,
+            grant: [u8; 32],
+            writer: Option<u64>,
+        ) -> Result<[u8; 32]> {
+            assert_eq!(
+                writer,
+                ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
+            );
+            self.turn_children_scope(ctx, turn, grant)
         }
 
         fn agent_children_page(
@@ -7602,7 +7693,7 @@ mod tests {
         let agent_tree = router.agent_tree.is_some();
         let tree = router.tree.is_some();
         let finite = router.finite_parent.is_some();
-        let turn = router.foreign_turn.is_some();
+        let turn = router.foreign_turn.is_some() || anchor == "t:7";
         router.install(runtime);
         let (runtime, ctx, anchor) = (runtime.clone(), ctx.clone(), anchor.to_owned());
         let call = tokio::spawn(async move {
@@ -7660,7 +7751,7 @@ mod tests {
 
     async fn check_cancelled_store_read(blocked: ListStage) {
         let (target_root, _agent, _target_runtime, _, target) = foreign_list_target();
-        for anchor in [".", LIST_TARGET] {
+        for anchor in [".", "t:7", LIST_TARGET] {
             let mut router = ListRouterFixture::new(Vec::new(), None);
             let (root, _caller, runtime, ctx) = if anchor == LIST_TARGET {
                 router.registered_target = Some(Arc::new(std::sync::Mutex::new(target.clone())));
@@ -7841,6 +7932,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_finite_children_retain_observer_for_cursor_and_final_disclosure() {
+        use crate::jobs_list::JobsList;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Mutex,
+        };
+        for (kind, width) in [(FiniteJobKind::Graph, 2), (FiniteJobKind::Process, 1)] {
+            let (dir, _agent, runtime, mut ctx) = journal_list_fixture(LIST_CALLER, "list-caller");
+            let (gate, replace) = list_actor(&ctx);
+            let replacement = Arc::new(Mutex::new(None));
+            let next = replacement.clone();
+            let replace = Mutex::new(Some(replace));
+            // Arm only the final proof of the chosen call.
+            let countdown = Arc::new(AtomicUsize::new(0));
+            let calls = countdown.clone();
+            let mut router = ListRouterFixture::new(Vec::new(), None);
+            router.on_children = Box::new(move |stage| {
+                assert_eq!(stage, ListStage::Row);
+                if calls.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)) == Ok(1) {
+                    *next.lock().unwrap() = Some(replace.lock().unwrap().take().unwrap()());
+                }
+                Ok(())
+            });
+            router.install(&runtime);
+            let host = runtime.host_for(&ctx).unwrap();
+            let ops = vec![json!(["read",{"path":"a.txt"}]); width];
+            let id = host
+                .admit_exposed(
+                    host.prepare_finite(&ctx, &json!({"ops":ops}), kind)
+                        .unwrap(),
+                )
+                .unwrap();
+            host.run_graph(&ctx, &id, CancellationToken::new())
+                .await
+                .unwrap();
+            let reference = host.job_ref(&id, None).unwrap().to_string();
+            let page = |ctx: &ToolContext, cursor: Option<&str>| {
+                runtime.list_finite_children(
+                    ctx,
+                    &reference,
+                    JobsList {
+                        limit: Some(1),
+                        cursor,
+                    },
+                )
+            };
+            let direct = ctx.clone();
+            ctx.live_step_gate = Some(gate);
+            let first = page(&ctx, None).unwrap().content;
+            let cursor = first.split_once("\nmore cursor=").map(|(_, c)| c);
+            if kind == FiniteJobKind::Graph {
+                assert!(page(&ctx, Some(cursor.unwrap()))
+                    .unwrap()
+                    .content
+                    .contains("/n:2 "));
+                assert!(page(&direct, cursor).is_err());
+                let plain = page(&direct, None).unwrap().content;
+                assert!(page(&ctx, Some(plain.split_once("\nmore cursor=").unwrap().1)).is_err());
+            } else {
+                assert!(first.is_empty());
+            }
+            countdown.store(2, SeqCst);
+            assert!(matches!(
+                page(&ctx, None),
+                Err(Error::Denied("finite child anchor unavailable"))
+            ));
+            ctx.live_step_gate = Some(replacement.lock().unwrap().take().unwrap());
+            if cursor.is_some() {
+                assert!(page(&ctx, cursor).is_err());
+            }
+            assert!(page(&ctx, None).is_ok());
+            assert_result_has_no_delivery_credit(&host, &id);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
     async fn foreign_finite_children_and_tree_cursors_cannot_cross_traversal_or_actor_regrant() {
         use crate::jobs_list::JobsList;
         let (target_root, _producer, _runtime, target_ctx, target) = foreign_list_target();
@@ -7975,8 +8143,8 @@ mod tests {
         for change in [
             "before-projection",
             "caller-epoch",
-            "registration",
             "regrant",
+            "registration",
         ] {
             let mut router = ListRouterFixture::for_finite(&target, &parent);
             let slot_owner = Arc::downgrade(&runtime);
@@ -7996,7 +8164,9 @@ mod tests {
                         slot.replace(slot.current()?.unwrap())?;
                     }
                     (ListStage::Proof, "registration") => {
-                        *registered.lock().unwrap() = replacement.clone()
+                        let mut slot = registered.lock().unwrap();
+                        slot.retire_registration();
+                        *slot = replacement.clone();
                     }
                     (ListStage::Proof, "regrant") => {
                         let mut agent = caller.lock().unwrap();
@@ -8019,12 +8189,10 @@ mod tests {
             let out = runtime
                 .list_finite_children_routed(&ctx, &parent.canonical_job_ref, page)
                 .await;
-            match change {
-                "before-projection" => {
-                    assert!(matches!(out, Err(Error::Limit("initial proof"))), "{out:?}")
-                }
-                _ => assert!(matches!(out, Err(Error::Denied(_))), "{change}: {out:?}"),
-            }
+            assert!(
+                matches!(out, Err(Error::Denied("finite child anchor unavailable"))),
+                "{change}: {out:?}"
+            );
             assert_result_has_no_delivery_credit(&host, &id);
         }
         let _ = fs::remove_dir_all(root);
@@ -8073,9 +8241,15 @@ mod tests {
         let proved = AtomicBool::new(false);
         router.on_children = Box::new(move |stage| {
             match stage {
-                ListStage::Proof => proved.store(true, Ordering::SeqCst),
-                ListStage::Registration if proved.load(Ordering::SeqCst) => {
-                    manager.expire_terminal(&id).unwrap()
+                ListStage::Registration => {
+                    assert!(
+                        !proved.swap(true, Ordering::SeqCst),
+                        "registration after proof"
+                    );
+                    manager.expire_terminal(&id).unwrap();
+                }
+                ListStage::Proof => {
+                    assert!(proved.load(Ordering::SeqCst), "proof before registration")
                 }
                 _ => (),
             }
@@ -8177,9 +8351,12 @@ mod tests {
                 }
                 "registry" => {
                     // Same live target host, different registration identity.
-                    *registered.lock().unwrap() = target_runtime
+                    let next = target_runtime
                         .capture_list_host(target.binding(), LIST_NAMESPACE)
                         .unwrap();
+                    let mut current = registered.lock().unwrap();
+                    current.retire_registration();
+                    *current = next;
                 }
                 "host" => {
                     // Registry entry unchanged; the same Session labels now name a new host.
@@ -8201,6 +8378,53 @@ mod tests {
             let _ = fs::remove_dir_all(root);
             let _ = fs::remove_dir_all(target_root);
         }
+    }
+
+    #[tokio::test]
+    async fn foreign_agent_children_retain_caller_through_final_store_proof() {
+        let (dir, _producer, _runtime, _, target) = foreign_list_target();
+        let (root, _caller, runtime, mut ctx) = journal_list_fixture(LIST_CALLER, "list-caller");
+        let (gate, replace) = list_actor(&ctx);
+        ctx.live_step_gate = Some(gate);
+        let mut router = ListRouterFixture::for_target(&target, vec![LIST_CHILD.into()]);
+        router
+            .statuses
+            .push(child_status(LIST_CHILD, AgentChildLifecycle::Open));
+        let (resume, read) =
+            parked_children_read(&runtime, &ctx, LIST_TARGET, router, ListStage::Proof).await;
+        ctx.live_step_gate = Some(replace());
+        resume.send(()).unwrap();
+        assert!(matches!(
+            read.await.unwrap(),
+            Err(Error::Denied("Agent child anchor unavailable"))
+        ));
+        assert!(runtime
+            .list_agent_children(&ctx, LIST_TARGET, Default::default())
+            .await
+            .unwrap()
+            .content
+            .contains(LIST_CHILD));
+        // An empty page cannot escape if target verification moves the caller writer.
+        let mut router = ListRouterFixture::for_target(&target, vec![]);
+        let current = std::sync::atomic::AtomicBool::new(true);
+        router.on_children = Box::new(move |stage| {
+            use std::sync::atomic::Ordering::SeqCst;
+            if stage == ListStage::Registration {
+                current.store(false, SeqCst);
+            } else if stage == ListStage::Proof && !current.load(SeqCst) {
+                return Err(Error::Conflict("caller writer transferred"));
+            }
+            Ok(())
+        });
+        router.install(&runtime);
+        assert!(matches!(
+            runtime
+                .list_agent_children(&ctx, LIST_TARGET, Default::default())
+                .await,
+            Err(Error::Denied("Agent child anchor unavailable"))
+        ));
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -9018,6 +9242,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn children_failed_route_page_and_final_verifiers_are_private() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        with_delegated_tree(LIST_TARGET, async |case| {
+            let parent = case
+                .target
+                .host()
+                .unwrap()
+                .finite_job_provenance(&case.graph)
+                .unwrap();
+            for (anchor, reason) in [
+                (LIST_TARGET, "Agent child anchor unavailable"),
+                (LIST_TURN, "Turn child anchor unavailable"),
+                (case.reference.as_str(), "finite child anchor unavailable"),
+            ] {
+                for stage in [
+                    ListStage::Capture,
+                    ListStage::Page,
+                    ListStage::Proof,
+                    ListStage::Registration,
+                ] {
+                    for cancelled in [false, true] {
+                        let mut router = if anchor == LIST_TARGET {
+                            ListRouterFixture::for_target(&case.target, vec![])
+                        } else if anchor == LIST_TURN {
+                            ListRouterFixture::for_turn(&case.target, vec![], None)
+                        } else {
+                            ListRouterFixture::for_finite(&case.target, &parent)
+                        };
+                        router.park = Some("check-capture");
+                        let seen = Arc::new(AtomicBool::default());
+                        let fired = seen.clone();
+                        router.on_children = Box::new(move |at| {
+                            if at == stage {
+                                fired.store(true, SeqCst);
+                                return Err(if cancelled {
+                                    Error::Cancelled
+                                } else {
+                                    Error::Conflict("private verifier detail")
+                                });
+                            }
+                            Ok(())
+                        });
+                        router.install(&case.runtime);
+                        let result = if anchor == LIST_TARGET {
+                            case.runtime
+                                .list_agent_children(&case.ctx, anchor, Default::default())
+                                .await
+                        } else if anchor == LIST_TURN {
+                            case.runtime
+                                .list_turn_children_routed(&case.ctx, anchor, Default::default())
+                                .await
+                        } else {
+                            case.runtime
+                                .list_finite_children_routed(&case.ctx, anchor, Default::default())
+                                .await
+                        };
+                        assert!(seen.load(SeqCst), "{anchor} {stage:?}: {result:?}");
+                        if cancelled {
+                            assert!(matches!(result, Err(Error::Cancelled)));
+                        } else {
+                            assert!(
+                                matches!(result, Err(Error::Denied(s)) if s == reason),
+                                "{anchor} {stage:?}: {result:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn tree_owner_proof_faults_hide_verifier_limits_but_preserve_cancellation() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         with_delegated_tree(LIST_TARGET, async |case| {
@@ -9296,7 +9593,7 @@ mod tests {
         let host = target.host().unwrap();
         let (root, _caller, runtime, mut ctx) = journal_list_fixture(LIST_CALLER, "list-caller");
         let producer_facts = host.finite_job_provenance(&id).unwrap();
-        for change in ["none", "retired", "registration", "envelope"] {
+        for change in ["none", "retired", "envelope", "registration"] {
             if change == "retired" {
                 host.manager().expire_terminal(&id).unwrap();
                 target.check_publication(&first_ref).unwrap();
@@ -9314,7 +9611,9 @@ mod tests {
                 parked_children_read(&runtime, &ctx, LIST_TURN, router, ListStage::Proof).await;
             match change {
                 "registration" => {
-                    *registry.lock().unwrap() = producer
+                    let mut slot = registry.lock().unwrap();
+                    slot.retire_registration();
+                    *slot = producer
                         .capture_list_host(target.binding(), LIST_NAMESPACE)
                         .unwrap()
                 }
@@ -9398,16 +9697,42 @@ mod tests {
         );
         ctx.turn_id = 7;
         let id = settled_list_job(&runtime, &mut ctx, "turn-list-budget").await;
-        let live = format!("{owner}/t:7/j:{id}");
+        let host = runtime.host_for(&ctx).unwrap();
         let expected = runtime.list_jobs(&ctx, JobsList::default()).await.unwrap();
+        ListRouterFixture::new(Vec::new(), None).install(&runtime);
+        let prepare = || {
+            host.prepare(&ctx, &json!({"ops":[["read",{"path":"a.txt"}]]}))
+                .unwrap()
+        };
+        let pending = host.admit(prepare()).unwrap();
+        let pending = host.execution_ref(&pending, None).unwrap().canonical();
+        let gone = host.admit_exposed(prepare()).unwrap();
+        host.run_graph(&ctx, &gone, CancellationToken::new())
+            .await
+            .unwrap();
+        let retired = host.execution_ref(&gone, None).unwrap().canonical();
+        host.manager().expire_terminal(&gone).unwrap();
+        let live = format!("{owner}/t:7/j:{id}");
         assert!(expected.content.contains(&live));
         ctx.result_budget_bytes = expected.content.len();
         assert!(ctx.result_budget_bytes > 512);
+        // The next Store position belongs to this host, but is not exposed.
+        ListRouterFixture::new(vec![(live.clone(), None), (pending, None)], None).install(&runtime);
+        let one = JobsList {
+            cursor: None,
+            limit: Some(1),
+        };
+        for result in [
+            runtime.list_agent_children(&ctx, ".", one).await,
+            runtime.list_turn_children(&ctx, "t:7", one),
+        ] {
+            assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+        }
         slot.replace(Arc::new(ListRouterFixture::new(
             vec![
                 (format!("{owner}/t:7/j:retired0"), None),
                 (live.clone(), None),
-                (format!("{owner}/t:7/j:retired1"), None),
+                (retired, None),
             ],
             None,
         )))
@@ -9488,19 +9813,18 @@ mod tests {
             });
             slot.replace(Arc::new(router)).unwrap();
             let result = runtime.list_turn_children(&ctx, "t:7", JobsList::default());
-            if stage == ListStage::Row {
-                assert!(matches!(result, Err(Error::Limit("Store verifier limit"))));
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(Error::Denied("Turn child anchor unavailable"))
-                ));
-            }
+            assert!(matches!(
+                result,
+                Err(Error::Denied("Turn child anchor unavailable"))
+            ));
         }
         let _ = fs::remove_dir_all(root);
     }
 
-    struct ListPeer(Box<dyn Fn() + Send + Sync>);
+    struct ListPeer(
+        Box<dyn Fn() + Send + Sync>,
+        Arc<dyn aw_agent_core::control::AgentStepGate>,
+    );
     impl aw_agent_core::control::AgentStepGate for ListPeer {
         fn checkpoint<'a>(
             &'a self,
@@ -9510,8 +9834,13 @@ mod tests {
         ) -> aw_agent_core::JournalFuture<'a, ()> {
             Box::pin(async { Ok(()) })
         }
-        fn allow_tool(&self, name: &str, _: &ToolSource, _: &ToolEffect) -> Result<()> {
-            assert_eq!(name, "jobs_list");
+        fn peer_tool_observation_source(
+            &self,
+        ) -> Result<aw_agent_core::control::PeerToolObservationSource<'_>> {
+            self.1.peer_tool_observation_source()
+        }
+        fn allow_tool(&self, name: &str, source: &ToolSource, effect: &ToolEffect) -> Result<()> {
+            self.1.allow_tool(name, source, effect)?;
             (self.0)();
             Ok(())
         }
@@ -9532,9 +9861,11 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let slot = Arc::new(crate::agent_jobs::AgentJobRouterSlot::default());
         let (root, agent, runtime, mut ctx) = list_slot_fixture(slot.clone());
+        bind_list_journal(&runtime, &mut ctx, LIST_CALLER, "list-caller");
         let agent = Arc::new(std::sync::Mutex::new(agent));
         for change in [
             "peer-after-proof",
+            "actor-in-proof",
             "slot-in-proof",
             "regrant-in-proof",
             "cancel-in-proof",
@@ -9547,10 +9878,13 @@ mod tests {
                 ctx.cancellation.clone(),
             );
             let (agent, actor) = (agent.clone(), ctx.actor.clone());
+            let (gate, replace) = list_actor(&ctx);
+            let replace = std::sync::Mutex::new(Some(replace));
             router.on_children = Box::new(move |stage| {
                 if stage == ListStage::Proof {
                     mark.store(true, Ordering::SeqCst);
                     match change {
+                        "actor-in-proof" => drop(replace.lock().unwrap().take().unwrap()()),
                         "slot-in-proof" => slot_at_proof.upgrade().unwrap().clear()?,
                         "regrant-in-proof" => {
                             let mut agent = agent.lock().unwrap();
@@ -9569,11 +9903,14 @@ mod tests {
             });
             slot.replace(Arc::new(router)).unwrap();
             let (flag, peer_slot) = (proved.clone(), slot.clone());
-            ctx.live_step_gate = Some(Arc::new(ListPeer(Box::new(move || {
-                if flag.load(Ordering::SeqCst) {
-                    peer_slot.clear().unwrap();
-                }
-            }))));
+            ctx.live_step_gate = Some(Arc::new(ListPeer(
+                Box::new(move || {
+                    if flag.load(Ordering::SeqCst) {
+                        peer_slot.clear().unwrap();
+                    }
+                }),
+                gate,
+            )));
             let result = if anchor == "." {
                 runtime
                     .list_agent_children(&ctx, anchor, JobsList::default())
@@ -9583,7 +9920,7 @@ mod tests {
             };
             assert!(proved.load(Ordering::SeqCst));
             match change {
-                "slot-in-proof" | "regrant-in-proof" => assert!(matches!(
+                "actor-in-proof" | "slot-in-proof" | "regrant-in-proof" => assert!(matches!(
                     result,
                     Err(Error::Denied(message)) if message == unavailable
                 )),
