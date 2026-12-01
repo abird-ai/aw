@@ -7420,5 +7420,192 @@ Follow the exact `provenance.job` from a visible Agent's child row with `jobs_li
 
 **Separate follow-ups (not Agent-tree guarantees):**
 
-- [ ] Direct `children` authority: exercise local finite children with a controlled caller withdrawn during final proof, and direct Agent children with caller-writer transfer/return. The legacy local finite path rechecks the tool grant and namespace but not a retained Actor/Envelope; direct Agent children check the routed target writer but not an admitted caller writer. Preserve qualified children cursor behavior while closing these gaps. Review failed-verifier diagnostics on the older children paths separately from the private tree errors.
+- [x] Direct children: [caller observations, writer transfer/return and private verifier failures](#direct-child-disclosure-authority) — qualified working tree on `f9afafd`.
 - [ ] `scope=turns`: prove local admission order and actual inherited membership/disclosure. Native `llm.attempt_admitted` facts are useful but not complete coverage of old runs or imports. Never enumerate `1..next_turn` or equate timestamps, Agent revisions or a private node digest with public timeline identities.
+
+## Direct-child disclosure authority
+
+Working changes on signed `f9afafd`. Native and wire `scope:"children"` use the caller’s existing `jobs_list` Read grant and the original publication owners. No new grant, payload read, ACK, schema or cursor table.
+
+- Local Graph and Process children retain the original Actor/Envelope through the last point proof and status check. Controlled cursors include its discriminator. An admitted writer requires the Store to verify that exact epoch with View and publication; a router that cannot do so fails closed.
+- Agent children (local and routed) and local Turn children bind the same observer. The Store verifies the caller writer in both the page transaction and the final disclosure transaction. A routed Agent also requires its original registration and target writer; the adapter checks registration before the last Store proof and checks the retirement witness afterwards. Returning a writer to the original node at a new epoch cannot resume an old cursor.
+- Ungated calls retain the prior grant and proof bytes, including qualified local finite children on same-router reattachment. Previously unbound cursors cannot be used by a controlled caller. Existing tree and foreign Turn/finite children cursor domains are unchanged.
+- Failed owner verifiers no longer disclose their private errors; caller cancellation remains distinct. A genuine projection limit or retryable manager publication can still surface under a proved page. A cursor is navigation, not authority. These reads do not freeze independent owners into a single snapshot.
+
+**Tests and verification** (`pvl-l5`, Rust/Cargo 1.95.0, `--locked --offline`; shell fixtures use the installed `AW_BASH`):
+
+- `cargo test -p aw-tools-adapter --no-default-features`: **364 passed** (358 unit + 6 integration); strict all-targets Clippy passed. Includes withdrawal inside a successful final proof for a local Graph and an empty Process, observer replacement without changing the grant, routed Agent registration/writer order, and private verifier errors versus cancellation.
+- `cargo test -p aw-store --test store` with filters `children_`, `finite_list_scope`, `agent_tree_`, `turn_tree`: **23 distinct integration tests passed**; strict Store library Clippy passed. The writer-transfer test moves only the caller’s workspace, checks both epochs while remote, returns it, then checks stale versus fresh cursors for local Agent, routed Agent and local Turn.
+- `cargo test -p aw-cli --test jobs_list`: **7/7 default and 7/7 durable-only**. The same live caller resumed local Graph and routed Agent children across native and wire dispatches; ungated replay failed and delivery credit stayed zero. **6/6** CLI router regressions passed. Default CLI library Clippy and minimal binary check completed with the existing large-enum and dead-code warnings.
+- A parallel CLI test run exposed colliding timestamp-based fixture paths: cleanup after failed creation could remove another test’s directory. The fixture now uses a process-local sequence and arms cleanup only after exclusive creation; both feature suites passed in parallel-test mode. Early adapter runs also required setting `AW_BASH` and settling a fixture before checking output credit.
+- Twelve Rust sources and four plan/handoff files; scoped format, diff and owned-index checks. No stage/commit/push, workspace-wide test, pinned-1.98.1 or physical Sandbox qualification.
+
+**Continuation:** [Turn timeline evidence](#turn-timeline-evidence).
+
+## Turn timeline evidence
+
+[Store design, evidence matrix and remaining gates](TURN_TIMELINE.md). **No `scope="turns"` API yet.** Changes are on signed `f9afafd` alongside the uncommitted direct-child checkpoint. No new schema, grant, history ID or cursor.
+
+- Split `turn_observation::metadata_in` from the answer projection. It checks the original run/attempt and node disclosure after both Agent Views. It is a point read, not membership or admission evidence. Existing Get and conditional observations still use `turn_in`, which **does** read retained results through `result_in`.
+- The test-only indexed branch window matches each native prompt-advance hint to its exact original run, attempt, operation and admission in the same journal transaction. A real retry fork shares the operation but not the Turn or order position. Query-plan checks are not worst-case bounds or a certificate of timeline coverage.
+- Actual legacy/shared and sealed membership are independent of local runs. A seal over a legacy fork can include a Turn executed by a branch other than the sealer. A reviewed import can mix real history-only Turns with subsequent native admissions. Migration 003 can retain an attempt without any original admission commit. Neither missing case is EOF.
+
+**Tests and verification** (`pvl-l5`, Rust/Cargo 1.95.0, `--locked --offline`, `job-3782-861`):
+
+- `cargo test -p aw-store --lib history_owner::`: **15 passed**, including six new timeline probes. The payload trap allows status but makes the existing result reader fail, so dropping an already-read answer would not pass.
+- Another **7 Store checks passed**: conditional observation (1), paid result across writer transfer (1), routed Turn children (4), and context revocation after checkpoints (1). Store library Clippy passed with `-D warnings`.
+- The adapter’s current-Agent children/unsupported-selector regression passed; default CLI `--test jobs_list` passed **7/7** with the installed `AW_BASH`. These verify existing listing behavior, not a Turn timeline API. No workspace-wide, pinned-toolchain, worst-case paging or physical Sandbox qualification.
+
+**Continuation:** [Committed Turn fact lookup](#committed-turn-fact-lookup).
+
+## Committed Turn fact lookup
+
+**Uncommitted on signed `f9afafd`.** [Design and limits](TURN_TIMELINE.md#implemented-one-committed-fact). The native **Store** method `SessionStore::committed_turn_fact` returns a single canonical timeline coordinate, stable fact ID, inherited flag and optional original provenance. No Jobs selector, grant, schema, server-side cursor or payload projection.
+
+- Resolve exact local/legacy/sealed membership and the original settled run, prompt and final node in one read transaction. Nested and mixed forks preserve identity; the sealer is not necessarily the executor. A paid unattached result remains a local fact.
+- A sealed reader may compare the ID even if the original is hidden. Only current original Agent View **and** original-node disclosure release the original canonical Agent, Turn, node actor and creation time. The ID cannot be used to read the source.
+- Sharing membership code preserves the existing children proof bytes. Span Turn lookup now checks the sealed ordered link digest before trusting a link or a miss. An appended genuine sibling result is not a member. Exact fact lookup additionally limits total inherited directory entries and rejects competing destination ancestry nodes for the same ordinal.
+- Regression found: a reviewed import plus a damaged allocator can contain two committed Turn nodes for ordinal 1 with only **one** native run. The first implementation adopted that run (`job-3782-901`); the point now rejects the ambiguous coordinate. It does not repair allocators or change admission.
+- The prior batch `agent_turn_provenance` and existing Get projections have not been migrated to the new identity contract. Running/history-only Turns have no ID through this endpoint. Restore-epoch independence is not a backup/restore qualification.
+
+**Tests and verification** (`pvl-l5`, Rust/Cargo 1.95.0, `--locked --offline`, `job-3782-906`):
+
+- `cargo test -p aw-store --lib history_owner::`: **19 passed**, including four new point tests. Checked nested/mixed ownership, distinct same-ordinal executions, optional attribution across source and group revocation, read-only lookup, altered span membership, and import ambiguity. SQLite fixtures distinguish ordinal extraction from answer reads and trap unauthorized actor projection.
+- `cargo test -p aw-store --test store` filters `turn_children_`, `turn_tree`, `paid_result_crossing_workspace_writer_epoch`: **6 + 2 + 1 passed**. The composite manifest case rejects the inherited fact while accepting the independently authorized original; a retained paid result with attachment conflict is resolvable without moving the head. `--test context_flow revocation_gates_imports_answers_and_later_checkpoints`: **1 passed**. Strict Store library Clippy passed.
+- Existing adapter unsupported-selector regression passed; default CLI `--test jobs_list` **7/7** (installed `AW_BASH`). Six Rust sources and five plan/handoff files touched in this slice; scoped rustfmt, links, whitespace and owned-index checks. No full workspace, pinned-toolchain, physical Sandbox or worst-case latency qualification. Nothing staged, committed or pushed.
+
+**Continuation:** [Fresh-cut Turn timeline order](#fresh-cut-turn-timeline-order).
+
+## Fresh-cut Turn timeline order
+
+Working tree on signed `f9afafd`. [Store contract and budgets](TURN_TIMELINE.md#implemented-complete-order-at-a-fresh-cut). `SessionStore::turn_timeline_order` returns a complete bounded order of canonical destination Turn refs from one read snapshot. It is **not** the native/wire Jobs selector. No cursor, schema, directory, new grant or payload read.
+
+- Membership is the union of actual local executions (including running and unattached), exact shared-branch ancestry and verified sealed membership. One missing order/disclosure witness rejects the entire read. No truncation, ordinal enumeration or inference from an Agent work tree.
+- Each row matches the original operation/attempt and native admission position plus the branch prompt advance in that journal transaction. The reverse branch check catches an extra/unresolved admission hint. A seal must have been published into this destination; sharing an old original admission is not evidence of publication at an earlier cut.
+- Strict inherited-prefix authorization is shared with the point/children owners; existing children proof domains and hash inputs are unchanged. A usable sealed grant does not require the source’s live View to disclose a **destination** ref. A legacy fork still requires the original View and node authority. An empty success needs proof too. Failed or over-budget proofs return the same unavailable error; cancellation is separate.
+
+**Tests and verification** (`pvl-l5`, Rust/Cargo 1.95.0, `--locked --offline`, `job-3782-945`, `job-3782-951`):
+
+- `cargo test -p aw-store --lib history_owner::`: **25 passed**, including six new order tests. A real second SQLite connection held a read cut while the original Store attached pre-existing history and began new work: the held destination stayed empty; a fresh read returned `[t:2, t:1]`. Mixed/nested ownership, retry on another branch, a colliding local/immutable ordinal, missing admission/attachment events, source head/revision/epoch mismatch, and cancellation were exercised.
+- Verified group-only sealed disclosure without source View, refusal after withdrawal, empty-prefix grant gating, and a SQL fixture with no answers and an actor-column read trap. Four raw range queries seek existing indexes without a temporary sort. 8,193 nonmatching operation events did not produce a partial success. Candidate limits are not wall-time or whole-SQL bounds.
+- Another **10 Store checks passed**: `--test store` filters `turn_children_` (6), `turn_tree` (2), `paid_result_crossing_workspace_writer_epoch` (1), and one `--test context_flow` revocation regression. Includes legacy source View and node withdrawal/regrant, denial on an unsupported sealed manifest, and timeline inclusion of a paid result after attachment conflict.
+- Strict Store library Clippy passed. The existing adapter rejection of `scope="turns"` passed; default CLI `--test jobs_list` **7/7** (installed `AW_BASH`). Scoped rustfmt, checkpoint links, whitespace and owned staging checked. No workspace-wide, pinned-toolchain, physical Sandbox or worst-case performance qualification. Nothing staged, committed or pushed.
+
+**Next:** design the Store resume boundary for the supported subset: authenticate cut, exact anchor, observer and private ordering tuple; distinguish historical membership from current disclosure after late attachment/admission and restore. Keep `scope="turns"` closed until reauthorization, lookahead, status/fact projection, byte limits and native/wire cursor behavior are qualified. Do not cache this vector or call it with a caller-selected old position.
+
+**Continuation:** [Fixed-cut Turn reference pages](#fixed-cut-turn-reference-pages).
+
+## Fixed-cut Turn reference pages
+
+Uncommitted on signed `f9afafd`. [Store contract and bounds](TURN_TIMELINE.md#implemented-fixed-cut-reference-pages) · [pager](../../../crates/aw-store/src/job_exposure/turn_timeline.rs) · [resume tests](../../../crates/aw-store/src/history_owner/tests/turn_pages.rs).
+
+- [x] Add `JobRootPager::turn_timeline_page` for canonical destination refs only. First and resumed pages prove complete bounded membership and current disclosure in one read transaction. Gate every eligible execution by original admission, matched prompt advance and destination publication by the sealed cutoff. Require the entire original membership/disclosure commitment to match before exclusive resume, even for empty EOF. No cached vector, server cursor, schema or Store-wide authority generation.
+- [x] Use a separate 112-character AES-GCM token: private cut, last consumed admission/Turn and complete-set proof. Bind pager/Store/restore identity, exact observer, Agent(s), supplied authority/registration fingerprints, View generations and supplied writer epochs. Keep earlier cursor formats and domains. Context release, legacy original View and sealed grant/group generations remain original-owner checks.
+- [x] Reconstruct at the old cut even if a local prompt settled, later Turns were admitted, or older source history was attached after page one. Current ambiguity, hidden/unsupported history, lost proof or work overflow denies the whole page; no partial success. Current evidence verification can become too expensive even for an originally small cut. This is a Store snapshot, **not** a final host authorization or Jobs selector.
+
+**Tests and verification** (`pvl-l5`, Rust/Cargo 1.95.0, `--locked --offline`; `job-3782-978`, `979`, `982`):
+
+- **46 distinct Store tests passed:** `--lib history_owner::` (29), `--lib agent_tree_cursor::` (4); `--test store` filters `turn_children_` (6), `turn_tree` (2), `observed_children_fence`, `mixed_root_cursor`, `agent_tree_cursor_and_proof`, `paid_result_crossing_workspace_writer_epoch` (1 each); `--test context_flow revocation_gates_imports_answers_and_later_checkpoints` (1). The four final Turn page tests also passed separately.
+- Real journals and later transactions: original page `[4,3]` resumes to `[2,1]` despite 4 settling and 5/6 arriving. Older source Turn 1 attached after `[3]` is absent from resume but present on a fresh traversal. Hiding the original prefix *and* its publication leaves the cursor row valid on today's timeline; the old page still denies instead of falsely ending. Revocation/regrant, caller-writer transfer/return, restore epoch, replacement pager/route, ciphertext tampering, mixed-root token rejection, cancellation, and 8,193 post-cut nonmatches covered. A sealed reader resumed without original View, answer or node-actor projection.
+- Strict `aw-store --lib` Clippy passed. The adapter regression rejecting `scope="turns"` passed; default `aw-cli --test jobs_list` **7/7** with installed `AW_BASH`. No workspace-wide, pinned-toolchain, worst-case latency or physical Sandbox qualification.
+
+**Next:** compose status, owning Agent revision and independently authorized committed-fact fields in a single Store page snapshot. Do not loop over public point reads. Then prove final rows, lookahead and byte-limit decisions under original host grant/Actor/Envelope/route and writer fences; qualify native ↔ wire resume before exposing `scope="turns"`. No stage, commit or push.
+
+**Continuation:** [Single-snapshot Turn metadata](#single-snapshot-turn-metadata).
+
+## Single-snapshot Turn metadata
+
+Working tree on signed `f9afafd`. [Field contract and disclosure gates](TURN_TIMELINE.md#implemented-single-snapshot-turn-metadata) · [Store projection](../../../crates/aw-store/src/job_exposure/turn_timeline.rs) · [focused fixtures](../../../crates/aw-store/src/history_owner/tests/turn_pages/snapshot.rs).
+
+- [x] `JobRootPager::turn_timeline_snapshot` projects only selected destination refs, status, destination Agent revision, optional committed fact and exclusive cursor. Borrow the original read snapshot and viewer for field projection. Share cut reconstruction and paging with reference-only reads, not the cursor domain. No schema change, navigation by fact ID or public Jobs selector.
+- [x] Local rows report original run status. A running prompt has no fact. A settled final result remains a fact with attachment pending or conflicted. Inherited rows report the immutable outcome; they never import the source run's live status, revision, dispatch details or result payload. Point and page reads share exact fact-ID and provenance projection. A sealed reader may see the fact without the actor, original Agent/Turn or time.
+- [x] Reference and metadata tokens reject substitution. Resume fixes membership but refreshes fields. Withdrawal of optional source access redacts attribution; withdrawal/regrant of required destination membership invalidates its cursor. Fail a malformed selected row privately without emitting a partial page.
+
+**Tests and verification** (`pvl-l5`, Rust/Cargo 1.95.0, `--locked --offline`; `job-3782-1013`, `1020`, `1022`):
+
+- **50 distinct Store tests passed:** `--lib history_owner::` (33), `--lib agent_tree_cursor::` (4), `--test store` (12: Turn children/tree, writer, mixed/Agent-tree cursor, paid result), `--test context_flow revocation_gates_imports_answers_and_later_checkpoints` (1). Strict Store library Clippy passed.
+- Two SQLite connections: a held reader still projected Running/no fact after settlement and a new admission; a fresh read showed Completed/fact and a newer destination revision. Real owner restart yielded local Interrupted and inherited Failed through a legacy fork and its seal, with the same ID and original attribution. A blocked attachment transaction left the committed result readable and the original active pointer unchanged.
+- Redacted answers and trapped actor/time columns, source View without node access, withdrawal/regrant, route/cursor-domain mismatch and cancellation exercised. The malformed enum object `{"failed":null}` initially appeared as Failed (`job-3782-1018`); requiring the journal's JSON string shape fixes it. Entire final HistoryOwner suite passed.
+- Adapter selector rejection passed; default `aw-cli --test jobs_list` **7/7** with installed `AW_BASH`. No workspace-wide, pinned-toolchain, latency or physical Sandbox qualification. Changes unstaged and uncommitted.
+
+**Next:** final Store disclosure proof for precisely the rows, optional provenance, lookahead and continuation/EOF or render boundary used in the response. A membership cursor or equal fact ID does not attest to the visibility of cached fields. Verify original host grant, Actor/Envelope, registration and writer fences; qualify byte limits and native ↔ wire resume before enabling `scope="turns"`.
+
+**Continuation:** [Final Store Turn page disclosure](#final-store-turn-page-disclosure).
+
+## Final Store Turn page disclosure
+
+Uncommitted on signed `f9afafd`. [Contract and boundaries](TURN_TIMELINE.md#implemented-final-store-disclosure) · [final read](../../../crates/aw-store/src/job_exposure/turn_disclosure.rs) · [disclosure tests](../../../crates/aw-store/src/history_owner/tests/turn_pages/disclosure.rs).
+
+- [x] Prepare a host-private, read-only preview with the exact request/window and measured-field evidence. Consume it in `JobRootPager::finish_turn_timeline`: verify current Views, supplied route/grant and writers, pager/restore scope, and the original complete membership commitment in a later transaction. No server table, new cursor or target grant. The existing Store point, reference and snapshot APIs remain independent.
+- [x] Reproject every examined row, including rows discarded to fit a marker. Compare ref, status, destination revision and all fact/provenance fields. When sealed attribution is visible, pin its original View and node-disclosure generations in the draft only. Regrant cannot revive a draft with byte-identical attribution. Redaction is not permission to fetch actor or time.
+- [x] Distinguish a non-fitting row from a natural continuation that forces a rewind. Prove the actual typed lookahead or EOF for natural boundaries, and the omitted measured row for a row stop. Partial pages resume after the last returned row. A private proof failure takes precedence over a byte-limit diagnostic; cancellation is distinct. Finalization issues no new seals and validates no renderer-supplied cursor.
+
+**Tests and verification** (`pvl-l5`, Rust/Cargo 1.95.0, `--locked --offline`; `job-3782-1040`, `1041`, `1046`):
+
+- **55 distinct Store tests passed:** `--lib history_owner::` (37), `--lib agent_tree_cursor::` (4), `--test store` (13: observed caller writer, routed target writer, Turn children/tree, mixed/Agent-tree cursor, original paid result), `--test context_flow revocation_gates_imports_answers_and_later_checkpoints` (1). Strict Store library Clippy passed.
+- Tested same public revision/fact/provenance after source node or View revoke/regrant; unrendered measured attribution changed; only natural lookahead malformed; legitimate early stop, rewind/resume and no-fit; revoked/regranted sealed membership at resumed empty EOF; denied route/request/restore substitutions and cancellation. An empty first page stayed empty across later admissions. Both caller and target writer transfers away/back invalidated their prepared pages.
+- Adapter selector rejection passed; default CLI `--test jobs_list` **7/7** with installed `AW_BASH`. No workspace-wide, pinned-toolchain, physical Sandbox or worst-case performance qualification. Nothing staged, committed or pushed.
+
+**Next:** connect the Store pair to the original Jobs observer, router/registration and renderer. Capture the original Actor/Envelope and List grant, measure the actual rows and marker, make registration callbacks **before** the final Store read, and use callback-free checks after it for success, EOF and the limit diagnostic. Qualify withdrawal during projection, aliases, byte budgets, cancellation and native ↔ wire resume; keep `scope="turns"` closed until those tests pass.
+
+**Continuation:** [Native and wire Turn timeline listing](#native-and-wire-turn-timeline-listing).
+
+## Native and wire Turn timeline listing
+
+Uncommitted on signed `f9afafd`. [Contract and examples](TURN_TIMELINE.md#implemented-native-and-wire-jobs-listing) · [renderer](../../../crates/aw-tools-adapter/src/jobs_list/turn_timeline.rs) · [original Store bridge](../../../src/agent_jobs/turn_timeline.rs).
+
+- [x] Enable `JobRuntime::list_agent_turns` and `jobs_list(scope="turns")` for Agent anchors on journaled hosts. Use the caller’s List grant and original Actor/Envelope; pin caller/target bindings, slot, registration and supplied writers. Never use the target’s grants. No change to mixed roots, children or trees.
+- [x] Measure real rows and marker bytes on the private draft. Share the render decision with the Store without making the adapter depend on the Store. Reauthorize the examined prefix and natural boundary as appropriate; finish registration callbacks before final Store verification. Require callback-free host checks for rows, empty EOF and zero fit.
+- [x] Page between native and wire in both directions using the existing metadata seal. Keep membership at the original cut while projecting current state, destination revision, fact and optional attribution. No Get, payload read, ACK or credit.
+
+**Tests and verification** (`pvl-l5`, Rust/Cargo 1.95.0, `--locked --offline`; installed `AW_BASH`):
+
+- `aw-tools-adapter`: **367 passed** (361 unit + six integration); strict all-target Clippy passed. [Renderer and release tests](../../../crates/aw-tools-adapter/src/job_tools/tests/turn_list.rs) cover exact row/marker fit, one byte too few, rewind before a later oversized row, zero fit and empty EOF. Withdrew/regranted the caller’s Read during measurement and finalization; replaced the Actor and caller slot, retired the target, injected a private limit, and cancelled while either Store worker was blocked. Registration precedes final proof; a peer callback after it fails the test.
+- `aw-store`: **39 focused tests passed** (`--lib history_owner::`: 37, two `--test store` caller/target writer regressions); strict library Clippy passed. Includes final Store decision checks across transfer/return, restore, source revoke/regrant and real lookahead. The bridge neither changes coverage bounds nor adds another cursor domain.
+- [Journaled CLI](../../../tests/jobs_list.rs): **11/11 default and 11/11 durable-only**, plus **6/6** CLI router regressions. Cross-surface resume works across late admissions, equivalent Agent refs and a target without List/Get/Read. Exact marker bytes and one-byte rewinds resume with no skip. A captured empty routed draft cannot survive re-registration. Real sealed fork: its HistoryGrant alone cannot disclose a later local Turn; authorize the destination node and the reader receives the same inherited fact ID **without** source attribution. Output credit stays untouched.
+- Fixed two obsolete selector-schema assertions. The sealed fixture initially tried the creator alias instead of the fork’s actual Session owner, then lacked destination-local node disclosure. The positive test supplies the real owner and required destination authority; the denial remains covered. No relaxation of the production checks.
+- Runs: `job-3782-1085` (Store), `1109` (CLI/router), `1114` (final renderer), `1118` (minimal CLI build). CLI Clippy retains the existing `DriverCommand` size warning. No pinned-1.98.1, workspace-wide, cross-platform, physical Sandbox or worst-case latency qualification. Nothing staged, committed or pushed.
+
+**Review:** [Findings and outstanding checks](#cumulative-jobs-list-review). Keep legacy Store-position APIs, wider invocation/Hook/Context ports and HP-1–3/V1–V7 separate. This does not establish support for every history format, general invocation or release readiness.
+
+## Cumulative Jobs List review
+
+Reviewed the 38 owned working-tree paths against signed `f9afafd`. **Checkpoint held at review.** No new finding in native/wire `scope="turns"`: the Store reconstructs the original cut, the renderer resumes after the last returned row, and the host checks its captured observer after Store finish. The review identified these **children / shared traversal** findings, not changes to timeline selection:
+
+- [x] **Local finite lookahead.** [Turn pages](../../../crates/aw-store/src/job_exposure/turn_page.rs) drop the next finite ref; [Agent pages](../../../crates/aw-store/src/job_exposure/agent_page.rs) retain it only for a foreign route. A local `more cursor=` can therefore announce a Store-published Job before its original manager exposes it. Carry the private lookahead through both local paths and check it on the original host, distinguishing pending publication from proven retirement. Do not change cursor bytes.
+- [x] **Inherited empty Turn.** In [direct membership](../../../crates/aw-store/src/history_owner/turn_children.rs), legacy and sealed inheritance both contribute the same all-zero witness to the local proof. The final read checks current access, but cannot distinguish source or prefix access withdrawn and restored between reads when destination View is unchanged. Bind the relevant generation to the in-flight empty result; deny when the owner cannot supply one. No inherited cursor or local Jobs.
+- [x] **Routed final registration order.** [Finite children/tree](../../../crates/aw-tools-adapter/src/jobs_list/finite_children.rs) and [foreign Turn children](../../../crates/aw-tools-adapter/src/jobs_list/routed.rs) still invoke the router registration method after final Store proof. The built-in registry lookup checks identity, not Store disclosure; a custom implementation is an extension call at that point. Move it before final Store verification, leaving callback-free registration retirement, root, observer, slot and Read checks after it. Keep the existing root-retirement regression. No built-in stale-row release was observed.
+- [x] **Inherited scan budget and cancellation.** [Turn membership](../../../crates/aw-store/src/history_owner/turn_children.rs) shares the directory-entry budget across spans only for committed facts. Children hash each ordered directory against a fresh per-span cap; the local path supplies a no-op cancellation check and wire calls it synchronously. Bound cumulative directory work, pass cancellation between spans, and keep synchronous native compatibility without blocking the async dispatch path. Budget exhaustion must not produce empty EOF.
+
+**Tests and verification:** Rust/Cargo 1.95.0, `--locked --offline`, installed `AW_BASH`. Review runs `job-3782-1143` and `job-3782-1155`: 7 no-default adapter tests (three Turn renderer/release, four child/tree controls); 37 Store `--lib history_owner::`; 16 Store `--test store children_`; 11 default CLI `--test jobs_list`. All passed. These were controls, not regressions for the findings: the finite-tree fixture confirms registration can run after proof but changes the live manager, not Store View; the lookahead tests cover routed publication, not local pending lookahead. No timing or workspace-wide qualification. Review changed documentation only; nothing staged, committed or pushed.
+
+**Implementation:** [Child page release fixes](#child-page-release-fixes).
+
+## Child page release fixes
+
+- **Local finite lookahead:** the observed Store page retains the first omitted finite ref, not just a cursor. The original host checks its exact publication and asks the manager only whether it is exposed. Pending → retry; missing without publication evidence → unavailable; proven retirement may advance the cursor. No lookahead status allocation, output read or credit.
+- **Inherited empty Turns:** local and routed children use the same [membership proof](../../../crates/aw-store/src/history_owner/turn_children.rs). Legacy ancestry binds source View and node access; a sealed prefix binds its HistoryGrant and supported manifest generations. Withdrawal/regrant invalidates the old empty result. Unprovable membership denies rather than returning EOF. An inherited Turn still has no local Jobs or cursor.
+- **One release path:** synchronous native and asynchronous Agent/Turn children share the [private draft and final proof](../../../crates/aw-tools-adapter/src/jobs_list.rs). Registration callbacks precede final Store verification, including on routed finite children/tree. Only local retirement, observer, slot and Read checks follow. The ref-only Store helper is not sufficient to release a Jobs continuation.
+- **Bounded reads:** one budget of 10,000 directory entries across all spans for a Turn membership lookup. Hash borrowed node IDs and digests; check cancellation between spans. Async dispatch uses the existing cancellable Store worker for both reads; the synchronous API remains synchronous. An already-running SQLite statement is not interrupted.
+
+No public Jobs selector, cursor format, schema or dependency change. The local proof for an inherited empty answer deliberately changes; locally executed Turn cursors keep their domain.
+
+**Tests and verification** (`pvl-l5`, Rust/Cargo 1.95.0, `--locked --offline`):
+
+- `aw-tools-adapter --no-default-features`: **367 passed**. Extended existing fixtures for local pending/retired lookahead, registration before proof and cancellation of local Turn reads on a single-thread executor. The retirement fixture uses an unpinned terminal Job; a replay-pinned Job correctly returned Busy.
+- `aw-store`: **37 HistoryOwner + 16 child integration tests passed**. A two-span seal exceeds the budget even when the requested Turn was found in the first span. Local empty results reject source View/node or HistoryGrant group regrant and unsupported manifest evidence.
+- **80 JobManager tests**, **11/11 journaled CLI** under both default and durable-only features, and **6/6 CLI router tests** passed. Strict adapter all-target, Store library and tools library Clippy passed; minimal CLI builds with its existing dead-code warnings.
+- Runs: `job-3782-1202`, `1205`, `1209`. Scoped formatting, whitespace and owned-index checks passed. **42 cumulative unstaged paths** on signed `f9afafd`; no commit or push. No workspace-wide, pinned-toolchain, physical Sandbox or performance qualification.
+
+## Signed Jobs listing checkpoint
+
+Local `main`, base `f9afafd`; 42 owned paths. Implementation commits in dependency order:
+
+| Commit | Unit | Focused tests on the isolated commit tree |
+|---|---|---|
+| `bb1006f` | Exact Turn membership, committed fact IDs and source attribution | 4 Store fact tests |
+| `507e080` | Direct-child continuation, writer and disclosure checks | 28 adapter children tests; 7 journaled CLI tests |
+| `8bcdcd9` | Store admission order, fixed-cut metadata pages and final disclosure | 12 Store page tests |
+| `45913c6` | Native and wire Turn timeline listing | 11 journaled CLI tests |
+
+`job-3782-1235`, Rust/Cargo 1.95.0, locked/offline. The attribution generation field is first consumed by the pager in the third unit. Earlier sections record the broader final-source checks and their limits. Signed local checkpoint only; no push or release.

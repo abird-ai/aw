@@ -5,10 +5,12 @@
 - Co-author: ChatGPT GPT-6 Astra Pro
 - Repository: `/home/pvl/spaces/abird/src/aw`
 - Branch: `main`
-- Signed implementation tip: **`b375ea9ad4c166f9192d2a0a4426888509f7adfa`**, built on signed List `9904772`.
-- Committed: finite Subscribe, cut-bound pagination, direct children, and Agent, Turn and finite Job trees.
+- Signed implementation tip: **`45913c6d1ea873e9c6b63117f56dd907744af861`**, built on the signed tree checkpoint `f9afafd`.
+- Committed: finite Subscribe, cut-bound pagination, direct children, Agent, Turn and finite Job trees, and native/wire Turn timeline listing.
 
-**Latest executable checkpoint:** [Agent-root tree listing](../plans/live-programmable-harness-2026-11-28/TODO.md#agent-root-tree-listing). It records the signed units, qualified behavior and remaining authority checks; §§0–19 and Appendices A–D remain dated records.
+**Latest executable checkpoint:** [Signed Jobs listing checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md#signed-jobs-listing-checkpoint). Four implementation commits on local `main` contain the Turn timeline and all child-page review fixes. The earlier checkpoints below retain their historical scope.
+
+**Prior timeline checkpoint:** [Native and wire Turn timeline listing](../plans/live-programmable-harness-2026-11-28/TODO.md#native-and-wire-turn-timeline-listing) (working tree on signed `f9afafd`). The original Jobs observer and registered router use the Store prepare/finish pair; real marker rewinds and empty/no-fit boundaries retain the exact caller, target and disclosure evidence. Agent timelines expose destination coordinates and only authorized original attribution, never answers or delivery credit. Earlier checkpoints below are dated.
 
 This is the current comprehensive orientation, design synthesis and continuation
 record. It carries the initial AW architecture, retained numbered-phase and

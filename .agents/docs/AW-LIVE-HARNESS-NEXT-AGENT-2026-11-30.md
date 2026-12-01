@@ -3,7 +3,7 @@
 Use **dotlink---l5 as the ONLY source-authoring connector**.
 
 Continue AW in `/home/pvl/spaces/abird/src/aw`, existing `main`.
-**Current:** start at the [Agent-root tree checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md#agent-root-tree-listing), signed implementation through `b375ea9`. No carry-forward of uncommitted checkpoint files is needed. Agent, Turn and finite Job trees share native/wire traversal through their original owners. Address the recorded direct-child authority gaps separately; do not infer a Turn timeline from an Agent work tree. No commit/push without a current request.
+**Current:** start at [Signed Jobs listing checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md#signed-jobs-listing-checkpoint). The Turn timeline and child-page fixes are committed on local `main`; keep the existing cursor domains. No push without fresh authorization. Keep legacy Store positions, wider invocation/Hook/Context ports and HP‑1–3/V1–V7 separate.
 
 The remainder is the **prior Send → List handoff**, retained for provenance, not current instructions.
 
