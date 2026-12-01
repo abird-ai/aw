@@ -129,6 +129,12 @@ pub enum QueueTarget {
     Auto,
     Exact(u64),
 }
+
+impl QueueTarget {
+    fn matches_next(self, next_turn: u64) -> bool {
+        next_turn != 0 && (self == Self::Auto || self == Self::Exact(next_turn))
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueState {
@@ -205,6 +211,26 @@ pub struct ActorQueueFact {
     pub payload_ref: String,
     pub claim: Option<QueueClaim>,
     pub note: Option<String>,
+}
+
+impl ActorQueueFact {
+    /// Outstanding Input for this Agent, across its recipient sites. Not delivery authority.
+    pub fn outstanding_on(&self, session: &str, branch: &str) -> bool {
+        self.request.session_id == session
+            && self.request.branch_id == branch
+            && matches!(
+                self.state,
+                QueueState::Pending | QueueState::Claimed | QueueState::Accepted
+            )
+    }
+
+    /// Pending Auto follows the allocator; a claim already names its original Turn.
+    pub fn waits_for_next(&self, session: &str, branch: &str, next_turn: u64) -> bool {
+        self.outstanding_on(session, branch)
+            && self.request.target.matches_next(next_turn)
+            && (self.state == QueueState::Pending
+                || self.claim.as_ref().is_some_and(|c| c.turn_id == next_turn))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1599,10 +1625,7 @@ impl SessionStore {
                 "stale explicit Turn needs pending queue deletion",
             ));
         }
-        pending.retain(|f| {
-            matches!(f.request.target, QueueTarget::Auto)
-                || matches!(f.request.target, QueueTarget::Exact(t) if t==turn)
-        });
+        pending.retain(|f| f.request.target.matches_next(turn));
         if pending.is_empty() {
             return Ok(None);
         }

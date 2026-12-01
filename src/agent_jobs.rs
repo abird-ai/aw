@@ -12,7 +12,7 @@ use aw_agent_core::{
     AgentExecutionBinding, Outcome, PrincipalId, ToolContext, ToolEffect, ToolOutput, ToolSource,
     ToolStatus,
 };
-use aw_store::{QueueState, SessionStore, TurnFactProvenance};
+use aw_store::{SessionStore, TurnFactProvenance};
 use aw_store_api::{AgentBindingInfo, SessionBackend, SessionView};
 use aw_tools::{
     execution_ref::{AgentRef, ExecutionRef, ExecutionSegment},
@@ -831,16 +831,12 @@ impl Router {
         let queue = self.queue_facts(binding)?;
         let queued = queue
             .iter()
-            .filter(|fact| {
-                matches!(
-                    fact.state,
-                    QueueState::Pending | QueueState::Claimed | QueueState::Accepted
-                )
-            })
+            .filter(|fact| fact.outstanding_on(&binding.session_id, &binding.branch_id))
             .count();
         let controls = self
             .store
             .actor_control_list(&self.actor, &binding.session_id)?;
+        // Session-wide inspection can still block admission on a sibling.
         let blocked = needs_reconciliation
             || queue.iter().any(|fact| fact.state.needs_inspection())
             || controls.iter().any(|fact| fact.state.needs_inspection());
@@ -925,10 +921,7 @@ impl Router {
                 // is active. It is waiting, never a synthetic blocked Turn.
                 if *turn == activity.next_turn {
                     let waiting = self.queue_facts(binding)?.iter().any(|fact| {
-                        matches!(
-                            fact.state,
-                            QueueState::Pending | QueueState::Claimed | QueueState::Accepted
-                        )
+                        fact.waits_for_next(&binding.session_id, &binding.branch_id, *turn)
                     });
                     if waiting {
                         return Ok((revision, format!("{canonical} turn waiting rev={revision}")));

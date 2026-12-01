@@ -24,6 +24,12 @@ use std::{
 struct Temp(PathBuf);
 impl Temp {
     fn payload() -> Self {
+        let root = Self::empty();
+        std::fs::write(root.0.join("payload.txt"), "private payload").unwrap();
+        root
+    }
+
+    fn empty() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -32,9 +38,7 @@ impl Temp {
             match std::fs::create_dir(&dir) {
                 Ok(()) => {
                     // Arm cleanup only for a directory this fixture actually created.
-                    let root = Self(dir);
-                    std::fs::write(root.0.join("payload.txt"), "private payload").unwrap();
-                    return root;
+                    return Self(dir);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => panic!("create Jobs fixture: {e}"),
@@ -1015,6 +1019,25 @@ impl JournalAgent {
         self.observe("native_children", args).await
     }
 
+    async fn expect_denied(&mut self, tool: &'static str, args: Value, reason: &str) {
+        self.script.then(tool, args);
+        let turn = self
+            .agent
+            .prompt(
+                "check unavailable Jobs observation",
+                pending::<()>(),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.outcome, Outcome::Failed);
+        assert!(
+            turn.error.as_deref().is_some_and(|e| e.contains(reason)),
+            "{:?}",
+            turn.error
+        );
+    }
+
     async fn observe(&mut self, name: &'static str, args: Value) -> ToolOutput {
         self.script.then(name, args);
         let turn = self
@@ -1403,6 +1426,112 @@ async fn journaled_process_tree_is_empty_without_reading_streams() {
     ] {
         assert_stream_untouched(&local.host, &local.jobs[0], 1, stream);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {
+    use aw_store::{ActorQueueRequest, QueueState, QueueTarget};
+    let root = Temp::payload();
+    let state = Temp::empty();
+    let store = SessionStore::open(&state.0.join("store")).unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut caller =
+        JournalAgent::start(&root, &store, &actor, router, Script::new(0, "payload.txt")).await;
+    caller
+        .agent
+        .permit_registered_host_tool(actor.clone(), "jobs_get")
+        .unwrap();
+
+    let (s, main) = store.create(&actor, "target", root.binding()).unwrap();
+    let sibling = store.fork(&actor, &s.id, "sibling", &s.root_node).unwrap();
+    let canonical = |branch: &str| agent_ref(&store.agent_binding(&actor, &s.id, branch).unwrap());
+    let main_ref = canonical(&main.id);
+    let sibling_ref = canonical(&sibling.id);
+    let turn_ref = format!("{main_ref}/t:{}", s.next_turn);
+    let epoch = store
+        .workspace_writer(&actor, None, &s.workspace_id)
+        .unwrap()
+        .writer_epoch;
+    let enqueue = |branch: &str, id: &str, target| {
+        store
+            .actor_queue_enqueue_minted(
+                &actor,
+                ActorQueueRequest {
+                    session_id: s.id.clone(),
+                    branch_id: branch.into(),
+                    request_id: id.into(),
+                    recipient_site: "local".into(),
+                    sender: "fixture".into(),
+                    target,
+                    writer_epoch: epoch,
+                    message_id: 0,
+                    priority: 0,
+                },
+                "private payload",
+            )
+            .unwrap()
+    };
+
+    enqueue(&sibling.id, "sibling-auto", QueueTarget::Auto);
+    let roots = caller.observe("jobs_list", json!({})).await;
+    for (agent, count) in [(&main_ref, 0), (&sibling_ref, 1)] {
+        let row = roots
+            .content
+            .lines()
+            .find(|r| r.split_whitespace().next() == Some(agent.as_str()))
+            .unwrap();
+        assert!(row.ends_with(&format!(" queued={count}")), "{row}");
+    }
+    const UNAVAILABLE: &str = "Turn is unavailable or not yet admitted";
+    caller
+        .expect_denied("jobs_get", json!({"ref":turn_ref}), UNAVAILABLE)
+        .await;
+    enqueue(&main.id, "later-exact", QueueTarget::Exact(s.next_turn + 1));
+    let status = caller.observe("jobs_get", json!({"ref":main_ref})).await;
+    assert!(status.content.ends_with(" queued=1"), "{}", status.content);
+    caller
+        .expect_denied("jobs_get", json!({"ref":turn_ref}), UNAVAILABLE)
+        .await;
+    enqueue(&main.id, "matching-exact", QueueTarget::Exact(s.next_turn));
+    for agent in [&main_ref, &sibling_ref] {
+        let turn = format!("{agent}/t:{}", s.next_turn);
+        let status = caller.observe("jobs_get", json!({"ref":turn})).await;
+        assert!(
+            status
+                .content
+                .starts_with(&format!("{turn} turn waiting rev=")),
+            "{}",
+            status.content
+        );
+    }
+    let queue = store.actor_queue_list(&actor, &s.id).unwrap();
+    assert_eq!(queue.len(), 3);
+    assert!(queue
+        .iter()
+        .all(|f| f.state == QueueState::Pending && f.revision == 1 && f.claim.is_none()));
+
+    // An explicit owner claim changes the Session inspection flag, not the other branch's count.
+    let claimed = store
+        .actor_queue_claim_next(
+            &actor,
+            &s.id,
+            &sibling.id,
+            "local",
+            "fixture-receiver",
+            epoch,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.fact.state, QueueState::Claimed);
+    drop(claimed);
+    let status = caller.observe("jobs_get", json!({"ref":main_ref})).await;
+    assert!(
+        status.content.contains(" agent blocked ") && status.content.ends_with(" queued=2"),
+        "{}",
+        status.content
+    );
 }
 
 #[tokio::test]
@@ -1907,18 +2036,7 @@ async fn controlled_foreign_graph_cursor_resumes_on_the_same_actor_across_turns(
         (agent_wire, "Agent tree anchor unavailable"),
         (local_wire, "finite child anchor unavailable"),
     ] {
-        caller.script.then("jobs_list", resume);
-        let denied = caller
-            .agent
-            .prompt("resume without the Actor", pending::<()>(), |_| Ok(()))
-            .await
-            .unwrap();
-        assert_eq!(denied.outcome, Outcome::Failed);
-        assert!(
-            denied.error.as_deref().is_some_and(|e| e.contains(reason)),
-            "{:?}",
-            denied.error
-        );
+        caller.expect_denied("jobs_list", resume, reason).await;
     }
     // A live registration on the target's new slot cannot adopt its old publications.
     assert!(router.clear_live_owner_if(&canonical, &owner).unwrap());

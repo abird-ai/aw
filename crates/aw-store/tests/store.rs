@@ -9951,6 +9951,12 @@ fn aw_p6_9b2_queue_encrypted_pending_restarts_with_claim_barrier_and_writer_cas(
         .unwrap();
     let ack = store.actor_queue_ack(&owner, &next.fact).unwrap();
     assert_eq!(ack.state, QueueState::Accepted);
+    // Auto stops following the allocator once the original receiver claims a Turn.
+    for fact in [&next.fact, &ack] {
+        assert!(fact.waits_for_next(&session, &branch, claim.turn_id));
+        assert!(!fact.waits_for_next(&session, &branch, claim.turn_id + 1));
+    }
+    assert!(!inspected.outstanding_on(&session, &branch));
     assert!(
         store.actor_queue_ack(&owner, &next.fact).is_err(),
         "one CAS acknowledgement only"
