@@ -13,6 +13,13 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 ## Committed
 
+### Selected auxiliary Prompt — original admission and cancellation
+
+- [x] `9742228` — SQLite confirms the exact open side/title operation before its selected Prompt receives the kind. Fixed Prompt, other callbacks and journals without exact attestation receive no kind. No Tool grant or wire change.
+- [x] `01e19d9` — an Agent-captured auxiliary executor retains the bound owner's cancellation alongside the caller's. Before intent: no attempt. After intent: settle once; cancellation after a completed reply withholds text and retains reported usage. No new token, task or ledger.
+- Focused locked/offline: core auxiliary 7 passed; native SQLite auxiliary 1 passed (including blocked Prompt cancellation and owner reopen); strict core all-features/all-targets Clippy, scoped rustfmt/diff clean. Earlier admission checks: Store journal integration passed; core all-features lib 147 passed/1 ignored.
+- Next: fence delivery to each interested auxiliary callback in an ordered chain when the preceding callback cancels or revokes authority. Keep provider dispatch and factual settlement on the original operation. No child Tool receipt owner established; effectful non-Tool ports and HP-1–3 stay open. No vLLM endpoint/model configured on L5; no live baseline.
+
 ### `59063c4`, `7f2be5e` — authored Tool observations and typed Read siblings
 
 - [x] Display/wire: headless, terminal, browser and persisted HTTP receipt (`59063c4`).

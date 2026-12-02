@@ -6,6 +6,20 @@ Canonical comprehensive handoff (after AGENTS.md and plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-12-03.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-03.md).
 
+## Auxiliary Prompt admission and cancellation — 2026-12-03
+
+Signed on L5/main: `9742228` exposes the SQLite-confirmed side/title kind only to
+the selected Prompt; `01e19d9` carries the captured Agent owner's cancellation
+into that original auxiliary attempt. Before intent there is no attempt; after
+intent the journal settles, retaining reported usage without publishing cancelled
+text. Neither change grants Tool access. Core auxiliary (7), real SQLite
+auxiliary/reopen (1) and strict core Clippy passed. No push or deployment.
+
+Next: recheck original admission at delivery between consecutive auxiliary
+callbacks; one callback can synchronously cancel or revoke before the next.
+Do not synthesize a Tool parent or receipt. No vLLM endpoint/model was configured
+for this run; no baseline or release qualification claimed.
+
 ## Signed authored Read checkpoints — 2026-12-03
 
 The 29-path checkpoint below was authorized for local commit. Display/wire
