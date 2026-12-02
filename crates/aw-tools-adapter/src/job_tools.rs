@@ -3102,8 +3102,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn finite_get_cancels_observation_without_cancelling_process() {
-        use crate::finite_job_get::FiniteJobGet;
+    async fn finite_get_and_read_cancel_observation_without_cancelling_process() {
+        use crate::{finite_job_get::FiniteJobGet, finite_job_read::FiniteJobRead};
 
         let (root, _agent, runtime, mut ctx, shell) = shell_fixture();
         ctx.call_id = "native-get-cancel-wait".into();
@@ -3135,26 +3135,40 @@ mod tests {
             } else {
                 observer.cancellation.clone()
             };
-            let get = runtime.get_finite(
-                &observer,
-                FiniteJobGet {
-                    tail: Some(0),
-                    wait_ms: 2_000,
-                    ..FiniteJobGet::new(&reference)
-                },
-            );
-            tokio::pin!(get);
+            let observations = async {
+                tokio::join!(
+                    runtime.get_finite(
+                        &observer,
+                        FiniteJobGet {
+                            tail: Some(0),
+                            wait_ms: 2_000,
+                            ..FiniteJobGet::new(&reference)
+                        }
+                    ),
+                    runtime.read_finite(
+                        &observer,
+                        FiniteJobRead {
+                            view: Some(OutputStream::Stdout),
+                            wait_ms: 2_000,
+                            ..FiniteJobRead::new(&reference)
+                        }
+                    )
+                )
+            };
+            tokio::pin!(observations);
             tokio::select! {
                 biased;
-                ready = &mut get => panic!("Get must await the unreleased Process: {ready:?}"),
+                ready = &mut observations => panic!("Observations must await the unreleased Process: {ready:?}"),
                 _ = tokio::task::yield_now() => {}
             }
             cancellation.cancel();
-            let output = tokio::time::timeout(std::time::Duration::from_millis(500), &mut get)
-                .await
-                .expect(
-                    "both invocation and causal cancellation must end the observation promptly",
-                );
+            let (status, output) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), &mut observations)
+                    .await
+                    .expect(
+                        "both invocation and causal cancellation must end observation promptly",
+                    );
+            assert!(matches!(status, Err(Error::Cancelled)), "{status:?}");
             assert!(matches!(output, Err(Error::Cancelled)), "{output:?}");
             assert_eq!(
                 host.manager().get(&id).unwrap().lifecycle,

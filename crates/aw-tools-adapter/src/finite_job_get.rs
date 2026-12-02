@@ -96,19 +96,7 @@ impl JobRuntime {
         // reopen this observation, including its optional payload projection.
         let tail = StatusTail::prepare(self, ctx, host, &id, node, kind, tail)?;
         status.check_current()?;
-        let causal_cancelled = async {
-            if let Some(scope) = &ctx.execution_scope {
-                scope.cancellation().cancelled().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        let snapshot = tokio::select! {
-            biased;
-            _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
-            _ = causal_cancelled => return Err(Error::Cancelled),
-            snapshot = conditional_snapshot(host, &id, node, revision, wait_ms, &ctx.cancellation) => snapshot?,
-        };
+        let snapshot = conditional_snapshot(host, &id, node, revision, wait_ms, ctx).await?;
         status.check()?;
         let mut content = match node {
             Some(coordinate) => render_node_status(host, &id, coordinate)?,

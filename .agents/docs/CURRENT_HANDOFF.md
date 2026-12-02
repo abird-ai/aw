@@ -6,7 +6,9 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
 
-**Current:** The [revision-wait capacity fix](../plans/live-programmable-harness-2026-11-28/TODO.md#revision-wait-capacity-in-jobs_get) is signed on local `main` at `6c92c4e`; not pushed. [Settled Turn Get during an active prompt](../plans/live-programmable-harness-2026-11-28/TODO.md#settled-turn-get-during-an-active-prompt) is verified and unstaged. An Agent can check a prior outcome during a later Turn without opening its transcript.
+**Current (2026-12-02):** [Settled Turn Get during an active prompt](../plans/live-programmable-harness-2026-11-28/TODO.md#settled-turn-get-during-an-active-prompt) is signed locally as `3226520` on `6c92c4e`. Main is 12 ahead / 0 behind recorded origin/main; no fetch or push. [Causal cancellation and native callback expiry](../plans/live-programmable-harness-2026-11-28/TODO.md#causal-cancellation-and-native-callback-expiry--2026-12-02) is verified and unstaged (nine Rust paths + two docs, empty owned index). Core and adapter share the original cancellation sources; completed callbacks expire independently. Pin one original Turn future per Turn to avoid the CLI debug-stack overflow. Core 179 passed/1 ignored, adapter 367 passed, journaled default CLI 14 passed, minimal check and strict affected-library Clippy passed on 1.95.0.
+
+**Resume:** review/commit the owned causal slice, then establish explicit authored-call intent/admission linked to its original parent; no fabricated provider proposal, duplicate execution loop or journal. General invocation, wider ports, complete causal limits and HP-1–3 remain open. Continue from the live TODO, not dated checkpoint counts below. Aim for coherent pauses within ~30 minutes, simple reusable primitives and focused validation.
 
 ## Prior signed Send and typed List checkpoint — 2026-11-30
 

@@ -156,16 +156,7 @@ pub(crate) struct JobScope<'a> {
 
 impl JobScope<'_> {
     pub(crate) fn check_cancellation(&self) -> Result<()> {
-        if self.ctx.cancellation.is_cancelled()
-            || self
-                .ctx
-                .execution_scope
-                .as_ref()
-                .is_some_and(|scope| scope.cancellation().is_cancelled())
-        {
-            return Err(Error::Cancelled);
-        }
-        Ok(())
+        self.ctx.check_cancellation()
     }
 
     fn check_scope(&self, denied: &'static str) -> Result<()> {
@@ -307,17 +298,9 @@ impl JobListRead<'_> {
         observation: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
         let ctx = self.scope.ctx;
-        let causal_cancelled = async {
-            if let Some(scope) = &ctx.execution_scope {
-                scope.cancellation().cancelled().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
         tokio::select! {
             biased;
-            _ = ctx.cancellation.cancelled() => Err(Error::Cancelled),
-            _ = causal_cancelled => Err(Error::Cancelled),
+            _ = ctx.cancelled() => Err(Error::Cancelled),
             result = observation => result,
         }
     }
@@ -412,17 +395,9 @@ impl JobCancelControl<'_> {
     ) -> Result<(bool, Snapshot)> {
         self.check()?;
         let ctx = self.0.ctx;
-        let causal_cancelled = async {
-            if let Some(scope) = &ctx.execution_scope {
-                scope.cancellation().cancelled().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
         let prepared = tokio::select! {
             biased;
-            _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
-            _ = causal_cancelled => return Err(Error::Cancelled),
+            _ = ctx.cancelled() => return Err(Error::Cancelled),
             prepared = self.0.host.prepare_cancel_control() => prepared,
         };
         self.check()?;
@@ -458,14 +433,7 @@ impl JobCancelControl<'_> {
                                     ));
                                 }
                                 state.host.bind_execution_owner(ctx)?;
-                                if ctx.cancellation.is_cancelled()
-                                    || ctx
-                                        .execution_scope
-                                        .as_ref()
-                                        .is_some_and(|scope| scope.cancellation().is_cancelled())
-                                {
-                                    return Err(Error::Cancelled);
-                                }
+                                ctx.check_cancellation()?;
                                 let token = state.runners.get(id).cloned();
                                 attempted = true;
                                 prepared.commit(id, expected_revision, || {
@@ -484,6 +452,7 @@ impl JobCancelControl<'_> {
         }
         match outcome {
             Some(outcome) => outcome,
+            None if matches!(guarded, Err(Error::Cancelled)) => Err(Error::Cancelled),
             None if guarded.is_err() => Err(Error::Denied(
                 "Job cancellation Control or Actor Envelope revoked before commit",
             )),
@@ -527,17 +496,9 @@ impl JobSendControl<'_> {
     ) -> Result<()> {
         self.check()?;
         let ctx = self.scope.ctx;
-        let causal_cancelled = || async {
-            if let Some(scope) = &ctx.execution_scope {
-                scope.cancellation().cancelled().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
         let prepared = tokio::select! {
             biased;
-            _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
-            _ = causal_cancelled() => return Err(Error::Cancelled),
+            _ = ctx.cancelled() => return Err(Error::Cancelled),
             prepared = self.scope.host.prepare_send_control(&ctx.actor, id, coordinate, bytes) => prepared?,
         };
         prepared.check(&ctx.actor)?;
@@ -572,14 +533,7 @@ impl JobSendControl<'_> {
                                 return Err(Error::Denied("Job input scope is no longer live"));
                             }
                             state.host.bind_execution_owner(ctx)?;
-                            if ctx.cancellation.is_cancelled()
-                                || ctx
-                                    .execution_scope
-                                    .as_ref()
-                                    .is_some_and(|scope| scope.cancellation().is_cancelled())
-                            {
-                                return Err(Error::Cancelled);
-                            }
+                            ctx.check_cancellation()?;
                             prepared.commit(revision)
                         })());
                     Ok(())
@@ -591,6 +545,7 @@ impl JobSendControl<'_> {
         // before classifying a successfully submitted operation.
         let committed = match outcome {
             Some(outcome) => outcome?,
+            None if matches!(guarded, Err(Error::Cancelled)) => return Err(Error::Cancelled),
             None if guarded.is_err() => {
                 return Err(Error::Denied(
                     "Job input Control or Actor Envelope revoked before handoff",
@@ -607,8 +562,7 @@ impl JobSendControl<'_> {
         tokio::select! {
             biased;
             result = committed.wait() => result,
-            _ = ctx.cancellation.cancelled() => Err(Error::Transport("Process input outcome uncertain; inspect before retry")),
-            _ = causal_cancelled() => Err(Error::Transport("Process input outcome uncertain; inspect before retry")),
+            _ = ctx.cancelled() => Err(Error::Transport("Process input outcome uncertain; inspect before retry")),
         }
     }
 }
@@ -1200,14 +1154,7 @@ impl JobRuntime {
                             return Err(Error::Denied("Job ACK scope is no longer live"));
                         }
                         state.host.bind_execution_owner(ctx)?;
-                        if ctx.cancellation.is_cancelled()
-                            || ctx
-                                .execution_scope
-                                .as_ref()
-                                .is_some_and(|scope| scope.cancellation().is_cancelled())
-                        {
-                            return Err(Error::Cancelled);
-                        }
+                        ctx.check_cancellation()?;
                         attempted = true;
                         commit()
                     })());
@@ -1221,6 +1168,7 @@ impl JobRuntime {
         }
         match outcome {
             Some(outcome) => outcome,
+            None if matches!(guarded, Err(Error::Cancelled)) => Err(Error::Cancelled),
             None if guarded.is_err() => Err(Error::Denied(
                 "Job ACK Control or Actor Envelope revoked before commit",
             )),

@@ -489,15 +489,42 @@ pub struct ToolContext {
     pub live_step_gate: Option<Arc<dyn crate::control::AgentStepGate>>,
 }
 impl ToolContext {
+    /// Reject new work after this invocation or its causal owner is cancelled.
+    /// Original Agent dispatch cancels its invocation token on callback exit.
+    pub fn check_cancellation(&self) -> Result<()> {
+        if self.cancellation.is_cancelled()
+            || self
+                .execution_scope
+                .as_ref()
+                .is_some_and(|scope| scope.state.cancellation.is_cancelled())
+        {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Wait for either cancellation source without spawning a task or minting a token.
+    pub async fn cancelled(&self) {
+        let invocation = self.cancellation.cancelled();
+        let causal = self
+            .execution_scope
+            .as_ref()
+            .map(|scope| scope.state.cancellation.cancelled());
+        tokio::pin!(invocation, causal);
+        crate::cancellation::cancelled_with(invocation.as_mut(), causal.as_mut().as_pin_mut()).await
+    }
+
     /// An auxiliary operation must pass the exact current Actor Envelope,
     /// independent of the already-authorized tool being executed. The caller
     /// must first capture its exact current ToolBindingAuthority snapshot.
     pub fn authorize_peer_tool(&self, binding: &ToolBindingSnapshot) -> Result<()> {
+        self.check_cancellation()?;
         if binding.execution_site != self.execution_site {
             return Err(Error::Denied("peer tool binding execution site changed"));
         }
         if let Some(gate) = &self.live_step_gate {
             gate.allow_tool(&binding.name, &binding.source, &binding.effect)?;
+            self.check_cancellation()?;
         }
         Ok(())
     }
@@ -509,18 +536,24 @@ impl ToolContext {
         &self,
         binding: &ToolBindingSnapshot,
     ) -> Result<Option<crate::control::PeerToolObservation>> {
+        self.check_cancellation()?;
         if binding.execution_site != self.execution_site {
             return Err(Error::Denied("peer tool binding execution site changed"));
         }
-        self.live_step_gate
-            .as_ref()
-            .map(|gate| gate.peer_tool_observation_source()?.capture(self, binding))
-            .transpose()
+        let Some(gate) = &self.live_step_gate else {
+            return Ok(None);
+        };
+        let observation = gate
+            .peer_tool_observation_source()?
+            .capture(self, binding)?;
+        self.check_cancellation()?;
+        Ok(Some(observation))
     }
 
     /// Short synchronous commit against the same Actor Envelope used to
     /// dispatch this call. The host must also serialize exact ToolPolicy
     /// revocation with ToolBindingAuthority::with_revalidated_binding.
+    /// Cancellation is checked before admission, not after a factual commit.
     pub fn with_peer_tool_commit<T>(
         &self,
         binding: &ToolBindingSnapshot,
@@ -536,6 +569,7 @@ impl ToolContext {
         bindings: &[&ToolBindingSnapshot],
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        self.check_cancellation()?;
         if bindings.is_empty()
             || bindings
                 .iter()
@@ -551,6 +585,7 @@ impl ToolContext {
         let mut operation = Some(commit);
         let mut result = None;
         let mut guarded_commit = || {
+            self.check_cancellation()?;
             let operation = operation.take().ok_or(Error::Protocol(
                 "Actor authority commit cannot execute more than once",
             ))?;

@@ -130,24 +130,14 @@ impl JobRuntime {
                 ));
             }
             if wait_ms != 0 {
-                let _ =
-                    conditional_snapshot(host, &id, None, None, wait_ms, &ctx.cancellation).await?;
+                let _ = conditional_snapshot(host, &id, None, None, wait_ms, ctx).await?;
             }
             read.check()?;
             graph_result_page(host.manager(), &id, offset, limit, encoding, budget)?
         } else {
             let (coordinate, stream) = stream_for(host.manager(), &id, kind, node, view)?;
             if let OutputPosition::Absolute(offset) = position {
-                wait_for_output(
-                    host,
-                    &id,
-                    coordinate,
-                    stream,
-                    offset,
-                    wait_ms,
-                    &ctx.cancellation,
-                )
-                .await?;
+                wait_for_output(host, &id, coordinate, stream, offset, wait_ms, ctx).await?;
             }
             read.check()?;
             let owner = host
@@ -334,9 +324,10 @@ pub(crate) async fn conditional_snapshot(
     node: Option<usize>,
     _observed: Option<u64>,
     wait_ms: u64,
-    cancellation: &aw_agent_core::CancellationToken,
+    ctx: &ToolContext,
 ) -> Result<Snapshot> {
     let manager = host.manager();
+    ctx.check_cancellation()?;
     if wait_ms == 0 {
         return manager
             .get(id)
@@ -347,6 +338,7 @@ pub(crate) async fn conditional_snapshot(
         .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
     loop {
+        ctx.check_cancellation()?;
         let _ = *changes.borrow_and_update();
         let snapshot = manager
             .get(id)
@@ -367,6 +359,8 @@ pub(crate) async fn conditional_snapshot(
             return Ok(snapshot);
         }
         tokio::select! {
+            biased;
+            _ = ctx.cancelled() => return Err(Error::Cancelled),
             changed = changes.changed() => {
                 if changed.is_err() {
                     return Err(Error::Protocol("Job notification source closed"));
@@ -377,7 +371,6 @@ pub(crate) async fn conditional_snapshot(
                     "Job is not exposed or missing"
                 ));
             }
-            _ = cancellation.cancelled() => return Err(Error::Cancelled),
         }
     }
 }
@@ -392,8 +385,9 @@ async fn wait_for_output(
     stream: OutputStream,
     offset: u64,
     wait_ms: u64,
-    cancellation: &aw_agent_core::CancellationToken,
+    ctx: &ToolContext,
 ) -> Result<()> {
+    ctx.check_cancellation()?;
     if wait_ms == 0 {
         return Ok(());
     }
@@ -403,6 +397,7 @@ async fn wait_for_output(
         .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
     loop {
+        ctx.check_cancellation()?;
         let _ = *changes.borrow_and_update();
         match manager.output_summary(id, coordinate, stream) {
             Ok((summary, finished)) => {
@@ -441,13 +436,14 @@ async fn wait_for_output(
             return Ok(());
         }
         tokio::select! {
+            biased;
+            _ = ctx.cancelled() => return Err(Error::Cancelled),
             changed = changes.changed() => {
                 if changed.is_err() {
                     return Err(Error::Protocol("Job output notification source closed"));
                 }
             }
             _ = tokio::time::sleep_until(deadline) => return Ok(()),
-            _ = cancellation.cancelled() => return Err(Error::Cancelled),
         }
     }
 }

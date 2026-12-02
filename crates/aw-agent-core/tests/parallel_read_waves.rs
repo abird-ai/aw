@@ -93,6 +93,10 @@ impl Drop for ActiveRead {
 #[derive(Clone)]
 enum Behavior {
     Immediate,
+    Capture(
+        tokio::sync::mpsc::UnboundedSender<ToolContext>,
+        Option<Arc<Barrier>>,
+    ),
     Barrier(Arc<Barrier>, Duration),
     SwitchableBarrier(Arc<AtomicBool>, Arc<Barrier>),
     Hang,
@@ -141,7 +145,7 @@ impl Tool for FixtureTool {
             && first.get("parallel").and_then(Value::as_bool) == Some(true)
             && second.get("parallel").and_then(Value::as_bool) == Some(true)
     }
-    fn execute<'a>(&'a self, _ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
             self.validate(arguments)?;
             let read = self.effect == ToolEffect::Read;
@@ -163,6 +167,13 @@ impl Tool for FixtureTool {
             self.proof.emit(format!("effect:{}", self.name));
             let result = match &self.behavior {
                 Behavior::Immediate => Ok(ToolOutput::text(format!("out:{}", self.name))),
+                Behavior::Capture(entered, barrier) => {
+                    entered.send(ctx).unwrap();
+                    if let Some(barrier) = barrier {
+                        barrier.wait().await;
+                    }
+                    Ok(ToolOutput::text(format!("out:{}", self.name)))
+                }
                 Behavior::Barrier(barrier, delay) => {
                     barrier.wait().await;
                     tokio::time::sleep(*delay).await;
@@ -1484,6 +1495,44 @@ async fn failed_read_cancels_other_futures_and_closes_interrupted_receipts_in_or
         "read-only wave needs no unsafe effect reconciliation"
     );
 }
+#[tokio::test]
+async fn completed_wave_callback_expires_while_sibling_is_still_running() {
+    let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(Barrier::new(2));
+    let (mut agent, proof, _) = setup(Config {
+        names: vec![
+            ("a", ToolEffect::Read, Behavior::Capture(first_tx, None)),
+            (
+                "b",
+                ToolEffect::Read,
+                Behavior::Capture(second_tx, Some(release.clone())),
+            ),
+        ],
+        parallel: 2,
+        timeout: Duration::from_secs(2),
+        fail_intent: None,
+        fail_receipt: None,
+    });
+    let run = agent.prompt("parallel", pending(), |_| Ok(()));
+    tokio::pin!(run);
+    let (first, second) = tokio::select! {
+        pair = async { (first_rx.recv().await.unwrap(), second_rx.recv().await.unwrap()) } => pair,
+        _ = &mut run => panic!("wave did not enter both callbacks"),
+    };
+    assert_eq!(proof.finished.load(Ordering::SeqCst), 1);
+    assert!(matches!(first.check_cancellation(), Err(Error::Cancelled)));
+    second.check_cancellation().unwrap();
+    let (turn, _) = tokio::join!(run, release.wait());
+    let turn = turn.unwrap();
+    assert_eq!(turn.outcome, Outcome::Completed);
+    assert!(matches!(second.check_cancellation(), Err(Error::Cancelled)));
+    assert!(turn
+        .tool_records
+        .iter()
+        .all(|r| r.status == ToolStatus::Succeeded));
+}
+
 #[tokio::test]
 async fn canceled_wave_leaves_no_detached_reads_or_followup_mutations() {
     let (mut agent, proof, _) = setup(Config {

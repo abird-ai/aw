@@ -31,6 +31,29 @@ impl CancellationToken {
         }
     }
 }
+/// Poll the two existing cancellation sources by reference. Keep their state
+/// pinned once, rather than embedding another copy in each controlled future.
+pub(crate) fn cancelled_with<'a, C, O>(
+    mut invocation: std::pin::Pin<&'a mut C>,
+    mut causal: Option<std::pin::Pin<&'a mut O>>,
+) -> impl std::future::Future<Output = ()> + 'a
+where
+    C: std::future::Future<Output = ()> + 'a,
+    O: std::future::Future<Output = ()> + 'a,
+{
+    std::future::poll_fn(move |cx| {
+        if invocation.as_mut().poll(cx).is_ready()
+            || causal
+                .as_mut()
+                .is_some_and(|owner| owner.as_mut().poll(cx).is_ready())
+        {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

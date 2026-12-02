@@ -63,6 +63,7 @@ struct Counter {
     effect: ToolEffect,
     fail: bool,
     slow: bool,
+    entered: Option<tokio::sync::mpsc::UnboundedSender<ToolContext>>,
 }
 impl Tool for Counter {
     fn spec(&self) -> ToolSpec {
@@ -82,9 +83,12 @@ impl Tool for Counter {
             Ok(())
         }
     }
-    fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+    fn execute<'a>(&'a self, ctx: ToolContext, _: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
             self.count.fetch_add(1, Ordering::SeqCst);
+            if let Some(entered) = &self.entered {
+                entered.send(ctx).unwrap();
+            }
             if self.slow {
                 return pending().await;
             }
@@ -110,13 +114,22 @@ fn setup(
     fail: bool,
     slow: bool,
 ) -> (Agent, Arc<AtomicUsize>, SeenRequests) {
+    setup_with_entry(calls, effect, fail, slow, None)
+}
+fn setup_with_entry(
+    calls: Vec<ToolCall>,
+    effect: ToolEffect,
+    fail: bool,
+    slow: bool,
+    entered: Option<tokio::sync::mpsc::UnboundedSender<ToolContext>>,
+) -> (Agent, Arc<AtomicUsize>, SeenRequests) {
     let count = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut policy = ToolPolicy::default();
     policy
         .permit_host(PrincipalId::new("local").unwrap(), "count", &effect)
         .unwrap();
-    if slow {
+    if slow && entered.is_none() {
         policy.timeout = Duration::from_millis(5);
     }
     let a = Agent::builder(
@@ -131,6 +144,7 @@ fn setup(
         effect,
         fail,
         slow,
+        entered,
     })
     .tool_policy(policy)
     .build()
@@ -246,6 +260,146 @@ async fn interrupted_write_requires_inspection_even_after_reset() {
     a.acknowledge_interrupted_tools().unwrap();
     assert!(!a.needs_reconciliation());
 }
+#[tokio::test]
+async fn causal_owner_cancels_the_original_agent_and_peer_admission() {
+    let (tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (mut a, count, requests) = setup_with_entry(
+        vec![call("c1", "count")],
+        ToolEffect::Write,
+        false,
+        true,
+        Some(tx),
+    );
+    let token = CancellationToken::new();
+    a.bind_execution_scope(
+        ExecutionOwnershipScope::from_trusted_host("/causal-test", token.clone()).unwrap(),
+    )
+    .unwrap();
+    let authority = a.tool_binding_authority();
+    let binding = authority
+        .permitted_binding(&PrincipalId::new("local").unwrap(), "count")
+        .unwrap();
+    let run = a.prompt("hello", pending(), |_| Ok(()));
+    tokio::pin!(run);
+    let ctx = tokio::select! {
+        ctx = entered.recv() => ctx.unwrap(),
+        _ = &mut run => panic!("Tool did not enter its pending effect"),
+    };
+    // An actual admitted native Tool can still enter an authorized peer commit.
+    assert_eq!(
+        authority
+            .with_revalidated_binding(&ctx.actor, &binding, || {
+                ctx.with_peer_tool_commit(&binding, || Ok(42))
+            })
+            .unwrap(),
+        42
+    );
+    // Cancellation comes from the causal owner, not the caller or Tool token.
+    assert!(!ctx.cancellation.is_cancelled());
+    let cancelled = ctx.cancelled();
+    tokio::pin!(cancelled);
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => panic!("live invocation already expired"),
+        _ = tokio::task::yield_now() => {},
+    }
+    // A gate may cancel between preflight and its synchronous commit.
+    struct CancelAtGate(CancellationToken);
+    impl aw_agent_core::control::AgentStepGate for CancelAtGate {
+        fn checkpoint<'a>(
+            &'a self,
+            _: u64,
+            _: u32,
+            _: aw_agent_core::control::AgentGatePoint,
+        ) -> JournalFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn allow_tool(&self, _: &str, _: &ToolSource, _: &ToolEffect) -> Result<()> {
+            Ok(())
+        }
+        fn with_authorized_tool_commit(
+            &self,
+            _: &str,
+            _: &ToolSource,
+            _: &ToolEffect,
+            commit: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            self.0.cancel();
+            commit()
+        }
+    }
+    let mut gated = ctx.clone();
+    gated.live_step_gate = Some(Arc::new(CancelAtGate(token.clone())));
+    assert!(matches!(
+        authority.with_revalidated_binding(&gated.actor, &binding, || {
+            gated.with_peer_tool_commit::<()>(&binding, || panic!("cancelled during gate"))
+        }),
+        Err(Error::Cancelled)
+    ));
+    cancelled.await;
+    assert!(matches!(
+        ctx.authorize_peer_tool(&binding),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        ctx.capture_peer_tool_observation(&binding),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        ctx.with_peer_tool_commit::<()>(&binding, || {
+            panic!("cancelled invocation entered a new effect")
+        }),
+        Err(Error::Cancelled)
+    ));
+    let turn = run.await.unwrap();
+    assert_eq!(turn.outcome, Outcome::Cancelled);
+    assert_eq!(turn.tool_records[0].status, ToolStatus::Interrupted);
+    assert!(turn.needs_reconciliation);
+    assert!(ctx.cancellation.is_cancelled());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn original_tool_context_expires_on_return_and_cancelled_scope_never_dispatches() {
+    let (tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (mut a, count, requests) = setup_with_entry(
+        vec![call("c1", "count")],
+        ToolEffect::Read,
+        false,
+        false,
+        Some(tx),
+    );
+    let authority = a.tool_binding_authority();
+    let binding = authority
+        .permitted_binding(&PrincipalId::new("local").unwrap(), "count")
+        .unwrap();
+    let token = CancellationToken::new();
+    a.bind_execution_scope(
+        ExecutionOwnershipScope::from_trusted_host("/causal-test", token.clone()).unwrap(),
+    )
+    .unwrap();
+    let turn = a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    assert_eq!(turn.outcome, Outcome::Completed);
+    let ctx = entered.try_recv().unwrap();
+    assert!(!token.is_cancelled());
+    assert!(ctx.cancellation.is_cancelled());
+    assert!(matches!(
+        ctx.with_peer_tool_commit::<()>(&binding, || {
+            panic!("expired callback entered a new effect")
+        }),
+        Err(Error::Cancelled)
+    ));
+
+    token.cancel();
+    assert!(matches!(
+        a.prompt("again", pending(), |_| Ok(())).await,
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
 #[test]
 fn orphan_tool_result_context_is_rejected() {
     let mut m = Message::text(1, Role::Tool, "unpaired");
@@ -304,6 +458,7 @@ async fn extension_gate_can_deny_before_effect() {
         effect: ToolEffect::Write,
         fail: false,
         slow: false,
+        entered: None,
     })
     .tool_policy(policy)
     .extension(DenyTool)
@@ -333,6 +488,7 @@ async fn no_default_tool_grant() {
         effect: ToolEffect::Read,
         fail: false,
         slow: false,
+        entered: None,
     })
     .build()
     .unwrap();

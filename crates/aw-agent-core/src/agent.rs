@@ -1580,8 +1580,9 @@ impl Agent {
         C: Future<Output = ()> + Send,
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
-        self.prompt_as_inner(selected, prompt, cancel, on_event, None)
-            .await
+        // One pinned Turn state; avoid moving the large loop future through
+        // each embedded/hosted async caller's stack.
+        Box::pin(self.prompt_as_inner(selected, prompt, cancel, on_event, None)).await
     }
     /// One Actor admission adapter over the SAME Agent turn loop. The optional
     /// trusted host step gate only interrupts or parks at existing safe phases;
@@ -1598,8 +1599,7 @@ impl Agent {
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
         let selection = self.default_selection()?;
-        self.prompt_as_inner(&selection, prompt, cancel, on_event, Some(gate))
-            .await
+        Box::pin(self.prompt_as_inner(&selection, prompt, cancel, on_event, Some(gate))).await
     }
     /// Hosted Actor controller over the existing explicitly selected model
     /// lease. This never clones the Agent loop or relaxes owner/account/route.
@@ -1616,8 +1616,7 @@ impl Agent {
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
         selected.revalidate()?;
-        self.prompt_as_inner(selected, prompt, cancel, on_event, Some(gate))
-            .await
+        Box::pin(self.prompt_as_inner(selected, prompt, cancel, on_event, Some(gate))).await
     }
     async fn prepare_provider_projection(
         &self,
@@ -1838,6 +1837,18 @@ impl Agent {
         let mut sink_reader = active_selection.reader()?;
         let prompt = prompt.into();
         let deadline = Instant::now() + self.options.request_timeout;
+        // The original causal owner also controls native/embedded execution.
+        // Keep the caller's cancellation and the bound owner independent.
+        let causal = self
+            .execution_scope
+            .as_ref()
+            .map(crate::ExecutionOwnershipScope::cancellation);
+        let owner_cancel = causal.as_ref().map(CancellationToken::cancelled);
+        tokio::pin!(cancel, owner_cancel);
+        let cancel = crate::cancellation::cancelled_with(
+            cancel.as_mut(),
+            owner_cancel.as_mut().as_pin_mut(),
+        );
         tokio::pin!(cancel);
         let id = self.conversation.next_turn_id();
         let harness_pin = self.harness_execution_pin().cloned();
@@ -2981,7 +2992,6 @@ impl Agent {
                             }
                         }
 
-                        let mut tokens = Vec::with_capacity(wave_size);
                         let jobs = FuturesUnordered::new();
                         for (ordinal, (call, tool, _)) in wave.iter().enumerate() {
                             let result_ceiling = self
@@ -2991,7 +3001,7 @@ impl Agent {
                             let result_budget =
                                 per_tool_result_budget(fair_tool_output_bytes, result_ceiling)?;
                             let token = CancellationToken::new();
-                            tokens.push(CancelOnDrop(token.clone()));
+                            let guard = CancelOnDrop(token.clone());
                             let call = call.clone();
                             let tool = tool.clone();
                             let journal = self.journal.clone();
@@ -3006,6 +3016,8 @@ impl Agent {
                             let revision_policy = self.revision_policy.clone();
                             let authority_segment = journaled_authority_segment.clone();
                             jobs.push(async move {
+                                // Each callback owns its lifetime, not the whole wave.
+                                let _guard = guard;
                                 let mut tool_reader = selection.reader()?;
                                 // No async task may rely just on the gate above:
                                 // each tool rechecks actor, site and source at
@@ -3102,7 +3114,6 @@ impl Agent {
                             deadline,
                         )
                         .await;
-                        drop(tokens);
                         let wave_output = match wave_output {
                             Ok(outputs) => {
                                 // Revocation during an in-flight read cannot
