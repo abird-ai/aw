@@ -680,6 +680,21 @@ pub trait Tool: Send + Sync {
     fn can_run_parallel(&self, _first: &Value, _second: &Value) -> bool {
         false
     }
+    /// An explicit host-selected, registration-bound Read target. Ordinary
+    /// Tools have no authored invocation port.
+    fn authored_read_scope(&self) -> Option<Arc<AuthoredReadScope>> {
+        None
+    }
+    /// Called only by the original singleton dispatcher with a live scope.
+    /// The borrowed port cannot escape the callback or be cloned.
+    fn execute_with_read<'a>(
+        &'a self,
+        ctx: ToolContext,
+        arguments: &'a Value,
+        _read: &'a mut crate::agent::NativeReadPort<'_>,
+    ) -> ToolFuture<'a> {
+        self.execute(ctx, arguments)
+    }
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a>;
 }
 /// A trusted tool's scheduling hint is still untrusted computation over
@@ -1125,7 +1140,7 @@ impl ToolRegistry {
     pub fn source_of(&self, name: &str) -> Option<&ToolSource> {
         self.tools.get(name).map(|item| &item.source)
     }
-    fn claim_route_of(&self, name: &str) -> Option<ToolClaimRoute> {
+    pub(crate) fn claim_route_of(&self, name: &str) -> Option<ToolClaimRoute> {
         self.tools.get(name).and_then(|item| item.claim_route)
     }
     pub fn effect_of(&self, name: &str) -> Option<&ToolEffect> {
@@ -1140,6 +1155,43 @@ impl ToolRegistry {
         self.tools
             .get(name)
             .map(|item| (item.tool.clone(), item.spec.clone()))
+    }
+}
+
+/// Explicit native read-call scope. Weak registration pins avoid cycles when
+/// Tools retain scopes; neither discovery nor this selection grants effects.
+pub struct AuthoredReadScope {
+    authority: WeakToolBindingAuthority,
+    parent: String,
+    parent_registration: Weak<()>,
+    target: String,
+    target_registration: Weak<()>,
+}
+impl AuthoredReadScope {
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub(crate) fn validate_for(
+        &self,
+        authority: &ToolBindingAuthority,
+        registry: &ToolRegistry,
+        parent: &str,
+    ) -> Result<()> {
+        if !self.authority.belongs_to(authority)
+            || self.parent != parent
+            || !registry.tools.get(parent).is_some_and(|entry| {
+                self.parent_registration.as_ptr() == Arc::as_ptr(&entry.registration)
+            })
+            || !registry.tools.get(&self.target).is_some_and(|entry| {
+                self.target_registration.as_ptr() == Arc::as_ptr(&entry.registration)
+            })
+        {
+            return Err(Error::Denied(
+                "authored Read scope does not match original registrations",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1621,6 +1673,49 @@ impl Default for ToolBindingAuthority {
     }
 }
 impl ToolBindingAuthority {
+    /// Host selects one exact native Read leaf for one exact parent Tool.
+    /// Selection alone grants no effect and cannot outlive either registration.
+    pub fn authorize_authored_read(
+        &self,
+        parent: &str,
+        target: &str,
+    ) -> Result<Arc<AuthoredReadScope>> {
+        let view = self
+            .inner
+            .view
+            .read()
+            .map_err(|_| Error::Denied("tool binding authority poisoned"))?;
+        let parent_entry = view
+            .registry
+            .tools
+            .get(parent)
+            .ok_or(Error::Denied("authored parent is not registered"))?;
+        let target_entry = view
+            .registry
+            .tools
+            .get(target)
+            .ok_or(Error::Denied("authored Read target is not registered"))?;
+        if parent == target
+            || Arc::ptr_eq(&parent_entry.tool, &target_entry.tool)
+            || parent_entry.source != ToolSource::trusted_host()
+            || target_entry.source != ToolSource::trusted_host()
+            || parent_entry.claim_route.is_some()
+            || target_entry.claim_route.is_some()
+            || target_entry.spec.effect != ToolEffect::Read
+        {
+            return Err(Error::Denied(
+                "authored Read requires distinct native non-claim registrations",
+            ));
+        }
+        Ok(Arc::new(AuthoredReadScope {
+            authority: self.downgrade(),
+            parent: parent.to_owned(),
+            parent_registration: Arc::downgrade(&parent_entry.registration),
+            target: target.to_owned(),
+            target_registration: Arc::downgrade(&target_entry.registration),
+        }))
+    }
+
     /// Capture a bounded subset of this owner's cached registrations.
     /// Empty is explicit; duplicate or unknown names refuse. This reads no actor
     /// grants and invokes no Tool callbacks, including availability discovery.

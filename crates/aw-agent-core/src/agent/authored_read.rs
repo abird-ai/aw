@@ -1,0 +1,370 @@
+//! A borrowed native Read port over the original singleton Tool dispatch.
+//! No detached executor, replay ledger or lifetime extension.
+use super::*;
+use crate::{
+    accounts::SelectionReader,
+    journal::AuthoredToolIntent,
+    tool::{AuthoredReadScope, ToolBindingSnapshot, MIN_TOOL_RESULT_BYTES},
+};
+
+enum Pending<'a> {
+    Intent(JournalFuture<'a, ToolRecord>),
+    Receipt(JournalFuture<'a, ()>),
+}
+
+/// One explicitly selected Read child of an executing native Tool.
+/// Only the original Agent can construct a live port; it cannot be cloned or
+/// retained beyond the callback. One child shares the parent's deadline,
+/// remaining Turn call capacity and result budget.
+pub struct NativeReadPort<'a> {
+    agent: &'a Agent,
+    scope: &'a AuthoredReadScope,
+    parent_call: &'a ToolCall,
+    parent: ToolContext,
+    parent_binding: ToolBindingSnapshot,
+    reader: &'a mut SelectionReader,
+    segment: Option<&'a AuthoritySegment>,
+    machine: &'a mut TurnMachine,
+    trace: &'a mut Vec<PortableEvent>,
+    records: &'a mut Vec<ToolRecord>,
+    sender: &'a Option<broadcast::Sender<AgentEvent>>,
+    callback: &'a mut (dyn FnMut(&AgentEvent) -> Result<()> + Send),
+    deadline: Instant,
+    budget: usize,
+    pending: Option<Pending<'a>>,
+    child: Option<usize>,
+    attempted: bool,
+    failed: bool,
+    journal_fault: bool,
+}
+
+impl<'a> NativeReadPort<'a> {
+    // These are borrows of the existing dispatch owners, not configurable
+    // inputs or a second execution environment.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        agent: &'a Agent,
+        scope: &'a AuthoredReadScope,
+        parent_call: &'a ToolCall,
+        parent: ToolContext,
+        reader: &'a mut SelectionReader,
+        segment: Option<&'a AuthoritySegment>,
+        machine: &'a mut TurnMachine,
+        trace: &'a mut Vec<PortableEvent>,
+        records: &'a mut Vec<ToolRecord>,
+        sender: &'a Option<broadcast::Sender<AgentEvent>>,
+        callback: &'a mut (dyn FnMut(&AgentEvent) -> Result<()> + Send),
+        deadline: Instant,
+        budget: usize,
+    ) -> Result<Self> {
+        let parent_binding = agent
+            .binding_authority
+            .permitted_binding(&parent.actor, &parent_call.name)?;
+        parent.authorize_peer_tool(&parent_binding)?;
+        Ok(Self {
+            agent,
+            scope,
+            parent_call,
+            parent,
+            parent_binding,
+            reader,
+            segment,
+            machine,
+            trace,
+            records,
+            sender,
+            callback,
+            deadline,
+            budget,
+            pending: None,
+            child: None,
+            attempted: false,
+            failed: false,
+            journal_fault: false,
+        })
+    }
+
+    pub fn target(&self) -> &str {
+        self.scope.target()
+    }
+
+    fn journal(&self) -> Result<&'a dyn TurnJournal> {
+        self.agent
+            .journal
+            .as_deref()
+            .ok_or(Error::Denied("authored Read requires original journal"))
+    }
+
+    fn check_live(&self) -> Result<()> {
+        self.parent.check_cancellation()?;
+        if Instant::now() >= self.deadline {
+            return Err(Error::Timeout);
+        }
+        self.scope.validate_for(
+            &self.agent.binding_authority,
+            &self.agent.tools,
+            &self.parent_call.name,
+        )
+    }
+
+    fn capture(&self, name: &str) -> Result<ToolBindingSnapshot> {
+        let binding = self
+            .agent
+            .binding_authority
+            .permitted_binding(&self.parent.actor, name)?;
+        self.parent.authorize_peer_tool(&binding)?;
+        Ok(binding)
+    }
+
+    async fn revalidate(&mut self, child: &ToolBindingSnapshot) -> Result<()> {
+        self.check_live()?;
+        self.agent
+            .validate_singleton_context(self.reader, &self.parent.identity, self.segment)
+            .await?;
+        self.check_live()?;
+        for binding in [&self.parent_binding, child] {
+            self.agent
+                .binding_authority
+                .revalidate(&self.parent.actor, binding)?;
+            self.parent.authorize_peer_tool(binding)?;
+        }
+        Ok(())
+    }
+
+    fn notify_record(&mut self, index: usize, started: bool) -> Result<()> {
+        let record = self.records[index].clone();
+        let event = if started {
+            AgentEvent::ToolStarted {
+                turn_id: self.parent.turn_id,
+                record,
+            }
+        } else {
+            AgentEvent::ToolFinished {
+                turn_id: self.parent.turn_id,
+                record,
+            }
+        };
+        notify(self.sender, &mut self.callback, event)
+    }
+
+    // Keep the in-flight journal acknowledgement in the port, not the
+    // cancellable child future. A dropped caller cannot race a later
+    // parent receipt against an outstanding child append.
+    async fn flush(&mut self) -> Result<()> {
+        match self.pending.as_mut() {
+            Some(Pending::Intent(future)) => {
+                let result = future.as_mut().await;
+                self.pending = None;
+                let record = match result {
+                    Ok(record) => record,
+                    Err(error) => {
+                        self.journal_fault = true;
+                        return Err(error);
+                    }
+                };
+                let index = self.records.len();
+                self.records.push(record);
+                self.child = Some(index);
+                self.trace
+                    .push(portable_step(self.machine.intent_recorded())?);
+            }
+            Some(Pending::Receipt(future)) => {
+                let result = future.as_mut().await;
+                self.pending = None;
+                if let Err(error) = result {
+                    self.journal_fault = true;
+                    return Err(error);
+                }
+                let index = self.child.take().expect("pending child receipt");
+                self.trace
+                    .push(portable_step(self.machine.receipt_recorded())?);
+                let _ = self.notify_record(index, false);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Invoke the selected Read Tool once, under the original ToolPolicy and
+    /// Actor Envelope. Its result is factual, bounded and returned only to
+    /// the native parent, never added as a provider Tool message.
+    pub async fn call(&mut self, name: &str, arguments: serde_json::Value) -> Result<ToolOutput> {
+        if self.attempted || self.failed || name != self.target() {
+            return Err(Error::Denied(
+                "authored Read scope permits one selected call",
+            ));
+        }
+        self.check_live()?;
+        let binding = self.capture(name)?;
+        if binding.effect != ToolEffect::Read
+            || binding.source != ToolSource::trusted_host()
+            || binding.claim_route.is_some()
+        {
+            return Err(Error::Denied("authored target is not a native Read leaf"));
+        }
+        let (tool, spec) = self
+            .agent
+            .tools
+            .get(name)
+            .ok_or(Error::Denied("authored target is unavailable"))?;
+        // Do not reenter a scoped Tool through its ordinary callback.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tool.authored_read_scope()))
+            .map_err(|_| Error::Denied("authored target scope panicked"))?
+            .is_some()
+        {
+            return Err(Error::Denied(
+                "recursive authored dispatch is not supported",
+            ));
+        }
+        let call = ToolCall {
+            id: format!(
+                "aw:authored:{}:{}",
+                self.parent.turn_id,
+                self.machine.calls_used()
+            ),
+            name: spec.name.clone(),
+            arguments,
+        };
+        call.validate_envelope()?;
+        tool.validate(&call.arguments)?;
+        let ceiling = self
+            .agent
+            .tools
+            .result_ceiling_of(name)
+            .ok_or(Error::Denied("authored target result ceiling unavailable"))?;
+        let overhead = TOOL_RESULT_OVERHEAD_BYTES.saturating_add(
+            serde_json::to_vec(&call.arguments)
+                .map_err(|_| Error::Protocol("invalid authored arguments"))?
+                .len(),
+        );
+        let available = self.budget.saturating_sub(overhead + MIN_TOOL_RESULT_BYTES);
+        let budget = per_tool_result_budget(available, ceiling)?;
+        self.revalidate(&binding).await?;
+        let journal = self.journal()?;
+        let record = ToolRecord {
+            authored: None,
+            call: call.clone(),
+            effect: binding.effect.clone(),
+            execution_site: self.parent.execution_site.clone(),
+            status: ToolStatus::Running,
+            output: None,
+        };
+        let source = ToolSourceEvidence::from_source(&binding.source);
+        let parent_call_id = &self.parent_call.id;
+        let turn_id = self.parent.turn_id;
+        let request = AuthoredToolIntent {
+            parent_call_id,
+            record: &record,
+            source: &source,
+        };
+        self.trace.push(portable_step(
+            self.machine.prepare_authored_tool(request.proposal()),
+        )?);
+        self.attempted = true;
+        // Once admitted, a swallowed or abandoned error cannot permit another
+        // parent effect/receipt or a new provider round.
+        self.failed = true;
+        self.pending = Some(Pending::Intent(Box::pin(async move {
+            let request = AuthoredToolIntent {
+                parent_call_id,
+                record: &record,
+                source: &source,
+            };
+            let expected = request.to_record()?;
+            let acknowledged = journal.append_authored_tool_start(turn_id, request).await?;
+            if acknowledged != expected {
+                return Err(Error::Storage("authored intent acknowledgement mismatch"));
+            }
+            Ok(acknowledged)
+        })));
+        self.flush().await?;
+        let index = self.child.expect("acknowledged child intent");
+        self.notify_record(index, true)?;
+        self.revalidate(&binding).await?;
+        self.trace
+            .push(portable_step(self.machine.start_effect(true))?);
+
+        let token = CancellationToken::new();
+        let guard = CancelOnDrop(token.clone());
+        let context = ToolContext {
+            call_id: call.id.clone(),
+            source: binding.source.clone(),
+            effect: binding.effect.clone(),
+            cancellation: token,
+            result_budget_bytes: budget,
+            ..self.parent.clone()
+        };
+        let result = {
+            let parent_cancel = self.parent.cancelled();
+            tokio::pin!(parent_cancel);
+            controlled(
+                tool.execute(context, &call.arguments),
+                parent_cancel.as_mut(),
+                self.deadline,
+            )
+            .await
+        };
+        drop(guard);
+        let output = result?;
+        output.validate_with_limit(ceiling)?;
+        let output = bounded_tool_output(output, budget);
+        self.trace
+            .push(portable_step(self.machine.settle_effect())?);
+        let record = &mut self.records[index];
+        record.status = if output.is_error {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Succeeded
+        };
+        record.output = Some(output.clone());
+        self.budget -= overhead + output.content.len();
+        self.pending = Some(Pending::Receipt(journal.append(
+            turn_id,
+            JournalEntry::ToolFinished {
+                record: record.clone(),
+            },
+        )));
+        self.flush().await?;
+        // Revocation prevents publication, not the already factual receipt.
+        self.revalidate(&binding).await?;
+        self.failed = false;
+        Ok(output)
+    }
+
+    pub(super) async fn finish(
+        mut self,
+        output: Result<ToolOutput>,
+    ) -> Result<(Result<ToolOutput>, usize)> {
+        if self.journal_fault {
+            return Err(Error::Storage(
+                "authored journal acknowledgement unavailable",
+            ));
+        }
+        let pending_intent = matches!(self.pending, Some(Pending::Intent(_)));
+        let abandoned = self.pending.is_some() || self.child.is_some();
+        self.flush().await?;
+        if let Some(index) = self.child.take() {
+            if pending_intent {
+                let _ = self.notify_record(index, true);
+            }
+            let record = &mut self.records[index];
+            record.status = ToolStatus::Interrupted;
+            record.output = None;
+            self.journal()?
+                .append(
+                    self.parent.turn_id,
+                    JournalEntry::ToolFinished {
+                        record: self.records[index].clone(),
+                    },
+                )
+                .await?;
+            let _ = self.notify_record(index, false);
+        }
+        let output = if (abandoned || self.failed) && output.is_ok() {
+            Err(Error::Denied("authored Read did not complete its callback"))
+        } else {
+            output
+        };
+        Ok((output, self.budget))
+    }
+}

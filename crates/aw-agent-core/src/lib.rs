@@ -52,6 +52,7 @@ pub use accounts::{
     AccountDescriptor, AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity,
     PrincipalId, ProviderAccounts, ProviderSelection, SelectionReader,
 };
+pub use agent::NativeReadPort;
 pub use agent::{Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions};
 pub use auxiliary::{
     AuxiliaryExecutor, AuxiliaryInput, AuxiliaryJournal, AuxiliaryKind, AuxiliaryResult,
@@ -130,10 +131,11 @@ pub use state_registry::{
     NativeStateKey, StateContract, StateDescriptor, StateRegistry, StateRegistryReader, StateScope,
 };
 pub use tool::{
-    ExecutionOwnershipLease, ExecutionOwnershipScope, NativeToolInspection, NativeToolVisibility,
-    Tool, ToolCall, ToolContext, ToolDeclarationEvidence, ToolEffect, ToolFuture, ToolOutput,
-    ToolParallelism, ToolPolicy, ToolPolicyLifecycle, ToolRecord, ToolRegistry, ToolRevisionPolicy,
-    ToolSelection, ToolSource, ToolSpec, ToolStatus, ToolVisibilityScope,
+    AuthoredReadScope, ExecutionOwnershipLease, ExecutionOwnershipScope, NativeToolInspection,
+    NativeToolVisibility, Tool, ToolCall, ToolContext, ToolDeclarationEvidence, ToolEffect,
+    ToolFuture, ToolOutput, ToolParallelism, ToolPolicy, ToolPolicyLifecycle, ToolRecord,
+    ToolRegistry, ToolRevisionPolicy, ToolSelection, ToolSource, ToolSpec, ToolStatus,
+    ToolVisibilityScope,
 };
 pub use view::{
     View, ViewDescriptor, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry, ViewRegistryReader,

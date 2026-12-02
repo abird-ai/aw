@@ -9,6 +9,9 @@ use aw_agent_kernel::{
     turn::{Event as PortableEvent, Limits as PortableLimits, ProposedCall, TurnMachine, WaveKind},
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
+
+mod authored_read;
+pub use authored_read::NativeReadPort;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -1347,6 +1350,21 @@ impl Agent {
             .clear_event_input(delivery_id)
     }
 
+    async fn validate_singleton_context(
+        &self,
+        reader: &mut crate::accounts::SelectionReader,
+        identity: &InvocationIdentity,
+        segment: Option<&crate::AuthoritySegment>,
+    ) -> Result<()> {
+        reader.revalidate()?;
+        if let Some(journal) = &self.journal {
+            journal
+                .validate_context_for_segment(identity, segment)
+                .await?;
+        }
+        reader.revalidate()
+    }
+
     /// A pending argument revision remains bound to the exact tool source,
     /// effect and independently approved host policy even after awaited
     /// hooks/journal steps. A recorded revision is not a reusable grant.
@@ -2477,7 +2495,19 @@ impl Agent {
                         denied.insert(call.id.clone(), "grant/schema changed during tool hook");
                         continue;
                     }
-                    batch.push((approved, tool, spec));
+                    let authored_scope = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tool.authored_read_scope()
+                    })).map_err(|_| Error::Denied("authored Read scope panicked"))?;
+                    if let Some(scope) = &authored_scope {
+                        if scope.validate_for(&self.binding_authority, &self.tools, &approved.name).is_err()
+                            || self.journal.is_none()
+                            || self.turn_extensions().iter().any(|extension| extension.wants_stage(HookStage::Tool))
+                        {
+                            denied.insert(call.id.clone(), "authored Read scope or journal/hook boundary unavailable");
+                            continue;
+                        }
+                    }
+                    batch.push((approved, tool, spec, authored_scope));
                 }
                 if !denied.is_empty() {
                     portable_trace.push(portable_step(machine.reject_batch())?);
@@ -2646,7 +2676,7 @@ impl Agent {
                 // host policy, and their exact original + revised proposals,
                 // source epoch and effect commit BEFORE tool batch admission.
                 // The provider-visible Assistant retains its original call.
-                for (effective, _, spec) in &batch {
+                for (effective, _, spec, _) in &batch {
                     if let Some((original, source, effect)) = revisions.get(&effective.id) {
                         selection_reader.revalidate()?;
                         self.revalidate_tool_revision(
@@ -2767,7 +2797,7 @@ impl Agent {
                                         ))
                                     }
                                 };
-                                for (call, _, spec) in &batch[cursor..] {
+                                for (call, _, spec, _) in &batch[cursor..] {
                                     let output = ToolOutput::error(format!(
                                         "ERROR: denied before execution (superseded by authenticated same-Turn {reason})"
                                     ));
@@ -2829,8 +2859,8 @@ impl Agent {
                     // retains its actual Read effect for journal/reconciliation.
                     let effects = batch[cursor..]
                         .iter()
-                        .map(|(call, _, spec)| {
-                            if spec.effect == ToolEffect::Read
+                        .map(|(call, _, spec, authored)| {
+                            if authored.is_none() && spec.effect == ToolEffect::Read
                                 && call.arguments.get("parallel").and_then(|v| v.as_bool())
                                     == Some(true)
                             {
@@ -2850,9 +2880,9 @@ impl Agent {
                     let bash_size=if self.tool_policy.allow_parallel_bash {
                         let pending=&batch[cursor..];
                         let mut count=0usize;
-                        for (call,tool,spec) in pending.iter()
+                        for (call,tool,spec,authored) in pending.iter()
                             .take(self.tool_policy.max_parallel_bash){
-                            let candidate=spec.effect==ToolEffect::Process
+                            let candidate=authored.is_none() && spec.effect==ToolEffect::Process
                                 &&matches!(call.name.as_str(),
                                     "bash"|"pwsh"|"powershell")
                                 &&call.arguments.get("parallel")
@@ -2861,7 +2891,7 @@ impl Agent {
                                     |source|*source==ToolSource::trusted_host()
                                 );
                             if !candidate || pending[..count].iter().any(
-                                |(earlier,_,_)|earlier.name!=call.name
+                                |(earlier,_,_,_)|earlier.name!=call.name
                                     ||!crate::tool::guarded_parallel_hint(
                                         tool.as_ref(),
                                         &earlier.arguments,&call.arguments
@@ -2892,7 +2922,7 @@ impl Agent {
                         // an append rejected by storage is not known committed.
                         let mut acknowledged = 0;
                         let launch = async {
-                            for (call, _, spec) in wave {
+                            for (call, _, spec, _) in wave {
                                 selection_reader.revalidate()?;
                                 let index = turn.tool_records.len();
                                 let record = ToolRecord {
@@ -2948,7 +2978,7 @@ impl Agent {
                                 .await?;
                             }
                             selection_reader.revalidate()?;
-                            for (call, _, spec) in wave {
+                            for (call, _, spec, _) in wave {
                                 if let Some((original, source, effect)) = revisions.get(&call.id) {
                                     self.revalidate_tool_revision(
                                         RevisionEvidence {
@@ -2963,7 +2993,7 @@ impl Agent {
                                     )?;
                                 }
                             }
-                            let authorized = wave.iter().all(|(call, _, _)| {
+                            let authorized = wave.iter().all(|(call, _, _, _)| {
                                 self.tools.allows_bound(
                                     &identity.actor,
                                     &self.tool_policy,
@@ -2999,7 +3029,7 @@ impl Agent {
                         }
 
                         let jobs = FuturesUnordered::new();
-                        for (ordinal, (call, tool, _)) in wave.iter().enumerate() {
+                        for (ordinal, (call, tool, _, _)) in wave.iter().enumerate() {
                             let result_ceiling = self
                                 .tools
                                 .result_ceiling_of(&call.name)
@@ -3134,7 +3164,7 @@ impl Agent {
                                         .await?;
                                     }
                                     selection_reader.revalidate()?;
-                                    for (call, _, spec) in wave {
+                                    for (call, _, spec, _) in wave {
                                         if let Some((original, source, effect)) =
                                             revisions.get(&call.id)
                                         {
@@ -3151,7 +3181,7 @@ impl Agent {
                                             )?;
                                         }
                                     }
-                                    if wave.iter().any(|(call, _, _)| {
+                                    if wave.iter().any(|(call, _, _, _)| {
                                         !self.tools.allows_bound(
                                             &identity.actor,
                                             &self.tool_policy,
@@ -3234,7 +3264,7 @@ impl Agent {
                             let output = output
                                 .as_ref()
                                 .ok_or(Error::Protocol("missing completed read wave result"))?;
-                            let (call, _, spec) = &wave[ordinal];
+                            let (call, _, spec, _) = &wave[ordinal];
                             let result_ceiling = self
                                 .tools
                                 .result_ceiling_of(&call.name)
@@ -3323,7 +3353,7 @@ impl Agent {
                     }
                     // Barrier or singleton path preserves the original
                     // exact journal/tool events and portable E2 trace.
-                    let (call, tool, spec) = batch[cursor].clone();
+                    let (call, tool, spec, authored_scope) = batch[cursor].clone();
                     let result_ceiling = self
                         .tools
                         .result_ceiling_of(&call.name)
@@ -3374,19 +3404,14 @@ impl Agent {
                     )?;
                     let token = CancellationToken::new();
                     let guard = CancelOnDrop(token.clone());
-                    let output = controlled(
-                        async {
+                    let tool_deadline = deadline.min(Instant::now() + self.tool_policy.timeout);
+                    let mut result_budget = result_budget;
+                    let entry = async {
                             // The intent and observer may both have yielded or
                             // revoked access. Recheck before entering tool code.
-                            selection_reader.revalidate()?;
-                            if let Some(j) = &self.journal {
-                                j.validate_context_for_segment(
-                                    &identity,
-                                    journaled_authority_segment.as_ref(),
-                                )
-                                .await?;
-                            }
-                            selection_reader.revalidate()?;
+                            self.validate_singleton_context(
+                                &mut selection_reader, &identity, journaled_authority_segment.as_ref(),
+                            ).await?;
                             if let Some((original, source, effect)) = revisions.get(&call.id) {
                                 self.revalidate_tool_revision(
                                     RevisionEvidence {
@@ -3410,8 +3435,7 @@ impl Agent {
                                 return Err(Error::Denied("tool no longer granted to this caller"));
                             }
                             portable_trace.push(portable_step(machine.start_effect(authorized))?);
-                            tool.execute(
-                                ToolContext {
+                            Ok::<ToolContext, Error>(ToolContext {
                                     actor: identity.actor.clone(),
                                     turn_id: id,
                                     call_id: call.id.clone(),
@@ -3433,15 +3457,35 @@ impl Agent {
                                     execution_owner: self.execution_binding.clone(),
                                     execution_scope: self.execution_scope.clone(),
                                     live_step_gate: step_gate.map(|gate| gate.shared_gate()).transpose()?,
-                                },
-                                &call.arguments,
-                            )
-                            .await
-                        },
-                        cancel.as_mut(),
-                        deadline.min(Instant::now() + self.tool_policy.timeout),
-                    )
-                    .await;
+                                })
+                    };
+                    let output = if let Some(scope) = authored_scope.as_deref() {
+                        match controlled(entry, cancel.as_mut(), tool_deadline).await {
+                            Ok(context) => {
+                                let mut read = NativeReadPort::new(
+                                    self, scope, &call, context.clone(), &mut selection_reader,
+                                    journaled_authority_segment.as_ref(), &mut machine,
+                                    &mut portable_trace, &mut turn.tool_records, &sender, &mut on_event,
+                                    tool_deadline, result_budget,
+                                )?;
+                                let output = controlled(
+                                    tool.execute_with_read(context, &call.arguments, &mut read),
+                                    cancel.as_mut(), tool_deadline,
+                                ).await;
+                                // Callback authority ends before draining a durable child receipt.
+                                guard.0.cancel();
+                                let (output, budget) = read.finish(output).await?;
+                                result_budget = budget;
+                                output
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        controlled(async {
+                            let context = entry.await?;
+                            tool.execute(context, &call.arguments).await
+                        }, cancel.as_mut(), tool_deadline).await
+                    };
                     drop(guard);
                     match output {
                         Ok(output) => {

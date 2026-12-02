@@ -13857,3 +13857,334 @@ async fn aw_p6_9d2b2b2_model_agent_settled_future_pause_persists_restart_until_e
     let prepared = restored.actor_input_prepare(&owner, admission).unwrap();
     assert_eq!(prepared.state, InputAdmissionState::Prepared);
 }
+
+mod native_authored_read {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::sync::OnceLock;
+    use tokio::sync::Notify;
+
+    struct Script(Arc<AtomicUsize>);
+    impl Provider for Script {
+        fn supports_tools(&self) -> bool {
+            true
+        }
+        fn stream<'a>(
+            &'a self,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a mut DeltaSink<'_>,
+        ) -> CompletionFuture<'a> {
+            Box::pin(async { Err(Error::Protocol("expected tool provider")) })
+        }
+        fn stream_tools<'a>(
+            &'a self,
+            messages: &'a [Message],
+            _: &'a str,
+            _: &'a [ToolSpec],
+            sink: &'a mut DeltaSink<'_>,
+        ) -> ModelFuture<'a> {
+            Box::pin(async move {
+                let round = self.0.fetch_add(1, Ordering::SeqCst);
+                if round == 0 {
+                    return Ok(ModelReply {
+                        meta: CompletionMeta {
+                            finish_reason: "tool_calls".into(),
+                            ..Default::default()
+                        },
+                        tool_calls: vec![ToolCall {
+                            id: "parent-1".into(),
+                            name: "parent_read".into(),
+                            arguments: json!({"parallel": true}),
+                        }],
+                        provider_context: None,
+                    });
+                }
+                let results = messages
+                    .iter()
+                    .filter(|m| m.role == Role::Tool)
+                    .collect::<Vec<_>>();
+                assert_eq!(results.len(), 1, "child must not become a provider result");
+                assert_eq!(results[0].tool_call_id.as_deref(), Some("parent-1"));
+                sink("done")?;
+                Ok(ModelReply {
+                    meta: CompletionMeta {
+                        finish_reason: "stop".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: "native fixture".into(),
+            parameters: json!({"type":"object"}),
+            effect: ToolEffect::Read,
+        }
+    }
+
+    struct Parent(OnceLock<Arc<AuthoredReadScope>>);
+    impl Tool for Parent {
+        fn spec(&self) -> ToolSpec {
+            spec("parent_read")
+        }
+        fn validate(&self, _: &Value) -> aw_agent_core::Result<()> {
+            Ok(())
+        }
+        fn authored_read_scope(&self) -> Option<Arc<AuthoredReadScope>> {
+            self.0.get().cloned()
+        }
+        fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+            Box::pin(async { panic!("scoped Tool must be a singleton") })
+        }
+        fn execute_with_read<'a>(
+            &'a self,
+            _: ToolContext,
+            _: &'a Value,
+            port: &'a mut NativeReadPort<'_>,
+        ) -> ToolFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(port.target(), "leaf_read");
+                assert!(port.call("parent_read", json!({})).await.is_err());
+                let output = port.call("leaf_read", json!({"value": 42})).await?;
+                assert!(port.call("leaf_read", json!({})).await.is_err());
+                Ok(output)
+            })
+        }
+    }
+
+    struct Leaf {
+        count: Arc<AtomicUsize>,
+        entered: Arc<Notify>,
+        slow: bool,
+    }
+    impl Tool for Leaf {
+        fn spec(&self) -> ToolSpec {
+            spec("leaf_read")
+        }
+        fn validate(&self, arguments: &Value) -> aw_agent_core::Result<()> {
+            if *arguments == json!({"value":42}) {
+                Ok(())
+            } else {
+                Err(Error::Denied("unexpected leaf arguments"))
+            }
+        }
+        fn execute<'a>(&'a self, context: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(context.turn_id, 1);
+                assert!(context.call_id.starts_with("aw:authored:"));
+                assert!(context.result_budget_bytes >= 512);
+                self.count.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                if self.slow {
+                    return pending().await;
+                }
+                Ok(ToolOutput::text("42"))
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CancelAt {
+        Never,
+        Effect,
+        IntentAck,
+        ReceiptAck,
+    }
+
+    // Keep the real Store journal; pause only after an authored commit and
+    // before its acknowledgement reaches the cancellable Tool callback.
+    struct DelayedAck {
+        inner: Arc<SessionHandle>,
+        at: CancelAt,
+        signal: Arc<Notify>,
+    }
+    impl TurnJournal for DelayedAck {
+        fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
+            self.inner.begin(start)
+        }
+        fn begin_with_context_projection<'a>(
+            &'a self,
+            start: TurnStart,
+            harness: Option<HarnessExecutionPin>,
+            capture: Option<PendingContextCapture>,
+            projection: Option<ContextProjection>,
+        ) -> JournalFuture<'a, ()> {
+            self.inner
+                .begin_with_context_projection(start, harness, capture, projection)
+        }
+        fn validate_context_for_segment<'a>(
+            &'a self,
+            identity: &'a InvocationIdentity,
+            segment: Option<&'a AuthoritySegment>,
+        ) -> JournalFuture<'a, ()> {
+            self.inner.validate_context_for_segment(identity, segment)
+        }
+        fn prepare_context_for_segment<'a>(
+            &'a self,
+            identity: &'a InvocationIdentity,
+            segment: Option<&'a AuthoritySegment>,
+        ) -> JournalFuture<'a, PreparedContextBlocks> {
+            self.inner.prepare_context_for_segment(identity, segment)
+        }
+        fn invocation_scope(&self) -> aw_agent_core::Result<Option<InvocationScope>> {
+            self.inner.invocation_scope()
+        }
+        fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
+            Box::pin(async move {
+                let pause = self.at == CancelAt::ReceiptAck
+                    && matches!(&entry, JournalEntry::ToolFinished { record } if record.authored.is_some());
+                self.inner.append(turn_id, entry).await?;
+                if pause {
+                    self.signal.notify_one();
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        }
+        fn append_authored_tool_start<'a>(
+            &'a self,
+            turn_id: u64,
+            intent: aw_agent_core::journal::AuthoredToolIntent<'a>,
+        ) -> JournalFuture<'a, ToolRecord> {
+            Box::pin(async move {
+                let record = self
+                    .inner
+                    .append_authored_tool_start(turn_id, intent)
+                    .await?;
+                if self.at == CancelAt::IntentAck {
+                    self.signal.notify_one();
+                    tokio::task::yield_now().await;
+                }
+                Ok(record)
+            })
+        }
+        fn finish<'a>(&'a self, turn: Turn) -> JournalFuture<'a, ()> {
+            self.inner.finish(turn)
+        }
+        fn acknowledge<'a>(&'a self, note: String) -> JournalFuture<'a, ()> {
+            self.inner.acknowledge(note)
+        }
+    }
+
+    #[tokio::test]
+    async fn native_authored_read_uses_original_durable_turn_and_cancellation() {
+        for (max_calls, cancel) in [
+            (4, CancelAt::Never),
+            (1, CancelAt::Never),
+            (4, CancelAt::Effect),
+            (4, CancelAt::IntentAck),
+            (4, CancelAt::ReceiptAck),
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let rounds = Arc::new(AtomicUsize::new(0));
+            let entered = Arc::new(Notify::new());
+            let ack = Arc::new(Notify::new());
+            let parent = Arc::new(Parent(OnceLock::new()));
+            let mut policy = ToolPolicy::default();
+            policy.max_tool_calls = max_calls;
+            let mut agent = Agent::builder(
+                Arc::new(Script(rounds.clone())),
+                AgentOptions::new("fixture", "m"),
+            )
+            .tool_policy(policy)
+            .build()
+            .unwrap();
+            agent.register_host_tool(parent.clone()).unwrap();
+            agent
+                .register_host_tool(Arc::new(Leaf {
+                    count: count.clone(),
+                    entered: entered.clone(),
+                    slow: cancel == CancelAt::Effect,
+                }))
+                .unwrap();
+            let authority = agent.tool_binding_authority();
+            assert!(authority
+                .authorize_authored_read("parent_read", "parent_read")
+                .is_err());
+            assert!(parent
+                .0
+                .set(
+                    authority
+                        .authorize_authored_read("parent_read", "leaf_read")
+                        .unwrap()
+                )
+                .is_ok());
+            let store = SessionStore::in_memory().unwrap();
+            let (session, branch) = store.create(agent.actor(), "authored", binding()).unwrap();
+            let (view, journal) = store
+                .activate(agent.actor(), &session.id, &branch.id)
+                .unwrap();
+            let journal = Arc::new(journal);
+            let dispatch_journal: Arc<dyn TurnJournal> =
+                if matches!(cancel, CancelAt::IntentAck | CancelAt::ReceiptAck) {
+                    Arc::new(DelayedAck {
+                        inner: journal.clone(),
+                        at: cancel,
+                        signal: ack.clone(),
+                    })
+                } else {
+                    journal.clone()
+                };
+            agent
+                .load_history(view.history, Some(dispatch_journal))
+                .unwrap();
+            let turn = agent
+                .prompt(
+                    "read",
+                    async {
+                        match cancel {
+                            CancelAt::Never => pending::<()>().await,
+                            CancelAt::Effect => entered.notified().await,
+                            CancelAt::IntentAck | CancelAt::ReceiptAck => ack.notified().await,
+                        }
+                    },
+                    |_| Ok(()),
+                )
+                .await
+                .unwrap();
+
+            if max_calls == 1 {
+                assert_eq!(turn.outcome, Outcome::Failed);
+                assert_eq!(count.load(Ordering::SeqCst), 0);
+                assert_eq!(turn.tool_records.len(), 1);
+            } else {
+                assert_eq!(
+                    count.load(Ordering::SeqCst),
+                    usize::from(cancel != CancelAt::IntentAck)
+                );
+                assert_eq!(turn.tool_records.len(), 2);
+                let child = &turn.tool_records[1];
+                assert_eq!(child.call.name, "leaf_read");
+                assert_eq!(child.authored.as_ref().unwrap().parent_call_id, "parent-1");
+                assert_eq!(child.effect, ToolEffect::Read);
+                if cancel != CancelAt::Never {
+                    assert_eq!(turn.outcome, Outcome::Cancelled);
+                    assert_eq!(turn.tool_records[0].status, ToolStatus::Interrupted);
+                    if cancel == CancelAt::ReceiptAck {
+                        assert_eq!(child.status, ToolStatus::Succeeded);
+                        assert_eq!(child.output.as_ref().unwrap().content, "42");
+                    } else {
+                        assert_eq!(child.status, ToolStatus::Interrupted);
+                        assert!(child.output.is_none());
+                    }
+                    assert_eq!(rounds.load(Ordering::SeqCst), 1);
+                } else {
+                    assert_eq!(turn.outcome, Outcome::Completed);
+                    assert_eq!(child.status, ToolStatus::Succeeded);
+                    assert_eq!(child.output.as_ref().unwrap().content, "42");
+                    assert_eq!(rounds.load(Ordering::SeqCst), 2);
+                }
+            }
+            let durable = journal.view().unwrap().history;
+            assert_eq!(
+                durable.turns.last().unwrap().tool_records,
+                turn.tool_records
+            );
+        }
+    }
+}
