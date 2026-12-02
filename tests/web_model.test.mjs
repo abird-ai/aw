@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acceptSnapshot, acceptDelta, canSend, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel } from '../web/model.js';
+import { acceptSnapshot, acceptDelta, canSend, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel } from '../web/model.js';
 const snapshot = (extra={}) => ({ instance:'i', sequence:0, revision:0, turns:[], model:'fixture', profile:'test', pending:null, ...extra });
 test('send disabled before pairing', () => assert.equal(canSend(null,false,'hello'),false));
 test('send disabled while busy', () => assert.equal(canSend(snapshot({pending:{run_id:1}}),false,'hello'),false));
@@ -47,3 +47,16 @@ test('authenticated actor label is a projection, never a request field', () => {
 test('peer label cannot change requested account', () => {const s=snapshot({identity:{actor:'internal:engineering:bob'},accounts}); const p=submission(s,'hello','req',{account_id:'team',model:'m2'});assert.equal(principalLabel(s),'internal:engineering:bob');assert.equal(p.account_id,'team');assert.equal(p.payer,undefined);});
 test('malformed labels have a safe display fallback',()=>{for(const actor of ['<script>','a\nb','', 'a'.repeat(129),null])assert.equal(principalLabel(snapshot({identity:{actor}})),'Authenticated participant');});
 test('no snapshot does not invent a Unix actor',()=>assert.equal(principalLabel(null),'Authenticated participant'));
+
+test('tool labels retain authored parent identity without exposing arguments or output', () => {
+  const call = { id: 'child-1', name: 'read', arguments: { path: 'private.txt' } };
+  assert.equal(toolRecordLabel({ call }), 'read');
+  const record = {
+    authored_call_v1: { call, origin: { parent_call_id: 'parent-1', source: { kind: 'host', id: 'trusted-host', epoch: 1 } } },
+    status: 'succeeded', output: { content: 'private receipt' },
+  };
+  assert.equal(toolRecordLabel(record), 'read · authored child of parent-1');
+  assert.equal(toolRecordLabel({ ...record, call }), 'unknown authored tool');
+  assert.equal(toolRecordLabel({ authored_call_v1: { call } }), 'unknown authored tool');
+  assert.equal(toolRecordLabel(null), 'tool');
+});

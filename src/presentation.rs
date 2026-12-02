@@ -1,4 +1,5 @@
 use aw_agent_core::{conversation::Turn, Role, ToolRecord, ToolStatus};
+use std::borrow::Cow;
 
 pub fn safe_text(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
@@ -53,8 +54,19 @@ pub fn tool_tone(record: Option<&ToolRecord>) -> ToolTone {
     }
 }
 
+pub fn tool_label(record: &ToolRecord) -> Cow<'_, str> {
+    match &record.authored {
+        Some(origin) => Cow::Owned(format!(
+            "{} · authored child of {}",
+            record.call.name, origin.parent_call_id
+        )),
+        None => Cow::Borrowed(&record.call.name),
+    }
+}
+
 pub fn tool_title(record: &ToolRecord) -> String {
-    let title = if record.call.name == "bash" {
+    let label = tool_label(record);
+    let title = if record.authored.is_none() && record.call.name == "bash" {
         record
             .call
             .arguments
@@ -68,7 +80,7 @@ pub fn tool_title(record: &ToolRecord) -> String {
                 .arguments
                 .get(key)
                 .and_then(serde_json::Value::as_str)
-                .map(|value| format!("{}  {}", record.call.name, value))
+                .map(|value| format!("{label}  {value}"))
         })
     };
     if let Some(title) = title {
@@ -76,9 +88,9 @@ pub fn tool_title(record: &ToolRecord) -> String {
     }
     let args = serde_json::to_string(&record.call.arguments).unwrap_or_else(|_| "{}".into());
     let title = if args == "{}" {
-        record.call.name.clone()
+        label.into_owned()
     } else {
-        format!("{}  {}", record.call.name, args)
+        format!("{label}  {args}")
     };
     safe_text(&title)
 }

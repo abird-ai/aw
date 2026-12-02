@@ -1,4 +1,5 @@
 import {changeRows} from '/workspace-model.js';
+import {toolRecordLabel} from '/model.js';
 
 const el = (tag, cls, text) => {
   const node = document.createElement(tag);
@@ -279,7 +280,7 @@ export function createWorkspaceSidebars({
     for (const turn of (snapshot.turns || []).slice(-10)) {
       log.push(`Turn ${turn.id} · ${turn.outcome}`);
       for (const record of turn.tool_records || []) {
-        log.push(`  ↳ ${record.call?.name || 'tool'} · ${record.status}`);
+        log.push(`  ↳ ${toolRecordLabel(record)} · ${record.status}`);
       }
     }
     if (snapshot.pending) log.push(`Run ${snapshot.pending.run_id} · streaming`);

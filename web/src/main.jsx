@@ -31,7 +31,7 @@ function CodeDiff(props) {
   const Component = codeSurfaceModule?.CodeDiff;
   return Component ? <Component {...props} /> : null;
 }
-import { acceptDelta, acceptSnapshot, accountChoices, canSend, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission } from "../model.js";
+import { acceptDelta, acceptSnapshot, accountChoices, canSend, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission, toolRecordLabel } from "../model.js";
 import "./styles.css";
 
 const MARK = "/abird-round-trip-mark.svg";
@@ -63,8 +63,8 @@ function Message(props) {
                 <div class={"tool-row " + state().tone}>
                   <span class="tool-symbol" aria-hidden="true">{state().symbol}</span>
                   <span class="tool-label">
-                    <Show when={props.showTools !== false} fallback={<>tool {tool.call?.name || "tool"} · {state().status} · hidden</>}>
-                      {tool.call?.name || "tool"}<span class="tool-status"> · {state().status}</span>
+                    <Show when={props.showTools !== false} fallback={<>tool {toolRecordLabel(tool)} · {state().status} · hidden</>}>
+                      {toolRecordLabel(tool)}<span class="tool-status"> · {state().status}</span>
                     </Show>
                   </span>
                 </div>

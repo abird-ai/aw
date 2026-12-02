@@ -274,7 +274,7 @@ fn live_lines(live: &LiveTurn, ui: &aw::config::UiConfig, width: usize) -> Vec<L
         } else {
             block.push(format!(
                 "tool {} · {} · hidden",
-                record.call.name,
+                aw::presentation::safe_text(&aw::presentation::tool_label(record)),
                 format!("{:?}", record.status).to_ascii_lowercase()
             ));
         }
@@ -823,6 +823,7 @@ fn final_turn_lines(
             _ => {}
         }
     }
+    super::agent_chrome::append_authored_tool_lines(&mut lines, turn, ui, palette, width);
     if let Some(fallback) = answer_fallback {
         if rendered_assistant {
             lines.push(Line::default());
@@ -2988,6 +2989,71 @@ mod tests {
             invocations: Vec::new(),
             context_messages,
             needs_reconciliation: false,
+        }
+    }
+
+    #[test]
+    fn inline_authored_receipt_keeps_parent_when_live_or_recovered() {
+        use aw_agent_core::{
+            tool::AuthoredToolOrigin, ToolCall, ToolEffect, ToolOutput, ToolRecord,
+            ToolSourceEvidence, ToolStatus,
+        };
+        let parent = ToolRecord {
+            authored: None,
+            call: ToolCall {
+                id: "parent-1".into(),
+                name: "parent".into(),
+                arguments: serde_json::json!({}),
+            },
+            effect: ToolEffect::Read,
+            execution_site: "local".into(),
+            status: ToolStatus::Succeeded,
+            output: None,
+        };
+        let child = ToolRecord {
+            authored: Some(Box::new(AuthoredToolOrigin {
+                parent_call_id: parent.call.id.clone(),
+                source: ToolSourceEvidence::trusted_host(),
+            })),
+            call: ToolCall {
+                id: "child-1".into(),
+                name: "leaf".into(),
+                arguments: serde_json::json!({}),
+            },
+            output: Some(ToolOutput::text("child receipt")),
+            ..parent.clone()
+        };
+        let mut turn = inline_turn("answer", aw::conversation::Outcome::Completed, None, None);
+        turn.tool_records = vec![parent, child.clone()];
+        turn.context_messages.clear();
+        let live = LiveTurn {
+            thinking: false,
+            answer: String::new(),
+            tools: vec![child],
+            first_delta: None,
+            elapsed: Duration::ZERO,
+        };
+        let plain = |lines: Vec<Line<'static>>| {
+            lines
+                .into_iter()
+                .flat_map(|line| line.spans.into_iter())
+                .map(|span| span.content.into_owned())
+                .collect::<String>()
+        };
+        let label = "leaf · authored child of parent-1";
+        for show_tool_calls in [true, false] {
+            let ui = aw::config::UiConfig {
+                show_tool_calls,
+                ..Default::default()
+            };
+            for text in [
+                plain(live_lines(&live, &ui, 100)),
+                plain(final_turn_lines(&turn, &Default::default(), &ui, 100)),
+            ] {
+                assert_eq!(text.matches(label).count(), 1);
+                assert_eq!(text.contains("child receipt"), show_tool_calls);
+                assert_eq!(text.contains("hidden"), !show_tool_calls);
+            }
         }
     }
 

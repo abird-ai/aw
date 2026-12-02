@@ -388,45 +388,81 @@ impl<W: Write> Emitter<W> {
     }
     pub fn event(&mut self, id: Option<&str>, event: &AgentEvent) -> Result<()> {
         match event {
-            AgentEvent::Started{turn_id,profile,model} => self.emit(
-                "started",id,json!({"turn_id":turn_id,"profile":profile,"model":model})),
-            AgentEvent::Delta{turn_id,text} => {
+            AgentEvent::Started {
+                turn_id,
+                profile,
+                model,
+            } => self.emit(
+                "started",
+                id,
+                json!({"turn_id":turn_id,"profile":profile,"model":model}),
+            ),
+            AgentEvent::Delta { turn_id, text } => {
                 // UTF-8 safe chunks avoid a giant unbuffered stdout line.
-                let mut offset=0;
-                while offset<text.len() {
-                    let mut end=(offset + MAX_EVENT_BYTES/2).min(text.len());
-                    while !text.is_char_boundary(end) {end-=1;}
-                    self.emit("delta",id,json!({"turn_id":turn_id,"text":&text[offset..end]}))?;
-                    offset=end;
+                let mut offset = 0;
+                while offset < text.len() {
+                    let mut end = (offset + MAX_EVENT_BYTES / 2).min(text.len());
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    self.emit(
+                        "delta",
+                        id,
+                        json!({"turn_id":turn_id,"text":&text[offset..end]}),
+                    )?;
+                    offset = end;
                 }
                 Ok(())
             }
-            AgentEvent::ToolStarted{turn_id,record} => self.emit("tool_started",id,json!({
-                "turn_id":turn_id,"call_id":record.call.id,"name":record.call.name,
-                "effect":record.effect,"status":record.status,
-            })),
-            AgentEvent::ToolFinished{turn_id,record} => self.emit("tool_finished",id,json!({
-                "turn_id":turn_id,"call_id":record.call.id,"name":record.call.name,
-                "effect":record.effect,"status":record.status,
-                "result":record.output.as_ref().map(|o|{
-                    let mut bytes=o.content.len().min(16*1024);
-                    while !o.content.is_char_boundary(bytes) {bytes-=1;}
-                    json!({"text":&o.content[..bytes],"truncated":o.truncated || bytes<o.content.len(),
-                           "is_error":o.is_error})
-                })
-            })),
-            AgentEvent::InvocationFinished{turn_id,record} => self.emit(
-                "attempt_finished",id,json!({
+            AgentEvent::ToolStarted { turn_id, record } => self.emit(
+                "tool_started",
+                id,
+                public_tool_event(*turn_id, record, false),
+            ),
+            AgentEvent::ToolFinished { turn_id, record } => self.emit(
+                "tool_finished",
+                id,
+                public_tool_event(*turn_id, record, true),
+            ),
+            AgentEvent::InvocationFinished { turn_id, record } => self.emit(
+                "attempt_finished",
+                id,
+                json!({
                     "turn_id":turn_id,"ordinal":record.ordinal,"outcome":record.outcome,
                     "usage_verified":record.usage_verified,
                     "usage":record.meta.as_ref().map(|m|&m.usage),
-                })),
-            AgentEvent::Finished{turn} => self.emit("finished",id,public_turn(turn)),
-            AgentEvent::Rejected{..} => self.emit(
-                "rejected",id,json!({"code":"admission_denied",
-                    "note":"no provider/tool grant is inferred from this request"})),
+                }),
+            ),
+            AgentEvent::Finished { turn } => self.emit("finished", id, public_turn(turn)),
+            AgentEvent::Rejected { .. } => self.emit(
+                "rejected",
+                id,
+                json!({"code":"admission_denied",
+                    "note":"no provider/tool grant is inferred from this request"}),
+            ),
         }
     }
+}
+
+fn public_tool_event(turn_id: u64, record: &aw_agent_core::ToolRecord, finished: bool) -> Value {
+    let mut data = json!({
+        "turn_id":turn_id,"call_id":record.call.id,"name":record.call.name,
+        "effect":record.effect,"status":record.status,
+    });
+    if let Some(origin) = &record.authored {
+        data["authored_origin_v1"] = json!(origin);
+    }
+    if finished {
+        data["result"] = json!(record.output.as_ref().map(|o| {
+            let mut bytes = o.content.len().min(16 * 1024);
+            while !o.content.is_char_boundary(bytes) {
+                bytes -= 1;
+            }
+            json!({"text":&o.content[..bytes],"truncated":o.truncated || bytes < o.content.len(),
+                   "is_error":o.is_error})
+        }));
+    }
+    data
 }
 
 fn public_turn(turn: &Turn) -> Value {
@@ -1451,6 +1487,81 @@ mod tests {
         assert!(!data.contains("Authorization"));
         assert_eq!(data.lines().count(), 1);
     }
+    #[test]
+    fn authored_tool_events_retain_causal_origin_without_arguments() {
+        use aw_agent_core::{
+            tool::AuthoredToolOrigin, ToolCall, ToolEffect, ToolOutput, ToolRecord,
+            ToolSourceEvidence, ToolStatus,
+        };
+        let mut record = ToolRecord {
+            authored: None,
+            call: ToolCall {
+                id: "parent-1".into(),
+                name: "parent".into(),
+                arguments: json!({"private": "must-not-appear"}),
+            },
+            effect: ToolEffect::Read,
+            execution_site: "local".into(),
+            status: ToolStatus::Running,
+            output: None,
+        };
+        let mut out = Emitter::new(Vec::new());
+        out.event(
+            Some("req1"),
+            &AgentEvent::ToolStarted {
+                turn_id: 1,
+                record: record.clone(),
+            },
+        )
+        .unwrap();
+        record.call.id = "child-1".into();
+        record.call.name = "read".into();
+        let origin = AuthoredToolOrigin {
+            parent_call_id: "parent-1".into(),
+            source: ToolSourceEvidence::trusted_host(),
+        };
+        record.authored = Some(Box::new(origin.clone()));
+        out.event(
+            Some("req1"),
+            &AgentEvent::ToolStarted {
+                turn_id: 1,
+                record: record.clone(),
+            },
+        )
+        .unwrap();
+        record.status = ToolStatus::Succeeded;
+        record.output = Some(ToolOutput::text("界".repeat(6000)));
+        out.event(
+            Some("req1"),
+            &AgentEvent::ToolFinished { turn_id: 1, record },
+        )
+        .unwrap();
+        let bytes = String::from_utf8(out.writer).unwrap();
+        assert!(!bytes.contains("must-not-appear"));
+        let frames: Vec<Value> = bytes
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            frames[0]["data"],
+            json!({
+                "turn_id":1,"call_id":"parent-1","name":"parent","effect":"read","status":"running"
+            })
+        );
+        for frame in &frames[1..] {
+            assert_eq!(frame["v"], 1);
+            assert_eq!(frame["data"]["call_id"], "child-1");
+            assert_eq!(frame["data"]["authored_origin_v1"], json!(origin));
+        }
+        assert_eq!(frames[1]["type"], "tool_started");
+        assert!(frames[1]["data"].get("result").is_none());
+        assert_eq!(frames[2]["type"], "tool_finished");
+        let result = &frames[2]["data"]["result"];
+        assert_eq!(result["truncated"], true);
+        assert!(result["text"].as_str().unwrap().len() <= 16 * 1024);
+    }
+
     #[test]
     fn duplicate_and_invalid_ids_are_rejected_before_effects() {
         for id in ["", "a b", "a\nb", "?", "x/1"] {

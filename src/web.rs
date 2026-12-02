@@ -4776,6 +4776,11 @@ mod tests {
         )
         .build()
         .unwrap();
+        let (r, s, persistent) = persistent_agent_app(agent);
+        (r, s, calls, persistent)
+    }
+
+    fn persistent_agent_app(agent: Agent) -> (Router, AppState, PersistentSession) {
         let store = aw_store::SessionStore::in_memory().unwrap();
         let binding = aw_store::SessionBinding {
             working_directory: "/fixture".into(),
@@ -4795,7 +4800,7 @@ mod tests {
         let (r, s) =
             application_with_state(agent, Some(persistent.clone()), HOST.parse().unwrap(), CODE)
                 .unwrap();
-        (r, s, calls, persistent)
+        (r, s, persistent)
     }
     #[tokio::test]
     async fn logout_revokes_delegated_browser_authority() {
@@ -4873,6 +4878,218 @@ mod tests {
         let saved = state.snapshot.saved.as_ref().unwrap();
         serde_json::json!({"request_id":id,"expected_revision":state.snapshot.revision,"session_id":saved.session_id,"branch_id":saved.branch_id,"prompt":"saved hello"})
     }
+    #[tokio::test]
+    async fn persistent_browser_preserves_authored_tool_origin_live_and_settled() {
+        use aw_agent_core::{
+            AuthoredReadScope, ModelFuture, ModelReply, NativeReadPort, Role, Tool, ToolCall,
+            ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec, ToolStatus,
+        };
+        use serde_json::{json, Value};
+        use std::sync::OnceLock;
+        use tokio::sync::Notify;
+
+        struct Script;
+        impl Provider for Script {
+            fn supports_tools(&self) -> bool {
+                true
+            }
+            fn stream<'a>(
+                &'a self,
+                _: &'a [Message],
+                _: &'a str,
+                _: &'a mut DeltaSink<'_>,
+            ) -> CompletionFuture<'a> {
+                Box::pin(async { Err(Error::Protocol("expected Tool provider")) })
+            }
+            fn stream_tools<'a>(
+                &'a self,
+                messages: &'a [Message],
+                _: &'a str,
+                _: &'a [ToolSpec],
+                sink: &'a mut DeltaSink<'_>,
+            ) -> ModelFuture<'a> {
+                Box::pin(async move {
+                    if messages
+                        .last()
+                        .is_some_and(|message| message.role == Role::Tool)
+                    {
+                        assert_eq!(
+                            messages.last().unwrap().tool_call_id.as_deref(),
+                            Some("parent-1")
+                        );
+                        assert_eq!(
+                            messages
+                                .iter()
+                                .filter(|message| message.role == Role::Tool)
+                                .count(),
+                            1
+                        );
+                        sink("done")?;
+                        Ok(ModelReply {
+                            meta: CompletionMeta {
+                                finish_reason: "stop".into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                    } else {
+                        Ok(ModelReply {
+                            meta: CompletionMeta {
+                                finish_reason: "tool_calls".into(),
+                                ..Default::default()
+                            },
+                            tool_calls: vec![ToolCall {
+                                id: "parent-1".into(),
+                                name: "parent_read".into(),
+                                arguments: json!({}),
+                            }],
+                            provider_context: None,
+                        })
+                    }
+                })
+            }
+        }
+        fn spec(name: &str) -> ToolSpec {
+            ToolSpec {
+                name: name.into(),
+                description: "fixture".into(),
+                parameters: json!({"type":"object"}),
+                effect: ToolEffect::Read,
+            }
+        }
+        struct Parent(OnceLock<Arc<AuthoredReadScope>>);
+        impl Tool for Parent {
+            fn spec(&self) -> ToolSpec {
+                spec("parent_read")
+            }
+            fn validate(&self, _: &Value) -> Result<()> {
+                Ok(())
+            }
+            fn authored_read_scope(&self) -> Option<Arc<AuthoredReadScope>> {
+                self.0.get().cloned()
+            }
+            fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+                Box::pin(async { Err(Error::Denied("scoped dispatch required")) })
+            }
+            fn execute_with_read<'a>(
+                &'a self,
+                _: ToolContext,
+                _: &'a Value,
+                port: &'a mut NativeReadPort<'_>,
+            ) -> ToolFuture<'a> {
+                Box::pin(async move { port.call("leaf_read", json!({})).await })
+            }
+        }
+        struct Leaf {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl Tool for Leaf {
+            fn spec(&self) -> ToolSpec {
+                spec("leaf_read")
+            }
+            fn validate(&self, _: &Value) -> Result<()> {
+                Ok(())
+            }
+            fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+                Box::pin(async move {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    Ok(ToolOutput::text("child fact"))
+                })
+            }
+        }
+
+        let parent = Arc::new(Parent(OnceLock::new()));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut agent =
+            Agent::builder(Arc::new(Script), AgentOptions::new("fixture", "test-model"))
+                .build()
+                .unwrap();
+        agent.register_host_tool(parent.clone()).unwrap();
+        agent
+            .register_host_tool(Arc::new(Leaf {
+                entered: entered.clone(),
+                release: release.clone(),
+            }))
+            .unwrap();
+        assert!(parent
+            .0
+            .set(
+                agent
+                    .tool_binding_authority()
+                    .authorize_authored_read("parent_read", "leaf_read")
+                    .unwrap()
+            )
+            .is_ok());
+        let (router, state, persistent) = persistent_agent_app(agent);
+        let cookie = paired(&router).await;
+        let response = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/prompts",
+                saved_prompt(&state, "authored"),
+                Some(&cookie),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("child should enter original Tool");
+
+        async fn browser_snapshot(router: &Router, cookie: &str) -> Value {
+            let response = router
+                .clone()
+                .oneshot(request("GET", "/api/session", Value::Null, Some(cookie)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice(
+                &to_bytes(response.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+        let live = browser_snapshot(&router, &cookie).await;
+        let records = live["pending"]["tool_records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["call"]["id"], "parent-1");
+        let child = &records[1];
+        assert_eq!(child["status"], "running");
+        assert!(child.get("call").is_none());
+        let authored = &child["authored_call_v1"];
+        assert_eq!(authored["call"]["name"], "leaf_read");
+        assert_eq!(authored["origin"]["parent_call_id"], "parent-1");
+        assert_eq!(
+            authored["origin"]["source"],
+            json!(aw_agent_core::ToolSourceEvidence::trusted_host())
+        );
+        let origin = authored.clone();
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock(&state.0.session.state).snapshot.pending.is_some() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("original Turn should settle");
+        let settled = browser_snapshot(&router, &cookie).await;
+        let records = settled["turns"][0]["tool_records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1]["authored_call_v1"], origin);
+        assert_eq!(records[1]["status"], "succeeded");
+        assert_eq!(records[1]["output"]["content"], "child fact");
+        let history = persistent.handle.view().unwrap().history;
+        let receipt = &history.turns[0].tool_records[1];
+        assert_eq!(receipt.status, ToolStatus::Succeeded);
+        assert_eq!(serde_json::to_value(receipt).unwrap(), records[1]);
+    }
+
     #[tokio::test]
     async fn persistent_send_requires_exact_session_and_branch() {
         let (r, _, calls, _) = persistent_app();

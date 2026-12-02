@@ -708,7 +708,10 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                                         }
                                         AgentEvent::ToolStarted { record, .. } => {
                                             s.thinking = false;
-                                            s.status = format!("Tool {} running", record.call.name);
+                                            s.status = format!(
+                                                "Tool {} running",
+                                                aw::presentation::tool_label(record)
+                                            );
                                             if let Some(existing) = s
                                                 .live_tools
                                                 .iter_mut()
@@ -720,7 +723,8 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                                             }
                                             s.activity(format!(
                                                 "tool {} started on {}",
-                                                record.call.name, record.execution_site
+                                                aw::presentation::tool_label(record),
+                                                record.execution_site
                                             ));
                                         }
                                         AgentEvent::ToolFinished { record, .. } => {
@@ -736,7 +740,8 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                                             }
                                             s.activity(format!(
                                                 "tool {}: {:?}",
-                                                record.call.name, record.status
+                                                aw::presentation::tool_label(record),
+                                                record.status
                                             ));
                                         }
                                         AgentEvent::InvocationFinished { record, .. } => {

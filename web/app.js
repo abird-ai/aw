@@ -1,4 +1,4 @@
-import { acceptSnapshot, acceptDelta, canSend, isSubmitKey, submission, accountChoices, draftTargetChanged, submissionSettled, principalLabel } from '/model.js';
+import { acceptSnapshot, acceptDelta, canSend, isSubmitKey, submission, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel } from '/model.js';
 const $ = id => document.getElementById(id);
 let state = null, source = null, posting = false, pendingSubmission = null, refresh = null, refreshAgain = false;
 let chosenAccount = null, selectionMissing = false, draftTargetStale = false, branchesFor = null, retryOperation = null;
@@ -326,7 +326,7 @@ function renderTools(records = []) {
   const list = document.createElement('div'); list.className = 'tool-list';
   for (const r of records) {
     const item = document.createElement('details'); const title = document.createElement('summary');
-    title.textContent = `${r.call?.name || 'Tool'} · ${r.status} · ${r.execution_site || 'owner'}`;
+    title.textContent = `${toolRecordLabel(r)} · ${r.status} · ${r.execution_site || 'owner'}`;
     const body = document.createElement('pre'); body.textContent = r.output?.content || 'No completed result yet.';
     item.append(title, body); list.append(item);
   }

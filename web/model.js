@@ -1,5 +1,17 @@
 // Pure UI projection helpers. No provider calls, cookies or DOM access here.
 export const MAX_PROMPT_BYTES = 128 * 1024;
+// A child has its own identity and receipt, not a provider proposal.
+export function toolRecordLabel(record) {
+  if (record && Object.hasOwn(record, 'authored_call_v1')) {
+    const child = record.authored_call_v1;
+    const name = child?.call?.name;
+    const parent = child?.origin?.parent_call_id;
+    const valid = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
+    if (record.call != null || !valid(name) || !valid(parent)) return 'unknown authored tool';
+    return name + ' · authored child of ' + parent;
+  }
+  return record?.call?.name || 'tool';
+}
 export const utf8Bytes = (text) => new TextEncoder().encode(text).length;
 export const canSend = (snapshot, posting, text) => Boolean(snapshot) && !snapshot.pending && !snapshot.needs_reconciliation && !posting && text.trim().length > 0 && utf8Bytes(text) <= MAX_PROMPT_BYTES;
 export const isSubmitKey = (event) => event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229;

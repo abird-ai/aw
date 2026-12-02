@@ -275,6 +275,7 @@ pub fn turn_lines(
             _ => {}
         }
     }
+    append_authored_tool_lines(&mut lines, turn, ui, p, width);
     if let Some(f) = fallback {
         if assistant {
             lines.push(Line::default());
@@ -422,6 +423,57 @@ fn factual_tool_status(record: &aw_agent_core::ToolRecord) -> &'static str {
     }
 }
 
+/// Authored receipts have no provider Tool message. Both terminal views retain
+/// their facts independently of the model trace, including recovery.
+pub(super) fn append_authored_tool_lines(
+    lines: &mut Vec<Line<'static>>,
+    turn: &aw::conversation::Turn,
+    ui: &aw::config::UiConfig,
+    p: super::theme::Palette,
+    width: usize,
+) {
+    for record in turn
+        .tool_records
+        .iter()
+        .filter(|record| record.authored.is_some())
+    {
+        lines.push(Line::default());
+        lines.extend(factual_tool_lines(record, ui, p, width));
+    }
+}
+
+fn factual_tool_lines(
+    record: &aw_agent_core::ToolRecord,
+    ui: &aw::config::UiConfig,
+    p: super::theme::Palette,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let style = p.tool_style(aw::presentation::tool_tone(Some(record)));
+    let mut block = Vec::new();
+    if ui.show_tool_calls {
+        block.push(format!(
+            "{} · {}",
+            aw::presentation::tool_title(record),
+            factual_tool_status(record)
+        ));
+        if let Some(output) = &record.output {
+            block.extend(
+                aw::presentation::safe_text(&output.content)
+                    .lines()
+                    .take(12)
+                    .map(str::to_owned),
+            );
+        }
+    } else {
+        block.push(format!(
+            "tool {} · {} · hidden",
+            aw::presentation::safe_text(&aw::presentation::tool_label(record)),
+            factual_tool_status(record)
+        ));
+    }
+    filled_block(block, style, width)
+}
+
 pub fn live_lines(
     live: &LiveProjection<'_>,
     ui: &aw::config::UiConfig,
@@ -437,31 +489,8 @@ pub fn live_lines(
         );
     }
     for record in live.tools {
-        let style = p.tool_style(aw::presentation::tool_tone(Some(record)));
         lines.push(Line::default());
-        let mut block = Vec::new();
-        if ui.show_tool_calls {
-            block.push(format!(
-                "{} · {}",
-                aw::presentation::tool_title(record),
-                factual_tool_status(record)
-            ));
-            if let Some(output) = &record.output {
-                block.extend(
-                    aw::presentation::safe_text(&output.content)
-                        .lines()
-                        .take(12)
-                        .map(str::to_owned),
-                );
-            }
-        } else {
-            block.push(format!(
-                "tool {} · {} · hidden",
-                record.call.name,
-                factual_tool_status(record)
-            ));
-        }
-        lines.extend(filled_block(block, style, width));
+        lines.extend(factual_tool_lines(record, ui, p, width));
     }
     lines
 }
@@ -734,6 +763,74 @@ mod tests {
             assert!(summary.contains("tool inconsistent · failed · hidden"));
             assert!(!summary.contains("not a success"));
         }
+    }
+
+    #[test]
+    fn authored_tool_receipt_survives_settlement_without_provider_tool_message() {
+        use aw_agent_core::{
+            tool::AuthoredToolOrigin, Message, Role, ToolCall, ToolEffect, ToolOutput, ToolRecord,
+            ToolSourceEvidence, ToolStatus,
+        };
+        let parent = ToolCall {
+            id: "parent-1".into(),
+            name: "parent".into(),
+            arguments: serde_json::json!({}),
+        };
+        let record = ToolRecord {
+            authored: Some(Box::new(AuthoredToolOrigin {
+                parent_call_id: parent.id.clone(),
+                source: ToolSourceEvidence::trusted_host(),
+            })),
+            call: ToolCall {
+                id: "child-1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({}),
+            },
+            effect: ToolEffect::Read,
+            execution_site: "local".into(),
+            status: ToolStatus::Succeeded,
+            output: Some(ToolOutput::text("factual child output")),
+        };
+        let mut assistant = Message::text(2, Role::Assistant, "");
+        assistant.tool_calls.push(parent);
+        let mut turn = aw_agent_core::Turn {
+            id: 1,
+            prompt: "hello".into(),
+            answer: "answer".into(),
+            model: "fixture".into(),
+            profile: "fixture".into(),
+            outcome: aw_agent_core::Outcome::Completed,
+            meta: None,
+            error: None,
+            actor: None,
+            tool_records: vec![record],
+            invocations: vec![],
+            context_messages: vec![
+                Message::text(1, Role::User, "hello"),
+                assistant,
+                Message::text(3, Role::Assistant, "answer"),
+            ],
+            needs_reconciliation: false,
+        };
+        let mut ui = aw::config::UiConfig::default();
+        let stats = PerformanceStats::default();
+        let label = "read · authored child of parent-1 · succeeded";
+        let live = LiveProjection {
+            answer: "",
+            tools: &turn.tool_records,
+        };
+        assert!(plain(&live_lines(&live, &ui, 100)).contains(label));
+        let settled = plain(&turn_lines(&turn, &stats, &ui, 100, false));
+        assert_eq!(settled.matches(label).count(), 1);
+        assert!(settled.contains("factual child output"));
+        // Recovery need not retain provider context.
+        turn.context_messages.clear();
+        let recovered = plain(&turn_lines(&turn, &stats, &ui, 100, false));
+        assert_eq!(recovered.matches(label).count(), 1);
+        ui.show_tool_calls = false;
+        let hidden = plain(&turn_lines(&turn, &stats, &ui, 100, false));
+        assert!(hidden.contains(&format!("tool {label} · hidden")));
+        assert!(!hidden.contains("factual child output"));
     }
 
     #[test]
