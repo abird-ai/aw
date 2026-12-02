@@ -160,6 +160,44 @@ pub struct AuxiliaryExecutor {
     owner_cancel: Option<crate::CancellationToken>,
 }
 
+struct AdmittedDelivery<'a> {
+    executor: &'a AuxiliaryExecutor,
+    input: &'a AuxiliaryInput,
+    invocation: &'a InvocationContext,
+    journal: &'a dyn AuxiliaryJournal,
+    reader: crate::SelectionReader,
+}
+
+impl AdmittedDelivery<'_> {
+    async fn revalidate(&mut self) -> Result<Option<AuxiliaryKind>> {
+        let kind = self
+            .executor
+            .authorize(
+                self.input,
+                &self.invocation.identity,
+                self.journal,
+                Some(self.invocation),
+            )
+            .await?;
+        self.reader.revalidate()?;
+        Ok(kind)
+    }
+}
+
+impl crate::hooks::HookAdmission for &mut AdmittedDelivery<'_> {
+    async fn context<'a>(
+        &mut self,
+        mut ctx: HookContext<'a>,
+        stage: crate::HookStage,
+    ) -> Result<HookContext<'a>> {
+        let kind = self.revalidate().await?;
+        if stage == crate::HookStage::Prompt {
+            ctx.auxiliary_kind = kind;
+        }
+        Ok(ctx)
+    }
+}
+
 impl Default for AuxiliaryExecutor {
     fn default() -> Self {
         Self {
@@ -323,7 +361,13 @@ impl AuxiliaryExecutor {
         let invocation = journal
             .begin_with_harness(input, selected.identity(), harness)
             .await?;
-        let revalidate = || self.authorize(input, selected.identity(), journal, Some(&invocation));
+        let mut delivery = AdmittedDelivery {
+            executor: self,
+            input,
+            invocation: &invocation,
+            journal,
+            reader: selection_reader,
+        };
         let mut text = String::new();
         let mut sink_fault = None;
         let reply = {
@@ -351,7 +395,7 @@ impl AuxiliaryExecutor {
                 _ = &mut cancel => Err(Error::Cancelled),
                 _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout),
                 reply = async {
-                    selection_reader.revalidate()?;
+                    delivery.reader.revalidate()?;
                     match &invocation.purpose {
                         InvocationPurpose::Auxiliary {
                             input_sha256,
@@ -376,8 +420,6 @@ impl AuxiliaryExecutor {
                             return Err(Error::Denied("auxiliary invocation differs from captured Agent"));
                         }
                     }
-                    let auxiliary_kind = revalidate().await?;
-                    selection_reader.revalidate()?;
                     let prompt_hooks = &self.extensions[self.selected_prompt_start..];
                     let projected_messages = if prompt_hooks.is_empty() {
                         None
@@ -392,24 +434,21 @@ impl AuxiliaryExecutor {
                             .ok_or(Error::Protocol(
                                 "selected auxiliary Prompt requires a final User message",
                             ))?;
-                        let messages = crate::hooks::dispatch_extension(
+                        let messages = crate::hooks::dispatch_admitted(
                             prompt_hooks,
-                            HookContext { auxiliary_kind, ..context },
+                            context,
                             crate::extension::HookEvent::Prompt {
                                 input: prompt.content.clone(),
                                 messages: input.messages.clone(),
                             },
                             self.hook_timeout,
-                            None,
+                            &mut delivery,
                         ).await?.prompt()?;
                         validate_messages(&messages)?;
-                        selection_reader.revalidate()?;
-                        revalidate().await?;
-                        selection_reader.revalidate()?;
                         Some(messages)
                     };
                     if configured {
-                        crate::hooks::dispatch_extension(
+                        crate::hooks::dispatch_admitted(
                             &self.extensions,
                             context,
                             crate::extension::HookEvent::Step {
@@ -418,12 +457,10 @@ impl AuxiliaryExecutor {
                                 evidence: digest.clone(),
                             },
                             self.hook_timeout,
-                            None,
+                            &mut delivery,
                         ).await?;
-                        selection_reader.revalidate()?;
-                        revalidate().await?;
-                        selection_reader.revalidate()?;
                     }
+                    delivery.revalidate().await?;
                     selected.provider().invoke(
                         &invocation,
                         projected_messages.as_deref().unwrap_or(&input.messages),
@@ -488,11 +525,9 @@ impl AuxiliaryExecutor {
         if result.outcome == Outcome::Completed {
             let gate = if configured {
                 let validate = async {
-                    selection_reader.revalidate()?;
+                    delivery.reader.revalidate()?;
                     input.validate()?;
-                    revalidate().await?;
-                    selection_reader.revalidate()?;
-                    crate::hooks::dispatch_extension(
+                    crate::hooks::dispatch_admitted(
                         &self.extensions,
                         context,
                         crate::extension::HookEvent::Step {
@@ -501,12 +536,10 @@ impl AuxiliaryExecutor {
                             evidence: result.text.clone(),
                         },
                         self.hook_timeout,
-                        None,
+                        &mut delivery,
                     )
                     .await?;
-                    selection_reader.revalidate()?;
-                    revalidate().await?;
-                    selection_reader.revalidate()?;
+                    delivery.revalidate().await?;
                     Ok::<(), Error>(())
                 };
                 tokio::select! {
@@ -517,7 +550,7 @@ impl AuxiliaryExecutor {
                 }
             } else {
                 self.check_owner()
-                    .and_then(|()| selection_reader.revalidate())
+                    .and_then(|()| delivery.reader.revalidate())
                     .and_then(|()| input.validate())
             };
             if let Err(error) = gate {

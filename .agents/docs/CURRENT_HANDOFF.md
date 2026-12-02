@@ -15,10 +15,16 @@ intent the journal settles, retaining reported usage without publishing cancelle
 text. Neither change grants Tool access. Core auxiliary (7), real SQLite
 auxiliary/reopen (1) and strict core Clippy passed. No push or deployment.
 
-Next: recheck original admission at delivery between consecutive auxiliary
-callbacks; one callback can synchronously cancel or revoke before the next.
-Do not synthesize a Tool parent or receipt. No vLLM endpoint/model was configured
-for this run; no baseline or release qualification claimed.
+Ordered delivery now checks original authority at each interested Prompt/Step.
+The SQLite host revoked Session access in its After callback: the selected Hook
+did not see paid text; usage still settled. Core all-features lib (147 passed/1
+ignored), auxiliary (7), SQLite (1), normal-stack CLI Jobs (15), strict core
+Clippy, full CLI check and all-features host test build passed.
+
+Next: qualify the independent caller signal becoming ready during a synchronous
+handler, before the outer select gets another poll. Keep begin/finish on the
+original journal; do not synthesize a Tool parent or receipt. A live vLLM run
+needs an explicit endpoint and model; no baseline or release qualification claimed.
 
 ## Signed authored Read checkpoints — 2026-12-03
 

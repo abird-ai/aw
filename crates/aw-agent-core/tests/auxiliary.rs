@@ -262,15 +262,19 @@ async fn output_limit_and_settlement_failure_never_publish_success() {
 
 #[tokio::test]
 async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() {
-    struct CancelAt(DecisionPhase, CancellationToken);
+    struct CancelAt(DecisionPhase, CancellationToken, &'static str);
     impl Extension for CancelAt {
         fn name(&self) -> &str {
-            "cancel-aux"
+            self.2
         }
 
         fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
             Box::pin(async move {
                 if matches!(event, HookEvent::Step { phase, .. } if phase == self.0) {
+                    assert!(
+                        !self.1.is_cancelled(),
+                        "cancelled chain delivered to a later Hook"
+                    );
                     self.1.cancel();
                 }
                 Ok(HookFlow::Next(Some(event)))
@@ -285,9 +289,11 @@ async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() 
                 ExecutionOwnershipScope::from_trusted_host("/owner", token.clone()).unwrap(),
             )
             .unwrap();
-        agent
-            .register_host_extension(Arc::new(CancelAt(phase, token)))
-            .unwrap();
+        for name in ["first", "next"] {
+            agent
+                .register_host_extension(Arc::new(CancelAt(phase, token.clone(), name)))
+                .unwrap();
+        }
         let result = agent
             .auxiliary_executor()
             .unwrap()

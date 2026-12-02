@@ -92,11 +92,11 @@ impl Extension for NativeAuxiliaryHook {
                         .push((self.name, *kind, *phase, evidence.clone()));
                     if let Some(control) = &self.control {
                         match (control.mode.load(Ordering::SeqCst), phase) {
-                            (1, DecisionPhase::Before) => {
+                            (1, DecisionPhase::Before) if self.name == "r1" => {
                                 control.entered.notify_one();
                                 std::future::pending::<()>().await;
                             }
-                            (2, DecisionPhase::After) => {
+                            (2, DecisionPhase::After) if self.name == "host" => {
                                 tokio::task::yield_now().await;
                                 let connection = control.store.connection()?;
                                 let user = crate::user_for_principal(&connection, &control.owner)?
@@ -291,7 +291,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             name: "host",
             order: order.clone(),
             prompts: prompt_order.clone(),
-            control: None,
+            control: Some(control.clone()),
         })
         .build()
         .unwrap();
@@ -791,8 +791,13 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     );
     {
         let seen = order.lock().unwrap();
-        assert_eq!(seen.len(), 10);
-        for pair in seen.chunks_exact(2) {
+        assert_eq!(
+            seen.len(),
+            9,
+            "the selected Hook never sees output after host revocation"
+        );
+        assert_eq!(seen[8].0, "host");
+        for pair in seen[..8].chunks_exact(2) {
             assert_eq!(pair[0].0, "host");
             assert_eq!(pair[1].0, "r1");
             assert_eq!((pair[0].1, pair[0].2), (pair[1].1, pair[1].2));

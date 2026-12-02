@@ -266,6 +266,7 @@ async fn dispatch_report<'a>(
     per_hook_timeout: Duration,
     port: Option<&dyn HookContinuationPort>,
     tools: Option<crate::tool::NativeToolInspectionHost<'a>>,
+    mut admission: impl HookAdmission,
 ) -> Result<(HookEvent, u64)> {
     if extensions.is_empty() {
         return Ok((event, 0));
@@ -340,7 +341,10 @@ async fn dispatch_report<'a>(
         handler_ctx.tool_visibility = visibility;
         let response = AssertUnwindSafe(tokio::time::timeout(
             per_hook_timeout.min(remaining),
-            async { extension.on_hook(handler_ctx, event.clone()).await },
+            async {
+                let ctx = admission.context(handler_ctx, original.stage()).await?;
+                extension.on_hook(ctx, event.clone()).await
+            },
         ))
         .catch_unwind()
         .await;
@@ -404,6 +408,39 @@ async fn dispatch_report<'a>(
     }
     Ok((event, failures))
 }
+/// Private delivery gate, statically dispatched on the original chain.
+pub(crate) trait HookAdmission: Send {
+    fn context<'a>(
+        &mut self,
+        ctx: HookContext<'a>,
+        stage: Stage,
+    ) -> impl std::future::Future<Output = Result<HookContext<'a>>> + Send;
+}
+
+impl HookAdmission for () {
+    fn context<'a>(
+        &mut self,
+        ctx: HookContext<'a>,
+        _: Stage,
+    ) -> impl std::future::Future<Output = Result<HookContext<'a>>> + Send {
+        std::future::ready(Ok(ctx))
+    }
+}
+
+/// Recheck an operation's original owner before each interested callback.
+/// Uses the same chain deadline, validated transformations and panic boundary.
+pub(crate) async fn dispatch_admitted<'a>(
+    extensions: &'a [Arc<dyn Extension>],
+    ctx: HookContext<'a>,
+    event: HookEvent,
+    timeout: Duration,
+    admission: impl HookAdmission,
+) -> Result<HookEvent> {
+    dispatch_report(extensions, ctx, event, timeout, None, None, admission)
+        .await
+        .map(|(next, _)| next)
+}
+
 /// Unified async extension dispatch. The return type is always only the
 /// typed next value; no side-band permission or new execution verb exists.
 pub(crate) async fn dispatch_extension(
@@ -413,7 +450,7 @@ pub(crate) async fn dispatch_extension(
     timeout: Duration,
     port: Option<&dyn HookContinuationPort>,
 ) -> Result<HookEvent> {
-    dispatch_report(extensions, ctx, event, timeout, port, None)
+    dispatch_report(extensions, ctx, event, timeout, port, None, ())
         .await
         .map(|(next, _)| next)
 }
@@ -432,7 +469,7 @@ pub(crate) async fn dispatch_extension_with_tools<'a>(
             "native Tool declarations do not match hook event",
         ));
     }
-    dispatch_report(extensions, ctx, event, timeout, port, Some(tools))
+    dispatch_report(extensions, ctx, event, timeout, port, Some(tools), ())
         .await
         .map(|(next, _)| next)
 }
@@ -449,7 +486,7 @@ pub(crate) async fn observe_extension(
         return 0;
     }
     if let Ok(event) = HookEvent::observation(stage, label) {
-        return dispatch_report(extensions, ctx, event, timeout, None, None)
+        return dispatch_report(extensions, ctx, event, timeout, None, None, ())
             .await
             .map_or(1, |(_, failures)| failures);
     }
