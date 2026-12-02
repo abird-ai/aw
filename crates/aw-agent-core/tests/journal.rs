@@ -542,6 +542,7 @@ async fn aw_p6_10f_write_source_revoked_after_effect_preserves_receipt_but_block
 #[test]
 fn aw_p6_10e_original_tool_source_evidence_is_bounded_backward_readable_and_non_authorizing() {
     let record = ToolRecord {
+        authored: None,
         call: ToolCall {
             id: "original-intent".into(),
             name: "queue_enqueue".into(),

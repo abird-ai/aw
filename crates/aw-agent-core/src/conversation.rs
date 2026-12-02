@@ -139,6 +139,60 @@ pub struct Turn {
     pub needs_reconciliation: bool,
 }
 
+impl Turn {
+    pub fn has_authored_tools(&self) -> bool {
+        self.tool_records
+            .iter()
+            .any(|record| record.authored.is_some())
+    }
+
+    /// Imported/recovered facts retain origin without granting model-call or
+    /// parent execution authority. Children never become provider proposals.
+    pub fn validate_authored_tools(&self) -> Result<()> {
+        if !self.has_authored_tools() {
+            return Ok(());
+        }
+        if self.tool_records.len() > aw_agent_kernel::turn::MAX_CALLS as usize {
+            return Err(Error::Limit("authored Turn exceeds Tool budget"));
+        }
+        for (index, record) in self.tool_records.iter().enumerate() {
+            if self.tool_records[..index]
+                .iter()
+                .any(|prior| prior.call.id == record.call.id)
+            {
+                return Err(Error::Denied("duplicate Tool record in authored Turn"));
+            }
+            let Some(origin) = record.authored.as_deref() else {
+                continue;
+            };
+            record.validate_authored_origin()?;
+            if record.status == crate::ToolStatus::Running
+                || !self.tool_records[..index].iter().any(|parent| {
+                    parent.call.id == origin.parent_call_id
+                        && parent.authored.is_none()
+                        && !matches!(
+                            parent.status,
+                            crate::ToolStatus::Denied | crate::ToolStatus::Running
+                        )
+                        && parent.execution_site == record.execution_site
+                })
+                || self.context_messages.iter().any(|message| {
+                    message.tool_call_id.as_deref() == Some(record.call.id.as_str())
+                        || message
+                            .tool_calls
+                            .iter()
+                            .any(|call| call.id == record.call.id)
+                })
+            {
+                return Err(Error::Denied(
+                    "invalid authored Tool parent or provider projection",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Conversation {
     system: String,
@@ -253,6 +307,7 @@ impl Conversation {
                     evidence.validate()?;
                 }
             }
+            t.validate_authored_tools()?;
             for r in &t.tool_records {
                 r.call.validate_envelope()?;
                 if let Some(o) = &r.output {

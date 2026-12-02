@@ -216,6 +216,7 @@ async fn aw_p6_original_unresolved_tool_review(
         .await
         .unwrap();
     let started = ToolRecord {
+        authored: None,
         call,
         effect: ToolEffect::Process,
         execution_site: "local".into(),

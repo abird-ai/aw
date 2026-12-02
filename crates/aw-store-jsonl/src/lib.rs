@@ -8,7 +8,7 @@
 use aw_agent_core::{
     CompactionPlan, Error, HistoryState, InvocationContext, InvocationIdentity, InvocationPurpose,
     InvocationScope, JournalEntry, JournalFuture, Outcome, PrincipalId, Result, SummaryJournal,
-    SummaryResult, Turn, TurnJournal, TurnStart,
+    SummaryResult, ToolRecord, Turn, TurnJournal, TurnStart,
 };
 use aw_store_api::{
     AgentBindingInfo, BranchInfo, PortableSession, PortableSessionSource, SessionBackend,
@@ -28,6 +28,7 @@ use std::{
 const FORMAT: &str = "aw.session-jsonl";
 const VERSION: u32 = 1;
 const TOOL_DECLARATION_VERSION: u32 = 2;
+const AUTHORED_TOOL_VERSION: u32 = 3;
 const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SESSIONS: usize = 4096;
@@ -436,7 +437,9 @@ impl JsonlStore {
         let mut file = self.create_file(&session.id)?;
         let header = Record::Header {
             format: FORMAT.into(),
-            version: if snapshot.as_ref().is_some_and(history_has_tool_declarations) {
+            version: if snapshot.as_ref().is_some_and(history_has_authored_tools) {
+                AUTHORED_TOOL_VERSION
+            } else if snapshot.as_ref().is_some_and(history_has_tool_declarations) {
                 TOOL_DECLARATION_VERSION
             } else {
                 VERSION
@@ -493,7 +496,12 @@ impl JsonlStore {
                 session,
                 branch,
                 parent_session,
-            } if format == FORMAT && matches!(version, VERSION | TOOL_DECLARATION_VERSION) => {
+            } if format == FORMAT
+                && matches!(
+                    version,
+                    VERSION | TOOL_DECLARATION_VERSION | AUTHORED_TOOL_VERSION
+                ) =>
+            {
                 (session, branch, parent_session, version)
             }
             _ => return Err(Error::Storage("unsupported JSONL session header")),
@@ -529,9 +537,16 @@ impl JsonlStore {
                     "Tool declaration evidence requires JSONL format 2",
                 ));
             }
+            if record_has_authored_tools(&record) && version < AUTHORED_TOOL_VERSION {
+                return Err(Error::Storage(
+                    "authored Tool evidence requires JSONL format 3",
+                ));
+            }
             match record {
                 Record::FormatUpgraded { version: next } => {
-                    if version != VERSION || next != TOOL_DECLARATION_VERSION {
+                    if !(next > version
+                        && matches!(next, TOOL_DECLARATION_VERSION | AUTHORED_TOOL_VERSION))
+                    {
                         return Err(Error::Storage("unsupported JSONL format transition"));
                     }
                     version = next;
@@ -580,6 +595,15 @@ impl JsonlStore {
                         return Err(Error::Storage("journal entry turn mismatch/overflow"));
                     }
                     validate_entry_tool_declarations(&active.entries, &entry)?;
+                    if version >= AUTHORED_TOOL_VERSION {
+                        aw_agent_core::journal::validate_tool_entry(&active.entries, &entry)?;
+                        if matches!(&entry, JournalEntry::ToolStarted { source: Some(source), .. } if source.claim_route.is_some())
+                        {
+                            return Err(Error::Denied(
+                                "JSONL cannot retain a claim-gated source route",
+                            ));
+                        }
+                    }
                     active.entries.push(entry);
                 }
                 Record::TurnFinished { turn } => {
@@ -589,6 +613,7 @@ impl JsonlStore {
                         .ok_or(Error::Storage("finished turn without admission"))?;
                     validate_finished(&active.start, &turn)?;
                     validate_tool_declarations(&active.entries, &turn)?;
+                    aw_agent_core::journal::validate_authored_projection(active.entries, &turn)?;
                     if turn.id != history.next_turn_id {
                         return Err(Error::Storage("finished turn ID mismatch"));
                     }
@@ -604,6 +629,37 @@ impl JsonlStore {
                         return Err(Error::Storage("invalid JSONL acknowledgement"));
                     }
                     if let Some(active) = pending.take() {
+                        // Preserve authored causal facts on explicit recovery.
+                        // The original journal remains immutable; no Tool or
+                        // provider is invoked by acknowledgement.
+                        if active
+                            .entries
+                            .iter()
+                            .any(aw_agent_core::journal::entry_has_authored_tool)
+                        {
+                            let receipts = aw_agent_core::journal::project_run_receipts(
+                                active.entries.into_iter().map(Ok),
+                            )?;
+                            let recovered = Turn {
+                                id: active.start.turn_id,
+                                prompt: active.start.prompt,
+                                answer: receipts.assistant_text,
+                                model: active.start.identity.model,
+                                profile: active.start.identity.account_id,
+                                outcome: Outcome::Failed,
+                                meta: None,
+                                error: Some(
+                                    "original pending Turn inspected; no action replayed".into(),
+                                ),
+                                actor: Some(active.start.identity.actor),
+                                tool_records: receipts.tool_records,
+                                invocations: receipts.invocations,
+                                context_messages: Vec::new(),
+                                needs_reconciliation: true,
+                            };
+                            recovered.validate_authored_tools()?;
+                            history.turns.push(recovered);
+                        }
                         history.next_turn_id = history
                             .next_turn_id
                             .max(active.start.turn_id.saturating_add(1));
@@ -813,6 +869,19 @@ fn validate_entry_tool_declarations(entries: &[JournalEntry], entry: &JournalEnt
         _ => {}
     }
     Ok(())
+}
+
+fn history_has_authored_tools(history: &HistoryState) -> bool {
+    history.turns.iter().any(Turn::has_authored_tools)
+}
+
+fn record_has_authored_tools(record: &Record) -> bool {
+    match record {
+        Record::Entry { entry, .. } => aw_agent_core::journal::entry_has_authored_tool(entry),
+        Record::TurnFinished { turn } => turn.has_authored_tools(),
+        Record::Snapshot { history } => history_has_authored_tools(history),
+        _ => false,
+    }
 }
 
 fn history_has_tool_declarations(history: &HistoryState) -> bool {
@@ -1452,6 +1521,17 @@ impl TurnJournal for JsonlCursor {
                 return Err(Error::Conflict("JSONL journal turn changed"));
             }
             validate_entry_tool_declarations(&pending.entries, &entry)?;
+            // The shared validator owns Tool admission/settlement and prevents
+            // other journal work while an authored child is open.
+            aw_agent_core::journal::validate_tool_entry(&pending.entries, &entry).map_err(
+                |error| {
+                    if matches!(&entry, JournalEntry::ToolFinished { .. }) {
+                        Error::Storage("JSONL tool result lacks exact unique durable effect intent")
+                    } else {
+                        error
+                    }
+                },
+            )?;
             match &entry {
                 JournalEntry::AuthoritySegmentStarted { segment } => {
                     segment.validate()?;
@@ -1643,9 +1723,7 @@ impl TurnJournal for JsonlCursor {
                         return Err(Error::Denied("invalid durable JSONL Assistant record"));
                     }
                 }
-                JournalEntry::ToolDenied { .. } | JournalEntry::ToolRevised { .. } => {
-                    aw_agent_core::journal::validate_tool_entry(&pending.entries, &entry)?;
-                }
+                JournalEntry::ToolDenied { .. } | JournalEntry::ToolRevised { .. } => {}
                 JournalEntry::ToolStarted { source, .. } => {
                     if source
                         .as_ref()
@@ -1655,29 +1733,45 @@ impl TurnJournal for JsonlCursor {
                             "claim route evidence belongs to the original source journal",
                         ));
                     }
-                    aw_agent_core::journal::validate_tool_entry(&pending.entries, &entry)?;
                 }
-                JournalEntry::ToolFinished { .. } => {
-                    // Preserve this backend's existing invalid-receipt error domain.
-                    aw_agent_core::journal::validate_tool_entry(&pending.entries, &entry).map_err(
-                        |_| {
-                            Error::Storage(
-                                "JSONL tool result lacks exact unique durable effect intent",
-                            )
-                        },
-                    )?;
-                }
+                JournalEntry::ToolFinished { .. } => {}
             }
-            if entry_tool_declarations(&entry).is_some() && loaded.header.version == VERSION {
+            let required_version = if aw_agent_core::journal::entry_has_authored_tool(&entry) {
+                AUTHORED_TOOL_VERSION
+            } else if entry_tool_declarations(&entry).is_some() {
+                TOOL_DECLARATION_VERSION
+            } else {
+                VERSION
+            };
+            if loaded.header.version < required_version {
                 this.store.append(
                     &this.session,
                     &Record::FormatUpgraded {
-                        version: TOOL_DECLARATION_VERSION,
+                        version: required_version,
                     },
                 )?;
             }
             this.store
                 .append(&this.session, &Record::Entry { turn_id, entry })
+        })
+    }
+
+    fn append_authored_tool_start<'a>(
+        &'a self,
+        turn_id: u64,
+        intent: aw_agent_core::journal::AuthoredToolIntent<'a>,
+    ) -> JournalFuture<'a, ToolRecord> {
+        Box::pin(async move {
+            let record = intent.to_record()?;
+            self.append(
+                turn_id,
+                JournalEntry::ToolStarted {
+                    record: record.clone(),
+                    source: Some(intent.source.clone()),
+                },
+            )
+            .await?;
+            Ok(record)
         })
     }
 
@@ -1691,6 +1785,7 @@ impl TurnJournal for JsonlCursor {
                 .ok_or(Error::Conflict("JSONL journal has no active turn"))?;
             validate_finished(&pending.start, &turn)?;
             validate_tool_declarations(&pending.entries, &turn)?;
+            aw_agent_core::journal::validate_authored_projection(pending.entries, &turn)?;
             this.store
                 .append(&this.session, &Record::TurnFinished { turn })
         })
@@ -1720,7 +1815,7 @@ mod tests {
     use super::*;
     use aw_agent_core::{
         AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, Outcome, ToolEffect,
-        ToolRecord, ToolStatus,
+        ToolStatus,
     };
 
     fn owner() -> PrincipalId {
@@ -2036,6 +2131,7 @@ mod tests {
         };
         futures_lite::future::block_on(journal.begin(start.clone())).unwrap();
         let tool = ToolRecord {
+            authored: None,
             call: aw_agent_core::ToolCall {
                 id: "call".into(),
                 name: "write".into(),
@@ -2094,6 +2190,7 @@ mod tests {
         )
         .unwrap();
         let denied = ToolRecord {
+            authored: None,
             call: proposal.clone(),
             effect: ToolEffect::Write,
             execution_site: "local".into(),
@@ -2202,6 +2299,7 @@ mod tests {
         futures_lite::future::block_on(journal.append(1, revision.clone())).unwrap();
         assert!(futures_lite::future::block_on(journal.append(1, revision)).is_err());
         let mut intent = ToolRecord {
+            authored: None,
             call: original,
             effect: ToolEffect::Read,
             execution_site: "local".into(),
@@ -2261,6 +2359,7 @@ mod tests {
         ))
         .unwrap();
         let child = ToolRecord {
+            authored: None,
             call: aw_agent_core::ToolCall {
                 id: "authored_child".into(),
                 ..intent.call.clone()
@@ -2268,17 +2367,6 @@ mod tests {
             ..intent.clone()
         };
         let source = aw_agent_core::ToolSourceEvidence::trusted_host();
-        assert!(
-            futures_lite::future::block_on(journal.append_authored_tool_start(
-                1,
-                aw_agent_core::journal::AuthoredToolIntent {
-                    parent_call_id: &intent.call.id,
-                    record: &child,
-                    source: &source,
-                }
-            ))
-            .is_err()
-        );
         assert!(futures_lite::future::block_on(journal.append(
             1,
             JournalEntry::ToolStarted {
@@ -2314,5 +2402,173 @@ mod tests {
         .is_err());
         drop(store);
         let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn authored_origin_survives_finish_recovery_and_versioned_fork() {
+        use aw_agent_core::{
+            journal::AuthoredToolIntent, ToolCall, ToolOutput, ToolSourceEvidence,
+        };
+        use futures_lite::future::block_on;
+        for recover in [false, true] {
+            let root = temp();
+            let store = JsonlStore::open(&root).unwrap();
+            let actor = owner();
+            let (session, _, cursor) = store.create(&actor, "authored", binding(&root)).unwrap();
+            let journal = cursor.journal();
+            let who = identity(actor.clone());
+            block_on(journal.begin(TurnStart {
+                turn_id: 1,
+                prompt: "parent".into(),
+                identity: who.clone(),
+            }))
+            .unwrap();
+            let mut parent = ToolRecord {
+                authored: None,
+                call: ToolCall {
+                    id: "parent".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                },
+                effect: ToolEffect::Read,
+                execution_site: "local".into(),
+                status: ToolStatus::Running,
+                output: None,
+            };
+            let mut assistant = aw_agent_core::Message::text(2, aw_agent_core::Role::Assistant, "");
+            assistant.tool_calls.push(parent.call.clone());
+            block_on(journal.append(1, JournalEntry::Assistant { message: assistant })).unwrap();
+            let source = ToolSourceEvidence::trusted_host();
+            block_on(journal.append(
+                1,
+                JournalEntry::ToolStarted {
+                    record: parent.clone(),
+                    source: Some(source.clone()),
+                },
+            ))
+            .unwrap();
+            let child = ToolRecord {
+                call: ToolCall {
+                    id: "child".into(),
+                    ..parent.call.clone()
+                },
+                ..parent.clone()
+            };
+            let mut child = block_on(journal.append_authored_tool_start(
+                1,
+                AuthoredToolIntent {
+                    parent_call_id: &parent.call.id,
+                    record: &child,
+                    source: &source,
+                },
+            ))
+            .unwrap();
+            let path = root.join(format!("{}.jsonl", session.id));
+            let bytes = fs::read_to_string(&path).unwrap();
+            assert!(bytes.contains("authored_call_v1"));
+            let without_upgrade = bytes
+                .lines()
+                .filter(|line| !line.contains("format_upgraded"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(&path, without_upgrade).unwrap();
+            assert!(cursor.view().is_err());
+            fs::write(&path, bytes).unwrap();
+            parent.status = ToolStatus::Succeeded;
+            parent.output = Some(ToolOutput::text("parent result"));
+            assert!(block_on(journal.append(
+                1,
+                JournalEntry::ToolFinished {
+                    record: parent.clone()
+                }
+            ))
+            .is_err());
+            child.status = ToolStatus::Succeeded;
+            child.output = Some(ToolOutput::text("child result"));
+            let stripped = ToolRecord {
+                authored: None,
+                ..child.clone()
+            };
+            assert!(
+                block_on(journal.append(1, JournalEntry::ToolFinished { record: stripped }))
+                    .is_err()
+            );
+            block_on(journal.append(
+                1,
+                JournalEntry::ToolFinished {
+                    record: child.clone(),
+                },
+            ))
+            .unwrap();
+            if !recover {
+                block_on(journal.append(
+                    1,
+                    JournalEntry::ToolFinished {
+                        record: parent.clone(),
+                    },
+                ))
+                .unwrap();
+                let turn = Turn {
+                    id: 1,
+                    prompt: "parent".into(),
+                    answer: "done".into(),
+                    model: who.model.clone(),
+                    profile: who.account_id.clone(),
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(actor.clone()),
+                    tool_records: vec![parent, child.clone()],
+                    invocations: vec![],
+                    context_messages: vec![],
+                    needs_reconciliation: false,
+                };
+                let mut stripped = turn.clone();
+                stripped.tool_records[1].authored = None;
+                assert!(block_on(journal.finish(stripped)).is_err());
+                block_on(journal.finish(turn)).unwrap();
+            }
+            drop(journal);
+            drop(cursor);
+            drop(store);
+            let store = JsonlStore::open(&root).unwrap();
+            let cursor = store.open(&actor, &session.id, MAIN_BRANCH).unwrap();
+            if recover {
+                assert!(cursor.view().unwrap().history.needs_reconciliation);
+                block_on(
+                    cursor
+                        .journal()
+                        .acknowledge("inspected original Turn".into()),
+                )
+                .unwrap();
+            }
+            let view = cursor.view().unwrap();
+            assert_eq!(view.history.turns[0].tool_records[1], child);
+            assert_eq!(
+                view.history.turns[0].outcome,
+                if recover {
+                    Outcome::Failed
+                } else {
+                    Outcome::Completed
+                }
+            );
+            let fork = store
+                .fork(&actor, &session.id, MAIN_BRANCH, "copy")
+                .unwrap();
+            let header: serde_json::Value = serde_json::from_str(
+                fs::read_to_string(root.join(format!("{}.jsonl", fork.session_id())))
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(header["version"], 3);
+            assert_eq!(fork.view().unwrap().history.turns[0].tool_records[1], child);
+            drop(fork);
+            drop(cursor);
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }

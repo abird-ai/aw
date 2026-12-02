@@ -619,6 +619,7 @@ mod recent_correctness_review_tests {
 
     fn sample_running_record() -> ToolRecord {
         ToolRecord {
+            authored: None,
             call: ToolCall {
                 id: "effectful-original-call".into(),
                 name: "bash".into(),

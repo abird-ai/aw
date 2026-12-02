@@ -7470,6 +7470,7 @@ mod tests {
                 1,
                 JournalEntry::ToolStarted {
                     record: ToolRecord {
+                        authored: None,
                         call: ToolCall {
                             id: "call-recursive-root".into(),
                             name: "agent".into(),
@@ -7628,6 +7629,7 @@ mod tests {
                 1,
                 JournalEntry::ToolStarted {
                     record: ToolRecord {
+                        authored: None,
                         call: ToolCall {
                             id: "call-subagent-workspace".into(),
                             name: "agent".into(),
@@ -7792,6 +7794,7 @@ mod tests {
                 1,
                 JournalEntry::ToolStarted {
                     record: ToolRecord {
+                        authored: None,
                         call: ToolCall {
                             id: "call-subagent-read-only".into(),
                             name: "agent".into(),

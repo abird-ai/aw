@@ -2493,6 +2493,7 @@ impl Agent {
                         let output =
                             ToolOutput::error(format!("ERROR: denied before execution ({reason})"));
                         let record = ToolRecord {
+                            authored: None,
                             call: call.clone(),
                             effect: self
                                 .tools
@@ -2588,6 +2589,7 @@ impl Agent {
                                 "ERROR: denied before execution (superseded by authenticated same-Turn authority update)",
                             );
                             let record = ToolRecord {
+                                authored: None,
                                 call: call.clone(),
                                 effect: self
                                     .tools
@@ -2770,6 +2772,7 @@ impl Agent {
                                         "ERROR: denied before execution (superseded by authenticated same-Turn {reason})"
                                     ));
                                     let record = ToolRecord {
+                                        authored: None,
                                         call: call.clone(),
                                         effect: spec.effect.clone(),
                                         execution_site: self.tool_policy.execution_site.clone(),
@@ -2893,6 +2896,7 @@ impl Agent {
                                 selection_reader.revalidate()?;
                                 let index = turn.tool_records.len();
                                 let record = ToolRecord {
+                                    authored: None,
                                     call: call.clone(),
                                     effect: spec.effect.clone(),
                                     execution_site: self.tool_policy.execution_site.clone(),
@@ -3330,6 +3334,7 @@ impl Agent {
                     selection_reader.revalidate()?; // account revocation also stops further paid/tool work
                     let index = turn.tool_records.len();
                     let record = ToolRecord {
+                        authored: None,
                         call: call.clone(),
                         effect: spec.effect.clone(),
                         execution_site: self.tool_policy.execution_site.clone(),

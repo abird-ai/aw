@@ -793,6 +793,7 @@ mod tests {
         c.execute_batch("CREATE TABLE run_events(seq INTEGER,run_id TEXT,kind TEXT,payload TEXT);")
             .unwrap();
         let running = ToolRecord {
+            authored: None,
             call: ToolCall {
                 id: "call-a".into(),
                 name: "read".into(),

@@ -2745,6 +2745,7 @@ mod render_tests {
         output_error: bool,
     ) -> aw_agent_core::ToolRecord {
         aw_agent_core::ToolRecord {
+            authored: None,
             call: aw_agent_core::ToolCall {
                 id: "tool-1".into(),
                 name: "bash".into(),
@@ -3623,6 +3624,7 @@ mod render_tests {
         ui.snapshot.pending_prompt = "work".into();
         ui.snapshot.thinking = true;
         ui.snapshot.live_tools = vec![aw_agent_core::ToolRecord {
+            authored: None,
             call: aw_agent_core::ToolCall {
                 id: "call-1".into(),
                 name: "bash".into(),

@@ -155,6 +155,7 @@ mod tests {
     #[test]
     fn tool_presentation_is_sanitized_and_semantic() {
         let record = |status, command: &str| ToolRecord {
+            authored: None,
             call: aw_agent_core::ToolCall {
                 id: "call-1".into(),
                 name: "bash".into(),

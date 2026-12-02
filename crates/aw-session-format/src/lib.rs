@@ -97,6 +97,10 @@ pub fn detect(bytes: &[u8]) -> Option<Format> {
     }
 }
 
+fn has_authored_tools(history: &HistoryState) -> bool {
+    history.turns.iter().any(Turn::has_authored_tools)
+}
+
 fn has_tool_declarations(history: &HistoryState) -> bool {
     history.turns.iter().any(|turn| {
         turn.invocations
@@ -109,7 +113,9 @@ fn encode_aw(document: &PortableSession) -> aw_agent_core::Result<Vec<u8>> {
     validate_document(document)?;
     let mut out = line(&AwLine::Session {
         format: "aw.portable-session".into(),
-        version: if has_tool_declarations(&document.history) {
+        version: if has_authored_tools(&document.history) {
+            3
+        } else if has_tool_declarations(&document.history) {
             2
         } else {
             1
@@ -149,7 +155,7 @@ fn decode_aw(bytes: &[u8]) -> aw_agent_core::Result<Decoded> {
             title,
             cwd,
             source,
-        } if format == "aw.portable-session" && matches!(version, 1 | 2) => {
+        } if format == "aw.portable-session" && matches!(version, 1..=3) => {
             (version, title, cwd, source)
         }
         _ => {
@@ -176,6 +182,11 @@ fn decode_aw(bytes: &[u8]) -> aw_agent_core::Result<Decoded> {
     if claimed != actual {
         return Err(aw_agent_core::Error::Denied(
             "aw portable session checksum mismatch",
+        ));
+    }
+    if version < 3 && has_authored_tools(&history) {
+        return Err(aw_agent_core::Error::Protocol(
+            "authored Tool origin requires portable AW version 3",
         ));
     }
     if version < 2 && has_tool_declarations(&history) {
@@ -721,6 +732,7 @@ fn consume_pi_message(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             turn.tools.push(ToolRecord {
+                authored: None,
                 call,
                 effect: ToolEffect::Process,
                 execution_site: "pi-import".into(),
@@ -827,6 +839,11 @@ fn sanitize_tool_id(value: &str) -> String {
 
 fn encode_pi(document: &PortableSession) -> aw_agent_core::Result<Vec<u8>> {
     validate_document(document)?;
+    if has_authored_tools(&document.history) {
+        return Err(aw_agent_core::Error::Denied(
+            "Pi export cannot retain authored Tool origin; use portable AW",
+        ));
+    }
     let session_id = sanitize_pi_id(&document.source.session_id);
     let mut lines = Vec::<Value>::new();
     let mut header = serde_json::json!({
@@ -1109,6 +1126,89 @@ mod tests {
             .unwrap()
             .version = 2;
         assert!(encode(Format::Aw, &input).is_err());
+    }
+
+    #[test]
+    fn authored_origin_requires_portable_v3_and_cannot_be_read_as_legacy_call() {
+        use aw_agent_core::{journal::AuthoredToolIntent, ToolSourceEvidence};
+        let mut input = document();
+        let parent = ToolRecord {
+            authored: None,
+            call: ToolCall {
+                id: "parent".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({}),
+            },
+            effect: ToolEffect::Read,
+            execution_site: "local".into(),
+            status: ToolStatus::Succeeded,
+            output: Some(ToolOutput::text("parent")),
+        };
+        let child = ToolRecord {
+            call: ToolCall {
+                id: "child".into(),
+                ..parent.call.clone()
+            },
+            status: ToolStatus::Running,
+            output: None,
+            ..parent.clone()
+        };
+        let mut child = AuthoredToolIntent {
+            parent_call_id: &parent.call.id,
+            record: &child,
+            source: &ToolSourceEvidence::trusted_host(),
+        }
+        .to_record()
+        .unwrap();
+        child.status = ToolStatus::Succeeded;
+        child.output = Some(ToolOutput::text("child"));
+
+        // Old readers require the original 'call' key. Even permissive legacy
+        // deserializers must not silently drop a child's parent identity.
+        #[derive(Deserialize)]
+        struct LegacyCallRecord {
+            call: ToolCall,
+        }
+        let old = serde_json::to_value(&parent).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LegacyCallRecord>(old.clone())
+                .unwrap()
+                .call,
+            parent.call
+        );
+        assert_eq!(
+            old,
+            serde_json::json!({
+                "call": parent.call, "effect": parent.effect,
+                "execution_site": parent.execution_site, "status": parent.status, "output": parent.output
+            })
+        );
+        assert!(
+            serde_json::from_value::<LegacyCallRecord>(serde_json::to_value(&child).unwrap())
+                .is_err()
+        );
+
+        input.history.turns[0].tool_records = vec![parent, child.clone()];
+        let bytes = encode(Format::Aw, &input).unwrap();
+        let mut records = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<AwLine>(line).unwrap())
+            .collect::<Vec<_>>();
+        let AwLine::Session { version, .. } = &mut records[0] else {
+            panic!("header")
+        };
+        assert_eq!(*version, 3);
+        *version = 2;
+        let mut downgraded = line(&records[0]).unwrap();
+        downgraded.extend(line(&records[1]).unwrap());
+        let sha256 = format!("{:x}", Sha256::digest(&downgraded));
+        downgraded.extend(line(&AwLine::Footer { sha256 }).unwrap());
+        assert!(decode(Some(Format::Aw), &downgraded).is_err());
+        let restored = decode(Some(Format::Aw), &bytes).unwrap();
+        assert_eq!(restored.document.history.turns[0].tool_records[1], child);
+        assert_eq!(encode(Format::Aw, &restored.document).unwrap(), bytes);
+        assert!(encode(Format::Pi, &input).is_err());
     }
 
     #[test]

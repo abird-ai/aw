@@ -1416,6 +1416,204 @@ fn workspace_writer_failover_is_quorum_fenced_and_epoch_cas_guarded() {
     assert_eq!(events[2].new_writer_epoch, 3);
 }
 
+fn sign_fixture_replica(snapshot: &mut aw_store::WorkspaceReplicaSnapshot) -> String {
+    snapshot.snapshot_sha256.clear();
+    let value = serde_json::to_value(&*snapshot).unwrap();
+    snapshot.snapshot_sha256 = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_string(&value).unwrap().as_bytes())
+    );
+    STANDARD.encode(
+        fixture_authority_key(81)
+            .sign(&aw_store::workspace_replica_snapshot_transcript(snapshot))
+            .to_bytes(),
+    )
+}
+
+#[tokio::test]
+async fn authored_tool_replica_retains_origin_and_rejects_version_downgrade() {
+    use aw_agent_core::{
+        journal::AuthoredToolIntent, AccountOwner, BillingOwner, CredentialCustody,
+        InvocationIdentity, JournalEntry, Message, Outcome, Role, ToolCall, ToolEffect, ToolOutput,
+        ToolRecord, ToolSourceEvidence, ToolStatus, Turn, TurnJournal, TurnStart,
+    };
+    let source = SessionStore::in_memory().unwrap();
+    let target = SessionStore::in_memory().unwrap();
+    let actor = actor();
+    let source_node = bind_fixture_node(&source, 81);
+    let target_node = bind_fixture_node(&target, 82);
+    trust_fixture_peer(&source, 82, "workspace-target");
+    trust_fixture_peer(&target, 81, "workspace-source");
+    let domain = source.default_domain(&actor).unwrap();
+    source
+        .register_remote_machine(
+            &actor,
+            Some(&domain.id),
+            &target_node,
+            Some("workspace-target"),
+        )
+        .unwrap();
+    let workspace = source
+        .create_workspace(&actor, Some(&domain.id), "authored-replica")
+        .unwrap();
+    let (session, branch) = source
+        .create_in_workspace(
+            &actor,
+            "authored session",
+            binding(),
+            Some(&domain.id),
+            Some(&workspace.id),
+            None,
+        )
+        .unwrap();
+    let (_, journal) = source.activate(&actor, &session.id, &branch.id).unwrap();
+    let identity = InvocationIdentity {
+        actor: actor.clone(),
+        account_id: "fixture".into(),
+        account_owner: AccountOwner::User(actor.clone()),
+        payer: BillingOwner::User(actor.clone()),
+        credential_custody: CredentialCustody::UserDevice("local".into()),
+        credential_version: None,
+        inference_executor: "local".into(),
+        model: "m".into(),
+        grant_revision: 1,
+    };
+    journal
+        .begin(TurnStart {
+            turn_id: 1,
+            prompt: "parent".into(),
+            identity: identity.clone(),
+        })
+        .await
+        .unwrap();
+    let mut parent = ToolRecord {
+        authored: None,
+        call: ToolCall {
+            id: "parent".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+        },
+        effect: ToolEffect::Read,
+        execution_site: "local".into(),
+        status: ToolStatus::Running,
+        output: None,
+    };
+    let mut message = Message::text(2, Role::Assistant, "");
+    message.tool_calls.push(parent.call.clone());
+    journal
+        .append(1, JournalEntry::Assistant { message })
+        .await
+        .unwrap();
+    let source_evidence = ToolSourceEvidence::trusted_host();
+    journal
+        .append(
+            1,
+            JournalEntry::ToolStarted {
+                record: parent.clone(),
+                source: Some(source_evidence.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    let child = ToolRecord {
+        call: ToolCall {
+            id: "child".into(),
+            ..parent.call.clone()
+        },
+        ..parent.clone()
+    };
+    let mut child = journal
+        .append_authored_tool_start(
+            1,
+            AuthoredToolIntent {
+                parent_call_id: &parent.call.id,
+                record: &child,
+                source: &source_evidence,
+            },
+        )
+        .await
+        .unwrap();
+    child.status = ToolStatus::Succeeded;
+    child.output = Some(ToolOutput::text("child result"));
+    journal
+        .append(
+            1,
+            JournalEntry::ToolFinished {
+                record: child.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    parent.status = ToolStatus::Succeeded;
+    parent.output = Some(ToolOutput::text("parent result"));
+    journal
+        .append(
+            1,
+            JournalEntry::ToolFinished {
+                record: parent.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    journal
+        .finish(Turn {
+            id: 1,
+            prompt: "parent".into(),
+            answer: "done".into(),
+            model: identity.model,
+            profile: identity.account_id,
+            outcome: Outcome::Completed,
+            meta: None,
+            error: None,
+            actor: Some(actor.clone()),
+            tool_records: vec![parent, child.clone()],
+            invocations: vec![],
+            context_messages: vec![],
+            needs_reconciliation: false,
+        })
+        .await
+        .unwrap();
+
+    source
+        .failover_workspace_writer(
+            &actor,
+            Some(&domain.id),
+            &workspace.id,
+            1,
+            &target_node,
+            "authored_handoff",
+        )
+        .unwrap();
+    let mut snapshot = source
+        .export_workspace_replica_snapshot(&actor, &workspace.id, &target_node)
+        .unwrap();
+    assert_eq!(snapshot.version, 7);
+    assert!(aw_store::workspace_replica_snapshot_transcript(&snapshot)
+        .starts_with(b"aw-workspace-replica-v7\0"));
+    let mut downgraded = snapshot.clone();
+    downgraded.version = 6;
+    let signature = sign_fixture_replica(&mut downgraded);
+    assert!(target
+        .import_workspace_replica_snapshot(&actor, &source_node, &downgraded, &signature)
+        .is_err());
+    let signature = sign_fixture_replica(&mut snapshot);
+    target
+        .import_workspace_replica_snapshot(&actor, &source_node, &snapshot, &signature)
+        .unwrap();
+    let restored = target
+        .export_workspace_replica_snapshot(&actor, &workspace.id, &source_node)
+        .unwrap();
+    assert_eq!(restored.version, 7);
+    let turn = restored
+        .sessions
+        .iter()
+        .flat_map(|session| &session.nodes)
+        .find(|node| node.node.kind == "turn")
+        .unwrap();
+    let turn: Turn = serde_json::from_value(turn.node.payload.clone()).unwrap();
+    assert_eq!(turn.tool_records[1], child);
+}
+
 #[tokio::test]
 async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on_failback() {
     use aw_agent_core::{
@@ -1525,19 +1723,6 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
             }
         }
         legacy
-    }
-    fn sign(snapshot: &mut aw_store::WorkspaceReplicaSnapshot) -> String {
-        snapshot.snapshot_sha256.clear();
-        let value = serde_json::to_value(&*snapshot).unwrap();
-        snapshot.snapshot_sha256 = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_string(&value).unwrap().as_bytes())
-        );
-        STANDARD.encode(
-            fixture_authority_key(81)
-                .sign(&aw_store::workspace_replica_snapshot_transcript(snapshot))
-                .to_bytes(),
-        )
     }
     let source = SessionStore::in_memory().unwrap();
     let target = SessionStore::in_memory().unwrap();
@@ -1741,7 +1926,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
         }));
     let mut downgraded = snapshot.clone();
     downgraded.version = 5;
-    let signature = sign(&mut downgraded);
+    let signature = sign_fixture_replica(&mut downgraded);
     assert!(matches!(
         target.import_workspace_replica_snapshot(&actor, &source_node, &downgraded, &signature),
         Err(aw_agent_core::Error::Protocol(
@@ -1765,7 +1950,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
         .unwrap();
     entry.node.payload["invocations"][0]["tool_declarations"]["version"] = 2.into();
     refresh_node_digest(entry);
-    let signature = sign(&mut malformed);
+    let signature = sign_fixture_replica(&mut malformed);
     assert!(target
         .import_workspace_replica_snapshot(&actor, &source_node, &malformed, &signature)
         .is_err());
@@ -1810,7 +1995,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
     // Signed exact retries retain order, repetitions and explicit empty records.
     let mut equal = snapshot.clone();
     equal.created_at += 1;
-    let equal_signature = sign(&mut equal);
+    let equal_signature = sign_fixture_replica(&mut equal);
     assert!(
         !target
             .import_workspace_replica_snapshot(&actor, &source_node, &equal, &equal_signature)
@@ -1845,7 +2030,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
     // Historical prefix snapshots retain version 5 and their original payload shape.
     let mut prefix = historical(&snapshot);
     prefix.version = 5;
-    let prefix_signature = sign(&mut prefix);
+    let prefix_signature = sign_fixture_replica(&mut prefix);
     assert!(aw_store::workspace_replica_snapshot_transcript(&prefix)
         .starts_with(b"aw-workspace-replica-v5\0"));
     let prefix_json = serde_json::to_string(&prefix).unwrap();
@@ -1872,7 +2057,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
     let original = &mut reordered.prompt_projections[projection_index].artifact_ids;
     let different = original.iter().position(|id| id != &original[0]).unwrap();
     original.swap(0, different);
-    let signature = sign(&mut reordered);
+    let signature = sign_fixture_replica(&mut reordered);
     assert!(matches!(
         target.import_workspace_replica_snapshot(&actor, &source_node, &reordered, &signature),
         Err(aw_agent_core::Error::Conflict(
@@ -1892,7 +2077,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
         .prefix_bytes
         .as_mut()
         .unwrap()[prefix_index] = Some(5);
-    let signature = sign(&mut changed_prefix);
+    let signature = sign_fixture_replica(&mut changed_prefix);
     assert!(matches!(
         target.import_workspace_replica_snapshot(&actor, &source_node, &changed_prefix, &signature),
         Err(aw_agent_core::Error::Conflict(
@@ -1914,7 +2099,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
         "{:x}",
         Sha256::digest(serde_json::to_string(&canonical).unwrap().as_bytes())
     );
-    let signature = sign(&mut changed_artifact);
+    let signature = sign_fixture_replica(&mut changed_artifact);
     assert!(matches!(
         target.import_workspace_replica_snapshot(
             &actor,
@@ -1933,7 +2118,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
     for row in &mut full.prompt_projections {
         row.prefix_bytes = None;
     }
-    let full_signature = sign(&mut full);
+    let full_signature = sign_fixture_replica(&mut full);
     let full_json = serde_json::to_string(&full).unwrap();
     let full_value = serde_json::to_value(&full).unwrap();
     assert!(full_value["prompt_projections"]
@@ -1983,7 +2168,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
     let mut legacy = historical(&snapshot);
     legacy.version = 3;
     legacy.prompt_projections.clear();
-    let legacy_signature = sign(&mut legacy);
+    let legacy_signature = sign_fixture_replica(&mut legacy);
     assert!(serde_json::to_value(&legacy)
         .unwrap()
         .get("prompt_projections")
@@ -2057,7 +2242,7 @@ async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on
                     .unwrap()[prefix_index] = Some(bytes);
             }
         }
-        let signature = sign(&mut malformed);
+        let signature = sign_fixture_replica(&mut malformed);
         assert!(target
             .import_workspace_replica_snapshot(&actor, &source_node, &malformed, &signature)
             .is_err());

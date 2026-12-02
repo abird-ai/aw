@@ -680,6 +680,7 @@ mod tests {
     fn native_tool_blocks_include_factual_status_words_in_all_color_modes() {
         use aw_agent_core::{ToolCall, ToolEffect, ToolOutput, ToolRecord, ToolStatus};
         let make = |name: &str, status, output| ToolRecord {
+            authored: None,
             call: ToolCall {
                 id: name.to_owned(),
                 name: name.to_owned(),

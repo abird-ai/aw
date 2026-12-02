@@ -838,6 +838,7 @@ mod tests {
 
     fn record(id: &str, status: ToolStatus, output: Option<ToolOutput>) -> ToolRecord {
         ToolRecord {
+            authored: None,
             call: ToolCall {
                 id: id.into(),
                 name: "bash".into(),
@@ -2412,6 +2413,7 @@ mod tests {
         let records: Vec<_> = records
             .into_iter()
             .map(|(id, tool, effect, arguments)| ToolRecord {
+                authored: None,
                 call: ToolCall {
                     id: id.into(),
                     name: OperationId::Fs(tool).model_name().into(),

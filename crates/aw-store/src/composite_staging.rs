@@ -3706,6 +3706,7 @@ mod tests {
             )
             .unwrap();
         let started = ToolRecord {
+            authored: None,
             call: ToolCall {
                 id: "unsettled_read_a".into(),
                 name: "read".into(),
@@ -3717,6 +3718,7 @@ mod tests {
             output: None,
         };
         let finished = ToolRecord {
+            authored: None,
             call: ToolCall {
                 id: "unrelated_read_b".into(),
                 name: "read".into(),

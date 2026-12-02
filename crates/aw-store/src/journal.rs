@@ -1,7 +1,7 @@
 use super::*;
 use aw_agent_core::{
-    AuthorityBoundaryKind, AuthoritySegment, InvocationRecord, JournalEntry, JournalFuture,
-    ToolEffect, ToolRecord, ToolStatus, Turn, TurnJournal, TurnStart,
+    AuthorityBoundaryKind, AuthoritySegment, JournalEntry, JournalFuture, ToolEffect, ToolRecord,
+    ToolStatus, Turn, TurnJournal, TurnStart,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1418,6 +1418,11 @@ impl SessionHandle {
                         record,
                         source: evidence,
                     } => {
+                        if record.authored.is_some() {
+                            return Err(Error::Denied(
+                                "source-bound authored Tool dispatch is not supported",
+                            ));
+                        }
                         let route = source.require_tool(
                             &record.call.name,
                             &record.effect,
@@ -1460,7 +1465,12 @@ impl SessionHandle {
                 | JournalEntry::ToolRevised { .. }
                 | JournalEntry::ToolStarted { .. }
                 | JournalEntry::ToolFinished { .. }
-        ) {
+        ) || db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_events WHERE run_id=?1 AND kind='tool_started'
+               AND json_type(payload,'$.record.authored_call_v1')='object')",
+            [&run],
+            |row| row.get::<_, bool>(0),
+        ))? {
             let mut q =
                 db(tx.prepare("SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq"))?;
             let prior = db(q.query_map([&run], |r| r.get::<_, String>(0)))?
@@ -2346,6 +2356,25 @@ impl TurnJournal for SessionHandle {
                 .map_err(|_| Error::Storage("journal worker failed"))?
         })
     }
+    fn append_authored_tool_start<'a>(
+        &'a self,
+        turn_id: u64,
+        intent: aw_agent_core::journal::AuthoredToolIntent<'a>,
+    ) -> JournalFuture<'a, ToolRecord> {
+        Box::pin(async move {
+            let record = intent.to_record()?;
+            self.append(
+                turn_id,
+                JournalEntry::ToolStarted {
+                    record: record.clone(),
+                    source: Some(intent.source.clone()),
+                },
+            )
+            .await?;
+            Ok(record)
+        })
+    }
+
     fn finish<'a>(&'a self, turn: Turn) -> JournalFuture<'a, ()> {
         let this = self.clone();
         Box::pin(async move {
@@ -2391,144 +2420,15 @@ fn phase34_after_result_commit_crash_hook() {
 #[cfg(not(test))]
 fn phase34_after_result_commit_crash_hook() {}
 
-/// AW-P6-10I: the ONLY factual projection of the original immutable RunJournal
-/// provider/Tool receipts, shared by both normal finalization and crash
-/// recovery. This is a read-only, bounded ORIGINAL receipt scan, not a second
-/// journal or an effect executor. The pre-existing run_events cap is 512.
-/// Read within the same `BEGIN IMMEDIATE` as final node/attempt settlement.
-struct OriginalRunReceipts {
-    invocations: Vec<InvocationRecord>,
-    tool_records: Vec<ToolRecord>,
-    authority_segments: Vec<AuthoritySegment>,
-    /// Actual provider Assistant messages stored in the SAME immutable run.
-    /// A Turn's provider-bound context cannot invent System instructions,
-    /// ToolCall proposals or assistant outcomes not found in this source.
-    assistants: Vec<aw_agent_core::Message>,
-    assistant_text: String,
-    has_unfinished_effect: bool,
-}
-fn original_run_receipts(c: &Connection, run: &str) -> Result<OriginalRunReceipts> {
-    let mut invocations = BTreeMap::<u32, InvocationRecord>::new();
-    let mut admissions = BTreeMap::<u32, aw_agent_core::ModelInvocationAdmission>::new();
-    let mut tools = BTreeMap::<String, (usize, ToolRecord)>::new();
-    let mut text = String::new();
-    let mut assistants = Vec::new();
-    let mut authority_segments = Vec::new();
-    let mut unfinished = false;
+/// Read the original receipt projection under the same settlement transaction.
+fn original_run_receipts(
+    c: &Connection,
+    run: &str,
+) -> Result<aw_agent_core::journal::OriginalRunReceipts> {
     let mut q =
         db(c.prepare("SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq LIMIT 513"))?;
     let rows = db(q.query_map([run], |r| r.get::<_, String>(0)))?;
-    for (i, row) in rows.enumerate() {
-        if i >= 512 {
-            return Err(Error::Limit(
-                "original immutable ToolJournal exceeds 512 events",
-            ));
-        }
-        let event: JournalEntry = decode(&db(row)?)?;
-        match event {
-            JournalEntry::AuthoritySegmentStarted { segment } => {
-                authority_segments.push(segment);
-            }
-            JournalEntry::ModelInvocationAdmitted { admission } => {
-                if let Some(evidence) = admission.tool_declarations {
-                    evidence.validate()?;
-                }
-                // Admission evidence constrains paid dispatch but is not itself
-                // a provider result or Tool effect.
-                admissions.insert(admission.ordinal, admission);
-            }
-            JournalEntry::InvocationStarted {
-                ordinal,
-                identity,
-                tool_declarations,
-            } => {
-                if let Some(evidence) = tool_declarations {
-                    evidence.validate()?;
-                }
-                if admissions.get(&ordinal).is_some_and(|admission| {
-                    (admission.tool_declarations.is_some() || tool_declarations.is_some())
-                        && (admission.identity != identity
-                            || admission.tool_declarations != tool_declarations)
-                }) {
-                    return Err(Error::Storage(
-                        "original Tool declarations differ from admission",
-                    ));
-                }
-                invocations.insert(
-                    ordinal,
-                    InvocationRecord {
-                        ordinal,
-                        identity,
-                        tool_declarations,
-                        meta: None,
-                        outcome: "interrupted_unknown".into(),
-                        usage_verified: false,
-                    },
-                );
-            }
-            JournalEntry::InvocationFinished { record } => {
-                if !invocations.get(&record.ordinal).is_some_and(|started| {
-                    started.identity == record.identity
-                        && started.tool_declarations == record.tool_declarations
-                }) {
-                    return Err(Error::Storage(
-                        "original invocation declaration evidence changed",
-                    ));
-                }
-                invocations.insert(record.ordinal, record);
-            }
-            JournalEntry::ToolDenied { record } => {
-                let n = tools.len();
-                tools.insert(record.call.id.clone(), (n, record));
-            }
-            JournalEntry::ToolRevised { .. } => {
-                // Proposed edits have not executed an effect or received an
-                // independent OS/Tool receipt. They cannot mint Turn results.
-            }
-            JournalEntry::ToolStarted { record, .. } => {
-                let n = tools.len();
-                tools.insert(record.call.id.clone(), (n, record));
-            }
-            JournalEntry::ToolFinished { record } => {
-                let n = tools.get(&record.call.id).map_or(tools.len(), |x| x.0);
-                tools.insert(record.call.id.clone(), (n, record));
-            }
-            JournalEntry::Assistant { message } => {
-                if text.len().saturating_add(message.content.len())
-                    <= aw_agent_core::limits::MAX_OUTPUT_BYTES
-                {
-                    text.push_str(&message.content);
-                }
-                assistants.push(message);
-            }
-        }
-    }
-    let mut tool_records = tools.into_values().collect::<Vec<_>>();
-    tool_records.sort_by_key(|(original_index, _)| *original_index);
-    let tool_records = tool_records
-        .into_iter()
-        .map(|(_, mut record)| {
-            if record.status == ToolStatus::Running {
-                unfinished = true;
-                record.status = ToolStatus::Interrupted;
-            }
-            record
-        })
-        .collect();
-    if invocations
-        .values()
-        .any(|record| record.outcome == "interrupted_unknown")
-    {
-        unfinished = true;
-    }
-    Ok(OriginalRunReceipts {
-        invocations: invocations.into_values().collect(),
-        tool_records,
-        authority_segments,
-        assistants,
-        assistant_text: text,
-        has_unfinished_effect: unfinished,
-    })
+    aw_agent_core::journal::project_run_receipts(rows.map(|row| decode(&db(row)?)))
 }
 
 /// AW-P6-10J: `context_messages` is only a future MODEL-CONTEXT projection.
@@ -2546,7 +2446,7 @@ fn validate_original_context_projection(
     session: &str,
     branch: &str,
     turn: &Turn,
-    original: &OriginalRunReceipts,
+    original: &aw_agent_core::journal::OriginalRunReceipts,
 ) -> Result<()> {
     let Some((user, rest)) = turn.context_messages.split_first() else {
         // Historical empty traces and failed/recovered Turns have no retained
@@ -2702,6 +2602,7 @@ fn persist_finish_in(c: &Connection, run: &str, mut turn: Turn, recovered: bool)
         return Err(Error::Storage("final turn differs from admitted intent"));
     }
     let original = original_run_receipts(c, run)?;
+    turn.validate_authored_tools()?;
     validate_original_context_projection(c, &session, &branch, &turn, &original)?;
     // The Turn is a PRESENTATION/REPLAY PROJECTION, not a writable source of
     // paid usage, provider identity or Tool outcome. Compare complete bounded

@@ -1251,6 +1251,7 @@ mod tests {
                 )
                 .unwrap();
                 let started = ToolRecord {
+                    authored: None,
                     call: ToolCall {
                         id: "original-call".into(),
                         name: "bash".into(),

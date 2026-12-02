@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 const LEGACY_WORKSPACE_REPLICA_VERSION: u16 = 3;
 const ORDERED_WORKSPACE_REPLICA_VERSION: u16 = 4;
 const PREFIX_WORKSPACE_REPLICA_VERSION: u16 = 5;
-const WORKSPACE_REPLICA_VERSION: u16 = 6;
+const TOOL_DECLARATION_REPLICA_VERSION: u16 = 6;
+const WORKSPACE_REPLICA_VERSION: u16 = 7;
 const MAX_REPLICA_BYTES: usize = 3 * 1024 * 1024;
 const MAX_REPLICA_SESSIONS: usize = 512;
 const MAX_REPLICA_WRITER_EVENTS: usize = 2048;
@@ -315,6 +316,15 @@ fn has_tool_declarations(sessions: &[WorkspaceReplicaSession]) -> bool {
     })
 }
 
+fn has_authored_tools(sessions: &[WorkspaceReplicaSession]) -> bool {
+    sessions.iter().any(|session| {
+        session
+            .nodes
+            .iter()
+            .any(|entry| crate::types::node_has_authored_tools(&entry.node))
+    })
+}
+
 fn snapshot_hash(snapshot: &WorkspaceReplicaSnapshot) -> Result<String> {
     let mut value = serde_json::to_value(snapshot)
         .map_err(|_| Error::Storage("cannot encode Workspace replica snapshot"))?;
@@ -345,6 +355,7 @@ pub fn workspace_replica_snapshot_transcript(snapshot: &WorkspaceReplicaSnapshot
         LEGACY_WORKSPACE_REPLICA_VERSION => b"aw-workspace-replica-v3\0",
         ORDERED_WORKSPACE_REPLICA_VERSION => b"aw-workspace-replica-v4\0",
         PREFIX_WORKSPACE_REPLICA_VERSION => b"aw-workspace-replica-v5\0",
+        WORKSPACE_REPLICA_VERSION => b"aw-workspace-replica-v7\0",
         _ => b"aw-workspace-replica-v6\0",
     });
     for field in fields {
@@ -1067,6 +1078,7 @@ fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
         LEGACY_WORKSPACE_REPLICA_VERSION
             | ORDERED_WORKSPACE_REPLICA_VERSION
             | PREFIX_WORKSPACE_REPLICA_VERSION
+            | TOOL_DECLARATION_REPLICA_VERSION
             | WORKSPACE_REPLICA_VERSION
     ) || (snapshot.version == LEGACY_WORKSPACE_REPLICA_VERSION
         && !snapshot.prompt_projections.is_empty())
@@ -1075,8 +1087,9 @@ fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
                 .prompt_projections
                 .iter()
                 .any(|row| row.prefix_bytes.is_some()))
-        || (snapshot.version < WORKSPACE_REPLICA_VERSION
+        || (snapshot.version < TOOL_DECLARATION_REPLICA_VERSION
             && has_tool_declarations(&snapshot.sessions))
+        || (snapshot.version < WORKSPACE_REPLICA_VERSION && has_authored_tools(&snapshot.sessions))
         || snapshot.workspace.workspace_id != snapshot.writer.workspace_id
         || snapshot.workspace.domain_id != snapshot.domain.domain_id
         || snapshot.writer.domain_id != snapshot.domain.domain_id
@@ -1109,7 +1122,8 @@ fn validate_snapshot_shape(snapshot: &WorkspaceReplicaSnapshot) -> Result<()> {
             ));
         }
         for n in &session.nodes {
-            if node_has_tool_declarations(&n.node) {
+            if node_has_tool_declarations(&n.node) || crate::types::node_has_authored_tools(&n.node)
+            {
                 let turn: aw_agent_core::Turn = serde_json::from_value(n.node.payload.clone())
                     .map_err(|_| Error::Protocol("invalid replicated Turn payload"))?;
                 crate::types::validate_turn(&turn)?;
@@ -1484,8 +1498,10 @@ impl SessionStore {
             .max()
             .unwrap_or(0);
         let mut snapshot = WorkspaceReplicaSnapshot {
-            version: if has_tool_declarations(&sessions) {
+            version: if has_authored_tools(&sessions) {
                 WORKSPACE_REPLICA_VERSION
+            } else if has_tool_declarations(&sessions) {
+                TOOL_DECLARATION_REPLICA_VERSION
             } else if prompt_projections
                 .iter()
                 .any(|row| row.prefix_bytes.is_some())

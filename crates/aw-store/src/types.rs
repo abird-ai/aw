@@ -69,6 +69,19 @@ pub struct StoredUsage {
     pub calls_without_complete_usage: u64,
 }
 
+pub(crate) fn node_has_authored_tools(node: &crate::Node) -> bool {
+    node.kind == "turn"
+        && node.payload["tool_records"]
+            .as_array()
+            .is_some_and(|records| {
+                records.iter().any(|record| {
+                    record
+                        .get(aw_agent_core::ToolRecord::AUTHORED_CALL_FIELD)
+                        .is_some()
+                })
+            })
+}
+
 pub(crate) fn validate_turn(turn: &Turn) -> aw_agent_core::Result<()> {
     let state = HistoryState {
         version: 1,

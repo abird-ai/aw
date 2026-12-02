@@ -129,7 +129,9 @@ impl SessionStore {
                         })
                     })
         });
-        let version = if has_tool_declarations {
+        let version = if nodes.iter().any(super::types::node_has_authored_tools) {
+            6
+        } else if has_tool_declarations {
             5
         } else if prompt_projections
             .iter()
@@ -258,14 +260,14 @@ impl SessionStore {
                     version: v,
                     session,
                 } => {
-                    if n != 0 || format != "aw.session-tree" || !(1..=5).contains(&v) {
+                    if n != 0 || format != "aw.session-tree" || !(1..=6).contains(&v) {
                         return Err(Error::Protocol("unsupported export header"));
                     }
                     version = v;
                     header = Some(session);
                 }
                 ExportLine::PrivateRelease { sources } => {
-                    if !(2..=5).contains(&version)
+                    if !(2..=6).contains(&version)
                         || header.is_none()
                         || !nodes.is_empty()
                         || release.is_some()
@@ -279,7 +281,7 @@ impl SessionStore {
                     release = Some(sources);
                 }
                 ExportLine::Artifact { artifact } => {
-                    if !(2..=5).contains(&version)
+                    if !(2..=6).contains(&version)
                         || header.is_none()
                         || !nodes.is_empty()
                         || artifacts.len() >= aw_agent_core::MAX_CONTEXT_BLOCKS
@@ -306,7 +308,7 @@ impl SessionStore {
                     prompt_node,
                     artifact_ids,
                 } => {
-                    if !(2..=5).contains(&version)
+                    if !(2..=6).contains(&version)
                         || header.is_none()
                         || !nodes.is_empty()
                         || artifact_ids.is_empty()
@@ -325,7 +327,7 @@ impl SessionStore {
                     artifact_ids,
                     prefix_bytes,
                 } => {
-                    if !(3..=5).contains(&version)
+                    if !(3..=6).contains(&version)
                         || (version < 4 && prefix_bytes.is_some())
                         || header.is_none()
                         || !nodes.is_empty()
@@ -435,6 +437,11 @@ impl SessionStore {
                         || t.model != start.identity.model
                     {
                         return Err(Error::Protocol("turn does not match authored parent"));
+                    }
+                    if version < 6 && t.has_authored_tools() {
+                        return Err(Error::Protocol(
+                            "authored Tool origin requires archive version 6",
+                        ));
                     }
                     for (i, inv) in t.invocations.iter_mut().enumerate() {
                         if version < 5 && inv.tool_declarations.is_some() {

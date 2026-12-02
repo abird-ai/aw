@@ -362,6 +362,7 @@ mod tests {
                 1,
                 JournalEntry::ToolStarted {
                     record: ToolRecord {
+                        authored: None,
                         call: ToolCall {
                             id: "effect".into(),
                             name: "write".into(),

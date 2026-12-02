@@ -2901,6 +2901,7 @@ mod tests {
     #[test]
     fn live_visibility_collapse_keeps_labels_and_hides_tool_output() {
         let record = aw_agent_core::ToolRecord {
+            authored: None,
             call: aw_agent_core::ToolCall {
                 id: "call-1".into(),
                 name: "bash".into(),
@@ -3369,6 +3370,7 @@ mod tests {
     #[test]
     fn tool_tones_distinguish_success_failure_and_running() {
         let record = |status, output| aw_agent_core::ToolRecord {
+            authored: None,
             call: aw_agent_core::ToolCall {
                 id: "call-1".into(),
                 name: "bash".into(),

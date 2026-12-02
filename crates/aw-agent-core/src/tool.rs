@@ -1952,13 +1952,132 @@ pub enum ToolStatus {
     Denied,
     Interrupted,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Same-Turn parent and exact child source. Evidence, not a bearer grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthoredToolOrigin {
+    pub parent_call_id: String,
+    pub source: crate::ToolSourceEvidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "ToolRecordWire")]
 pub struct ToolRecord {
     pub call: ToolCall,
     pub effect: ToolEffect,
     pub execution_site: String,
     pub status: ToolStatus,
     pub output: Option<ToolOutput>,
+    pub authored: Option<Box<AuthoredToolOrigin>>,
+}
+
+impl ToolRecord {
+    /// Structural evidence only. The journal proves the original parent.
+    pub fn validate_authored_origin(&self) -> Result<()> {
+        let Some(origin) = self.authored.as_deref() else {
+            return Ok(());
+        };
+        aw_agent_kernel::turn::AuthoredCall {
+            parent_id: &origin.parent_call_id,
+            call: aw_agent_kernel::turn::ProposedCall {
+                id: &self.call.id,
+                name: &self.call.name,
+            },
+            effect: kernel_effect(&self.effect),
+        }
+        .validate()
+        .map_err(|_| Error::Denied("invalid authored Tool origin"))?;
+        if self.status == ToolStatus::Denied || origin.source.claim_route.is_some() {
+            return Err(Error::Denied("unsupported authored Tool intent or receipt"));
+        }
+        origin.source.validate()?;
+        self.call.validate_envelope()
+    }
+
+    /// JSON node/record readers can detect the explicit version without
+    /// decoding or copying its arguments and outputs.
+    pub const AUTHORED_CALL_FIELD: &'static str = "authored_call_v1";
+}
+
+// Do not add optional origin metadata beside the legacy call: old readers
+// would ignore it. A distinct versioned call field is mandatory for a child.
+// Ordinary records retain their exact legacy encoding and field order.
+#[derive(Serialize)]
+struct AuthoredCallRef<'a> {
+    call: &'a ToolCall,
+    origin: &'a AuthoredToolOrigin,
+}
+
+impl Serialize for ToolRecord {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut record = serializer.serialize_struct("ToolRecord", 5)?;
+        if let Some(origin) = self.authored.as_deref() {
+            record.serialize_field(
+                Self::AUTHORED_CALL_FIELD,
+                &AuthoredCallRef {
+                    call: &self.call,
+                    origin,
+                },
+            )?;
+        } else {
+            record.serialize_field("call", &self.call)?;
+        }
+        record.serialize_field("effect", &self.effect)?;
+        record.serialize_field("execution_site", &self.execution_site)?;
+        record.serialize_field("status", &self.status)?;
+        record.serialize_field("output", &self.output)?;
+        record.end()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthoredCallWire {
+    call: ToolCall,
+    origin: AuthoredToolOrigin,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolRecordWire {
+    #[serde(default)]
+    call: Option<ToolCall>,
+    #[serde(default)]
+    authored_call_v1: Option<AuthoredCallWire>,
+    effect: ToolEffect,
+    execution_site: String,
+    status: ToolStatus,
+    output: Option<ToolOutput>,
+}
+
+impl TryFrom<ToolRecordWire> for ToolRecord {
+    type Error = Error;
+
+    fn try_from(wire: ToolRecordWire) -> Result<Self> {
+        let (call, authored) = match (wire.call, wire.authored_call_v1) {
+            (Some(call), None) => (call, None),
+            (None, Some(child)) => (child.call, Some(Box::new(child.origin))),
+            _ => {
+                return Err(Error::Protocol(
+                    "Tool record needs exactly one call representation",
+                ))
+            }
+        };
+        let record = Self {
+            call,
+            authored,
+            effect: wire.effect,
+            execution_site: wire.execution_site,
+            status: wire.status,
+            output: wire.output,
+        };
+        record.validate_authored_origin()?;
+        Ok(record)
+    }
 }
 
 #[cfg(test)]

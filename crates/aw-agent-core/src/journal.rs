@@ -298,7 +298,8 @@ pub enum JournalEntry {
 /// Assistant proposal and uniqueness before committing this event.
 pub fn validate_denial(record: &ToolRecord) -> Result<()> {
     record.call.validate_envelope()?;
-    if record.status != ToolStatus::Denied
+    if record.authored.is_some()
+        || record.status != ToolStatus::Denied
         || record
             .output
             .as_ref()
@@ -369,7 +370,16 @@ fn recorded(prior: &[JournalEntry], id: &str) -> bool {
 }
 
 fn validate_running(record: &ToolRecord, source: Option<&ToolSourceEvidence>) -> Result<()> {
-    record.call.validate_envelope()?;
+    if let Some(origin) = record.authored.as_deref() {
+        if source != Some(&origin.source) {
+            return Err(Error::Denied(
+                "authored Tool source differs from original intent",
+            ));
+        }
+        record.validate_authored_origin()?;
+    } else {
+        record.call.validate_envelope()?;
+    }
     if record.status != ToolStatus::Running || record.output.is_some() {
         return Err(Error::Denied("tool intent must be running without output"));
     }
@@ -412,11 +422,39 @@ fn validate_proposed_start(
     Ok(())
 }
 
+fn same_tool_intent(started: &ToolRecord, record: &ToolRecord) -> bool {
+    started.call == record.call
+        && started.effect == record.effect
+        && started.execution_site == record.execution_site
+        && started.authored == record.authored
+}
+
+fn open_authored_child(prior: &[JournalEntry]) -> Option<&ToolRecord> {
+    for entry in prior.iter().rev() {
+        match entry {
+            JournalEntry::ToolStarted { record, .. } if record.authored.is_some() => {
+                return Some(record)
+            }
+            JournalEntry::ToolFinished { record } if record.authored.is_some() => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Shared exact proposal/intent/receipt validation for original Tool journal
 /// entries. The durable owner supplies the committed prefix and retains its
 /// writer, source/route, authority and transaction checks. Other entries have
 /// their own validators. This does not execute or grant anything.
 pub fn validate_tool_entry(prior: &[JournalEntry], entry: &JournalEntry) -> Result<()> {
+    if let Some(child) = open_authored_child(prior) {
+        if !matches!(entry, JournalEntry::ToolFinished { record } if record.call.id == child.call.id)
+        {
+            return Err(Error::Conflict(
+                "authored Tool receipt must precede further journal work",
+            ));
+        }
+    }
     match entry {
         JournalEntry::ToolDenied { record } => {
             validate_denial(record)?;
@@ -455,16 +493,23 @@ pub fn validate_tool_entry(prior: &[JournalEntry], entry: &JournalEntry) -> Resu
             if recorded(prior, &record.call.id) {
                 return Err(Error::Denied("tool effect intent already recorded"));
             }
-            validate_proposed_start(prior, record, source.as_ref())?;
+            if let Some(origin) = record.authored.as_deref() {
+                AuthoredToolIntent {
+                    parent_call_id: &origin.parent_call_id,
+                    record,
+                    source: &origin.source,
+                }
+                .validate(prior)?;
+            } else {
+                validate_proposed_start(prior, record, source.as_ref())?;
+            }
         }
         JournalEntry::ToolFinished { record }
             if matches!(record.status, ToolStatus::Running | ToolStatus::Denied)
                 || !prior.iter().any(|event| {
                     matches!(event,
                         JournalEntry::ToolStarted { record: started, .. }
-                            if started.call == record.call
-                                && started.effect == record.effect
-                                && started.execution_site == record.execution_site
+                            if same_tool_intent(started, record)
                     )
                 })
                 || prior.iter().any(|event| {
@@ -478,6 +523,20 @@ pub fn validate_tool_entry(prior: &[JournalEntry], entry: &JournalEntry) -> Resu
                 "tool receipt lacks exact unique durable effect intent",
             ));
         }
+        JournalEntry::Assistant { message }
+            if message.tool_calls.iter().any(|call| {
+                prior.iter().any(|event| {
+                    matches!(event,
+                        JournalEntry::ToolStarted { record, .. }
+                            if record.authored.is_some() && record.call.id == call.id
+                    )
+                })
+            }) =>
+        {
+            return Err(Error::Denied(
+                "provider proposal collides with an authored Tool call",
+            ))
+        }
         _ => {}
     }
     Ok(())
@@ -486,8 +545,8 @@ pub fn validate_tool_entry(prior: &[JournalEntry], entry: &JournalEntry) -> Resu
 /// Borrowed prospective authored intent. A child is not an Assistant proposal.
 /// This validates the evidence shape against a committed Turn prefix; it is
 /// NOT a journal append, scope/grant, or proof that native code is executing.
-/// Until the durable origin contract is implemented, ordinary ToolStarted
-/// still requires a real Assistant proposal and cannot encode this intent.
+/// The original journal persists the versioned child origin; a legacy
+/// journal cannot acknowledge the intent by treating it as an Assistant call.
 #[derive(Clone, Copy, Debug)]
 pub struct AuthoredToolIntent<'a> {
     pub parent_call_id: &'a str,
@@ -509,12 +568,33 @@ impl AuthoredToolIntent<'_> {
         }
     }
 
+    /// Exact record to retain for the eventual receipt. The journal still
+    /// validates it under its original writer/authority transaction.
+    pub fn to_record(&self) -> Result<ToolRecord> {
+        validate_running(self.record, Some(self.source))?;
+        if self.record.authored.is_some() {
+            return Err(Error::Denied(
+                "authored Tool intent must not replace an existing origin",
+            ));
+        }
+        let mut record = self.record.clone();
+        record.authored = Some(Box::new(crate::tool::AuthoredToolOrigin {
+            parent_call_id: self.parent_call_id.to_owned(),
+            source: self.source.clone(),
+        }));
+        record.validate_authored_origin()?;
+        Ok(record)
+    }
+
     pub fn validate(&self, prior: &[JournalEntry]) -> Result<()> {
         self.proposal()
             .validate()
             .map_err(|_| Error::Denied("invalid authored Read call"))?;
         validate_running(self.record, Some(self.source))?;
         if self.source.claim_route.is_some()
+            || self.record.authored.as_deref().is_some_and(|origin| {
+                origin.parent_call_id != self.parent_call_id || &origin.source != self.source
+            })
             || proposals(prior).any(|call| call.id == self.record.call.id)
             || recorded(prior, &self.record.call.id)
             || revision(prior, &self.record.call.id).is_some()
@@ -552,7 +632,20 @@ impl AuthoredToolIntent<'_> {
                 "authored call requires an open source-bearing parent",
             ));
         };
+        let used = proposals(prior).count()
+            + prior
+                .iter()
+                .filter(|entry| {
+                    matches!(entry,
+                        JournalEntry::ToolStarted { record, .. } if record.authored.is_some()
+                    )
+                })
+                .count();
+        if used >= aw_agent_kernel::turn::MAX_CALLS as usize {
+            return Err(Error::Limit("authored Tool exceeds Turn call capacity"));
+        }
         if open != 1
+            || parent.authored.is_some()
             || parent.execution_site != self.record.execution_site
             || parent_source.claim_route.is_some()
         {
@@ -562,6 +655,180 @@ impl AuthoredToolIntent<'_> {
         }
         validate_running(parent, Some(parent_source))?;
         validate_proposed_start(prior, parent, Some(parent_source))
+    }
+}
+
+/// Original, bounded receipt projection. Consume immutable journal entries
+/// without replaying them. The durable owner selects the exact run and snapshot.
+pub struct OriginalRunReceipts {
+    pub invocations: Vec<InvocationRecord>,
+    pub tool_records: Vec<ToolRecord>,
+    pub authority_segments: Vec<AuthoritySegment>,
+    /// Actual provider Assistant messages stored in the SAME immutable run.
+    /// A Turn's provider-bound context cannot invent System instructions,
+    /// ToolCall proposals or assistant outcomes not found in this source.
+    pub assistants: Vec<Message>,
+    pub assistant_text: String,
+    pub has_unfinished_effect: bool,
+}
+pub fn project_run_receipts(
+    entries: impl IntoIterator<Item = Result<JournalEntry>>,
+) -> Result<OriginalRunReceipts> {
+    use std::collections::BTreeMap;
+    let mut invocations = BTreeMap::<u32, InvocationRecord>::new();
+    let mut admissions = BTreeMap::<u32, ModelInvocationAdmission>::new();
+    let mut tools = BTreeMap::<String, (usize, ToolRecord)>::new();
+    let mut text = String::new();
+    let mut assistants = Vec::new();
+    let mut authority_segments = Vec::new();
+    let mut unfinished = false;
+    for (i, event) in entries.into_iter().enumerate() {
+        if i >= 512 {
+            return Err(Error::Limit(
+                "original immutable ToolJournal exceeds 512 events",
+            ));
+        }
+        let event = event?;
+        match event {
+            JournalEntry::AuthoritySegmentStarted { segment } => {
+                authority_segments.push(segment);
+            }
+            JournalEntry::ModelInvocationAdmitted { admission } => {
+                if let Some(evidence) = admission.tool_declarations {
+                    evidence.validate()?;
+                }
+                // Admission evidence constrains paid dispatch but is not itself
+                // a provider result or Tool effect.
+                admissions.insert(admission.ordinal, admission);
+            }
+            JournalEntry::InvocationStarted {
+                ordinal,
+                identity,
+                tool_declarations,
+            } => {
+                if let Some(evidence) = tool_declarations {
+                    evidence.validate()?;
+                }
+                if admissions.get(&ordinal).is_some_and(|admission| {
+                    (admission.tool_declarations.is_some() || tool_declarations.is_some())
+                        && (admission.identity != identity
+                            || admission.tool_declarations != tool_declarations)
+                }) {
+                    return Err(Error::Storage(
+                        "original Tool declarations differ from admission",
+                    ));
+                }
+                invocations.insert(
+                    ordinal,
+                    InvocationRecord {
+                        ordinal,
+                        identity,
+                        tool_declarations,
+                        meta: None,
+                        outcome: "interrupted_unknown".into(),
+                        usage_verified: false,
+                    },
+                );
+            }
+            JournalEntry::InvocationFinished { record } => {
+                if !invocations.get(&record.ordinal).is_some_and(|started| {
+                    started.identity == record.identity
+                        && started.tool_declarations == record.tool_declarations
+                }) {
+                    return Err(Error::Storage(
+                        "original invocation declaration evidence changed",
+                    ));
+                }
+                invocations.insert(record.ordinal, record);
+            }
+            JournalEntry::ToolDenied { record } => {
+                let n = tools.len();
+                tools.insert(record.call.id.clone(), (n, record));
+            }
+            JournalEntry::ToolRevised { .. } => {
+                // Proposed edits have not executed an effect or received an
+                // independent OS/Tool receipt. They cannot mint Turn results.
+            }
+            JournalEntry::ToolStarted { record, .. } => {
+                let n = tools.len();
+                tools.insert(record.call.id.clone(), (n, record));
+            }
+            JournalEntry::ToolFinished { record } => {
+                let original = tools.get(&record.call.id);
+                if (record.authored.is_some()
+                    || original.is_some_and(|(_, started)| started.authored.is_some()))
+                    && !original.is_some_and(|(_, started)| {
+                        started.status == ToolStatus::Running && same_tool_intent(started, &record)
+                    })
+                {
+                    return Err(Error::Storage(
+                        "authored receipt differs from original intent",
+                    ));
+                }
+                let n = original.map_or(tools.len(), |x| x.0);
+                tools.insert(record.call.id.clone(), (n, record));
+            }
+            JournalEntry::Assistant { message } => {
+                if text.len().saturating_add(message.content.len())
+                    <= crate::limits::MAX_OUTPUT_BYTES
+                {
+                    text.push_str(&message.content);
+                }
+                assistants.push(message);
+            }
+        }
+    }
+    let mut tool_records = tools.into_values().collect::<Vec<_>>();
+    tool_records.sort_by_key(|(original_index, _)| *original_index);
+    let tool_records = tool_records
+        .into_iter()
+        .map(|(_, mut record)| {
+            if record.status == ToolStatus::Running {
+                unfinished = true;
+                record.status = ToolStatus::Interrupted;
+            }
+            record
+        })
+        .collect();
+    if invocations
+        .values()
+        .any(|record| record.outcome == "interrupted_unknown")
+    {
+        unfinished = true;
+    }
+    Ok(OriginalRunReceipts {
+        invocations: invocations.into_values().collect(),
+        tool_records,
+        authority_segments,
+        assistants,
+        assistant_text: text,
+        has_unfinished_effect: unfinished,
+    })
+}
+
+/// For a Turn containing authored work, retain the exact original receipts
+/// (or Interrupted for an unclosed intent during failed recovery). Legacy
+/// Turns keep their existing projection contract.
+pub fn validate_authored_projection(entries: Vec<JournalEntry>, turn: &Turn) -> Result<()> {
+    if !turn.has_authored_tools() && !entries.iter().any(entry_has_authored_tool) {
+        return Ok(());
+    }
+    turn.validate_authored_tools()?;
+    let original = project_run_receipts(entries.into_iter().map(Ok))?;
+    if turn.tool_records != original.tool_records
+        || (turn.outcome == crate::Outcome::Completed && original.has_unfinished_effect)
+    {
+        return Err(Error::Denied("authored Turn receipts differ from original"));
+    }
+    Ok(())
+}
+
+pub fn entry_has_authored_tool(entry: &JournalEntry) -> bool {
+    match entry {
+        JournalEntry::ToolStarted { record, .. }
+        | JournalEntry::ToolFinished { record }
+        | JournalEntry::ToolDenied { record } => record.authored.is_some(),
+        _ => false,
     }
 }
 
@@ -714,14 +981,13 @@ pub trait TurnJournal: Send + Sync {
     fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()>;
     fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()>;
 
-    /// Acknowledge only an explicitly persisted authored origin, under the
-    /// original active Turn's owner and parent. Legacy journals cannot encode
-    /// this evidence: never translate it to Assistant or ordinary ToolStarted.
+    /// Return the exact durably acknowledged authored intent record.
+    /// Legacy journals cannot encode this evidence: never synthesize an Assistant.
     fn append_authored_tool_start<'a>(
         &'a self,
         _turn_id: u64,
         _intent: AuthoredToolIntent<'a>,
-    ) -> JournalFuture<'a, ()> {
+    ) -> JournalFuture<'a, ToolRecord> {
         Box::pin(async {
             Err(Error::Denied(
                 "journal does not support authored Tool intents",
@@ -780,6 +1046,7 @@ mod tool_evidence_tests {
 
     fn record(id: &str) -> ToolRecord {
         ToolRecord {
+            authored: None,
             call: ToolCall {
                 id: id.into(),
                 name: "read".into(),

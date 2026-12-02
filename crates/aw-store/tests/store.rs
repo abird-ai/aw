@@ -6427,6 +6427,7 @@ async fn aw_p6_10j_original_tool_receipt_and_hook_visible_projection_remain_dist
         .await
         .unwrap();
     let start = ToolRecord {
+        authored: None,
         call: call.clone(),
         effect: ToolEffect::Read,
         execution_site: "local".into(),
@@ -6782,6 +6783,7 @@ async fn aw_p6_10i_completed_turn_cannot_hide_unknown_provider_or_unfinished_too
                 .await
                 .unwrap();
             let started = ToolRecord {
+                authored: None,
                 call,
                 effect: ToolEffect::Write,
                 execution_site: "local".into(),
@@ -6855,6 +6857,7 @@ async fn aw_p6_10i_final_turn_cannot_forge_or_erase_original_tool_receipt() {
         .await
         .unwrap();
     let intent = ToolRecord {
+        authored: None,
         call,
         effect: ToolEffect::Write,
         execution_site: "local".into(),
@@ -7794,6 +7797,7 @@ async fn aw_p6_10g_tool_receipt_restart_preserves_known_success_or_unknown_witho
                 .await
                 .unwrap();
             let started = ToolRecord {
+                authored: None,
                 call,
                 effect: ToolEffect::Write,
                 execution_site: "local".into(),
@@ -7863,6 +7867,103 @@ async fn aw_p6_10g_tool_receipt_restart_preserves_known_success_or_unknown_witho
         );
         let hints = reopened.recovery_hints(&owner, Some(&session)).unwrap();
         assert!(hints.iter().any(|h| h.actions["effects_unknown"] == true));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn authored_tool_recovery_retains_child_origin_and_factual_receipt() {
+    for child_finished in [false, true] {
+        let temp = Temp::new();
+        let (owner, session, branch, expected) = {
+            let store = SessionStore::open(&temp.0).unwrap();
+            let a = agent().0;
+            let owner = a.actor().clone();
+            let (session, branch) = store
+                .create(&owner, "authored recovery", binding())
+                .unwrap();
+            let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
+            journal
+                .begin(TurnStart {
+                    turn_id: 1,
+                    prompt: "parent".into(),
+                    identity: a.default_identity().unwrap(),
+                })
+                .await
+                .unwrap();
+            let parent = ToolRecord {
+                authored: None,
+                call: ToolCall {
+                    id: "parent".into(),
+                    name: "write".into(),
+                    arguments: serde_json::json!({}),
+                },
+                effect: ToolEffect::Write,
+                execution_site: "local".into(),
+                status: ToolStatus::Running,
+                output: None,
+            };
+            let mut assistant = Message::text(2, Role::Assistant, "");
+            assistant.tool_calls.push(parent.call.clone());
+            journal
+                .append(1, JournalEntry::Assistant { message: assistant })
+                .await
+                .unwrap();
+            let source = ToolSourceEvidence::trusted_host();
+            journal
+                .append(
+                    1,
+                    JournalEntry::ToolStarted {
+                        record: parent.clone(),
+                        source: Some(source.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+            let child = ToolRecord {
+                call: ToolCall {
+                    id: "child".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                },
+                effect: ToolEffect::Read,
+                ..parent.clone()
+            };
+            let mut child = journal
+                .append_authored_tool_start(
+                    1,
+                    aw_agent_core::journal::AuthoredToolIntent {
+                        parent_call_id: &parent.call.id,
+                        record: &child,
+                        source: &source,
+                    },
+                )
+                .await
+                .unwrap();
+            if child_finished {
+                child.status = ToolStatus::Succeeded;
+                child.output = Some(ToolOutput::text("original child result"));
+                journal
+                    .append(
+                        1,
+                        JournalEntry::ToolFinished {
+                            record: child.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                child.status = ToolStatus::Interrupted;
+            }
+            (owner, session.id, branch.id, child)
+        };
+        let reopened = SessionStore::open(&temp.0).unwrap();
+        let (view, _) = reopened.activate(&owner, &session, &branch).unwrap();
+        let turn = &view.history.turns[0];
+        assert_eq!(turn.outcome, Outcome::Failed);
+        assert!(turn.needs_reconciliation);
+        assert_eq!(turn.tool_records[0].status, ToolStatus::Interrupted);
+        assert_eq!(turn.tool_records[1], expected);
     }
 }
 
@@ -8147,6 +8248,7 @@ async fn possible_write_recovery_blocks_other_sessions_at_same_root() {
             1,
             JournalEntry::ToolStarted {
                 record: ToolRecord {
+                    authored: None,
                     call: ToolCall {
                         id: "call1".into(),
                         name: "write".into(),
@@ -8636,6 +8738,7 @@ async fn aw_p6_10k_private_tool_receipt_and_owner_only_export_backup_characteriz
         .await
         .unwrap();
     let original_start = ToolRecord {
+        authored: None,
         call: call.clone(),
         effect: ToolEffect::Read,
         execution_site: "local".into(),
@@ -9268,6 +9371,7 @@ async fn aw_p6_10f_stale_writer_cannot_append_new_original_tool_or_provider_inte
         .await
         .unwrap();
     let intent = |call: ToolCall| ToolRecord {
+        authored: None,
         call,
         effect: ToolEffect::Write,
         execution_site: "local".into(),
@@ -9396,6 +9500,7 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
         .await
         .unwrap();
     let denied = ToolRecord {
+        authored: None,
         call: original.clone(),
         effect: ToolEffect::Write,
         execution_site: "local".into(),
@@ -9495,6 +9600,7 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
     handle.append(2, revision.clone()).await.unwrap();
     assert!(handle.append(2, revision).await.is_err());
     let mut record = ToolRecord {
+        authored: None,
         call: original,
         effect: ToolEffect::Read,
         execution_site: "local".into(),
@@ -9581,6 +9687,7 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
         .await
         .unwrap();
     let child = ToolRecord {
+        authored: None,
         call: ToolCall {
             id: "authored_child".into(),
             ..record.call.clone()
@@ -9589,28 +9696,56 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
     };
     let source = ToolSourceEvidence::trusted_host();
     assert!(handle
-        .append_authored_tool_start(
-            2,
-            aw_agent_core::journal::AuthoredToolIntent {
-                parent_call_id: &record.call.id,
-                record: &child,
-                source: &source,
-            }
-        )
-        .await
-        .is_err());
-    assert!(handle
         .append(
             2,
             JournalEntry::ToolStarted {
-                record: child,
-                source: Some(source),
+                record: child.clone(),
+                source: Some(source.clone()),
             }
         )
         .await
         .is_err());
+    let request = aw_agent_core::journal::AuthoredToolIntent {
+        parent_call_id: &record.call.id,
+        record: &child,
+        source: &source,
+    };
+    let mut child = handle.append_authored_tool_start(2, request).await.unwrap();
+    assert_eq!(
+        child.authored.as_ref().unwrap().parent_call_id,
+        record.call.id
+    );
+    assert!(handle.append_authored_tool_start(2, request).await.is_err());
     record.status = ToolStatus::Succeeded;
     record.output = Some(ToolOutput::text("read completed"));
+    assert!(handle
+        .append(
+            2,
+            JournalEntry::ToolFinished {
+                record: record.clone()
+            }
+        )
+        .await
+        .is_err());
+    child.status = ToolStatus::Succeeded;
+    child.output = Some(ToolOutput::text("authored read completed"));
+    let stripped = ToolRecord {
+        authored: None,
+        ..child.clone()
+    };
+    assert!(handle
+        .append(2, JournalEntry::ToolFinished { record: stripped })
+        .await
+        .is_err());
+    handle
+        .append(
+            2,
+            JournalEntry::ToolFinished {
+                record: child.clone(),
+            },
+        )
+        .await
+        .unwrap();
     handle
         .append(
             2,
@@ -9629,25 +9764,49 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
         )
         .await
         .is_err());
-    handle
-        .finish(Turn {
-            id: 2,
-            prompt: "approved revision".into(),
-            answer: "completed".into(),
-            model: identity.model.clone(),
-            profile: identity.account_id.clone(),
-            outcome: Outcome::Completed,
-            meta: None,
-            error: None,
-            actor: Some(actor.clone()),
-            tool_records: vec![record],
-            invocations: vec![],
-            context_messages: vec![],
-            needs_reconciliation: false,
-        })
-        .await
-        .unwrap();
+    let turn = Turn {
+        id: 2,
+        prompt: "approved revision".into(),
+        answer: "completed".into(),
+        model: identity.model.clone(),
+        profile: identity.account_id.clone(),
+        outcome: Outcome::Completed,
+        meta: None,
+        error: None,
+        actor: Some(actor.clone()),
+        tool_records: vec![record, child.clone()],
+        invocations: vec![],
+        context_messages: vec![],
+        needs_reconciliation: false,
+    };
+    let mut stripped = turn.clone();
+    stripped.tool_records[1].authored = None;
+    assert!(handle.finish(stripped).await.is_err());
+    handle.finish(turn).await.unwrap();
     let (view, _) = store.activate(&actor, &session.id, &branch.id).unwrap();
+    assert_eq!(view.history.turns[1].tool_records[1], child);
+    let exported = store.export_jsonl(&actor, &session.id).unwrap();
+    let header: serde_json::Value =
+        serde_json::from_slice(exported.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
+    assert_eq!(header["version"], 6);
+    let mut downgrade = Vec::new();
+    let mut lines = std::str::from_utf8(&exported).unwrap().lines().peekable();
+    while let Some(line) = lines.next() {
+        let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+        if lines.peek().is_none() {
+            value["sha256"] = format!("{:x}", Sha256::digest(&downgrade)).into();
+        } else if downgrade.is_empty() {
+            value["version"] = 5.into();
+        }
+        downgrade.extend(serde_json::to_vec(&value).unwrap());
+        downgrade.push(b'\n');
+    }
+    assert!(store.import_jsonl(&actor, &downgrade, binding()).is_err());
+    let (imported, imported_branch) = store.import_jsonl(&actor, &exported, binding()).unwrap();
+    let (imported, _) = store
+        .activate(&actor, &imported.id, &imported_branch.id)
+        .unwrap();
+    assert_eq!(imported.history.turns[1].tool_records[1], child);
     assert!(!view.history.needs_reconciliation);
     assert_eq!(view.history.turns.len(), 2);
 }
@@ -11780,6 +11939,7 @@ async fn aw_p6_9d2b_seed_actual_prior_model_turn(
             .await
             .unwrap();
         let record = ToolRecord {
+            authored: None,
             call,
             effect: if proof == ModelEnqueueFixtureReceipt::WrongEffect {
                 ToolEffect::Read
