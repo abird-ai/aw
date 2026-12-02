@@ -157,6 +157,7 @@ pub struct AuxiliaryExecutor {
     hook_timeout: Duration,
     harness: Option<crate::harness::HarnessExecutionCapture>,
     context_journal: Option<Arc<dyn TurnJournal>>,
+    owner_cancel: Option<crate::CancellationToken>,
 }
 
 impl Default for AuxiliaryExecutor {
@@ -167,6 +168,7 @@ impl Default for AuxiliaryExecutor {
             hook_timeout: Duration::from_secs(15),
             harness: None,
             context_journal: None,
+            owner_cancel: None,
         }
     }
 }
@@ -183,6 +185,7 @@ impl AuxiliaryExecutor {
             hook_timeout,
             harness: None,
             context_journal: None,
+            owner_cancel: None,
         })
     }
 
@@ -203,9 +206,26 @@ impl AuxiliaryExecutor {
         Ok(executor)
     }
 
-    pub(crate) fn with_context_journal(mut self, journal: Option<Arc<dyn TurnJournal>>) -> Self {
+    pub(crate) fn with_agent_context(
+        mut self,
+        journal: Option<Arc<dyn TurnJournal>>,
+        owner: Option<&crate::ExecutionOwnershipScope>,
+    ) -> Self {
         self.context_journal = journal;
+        self.owner_cancel = owner.map(crate::ExecutionOwnershipScope::cancellation);
         self
+    }
+
+    fn check_owner(&self) -> Result<()> {
+        if self
+            .owner_cancel
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     async fn authorize(
@@ -219,7 +239,7 @@ impl AuxiliaryExecutor {
             source.validate_context_as(identity).await?;
         }
         let harness = self.harness.as_ref().map(|h| &h.scope);
-        match started {
+        let kind = match started {
             Some(invocation) => {
                 let kind = journal
                     .revalidate_started(input, invocation, harness)
@@ -229,15 +249,19 @@ impl AuxiliaryExecutor {
                         "auxiliary admission kind differs from original input",
                     ));
                 }
-                Ok(kind)
+                kind
             }
             None => {
                 journal
                     .authorize_with_harness(input, identity, harness)
                     .await?;
-                Ok(None)
+                None
             }
-        }
+        };
+        // A synchronous Hook or journal callback may cancel while the reply
+        // branch is running, before the outer select can poll the signal again.
+        self.check_owner()?;
+        Ok(kind)
     }
 
     /// Execute one admitted auxiliary attempt. A captured nonempty native Prompt
@@ -269,6 +293,15 @@ impl AuxiliaryExecutor {
         let mut sink_reader = selected.reader()?;
         selection_reader.revalidate()?;
         let deadline = tokio::time::Instant::now() + input.timeout;
+        let owner_cancel = self
+            .owner_cancel
+            .as_ref()
+            .map(crate::CancellationToken::cancelled);
+        tokio::pin!(cancel, owner_cancel);
+        let cancel = crate::cancellation::cancelled_with(
+            cancel.as_mut(),
+            owner_cancel.as_mut().as_pin_mut(),
+        );
         tokio::pin!(cancel);
         let prepare = async {
             self.authorize(input, selected.identity(), journal, None)
@@ -483,8 +516,8 @@ impl AuxiliaryExecutor {
                     result = validate => result,
                 }
             } else {
-                selection_reader
-                    .revalidate()
+                self.check_owner()
+                    .and_then(|()| selection_reader.revalidate())
                     .and_then(|()| input.validate())
             };
             if let Err(error) = gate {

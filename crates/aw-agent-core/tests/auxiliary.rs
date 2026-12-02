@@ -260,6 +260,56 @@ async fn output_limit_and_settlement_failure_never_publish_success() {
     );
 }
 
+#[tokio::test]
+async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() {
+    struct CancelAt(DecisionPhase, CancellationToken);
+    impl Extension for CancelAt {
+        fn name(&self) -> &str {
+            "cancel-aux"
+        }
+
+        fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+            Box::pin(async move {
+                if matches!(event, HookEvent::Step { phase, .. } if phase == self.0) {
+                    self.1.cancel();
+                }
+                Ok(HookFlow::Next(Some(event)))
+            })
+        }
+    }
+    for phase in [DecisionPhase::Before, DecisionPhase::After] {
+        let (mut agent, calls, _, journal) = setup(false, false, false);
+        let token = CancellationToken::new();
+        agent
+            .bind_execution_scope(
+                ExecutionOwnershipScope::from_trusted_host("/owner", token.clone()).unwrap(),
+            )
+            .unwrap();
+        agent
+            .register_host_extension(Arc::new(CancelAt(phase, token)))
+            .unwrap();
+        let result = agent
+            .auxiliary_executor()
+            .unwrap()
+            .execute(&selected(&agent), &input(4096), &journal, pending())
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Cancelled);
+        assert!(result.text.is_empty());
+        let paid = phase == DecisionPhase::After;
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(paid));
+        let receipts = journal.finished.lock().unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            receipts[0]
+                .meta
+                .as_ref()
+                .and_then(|m| m.usage.output_tokens),
+            paid.then_some(3)
+        );
+    }
+}
+
 struct SourceJournal(Arc<AtomicBool>);
 impl TurnJournal for SourceJournal {
     fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {

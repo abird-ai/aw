@@ -469,7 +469,7 @@ impl Agent {
                 crate::AuxiliaryExecutor::new(self.extensions.clone(), self.options.hook_timeout)?
             }
         };
-        Ok(executor.with_context_journal(self.journal.clone()))
+        Ok(executor.with_agent_context(self.journal.clone(), self.execution_scope.as_ref()))
     }
 
     pub fn summary_executor(&self) -> Result<crate::SummaryExecutor> {

@@ -351,6 +351,19 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         ["host", "host"],
         "fixed Prompt preparation runs once per original auxiliary input"
     );
+    let owner_cancel = aw_agent_core::CancellationToken::new();
+    native_agent
+        .bind_execution_scope(
+            aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
+                &reference,
+                owner_cancel.clone(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let scoped_executor = native_agent.auxiliary_executor().unwrap();
+    // Releasing the Agent's temporary binding does not retarget a captured executor.
+    native_agent.clear_execution_scope();
     let original_executor = native_agent.auxiliary_executor().unwrap();
     assert_eq!(native_agent.turns().len(), 1);
     let original_nodes = store.tree(&owner, &session.id).unwrap().len();
@@ -435,13 +448,12 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         session.id.clone(),
         branch.name.clone(),
     );
-    let prompt_cancel = tokio::sync::Notify::new();
     let prompt_cancelled = {
-        let run = original_executor.execute(
+        let run = scoped_executor.execute(
             &selected,
             &side_input,
             &prompt_journal,
-            prompt_cancel.notified(),
+            std::future::pending(),
         );
         tokio::pin!(run);
         tokio::select! {
@@ -485,7 +497,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             ),
             Err(Error::Conflict(_))
         ));
-        prompt_cancel.notify_one();
+        owner_cancel.cancel();
         run.await.unwrap()
     };
     assert_eq!(prompt_cancelled.outcome, Outcome::Cancelled);
@@ -497,6 +509,17 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         .unwrap();
     assert_eq!(prompt_receipt.outcome, Some(Outcome::Cancelled));
     assert!(prompt_receipt.meta.is_none());
+
+    assert!(matches!(
+        scoped_executor
+            .execute(&selected, &side_input, &journal, std::future::pending())
+            .await,
+        Err(Error::Cancelled)
+    ));
+    assert!(
+        journal.operation.lock().unwrap().is_none(),
+        "no new intent after causal cancellation"
+    );
 
     let mut malformed_tail = side_input.clone();
     malformed_tail.messages.last_mut().unwrap().role = Role::Assistant;
@@ -1077,6 +1100,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     ));
     drop((native_agent, other_agent, fresh_agent));
     drop((
+        scoped_executor,
         original_executor,
         future_executor,
         other_executor,
