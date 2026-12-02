@@ -1175,7 +1175,7 @@ impl Router {
                 }
             })
             .map(|record| {
-                json!({
+                let mut row = json!({
                     "turn": turn.id,
                     "kind": "tool_call",
                     "id": record.call.id,
@@ -1185,7 +1185,13 @@ impl Router {
                     // Arguments are intentionally omitted until current resource
                     // disclosure can be revalidated independently.
                     "arguments_redacted": true,
-                })
+                });
+                // Same-Turn identity only; the authored source is not part of
+                // this redacted history view.
+                if let Some(origin) = &record.authored {
+                    row["authored_parent_call_id"] = json!(origin.parent_call_id);
+                }
+                row
             })
             .collect()
     }

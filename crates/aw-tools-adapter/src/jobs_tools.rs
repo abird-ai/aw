@@ -7,7 +7,7 @@ use crate::{
     },
     finite_job_ack::{FiniteJobAckThrough, FiniteJobFinish},
     finite_job_cancel::FiniteJobCancel,
-    finite_job_get::FiniteJobGet,
+    finite_job_get::JobsGet,
     finite_job_read::{FiniteJobRead, JobReadEncoding},
     finite_job_send::{FiniteJobInput, FiniteJobSend},
     job_control,
@@ -24,6 +24,13 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 const MAX_WAIT_MS: u64 = 30_000;
+
+pub(crate) fn job_reference(reference: &str) -> Result<&str> {
+    if reference.is_empty() || reference.len() > 2048 || reference.chars().any(char::is_control) {
+        return Err(Error::Denied("invalid execution ref"));
+    }
+    Ok(reference)
+}
 
 pub(crate) fn parse_event_rules(value: &Value) -> Result<EventRuleSet> {
     let events = value
@@ -101,11 +108,7 @@ impl JobsTool {
             Some(Value::String(reference)) => reference.as_str(),
             _ => return Err(Error::Denied("jobs_* requires a valid ref")),
         };
-        if reference.is_empty() || reference.len() > 2048 || reference.chars().any(char::is_control)
-        {
-            return Err(Error::Denied("invalid execution ref"));
-        }
-        Ok(reference)
+        job_reference(reference)
     }
 
     fn list_request(arguments: &Value) -> Result<(Option<ListAnchor<'_>>, JobsList<'_>)> {
@@ -650,25 +653,31 @@ impl Tool for JobsTool {
                     };
                 }
                 JobsKind::Get => {
-                    let reference = Self::reference(arguments, true)?.to_owned();
-                    let revision = Self::revision(arguments)?;
-                    let wait_ms = arguments
-                        .get("wait_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    let request = JobsGet {
+                        reference: Self::reference(arguments, true)?,
+                        revision: Self::revision(arguments)?,
+                        wait_ms: arguments
+                            .get("wait_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        tail: arguments
+                            .get("tail")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| usize::try_from(value).ok()),
+                    };
                     if let Some(router) = self.runtime.agent_jobs_router()? {
                         if let Some(output) = router
                             .get(
                                 &ctx,
                                 AgentJobGet {
-                                    reference: reference.clone(),
-                                    revision,
-                                    wait_ms,
+                                    reference: request.reference.to_owned(),
+                                    revision: request.revision,
+                                    wait_ms: request.wait_ms,
                                 },
                             )
                             .await?
                         {
-                            if arguments.get("tail").and_then(Value::as_u64).unwrap_or(0) != 0 {
+                            if request.tail.unwrap_or(0) != 0 {
                                 return Err(Error::Denied(
                                     "Agent/Turn status does not have Process tails",
                                 ));
@@ -677,19 +686,7 @@ impl Tool for JobsTool {
                         }
                     }
                     self.runtime
-                        .get_finite_with_host(
-                            &ctx,
-                            &host,
-                            FiniteJobGet {
-                                reference: &reference,
-                                revision,
-                                wait_ms,
-                                tail: arguments
-                                    .get("tail")
-                                    .and_then(Value::as_u64)
-                                    .and_then(|value| usize::try_from(value).ok()),
-                            },
-                        )
+                        .get_finite_with_host(&ctx, &host, request)
                         .await?
                 }
                 JobsKind::Read => {

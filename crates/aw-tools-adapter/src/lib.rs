@@ -16,6 +16,7 @@ mod exposure;
 pub mod finite_job_ack;
 pub mod finite_job_cancel;
 pub mod finite_job_get;
+pub use finite_job_get::JobsGet;
 pub mod finite_job_read;
 pub mod finite_job_send;
 pub mod finite_job_subscribe;

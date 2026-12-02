@@ -1475,6 +1475,333 @@ async fn jobs_get_observes_a_settled_turn_during_the_next_prompt() {
     }
 }
 
+#[tokio::test]
+async fn authored_native_history_read_preserves_redacted_causal_identity() {
+    struct HistorySummary(OnceLock<Arc<AuthoredReadScope>>);
+    impl Tool for HistorySummary {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "history_summary".into(),
+                description: "Count tool receipts for a settled Agent Turn".into(),
+                parameters: json!({"type":"object","properties":{"ref":{"type":"string"}},
+                    "required":["ref"],"additionalProperties":false}),
+                effect: ToolEffect::Read,
+            }
+        }
+        fn validate(&self, arguments: &Value) -> Result<()> {
+            if arguments.as_object().is_some_and(|obj| obj.len() == 1)
+                && arguments["ref"].as_str().is_some_and(|r| !r.is_empty())
+            {
+                Ok(())
+            } else {
+                Err(Error::Denied("expected a settled Turn reference"))
+            }
+        }
+        fn authored_read_scope(&self) -> Option<Arc<AuthoredReadScope>> {
+            self.0.get().cloned()
+        }
+        fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+            Box::pin(async { Err(Error::Denied("scoped history Read required")) })
+        }
+        fn execute_with_read<'a>(
+            &'a self,
+            _: ToolContext,
+            arguments: &'a Value,
+            port: &'a mut NativeReadPort<'_>,
+        ) -> ToolFuture<'a> {
+            Box::pin(async move {
+                let receipt = port
+                    .call_record(
+                        "jobs_read",
+                        json!({"ref": arguments["ref"], "view":"tool_calls"}),
+                    )
+                    .await?;
+                let output = receipt
+                    .output
+                    .as_ref()
+                    .ok_or(Error::Protocol("history receipt missing output"))?;
+                if output.is_error || output.truncated || output.content.contains("more cursor=") {
+                    return Err(Error::Denied("complete Tool history unavailable"));
+                }
+                let count = output.content.lines().count();
+                assert_eq!(
+                    port.targets().collect::<Vec<_>>(),
+                    ["jobs_read", "jobs_get"]
+                );
+                let request = aw_tools_adapter::JobsGet {
+                    tail: Some(0), // Metadata only, even on a host with a default Process tail.
+                    ..aw_tools_adapter::JobsGet::new(arguments["ref"].as_str().unwrap())
+                };
+                let status = port.call_typed(request).await?;
+                if !status.output.as_ref().is_some_and(|output| {
+                    !output.is_error && !output.truncated && output.content.contains("turn settled")
+                }) {
+                    return Err(Error::Denied("expected settled Turn"));
+                }
+                assert!(matches!(
+                    port.call_typed(request).await,
+                    Err(Error::Denied(
+                        "authored Read scope exhausted or interrupted"
+                    ))
+                ));
+                Ok(ToolOutput::text(format!("{count} tool receipts")))
+            })
+        }
+    }
+
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut target = JournalAgent::start(
+        &root,
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(0, "payload.txt"),
+    )
+    .await;
+    target
+        .agent
+        .permit_registered_host_tool(actor.clone(), "read")
+        .unwrap();
+    target
+        .script
+        .then("read", json!({"path":"payload.txt","numbered":false}));
+    let seed = target
+        .agent
+        .prompt("seed history", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(seed.outcome, Outcome::Completed, "{:?}", seed.error);
+    assert!(seed.tool_records[0]
+        .output
+        .as_ref()
+        .unwrap()
+        .content
+        .contains("private payload"));
+    let target_turn = format!("{}/t:{}", agent_ref(&target.binding), seed.id);
+
+    // Public host composition and the original jobs_read registration. No
+    // fixture leaf, substitute JobRuntime or default authored consumer.
+    let script = Script::with_calls(Vec::new());
+    let mut options = LocalToolOptions::new(&root.0, ToolMode::ReadOnly);
+    options.selected_tools = vec![
+        "read".into(),
+        "batch".into(),
+        "jobs_read".into(),
+        "jobs_get".into(),
+    ];
+    options.agent_jobs.replace(router).unwrap();
+    let configured = aw_host::LocalHost::new(actor.clone(), &options)
+        .configure_with_runtime(
+            Agent::builder(script.clone(), AgentOptions::new("fixture", "model")).account(
+                AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
+                actor.clone(),
+                "local",
+            ),
+        )
+        .unwrap();
+    let mut agent = configured.builder.build().unwrap();
+    let summary = Arc::new(HistorySummary(OnceLock::new()));
+    // Composition requires the finite constructor; execution does not.
+    let unneeded = agent
+        .registered_tool_names()
+        .into_iter()
+        .filter(|name| !matches!(name.as_str(), "jobs_read" | "jobs_get"));
+    agent
+        .revoke_registered_source_tools(&actor, unneeded, &ToolSource::trusted_host())
+        .unwrap();
+    agent.register_host_tool(summary.clone()).unwrap();
+    let authority = agent.tool_binding_authority();
+    for (targets, limit) in [
+        (&["jobs_read", "jobs_read"][..], 2),
+        (&["jobs_read", "history_summary"][..], 2),
+        (&["jobs_read", "batch"][..], 2),
+        (&["jobs_read"][..], 0),
+    ] {
+        assert!(authority
+            .authorize_authored_reads("history_summary", targets, limit)
+            .is_err());
+    }
+    assert!(summary
+        .0
+        .set(
+            authority
+                .authorize_authored_reads("history_summary", &["jobs_read", "jobs_get"], 2)
+                .unwrap()
+        )
+        .is_ok());
+    let (session, branch) = store
+        .create(&actor, "summary Agent", root.binding())
+        .unwrap();
+    let binding = store
+        .agent_binding(&actor, &session.id, &branch.id)
+        .unwrap();
+    let (view, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
+    agent
+        .load_history(view.history, Some(Arc::new(journal)))
+        .unwrap();
+    agent
+        .bind_execution_owner(
+            store
+                .agent_execution_binding(&actor, &agent_ref(&binding))
+                .unwrap(),
+        )
+        .unwrap();
+    let owner = Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent).unwrap();
+    script.then("history_summary", json!({"ref":target_turn}));
+    let accepted = owner
+        .submit_bound_text(&agent, "summarize history")
+        .unwrap();
+    let turn = owner
+        .run_once(&mut agent, |_| Ok(()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.id, accepted.admission.turn_id);
+    assert_eq!(
+        owner.fact(&accepted.admission.request_id).unwrap().state,
+        aw_store::InputAdmissionState::Settled
+    );
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    let [parent, child, status] = turn.tool_records.as_slice() else {
+        panic!("expected parent and two authored children");
+    };
+    assert_eq!(parent.call.name, "history_summary");
+    assert_eq!(
+        parent.output.as_ref().unwrap(),
+        &ToolOutput::text("1 tool receipts")
+    );
+    assert_eq!(child.call.name, "jobs_read");
+    assert_eq!(child.status, ToolStatus::Succeeded);
+    assert_eq!(status.call.name, "jobs_get");
+    assert_eq!(
+        status.call.arguments,
+        json!({"ref": target_turn, "tail": 0})
+    );
+    assert_eq!(status.status, ToolStatus::Succeeded);
+    assert_ne!(child.call.id, status.call.id);
+    assert_eq!(child.authored, status.authored);
+    let seed_row: Value = serde_json::from_str(&child.output.as_ref().unwrap().content).unwrap();
+    assert_eq!(seed_row["id"], seed.tool_records[0].call.id);
+    assert_eq!(seed_row["tool"], "read");
+    assert_eq!(seed_row["arguments_redacted"], true);
+    assert!(seed_row.get("authored_parent_call_id").is_none());
+    assert!(!child
+        .output
+        .as_ref()
+        .unwrap()
+        .content
+        .contains("private payload"));
+    assert!(!child
+        .output
+        .as_ref()
+        .unwrap()
+        .content
+        .contains("payload.txt"));
+    assert_eq!(
+        child.authored.as_ref().unwrap().parent_call_id,
+        parent.call.id
+    );
+    assert_eq!(
+        child.authored.as_ref().unwrap().source,
+        ToolSourceEvidence::from_source(&ToolSource::trusted_host())
+    );
+    assert_eq!(
+        turn.context_messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .count(),
+        1
+    );
+    assert_eq!(
+        turn.context_messages
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .unwrap()
+            .tool_call_id
+            .as_deref(),
+        Some(parent.call.id.as_str())
+    );
+
+    let restored = store
+        .read_agent_branch_view(&actor, &session.id, &branch.id)
+        .unwrap();
+    assert_eq!(
+        restored.history.turns.last().unwrap().tool_records,
+        turn.tool_records
+    );
+    target
+        .agent
+        .permit_registered_host_tool(actor.clone(), "jobs_read")
+        .unwrap();
+    let summary_turn = format!("{}/t:{}", agent_ref(&binding), turn.id);
+    let page = target
+        .observe(
+            "jobs_read",
+            json!({"ref":summary_turn, "view":"tool_calls"}),
+        )
+        .await;
+    let rows: Vec<Value> = page
+        .content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    let provenance = &rows[0]["provenance"];
+    assert_eq!(
+        rows[0],
+        json!({"turn":turn.id,"kind":"tool_call","id":parent.call.id,
+        "tool":parent.call.name,"status":"succeeded","provenance":provenance,"arguments_redacted":true})
+    );
+    assert_eq!(
+        rows[1],
+        json!({"turn":turn.id,"kind":"tool_call","id":child.call.id,
+        "tool":child.call.name,"status":"succeeded","provenance":provenance,"arguments_redacted":true,
+        "authored_parent_call_id":parent.call.id})
+    );
+    assert_eq!(
+        rows[2],
+        json!({"turn":turn.id,"kind":"tool_call","id":status.call.id,
+        "tool":status.call.name,"status":"succeeded","provenance":provenance,"arguments_redacted":true,
+        "authored_parent_call_id":parent.call.id})
+    );
+    let filtered = target
+        .observe(
+            "jobs_read",
+            json!({"ref":summary_turn,
+        "filter":{"tool_calls":true,"tools":["jobs_read"]}}),
+        )
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&filtered.content).unwrap(),
+        rows[1]
+    );
+
+    // Captured second registration is not a current grant. First sibling's
+    // completed factual receipt must survive the second leaf's refusal.
+    agent
+        .revoke_registered_source_tool(&actor, "jobs_get", &ToolSource::trusted_host())
+        .unwrap();
+    script.then("history_summary", json!({"ref":target_turn}));
+    let denied = agent
+        .prompt("revoked child grant", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(denied.outcome, Outcome::Failed);
+    let [parent, first] = denied.tool_records.as_slice() else {
+        panic!("expected original parent and only the first sibling");
+    };
+    assert!(parent.authored.is_none());
+    assert_eq!(first.call.name, "jobs_read");
+    assert_eq!(first.status, ToolStatus::Succeeded);
+    assert_eq!(
+        first.authored.as_ref().unwrap().parent_call_id,
+        parent.call.id
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {

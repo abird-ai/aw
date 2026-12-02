@@ -1,4 +1,4 @@
-//! Typed finite Job status through the original runtime and Job owner.
+//! Typed Jobs Get request and the original finite status owner.
 
 use crate::{
     finite_job_ack::append_finite_provenance,
@@ -7,7 +7,7 @@ use crate::{
     job_runtime::{JobPayloadRead, JobRuntime},
     Error, Result,
 };
-use aw_agent_core::{ToolContext, ToolOutput};
+use aw_agent_core::{AuthoredReadRequest, ToolContext, ToolOutput};
 use aw_tools::filesystem::{
     job::Lifecycle,
     job_manager::{
@@ -16,11 +16,13 @@ use aw_tools::filesystem::{
 };
 use std::sync::Arc;
 
-/// One finite Job or node observation. Status does not grant payload access.
+/// Status on the original jobs_get route. Agent/Turn status has no Process
+/// tails; finite payload still requires its own authority.
 #[derive(Clone, Copy, Debug)]
-pub struct FiniteJobGet<'a> {
+pub struct JobsGet<'a> {
     pub reference: &'a str,
-    /// Compatibility input only: finite waits end on settlement or deadline,
+    /// Agent/Turn revision, or compatibility input for finite Jobs.
+    /// Finite waits end on settlement or deadline,
     /// not on a revision change or the arrival of output.
     pub revision: Option<u64>,
     pub wait_ms: u64,
@@ -29,7 +31,10 @@ pub struct FiniteJobGet<'a> {
     pub tail: Option<usize>,
 }
 
-impl<'a> FiniteJobGet<'a> {
+/// Existing finite-only entry point uses the same request.
+pub use JobsGet as FiniteJobGet;
+
+impl<'a> JobsGet<'a> {
     pub fn new(reference: &'a str) -> Self {
         Self {
             reference,
@@ -37,6 +42,25 @@ impl<'a> FiniteJobGet<'a> {
             wait_ms: 0,
             tail: None,
         }
+    }
+}
+
+impl AuthoredReadRequest for JobsGet<'_> {
+    const TOOL_NAME: &'static str = "jobs_get";
+
+    fn into_arguments(self) -> Result<serde_json::Value> {
+        let mut args =
+            serde_json::json!({"ref": crate::jobs_tools::job_reference(self.reference)?});
+        if let Some(revision) = self.revision {
+            args["rev"] = revision.into();
+        }
+        if self.wait_ms != 0 {
+            args["wait_ms"] = self.wait_ms.into();
+        }
+        if let Some(tail) = self.tail {
+            args["tail"] = tail.into();
+        }
+        Ok(args)
     }
 }
 
@@ -67,10 +91,7 @@ impl JobRuntime {
             wait_ms,
             tail,
         } = request;
-        if reference.is_empty() || reference.len() > 2048 || reference.chars().any(char::is_control)
-        {
-            return Err(Error::Denied("invalid execution ref"));
-        }
+        crate::jobs_tools::job_reference(reference)?;
         if revision == Some(0) {
             return Err(Error::Denied("invalid Job revision"));
         }

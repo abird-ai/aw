@@ -238,6 +238,10 @@ pub struct ToolCall {
 }
 impl ToolCall {
     pub fn validate_envelope(&self) -> Result<()> {
+        self.validated_argument_bytes().map(|_| ())
+    }
+
+    pub(crate) fn validated_argument_bytes(&self) -> Result<usize> {
         for s in [&self.id, &self.name] {
             if s.is_empty()
                 || s.len() > 128
@@ -248,15 +252,17 @@ impl ToolCall {
                 return Err(Error::Protocol("invalid tool-call ID/name"));
             }
         }
-        if !self.arguments.is_object()
-            || serde_json::to_vec(&self.arguments)
-                .map_err(|_| Error::Protocol("invalid tool arguments"))?
-                .len()
-                > MAX_TOOL_ARGUMENT_BYTES
-        {
-            return Err(Error::Limit("tool arguments must be a bounded JSON object"));
+        const INVALID: Error = Error::Limit("tool arguments must be a bounded JSON object");
+        if !self.arguments.is_object() {
+            return Err(INVALID);
         }
-        Ok(())
+        let bytes = serde_json::to_vec(&self.arguments)
+            .map_err(|_| Error::Protocol("invalid tool arguments"))?
+            .len();
+        if bytes > MAX_TOOL_ARGUMENT_BYTES {
+            return Err(INVALID);
+        }
+        Ok(bytes)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -680,7 +686,7 @@ pub trait Tool: Send + Sync {
     fn can_run_parallel(&self, _first: &Value, _second: &Value) -> bool {
         false
     }
-    /// An explicit host-selected, registration-bound Read target. Ordinary
+    /// An explicit host-selected, registration-bound Read scope. Ordinary
     /// Tools have no authored invocation port.
     fn authored_read_scope(&self) -> Option<Arc<AuthoredReadScope>> {
         None
@@ -1158,18 +1164,38 @@ impl ToolRegistry {
     }
 }
 
+/// A native request for a Read Tool with an existing encoded call contract.
+/// The codec supplies only the original Tool arguments, never an ID, receipt,
+/// grant or implementation. Pure native components do not need this codec.
+pub trait AuthoredReadRequest {
+    const TOOL_NAME: &'static str;
+    /// Inert encoding only. The selected Tool still validates the full object.
+    fn into_arguments(self) -> Result<Value>;
+}
+
 /// Explicit native read-call scope. Weak registration pins avoid cycles when
 /// Tools retain scopes; neither discovery nor this selection grants effects.
 pub struct AuthoredReadScope {
     authority: WeakToolBindingAuthority,
     parent: String,
     parent_registration: Weak<()>,
-    target: String,
-    target_registration: Weak<()>,
+    targets: Box<[(String, Weak<()>)]>,
+    max_calls: u32,
 }
 impl AuthoredReadScope {
+    /// First explicitly selected target; retained for singleton callers.
+    /// Dispatch always requires an exact name, even for a singleton.
     pub fn target(&self) -> &str {
-        &self.target
+        &self.targets[0].0
+    }
+
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.targets.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// Ceiling on admitted children per parent callback, not additional Turn capacity.
+    pub fn max_calls(&self) -> u32 {
+        self.max_calls
     }
 
     pub(crate) fn validate_for(
@@ -1183,8 +1209,11 @@ impl AuthoredReadScope {
             || !registry.tools.get(parent).is_some_and(|entry| {
                 self.parent_registration.as_ptr() == Arc::as_ptr(&entry.registration)
             })
-            || !registry.tools.get(&self.target).is_some_and(|entry| {
-                self.target_registration.as_ptr() == Arc::as_ptr(&entry.registration)
+            || self.targets.iter().any(|(name, registration)| {
+                registry
+                    .tools
+                    .get(name)
+                    .is_none_or(|entry| registration.as_ptr() != Arc::as_ptr(&entry.registration))
             })
         {
             return Err(Error::Denied(
@@ -1673,13 +1702,33 @@ impl Default for ToolBindingAuthority {
     }
 }
 impl ToolBindingAuthority {
-    /// Host selects one exact native Read leaf for one exact parent Tool.
+    /// Host selects one exact native Read leaf, for one admitted child.
     /// Selection alone grants no effect and cannot outlive either registration.
     pub fn authorize_authored_read(
         &self,
         parent: &str,
         target: &str,
     ) -> Result<Arc<AuthoredReadScope>> {
+        self.authorize_authored_reads(parent, &[target], 1)
+    }
+
+    /// Select exact native Read leaves and an explicit per-callback ceiling.
+    /// Calls are sequential; repeat calls to a selected leaf count separately.
+    /// This never extends the original Turn capacity, deadline or current grants.
+    pub fn authorize_authored_reads(
+        &self,
+        parent: &str,
+        targets: &[&str],
+        max_calls: u32,
+    ) -> Result<Arc<AuthoredReadScope>> {
+        if targets.is_empty() || targets.len() > 32 {
+            return Err(Error::Limit(
+                "authored Read requires 1 to 32 selected targets",
+            ));
+        }
+        if max_calls == 0 || max_calls > aw_agent_kernel::turn::MAX_CALLS {
+            return Err(Error::Limit("invalid authored Read call ceiling"));
+        }
         let view = self
             .inner
             .view
@@ -1690,29 +1739,39 @@ impl ToolBindingAuthority {
             .tools
             .get(parent)
             .ok_or(Error::Denied("authored parent is not registered"))?;
-        let target_entry = view
-            .registry
-            .tools
-            .get(target)
-            .ok_or(Error::Denied("authored Read target is not registered"))?;
-        if parent == target
-            || Arc::ptr_eq(&parent_entry.tool, &target_entry.tool)
-            || parent_entry.source != ToolSource::trusted_host()
-            || target_entry.source != ToolSource::trusted_host()
-            || parent_entry.claim_route.is_some()
-            || target_entry.claim_route.is_some()
-            || target_entry.spec.effect != ToolEffect::Read
-        {
+        if parent_entry.source != ToolSource::trusted_host() || parent_entry.claim_route.is_some() {
             return Err(Error::Denied(
-                "authored Read requires distinct native non-claim registrations",
+                "authored Read requires native non-claim parent",
             ));
+        }
+        let mut selected = Vec::with_capacity(targets.len());
+        for (index, &target) in targets.iter().enumerate() {
+            if targets[..index].contains(&target) {
+                return Err(Error::Conflict("duplicate authored Read target"));
+            }
+            let entry = view
+                .registry
+                .tools
+                .get(target)
+                .ok_or(Error::Denied("authored Read target is not registered"))?;
+            if parent == target
+                || Arc::ptr_eq(&parent_entry.tool, &entry.tool)
+                || entry.source != ToolSource::trusted_host()
+                || entry.claim_route.is_some()
+                || entry.spec.effect != ToolEffect::Read
+            {
+                return Err(Error::Denied(
+                    "authored Read requires distinct native non-claim registrations",
+                ));
+            }
+            selected.push((target.to_owned(), Arc::downgrade(&entry.registration)));
         }
         Ok(Arc::new(AuthoredReadScope {
             authority: self.downgrade(),
             parent: parent.to_owned(),
             parent_registration: Arc::downgrade(&parent_entry.registration),
-            target: target.to_owned(),
-            target_registration: Arc::downgrade(&target_entry.registration),
+            targets: selected.into_boxed_slice(),
+            max_calls,
         }))
     }
 

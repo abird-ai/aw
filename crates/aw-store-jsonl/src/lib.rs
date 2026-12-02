@@ -2500,7 +2500,42 @@ mod tests {
                 },
             ))
             .unwrap();
+            let sibling = ToolRecord {
+                call: ToolCall {
+                    id: "sibling".into(),
+                    ..parent.call.clone()
+                },
+                authored: None,
+                status: ToolStatus::Running,
+                output: None,
+                ..parent.clone()
+            };
+            let mut sibling = block_on(journal.append_authored_tool_start(
+                1,
+                AuthoredToolIntent {
+                    parent_call_id: &parent.call.id,
+                    record: &sibling,
+                    source: &source,
+                },
+            ))
+            .unwrap();
+            assert!(block_on(journal.append(
+                1,
+                JournalEntry::ToolFinished {
+                    record: parent.clone()
+                },
+            ))
+            .is_err());
             if !recover {
+                sibling.status = ToolStatus::Succeeded;
+                sibling.output = Some(ToolOutput::text("second result"));
+                block_on(journal.append(
+                    1,
+                    JournalEntry::ToolFinished {
+                        record: sibling.clone(),
+                    },
+                ))
+                .unwrap();
                 block_on(journal.append(
                     1,
                     JournalEntry::ToolFinished {
@@ -2518,7 +2553,7 @@ mod tests {
                     meta: None,
                     error: None,
                     actor: Some(actor.clone()),
-                    tool_records: vec![parent, child.clone()],
+                    tool_records: vec![parent, child.clone(), sibling.clone()],
                     invocations: vec![],
                     context_messages: vec![],
                     needs_reconciliation: false,
@@ -2543,7 +2578,12 @@ mod tests {
                 .unwrap();
             }
             let view = cursor.view().unwrap();
+            if recover {
+                sibling.status = ToolStatus::Interrupted;
+            }
+            assert_eq!(view.history.turns[0].tool_records.len(), 3);
             assert_eq!(view.history.turns[0].tool_records[1], child);
+            assert_eq!(view.history.turns[0].tool_records[2], sibling);
             assert_eq!(
                 view.history.turns[0].outcome,
                 if recover {
@@ -2564,7 +2604,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(header["version"], 3);
-            assert_eq!(fork.view().unwrap().history.turns[0].tool_records[1], child);
+            assert_eq!(
+                fork.view().unwrap().history.turns[0].tool_records,
+                view.history.turns[0].tool_records
+            );
             drop(fork);
             drop(cursor);
             drop(store);

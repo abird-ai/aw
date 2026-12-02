@@ -13927,7 +13927,21 @@ mod native_authored_read {
         }
     }
 
-    struct Parent(OnceLock<Arc<AuthoredReadScope>>);
+    // Independently authored native input; only the original Tool/journal
+    // boundary needs an encoding, not the input type itself.
+    struct LeafValue(u32);
+    impl AuthoredReadRequest for LeafValue {
+        const TOOL_NAME: &'static str = "leaf_read";
+
+        fn into_arguments(self) -> aw_agent_core::Result<Value> {
+            Ok(json!({"value": self.0}))
+        }
+    }
+
+    struct Parent {
+        scope: OnceLock<Arc<AuthoredReadScope>>,
+        result_ceiling: usize,
+    }
     impl Tool for Parent {
         fn spec(&self) -> ToolSpec {
             spec("parent_read")
@@ -13936,7 +13950,10 @@ mod native_authored_read {
             Ok(())
         }
         fn authored_read_scope(&self) -> Option<Arc<AuthoredReadScope>> {
-            self.0.get().cloned()
+            self.scope.get().cloned()
+        }
+        fn result_ceiling_bytes(&self) -> usize {
+            self.result_ceiling
         }
         fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
             Box::pin(async { panic!("scoped Tool must be a singleton") })
@@ -13950,8 +13967,27 @@ mod native_authored_read {
             Box::pin(async move {
                 assert_eq!(port.target(), "leaf_read");
                 assert!(port.call("parent_read", json!({})).await.is_err());
-                let output = port.call("leaf_read", json!({"value": 42})).await?;
-                assert!(port.call("leaf_read", json!({})).await.is_err());
+                // A typed request is not schema approval and consumes no
+                // child slot if the registered Tool rejects its arguments.
+                assert!(matches!(
+                    port.call_typed(LeafValue(0)).await,
+                    Err(Error::Denied("unexpected leaf arguments"))
+                ));
+                let mut output = port
+                    .call_typed(LeafValue(42))
+                    .await?
+                    .output
+                    .clone()
+                    .unwrap();
+                for _ in 1..self.scope.get().unwrap().max_calls() {
+                    output = port.call("leaf_read", json!({"value": 42})).await?;
+                }
+                assert!(matches!(
+                    port.call("leaf_read", json!({"value": 42})).await,
+                    Err(Error::Denied(
+                        "authored Read scope exhausted or interrupted"
+                    ))
+                ));
                 Ok(output)
             })
         }
@@ -13960,7 +13996,7 @@ mod native_authored_read {
     struct Leaf {
         count: Arc<AtomicUsize>,
         entered: Arc<Notify>,
-        slow: bool,
+        slow_on: Option<usize>,
     }
     impl Tool for Leaf {
         fn spec(&self) -> ToolSpec {
@@ -13978,9 +14014,9 @@ mod native_authored_read {
                 assert_eq!(context.turn_id, 1);
                 assert!(context.call_id.starts_with("aw:authored:"));
                 assert!(context.result_budget_bytes >= 512);
-                self.count.fetch_add(1, Ordering::SeqCst);
-                self.entered.notify_one();
-                if self.slow {
+                let ordinal = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.slow_on == Some(ordinal) {
+                    self.entered.notify_one();
                     return pending().await;
                 }
                 Ok(ToolOutput::text("42"))
@@ -14002,6 +14038,8 @@ mod native_authored_read {
         inner: Arc<SessionHandle>,
         at: CancelAt,
         signal: Arc<Notify>,
+        child: usize,
+        acknowledgements: AtomicUsize,
     }
     impl TurnJournal for DelayedAck {
         fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
@@ -14037,7 +14075,8 @@ mod native_authored_read {
         fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
             Box::pin(async move {
                 let pause = self.at == CancelAt::ReceiptAck
-                    && matches!(&entry, JournalEntry::ToolFinished { record } if record.authored.is_some());
+                    && matches!(&entry, JournalEntry::ToolFinished { record } if record.authored.is_some())
+                    && self.acknowledgements.fetch_add(1, Ordering::SeqCst) + 1 == self.child;
                 self.inner.append(turn_id, entry).await?;
                 if pause {
                     self.signal.notify_one();
@@ -14056,7 +14095,9 @@ mod native_authored_read {
                     .inner
                     .append_authored_tool_start(turn_id, intent)
                     .await?;
-                if self.at == CancelAt::IntentAck {
+                if self.at == CancelAt::IntentAck
+                    && self.acknowledgements.fetch_add(1, Ordering::SeqCst) + 1 == self.child
+                {
                     self.signal.notify_one();
                     tokio::task::yield_now().await;
                 }
@@ -14073,18 +14114,30 @@ mod native_authored_read {
 
     #[tokio::test]
     async fn native_authored_read_uses_original_durable_turn_and_cancellation() {
-        for (max_calls, cancel) in [
-            (4, CancelAt::Never),
-            (1, CancelAt::Never),
-            (4, CancelAt::Effect),
-            (4, CancelAt::IntentAck),
-            (4, CancelAt::ReceiptAck),
+        let normal = aw_agent_core::tool::MAX_TOOL_RESULT_BYTES;
+        // Original singleton path, then sequential siblings with the same
+        // Turn limits and cancellation at the second child's actual boundary.
+        for (max_calls, siblings, cancel, result_ceiling, expected_children) in [
+            (4, 1, CancelAt::Never, normal, 1),
+            (1, 1, CancelAt::Never, normal, 0),
+            (4, 1, CancelAt::Effect, normal, 1),
+            (4, 1, CancelAt::IntentAck, normal, 1),
+            (4, 1, CancelAt::ReceiptAck, normal, 1),
+            (4, 2, CancelAt::Never, normal, 2),
+            (2, 2, CancelAt::Never, normal, 1),
+            (4, 2, CancelAt::Never, 1600, 1),
+            (4, 2, CancelAt::Effect, normal, 2),
+            (4, 2, CancelAt::IntentAck, normal, 2),
+            (4, 2, CancelAt::ReceiptAck, normal, 2),
         ] {
             let count = Arc::new(AtomicUsize::new(0));
             let rounds = Arc::new(AtomicUsize::new(0));
             let entered = Arc::new(Notify::new());
             let ack = Arc::new(Notify::new());
-            let parent = Arc::new(Parent(OnceLock::new()));
+            let parent = Arc::new(Parent {
+                scope: OnceLock::new(),
+                result_ceiling,
+            });
             let mut policy = ToolPolicy::default();
             policy.max_tool_calls = max_calls;
             let mut agent = Agent::builder(
@@ -14099,21 +14152,20 @@ mod native_authored_read {
                 .register_host_tool(Arc::new(Leaf {
                     count: count.clone(),
                     entered: entered.clone(),
-                    slow: cancel == CancelAt::Effect,
+                    slow_on: (cancel == CancelAt::Effect).then_some(siblings as usize),
                 }))
                 .unwrap();
             let authority = agent.tool_binding_authority();
             assert!(authority
                 .authorize_authored_read("parent_read", "parent_read")
                 .is_err());
-            assert!(parent
-                .0
-                .set(
-                    authority
-                        .authorize_authored_read("parent_read", "leaf_read")
-                        .unwrap()
-                )
-                .is_ok());
+            let scope = if siblings == 1 {
+                authority.authorize_authored_read("parent_read", "leaf_read")
+            } else {
+                authority.authorize_authored_reads("parent_read", &["leaf_read"], siblings)
+            }
+            .unwrap();
+            assert!(parent.scope.set(scope).is_ok());
             let store = SessionStore::in_memory().unwrap();
             let (session, branch) = store.create(agent.actor(), "authored", binding()).unwrap();
             let (view, journal) = store
@@ -14126,6 +14178,8 @@ mod native_authored_read {
                         inner: journal.clone(),
                         at: cancel,
                         signal: ack.clone(),
+                        child: siblings as usize,
+                        acknowledgements: AtomicUsize::new(0),
                     })
                 } else {
                     journal.clone()
@@ -14148,38 +14202,48 @@ mod native_authored_read {
                 .await
                 .unwrap();
 
-            if max_calls == 1 {
-                assert_eq!(turn.outcome, Outcome::Failed);
-                assert_eq!(count.load(Ordering::SeqCst), 0);
-                assert_eq!(turn.tool_records.len(), 1);
+            let expected_outcome = if cancel != CancelAt::Never {
+                Outcome::Cancelled
+            } else if expected_children == siblings as usize {
+                Outcome::Completed
             } else {
-                assert_eq!(
-                    count.load(Ordering::SeqCst),
-                    usize::from(cancel != CancelAt::IntentAck)
-                );
-                assert_eq!(turn.tool_records.len(), 2);
-                let child = &turn.tool_records[1];
+                Outcome::Failed
+            };
+            assert_eq!(turn.outcome, expected_outcome, "{:?}", turn.error);
+            assert_eq!(turn.tool_records.len(), 1 + expected_children);
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                expected_children - usize::from(cancel == CancelAt::IntentAck),
+            );
+            assert!(turn.tool_records[0].authored.is_none());
+            if cancel != CancelAt::Never {
+                assert_eq!(turn.tool_records[0].status, ToolStatus::Interrupted);
+            }
+            for (index, child) in turn.tool_records[1..].iter().enumerate() {
                 assert_eq!(child.call.name, "leaf_read");
                 assert_eq!(child.authored.as_ref().unwrap().parent_call_id, "parent-1");
                 assert_eq!(child.effect, ToolEffect::Read);
-                if cancel != CancelAt::Never {
-                    assert_eq!(turn.outcome, Outcome::Cancelled);
-                    assert_eq!(turn.tool_records[0].status, ToolStatus::Interrupted);
-                    if cancel == CancelAt::ReceiptAck {
-                        assert_eq!(child.status, ToolStatus::Succeeded);
-                        assert_eq!(child.output.as_ref().unwrap().content, "42");
-                    } else {
-                        assert_eq!(child.status, ToolStatus::Interrupted);
-                        assert!(child.output.is_none());
-                    }
-                    assert_eq!(rounds.load(Ordering::SeqCst), 1);
+                assert!(turn.tool_records[..index + 1]
+                    .iter()
+                    .all(|earlier| earlier.call.id != child.call.id));
+                if index + 1 == expected_children
+                    && matches!(cancel, CancelAt::Effect | CancelAt::IntentAck)
+                {
+                    assert_eq!(child.status, ToolStatus::Interrupted);
+                    assert!(child.output.is_none());
                 } else {
-                    assert_eq!(turn.outcome, Outcome::Completed);
                     assert_eq!(child.status, ToolStatus::Succeeded);
                     assert_eq!(child.output.as_ref().unwrap().content, "42");
-                    assert_eq!(rounds.load(Ordering::SeqCst), 2);
                 }
             }
+            assert_eq!(
+                rounds.load(Ordering::SeqCst),
+                if expected_outcome == Outcome::Completed {
+                    2
+                } else {
+                    1
+                }
+            );
             let durable = journal.view().unwrap().history;
             assert_eq!(
                 durable.turns.last().unwrap().tool_records,

@@ -12,9 +12,9 @@ enum Pending<'a> {
     Receipt(JournalFuture<'a, ()>),
 }
 
-/// One explicitly selected Read child of an executing native Tool.
+/// Bounded sequential Read children of an executing native Tool.
 /// Only the original Agent can construct a live port; it cannot be cloned or
-/// retained beyond the callback. One child shares the parent's deadline,
+/// retained beyond the callback. All children share the parent's deadline,
 /// remaining Turn call capacity and result budget.
 pub struct NativeReadPort<'a> {
     agent: &'a Agent,
@@ -33,7 +33,7 @@ pub struct NativeReadPort<'a> {
     budget: usize,
     pending: Option<Pending<'a>>,
     child: Option<usize>,
-    attempted: bool,
+    admitted: u32,
     failed: bool,
     journal_fault: bool,
 }
@@ -78,14 +78,19 @@ impl<'a> NativeReadPort<'a> {
             budget,
             pending: None,
             child: None,
-            attempted: false,
+            admitted: 0,
             failed: false,
             journal_fault: false,
         })
     }
 
+    /// First explicitly selected target; retained for singleton callers.
     pub fn target(&self) -> &str {
         self.scope.target()
+    }
+
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.scope.targets()
     }
 
     fn journal(&self) -> Result<&'a dyn TurnJournal> {
@@ -185,14 +190,45 @@ impl<'a> NativeReadPort<'a> {
         Ok(())
     }
 
-    /// Invoke the selected Read Tool once, under the original ToolPolicy and
+    /// Invoke an explicitly selected Read Tool, under the original ToolPolicy and
     /// Actor Envelope. Its result is factual, bounded and returned only to
     /// the native parent, never added as a provider Tool message.
     pub async fn call(&mut self, name: &str, arguments: serde_json::Value) -> Result<ToolOutput> {
-        if self.attempted || self.failed || name != self.target() {
+        self.call_record(name, arguments)
+            .await?
+            .output
+            .clone()
+            .ok_or(Error::Protocol("authored Read receipt has no output"))
+    }
+
+    /// Borrow the original acknowledged child record, including exact origin
+    /// and factual output. The borrow cannot outlive this callback's port.
+    /// No additional receipt or result copy for native callers.
+    pub async fn call_record(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<&ToolRecord> {
+        let binding = self.selected_binding(name)?;
+        self.invoke(binding, arguments).await
+    }
+
+    /// Encode a typed request only for a live, selected Read binding. The
+    /// original Tool validates the arguments; both forms borrow the same
+    /// acknowledged receipt, with the same release checks.
+    pub async fn call_typed<R: AuthoredReadRequest>(&mut self, request: R) -> Result<&ToolRecord> {
+        let binding = self.selected_binding(R::TOOL_NAME)?;
+        self.invoke(binding, request.into_arguments()?).await
+    }
+
+    fn selected_binding(&self, name: &str) -> Result<ToolBindingSnapshot> {
+        if self.failed || self.admitted >= self.scope.max_calls() {
             return Err(Error::Denied(
-                "authored Read scope permits one selected call",
+                "authored Read scope exhausted or interrupted",
             ));
+        }
+        if !self.targets().any(|target| target == name) {
+            return Err(Error::Denied("authored Read target not selected"));
         }
         self.check_live()?;
         let binding = self.capture(name)?;
@@ -202,6 +238,15 @@ impl<'a> NativeReadPort<'a> {
         {
             return Err(Error::Denied("authored target is not a native Read leaf"));
         }
+        Ok(binding)
+    }
+
+    async fn invoke(
+        &mut self,
+        binding: ToolBindingSnapshot,
+        arguments: serde_json::Value,
+    ) -> Result<&ToolRecord> {
+        let name = binding.name.as_str();
         let (tool, spec) = self
             .agent
             .tools
@@ -225,18 +270,14 @@ impl<'a> NativeReadPort<'a> {
             name: spec.name.clone(),
             arguments,
         };
-        call.validate_envelope()?;
+        let argument_bytes = call.validated_argument_bytes()?;
         tool.validate(&call.arguments)?;
         let ceiling = self
             .agent
             .tools
             .result_ceiling_of(name)
             .ok_or(Error::Denied("authored target result ceiling unavailable"))?;
-        let overhead = TOOL_RESULT_OVERHEAD_BYTES.saturating_add(
-            serde_json::to_vec(&call.arguments)
-                .map_err(|_| Error::Protocol("invalid authored arguments"))?
-                .len(),
-        );
+        let overhead = TOOL_RESULT_OVERHEAD_BYTES + argument_bytes;
         let available = self.budget.saturating_sub(overhead + MIN_TOOL_RESULT_BYTES);
         let budget = per_tool_result_budget(available, ceiling)?;
         self.revalidate(&binding).await?;
@@ -260,7 +301,7 @@ impl<'a> NativeReadPort<'a> {
         self.trace.push(portable_step(
             self.machine.prepare_authored_tool(request.proposal()),
         )?);
-        self.attempted = true;
+        self.admitted += 1;
         // Once admitted, a swallowed or abandoned error cannot permit another
         // parent effect/receipt or a new provider round.
         self.failed = true;
@@ -316,8 +357,8 @@ impl<'a> NativeReadPort<'a> {
         } else {
             ToolStatus::Succeeded
         };
-        record.output = Some(output.clone());
         self.budget -= overhead + output.content.len();
+        record.output = Some(output);
         self.pending = Some(Pending::Receipt(journal.append(
             turn_id,
             JournalEntry::ToolFinished {
@@ -328,7 +369,7 @@ impl<'a> NativeReadPort<'a> {
         // Revocation prevents publication, not the already factual receipt.
         self.revalidate(&binding).await?;
         self.failed = false;
-        Ok(output)
+        Ok(&self.records[index])
     }
 
     pub(super) async fn finish(

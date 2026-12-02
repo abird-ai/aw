@@ -689,7 +689,7 @@ mod tests {
     #[test]
     fn authored_read_shares_parent_lifecycle_and_reserved_turn_budget() {
         use super::super::capability::Effect;
-        let mut m = TurnMachine::new(1, Limits::new(2, 3).unwrap()).unwrap();
+        let mut m = TurnMachine::new(1, Limits::new(2, 4).unwrap()).unwrap();
         let both = [
             single()[0],
             ProposedCall {
@@ -754,6 +754,15 @@ mod tests {
         assert_eq!(m.calls_used(), 2);
         assert_eq!(
             m.prepare_authored_tool(child("another")),
+            Ok(Event::AuthoredToolIntent(3))
+        );
+        assert_eq!(m.intent_recorded(), Ok(Event::AuthoredIntentRecorded(3)));
+        assert_eq!(m.start_effect(true), Ok(Event::AuthoredEffectStarted(3)));
+        assert_eq!(m.settle_effect(), Ok(Event::AuthoredEffectSettled(3)));
+        assert_eq!(m.receipt_recorded(), Ok(Event::AuthoredReceiptRecorded(3)));
+        assert_eq!(m.pending_call_id(), Some("call_1"));
+        assert_eq!(
+            m.prepare_authored_tool(child("over-budget")),
             Err(Error::Exhausted)
         );
         m.settle_effect().unwrap();
@@ -764,7 +773,7 @@ mod tests {
         m.start_effect(true).unwrap();
         m.settle_effect().unwrap();
         assert_eq!(m.receipt_recorded(), Ok(Event::ReceiptRecorded(1)));
-        assert_eq!(m.calls_used(), 3);
+        assert_eq!(m.calls_used(), 4);
         m.begin_model().unwrap();
         assert_eq!(m.propose_batch(&single(), true), Err(Error::Exhausted));
         m.complete_text(true, true).unwrap();

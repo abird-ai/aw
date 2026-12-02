@@ -617,6 +617,14 @@ impl AuthoredToolIntent<'_> {
                     }
                 }
                 JournalEntry::ToolFinished { record } => {
+                    if record.status == ToolStatus::Interrupted
+                        && record
+                            .authored
+                            .as_deref()
+                            .is_some_and(|origin| origin.parent_call_id == self.parent_call_id)
+                    {
+                        return Err(Error::Denied("authored parent has an interrupted child"));
+                    }
                     open = open
                         .checked_sub(1)
                         .ok_or(Error::Denied("invalid original tool prefix"))?;
@@ -1131,6 +1139,40 @@ mod tool_evidence_tests {
         }
         .validate(&prior)
         .is_err());
+        // One child at a time; a factual receipt restores the original parent.
+        let mut sequential = prior.clone();
+        let mut first = request.to_record().unwrap();
+        let first_start = start(&first);
+        validate_tool_entry(&sequential, &first_start).unwrap();
+        sequential.push(first_start);
+        let next = record("next-child");
+        let next = AuthoredToolIntent {
+            record: &next,
+            ..request
+        };
+        assert!(next.validate(&sequential).is_err());
+        first.status = ToolStatus::Succeeded;
+        first.output = Some(ToolOutput::text("done"));
+        let finished = JournalEntry::ToolFinished { record: first };
+        validate_tool_entry(&sequential, &finished).unwrap();
+        sequential.push(finished);
+        let mut second = next.to_record().unwrap();
+        let second_start = start(&second);
+        validate_tool_entry(&sequential, &second_start).unwrap();
+        sequential.push(second_start);
+        second.status = ToolStatus::Interrupted;
+        let interrupted = JournalEntry::ToolFinished { record: second };
+        validate_tool_entry(&sequential, &interrupted).unwrap();
+        sequential.push(interrupted);
+        let third = record("third-child");
+        assert!(matches!(
+            (AuthoredToolIntent {
+                record: &third,
+                ..request
+            })
+            .validate(&sequential),
+            Err(Error::Denied("authored parent has an interrupted child"))
+        ));
         // More than one open intent is not the singleton boundary.
         validate_tool_entry(&prior, &start(&sibling)).unwrap();
         prior.push(start(&sibling));
@@ -1165,12 +1207,12 @@ mod tool_evidence_tests {
         let proposal = JournalEntry::Assistant {
             message: message.clone(),
         };
-        validate_tool_entry(&[proposal.clone()], &start(&record)).unwrap();
+        validate_tool_entry(std::slice::from_ref(&proposal), &start(&record)).unwrap();
         let prefilled = ToolRecord {
             output: Some(ToolOutput::text("not executed")),
             ..record.clone()
         };
-        assert!(validate_tool_entry(&[proposal.clone()], &start(&prefilled)).is_err());
+        assert!(validate_tool_entry(std::slice::from_ref(&proposal), &start(&prefilled)).is_err());
         assert!(validate_tool_entry(
             &[proposal, JournalEntry::Assistant { message }],
             &start(&record)
