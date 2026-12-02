@@ -185,15 +185,7 @@ mod tests {
     }
 
     fn context(identity: &InvocationIdentity) -> HookContext<'_> {
-        HookContext {
-            tools: None,
-            tool_visibility: None,
-            turn_id: 17,
-            continuation: None,
-            profile: "personal",
-            model: &identity.model,
-            identity,
-        }
+        HookContext::new(17, identity)
     }
 
     struct Prefixes {

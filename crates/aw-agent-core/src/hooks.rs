@@ -522,13 +522,8 @@ mod tests {
             gate: None,
         };
         let ctx = HookContext {
-            turn_id: 1,
-            continuation: None,
-            profile: "account",
-            model: "model",
-            identity: &identity,
             tools: Some(host.scoped(&scope).unwrap()),
-            tool_visibility: None,
+            ..HookContext::new(1, &identity)
         };
         let event = || HookEvent::Prompt {
             input: "input".into(),
@@ -685,13 +680,8 @@ mod tests {
             gate: None,
         };
         let ctx = HookContext {
-            turn_id: 1,
-            continuation: None,
-            profile: "account",
-            model: "model",
-            identity: &identity,
-            tools: None,
             tool_visibility: Some(host.scoped_visibility(&scope).unwrap()),
+            ..HookContext::new(1, &identity)
         };
         let event = || HookEvent::Prompt {
             input: "input".into(),

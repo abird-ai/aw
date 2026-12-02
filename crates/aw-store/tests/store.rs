@@ -494,6 +494,31 @@ async fn auxiliary_journal_commits_start_before_settlement_without_history_mutat
         invocation.purpose,
         InvocationPurpose::Auxiliary { .. }
     ));
+    assert_eq!(
+        journal
+            .revalidate_started(&input, &invocation, None)
+            .await
+            .unwrap(),
+        Some(input.kind)
+    );
+    let other = AuxiliaryJournalHandle::new(
+        store.clone(),
+        actor.clone(),
+        session.id.clone(),
+        branch.name.clone(),
+    );
+    assert!(other
+        .revalidate_started(&input, &invocation, None)
+        .await
+        .is_err());
+    let mut mismatched = invocation.clone();
+    if let InvocationPurpose::Auxiliary { operation_id, .. } = &mut mismatched.purpose {
+        operation_id.push_str("_other");
+    }
+    assert!(journal
+        .revalidate_started(&input, &mismatched, None)
+        .await
+        .is_err());
     let after_start = store.commit_events_after(&actor, 0, 512).unwrap();
     assert!(after_start.iter().any(|event| {
         event.kind == "auxiliary.started"
@@ -509,8 +534,8 @@ async fn auxiliary_journal_commits_start_before_settlement_without_history_mutat
         .is_empty());
 
     let result = AuxiliaryResult {
-        operation_id: match invocation.purpose {
-            InvocationPurpose::Auxiliary { operation_id, .. } => operation_id,
+        operation_id: match &invocation.purpose {
+            InvocationPurpose::Auxiliary { operation_id, .. } => operation_id.clone(),
             _ => unreachable!(),
         },
         kind: AuxiliaryKind::Side,
@@ -526,6 +551,10 @@ async fn auxiliary_journal_commits_start_before_settlement_without_history_mutat
         error: None,
     };
     journal.finish(&result).await.unwrap();
+    assert!(journal
+        .revalidate_started(&input, &invocation, None)
+        .await
+        .is_err());
     let after_finish = store.commit_events_after(&actor, 0, 512).unwrap();
     assert!(after_finish.iter().any(|event| {
         event.kind == "auxiliary.finished"

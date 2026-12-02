@@ -129,6 +129,21 @@ pub trait AuxiliaryJournal: Send + Sync {
             }),
         }
     }
+    /// Recheck current authority for existing work. Return the kind only if
+    /// the owner matches this exact invocation to its open admission. Legacy
+    /// journals retain their checks and disclose no kind. Never a Tool grant.
+    fn revalidate_started<'a>(
+        &'a self,
+        input: &'a AuxiliaryInput,
+        invocation: &'a InvocationContext,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, Option<AuxiliaryKind>> {
+        Box::pin(async move {
+            self.authorize_with_harness(input, &invocation.identity, harness)
+                .await?;
+            Ok(None)
+        })
+    }
     fn finish<'a>(&'a self, result: &'a AuxiliaryResult) -> JournalFuture<'a, ()>;
 }
 
@@ -198,13 +213,31 @@ impl AuxiliaryExecutor {
         input: &AuxiliaryInput,
         identity: &InvocationIdentity,
         journal: &dyn AuxiliaryJournal,
-    ) -> Result<()> {
+        started: Option<&InvocationContext>,
+    ) -> Result<Option<AuxiliaryKind>> {
         if let Some(source) = &self.context_journal {
             source.validate_context_as(identity).await?;
         }
-        journal
-            .authorize_with_harness(input, identity, self.harness.as_ref().map(|h| &h.scope))
-            .await
+        let harness = self.harness.as_ref().map(|h| &h.scope);
+        match started {
+            Some(invocation) => {
+                let kind = journal
+                    .revalidate_started(input, invocation, harness)
+                    .await?;
+                if kind.is_some_and(|kind| kind != input.kind) {
+                    return Err(Error::Denied(
+                        "auxiliary admission kind differs from original input",
+                    ));
+                }
+                Ok(kind)
+            }
+            None => {
+                journal
+                    .authorize_with_harness(input, identity, harness)
+                    .await?;
+                Ok(None)
+            }
+        }
     }
 
     /// Execute one admitted auxiliary attempt. A captured nonempty native Prompt
@@ -227,15 +260,7 @@ impl AuxiliaryExecutor {
         let harness = self.harness.as_ref().map(|h| &h.scope);
         let configured =
             harness.is_some() || self.context_journal.is_some() || !self.extensions.is_empty();
-        let context = HookContext {
-            tools: None,
-            tool_visibility: None,
-            turn_id: 0,
-            continuation: None,
-            profile: &selected.identity().account_id,
-            model: &selected.identity().model,
-            identity: selected.identity(),
-        };
+        let context = HookContext::new(0, selected.identity());
         let kind = match input.kind {
             AuxiliaryKind::Side => crate::extension::DecisionKind::Side,
             AuxiliaryKind::Title => crate::extension::DecisionKind::Title,
@@ -246,9 +271,11 @@ impl AuxiliaryExecutor {
         let deadline = tokio::time::Instant::now() + input.timeout;
         tokio::pin!(cancel);
         let prepare = async {
-            self.authorize(input, selected.identity(), journal).await?;
+            self.authorize(input, selected.identity(), journal, None)
+                .await?;
             selection_reader.revalidate()?;
-            self.authorize(input, selected.identity(), journal).await?;
+            self.authorize(input, selected.identity(), journal, None)
+                .await?;
             Ok::<(), Error>(())
         };
         tokio::select! {
@@ -263,6 +290,7 @@ impl AuxiliaryExecutor {
         let invocation = journal
             .begin_with_harness(input, selected.identity(), harness)
             .await?;
+        let revalidate = || self.authorize(input, selected.identity(), journal, Some(&invocation));
         let mut text = String::new();
         let mut sink_fault = None;
         let reply = {
@@ -291,8 +319,6 @@ impl AuxiliaryExecutor {
                 _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout),
                 reply = async {
                     selection_reader.revalidate()?;
-                    self.authorize(input, selected.identity(), journal).await?;
-                    selection_reader.revalidate()?;
                     match &invocation.purpose {
                         InvocationPurpose::Auxiliary {
                             input_sha256,
@@ -308,6 +334,17 @@ impl AuxiliaryExecutor {
                             ))
                         }
                     }
+                    if let Some(harness) = harness {
+                        let binding = harness.binding();
+                        if invocation.turn_id != 0 || invocation.ordinal != 1
+                            || !invocation.scope.as_ref().is_some_and(|scope|
+                                scope.session_id == binding.session_id() && scope.branch_id == binding.branch_id())
+                        {
+                            return Err(Error::Denied("auxiliary invocation differs from captured Agent"));
+                        }
+                    }
+                    let auxiliary_kind = revalidate().await?;
+                    selection_reader.revalidate()?;
                     let prompt_hooks = &self.extensions[self.selected_prompt_start..];
                     let projected_messages = if prompt_hooks.is_empty() {
                         None
@@ -324,7 +361,7 @@ impl AuxiliaryExecutor {
                             ))?;
                         let messages = crate::hooks::dispatch_extension(
                             prompt_hooks,
-                            context,
+                            HookContext { auxiliary_kind, ..context },
                             crate::extension::HookEvent::Prompt {
                                 input: prompt.content.clone(),
                                 messages: input.messages.clone(),
@@ -334,7 +371,7 @@ impl AuxiliaryExecutor {
                         ).await?.prompt()?;
                         validate_messages(&messages)?;
                         selection_reader.revalidate()?;
-                        self.authorize(input, selected.identity(), journal).await?;
+                        revalidate().await?;
                         selection_reader.revalidate()?;
                         Some(messages)
                     };
@@ -351,7 +388,7 @@ impl AuxiliaryExecutor {
                             None,
                         ).await?;
                         selection_reader.revalidate()?;
-                        self.authorize(input, selected.identity(), journal).await?;
+                        revalidate().await?;
                         selection_reader.revalidate()?;
                     }
                     selected.provider().invoke(
@@ -420,7 +457,7 @@ impl AuxiliaryExecutor {
                 let validate = async {
                     selection_reader.revalidate()?;
                     input.validate()?;
-                    self.authorize(input, selected.identity(), journal).await?;
+                    revalidate().await?;
                     selection_reader.revalidate()?;
                     crate::hooks::dispatch_extension(
                         &self.extensions,
@@ -435,7 +472,7 @@ impl AuxiliaryExecutor {
                     )
                     .await?;
                     selection_reader.revalidate()?;
-                    self.authorize(input, selected.identity(), journal).await?;
+                    revalidate().await?;
                     selection_reader.revalidate()?;
                     Ok::<(), Error>(())
                 };

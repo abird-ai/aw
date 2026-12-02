@@ -2353,13 +2353,8 @@ mod binding_authority_tests {
         let mut changed_identity = identity.clone();
         changed_identity.actor = PrincipalId::new("ungranted").unwrap();
         let mut context = crate::HookContext {
-            turn_id: 1,
-            continuation: None,
-            profile: "account",
-            model: "model",
-            identity: &identity,
             tools: Some(view),
-            tool_visibility: None,
+            ..crate::HookContext::new(1, &identity)
         };
         context.identity = &changed_identity;
         assert_eq!(names(context.tools.unwrap().callable()), ["a", "b"]);

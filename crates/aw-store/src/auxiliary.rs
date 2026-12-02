@@ -247,6 +247,7 @@ impl AuxiliaryJournalHandle {
         identity: &InvocationIdentity,
         harness: Option<&HarnessExecutionScope>,
         operation: Option<&str>,
+        invocation: Option<&InvocationContext>,
     ) -> Result<String> {
         input.validate()?;
         if identity.actor != self.actor {
@@ -310,9 +311,28 @@ impl AuxiliaryJournalHandle {
                     "auxiliary input, identity or native admission changed",
                 ));
             }
+            if let Some(invocation) = invocation {
+                if invocation.turn_id != 0
+                    || invocation.ordinal != 1
+                    || !invocation.scope.as_ref().is_some_and(|scope| {
+                        scope.session_id == started.session_id
+                            && scope.branch_id == started.branch_id
+                    })
+                    || !matches!(&invocation.purpose, InvocationPurpose::Auxiliary {
+                        operation_id, input_sha256, auxiliary_kind,
+                    } if operation_id == operation && input_sha256 == &started.input_sha256
+                        && auxiliary_kind == started.kind.label())
+                {
+                    return Err(Error::Denied(
+                        "auxiliary invocation differs from original admission",
+                    ));
+                }
+            }
             if finished_in(c, &started)?.is_some() {
                 return Err(Error::Conflict("auxiliary operation already settled"));
             }
+        } else if invocation.is_some() {
+            return Err(Error::Denied("auxiliary journal has no admitted operation"));
         }
         Ok(branch)
     }
@@ -322,6 +342,7 @@ impl AuxiliaryJournalHandle {
         input: &AuxiliaryInput,
         identity: &InvocationIdentity,
         harness: Option<&HarnessExecutionScope>,
+        invocation: Option<&InvocationContext>,
     ) -> Result<()> {
         let operation = self
             .operation
@@ -330,7 +351,14 @@ impl AuxiliaryJournalHandle {
             .clone();
         let mut c = self.store.connection()?;
         let tx = db(c.transaction())?;
-        self.authorize_in(&tx, input, identity, harness, operation.as_deref())?;
+        self.authorize_in(
+            &tx,
+            input,
+            identity,
+            harness,
+            operation.as_deref(),
+            invocation,
+        )?;
         db(tx.commit())?;
         Ok(())
     }
@@ -353,7 +381,7 @@ impl AuxiliaryJournalHandle {
         let process = self.store.process_identity()?;
         let mut c = self.store.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let branch = self.authorize_in(&tx, input, identity, harness, None)?;
+        let branch = self.authorize_in(&tx, input, identity, harness, None, None)?;
         let operation_id = id("aux")?;
         let digest = input.digest()?;
         let started = Started {
@@ -495,7 +523,19 @@ impl AuxiliaryJournal for AuxiliaryJournalHandle {
         identity: &'a InvocationIdentity,
         harness: Option<&'a HarnessExecutionScope>,
     ) -> JournalFuture<'a, ()> {
-        Box::pin(async move { self.authorize_sync(input, identity, harness) })
+        Box::pin(async move { self.authorize_sync(input, identity, harness, None) })
+    }
+
+    fn revalidate_started<'a>(
+        &'a self,
+        input: &'a AuxiliaryInput,
+        invocation: &'a InvocationContext,
+        harness: Option<&'a HarnessExecutionScope>,
+    ) -> JournalFuture<'a, Option<AuxiliaryKind>> {
+        Box::pin(async move {
+            self.authorize_sync(input, &invocation.identity, harness, Some(invocation))?;
+            Ok(Some(input.kind))
+        })
     }
 
     fn begin<'a>(

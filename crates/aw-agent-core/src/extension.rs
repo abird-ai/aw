@@ -26,12 +26,31 @@ pub struct HookContext<'a> {
     pub profile: &'a str,
     pub model: &'a str,
     pub identity: &'a InvocationIdentity,
+    /// Confirmed side/title purpose for the selected native auxiliary Prompt
+    /// only. No operation locator, source, invocation authority or wire port.
+    pub auxiliary_kind: Option<crate::AuxiliaryKind>,
     /// Scoped native inspection at original Agent Prompt, ToolCall and ToolResult callbacks.
     /// Tool callbacks inspect declarations from their originating model invocation.
     pub tools: Option<crate::NativeToolInspection<'a>>,
     /// Separately authorized native Prompt restriction; never a Tool invocation grant.
     pub tool_visibility: Option<crate::NativeToolVisibility<'a>>,
 }
+impl<'a> HookContext<'a> {
+    /// Bare provenance; ports require explicit host admission.
+    pub fn new(turn_id: u64, identity: &'a InvocationIdentity) -> Self {
+        Self {
+            turn_id,
+            continuation: None,
+            profile: &identity.account_id,
+            model: &identity.model,
+            identity,
+            auxiliary_kind: None,
+            tools: None,
+            tool_visibility: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionKind {
     Side,

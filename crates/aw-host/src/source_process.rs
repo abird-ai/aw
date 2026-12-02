@@ -3098,13 +3098,9 @@ mod tests {
                 route
                     .on_hook(
                         HookContext {
-                            tools: None,
-                            tool_visibility: None,
-                            turn_id: 1,
-                            continuation: None,
                             profile: "fixture",
                             model: "fixture",
-                            identity: &identity,
+                            ..HookContext::new(1, &identity)
                         },
                         HookEvent::ToolResult {
                             call: record.call.clone(),

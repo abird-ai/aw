@@ -1294,16 +1294,7 @@ impl Agent {
         for message in &mut messages {
             message.provider_context = None;
         }
-        let context = HookContext {
-            turn_id: 0,
-
-            continuation: None,
-            profile: &identity.account_id,
-            model: &identity.model,
-            identity,
-            tools: None,
-            tool_visibility: None,
-        };
+        let context = HookContext::new(0, identity);
         messages = crate::hooks::dispatch_extension(
             &self.extensions,
             context,
@@ -1759,15 +1750,7 @@ impl Agent {
         }
         self.conversation
             .check_retained_budget(input, self.options.max_output_bytes)?;
-        let context = HookContext {
-            turn_id,
-            continuation: None,
-            profile: &identity.account_id,
-            model: &identity.model,
-            identity,
-            tools: None,
-            tool_visibility: None,
-        };
+        let context = HookContext::new(turn_id, identity);
         let visibility = crate::tool::NativeToolVisibilityState::default();
         messages = crate::hooks::dispatch_extension_with_tools(
             self.turn_extensions(),
@@ -1874,15 +1857,7 @@ impl Agent {
         let harness_pin = self.harness_execution_pin().cloned();
         macro_rules! hook_context {
             () => {
-                HookContext {
-                    turn_id: id,
-                    continuation: None,
-                    profile: &identity.account_id,
-                    model: &identity.model,
-                    identity: &identity,
-                    tools: None,
-                    tool_visibility: None,
-                }
+                HookContext::new(id, &identity)
             };
         }
         let prepare =

@@ -34,7 +34,7 @@ impl Extension for NativeAuxiliaryHook {
     fn wants_stage(&self, stage: HookStage) -> bool {
         matches!(stage, HookStage::Prompt | HookStage::Step)
     }
-    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+    fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
         Box::pin(async move {
             if let HookEvent::Prompt {
                 input,
@@ -62,12 +62,18 @@ impl Extension for NativeAuxiliaryHook {
                         _ => {}
                     }
                 }
+                // Choose the prefix by the admitted purpose, not prompt text or turn_id.
+                let purpose = match ctx.auxiliary_kind {
+                    Some(AuxiliaryKind::Side) => "side",
+                    Some(AuxiliaryKind::Title) => "title",
+                    None => "auxiliary",
+                };
                 messages.insert(
                     0,
                     Message::text(
                         900_000,
                         Role::System,
-                        format!("{} auxiliary Prompt prefix", self.name),
+                        format!("{} {purpose} Prompt prefix", self.name),
                     ),
                 );
                 return Ok(HookFlow::Next(Some(HookEvent::Prompt { input, messages })));
@@ -942,7 +948,10 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             assert_eq!(input_sha256, &input.digest().unwrap());
             let selected_prefix = usize::from(index != 2);
             if selected_prefix != 0 {
-                assert_eq!(prompts[index][0].content, "r1 auxiliary Prompt prefix");
+                assert_eq!(
+                    prompts[index][0].content,
+                    format!("r1 {} Prompt prefix", input.kind.label())
+                );
             }
             assert_eq!(
                 serde_json::to_value(&prompts[index][selected_prefix..]).unwrap(),
@@ -1051,7 +1060,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     assert_eq!(invocations.lock().unwrap().len(), 5);
     {
         let prompts = provider_prompts.lock().unwrap();
-        assert_eq!(prompts[4][0].content, "r2 auxiliary Prompt prefix");
+        assert_eq!(prompts[4][0].content, "r2 side Prompt prefix");
         assert_eq!(
             serde_json::to_value(&prompts[4][1..]).unwrap(),
             serde_json::to_value(&fresh_input.messages).unwrap()

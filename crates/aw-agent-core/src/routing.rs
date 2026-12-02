@@ -165,16 +165,7 @@ impl RoutingExecutor {
         let mut selection_reader = selected.reader()?;
         let mut sink_reader = selected.reader()?;
         selection_reader.revalidate()?;
-        let context = HookContext {
-            tools: None,
-            tool_visibility: None,
-            turn_id: 0,
-
-            continuation: None,
-            profile: &selected.identity().account_id,
-            model: &selected.identity().model,
-            identity: selected.identity(),
-        };
+        let context = HookContext::new(0, selected.identity());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(input.timeout_seconds);
         let harness = self.harness.as_ref().map(|harness| &harness.scope);
         tokio::pin!(cancel);
