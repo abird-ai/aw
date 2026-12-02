@@ -1,14 +1,227 @@
 # CURRENT HANDOFF — AW live programmable harness + DL-200 R6
 
-Canonical comprehensive handoff (after AGENTS.md and the plan index):
-[AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md).
+Canonical comprehensive handoff (after AGENTS.md and plan index):
+[AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-03.md](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-03.md).
 
 Copy-ready next-agent prompt:
-[AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
+[AW-LIVE-HARNESS-NEXT-AGENT-2026-12-03.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-03.md).
 
-**Current (2026-12-02):** [Authored Tool origin in durable receipts and history](../plans/live-programmable-harness-2026-11-28/TODO.md#authored-tool-origin-in-durable-receipts-and-history--2026-12-02) signed locally as `42cda6b90eace23f63f5fc674a9c0c3f79312774` on `468c3f0`. Main 15 ahead / 0 behind recorded origin/main; no fetch/push. [Native singleton authored Read port](../plans/live-programmable-harness-2026-11-28/TODO.md#native-singleton-authored-read-port--2026-12-02) implemented and unstaged (five Rust paths + two docs). Explicit registration-bound native parent/Read-leaf scope, borrowed callback port, original machine/journal acknowledgement, current grants/Actor Envelope, shared deadline/call capacity/result budget, and cancellation-safe factual settlement. Real SQLite integration covers success, budget exhaustion and cancellation in effect or either durable acknowledgement; strict core all-features Clippy passed on final Rust tree. Final core 197/1 ignored; earlier minimal CLI check passed (1.95.0, two existing warnings).
+## Signed authored Read checkpoints — 2026-12-03
 
-**Resume:** review/commit the owned native slice, then carry explicit authored origin through browser and relevant wire/display readers, rebuild/check the web bundle, and qualify host wiring before default consumer registration. The current native SDK port is opt-in only and requires the original journal; one distinct native Read leaf, no recursion, source-bound/claim-gated routes or active Tool-stage hooks. No fabricated Assistant proposal, duplicate executor/ledger or provider Tool message. General invocation, other effects/roles, complete causal limits, physical reconciliation, ABI3, retirement and HP-1–3 remain open. Follow live TODO and AGENTS.md, ~30-minute coherent checkpoints, simple reusable Rust primitives, meaningful focused tests and targeted hot-path optimization.
+The 29-path checkpoint below was authorized for local commit. Display/wire
+is signed `59063c4` (13 paths); typed Read siblings, Jobs projection and
+real consumers are signed `7f2be5e` (12 paths). Exact source identities,
+parents, trees and SSH signatures verified. No push. The following
+unstaged-state descriptions are historical; see the live TODO for later work.
+
+## Earlier checkpoint — 2026-12-03, typed authored Read request
+
+On L5/main, HEAD and parent match the signed recovery baseline
+(`2075a07` / `42cda6b`); verified against the configured SSH public key.
+The requested 17-path snapshot had already advanced to 25 unstaged paths.
+All 21 implementation hashes matched Appendix D plus the sibling checkpoint
+below before editing. No staged owned paths; no commit, fetch, push or deploy.
+
+- `NativeReadPort::call_typed` accepts a concrete `AuthoredReadRequest` and
+  borrows the acknowledged `ToolRecord`. Its static Tool name is a codec
+  selector, not proof of a registration or a grant. The port selects and
+  captures the live binding before encoding. The original registered Tool
+  still validates the bounded arguments. Both call forms share one private
+  dispatch, exact grant/Actor rechecks, budgets, child intent and receipt.
+  Authored dispatch reuses the validated argument length for byte accounting.
+- `aw_tools_adapter::JobsGet` is the shared borrowed status request;
+  `finite_job_get::FiniteJobGet` remains available. Omitted tail and explicit
+  zero retain different meanings. The opt-in history consumer uses zero;
+  no Process payload requested. No change to Jobs history row shape or ACL,
+  no new Tool, default grant, provider message, schema or dependency.
+- Real root consumer: actual Jobs router/Actor/SQLite, parent-only provider
+  result, restored exact child arguments and receipt, redaction, revoked second
+  grant. External Store integration: independently authored native request (no
+  serde bound) exercises the same port and original SQLite journal. These are
+  not the complete public embedded/attached/MCP composition gate.
+
+**Owned scope:** 25 implementation + the same four docs = **29 paths**,
+unstaged. Appendix D's 13 hashes and the previous table's journal.rs,
+agent_jobs.rs, kernel turn.rs and JSONL lib.rs are unchanged. The other eight:
+
+| Path | SHA-256 |
+|---|---|
+| `crates/aw-agent-core/src/tool.rs` | `b41108883d7a360d67765a736803ce3dba328aa2da16f430402b4cea1a00893a` |
+| `crates/aw-agent-core/src/lib.rs` | `cdf2a1fd4f036e6096e4a2a8c0c3adb5f78e3c2667a87c7475d8d1591e3f8421` |
+| `crates/aw-agent-core/src/agent/authored_read.rs` | `7525cab8b67e3279a21f0109f88fae79ed3309a3248810760e41d0f8ed5d14d6` |
+| `crates/aw-tools-adapter/src/finite_job_get.rs` | `a3a61904517794508139cbeefbce4d67f44bf69ff147124717542bb3236eea6d` |
+| `crates/aw-tools-adapter/src/jobs_tools.rs` | `d9aeaaf58992be17a3c717231c211002082c27fbad2f3922ea6a648eee031721` |
+| `crates/aw-tools-adapter/src/lib.rs` | `4a0fe17a0368de93910ce74f1167e7e33c85593cbadba2264f85a839bb6e37b4` |
+| `crates/aw-store/tests/store.rs` | `1be5561d83568f5c729e894954f6361f1e7bca3ddac6d98733de3e0c3f4b69bd` |
+| `tests/jobs_list.rs` | `ff5956f0d7c639c240475af735de5334bd4666acf9c89de322c66ce0ac2df713` |
+
+**Verified:** core 181 passed/one ignored; SQLite authored Read (11
+scenarios), 15 Jobs integrations, five finite Get regressions, persistent
+HTTP, headless and both terminal readers passed. Affected Clippy, minimal
+CLI and scoped formatting passed; exact commands and exceptions in the
+[live TODO](../plans/live-programmable-harness-2026-11-28/TODO.md#typed-authored-read-request--2026-12-03).
+
+**Next executable boundary:** qualify original causal admission for one
+non-Tool role before exposing any effectful port to it. Start at ContextProgram
+projection and Prompt preparation in `Agent::prepare_provider_projection`:
+on initial admission these precede `begin_with_context_projection`. Identify an already
+admitted operation or refuse before effect; a prospective Turn ID or a
+synthetic Tool parent is not an admission. Test missing admission and
+cancellation against the original owner before extending dispatch. Keep Hooks
+at Tool stage, recursion, source/claim routes, broader effects and default
+registration out. HP-1–3, coexistence/retirement, typed State and external
+gates remain open. Confirm scope before any signed commit; no push.
+
+## Earlier checkpoint — 2026-12-03, bounded native Read siblings
+
+HEAD remains `2075a072539202a043e0a3aec51b8b2a4b66b4e6` on main, parent
+`42cda6b90eace23f63f5fc674a9c0c3f79312774`. No new commit, fetch, push or
+deployment. Verified prior 16 source hashes and empty owned index.
+
+The original native singleton parent can now call explicitly selected native
+Read leaves sequentially, including repeated calls to one leaf.
+`authorize_authored_reads(parent, targets, max_calls)` selects 1–32 exact
+weak-pinned leaf registrations and a per-callback admitted-child ceiling
+1–128, still bounded by the original Turn budget. The singleton constructor
+remains ceiling 1. `target()` returns the first selected name, `targets()`
+borrows the full selection. No implicit call or grant. Current authority,
+one open child, receipt-before-next-child, parent cancellation/deadline,
+remaining bytes and reserved provider suffix remain original. An interrupted
+child prevents further siblings in the shared journal validator; an admitted
+callback failure/drain cannot resume. No new storage format or owner.
+
+**Verified:** kernel 35; core 181 passed/1 ignored; SQLite native fixture
+11 scenarios; JSONL normal/recovery/fork with two siblings; CLI Jobs 15
+including real jobs_read + jobs_get under the original Actor/Store.
+Initial core journal filter selected zero tests; corrected full selected core
+suite. Scoped formatting/whitespace passed. Persistent HTTP regression passed. Strict core all-features/all-targets
+Clippy passed (initial nonminimal boolean corrected; two prior journal
+test clone lints fixed). Focused journal, SQLite and native Jobs consumer
+rerun passed on corrected source. CLI lib/jobs_list Clippy passed with
+existing large_enum_variant exception; minimal CLI passed with two existing
+dead-code warnings. All owned jobs terminal and ACKed.
+Rust/Cargo 1.95.0; no pinned 1.98.1, workspace-wide, cross-platform,
+performance or release qualification.
+
+**Current continuation source identities** (SHA-256; the 13 recovery
+implementation paths in comprehensive Appendix D remain byte-identical):
+
+| Path | SHA-256 |
+|---|---|
+| crates/aw-agent-core/src/agent/authored_read.rs | 63fe67dd7eebbd56f6b384afd979b3d8d3c205a714cc8c3b84e7e652addb34f2 |
+| src/agent_jobs.rs | 87e80fd976de862dd3606af38cfe6ea24bc990948bd99e24b07a210cf1099203 |
+| tests/jobs_list.rs | c495c29ef5eb8e5e11790653c69b18631a54113d6b50186a2bcf3689fbf0b52f |
+| crates/aw-agent-core/src/tool.rs | beb25e1d3b742eb99389a6babf42ddbe3ffcaa7b53b390a46f3c50aeb9a3a50b |
+| crates/aw-agent-core/src/journal.rs | 64b74cfde80c5ff3f5e5d290dad6572963ec059208ece4301d42a0e01bd5f02d |
+| crates/aw-agent-kernel/src/turn.rs | 419fa72a0e21b47f94261b47281da9617ab143289729db9213b52b284f92b5df |
+| crates/aw-store/tests/store.rs | 5af05f58695a1ef1b2aff7829eeabd02e08d188a68b395ca1b26cc1248468f5c |
+| crates/aw-store-jsonl/src/lib.rs | 7adc356d86d75bc4b857abe94f2882d84f434d57fb44c6187cf0122d35a8248a |
+
+Combined exact owned scope: 21 implementation paths (13 recovery + eight
+above) and the original four docs. All unstaged, no commit authorization
+inferred. Preserve unrelated staging/work and reserved UX. The previous
+checkpoint below retains its historical identities and scope.
+
+**Next:** read the comprehensive baseline plus this continuation and
+[latest live TODO](../plans/live-programmable-harness-2026-11-28/TODO.md#bounded-native-read-siblings--2026-12-03-continuation).
+Revalidate exact 25-path scope; commit only with explicit authorization.
+Continue typed native role host-port foundation through a real existing
+owner, concrete typed request/result and explicit encoded boundary where
+needed. Non-Tool roles need their own exact original causal admission
+before effects; no fabricated Tool parent. Keep current native Read-only,
+nonrecursive, no active Tool-stage hooks, source/claim routes or default
+registration. Broader roles/effects, state, auxiliary selection, coexistence,
+retirement, ABI3 and HP-1–3 remain open. Coherent ~30-minute checkpoints,
+simple reusable Rust, targeted performance, focused tests.
+
+## Earlier checkpoint — 2026-12-03, authored Read receipt + redacted Jobs
+
+HEAD remains signed `2075a072539202a043e0a3aec51b8b2a4b66b4e6`, parent
+`42cda6b90eace23f63f5fc674a9c0c3f79312774`. Main only, no push/fetch/deploy.
+Revalidated all 13 recovery source hashes, configured SSH signature and
+empty owned index; 71 focused browser/HTTP/headless/terminal tests passed.
+
+The remaining redacted Jobs tool_calls reader and opt-in host boundary
+are implemented. Authored rows add only same-Turn `authored_parent_call_id`;
+original ACL, provenance, pagination, filters and redaction remain. Core
+`NativeReadPort::call_record` borrows the original acknowledged ToolRecord
+after release revalidation, avoiding an additional output copy; existing
+`call` shares that path. Real public LocalHost composition, original AW
+Actor/Service/Router and SQLite qualify an opted-in history-summary parent
+with the actual jobs_read leaf, restored child receipt, parent-only provider
+dialogue, metadata-only filtered reader and revoked leaf grant refusal.
+No production default; constructor selection required by existing host
+composition and unused grants revoked before Actor attachment. External
+public-crates-only full consumer qualification remains open.
+
+**Final source verification:** 15 Jobs integrations, SQLite native authored
+Read (five scenarios), persistent HTTP regression, strict all-features core
+library Clippy and scoped formatting/diff checks passed. Broader all-targets
+core Clippy blocked by two unchanged journal.rs test warnings at 1168/1173
+(`cloned_ref_to_slice_refs`). First fixture hit existing jobs_read-only
+configuration refusal; fixed fixture, not the host policy. Rust/Cargo 1.95.0.
+Final CLI lib/bin/jobs_list Clippy passed with the existing
+large_enum_variant exception; minimal CLI passed with two existing dead-code
+warnings. All owned shell jobs terminal and ACKed.
+
+**Additional owned source** (SHA-256, relative to AW):
+
+| Path | SHA-256 |
+|---|---|
+| crates/aw-agent-core/src/agent/authored_read.rs | 31e40e61babdbde9a9a4548c8c3a79fa8b38132ade0f82756d559bd4b0d5d6b1 |
+| src/agent_jobs.rs | 87e80fd976de862dd3606af38cfe6ea24bc990948bd99e24b07a210cf1099203 |
+| tests/jobs_list.rs | 3f374cf95a85b27cd372b47242d9281090d0a4f1331e9cdd84e8bf35840fc817 |
+
+Combined scope: 16 implementation (the 13 exact Appendix D paths plus
+these three), four original owned docs (live TODO, CURRENT_HANDOFF, Dec 3
+comprehensive and next-agent prompt). Docs updated in place. No commit
+authorization inferred; all owned paths unstaged. Preserve unrelated
+index/work; never inspect the reserved UX subtree or its staged entries.
+
+**Next:** read the comprehensive recovery baseline and latest live TODO
+[continuation](../plans/live-programmable-harness-2026-11-28/TODO.md#native-authored-receipt-and-redacted-jobs-history--2026-12-03-continuation).
+Revalidate combined scope; commit only with explicit authorization.
+Generalize exact native Read scope to bounded selected leaves and
+sequential siblings with one open intent and shared causal budgets through
+the original TurnMachine and SQLite/JSONL journal. Preserve default
+single-call limits; no recursion, active Tool-stage hooks, wider effects,
+source-bound/claim-gated calls or default consumer registration. Then
+continue typed role ports and the original HP-1–3 gates. No broader
+workspace, pinned toolchain, cross-platform, performance/release claim.
+
+## Earlier recovery baseline — 2026-12-03
+
+Native singleton authored Read port
+signed locally as `2075a072539202a043e0a3aec51b8b2a4b66b4e6` on `42cda6b`.
+SSH signature and parent reverified. Main 16 ahead / 0 behind recorded
+`origin/main=f9afafd`; no fetch/push. The interrupted display/wire slice was
+recovered and the missing inline terminal view completed by shared renderer.
+[Live TODO recovery checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md#authored-tool-observation-and-display--2026-12-03-recovery-checkpoint):
+13 implementation + 4 docs, verified and unstaged. Browser label and embedded
+bundle, real persistent HTTP live/settled child origin and original Store
+receipt, headless event v1 origin, full/inline terminal and workspace activity.
+40 browser model, 26 terminal, 4 headless, 102 web passed/1 ignored with one
+unrelated baseline sidebar assertion excluded (286px vs actual committed
+292px). Initial missing AW_GIT fixture failures resolved; initial wrong
+binary filter ran zero tests then actual library HTTP test passed. Minimal
+CLI passed with two existing warnings; default CLI lib/bin Clippy passed
+with existing large_enum_variant exception. Rust/Cargo 1.95.0; no pinned
+1.98.1, full workspace, cross-platform, performance or release qualification.
+No default authored consumer, second commit or push.
+
+**Prior resume boundary (superseded by the current checkpoint above):** read the full December 3 handoff §§0–14 + Appendices A–E, then
+the live plan/specification and actual scoped source. Revalidate and commit
+the exact owned recovery slice only when authorized. Finish the remaining
+authorized reader/opt-in host boundary (the separate redacted Jobs tool_calls
+history view still flattens origin), then general typed scoped invocation
+through original TurnMachine/TurnJournal and current authority. Current
+native port remains one explicit Read leaf under a singleton parent,
+original journal, no active Tool-stage hooks, recursion or source-bound/
+claim-gated routes. Wider effects/roles, complete causal budgets, State,
+independent auxiliary selection, revision coexistence/retirement, ABI 3 and
+HP-1–3 remain open. Preserve earlier complete design/history volumes; their
+active status is dated. ~30-minute coherent checkpoints, simple reusable Rust,
+focused validation, targeted hot-path optimization.
 
 ## Prior signed Send and typed List checkpoint — 2026-11-30
 
