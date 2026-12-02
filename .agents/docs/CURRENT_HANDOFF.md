@@ -6,7 +6,7 @@ Canonical comprehensive handoff (after AGENTS.md and the plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
 
-**Current:** [Signed status and mixed-root checkpoint](../plans/live-programmable-harness-2026-11-28/TODO.md#signed-jobs-status-and-mixed-root-checkpoint) is on local `main` at `d8b2ab0` (five verified signatures, 21 owned paths; not pushed). The next [revision-wait capacity fix](../plans/live-programmable-harness-2026-11-28/TODO.md#revision-wait-capacity-in-jobs_get) keeps immediate status reads independent of waiter capacity. Verified locally; no push.
+**Current:** The [revision-wait capacity fix](../plans/live-programmable-harness-2026-11-28/TODO.md#revision-wait-capacity-in-jobs_get) is signed on local `main` at `6c92c4e`; not pushed. [Settled Turn Get during an active prompt](../plans/live-programmable-harness-2026-11-28/TODO.md#settled-turn-get-during-an-active-prompt) is verified and unstaged. An Agent can check a prior outcome during a later Turn without opening its transcript.
 
 ## Prior signed Send and typed List checkpoint — 2026-11-30
 

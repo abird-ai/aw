@@ -164,6 +164,35 @@ async fn committed_turn_fact_follows_nodes_not_sealers_or_ordinals() {
 }
 
 #[tokio::test]
+async fn committed_turn_outcome_needs_neither_answer_nor_provenance() {
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let (s, b) = store.create(&actor, "active reader", binding()).unwrap();
+    let agent = reference(&store, &b);
+    let (_, journal) = store.activate(&actor, &s.id, &b.id).unwrap();
+    start_turn(&journal, &actor, 1).await;
+    finish_turn(&journal, &actor, 1).await;
+    start_turn(&journal, &actor, 2).await;
+    let cancel = aw_agent_core::CancellationToken::new();
+    let read =
+        |turn| store.committed_turn_outcome(&actor, &agent, &format!("{agent}/t:{turn}"), &cancel);
+    store.connection().unwrap().execute_batch("CREATE TEMP VIEW nodes AS
+        SELECT seq,id,session_id,parent_id,kind,json('not-json') AS actor,json('not-json') AS created_at,
+        json_object('id',json_extract(payload,'$.id'),'turn_id',json_extract(payload,'$.turn_id'),
+                    'outcome',json_extract(payload,'$.outcome')) AS payload FROM main.nodes").unwrap();
+    let before = store.connection().unwrap().total_changes();
+    assert_eq!(read(1).unwrap(), Outcome::Completed);
+    assert!(matches!(read(2), Err(Error::Denied(_)))); // running, not a final outcome
+    assert!(store
+        .agent_turn_get(&actor, &agent, &format!("{agent}/t:1"))
+        .is_err());
+    unavailable(fact(&store, &actor, &agent, &agent, 1));
+    cancel.cancel();
+    assert!(matches!(read(1), Err(Error::Cancelled)));
+    assert_eq!(before, store.connection().unwrap().total_changes());
+}
+
+#[tokio::test]
 async fn committed_turn_fact_separates_prefix_access_from_original_attribution() {
     let store = SessionStore::in_memory().unwrap();
     let owner = PrincipalId::new("local").unwrap();
@@ -191,6 +220,10 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
     let fork_ref = reference(&store, &fork);
     let source_ref = reference(&store, &main);
     let get = || fact(&store, &reader, &fork_ref, &fork_ref, 1);
+    let cancel = aw_agent_core::CancellationToken::new();
+    let outcome = |origin: &str| {
+        store.committed_turn_outcome(&reader, origin, &format!("{fork_ref}/t:1"), &cancel)
+    };
     let members = |who: &[PrincipalId], rev| {
         store
             .edit_principal_group(
@@ -209,6 +242,8 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
     let redacted = get().unwrap();
     assert_eq!(redacted.history_fact_id, original.history_fact_id);
     assert!(redacted.inherited && redacted.provenance.is_none());
+    assert_eq!(outcome(&fork_ref).unwrap(), Outcome::Completed);
+    assert!(matches!(outcome(&source_ref), Err(Error::Denied(_))));
     // The withheld provenance must not even fetch the immutable node actor.
     store.connection().unwrap().execute_batch("CREATE TEMP VIEW nodes AS
         SELECT seq,id,session_id,parent_id,kind,json('not-json') AS actor,created_at,payload FROM main.nodes").unwrap();
@@ -252,6 +287,7 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
     assert_eq!(get().unwrap(), redacted);
     // Keep the View: a missing exact HistoryGrant must not release even an ID.
     store.connection().unwrap().execute("UPDATE agent_state_current SET history_grant_id=NULL WHERE session_id=?1 AND branch_id=?2",params![d.id,fork.id]).unwrap();
+    assert!(matches!(outcome(&fork_ref), Err(Error::Denied(_))));
     unavailable(get());
 }
 

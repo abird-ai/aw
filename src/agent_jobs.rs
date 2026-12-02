@@ -860,7 +860,7 @@ impl Router {
         }
     }
 
-    fn snapshot(&self, target: &Target) -> Result<(u64, String)> {
+    fn snapshot(&self, ctx: &ToolContext, target: &Target) -> Result<(u64, String)> {
         let (Target::Agent { binding, .. } | Target::Turn { binding, .. }) = target;
         let activity = self.store.agent_branch_activity(
             &self.actor,
@@ -929,25 +929,38 @@ impl Router {
                     }
                 }
 
-                // Transcript history is read only once this branch has no active
-                // owner run; active execution ownership is never acquired for
-                // observation.
-                if !activity.has_active_run {
-                    let view = self.view(&self.actor, binding)?;
-                    if let Some(record) =
-                        view.history.turns.iter().find(|record| record.id == *turn)
-                    {
-                        return Ok((
-                            revision,
-                            format!(
-                                "{canonical} turn settled rev={revision} outcome={}",
-                                Self::outcome_label(record.outcome)
-                            ),
-                        ));
-                    }
-                }
-
-                Err(Error::Denied("Turn is unavailable or not yet admitted"))
+                let unavailable = Error::Denied("Turn is unavailable or not yet admitted");
+                let outcome = if !activity.has_active_run {
+                    self.view(&self.actor, binding)?
+                        .history
+                        .turns
+                        .iter()
+                        .find(|record| record.id == *turn)
+                        .map(|record| record.outcome)
+                        .ok_or(unavailable)?
+                } else if activity.active_turn.is_some() {
+                    // Another Turn is running. Prove the settled member without opening its transcript.
+                    self.store
+                        .committed_turn_outcome(
+                            &ctx.actor,
+                            &Self::current_agent(ctx)?.canonical(),
+                            canonical,
+                            &ctx.cancellation,
+                        )
+                        .map_err(|err| match err {
+                            Error::Denied(_) => unavailable,
+                            other => other,
+                        })?
+                } else {
+                    return Err(unavailable);
+                };
+                Ok((
+                    revision,
+                    format!(
+                        "{canonical} turn settled rev={revision} outcome={}",
+                        Self::outcome_label(outcome)
+                    ),
+                ))
             }
         }
     }
@@ -2522,7 +2535,7 @@ impl AgentJobRouter for Router {
             let binding = match &target {
                 Target::Agent { binding, .. } | Target::Turn { binding, .. } => binding,
             };
-            let mut snapshot = self.snapshot(&target)?;
+            let mut snapshot = self.snapshot(ctx, &target)?;
             let baseline = request.revision.unwrap_or(snapshot.0);
             let should_wait = snapshot.0 == baseline && request.wait_ms != 0;
             if let Some(mut revision) = self.observe_revision(binding, snapshot.0, should_wait)? {
@@ -2544,7 +2557,7 @@ impl AgentJobRouter for Router {
                     &binding.branch_id,
                     aw_store::SessionParticipationAction::View,
                 )?;
-                snapshot = self.snapshot(&target)?;
+                snapshot = self.snapshot(ctx, &target)?;
             }
             Ok(Some(self.bounded_text(ctx, &snapshot.1)?))
         })

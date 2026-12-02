@@ -48,7 +48,7 @@ impl MixedRootDraft for Draft {
                 |target| matches!(target, Target::Agent { canonical, .. } if canonical == row.reference),
             )
             .ok_or(Error::Denied("mixed Agent status unavailable"))?;
-        self.router.snapshot(&target).map(|(_, row)| row)
+        self.router.snapshot(ctx, &target).map(|(_, row)| row)
     }
 
     fn finish(

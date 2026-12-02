@@ -96,6 +96,12 @@ impl OrderedTurn<'_> {
     pub(crate) fn fields_in(&self, store: &StoreId, bind_attribution: bool) -> Result<TurnFields> {
         let c = self.snapshot;
         let m = &self.member;
+        let settled = m.result.as_deref().map(|node| SettledFact {
+            original: agent_owner::AgentKey::new(&m.session, &self.branch),
+            node,
+            turn: self.turn,
+            source: m.layer,
+        });
         let status = if m.layer == Layer::Local {
             let raw: String = db(c.query_row(
                 "SELECT status FROM runs WHERE id=?1",
@@ -104,34 +110,14 @@ impl OrderedTurn<'_> {
             ))?;
             TurnTimelineStatus::Local(crate::TurnStatus::parse(&raw)?)
         } else {
-            // HistoryGrant covers the immutable outcome, not attachment,
-            // recovery or provider dispatch metadata of the original run.
-            // Require the journal's JSON string, not Serde's alternate enum map.
-            let raw: String = db(c.query_row(
-                "SELECT substr(payload -> '$.outcome',1,64) FROM nodes
-                WHERE session_id=?1 AND id=?2 AND kind='turn' AND json_type(payload,'$.outcome')='text'",
-                params![m.session, m.result],
-                |r| r.get(0),
-            ))?;
-            TurnTimelineStatus::Inherited(crate::decode(&raw)?)
+            let member = settled
+                .as_ref()
+                .ok_or(Error::Storage("inherited Turn has no final node"))?;
+            TurnTimelineStatus::Inherited(member.outcome_in(c)?)
         };
-        let fact = m
-            .result
-            .as_deref()
-            .map(|node| {
-                SettledFact {
-                    original: agent_owner::AgentKey::new(&m.session, &self.branch),
-                    node,
-                    turn: self.turn,
-                    source: m.layer,
-                }
-                .project_in(
-                    c,
-                    self.viewer,
-                    store,
-                    &self.reference,
-                    bind_attribution,
-                )
+        let fact = settled
+            .map(|member| {
+                member.project_in(c, self.viewer, store, &self.reference, bind_attribution)
             })
             .transpose()?;
         let attribution = fact.as_ref().and_then(|p| p.attribution);

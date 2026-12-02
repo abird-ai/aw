@@ -1,4 +1,4 @@
-//! Point identity of a committed execution-backed Turn, not a timeline scan.
+//! Point observations of a committed execution-backed Turn, not a timeline scan.
 use super::*;
 use crate::{host_operation, store_scope::StoreId, turn_observation};
 use turn_children::{turn_member_in, MemberOrigin};
@@ -77,14 +77,15 @@ fn exclude_local_shadow(
     Ok(())
 }
 
-fn committed_fact_in(
+fn project_member_in<T>(
     connection: &Connection,
     viewer: &PrincipalId,
     destination: agent_owner::AgentKey<'_>,
-    turn_ref: &str,
     turn_id: u64,
-) -> Result<CommittedTurnFact> {
-    let member = turn_member_in(connection, viewer, destination, turn_id, &|| Ok(()))?;
+    checkpoint: &dyn Fn() -> Result<()>,
+    project: impl FnOnce(SettledFact<'_>) -> Result<T>,
+) -> Result<T> {
+    let member = turn_member_in(connection, viewer, destination, turn_id, checkpoint)?;
     let (session, node, source) = match &member.origin {
         MemberOrigin::Local(Some(node)) => (destination.session, node, FactSource::Local),
         MemberOrigin::Local(None) => return Err(UNAVAILABLE),
@@ -107,23 +108,27 @@ fn committed_fact_in(
         params![session, turn_id, node], |r| r.get(0),
     ))?;
     let original = agent_owner::AgentKey::new(session, &branch);
-    SettledFact {
+    project(SettledFact {
         original,
         node,
         turn: turn_id,
         source,
-    }
-    .project_in(
-        connection,
-        viewer,
-        &StoreId::load(connection)?,
-        turn_ref,
-        false,
-    )
-    .map(|p| p.fact)
+    })
 }
 
 impl SettledFact<'_> {
+    pub(super) fn outcome_in(&self, c: &Connection) -> Result<aw_agent_core::Outcome> {
+        // Only the immutable outcome. Require the journal's JSON string,
+        // not Serde's alternate enum map or the original run's live state.
+        let raw: String = db(c.query_row(
+            "SELECT substr(payload -> '$.outcome',1,64) FROM nodes
+             WHERE session_id=?1 AND id=?2 AND kind='turn' AND json_type(payload,'$.outcome')='text'",
+            params![self.original.session, self.node],
+            |r| r.get(0),
+        ))?;
+        crate::decode(&raw)
+    }
+
     pub(super) fn project_in(
         self,
         connection: &Connection,
@@ -219,6 +224,43 @@ impl SessionStore {
         origin_ref: &str,
         turn_ref: &str,
     ) -> Result<CommittedTurnFact> {
+        self.with_committed_turn(caller, origin_ref, turn_ref, &|| Ok(()), |c, member| {
+            member
+                .project_in(c, caller, &StoreId::load(c)?, turn_ref, false)
+                .map(|p| p.fact)
+        })
+    }
+
+    /// Immutable outcome only, under the same exact membership and disclosure
+    /// proof as a committed fact. Does not require an idle destination branch.
+    pub fn committed_turn_outcome(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        turn_ref: &str,
+        cancel: &aw_agent_core::CancellationToken,
+    ) -> Result<aw_agent_core::Outcome> {
+        let check = || {
+            if cancel.is_cancelled() {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        self.with_committed_turn(caller, origin_ref, turn_ref, &check, |c, member| {
+            member.outcome_in(c)
+        })
+    }
+
+    fn with_committed_turn<T>(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        turn_ref: &str,
+        checkpoint: &dyn Fn() -> Result<()>,
+        project: impl FnOnce(&Connection, SettledFact<'_>) -> Result<T>,
+    ) -> Result<T> {
+        checkpoint()?;
         let (agent_ref, turn_id) = host_operation::canonical_target(turn_ref, true)?;
         let turn_id = turn_id.ok_or(Error::Protocol("Turn reference is required"))?;
         host_operation::canonical_target(origin_ref, false)?;
@@ -226,14 +268,16 @@ impl SessionStore {
         let tx = db(c.transaction())?;
         let authority = turn_observation::authorize_read_in(&tx, caller, origin_ref, &agent_ref)
             .map_err(private_error)?;
-        let result = committed_fact_in(
+        let result = project_member_in(
             &tx,
             caller,
             agent_owner::AgentKey::new(&authority.session, &authority.branch),
-            turn_ref,
             turn_id,
+            checkpoint,
+            |member| project(&tx, member),
         )
         .map_err(private_error)?;
+        checkpoint()?;
         db(tx.commit())?;
         Ok(result)
     }

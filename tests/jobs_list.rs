@@ -1442,6 +1442,39 @@ async fn journaled_process_tree_is_empty_without_reading_streams() {
     }
 }
 
+#[tokio::test]
+async fn jobs_get_observes_a_settled_turn_during_the_next_prompt() {
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut caller =
+        JournalAgent::start(&root, &store, &actor, router, Script::new(0, "payload.txt")).await;
+    caller
+        .agent
+        .permit_registered_host_tool(actor, "jobs_get")
+        .unwrap();
+    let agent = agent_ref(&caller.binding);
+    // Turn 1 completed; Turn 2 fails because it asks for an unadmitted Turn.
+    caller
+        .expect_denied(
+            "jobs_get",
+            json!({"ref":format!("{agent}/t:99")}),
+            "Turn is unavailable or not yet admitted",
+        )
+        .await;
+    for (turn, expected) in [(1, "ok"), (2, "fail")] {
+        let reference = format!("{agent}/t:{turn}");
+        let status = caller.observe("jobs_get", json!({"ref":reference})).await;
+        let (prefix, outcome) = status.content.split_once(" outcome=").unwrap();
+        let rev = prefix
+            .strip_prefix(&format!("{reference} turn settled rev="))
+            .unwrap();
+        assert!(rev.parse::<u64>().unwrap() > 0);
+        assert_eq!(outcome, expected);
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {
