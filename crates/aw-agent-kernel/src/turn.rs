@@ -91,6 +91,12 @@ pub enum Event {
     EffectStarted(u16),
     EffectSettled(u16),
     ReceiptRecorded(u16),
+    // Authored ordinals are Turn-wide reserved call positions, not batch indexes.
+    AuthoredToolIntent(u16),
+    AuthoredIntentRecorded(u16),
+    AuthoredEffectStarted(u16),
+    AuthoredEffectSettled(u16),
+    AuthoredReceiptRecorded(u16),
     ReadWaveProposed(u16),
     ReadWaveIntent(u16),
     ReadWaveIntentRecorded(u16),
@@ -110,6 +116,33 @@ pub struct ProposedCall<'a> {
     pub id: &'a str,
     pub name: &'a str,
 }
+/// Explicit host-authored child of the executing singleton Tool. This shape
+/// is not a provider proposal or an authority grant. Initially only Read
+/// children are supported; the host must prove the exact target and scope.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthoredCall<'a> {
+    pub parent_id: &'a str,
+    pub call: ProposedCall<'a>,
+    pub effect: super::capability::Effect,
+}
+impl AuthoredCall<'_> {
+    pub fn validate(&self) -> Result<(), Error> {
+        if !valid_call_id(self.parent_id)
+            || !valid_call_id(self.call.id)
+            || !valid_call_name(self.call.name)
+        {
+            return Err(Error::InvalidCall);
+        }
+        if self.parent_id == self.call.id {
+            return Err(Error::DuplicateCall);
+        }
+        if self.effect != super::capability::Effect::Read {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub max_rounds: u32,
@@ -140,6 +173,8 @@ pub struct TurnMachine {
     seen: Vec<String>,
     pending: Vec<String>,
     index: usize,
+    // An authored child borrows its identity from seen; provider suffix stays reserved.
+    authored: Option<u16>,
     wave_len: usize,
     wave_kind: Option<WaveKind>,
     wave_intents: usize,
@@ -174,6 +209,7 @@ impl TurnMachine {
             seen: Vec::new(),
             pending: Vec::new(),
             index: 0,
+            authored: None,
             wave_len: 0,
             wave_kind: None,
             wave_intents: 0,
@@ -205,7 +241,11 @@ impl TurnMachine {
                 | Phase::Executing
                 | Phase::AwaitingReceipt
         ) {
-            self.pending.get(self.index).map(String::as_str)
+            if let Some(ordinal) = self.authored {
+                self.seen.get(ordinal as usize).map(String::as_str)
+            } else {
+                self.pending.get(self.index).map(String::as_str)
+            }
         } else {
             None
         }
@@ -518,13 +558,43 @@ impl TurnMachine {
         self.phase = Phase::AwaitingIntent;
         Ok(Event::ToolIntent(self.index as u16))
     }
+    /// Reserve one Read child under the exact currently executing singleton.
+    /// No wave, recursive child, unstarted parent, or provider-ID collision.
+    /// Reuse the ordinary intent/effect/receipt transitions; only a durable
+    /// authored-intent acknowledgement may advance them. The admitted provider
+    /// suffix already occupies budget, even before those calls execute.
+    pub fn prepare_authored_tool(&mut self, request: AuthoredCall<'_>) -> Result<Event, Error> {
+        if self.phase != Phase::Executing
+            || self.authored.is_some()
+            || self.pending_call_id() != Some(request.parent_id)
+        {
+            return Err(Error::InvalidTransition);
+        }
+        request.validate()?;
+        if self.seen.iter().any(|id| id == request.call.id) {
+            return Err(Error::DuplicateCall);
+        }
+        if self.seen.len() >= self.limits.max_calls as usize {
+            return Err(Error::Exhausted);
+        }
+        self.seen.try_reserve(1).map_err(|_| Error::Capacity)?;
+        let ordinal = self.seen.len() as u16;
+        self.seen.push(request.call.id.to_string());
+        self.authored = Some(ordinal);
+        self.phase = Phase::AwaitingIntent;
+        Ok(Event::AuthoredToolIntent(ordinal))
+    }
+
     /// Only after host journal append acknowledgement; memory-only is volatile.
     pub fn intent_recorded(&mut self) -> Result<Event, Error> {
         if self.phase != Phase::AwaitingIntent {
             return Err(Error::InvalidTransition);
         }
         self.phase = Phase::ReadyEffect;
-        Ok(Event::IntentRecorded(self.index as u16))
+        Ok(match self.authored {
+            Some(ordinal) => Event::AuthoredIntentRecorded(ordinal),
+            None => Event::IntentRecorded(self.index as u16),
+        })
     }
     /// Recheck grant after journaling and before tool entry, never just at discovery.
     pub fn start_effect(&mut self, currently_authorized: bool) -> Result<Event, Error> {
@@ -536,19 +606,29 @@ impl TurnMachine {
         }
         self.phase = Phase::Executing;
         self.calls_used += 1;
-        Ok(Event::EffectStarted(self.index as u16))
+        Ok(match self.authored {
+            Some(ordinal) => Event::AuthoredEffectStarted(ordinal),
+            None => Event::EffectStarted(self.index as u16),
+        })
     }
     pub fn settle_effect(&mut self) -> Result<Event, Error> {
         if self.phase != Phase::Executing {
             return Err(Error::InvalidTransition);
         }
         self.phase = Phase::AwaitingReceipt;
-        Ok(Event::EffectSettled(self.index as u16))
+        Ok(match self.authored {
+            Some(ordinal) => Event::AuthoredEffectSettled(ordinal),
+            None => Event::EffectSettled(self.index as u16),
+        })
     }
     /// Only after persisted receipt; next call/model never begins prematurely.
     pub fn receipt_recorded(&mut self) -> Result<Event, Error> {
         if self.phase != Phase::AwaitingReceipt {
             return Err(Error::InvalidTransition);
+        }
+        if let Some(ordinal) = self.authored.take() {
+            self.phase = Phase::Executing;
+            return Ok(Event::AuthoredReceiptRecorded(ordinal));
         }
         let index = self.index as u16;
         self.index += 1;
@@ -606,6 +686,131 @@ mod tests {
         assert!(m.needs_reconciliation_if_failed());
         assert_eq!(m.begin_model(), Err(Error::InvalidTransition));
     }
+    #[test]
+    fn authored_read_shares_parent_lifecycle_and_reserved_turn_budget() {
+        use super::super::capability::Effect;
+        let mut m = TurnMachine::new(1, Limits::new(2, 3).unwrap()).unwrap();
+        let both = [
+            single()[0],
+            ProposedCall {
+                id: "sibling",
+                name: "echo",
+            },
+        ];
+        let child = |id| AuthoredCall {
+            parent_id: "call_1",
+            call: ProposedCall { id, name: "read" },
+            effect: Effect::Read,
+        };
+        m.begin_model().unwrap();
+        m.propose_batch(&both, true).unwrap();
+        m.admit_batch().unwrap();
+        assert_eq!(
+            m.prepare_authored_tool(child("child")),
+            Err(Error::InvalidTransition)
+        );
+        m.prepare_tool("call_1", Effect::Control).unwrap();
+        m.intent_recorded().unwrap();
+        m.start_effect(true).unwrap();
+        assert_eq!(
+            m.prepare_authored_tool(child("sibling")),
+            Err(Error::DuplicateCall)
+        );
+        assert_eq!(
+            m.prepare_authored_tool(AuthoredCall {
+                parent_id: "sibling",
+                ..child("child")
+            }),
+            Err(Error::InvalidTransition)
+        );
+        assert_eq!(
+            m.prepare_authored_tool(AuthoredCall {
+                effect: Effect::Write,
+                ..child("child")
+            }),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            m.prepare_authored_tool(child("child")),
+            Ok(Event::AuthoredToolIntent(2))
+        );
+        assert_eq!(m.pending_call_id(), Some("child"));
+        assert_eq!(m.start_effect(true), Err(Error::InvalidTransition));
+        assert_eq!(m.settle_effect(), Err(Error::InvalidTransition));
+        assert_eq!(m.intent_recorded(), Ok(Event::AuthoredIntentRecorded(2)));
+        assert_eq!(m.start_effect(false), Err(Error::Denied));
+        assert_eq!(m.start_effect(true), Ok(Event::AuthoredEffectStarted(2)));
+        assert_eq!(
+            m.prepare_authored_tool(AuthoredCall {
+                parent_id: "child",
+                ..child("recursive")
+            }),
+            Err(Error::InvalidTransition)
+        );
+        assert_eq!(m.begin_model(), Err(Error::InvalidTransition));
+        assert_eq!(m.settle_effect(), Ok(Event::AuthoredEffectSettled(2)));
+        assert_eq!(m.receipt_recorded(), Ok(Event::AuthoredReceiptRecorded(2)));
+        assert_eq!(m.pending_call_id(), Some("call_1"));
+        assert_eq!(m.calls_used(), 2);
+        assert_eq!(
+            m.prepare_authored_tool(child("another")),
+            Err(Error::Exhausted)
+        );
+        m.settle_effect().unwrap();
+        assert_eq!(m.receipt_recorded(), Ok(Event::ReceiptRecorded(0)));
+        assert_eq!(m.pending_call_id(), Some("sibling"));
+        m.prepare_tool("sibling", Effect::Read).unwrap();
+        m.intent_recorded().unwrap();
+        m.start_effect(true).unwrap();
+        m.settle_effect().unwrap();
+        assert_eq!(m.receipt_recorded(), Ok(Event::ReceiptRecorded(1)));
+        assert_eq!(m.calls_used(), 3);
+        m.begin_model().unwrap();
+        assert_eq!(m.propose_batch(&single(), true), Err(Error::Exhausted));
+        m.complete_text(true, true).unwrap();
+        assert!(m.needs_reconciliation_if_failed());
+    }
+
+    #[test]
+    fn authored_read_cannot_enter_a_wave_or_resume_after_failure() {
+        use super::super::capability::Effect;
+        let mut m = TurnMachine::new(1, limits()).unwrap();
+        let both = [
+            single()[0],
+            ProposedCall {
+                id: "sibling",
+                name: "echo",
+            },
+        ];
+        let child = AuthoredCall {
+            parent_id: "call_1",
+            call: ProposedCall {
+                id: "child",
+                name: "read",
+            },
+            effect: Effect::Read,
+        };
+        m.begin_model().unwrap();
+        m.propose_batch(&both, true).unwrap();
+        m.admit_batch().unwrap();
+        m.begin_read_wave(2).unwrap();
+        for call in both {
+            m.prepare_read_intent(call.id, Effect::Read).unwrap();
+            m.read_intent_recorded().unwrap();
+        }
+        m.start_read_wave(true).unwrap();
+        assert_eq!(
+            m.prepare_authored_tool(child),
+            Err(Error::InvalidTransition)
+        );
+        m.fail();
+        assert_eq!(
+            m.prepare_authored_tool(child),
+            Err(Error::InvalidTransition)
+        );
+        assert!(!m.needs_reconciliation_if_failed());
+    }
+
     #[test]
     fn batches_validate_all_ids_and_bounds_before_effect() {
         let mut m = TurnMachine::new(1, limits()).unwrap();

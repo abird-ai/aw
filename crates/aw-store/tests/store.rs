@@ -9557,6 +9557,19 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
             .await
             .is_err());
     }
+    assert!(handle
+        .append(
+            2,
+            JournalEntry::ToolStarted {
+                record: ToolRecord {
+                    output: Some(ToolOutput::text("not yet executed")),
+                    ..record.clone()
+                },
+                source: Some(ToolSourceEvidence::trusted_host()),
+            }
+        )
+        .await
+        .is_err());
     handle
         .append(
             2,
@@ -9567,6 +9580,35 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
         )
         .await
         .unwrap();
+    let child = ToolRecord {
+        call: ToolCall {
+            id: "authored_child".into(),
+            ..record.call.clone()
+        },
+        ..record.clone()
+    };
+    let source = ToolSourceEvidence::trusted_host();
+    assert!(handle
+        .append_authored_tool_start(
+            2,
+            aw_agent_core::journal::AuthoredToolIntent {
+                parent_call_id: &record.call.id,
+                record: &child,
+                source: &source,
+            }
+        )
+        .await
+        .is_err());
+    assert!(handle
+        .append(
+            2,
+            JournalEntry::ToolStarted {
+                record: child,
+                source: Some(source),
+            }
+        )
+        .await
+        .is_err());
     record.status = ToolStatus::Succeeded;
     record.output = Some(ToolOutput::text("read completed"));
     handle

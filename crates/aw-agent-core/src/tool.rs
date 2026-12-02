@@ -754,7 +754,7 @@ impl ToolSource {
             .map_err(|_| Error::Config("invalid tool source identity or epoch".into()))
     }
 }
-fn kernel_effect(effect: &ToolEffect) -> Effect {
+pub(crate) fn kernel_effect(effect: &ToolEffect) -> Effect {
     match effect {
         ToolEffect::Read => Effect::Read,
         ToolEffect::Write => Effect::Write,

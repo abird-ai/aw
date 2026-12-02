@@ -333,6 +333,238 @@ pub fn validate_revision(
     Ok(())
 }
 
+// Borrow the original bounded run prefix. No copied proposal map or second ledger.
+fn proposals(prior: &[JournalEntry]) -> impl Iterator<Item = &ToolCall> {
+    prior
+        .iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::Assistant { message } if message.role == crate::Role::Assistant => {
+                Some(&message.tool_calls)
+            }
+            _ => None,
+        })
+        .flatten()
+}
+
+fn proposed(prior: &[JournalEntry], call: &ToolCall) -> bool {
+    let mut matching = proposals(prior).filter(|original| original.id == call.id);
+    matching.next() == Some(call) && matching.next().is_none()
+}
+
+fn revision<'a>(prior: &'a [JournalEntry], id: &str) -> Option<&'a JournalEntry> {
+    prior.iter().find(|entry| {
+        matches!(entry,
+            JournalEntry::ToolRevised { original, .. } if original.id == id
+        )
+    })
+}
+
+fn recorded(prior: &[JournalEntry], id: &str) -> bool {
+    prior.iter().any(|entry| match entry {
+        JournalEntry::ToolDenied { record }
+        | JournalEntry::ToolStarted { record, .. }
+        | JournalEntry::ToolFinished { record } => record.call.id == id,
+        _ => false,
+    })
+}
+
+fn validate_running(record: &ToolRecord, source: Option<&ToolSourceEvidence>) -> Result<()> {
+    record.call.validate_envelope()?;
+    if record.status != ToolStatus::Running || record.output.is_some() {
+        return Err(Error::Denied("tool intent must be running without output"));
+    }
+    if let Some(source) = source {
+        source.validate()?;
+    }
+    Ok(())
+}
+
+fn validate_proposed_start(
+    prior: &[JournalEntry],
+    record: &ToolRecord,
+    source: Option<&ToolSourceEvidence>,
+) -> Result<()> {
+    if let Some(JournalEntry::ToolRevised {
+        original,
+        revised,
+        effect,
+        source_id,
+        source_kind,
+        source_epoch,
+    }) = revision(prior, &record.call.id)
+    {
+        if !proposed(prior, original)
+            || revised != &record.call
+            || effect != &record.effect
+            || source.is_some_and(|pinned| {
+                pinned.id != *source_id
+                    || pinned.kind != *source_kind
+                    || pinned.epoch != *source_epoch
+            })
+        {
+            return Err(Error::Denied("tool intent differs from approved revision"));
+        }
+    } else if !proposed(prior, &record.call) {
+        return Err(Error::Denied(
+            "tool intent needs an exact unique original Assistant proposal",
+        ));
+    }
+    Ok(())
+}
+
+/// Shared exact proposal/intent/receipt validation for original Tool journal
+/// entries. The durable owner supplies the committed prefix and retains its
+/// writer, source/route, authority and transaction checks. Other entries have
+/// their own validators. This does not execute or grant anything.
+pub fn validate_tool_entry(prior: &[JournalEntry], entry: &JournalEntry) -> Result<()> {
+    match entry {
+        JournalEntry::ToolDenied { record } => {
+            validate_denial(record)?;
+            let matches_proposal = match revision(prior, &record.call.id) {
+                Some(JournalEntry::ToolRevised {
+                    original, revised, ..
+                }) => proposed(prior, original) && revised == &record.call,
+                _ => proposed(prior, &record.call),
+            };
+            if !matches_proposal || recorded(prior, &record.call.id) {
+                return Err(Error::Denied(
+                    "denial must match one unstarted original or revised Assistant call",
+                ));
+            }
+        }
+        JournalEntry::ToolRevised {
+            original,
+            revised,
+            source_id,
+            source_kind,
+            source_epoch,
+            ..
+        } => {
+            validate_revision(original, revised, source_id, source_kind, *source_epoch)?;
+            if !proposed(prior, original)
+                || recorded(prior, &original.id)
+                || revision(prior, &original.id).is_some()
+            {
+                return Err(Error::Denied(
+                    "revision must match one unstarted original Assistant call",
+                ));
+            }
+        }
+        JournalEntry::ToolStarted { record, source } => {
+            validate_running(record, source.as_ref())?;
+            if recorded(prior, &record.call.id) {
+                return Err(Error::Denied("tool effect intent already recorded"));
+            }
+            validate_proposed_start(prior, record, source.as_ref())?;
+        }
+        JournalEntry::ToolFinished { record }
+            if matches!(record.status, ToolStatus::Running | ToolStatus::Denied)
+                || !prior.iter().any(|event| {
+                    matches!(event,
+                        JournalEntry::ToolStarted { record: started, .. }
+                            if started.call == record.call
+                                && started.effect == record.effect
+                                && started.execution_site == record.execution_site
+                    )
+                })
+                || prior.iter().any(|event| {
+                    matches!(event,
+                        JournalEntry::ToolFinished { record: finished }
+                            if finished.call.id == record.call.id
+                    )
+                }) =>
+        {
+            return Err(Error::Denied(
+                "tool receipt lacks exact unique durable effect intent",
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Borrowed prospective authored intent. A child is not an Assistant proposal.
+/// This validates the evidence shape against a committed Turn prefix; it is
+/// NOT a journal append, scope/grant, or proof that native code is executing.
+/// Until the durable origin contract is implemented, ordinary ToolStarted
+/// still requires a real Assistant proposal and cannot encode this intent.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthoredToolIntent<'a> {
+    pub parent_call_id: &'a str,
+    pub record: &'a ToolRecord,
+    pub source: &'a ToolSourceEvidence,
+}
+
+impl AuthoredToolIntent<'_> {
+    /// The same borrowed identity/effect consumed by the original TurnMachine.
+    pub fn proposal(&self) -> aw_agent_kernel::turn::AuthoredCall<'_> {
+        use aw_agent_kernel::turn::{AuthoredCall, ProposedCall};
+        AuthoredCall {
+            parent_id: self.parent_call_id,
+            call: ProposedCall {
+                id: &self.record.call.id,
+                name: &self.record.call.name,
+            },
+            effect: crate::tool::kernel_effect(&self.record.effect),
+        }
+    }
+
+    pub fn validate(&self, prior: &[JournalEntry]) -> Result<()> {
+        self.proposal()
+            .validate()
+            .map_err(|_| Error::Denied("invalid authored Read call"))?;
+        validate_running(self.record, Some(self.source))?;
+        if self.source.claim_route.is_some()
+            || proposals(prior).any(|call| call.id == self.record.call.id)
+            || recorded(prior, &self.record.call.id)
+            || revision(prior, &self.record.call.id).is_some()
+        {
+            return Err(Error::Denied(
+                "authored call identity or route is unavailable",
+            ));
+        }
+        // The original journals enforce one start and at most one matching
+        // settlement for every call. At this boundary exactly one intent must
+        // still be open, and it must be the named source-bearing parent.
+        let mut open = 0usize;
+        let mut parent = None;
+        for entry in prior {
+            match entry {
+                JournalEntry::ToolStarted { record, source } => {
+                    open += 1;
+                    if record.call.id == self.parent_call_id {
+                        parent = Some((record, source.as_ref()));
+                    }
+                }
+                JournalEntry::ToolFinished { record } => {
+                    open = open
+                        .checked_sub(1)
+                        .ok_or(Error::Denied("invalid original tool prefix"))?;
+                    if record.call.id == self.parent_call_id {
+                        parent = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some((parent, Some(parent_source))) = parent else {
+            return Err(Error::Denied(
+                "authored call requires an open source-bearing parent",
+            ));
+        };
+        if open != 1
+            || parent.execution_site != self.record.execution_site
+            || parent_source.claim_route.is_some()
+        {
+            return Err(Error::Denied(
+                "authored call requires one original same-site singleton",
+            ));
+        }
+        validate_running(parent, Some(parent_source))?;
+        validate_proposed_start(prior, parent, Some(parent_source))
+    }
+}
+
 /// Trusted host implementation. Return errors instead of silently dropping
 /// records. Dropped futures/panics leave started records for explicit recovery;
 /// replaying journal data must NEVER invoke providers or tools.
@@ -481,6 +713,22 @@ pub trait TurnJournal: Send + Sync {
 
     fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()>;
     fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()>;
+
+    /// Acknowledge only an explicitly persisted authored origin, under the
+    /// original active Turn's owner and parent. Legacy journals cannot encode
+    /// this evidence: never translate it to Assistant or ordinary ToolStarted.
+    fn append_authored_tool_start<'a>(
+        &'a self,
+        _turn_id: u64,
+        _intent: AuthoredToolIntent<'a>,
+    ) -> JournalFuture<'a, ()> {
+        Box::pin(async {
+            Err(Error::Denied(
+                "journal does not support authored Tool intents",
+            ))
+        })
+    }
+
     fn finish<'a>(&'a self, turn: Turn) -> JournalFuture<'a, ()>;
     fn acknowledge<'a>(&'a self, note: String) -> JournalFuture<'a, ()>;
 }
@@ -518,6 +766,149 @@ impl Default for HistoryState {
             summary_provenance_sha256: None,
             needs_reconciliation: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tool_evidence_tests {
+    use super::*;
+    use crate::{Role, ToolOutput};
+    use aw_agent_kernel::{
+        capability::Effect,
+        turn::{Limits, ProposedCall, TurnMachine},
+    };
+
+    fn record(id: &str) -> ToolRecord {
+        ToolRecord {
+            call: ToolCall {
+                id: id.into(),
+                name: "read".into(),
+                arguments: serde_json::json!({}),
+            },
+            effect: ToolEffect::Read,
+            execution_site: "local".into(),
+            status: ToolStatus::Running,
+            output: None,
+        }
+    }
+
+    fn start(record: &ToolRecord) -> JournalEntry {
+        JournalEntry::ToolStarted {
+            record: record.clone(),
+            source: Some(ToolSourceEvidence::trusted_host()),
+        }
+    }
+
+    #[test]
+    fn authored_intent_proves_parent_without_creating_a_provider_proposal() {
+        let parent = record("parent");
+        let child = record("child");
+        let sibling = record("sibling");
+        let source = ToolSourceEvidence::trusted_host();
+        let request = AuthoredToolIntent {
+            parent_call_id: &parent.call.id,
+            record: &child,
+            source: &source,
+        };
+        let mut message = Message::text(2, Role::Assistant, "");
+        message.tool_calls = vec![parent.call.clone(), sibling.call.clone()];
+        let mut prior = vec![JournalEntry::Assistant { message }];
+        // An admitted proposal is not yet an executing parent.
+        assert!(request.validate(&prior).is_err());
+        validate_tool_entry(&prior, &start(&parent)).unwrap();
+        prior.push(start(&parent));
+        request.validate(&prior).unwrap();
+        assert!(validate_tool_entry(&prior, &start(&child)).is_err());
+
+        // The same explicit identity fits the portable sequencer without
+        // changing the pending provider suffix.
+        let mut machine = TurnMachine::new(1, Limits::new(1, 3).unwrap()).unwrap();
+        machine.begin_model().unwrap();
+        machine
+            .propose_batch(
+                &[
+                    ProposedCall {
+                        id: &parent.call.id,
+                        name: &parent.call.name,
+                    },
+                    ProposedCall {
+                        id: &sibling.call.id,
+                        name: &sibling.call.name,
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+        machine.admit_batch().unwrap();
+        machine.prepare_tool(&parent.call.id, Effect::Read).unwrap();
+        machine.intent_recorded().unwrap();
+        machine.start_effect(true).unwrap();
+        machine.prepare_authored_tool(request.proposal()).unwrap();
+        assert_eq!(machine.pending_call_id(), Some("child"));
+        // Pure validation is not a durable acknowledgement.
+        assert!(machine.start_effect(true).is_err());
+
+        assert!(AuthoredToolIntent {
+            record: &sibling,
+            ..request
+        }
+        .validate(&prior)
+        .is_err());
+        let foreign = ToolRecord {
+            execution_site: "other".into(),
+            ..child.clone()
+        };
+        assert!(AuthoredToolIntent {
+            record: &foreign,
+            ..request
+        }
+        .validate(&prior)
+        .is_err());
+        // More than one open intent is not the singleton boundary.
+        validate_tool_entry(&prior, &start(&sibling)).unwrap();
+        prior.push(start(&sibling));
+        assert!(request.validate(&prior).is_err());
+        for record in [sibling.clone(), parent.clone()] {
+            let finished = JournalEntry::ToolFinished {
+                record: ToolRecord {
+                    status: ToolStatus::Succeeded,
+                    output: Some(ToolOutput::text("done")),
+                    ..record
+                },
+            };
+            validate_tool_entry(&prior, &finished).unwrap();
+            prior.push(finished);
+        }
+        assert!(request.validate(&prior).is_err());
+    }
+
+    #[test]
+    fn original_intent_requires_unambiguous_assistant_and_no_existing_output() {
+        let record = record("same-id");
+        let mut message = Message::text(2, Role::User, "");
+        message.tool_calls.push(record.call.clone());
+        assert!(validate_tool_entry(
+            &[JournalEntry::Assistant {
+                message: message.clone()
+            }],
+            &start(&record)
+        )
+        .is_err());
+        message.role = Role::Assistant;
+        let proposal = JournalEntry::Assistant {
+            message: message.clone(),
+        };
+        validate_tool_entry(&[proposal.clone()], &start(&record)).unwrap();
+        let prefilled = ToolRecord {
+            output: Some(ToolOutput::text("not executed")),
+            ..record.clone()
+        };
+        assert!(validate_tool_entry(&[proposal.clone()], &start(&prefilled)).is_err());
+        assert!(validate_tool_entry(
+            &[proposal, JournalEntry::Assistant { message }],
+            &start(&record)
+        )
+        .is_err());
     }
 }
 

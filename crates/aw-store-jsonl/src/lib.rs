@@ -1637,166 +1637,35 @@ impl TurnJournal for JsonlCursor {
                     }
                 }
                 JournalEntry::Assistant { message } => {
-                    if message.provider_context.is_some() {
-                        return Err(Error::Denied(
-                            "provider-private continuation cannot enter JSONL",
-                        ));
+                    if message.role != aw_agent_core::Role::Assistant
+                        || message.provider_context.is_some()
+                    {
+                        return Err(Error::Denied("invalid durable JSONL Assistant record"));
                     }
                 }
-                JournalEntry::ToolDenied { record } => {
-                    aw_agent_core::journal::validate_denial(record)?;
-                    let revision = pending.entries.iter().find_map(|prior| match prior {
-                        JournalEntry::ToolRevised {
-                            original, revised, ..
-                        } if original.id == record.call.id => Some((original, revised)),
-                        _ => None,
-                    });
-                    let matches_proposal = match revision {
-                        Some((original, revised)) => {
-                            revised == &record.call && pending.entries.iter().any(|prior| {
-                                matches!(
-                                    prior, JournalEntry::Assistant { message }
-                                        if message.tool_calls.iter().any(|call| call == original)
-                                )
-                            })
-                        }
-                        None => pending.entries.iter().any(|prior| {
-                            matches!(
-                                prior, JournalEntry::Assistant { message }
-                                    if message.tool_calls.iter().any(|call| call == &record.call)
+                JournalEntry::ToolDenied { .. } | JournalEntry::ToolRevised { .. } => {
+                    aw_agent_core::journal::validate_tool_entry(&pending.entries, &entry)?;
+                }
+                JournalEntry::ToolStarted { source, .. } => {
+                    if source
+                        .as_ref()
+                        .is_some_and(|source| source.claim_route.is_some())
+                    {
+                        return Err(Error::Denied(
+                            "claim route evidence belongs to the original source journal",
+                        ));
+                    }
+                    aw_agent_core::journal::validate_tool_entry(&pending.entries, &entry)?;
+                }
+                JournalEntry::ToolFinished { .. } => {
+                    // Preserve this backend's existing invalid-receipt error domain.
+                    aw_agent_core::journal::validate_tool_entry(&pending.entries, &entry).map_err(
+                        |_| {
+                            Error::Storage(
+                                "JSONL tool result lacks exact unique durable effect intent",
                             )
-                        }),
-                    };
-                    let already_effect_or_denial =
-                        pending.entries.iter().any(|prior| match prior {
-                            JournalEntry::ToolStarted { record: old, .. }
-                            | JournalEntry::ToolFinished { record: old }
-                            | JournalEntry::ToolDenied { record: old } => {
-                                old.call.id == record.call.id
-                            }
-                            _ => false,
-                        });
-                    if !matches_proposal || already_effect_or_denial {
-                        return Err(Error::Denied(
-                            "no-effect denial requires one unstarted original or approved revised assistant call",
-                        ));
-                    }
-                }
-                JournalEntry::ToolRevised {
-                    original,
-                    revised,
-                    source_id,
-                    source_kind,
-                    source_epoch,
-                    ..
-                } => {
-                    aw_agent_core::journal::validate_revision(
-                        original,
-                        revised,
-                        source_id,
-                        source_kind,
-                        *source_epoch,
+                        },
                     )?;
-                    if !pending.entries.iter().any(|prior| {
-                        matches!(
-                            prior,JournalEntry::Assistant{message}
-                            if message.tool_calls.iter().any(|call|call==original)
-                        )
-                    }) || pending.entries.iter().any(|prior| match prior {
-                        JournalEntry::ToolStarted { record, .. }
-                        | JournalEntry::ToolDenied { record } => record.call.id == original.id,
-                        JournalEntry::ToolRevised {
-                            original: prior, ..
-                        } => prior.id == original.id,
-                        _ => false,
-                    }) {
-                        return Err(Error::Denied(
-                            "tool revision must precede any effect and match original assistant",
-                        ));
-                    }
-                }
-                JournalEntry::ToolStarted { record, source } => {
-                    record.call.validate_envelope()?;
-                    if let Some(source) = source {
-                        if source.claim_route.is_some() {
-                            return Err(Error::Denied(
-                                "claim route evidence belongs to the original source journal",
-                            ));
-                        }
-                        source.validate()?;
-                    }
-                    if record.status != aw_agent_core::ToolStatus::Running
-                        || record.output.is_some()
-                        || pending.entries.iter().any(|prior| {
-                            matches!(prior,
-                            JournalEntry::ToolStarted{record:old, ..}
-                            |JournalEntry::ToolDenied{record:old}
-                            if old.call.id==record.call.id)
-                        })
-                    {
-                        return Err(Error::Denied(
-                            "tool effect intent already started or denied",
-                        ));
-                    }
-                    if let Some((revised, effect, source_id, source_kind, source_epoch)) =
-                        pending.entries.iter().find_map(|prior| match prior {
-                            JournalEntry::ToolRevised {
-                                revised,
-                                effect,
-                                source_id,
-                                source_kind,
-                                source_epoch,
-                                ..
-                            } if revised.id == record.call.id => {
-                                Some((revised, effect, source_id, source_kind, source_epoch))
-                            }
-                            _ => None,
-                        })
-                    {
-                        if revised != &record.call
-                            || effect != &record.effect
-                            || source.as_ref().is_some_and(|pinned| {
-                                pinned.id != *source_id
-                                    || pinned.kind != *source_kind
-                                    || pinned.epoch != *source_epoch
-                            })
-                        {
-                            return Err(Error::Denied(
-                                "tool intent source/effect changed from approved revision",
-                            ));
-                        }
-                    } else if !pending.entries.iter().any(|prior| {
-                        matches!(
-                            prior,JournalEntry::Assistant{message}
-                            if message.tool_calls.iter().any(|original|original==&record.call)
-                        )
-                    }) {
-                        return Err(Error::Denied(
-                            "tool intent lacks exact original Assistant proposal",
-                        ));
-                    }
-                }
-                JournalEntry::ToolFinished { record } => {
-                    let started = pending.entries.iter().any(|prior| {
-                        matches!(prior, JournalEntry::ToolStarted{record:begun, ..}
-                            if begun.call==record.call && begun.effect==record.effect
-                                && begun.execution_site==record.execution_site)
-                    });
-                    if !started
-                        || matches!(
-                            record.status,
-                            aw_agent_core::ToolStatus::Running | aw_agent_core::ToolStatus::Denied
-                        )
-                        || pending.entries.iter().any(|prior| {
-                            matches!(prior,
-                            JournalEntry::ToolFinished{record:finished}
-                            if finished.call.id==record.call.id)
-                        })
-                    {
-                        return Err(Error::Storage(
-                            "JSONL tool result lacks exact unique durable effect intent",
-                        ));
-                    }
                 }
             }
             if entry_tool_declarations(&entry).is_some() && loaded.header.version == VERSION {
@@ -2391,6 +2260,34 @@ mod tests {
             },
         ))
         .unwrap();
+        let child = ToolRecord {
+            call: aw_agent_core::ToolCall {
+                id: "authored_child".into(),
+                ..intent.call.clone()
+            },
+            ..intent.clone()
+        };
+        let source = aw_agent_core::ToolSourceEvidence::trusted_host();
+        assert!(
+            futures_lite::future::block_on(journal.append_authored_tool_start(
+                1,
+                aw_agent_core::journal::AuthoredToolIntent {
+                    parent_call_id: &intent.call.id,
+                    record: &child,
+                    source: &source,
+                }
+            ))
+            .is_err()
+        );
+        assert!(futures_lite::future::block_on(journal.append(
+            1,
+            JournalEntry::ToolStarted {
+                record: child,
+                source: Some(source)
+            }
+        ))
+        .is_err());
+
         let mut bad_receipt = intent.clone();
         bad_receipt.status = ToolStatus::Succeeded;
         bad_receipt.call.arguments = serde_json::json!({"other":true});

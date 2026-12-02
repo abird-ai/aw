@@ -631,6 +631,12 @@ fn event_code(value: Event) -> AwE5EventV1 {
         // Additive codes only; original E5 C ABI event IDs 1..23 do not move.
         Event::BatchRejected(n) => (24, n as u32),
         Event::DenialRecorded(n) => (25, n as u32),
+        // Reserved additive trace codes; V1 has no authored-call entry port.
+        Event::AuthoredToolIntent(n) => (26, n as u32),
+        Event::AuthoredIntentRecorded(n) => (27, n as u32),
+        Event::AuthoredEffectStarted(n) => (28, n as u32),
+        Event::AuthoredEffectSettled(n) => (29, n as u32),
+        Event::AuthoredReceiptRecorded(n) => (30, n as u32),
     };
     AwE5EventV1 { kind, ordinal }
 }

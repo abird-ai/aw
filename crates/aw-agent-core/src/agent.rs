@@ -1,6 +1,8 @@
 //! One headless execution path for CLI/web/embedded clients. No HTTP, TTY,
 //! filesystem or subprocess implementation is in this crate.
-use crate::{conversation::InvocationRecord, retry::RetryPolicy, *};
+use crate::{
+    conversation::InvocationRecord, retry::RetryPolicy, tool::kernel_effect as portable_effect, *,
+};
 use aw_agent_kernel::{
     capability::Effect as PortableEffect,
     hook_contract::Stage as HookStage,
@@ -3804,15 +3806,6 @@ fn tool_result_message(id: u64, call: &ToolCall, output: &ToolOutput) -> Message
     message
 }
 
-fn portable_effect(effect: &ToolEffect) -> PortableEffect {
-    match effect {
-        ToolEffect::Read => PortableEffect::Read,
-        ToolEffect::Write => PortableEffect::Write,
-        ToolEffect::Process => PortableEffect::Process,
-        ToolEffect::Control => PortableEffect::Control,
-        ToolEffect::Unknown => PortableEffect::Unknown,
-    }
-}
 struct CancelOnDrop(CancellationToken);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {

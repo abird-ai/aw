@@ -1469,115 +1469,7 @@ impl SessionHandle {
                 .into_iter()
                 .map(|encoded| decode::<JournalEntry>(&encoded))
                 .collect::<Result<Vec<_>>>()?;
-            let proposed = |call: &aw_agent_core::ToolCall| {
-                prior.iter().any(|event| {
-                    matches!(
-                        event,JournalEntry::Assistant{message}
-                            if message.tool_calls.iter().any(|original|original==call)
-                    )
-                })
-            };
-            let revision = |id: &str| {
-                prior.iter().find_map(|event| match event {
-                    JournalEntry::ToolRevised {
-                        original,
-                        revised,
-                        effect,
-                        source_id,
-                        source_kind,
-                        source_epoch,
-                    } if original.id == id => Some((
-                        original,
-                        revised,
-                        effect,
-                        source_id,
-                        source_kind,
-                        source_epoch,
-                    )),
-                    _ => None,
-                })
-            };
-            let already = |id: &str| {
-                prior.iter().any(|event| match event {
-                    JournalEntry::ToolStarted { record, .. }
-                    | JournalEntry::ToolFinished { record }
-                    | JournalEntry::ToolDenied { record } => record.call.id == id,
-                    _ => false,
-                })
-            };
-            match &entry {
-                JournalEntry::ToolDenied { record } => {
-                    let matches_proposal = match revision(&record.call.id) {
-                        Some((original, revised, ..)) => {
-                            proposed(original) && revised == &record.call
-                        }
-                        None => proposed(&record.call),
-                    };
-                    if !matches_proposal || already(&record.call.id) {
-                        return Err(Error::Denied(
-                            "denial must match one unstarted original or approved revised assistant tool",
-                        ));
-                    }
-                }
-                JournalEntry::ToolRevised { original, .. }
-                    if !proposed(original)
-                        || already(&original.id)
-                        || revision(&original.id).is_some() =>
-                {
-                    return Err(Error::Denied(
-                        "revision must match one unstarted original assistant tool",
-                    ));
-                }
-                JournalEntry::ToolStarted { record, source } => {
-                    if already(&record.call.id) {
-                        return Err(Error::Denied(
-                            "tool effect intent already started/denied/finished",
-                        ));
-                    }
-                    if let Some((_, revised, effect, source_id, source_kind, source_epoch)) =
-                        revision(&record.call.id)
-                    {
-                        if revised != &record.call
-                            || effect != &record.effect
-                            || source.as_ref().is_some_and(|pinned| {
-                                pinned.id != *source_id
-                                    || pinned.kind != *source_kind
-                                    || pinned.epoch != *source_epoch
-                            })
-                        {
-                            return Err(Error::Denied(
-                                "tool intent source/effect differs from approved revision",
-                            ));
-                        }
-                    } else if !proposed(&record.call) {
-                        return Err(Error::Denied(
-                            "tool effect intent must match original Assistant",
-                        ));
-                    }
-                }
-                JournalEntry::ToolFinished { record } => {
-                    if record.status == ToolStatus::Running || record.status == ToolStatus::Denied {
-                        return Err(Error::Denied(
-                            "tool receipt must settle an actually started effect",
-                        ));
-                    }
-                    if !prior.iter().any(|event| {
-                        matches!(event,
-                        JournalEntry::ToolStarted{record:started, ..}
-                            if started.call==record.call && started.effect==record.effect
-                                && started.execution_site==record.execution_site)
-                    }) || prior.iter().any(|event| {
-                        matches!(event,
-                            JournalEntry::ToolFinished{record:finished}
-                                if finished.call.id==record.call.id)
-                    }) {
-                        return Err(Error::Denied(
-                            "tool receipt lacks exact unique effect intent",
-                        ));
-                    }
-                }
-                _ => {}
-            }
+            aw_agent_core::journal::validate_tool_entry(&prior, &entry)?;
         }
         let kind = match &entry {
             JournalEntry::AuthoritySegmentStarted { segment } => {
@@ -1964,35 +1856,9 @@ impl SessionHandle {
                 }
                 "assistant"
             }
-            JournalEntry::ToolDenied { record } => {
-                aw_agent_core::journal::validate_denial(record)?;
-                "tool_denied"
-            }
-            JournalEntry::ToolRevised {
-                original,
-                revised,
-                source_id,
-                source_kind,
-                source_epoch,
-                ..
-            } => {
-                aw_agent_core::journal::validate_revision(
-                    original,
-                    revised,
-                    source_id,
-                    source_kind,
-                    *source_epoch,
-                )?;
-                "tool_revised"
-            }
-            JournalEntry::ToolStarted { record, source } => {
-                record.call.validate_envelope()?;
-                if let Some(source) = source {
-                    source.validate()?;
-                }
-                if record.status != ToolStatus::Running {
-                    return Err(Error::Storage("tool intent must be running"));
-                }
+            JournalEntry::ToolDenied { .. } => "tool_denied",
+            JournalEntry::ToolRevised { .. } => "tool_revised",
+            JournalEntry::ToolStarted { record, .. } => {
                 if record.effect != ToolEffect::Read {
                     db(tx.execute("UPDATE runs SET possible_effect=1 WHERE id=?1", [&run]))?;
                     db(tx.execute("INSERT INTO hazards(run_id,session_id,root_key,state,updated_at) VALUES(?1,?2,?3,'running',?4) ON CONFLICT(run_id) DO NOTHING",params![run,self.session,root,now()]))?;
