@@ -653,12 +653,13 @@ struct PreparedOriginalOperation {
 
 impl OriginalOperationExecutor for PreparedOriginalOperation {
     fn execute<'a>(&'a self) -> HostExecutionFuture<'a, ToolOutput> {
-        let original = self.original.clone();
-        let ctx = self.ctx.clone();
-        let arguments = self.arguments.clone();
-        Box::pin(async move {
-            original.validate(&arguments)?;
-            original.execute(ctx, &arguments).await
+        Box::pin(async {
+            self.ctx.check_cancellation()?;
+            self.original.validate(&self.arguments)?;
+            self.ctx.check_cancellation()?;
+            self.original
+                .execute(self.ctx.clone(), &self.arguments)
+                .await
         })
     }
 }
@@ -4706,9 +4707,10 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
+    #[derive(Default)]
     struct FactualReadTool {
         calls: Arc<AtomicUsize>,
+        cancel_on_validate: Option<CancellationToken>,
     }
     impl Tool for FactualReadTool {
         fn spec(&self) -> ToolSpec {
@@ -4726,6 +4728,9 @@ mod tests {
         }
 
         fn validate(&self, arguments: &Value) -> Result<()> {
+            if let Some(token) = &self.cancel_on_validate {
+                token.cancel();
+            }
             arguments
                 .get("path")
                 .and_then(Value::as_str)
@@ -5703,6 +5708,54 @@ mod tests {
         );
     }
 
+    fn policy_read_context(identity: InvocationIdentity) -> ToolContext {
+        ToolContext {
+            actor: identity.actor.clone(),
+            turn_id: 1,
+            call_id: "policy-local".into(),
+            source: aw_agent_core::ToolSource::trusted_host(),
+            effect: ToolEffect::Read,
+            execution_site: "local".into(),
+            cancellation: CancellationToken::new(),
+            result_budget_bytes: aw_agent_core::tool::MAX_TOOL_RESULT_BYTES,
+            identity,
+            scope: None,
+            execution_owner: None,
+            execution_scope: None,
+            live_step_gate: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_read_cancelled_inside_validation_never_enters_native_tool() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::builder(
+            Arc::new(EchoProvider {
+                calls: calls.clone(),
+            }),
+            AgentOptions::new("fixture-account", "fixture-model"),
+        )
+        .build()
+        .unwrap();
+        let token = CancellationToken::new();
+        let op = PreparedOriginalOperation {
+            original: Arc::new(FactualReadTool {
+                calls: calls.clone(),
+                cancel_on_validate: Some(token.clone()),
+            }),
+            ctx: ToolContext {
+                execution_scope: Some(
+                    aw_agent_core::ExecutionOwnershipScope::from_trusted_host("/read", token)
+                        .unwrap(),
+                ),
+                ..policy_read_context(agent.default_identity().unwrap())
+            },
+            arguments: json!({"path":"local.txt"}),
+        };
+        assert!(matches!(op.execute().await, Err(Error::Cancelled)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn policy_operation_router_local_and_delegate_share_one_factual_executor() {
         let actor = PrincipalId::new("local:policy-operation").unwrap();
@@ -5759,6 +5812,7 @@ mod tests {
         let native_calls = Arc::new(AtomicUsize::new(0));
         let native: Arc<dyn Tool> = Arc::new(FactualReadTool {
             calls: native_calls.clone(),
+            ..Default::default()
         });
         parent_agent.register_host_tool(native.clone()).unwrap();
         let participant = PrincipalId::new("local:policy-participant").unwrap();
@@ -5827,22 +5881,12 @@ mod tests {
         .unwrap();
 
         let base_context = ToolContext {
-            actor: actor.clone(),
-            turn_id: 1,
-            call_id: "policy-local".into(),
-            source: aw_agent_core::ToolSource::trusted_host(),
-            effect: ToolEffect::Read,
-            execution_site: "local".into(),
-            cancellation: CancellationToken::new(),
-            result_budget_bytes: aw_agent_core::tool::MAX_TOOL_RESULT_BYTES,
-            identity,
             scope: Some(InvocationScope {
                 session_id: parent.id.clone(),
                 branch_id: branch.id.clone(),
             }),
             execution_owner: Some(execution_owner),
-            execution_scope: None,
-            live_step_gate: None,
+            ..policy_read_context(identity)
         };
 
         let local_policy = aw_policy::Policy {

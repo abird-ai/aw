@@ -64,9 +64,11 @@ Cancellation during finish withholds delivery without erasing the selected fact.
 Locked/offline: core lib 149 passed / 1 ignored, auxiliary 8, Store routing 10,
 CLI lib policy 4 and whole-graph delegate 1; strict core Clippy, all-features CLI
 check and scoped format/diff passed. Separate from the unsigned child patch.
-Next: check cancellation at the prepared original Tool itself, after validation
-and before dispatch. Leave participant success open pending exact child Input
-authority. HP-1–3, effectful non-Tool ports and matched vLLM remain open.
+Routing checkpoint: `414e127`. A prepared native Tool now checks both original
+cancellation sources before validation and immediately before dispatch, borrowing
+the sealed arguments. The cancellation regression, whole-graph delegate and four
+policy tests passed. Next: empty-slot and local passthrough dispatch. Participant
+Input authority, HP-1–3 and a matched vLLM endpoint/model remain open.
 
 ## Signed authored Read checkpoints — 2026-12-03
 
