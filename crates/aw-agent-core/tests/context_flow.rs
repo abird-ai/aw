@@ -91,6 +91,7 @@ struct Journal {
     began: AtomicBool,
     finished: Mutex<Vec<SummaryResult>>,
     fail_finish: bool,
+    cancel_in_finish: Option<CancellationToken>,
 }
 impl SummaryJournal for Journal {
     fn authorize<'a>(
@@ -131,6 +132,10 @@ impl SummaryJournal for Journal {
     }
     fn finish<'a>(&'a self, result: &'a SummaryResult) -> JournalFuture<'a, ()> {
         Box::pin(async move {
+            if let Some(cancel) = &self.cancel_in_finish {
+                cancel.cancel();
+                tokio::task::yield_now().await;
+            }
             self.finished.lock().unwrap().push(result.clone());
             if self.fail_finish {
                 Err(Error::Storage("fixture commit lost"))
@@ -243,6 +248,7 @@ fn setup(
         began: AtomicBool::new(false),
         finished: Mutex::new(vec![]),
         fail_finish: false,
+        cancel_in_finish: None,
     };
     (a, calls, contexts, j)
 }
@@ -451,6 +457,106 @@ async fn ordinary_prompt_gate_applies_to_default_summary_hook() {
         .is_err());
     assert_eq!(c.load(Ordering::SeqCst), 0);
 }
+#[tokio::test]
+async fn summary_cancellation_stops_the_next_callback_not_settlement() {
+    struct StopAt {
+        name: &'static str,
+        phase: DecisionPhase,
+        token: CancellationToken,
+        seen: Arc<AtomicUsize>,
+    }
+    impl Extension for StopAt {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+            Box::pin(async move {
+                if matches!(event, HookEvent::Step { kind: DecisionKind::Summary, phase, .. } if phase == self.phase)
+                {
+                    self.seen.fetch_add(1, Ordering::SeqCst);
+                    self.token.cancel();
+                }
+                Ok(HookFlow::Next(Some(event)))
+            })
+        }
+    }
+    for phase in [DecisionPhase::Before, DecisionPhase::After] {
+        for stop_owner in [false, true] {
+            let (mut agent, calls, _, journal) = setup(false, false, false, false);
+            let owner = CancellationToken::new();
+            let caller = CancellationToken::new();
+            let signal = if stop_owner { &owner } else { &caller };
+            agent
+                .bind_execution_scope(
+                    ExecutionOwnershipScope::from_trusted_host("/owner", owner.clone()).unwrap(),
+                )
+                .unwrap();
+            let seen = Arc::new(AtomicUsize::new(0));
+            for name in ["first", "next"] {
+                agent
+                    .register_host_extension(Arc::new(StopAt {
+                        name,
+                        phase,
+                        token: signal.clone(),
+                        seen: seen.clone(),
+                    }))
+                    .unwrap();
+            }
+            let result = agent
+                .summary_executor()
+                .unwrap()
+                .execute(&selection(&agent), &input(), &journal, caller.cancelled())
+                .await;
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                1,
+                "{phase:?}, owner={stop_owner}"
+            );
+            let receipts = journal.finished.lock().unwrap();
+            if phase == DecisionPhase::Before {
+                assert!(matches!(result, Err(Error::Cancelled)));
+                assert!(!journal.began.load(Ordering::SeqCst));
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(receipts.is_empty());
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.outcome, Outcome::Cancelled);
+                assert!(result.text.is_empty());
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(receipts[0].outcome, Outcome::Cancelled);
+                assert!(receipts[0].text.is_empty());
+                assert_eq!(
+                    receipts[0].meta.as_ref().unwrap().usage.output_tokens,
+                    Some(6)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn summary_cancelled_during_finish_keeps_the_completed_receipt() {
+    let (a, calls, _, mut journal) = setup(false, false, false, false);
+    let cancel = CancellationToken::new();
+    journal.cancel_in_finish = Some(cancel.clone());
+    let result = a
+        .summary_executor()
+        .unwrap()
+        .execute(&selection(&a), &input(), &journal, cancel.cancelled())
+        .await;
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let receipts = journal.finished.lock().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome, Outcome::Completed);
+    assert!(!receipts[0].text.is_empty());
+    assert_eq!(
+        receipts[0].meta.as_ref().unwrap().usage.output_tokens,
+        Some(6)
+    );
+}
+
 #[tokio::test]
 async fn native_summary_settles_pre_provider_intent_and_never_cancels_begin() {
     for cancel_during_begin in [false, true] {

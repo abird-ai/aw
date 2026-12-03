@@ -329,13 +329,16 @@ async fn initial_authorization_can_be_cancelled_without_a_start_intent() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-struct RevokeAfter {
-    accounts: Option<ProviderAccounts>,
-    allowed: Arc<AtomicBool>,
+enum RevokeAfter {
+    Account(ProviderAccounts),
+    Source(Arc<AtomicBool>),
 }
 impl Extension for RevokeAfter {
     fn name(&self) -> &str {
-        "revoke-after-summary"
+        match self {
+            Self::Account(_) => "revoke-account-after-summary",
+            Self::Source(_) => "revoke-source-after-summary",
+        }
     }
     fn on_hook<'a>(&'a self, context: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
         Box::pin(async move {
@@ -347,10 +350,10 @@ impl Extension for RevokeAfter {
                     ..
                 }
             ) {
-                if let Some(accounts) = &self.accounts {
-                    accounts.revoke(&context.identity.account_id)?;
+                match self {
+                    Self::Account(accounts) => accounts.revoke(&context.identity.account_id)?,
+                    Self::Source(allowed) => allowed.store(false, Ordering::SeqCst),
                 }
-                self.allowed.store(false, Ordering::SeqCst);
             }
             Ok(HookFlow::Next(Some(event)))
         })
@@ -361,10 +364,7 @@ async fn source_changed_during_output_hook_withholds_candidate() {
     let (a, _) = agent(4096);
     let journal = Journal::default();
     let executor = SummaryExecutor::new(
-        vec![Arc::new(RevokeAfter {
-            accounts: None,
-            allowed: journal.allowed.clone(),
-        })],
+        vec![Arc::new(RevokeAfter::Source(journal.allowed.clone()))],
         Duration::from_secs(1),
     )
     .unwrap();
@@ -381,10 +381,10 @@ async fn account_changed_during_output_hook_withholds_candidate() {
     let (a, _) = agent(4096);
     let journal = Journal::default();
     let executor = SummaryExecutor::new(
-        vec![Arc::new(RevokeAfter {
-            accounts: Some(a.provider_accounts()),
-            allowed: Arc::new(AtomicBool::new(true)),
-        })],
+        vec![
+            Arc::new(RevokeAfter::Account(a.provider_accounts())),
+            Arc::new(RevokeAfter::Source(journal.allowed.clone())),
+        ],
         Duration::from_secs(1),
     )
     .unwrap();
@@ -395,6 +395,10 @@ async fn account_changed_during_output_hook_withholds_candidate() {
     assert_eq!(result.outcome, Outcome::Failed);
     assert!(result.text.is_empty());
     assert!(result.meta.is_some());
+    assert!(
+        journal.allowed.load(Ordering::SeqCst),
+        "next Hook received paid text after account revocation"
+    );
 }
 
 struct Named(&'static str);

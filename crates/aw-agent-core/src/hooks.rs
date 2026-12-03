@@ -489,6 +489,7 @@ pub(crate) async fn dispatch_checked<'a>(
 
 /// Unified async extension dispatch. The return type is always only the
 /// typed next value; no side-band permission or new execution verb exists.
+#[cfg(any(feature = "planner", feature = "reviewer", test))]
 pub(crate) async fn dispatch_extension(
     extensions: &[Arc<dyn Extension>],
     ctx: HookContext<'_>,

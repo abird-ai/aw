@@ -479,7 +479,7 @@ impl Agent {
     }
 
     pub fn summary_executor(&self) -> Result<crate::SummaryExecutor> {
-        match &self.frozen_harness {
+        let executor = match &self.frozen_harness {
             Some(harness) => crate::SummaryExecutor::from_harness(
                 harness,
                 self.execution_binding.as_ref().ok_or(Error::Denied(
@@ -488,7 +488,8 @@ impl Agent {
                 self.options.hook_timeout,
             ),
             None => crate::SummaryExecutor::new(self.extensions.clone(), self.options.hook_timeout),
-        }
+        }?;
+        Ok(executor.with_owner(self.execution_scope.as_ref()))
     }
     #[cfg(feature = "routing")]
     pub fn routing_executor(&self) -> Result<crate::RoutingExecutor> {

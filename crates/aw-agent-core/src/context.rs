@@ -297,6 +297,7 @@ pub struct SummaryExecutor {
     extensions: Vec<Arc<dyn Extension>>,
     hook_timeout: Duration,
     harness: Option<crate::harness::HarnessExecutionCapture>,
+    owner_cancel: Option<crate::CancellationToken>,
 }
 impl SummaryExecutor {
     pub fn new(extensions: Vec<Arc<dyn Extension>>, hook_timeout: Duration) -> Result<Self> {
@@ -308,6 +309,7 @@ impl SummaryExecutor {
             extensions,
             hook_timeout,
             harness: None,
+            owner_cancel: None,
         })
     }
 
@@ -321,6 +323,11 @@ impl SummaryExecutor {
             harness, binding,
         ));
         Ok(executor)
+    }
+
+    pub(crate) fn with_owner(mut self, scope: Option<&crate::ExecutionOwnershipScope>) -> Self {
+        self.owner_cancel = scope.map(crate::ExecutionOwnershipScope::cancellation);
+        self
     }
 
     /// No visible text is released until the candidate/result gate succeeds.
@@ -340,15 +347,33 @@ impl SummaryExecutor {
         let mut sink_reader = selected.reader()?;
         selection_reader.revalidate()?;
         let context = HookContext::new(0, selected.identity());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(input.timeout_seconds);
+        let timer = tokio::time::sleep(Duration::from_secs(input.timeout_seconds));
         let harness = self.harness.as_ref().map(|harness| &harness.scope);
-        tokio::pin!(cancel);
+        let owner = self
+            .owner_cancel
+            .as_ref()
+            .map(crate::CancellationToken::cancelled);
+        tokio::pin!(cancel, owner, timer);
+        let signals =
+            crate::cancellation::cancelled_with(cancel.as_mut(), owner.as_mut().as_pin_mut());
+        tokio::pin!(signals);
+        let mut window = crate::cancellation::ExecutionWindow {
+            cancel: signals,
+            timer: Some(timer),
+        };
+        let mut delivery = crate::hooks::ProviderDelivery {
+            window: &mut window,
+            authorize: || async {
+                journal
+                    .authorize_with_harness(input, selected.identity(), harness)
+                    .await?;
+                Ok(None)
+            },
+            reader: selection_reader,
+        };
         let managed_invocation = if harness.is_some() {
-            tokio::select! { biased;
-                _=&mut cancel=>return Err(Error::Cancelled),
-                _=tokio::time::sleep_until(deadline)=>return Err(Error::Timeout),
-                authorized=journal.authorize_with_harness(input, selected.identity(), harness)=>authorized?,
-            }
+            delivery.revalidate().await?;
+            delivery.window.check().await?;
             // Summary has no active parent Turn or earlier admitted operation.
             // Establish original durable custody before any selected Hook can
             // await. Never cancel a future that may be committing that intent.
@@ -360,35 +385,26 @@ impl SummaryExecutor {
         } else {
             None
         };
-        let prepare = async {
-            // Even the initial source gate is cooperative and deadline-bound.
-            // Cancellation must not wait forever on a pending host read gate.
-            journal
-                .authorize_with_harness(input, selected.identity(), harness)
+        let prepared = async {
+            if !self.extensions.is_empty() {
+                delivery.revalidate().await?;
+                crate::hooks::dispatch_checked(
+                    &self.extensions,
+                    context,
+                    crate::extension::HookEvent::Step {
+                        kind: crate::extension::DecisionKind::Summary,
+                        phase: crate::extension::DecisionPhase::Before,
+                        evidence: input.focus.clone(),
+                    },
+                    self.hook_timeout,
+                    &mut delivery,
+                )
                 .await?;
-            if managed_invocation.is_some() {
-                selection_reader.revalidate()?;
             }
-            crate::hooks::dispatch_extension(
-                &self.extensions,
-                context,
-                crate::extension::HookEvent::Step {
-                    kind: crate::extension::DecisionKind::Summary,
-                    phase: crate::extension::DecisionPhase::Before,
-                    evidence: input.focus.clone(),
-                },
-                self.hook_timeout,
-                None,
-            )
-            .await?;
-            selection_reader.revalidate()?;
-            journal
-                .authorize_with_harness(input, selected.identity(), harness)
-                .await?;
-            Ok::<(), Error>(())
-        };
-        let prepared = tokio::select! { biased; _=&mut cancel=>Err(Error::Cancelled),
-        _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout), r=prepare=>r };
+            delivery.revalidate().await?;
+            delivery.window.check().await
+        }
+        .await;
         if let Err(error) = prepared {
             if managed_invocation.is_some() {
                 // Intent may exist without a provider call. Preserve that fact
@@ -438,25 +454,40 @@ impl SummaryExecutor {
                 text.push_str(fragment);
                 Ok(())
             };
-            tokio::select! { biased;
-                _=&mut cancel=>Err(Error::Cancelled),
-                _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
-                reply=async {
-                    // begin() may yield while committing intent. Never treat a
-                    // lease checked before that await as a perpetual grant.
-                    selection_reader.revalidate()?;
-                    journal.authorize_with_harness(input, selected.identity(), harness).await?;
-                    selection_reader.revalidate()?;
-                    match &invocation.purpose {
-                        InvocationPurpose::Summary { input_sha256, sources, .. }
-                            if input_sha256 == &input.digest()? && sources == &input.sources
-                                && &invocation.identity == selected.identity()
-                                && invocation.ordinal > 0 => {},
-                        _ => return Err(Error::Protocol("journal supplied a mismatched summary invocation")),
+            async {
+                delivery.revalidate().await?;
+                match &invocation.purpose {
+                    InvocationPurpose::Summary {
+                        input_sha256,
+                        sources,
+                        ..
+                    } if input_sha256 == &input.digest()?
+                        && sources == &input.sources
+                        && &invocation.identity == selected.identity()
+                        && invocation.ordinal > 0 => {}
+                    _ => {
+                        return Err(Error::Protocol(
+                            "journal supplied a mismatched summary invocation",
+                        ))
                     }
-                    selected.provider().invoke(&invocation, &messages, &selected.identity().model, &[], &mut sink).await
-                }=>reply
+                }
+                delivery
+                    .window
+                    .run(async {
+                        selected
+                            .provider()
+                            .invoke(
+                                &invocation,
+                                &messages,
+                                &selected.identity().model,
+                                &[],
+                                &mut sink,
+                            )
+                            .await
+                    })
+                    .await
             }
+            .await
         };
         // Preserve provider-reported metadata if it returned a reply despite a
         // rejected sink. Such output is never a completed summary artifact.
@@ -501,33 +532,26 @@ impl SummaryExecutor {
             }
         };
         if result.outcome == Outcome::Completed {
-            let validate = async {
-                selection_reader.revalidate()?;
-                journal
-                    .authorize_with_harness(input, selected.identity(), harness)
+            let gate = async {
+                if !self.extensions.is_empty() {
+                    delivery.revalidate().await?;
+                    crate::hooks::dispatch_checked(
+                        &self.extensions,
+                        context,
+                        crate::extension::HookEvent::Step {
+                            kind: crate::extension::DecisionKind::Summary,
+                            phase: crate::extension::DecisionPhase::After,
+                            evidence: result.text.clone(),
+                        },
+                        self.hook_timeout,
+                        &mut delivery,
+                    )
                     .await?;
-                crate::hooks::dispatch_extension(
-                    &self.extensions,
-                    context,
-                    crate::extension::HookEvent::Step {
-                        kind: crate::extension::DecisionKind::Summary,
-                        phase: crate::extension::DecisionPhase::After,
-                        evidence: result.text.clone(),
-                    },
-                    self.hook_timeout,
-                    None,
-                )
-                .await?;
-                // Hooks can await while source/account policy changes.
-                selection_reader.revalidate()?;
-                journal
-                    .authorize_with_harness(input, selected.identity(), harness)
-                    .await?;
-                selection_reader.revalidate()?;
-                Ok::<(), Error>(())
-            };
-            let gate = tokio::select! { biased; _=&mut cancel=>Err(Error::Cancelled),
-            _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout), r=validate=>r };
+                }
+                delivery.revalidate().await?;
+                delivery.window.check().await
+            }
+            .await;
             if let Err(error) = gate {
                 result.text.clear();
                 result.outcome = if matches!(error, Error::Cancelled) {
@@ -541,6 +565,10 @@ impl SummaryExecutor {
         // Settlement is not raced with UI cancellation. A failed commit is an
         // unknown operation to query/recover, not authority to regenerate.
         journal.finish(&result).await?;
+        if result.outcome == Outcome::Completed {
+            // A completed receipt survives cancellation during settlement.
+            delivery.window.check().await?;
+        }
         Ok(result)
     }
 }

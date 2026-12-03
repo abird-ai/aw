@@ -69,11 +69,13 @@ impl Extension for NativeSummaryHook {
                 self.order.lock().unwrap().push((self.name, *phase));
                 if let Some(control) = &self.control {
                     match (control.mode.load(Ordering::SeqCst), phase) {
-                        (1, DecisionPhase::Before) => {
+                        (1, DecisionPhase::Before) if self.name == "r1" => {
                             control.entered.notify_one();
                             std::future::pending::<()>().await;
                         }
-                        (2, DecisionPhase::Before) | (3, DecisionPhase::After) => {
+                        (2, DecisionPhase::Before) | (3, DecisionPhase::After)
+                            if self.name == "host" =>
+                        {
                             tokio::task::yield_now().await;
                             control.source.set(false)?;
                         }
@@ -291,7 +293,7 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
         .extension(NativeSummaryHook {
             name: "host",
             order: order.clone(),
-            control: None,
+            control: Some(control.clone()),
         })
         .build()
         .unwrap();
@@ -450,6 +452,10 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
     );
     assert_eq!((before.input_tokens, before.output_tokens), (None, None));
 
+    use DecisionPhase::{After, Before};
+    let take_order = || std::mem::take(&mut *order.lock().unwrap());
+    assert_eq!(take_order(), [("host", Before), ("r1", Before)]);
+
     control.mode.store(2, Ordering::SeqCst);
     let before_journal = store
         .summary_journal(&owner, &plan.id, "source-before")
@@ -463,6 +469,7 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
         operation_for_request(&store.connection().unwrap(), &owner, "source-before")
             .unwrap()
             .unwrap();
+    assert_eq!(take_order(), [("host", Before)], "revoked Before evidence");
     assert_eq!(denied_before.state, "failed");
     assert!(denied_before.meta.is_none());
     assert!(store
@@ -489,6 +496,11 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        take_order(),
+        [("host", Before), ("r1", Before), ("host", After)],
+        "revoked paid text"
+    );
     assert_eq!(withheld.outcome, Outcome::Failed);
     assert!(withheld.text.is_empty());
     let paid_usage = Usage {
@@ -686,15 +698,15 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
             if operation_id == &ready_operation.id && sources == &ready_input.sources)
         );
     }
-    {
-        let seen = order.lock().unwrap();
-        assert_eq!(seen.len(), 12);
-        for pair in seen.chunks_exact(2) {
-            assert_eq!(pair[0].0, "host");
-            assert_eq!(pair[1].0, "r1");
-            assert_eq!(pair[0].1, pair[1].1);
-        }
-    }
+    assert_eq!(
+        take_order(),
+        [
+            ("host", Before),
+            ("r1", Before),
+            ("host", After),
+            ("r1", After)
+        ]
+    );
     let usage = store.usage(&owner, &session.id).unwrap();
     assert_eq!(
         (usage.model_calls, usage.calls_without_complete_usage),
@@ -825,13 +837,7 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
         "dropping a future cannot invent settlement or known usage",
     );
     assert_eq!(invocations.lock().unwrap().len(), 4);
-    assert_eq!(
-        &order.lock().unwrap()[12..],
-        &[
-            ("host", DecisionPhase::Before),
-            ("r2", DecisionPhase::Before)
-        ],
-    );
+    assert_eq!(take_order(), [("host", Before), ("r2", Before)]);
     drop((
         journal,
         before_journal,

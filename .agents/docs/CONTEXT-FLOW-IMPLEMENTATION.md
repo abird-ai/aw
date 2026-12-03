@@ -42,6 +42,8 @@ prepare (no inference) → immutable plan + evidence digest
 
 `SummaryExecutor` applies current account leases, before/after-summary hooks, local limits and `SummaryJournal`. No tool registry or main-agent prompt is invoked. Two messages form a fixed tool-free envelope. The journal commits `started` before polling the provider; the summary uses a session-global invocation ID without fabricating a chat prompt or holding the branch writer through network work.
 
+Before each interested Summary hook receives the focus or paid text, the executor rechecks the original journal and provider selection. Hook delivery, provider entry and output share one deadline and observe both caller and bound Agent-owner cancellation. Journal begin and settlement run to completion. If cancellation arrives during successful settlement, the caller gets no text; inspect the completed receipt rather than retrying generation.
+
 Only nonempty, fully completed tool-free output becomes a candidate. Failed/cancelled/incomplete operations retain status and known or unknown usage; partial text is not a successful artifact. Output stays private/buffered until current source/disclosure and result checks pass. A crash recovers started operations as interrupted; it does not regenerate or replay a provider call.
 
 Human text produces an attributed `human` artifact with no model charge. Editing a candidate produces a `human_edited` artifact linked to the original under the same plan. It does not invent extra source coverage, a new verified result, or borrowed privileges. Summarization focus and all evidence remain untrusted; compiled hooks are trusted native code, not an untrusted pipeline sandbox.

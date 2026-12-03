@@ -43,6 +43,12 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] `e82405c` — Box the activation payload, not the coalesced wake. On `2a7e2df` strict default CLI Clippy reported an inline command of at least 472 bytes. `cargo clippy --locked --offline -p aw-cli -- -D warnings` and all-features CLI check passed.
 - [x] Create shared Unix test roots with mode `0700`. Under `umask 022` the old helper created `0755` roots and the driver test stopped at the Store privacy check. Both lib/bin fixture collision tests and the root-driver wake/activation/replay/shutdown test now pass under `022`; the fixture test also passed under `000`. No change to production permission checks.
 
+### Summary hook delivery and settlement
+
+- [x] Recheck the original Summary journal and selected provider before each interested Before/After hook. Caller and bound Agent-owner cancellation share the operation deadline; neither interrupts begin/finish. No new grant, receipt or Tool port.
+- On `2402078`, SQLite delivered focus to the selected hook after source revocation; synchronous caller cancellation also reached the next callback. The regressions now stop both deliveries. With revocation after the paid reply, SQLite retained 7 input / 5 output tokens and no artifact. Cancellation during successful settlement withholds delivery without changing the completed receipt.
+- Locked/offline: `aw-agent-core --all-features --lib --test auxiliary --test context_flow --test hardening` (150 + 8 + 23 + 14 passed, 1 ignored); `aw-store --all-features` native Summary/reopen (1), `--test context_flow summary` (3); `aw-store-jsonl --test compaction` (5). Strict core all-target Clippy with no default features and with all features; all-features CLI check and scoped format/diff passed. Planner and Reviewer delivery remain separate.
+
 ### `414e127` — routing classifier disclosure and settlement
 
 - [x] The classifier uses the original caller/Agent-owner signal and deadline. Before each interested Step, provider dispatch and proposal release, recheck the relevant operation window. Each Step uses the original journal and provider selection. No hooks: no evidence clone or proposal serialization. Cancellation before intent starts no paid attempt; after reply, withhold the proposal and retain usage. Cancellation during finish cannot roll back the selection receipt.
