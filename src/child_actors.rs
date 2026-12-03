@@ -431,7 +431,7 @@ impl Service {
             || agent.actor() != &self.inner.owner
             || (participant && agent.has_default_account())
             || (!participant && info.identity != agent.default_identity()?)
-            || next_turn != agent.history_state().next_turn_id
+            || next_turn != agent.next_turn_id()
             || next_turn == 0
             || task.trim().is_empty()
             || task.len() > aw::config::MAX_PROMPT_BYTES

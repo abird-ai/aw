@@ -2951,7 +2951,7 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
 
         let actor_lease = if attach_legacy_child_actor {
             if let Some(service) = &inner.child_actors {
-                let turn = agent.history_state().next_turn_id;
+                let turn = agent.next_turn_id();
                 let attached = if let Some(gate) = policy_gate.as_ref() {
                     service.attach_delegated(crate::child_actors::DelegatedAttachRequest {
                         durable: &info,

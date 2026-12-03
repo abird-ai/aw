@@ -1259,6 +1259,11 @@ impl Agent {
         self.last_portable_trace.clear();
         Ok(())
     }
+    /// Next local Turn ID; observing it does not reserve admission.
+    pub fn next_turn_id(&self) -> u64 {
+        self.conversation.next_turn_id()
+    }
+
     pub fn history_state(&self) -> HistoryState {
         self.conversation.history_state(self.needs_reconciliation())
     }

@@ -726,7 +726,7 @@ impl Service {
             &self.session,
             SessionParticipationAction::Submit,
         )?;
-        let turn = agent.history_state().next_turn_id;
+        let turn = agent.next_turn_id();
         let branch = self
             .store
             .branches(&self.owner, &self.session)?
@@ -1117,8 +1117,7 @@ impl Service {
             || message.kind != Kind::Input
             || message.to != self.actor
             || message.id != message.source_sequence
-            || !matches!(message.turn,TurnTarget::Exact(id)
-                if id==agent.history_state().next_turn_id)
+            || !matches!(message.turn, TurnTarget::Exact(id) if id == agent.next_turn_id())
         {
             return Err(Error::Denied(
                 "Actor owner requires journaled exact-Turn Input",
@@ -1133,7 +1132,7 @@ impl Service {
             .into_iter()
             .find(|row| row.id == self.branch)
             .ok_or(Error::Denied("Actor owner branch disappeared"))?;
-        if branch.active_run.is_some() || session.next_turn != agent.history_state().next_turn_id {
+        if branch.active_run.is_some() || session.next_turn != agent.next_turn_id() {
             return Err(Error::Conflict(
                 "Actor Input branch already advanced or occupied",
             ));
@@ -2722,7 +2721,7 @@ impl Service {
             return Err(Error::Denied("Agent Input text is invalid or too large"));
         }
         self.verify_rpc_agent(agent)?;
-        let turn = agent.history_state().next_turn_id;
+        let turn = agent.next_turn_id();
         let mut hash = Sha256::new();
         hash.update(b"aw-agent-input-fast-path-v1\0");
         for part in [
@@ -2835,9 +2834,7 @@ impl Service {
         let current = self.store.session(&self.owner, &self.session)?;
         let target = match message.turn {
             TurnTarget::Auto => QueueTarget::Auto,
-            TurnTarget::Exact(t)
-                if t >= current.next_turn && t >= agent.history_state().next_turn_id =>
-            {
+            TurnTarget::Exact(t) if t >= current.next_turn && t >= agent.next_turn_id() => {
                 QueueTarget::Exact(t)
             }
             _ => return Err(Error::Denied("queued exact target Turn is already settled")),
@@ -2930,8 +2927,7 @@ impl Service {
                 .ok_or(Error::Denied("queue requires journal"))?;
             if scope.session_id != self.session
                 || scope.branch_id != self.branch
-                || agent.history_state().next_turn_id
-                    != self.store.session(&self.owner, &self.session)?.next_turn
+                || agent.next_turn_id() != self.store.session(&self.owner, &self.session)?.next_turn
                 || self.controller.pending()? != 0
             {
                 return Err(Error::Conflict(

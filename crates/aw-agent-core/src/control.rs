@@ -800,7 +800,7 @@ impl AgentSessionController {
                 "Agent needs factual effect inspection before new Turn",
             ));
         }
-        let turn_id = agent.history_state().next_turn_id;
+        let turn_id = agent.next_turn_id();
         let claimed = self.with_runtime(|r| {
             r.claim_next_input(&self.principal, self.actor, self.writer_epoch, turn_id)
         })?;

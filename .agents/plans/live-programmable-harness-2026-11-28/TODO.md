@@ -40,6 +40,8 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 ### Bound Agent driver queue
 
+- [x] `Agent::next_turn_id()` reads the conversation counter directly. Queue, controller and child admission no longer clone history for this check. Locked/offline: core control (24), CLI driver (1) and subagents (17) passed; strict affected Clippy passed.
+
 - [x] `e82405c` — Box the activation payload, not the coalesced wake. On `2a7e2df` strict default CLI Clippy reported an inline command of at least 472 bytes. `cargo clippy --locked --offline -p aw-cli -- -D warnings` and all-features CLI check passed.
 - [x] Create shared Unix test roots with mode `0700`. Under `umask 022` the old helper created `0755` roots and the driver test stopped at the Store privacy check. Both lib/bin fixture collision tests and the root-driver wake/activation/replay/shutdown test now pass under `022`; the fixture test also passed under `000`. No change to production permission checks.
 
@@ -689,7 +691,7 @@ V4–V6 qualify later implementations when present; no separate evidence framewo
 - [x] **V1 Shared operations (exact Turn), `6fc77fa`:** `cargo test --locked --offline -p aw-cli --all-features --test host_control` passed. MCP cancelled a running Turn; stdio and the attached SDK replayed the same receipt, including after route withdrawal. Native, stdio, attached and MCP observed the same cancelled Turn with provider uncertainty; one Control was recorded. Strict fixture Clippy passed. This does not qualify finite Jobs or the full HP-3 create/activate path.
 - On `6fc77fa`, MCP returned a limit error for a 20 KiB newline-only Turn answer that fit its complete result budget. The shared fitter now distinguishes escaped payload from block metadata and counts serialized sizes without a temporary payload buffer. Locked/offline MCP (23), protocol (12), CLI `host_control` and strict affected library Clippy passed. External dotlink opt-ins were not run.
 - [ ] **V2 Live revision lifecycle:** R1/R2, stale CAS, exact custody, revocation and restart/unavailable dependency.
-  - The Store checks the receiver’s installed harness in the Queue claim transaction. A journal-only reload leaves the Input pending for the prepared owner. Locked/offline: CLI root-driver regression, 49 Actor owner tests and Host `harness_admission` (reopen and account revocation) passed; strict Store/CLI library Clippy passed. This is not active revision overlap.
+  - `544b589` — The Store checks the receiver’s installed harness in the Queue claim transaction. A journal-only reload leaves the Input pending for the prepared owner. Locked/offline: CLI root-driver regression, 49 Actor owner tests and Host `harness_admission` (reopen and account revocation) passed; strict Store/CLI library Clippy passed. This is not active revision overlap.
 - [ ] **V3 Composition and state:** public native component, provenance, bounded work, shared budget and isolated state.
 - [ ] **V4 Extensions:** scoped nested calls, bounded framing, forbidden re-entry, poison/reload and unknown effects.
 - [ ] **V5 Evaluation/promotion:** comparable cases, independent scorer, truthful coverage/usage, fresh policy/CAS and future rollback.
