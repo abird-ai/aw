@@ -1085,12 +1085,13 @@ impl PolicyOperationRouter {
         &self,
         operation: OperationId,
         ctx: ToolContext,
-        arguments: Value,
+        arguments: &Value,
         original: Arc<dyn Tool>,
     ) -> Result<ToolOutput> {
         let selected_remote_site = self.remote_sites.contains_key(&ctx.execution_site);
         if !self.config.enabled && !selected_remote_site {
-            return original.execute(ctx, &arguments).await;
+            ctx.check_cancellation()?;
+            return original.execute(ctx, arguments).await;
         }
         let scope = ctx.scope.as_ref().ok_or(Error::Denied(
             "policy operation routing requires a durable Session/branch",
@@ -1120,14 +1121,14 @@ impl PolicyOperationRouter {
                 &ctx.call_id,
             )? {
                 if existing.intent.original_request_sha256
-                    != Self::request_digest(operation, &arguments)
+                    != Self::request_digest(operation, arguments)
                 {
                     return Err(Error::Conflict(
                         "remote Start replay identity was reused with a changed original request",
                     ));
                 }
                 let remote_arguments =
-                    Self::remote_arguments(operation, &existing.intent.canonical_ref, &arguments)?;
+                    Self::remote_arguments(operation, &existing.intent.canonical_ref, arguments)?;
                 if !self.remote_replay_payload_disclosed(&ctx, operation, &existing)? {
                     return Ok(Self::withheld_remote_replay());
                 }
@@ -1152,7 +1153,7 @@ impl PolicyOperationRouter {
             &scope.branch_id,
             ctx.turn_id,
             &ctx.call_id,
-            &Self::request_sha256(operation, &arguments),
+            &Self::request_sha256(operation, arguments),
         )?;
         if let Some(prior) = prior_admission.as_ref() {
             match prior.state {
@@ -1184,7 +1185,7 @@ impl PolicyOperationRouter {
         }
 
         let current_selection = self.accounts.select_exact(&ctx.actor, &ctx.identity)?;
-        original.validate(&arguments)?;
+        original.validate(arguments)?;
         if ctx.execution_site.is_empty() {
             return Err(Error::Denied(
                 "policy operation execution site is not an authenticated Host invocation",
@@ -1196,7 +1197,7 @@ impl PolicyOperationRouter {
         let target_domain = Self::target_domain(&current);
         let target = match &prior_admission {
             Some(prior) => prior.request.canonical_target.clone(),
-            None => Self::canonical_target(operation, &ctx, &arguments)?,
+            None => Self::canonical_target(operation, &ctx, arguments)?,
         };
         let evidence = AuthenticatedToolGrantEvidence::capture(
             &self.authority,
@@ -1261,7 +1262,7 @@ impl PolicyOperationRouter {
             turn_id: ctx.turn_id,
             call_id: ctx.call_id.clone(),
             canonical_target: target.clone(),
-            request_sha256: Self::request_sha256(operation, &arguments),
+            request_sha256: Self::request_sha256(operation, arguments),
             subject: PolicyAdmissionSubject::from_participation(&subject),
             policy_revision_sha256: policy_sha.clone(),
             authority_sha256: authority_sha.clone(),
@@ -1353,7 +1354,7 @@ impl PolicyOperationRouter {
             let strategy = Self::selected_route(&decided, effective.strategy())?;
             if strategy == aw_policy::Strategy::Local {
                 if let Some(bridge) = self.remote_sites.get(&ctx.execution_site).cloned() {
-                    let wire_arguments = Self::remote_arguments(operation, &target, &arguments)?;
+                    let wire_arguments = Self::remote_arguments(operation, &target, arguments)?;
                     if Self::remote_read(operation) {
                         evidence.revalidate(&self.authority)?;
                         let result = bridge.call_read(&ctx, operation, &wire_arguments).await;
@@ -1376,9 +1377,7 @@ impl PolicyOperationRouter {
                                 operation: operation.semantic_name(),
                                 canonical_ref: &target,
                                 arguments_sha256: remote_arguments_sha256(&wire_arguments),
-                                original_request_sha256: Self::request_digest(
-                                    operation, &arguments,
-                                ),
+                                original_request_sha256: Self::request_digest(operation, arguments),
                                 session_action: Self::remote_session_action(operation)?,
                             },
                         )? {
@@ -1436,7 +1435,7 @@ impl PolicyOperationRouter {
         };
         let remote_arguments = remote_bridge
             .as_ref()
-            .map(|_| Self::remote_arguments(operation, &target, &arguments))
+            .map(|_| Self::remote_arguments(operation, &target, arguments))
             .transpose()?;
         if remote_bridge.is_some()
             && !Self::remote_read(operation)
@@ -1462,7 +1461,7 @@ impl PolicyOperationRouter {
                         operation: operation.semantic_name().into(),
                         canonical_ref: target.clone(),
                         arguments_sha256: remote_arguments_sha256(wire_arguments),
-                        original_request_sha256: Self::request_digest(operation, &arguments),
+                        original_request_sha256: Self::request_digest(operation, arguments),
                         session_action: Self::remote_session_action(operation)?,
                         target: lease.target,
                     },
@@ -1538,7 +1537,7 @@ impl PolicyOperationRouter {
         let original_executor = Arc::new(PreparedOriginalOperation {
             original,
             ctx: ctx.clone(),
-            arguments,
+            arguments: arguments.clone(),
         });
         let delegated = if strategy == aw_policy::Strategy::DelegateAgent {
             let request = Self::delegation_request(operation, &ctx, &target)?;
@@ -1579,8 +1578,7 @@ impl OperationRouter for PolicyOperationRouter {
         arguments: &'a Value,
         original: Arc<dyn Tool>,
     ) -> ToolFuture<'a> {
-        let arguments = arguments.clone();
-        Box::pin(async move { self.route(operation, ctx, arguments, original).await })
+        Box::pin(self.route(operation, ctx, arguments, original))
     }
 }
 
@@ -5753,6 +5751,20 @@ mod tests {
             arguments: json!({"path":"local.txt"}),
         };
         assert!(matches!(op.execute().await, Err(Error::Cancelled)));
+        let passthrough = PolicyOperationRouter::local(
+            SessionStore::in_memory().unwrap(),
+            agent.provider_accounts(),
+            agent.tool_binding_authority(),
+            PolicyOperationConfig::passthrough(),
+        )
+        .unwrap();
+        let read = OperationId::Fs(FsTool::Read);
+        assert!(matches!(
+            passthrough
+                .execute(read, op.ctx, &op.arguments, op.original)
+                .await,
+            Err(Error::Cancelled)
+        ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 

@@ -530,20 +530,28 @@ impl Tool for RoutedTool {
     }
 
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
-        let original = self.original.clone();
-        let router = &self.router;
-        let operation = self.operation;
         Box::pin(async move {
-            if operation == OperationId::Batch && ctx.execution_scope.is_some() {
+            if self.operation == OperationId::Batch && ctx.execution_scope.is_some() {
                 return Err(Error::Denied(
                     "batch cannot start while this work is owned by an active Graph node",
                 ));
             }
-            match router {
-                Route::Fixed(router) => router.execute(operation, ctx, arguments, original).await,
+            match &self.router {
+                Route::Fixed(router) => {
+                    router
+                        .execute(self.operation, ctx, arguments, self.original.clone())
+                        .await
+                }
                 Route::Slot(slot) => match slot.current()? {
-                    Some(router) => router.execute(operation, ctx, arguments, original).await,
-                    None => original.execute(ctx, arguments).await,
+                    Some(router) => {
+                        router
+                            .execute(self.operation, ctx, arguments, self.original.clone())
+                            .await
+                    }
+                    None => {
+                        ctx.check_cancellation()?;
+                        self.original.execute(ctx, arguments).await
+                    }
                 },
             }
         })
@@ -658,6 +666,11 @@ mod tests {
         let args = json!({"value":"local"});
         let out = routed.execute(context(), &args).await.unwrap();
         assert_eq!(out.content, "local");
+        let ctx = context();
+        let cancel = ctx.cancellation.clone();
+        let pending = routed.execute(ctx, &args);
+        cancel.cancel();
+        assert!(matches!(pending.await, Err(Error::Cancelled)));
         assert_eq!(original_calls.load(Ordering::SeqCst), 1);
         assert_eq!(routed.spec().name, original.spec().name);
         assert_eq!(routed.spec().effect, original.spec().effect);
