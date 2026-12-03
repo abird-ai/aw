@@ -86,7 +86,8 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 - [x] `8f1d498` — Latest-result reads borrow the selected Turn's answer after the Store View check; no intermediate JSON row. The same SQLite regression caught a message cursor silently selecting the latest result on `f671d7a`. The 7 router and 15 Jobs tests and strict CLI library/Jobs Clippy passed.
 
-- [x] Wire `jobs_read` refuses byte offsets and Base64 for Agent/Turn history. The journaled Jobs test reproduced an ignored offset on `8f1d498`; CLI Jobs (15), adapter library (359) and strict affected Clippy passed.
+- [x] `174701c` — Wire `jobs_read` refuses byte offsets and Base64 for Agent/Turn history. The journaled Jobs test reproduced an ignored offset on `8f1d498`; CLI Jobs (15), adapter library (359) and strict affected Clippy passed.
+- Jobs routing looks up the stored parent only for `^`. CLI Jobs (15, including a delegated child's parent lookup), router (7) and strict CLI library/Jobs Clippy passed.
 
 ### `414e127` — routing classifier disclosure and settlement
 

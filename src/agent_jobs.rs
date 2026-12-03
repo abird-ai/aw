@@ -727,6 +727,7 @@ impl Router {
         let parent = ctx
             .execution_owner
             .as_ref()
+            .filter(|_| reference == "^")
             .and_then(|owner| {
                 self.store
                     .subagent_for_child_session(&self.actor, owner.session_id())
@@ -768,7 +769,6 @@ impl Router {
             return Ok(None);
         }
 
-        let canonical_agent = resolved.agent_ref().canonical();
         let binding = self.binding_for_agent_ref(resolved.agent_ref())?;
         self.store.authorize_agent_access(
             &ctx.actor,
@@ -779,7 +779,7 @@ impl Router {
 
         match resolved.suffix() {
             [] => Ok(Some(Target::Agent {
-                canonical: canonical_agent,
+                canonical: resolved.agent_ref().canonical(),
                 binding,
             })),
             [ExecutionSegment::Turn(turn)] => {

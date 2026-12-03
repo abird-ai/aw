@@ -1338,6 +1338,14 @@ async fn journaled_agent_tree_descends_registered_child_then_returns_to_parent_g
     for agent in [&parent, &child] {
         assert_no_output_credit(&agent.host, &agent.jobs[0]);
     }
+
+    // Parent shorthand resolves the stored delegation even without a live child route.
+    child
+        .agent
+        .permit_registered_host_tool(actor, "jobs_get")
+        .unwrap();
+    let status = child.observe("jobs_get", json!({"ref":"^"})).await;
+    assert!(status.content.starts_with(&format!("{parent_ref} agent ")));
 }
 
 #[tokio::test]
