@@ -9492,7 +9492,7 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
         store
             .turn_timeline_order(&actor, &agent_ref, &agent_ref, &CancellationToken::new())
             .unwrap(),
-        [turn_ref.clone()],
+        std::slice::from_ref(&turn_ref),
         "a retained result need not be the branch head"
     );
     let fact = store
@@ -14369,13 +14369,14 @@ mod native_authored_read {
                 scope: OnceLock::new(),
                 result_ceiling,
             });
-            let mut policy = ToolPolicy::default();
-            policy.max_tool_calls = max_calls;
             let mut agent = Agent::builder(
                 Arc::new(Script(rounds.clone())),
                 AgentOptions::new("fixture", "m"),
             )
-            .tool_policy(policy)
+            .tool_policy(ToolPolicy {
+                max_tool_calls: max_calls,
+                ..Default::default()
+            })
             .build()
             .unwrap();
             agent.register_host_tool(parent.clone()).unwrap();

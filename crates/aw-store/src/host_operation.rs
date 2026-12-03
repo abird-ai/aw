@@ -786,7 +786,7 @@ mod tests {
                 &owner,
                 Some(&origin_binding.domain_handle),
                 "Host submitters",
-                &[caller.clone()],
+                std::slice::from_ref(&caller),
             )
             .unwrap();
         let grant = |reference: &str, permissions| {

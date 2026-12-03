@@ -1462,25 +1462,17 @@ async fn context_subset_disposal_is_atomic_and_preserves_selected_evidence() {
             next.prompt("select subset", pending::<()>(), |_| Ok(()))
                 .await
                 .unwrap();
-            let supplied: Vec<_> = seen.lock().unwrap()[0]
+            let (supplied, supplied_texts): (Vec<_>, Vec<_>) = seen.lock().unwrap()[0]
                 .iter()
                 .filter_map(|message| {
-                    artifacts
+                    let artifact = artifacts
                         .iter()
-                        .find(|artifact| message.content.contains(&artifact.id))
-                        .map(|artifact| artifact.id.clone())
+                        .find(|artifact| message.content.contains(&artifact.id))?;
+                    let (_, text) = message.content.split_once('\n').unwrap();
+                    Some((artifact.id.clone(), text.to_owned()))
                 })
-                .collect();
+                .unzip();
             assert_eq!(supplied, expected);
-            let supplied_texts: Vec<_> = seen.lock().unwrap()[0]
-                .iter()
-                .filter_map(|message| {
-                    artifacts
-                        .iter()
-                        .any(|artifact| message.content.contains(&artifact.id))
-                        .then(|| message.content.split_once('\n').unwrap().1.to_owned())
-                })
-                .collect();
             let projected: Vec<_> = expected_texts
                 .iter()
                 .enumerate()

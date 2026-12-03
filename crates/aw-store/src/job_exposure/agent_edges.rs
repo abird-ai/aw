@@ -384,8 +384,12 @@ mod tests {
                 [second.position],
             )
             .unwrap();
-            assert_eq!(rows(&owner, head, head.get(), 1), [second.clone()]);
-            assert_eq!(rows(&owner, head, first.position, 1), [first.clone()]);
+            let only_first = std::slice::from_ref(&first);
+            assert_eq!(
+                rows(&owner, head, head.get(), 1),
+                std::slice::from_ref(&second)
+            );
+            assert_eq!(rows(&owner, head, first.position, 1), only_first);
             // Even a hidden or too-new relation consumes page-wide scan budget.
             let mut remaining = 3;
             let mut bounded = || {
@@ -401,11 +405,11 @@ mod tests {
                     &mut remaining,
                 )
             };
-            assert_eq!(bounded().unwrap(), [first.clone()]);
+            assert_eq!(bounded().unwrap(), only_first);
             assert!(matches!(bounded(), Err(Error::Limit(_))));
             // Publication alone does not prove membership before admission.
             assert!(rows(&owner, StorePos::new(first.position), first.position, 1).is_empty());
-            assert_eq!(rows(&viewer, head, head.get(), 2), [first.clone()]);
+            assert_eq!(rows(&viewer, head, head.get(), 2), only_first);
             let proof = |r: &str| direct_agent_child_generation(&tx, &viewer, &parent, r);
             assert!(proof(&first.canonical_ref).is_ok());
             assert_eq!(
@@ -419,7 +423,7 @@ mod tests {
                 [second.position],
             )
             .unwrap();
-            assert_eq!(rows(&owner, head, head.get(), 2), [first.clone()]);
+            assert_eq!(rows(&owner, head, head.get(), 2), only_first);
             // A projection referencing the wrong creation sequence is not evidence.
             tx.execute(
                 "UPDATE job_exposure_current SET position=?1 WHERE canonical_ref=?2",

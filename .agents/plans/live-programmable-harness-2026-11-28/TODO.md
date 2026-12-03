@@ -61,12 +61,16 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - On `e8d97cf` the second hook received joined evidence and the paid verdict after the host withdrew membership. SQLite now starts no attempt on Before withdrawal; After withdrawal records one failed attempt and 7 input / 5 output tokens, with no verdict, approval request or release. The separate authorized `needs_human` case still requires an explicit owner decision. No replay on reopen.
 - Locked/offline: core all-features `--lib` (154 passed, 1 ignored); reviewer-only `--lib reviewer::tests::` (4 passed); Store `--lib reviews::tests::` (2) and single-owner guardian-ask regression (1); pipeline `--lib guardian_review_` (2); CLI `--bin aw subagents::tests::` (17). Strict core all-target Clippy (minimal, reviewer-only, all features), reviewer SDK docs, all-features CLI check and scoped rustfmt/diff passed. No new guardian route or release authority.
 
-### Hook-free auxiliary result delivery
+### `044269d` — Hook-free auxiliary result delivery
 
 - [x] Apply the same journal and provider checks to a completed auxiliary reply with or without Step hooks. An empty chain does not clone the answer. Caller or Agent-owner cancellation during `finish` withholds delivery without rewriting a completed receipt. No new selection, grant or retry path.
 - On `10d6f52` the default executor returned a policy guardian’s answer after the participant lost Session View while the provider was in flight. SQLite now retains 7 input / 5 output tokens, no answer digest or decision. After reopen and regrant the original claim remains `GuardianUnknown`; resubmission does not call the provider. Core also reproduced the previous late-cancellation delivery.
 - Locked/offline: core all-features `--lib --test auxiliary` (154 + 9 passed, 1 ignored); Store `--lib auxiliary::tests::` (2), original auxiliary journal and single-owner guardian-ask integrations (1 each); CLI `--lib policy_runtime::tests::` (4) and `--bin aw subagents::tests::` (17, installed `AW_BASH`/`AW_GIT`). Strict minimal/all-features core all-target and all-features Store library Clippy, core API docs, all-features CLI check and scoped format/diff passed.
-- [ ] Separate lint gate: strict all-features Store `--tests` reports nine existing warnings in `src/host_operation.rs`, `src/job_exposure/agent_edges.rs`, `tests/context_flow.rs` and `tests/store.rs`. No lint suppression or unrelated change here.
+
+### Store test lint
+
+- [x] `cargo clippy --locked --offline -p aw-store --all-features --tests -- -D warnings` reproduced nine test-only failures on `044269d`; now passes without suppressions. The singleton assertions still compare complete rows, and the context test still checks ordered artifact IDs and projected text.
+- Five affected SQLite tests passed by exact name: host operation authority, direct-child visibility, atomic context subset disposal, paid result across writer epochs, and native authored Read (11 scenarios). Scoped rustfmt and diff checks passed.
 
 ### `414e127` — routing classifier disclosure and settlement
 
