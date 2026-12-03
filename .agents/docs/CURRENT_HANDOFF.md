@@ -34,17 +34,14 @@ receive no admitted purpose or Tool port. Core auxiliary 8, SQLite native/reopen
 1 and CLI policy 4 passed; core lib 147 passed/1 ignored, strict core Clippy,
 full CLI check and all-features host test build passed.
 
-Signed combined path: `a5fc7ca`. Child decision cancellation is **unstaged**
-in `src/child_actors.rs` and `src/subagents.rs`. Actor preflight, nested graph,
-3 Store classifier and 4 CLI policy-runtime tests passed. The policy router's cancelled guardian
-stayed Claimed without a provider call or Tool effect. Its later participant
-delegate failed the Actor Envelope check; the same test reproduced the same
-refusal with both source files restored to signed `a5fc7ca`. The working patch
-was then restored; no child-decision commit.
+Signed combined path: `a5fc7ca`. Child decisions now honor both invocation and
+owner cancellation. A cancelled guardian leaves its original claim without paid
+intent or Tool dispatch. All 17 CLI binary `subagents::tests::` passed with
+pinned Bash and Git, including the participant-funded successor.
 
 The old child queued a plain Input. Parent Submit and the stored payer could
 not authorize the child. The self-pay path below keeps that refusal for hosts
-without a standing rule; the separate cancellation edits remain unstaged.
+without a standing rule.
 
 ## Participant child prerequisites
 

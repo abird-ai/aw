@@ -150,16 +150,14 @@ impl Service {
         kind: DecisionKind,
         selected: &ProviderSelection,
     ) -> Result<()> {
+        context.check_cancellation()?;
         selected.revalidate()?;
-        if context.cancellation.is_cancelled()
-            || context.turn_id == 0
+        if context.turn_id == 0
             || context.actor != self.inner.owner
             || context.identity.actor != self.inner.owner
             || selected.identity().actor != self.inner.owner
         {
-            return Err(Error::Denied(
-                "decision Step owner, payer or cancellation invalid",
-            ));
+            return Err(Error::Denied("decision Step owner or payer invalid"));
         }
         if !matches!(
             kind,

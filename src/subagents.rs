@@ -1345,7 +1345,7 @@ impl PolicyOperationRouter {
                     input: &input,
                     decision_revision: self.config.revision,
                 },
-                ctx.cancellation.clone().cancelled(),
+                ctx.cancelled(),
             )
             .await?
         } else {
@@ -1491,6 +1491,7 @@ impl PolicyOperationRouter {
             _ => None,
         };
 
+        ctx.check_cancellation()?;
         evidence.revalidate(&self.authority)?;
 
         if let Some(bridge) = remote_bridge {
@@ -1610,9 +1611,7 @@ pub struct PolicyDelegateAdmission {
 
 impl DelegateAdmissionAuthority for PolicyDelegateAdmission {
     fn revalidate(&self, request: &DelegationRequest) -> Result<()> {
-        if self.parent_context.cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
+        self.parent_context.check_cancellation()?;
         if request.delegate_agent().is_some() {
             return Err(Error::Denied(
                 "transient AW policy delegate admission cannot retarget an existing Agent",
@@ -1674,9 +1673,7 @@ impl DelegateAgentPort for PolicyDelegatePort {
                     "transient AW policy delegate port cannot retarget an existing Agent",
                 ));
             }
-            if self.parent_context.cancellation.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
+            self.parent_context.check_cancellation()?;
             let operation = request.operation();
             let effect = delegated_operation_effect(operation)?;
             // Preserve the original capability identity even for Batch.
@@ -1925,10 +1922,10 @@ impl Service {
         kind: aw_agent_core::DecisionKind,
         selected: &ProviderSelection,
     ) -> Result<()> {
-        if let Some(actors) = &self.inner.child_actors {
-            actors.authorize_decision_step(ctx, kind, selected)?;
+        match &self.inner.child_actors {
+            Some(actors) => actors.authorize_decision_step(ctx, kind, selected),
+            None => ctx.check_cancellation(),
         }
-        Ok(())
     }
     fn exact_selection(&self, ctx: &ToolContext) -> Result<ProviderSelection> {
         self.inner.accounts.select_exact(&ctx.actor, &ctx.identity)
@@ -2092,6 +2089,7 @@ impl Service {
                     .await?
                 }
             };
+            ctx.check_cancellation()?;
             self.inner.store.routing_consume_for_delegation(
                 &ctx.actor,
                 &operation.id,
@@ -2178,12 +2176,7 @@ impl Service {
         };
         let result = match config
             .executor
-            .execute(
-                &classifier_selection,
-                &input,
-                &journal,
-                ctx.cancellation.cancelled(),
-            )
+            .execute(&classifier_selection, &input, &journal, ctx.cancelled())
             .await
         {
             Ok(result) => result,
@@ -2202,6 +2195,7 @@ impl Service {
                 "child routing classifier did not produce one valid completed candidate; inspect `aw route status` before retrying",
             ));
         }
+        ctx.check_cancellation()?;
         let target_id = result
             .proposal
             .as_ref()
@@ -2590,9 +2584,7 @@ impl Service {
         let constructor_fingerprint = constructor_fingerprint.as_deref();
         let inner = &self.inner;
         let child_tool_mode = tool_mode_override.unwrap_or(inner.child_tool_mode);
-        if ctx.cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
+        ctx.check_cancellation()?;
         let scope = ctx.scope.as_ref().ok_or(Error::Denied(
             "subagents require a durable parent Session/branch",
         ))?;
@@ -5691,6 +5683,21 @@ mod tests {
         assert!(bridge
             .authorize_decision_step(&forged, aw_agent_core::DecisionKind::Routing, &selected)
             .is_err());
+        let causal = CancellationToken::new();
+        forged = context.clone();
+        forged.execution_scope = Some(
+            aw_agent_core::ExecutionOwnershipScope::from_trusted_host("/decision", causal.clone())
+                .unwrap(),
+        );
+        causal.cancel();
+        assert!(matches!(
+            bridge.authorize_decision_step(
+                &forged,
+                aw_agent_core::DecisionKind::Routing,
+                &selected
+            ),
+            Err(Error::Cancelled)
+        ));
         forged = context.clone();
         forged.cancellation.cancel();
         assert!(bridge
@@ -5959,7 +5966,50 @@ mod tests {
         assert!(!local_config.guardian);
         let local_router =
             PolicyOperationRouter::new(service.clone(), authority.clone(), local_config).unwrap();
+        // Original policy claim is factual; a cancelled causal owner may not start its guardian.
+        let guardian_router = PolicyOperationRouter::new(
+            service.clone(),
+            authority.clone(),
+            PolicyOperationConfig {
+                guardian: true,
+                ..local_config
+            },
+        )
+        .unwrap();
+        let causal = CancellationToken::new();
+        let mut guarded = base_context.clone();
+        guarded.call_id = "cancelled-guardian".into();
+        guarded.execution_scope = Some(
+            aw_agent_core::ExecutionOwnershipScope::from_trusted_host("/decision", causal.clone())
+                .unwrap(),
+        );
+        causal.cancel();
         let local_args = json!({"path":"local.txt"});
+        let op = OperationId::Fs(FsTool::Read);
+        assert!(matches!(
+            guardian_router
+                .execute(op, guarded.clone(), &local_args, native.clone())
+                .await,
+            Err(Error::Cancelled)
+        ));
+        let claim = store
+            .policy_admission_replay(
+                &actor,
+                &parent.id,
+                &branch.id,
+                guarded.turn_id,
+                &guarded.call_id,
+                &format!(
+                    "{:x}",
+                    PolicyOperationRouter::request_digest(op, &local_args)
+                ),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.state, PolicyAdmissionState::Claimed);
+        assert!(claim.guardian_input_sha256.is_none());
+        assert_eq!(native_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
         let local = local_router
             .execute(
                 OperationId::Fs(FsTool::Read),
