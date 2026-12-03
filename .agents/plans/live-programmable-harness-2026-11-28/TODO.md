@@ -30,7 +30,7 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] `cc229e3` — a stop token does not select the accepted participant's payer. Pre-claim cancellation retains the Accepted Input; a later live drive uses the original provider. `aw-cli --lib actor_owner::tests::`: 49 passed.
 - [x] `c2a2103` — forward the child budget journal's identity/segment context calls to the underlying journal. SQLite stable-child regression: legacy Session Submit without a segment previously passed the context gate; now refused. Stable child and whole-graph delegate passed; all-features CLI check passed. No new grant or receipt.
 - [x] Move Assistant/Tool entries directly to the original child journal and copy only the completed invocation record needed by both the Turn journal and budget accounting. Whole-graph delegate, recursive budget and stable child passed; full CLI check passed. No benchmark claim.
-- [ ] Implement [per-fork funding and delegation](DESIGN.md#96-who-pays-for-a-fork). First qualify a standing owner rule on the exact transient child with participant self-pay; then qualify sponsored choice and downstream attenuation on the same dispatch path. The router still refuses at the owner Envelope.
+- [ ] Implement [per-fork funding and delegation](DESIGN.md#96-who-pays-for-a-fork). First qualify same-Domain self-pay on the exact child and refusal outside the Domain. Then exercise a directional exception with a named sponsor budget, destination acceptance and no onward grant on the same dispatch path. Keep budget exhaustion and revocation fail-closed. The router still refuses at the owner Envelope.
 
 ### `414e127` — routing classifier disclosure and settlement
 

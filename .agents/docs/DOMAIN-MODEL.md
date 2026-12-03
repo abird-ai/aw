@@ -224,6 +224,9 @@ Federation is directional. A↦B and B↦A may have different privileges.
 
 No transitive re-sharing is implied. Re-delegation requires an explicit capability and provenance.
 
+For paid forks, [Domain boundaries and budgets](../plans/live-programmable-harness-2026-11-28/DESIGN.md#domain-boundaries-and-budgets)
+defines the same-Domain default, external exceptions and which Domain pays.
+
 ## 12. Effective authority
 
 An operation is permitted only by the intersection of all relevant ceilings:

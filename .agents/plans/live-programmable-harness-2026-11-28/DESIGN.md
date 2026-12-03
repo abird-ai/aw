@@ -642,12 +642,6 @@ unavailable choice is an error, never permission to charge a different account.
   offer their own funds where policy permits, not reinstate a forbidden source.
   Example: Alice lets Bob choose his account or Team A’s budget, but grants only
   use of that budget. Bob can spend it here; he cannot offer it to Carol.
-- **Enterprise rules narrow the same choices.** Intersect organization limits,
-  ancestor delegation and current payer grants. A deny wins. Rules can constrain
-  subject/group, fork scope/depth, account/model/executor, expiry and budget.
-  Siblings share the original allowance; a child cap can tighten it, not copy it.
-  A hard cost limit requires an enforceable reservation before dispatch, not a
-  usage estimate after the call. Ordinary users need no policy language.
 - **Payment does not authorize execution or disclosure.** A standing owner rule
   may authorize creating and running matching children without an interactive
   approval for each. Apply it to the *actual* child Session and Agent before its
@@ -662,6 +656,54 @@ unavailable choice is an error, never permission to charge a different account.
   acted, who paid, which rule allowed it, and reported or unknown usage. Use
   the existing account, budget and Turn journal owners; no second billing ledger
   or general-purpose policy engine.
+
+#### Domain boundaries and budgets
+
+Start with **Delegate within this Domain only**. “Within” compares the owning
+Domains of the source and child Workspaces, not the caller’s memberships, the
+executor’s location or the Domain selected in a UI. A subdomain is a distinct
+Domain. An in-domain match still requires child execution rights. Neither
+self-pay nor a shared provider account permits an otherwise forbidden fork.
+
+A Domain may designate a default budget for its sponsored forks; without one
+there is no implicit Domain charge. Budgets belong to their issuing Domain and
+are referenced by stable, authority-qualified IDs. Research and Engineering can
+use the same provider account with independent allowances. A Domain can also
+assign different budgets by destination. An offer names the budget to reserve,
+not just the payer: a fork cannot copy its balance or spill into another budget.
+A destination can instead offer its own budget or allow self-pay; receiving
+work does not mean agreeing to pay for it.
+
+Use one rule shape for exceptions; ordinary users need no policy language:
+
+| Question | Rule |
+|---|---|
+| Who may do what, where? | Authenticated principal or Domain-qualified group; source and permitted destination Domains; use here or delegate onward, with a depth limit. |
+| Which execution is covered? | Permitted funding source, account, model and executor together. Authorizing a remote executor does not authorize a cross-Domain fork or data release. |
+| How much, and until when? | Budget ID, unit and period, optional tighter fork cap, and grant expiry. A child cannot extend the expiry or reset the period. |
+
+An external fork needs a directional grant from the source **and** acceptance
+by the destination under the [Domain federation model](../../docs/DOMAIN-MODEL.md#11-domain-sharing-and-federation).
+Both may be standing rules. Approval for A → B permits neither B → A nor B → C.
+Evaluate one complete offer against all applicable ceilings: matching groups
+cannot splice the budget from one offer onto the executor from another. Deny
+wins; missing required authority refuses before paid work.
+
+For example, Research can allow its **Reviewers** group to fork into Partner,
+using Research’s **partner-review** budget for model M on executor E until
+Friday, with no onward delegation. Partner must accept that work. The offer
+does not charge Partner, touch Research’s internal budget, or allow Partner
+to send the work to a third Domain.
+
+At paid admission, bind the source/child Domains, selected budget and relevant
+rule revisions to the original attempt. Recheck membership, expiry and grants
+for fresh spend. Reserve against the shared remainder and any narrower caps
+once per attempt before dispatch; concurrent siblings cannot each claim the
+last unit. Enforce a hard monetary limit only when the cost can be bounded and
+reserved. Settle at
+the issuing budget against the original reservation even after expiry; an
+uncertain outcome retains its reservation for reconciliation, never a second
+charge. Existing delegation attempt limits are not currency budgets.
 
 ## 10. ZeroGravity integration contract
 
