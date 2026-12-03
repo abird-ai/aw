@@ -23,7 +23,29 @@ pub struct AuxiliaryJournalHandle {
     actor: PrincipalId,
     session: String,
     branch: String,
-    operation: Arc<Mutex<Option<String>>>,
+    operation: Arc<Mutex<Option<Arc<Admission>>>>,
+}
+
+// Live source fence only. Restart settles the durable intent; it never resumes this callback.
+struct Admission {
+    id: String,
+    branch: SourceBranch,
+}
+
+#[derive(PartialEq, Eq)]
+struct SourceBranch {
+    id: String,
+    head: String,
+    revision: u64,
+}
+
+impl Admission {
+    fn require_source(&self, current: &SourceBranch) -> Result<()> {
+        if self.branch != *current {
+            return Err(Error::Conflict("auxiliary source context changed"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -240,15 +262,33 @@ impl AuxiliaryJournalHandle {
         }
     }
 
+    fn source_branch_in(&self, c: &Connection) -> Result<SourceBranch> {
+        db(c.query_row(
+            "SELECT id,head,revision FROM branches WHERE session_id=?1 AND name=?2",
+            params![self.session, self.branch],
+            |row| {
+                Ok(SourceBranch {
+                    id: row.get(0)?,
+                    head: row.get(1)?,
+                    revision: row.get(2)?,
+                })
+            },
+        )
+        .optional())?
+        .ok_or(Error::Denied(
+            "auxiliary inference branch is unavailable or not permitted",
+        ))
+    }
+
     fn authorize_in(
         &self,
         c: &Connection,
         input: &AuxiliaryInput,
         identity: &InvocationIdentity,
         harness: Option<&HarnessExecutionScope>,
-        operation: Option<&str>,
+        operation: Option<&Admission>,
         invocation: Option<&InvocationContext>,
-    ) -> Result<String> {
+    ) -> Result<SourceBranch> {
         input.validate()?;
         if identity.actor != self.actor {
             return Err(Error::Denied(
@@ -256,20 +296,12 @@ impl AuxiliaryJournalHandle {
             ));
         }
         context::authorize_tree(c, &self.session, &self.actor)?;
-        let branch: Option<String> = db(c
-            .query_row(
-                "SELECT id FROM branches WHERE session_id=?1 AND name=?2",
-                params![self.session, self.branch],
-                |row| row.get(0),
-            )
-            .optional())?;
-        let branch = branch.ok_or(Error::Denied(
-            "auxiliary inference branch is unavailable or not permitted",
-        ))?;
+        let source = self.source_branch_in(c)?;
+        let branch = source.id.as_str();
         if let Some(scope) = harness {
             let canonical = crate::agent_owner::canonical_ref(
                 c,
-                crate::agent_owner::AgentKey::new(&self.session, &branch),
+                crate::agent_owner::AgentKey::new(&self.session, branch),
             )?;
             if scope.binding().session_id() != self.session
                 || scope.binding().branch_id() != branch
@@ -279,23 +311,25 @@ impl AuxiliaryJournalHandle {
                     "auxiliary native scope differs from original Agent",
                 ));
             }
-            crate::harness_binding::require_open_admission_in(c, &self.session, &branch)?;
+            crate::harness_binding::require_open_admission_in(c, &self.session, branch)?;
             let constraint = crate::harness_binding::current_constraint_in(
                 c,
                 &self.actor,
                 &self.session,
-                &branch,
+                branch,
             )?;
             crate::harness_binding::validate_constraint_in(
                 c,
                 &self.actor,
                 &self.session,
-                &branch,
+                branch,
                 &constraint,
                 Some(scope.pin()),
             )?;
         }
-        if let Some(operation) = operation {
+        if let Some(admission) = operation {
+            admission.require_source(&source)?;
+            let operation = &admission.id;
             let (_, started) = started_in(c, operation)?;
             let started = started.ok_or(Error::Storage("active auxiliary admission missing"))?;
             if started.session_id != self.session
@@ -334,7 +368,7 @@ impl AuxiliaryJournalHandle {
         } else if invocation.is_some() {
             return Err(Error::Denied("auxiliary journal has no admitted operation"));
         }
-        Ok(branch)
+        Ok(source)
     }
 
     fn authorize_sync(
@@ -381,7 +415,8 @@ impl AuxiliaryJournalHandle {
         let process = self.store.process_identity()?;
         let mut c = self.store.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let branch = self.authorize_in(&tx, input, identity, harness, None, None)?;
+        let source = self.authorize_in(&tx, input, identity, harness, None, None)?;
+        let branch = &source.id;
         let operation_id = id("aux")?;
         let digest = input.digest()?;
         let started = Started {
@@ -392,7 +427,7 @@ impl AuxiliaryJournalHandle {
             branch_id: branch.clone(),
             agent_ref: crate::agent_owner::canonical_ref(
                 &tx,
-                crate::agent_owner::AgentKey::new(&self.session, &branch),
+                crate::agent_owner::AgentKey::new(&self.session, branch),
             )?,
             actor_user_id: ensure_user_for_principal(&tx, &self.actor)?,
             kind: input.kind,
@@ -413,7 +448,10 @@ impl AuxiliaryJournalHandle {
                 .map_err(|_| Error::Storage("auxiliary admission encoding"))?,
         )?;
         db(tx.commit())?;
-        *active = Some(operation_id.clone());
+        *active = Some(Arc::new(Admission {
+            id: started.operation_id,
+            branch: source,
+        }));
         Ok(InvocationContext {
             purpose: InvocationPurpose::Auxiliary {
                 operation_id,
@@ -421,12 +459,12 @@ impl AuxiliaryJournalHandle {
                 auxiliary_kind: input.kind.label().into(),
             },
             scope: Some(aw_agent_core::InvocationScope {
-                session_id: self.session.clone(),
-                branch_id: branch,
+                session_id: started.session_id,
+                branch_id: started.branch_id,
             }),
             turn_id: 0,
             ordinal: 1,
-            identity: identity.clone(),
+            identity: started.identity,
         })
     }
 
@@ -437,14 +475,14 @@ impl AuxiliaryJournalHandle {
             .map_err(|_| Error::Storage("auxiliary journal unavailable"))?
             .clone()
             .ok_or(Error::Conflict("auxiliary operation was never started"))?;
-        if expected != result.operation_id {
+        if expected.id != result.operation_id {
             return Err(Error::Conflict(
                 "auxiliary settlement does not match original operation",
             ));
         }
         let mut c = self.store.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (_, started) = started_in(&tx, &expected)?;
+        let (_, started) = started_in(&tx, &expected.id)?;
         let started = started.ok_or(Error::Storage("original auxiliary admission missing"))?;
         if started.identity.actor != self.actor
             || started.session_id != self.session
@@ -457,6 +495,7 @@ impl AuxiliaryJournalHandle {
         }
         // Factual provider metadata must settle even when its output can no longer be disclosed.
         let authority = context::authorize_tree(&tx, &self.session, &self.actor).and_then(|()| {
+            expected.require_source(&self.source_branch_in(&tx)?)?;
             if user_for_principal(&tx, &self.actor)?.as_deref()
                 != Some(started.actor_user_id.as_str())
             {
@@ -474,7 +513,7 @@ impl AuxiliaryJournalHandle {
             schema: 1,
             sync_scope: started.sync_scope.clone(),
             session_id: self.session.clone(),
-            operation_id: expected,
+            operation_id: started.operation_id,
             branch_id: started.branch_id,
             kind: result.kind,
             outcome: if withheld {

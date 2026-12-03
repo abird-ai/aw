@@ -13,6 +13,17 @@ use std::sync::atomic::{AtomicU8, Ordering};
 type HookOrder = Arc<Mutex<Vec<(&'static str, DecisionKind, DecisionPhase, String)>>>;
 type PromptOrder = Arc<Mutex<Vec<(&'static str, String, Vec<Message>)>>>;
 
+fn operation_id(journal: &AuxiliaryJournalHandle) -> String {
+    journal
+        .operation
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .id
+        .clone()
+}
+
 struct AuxiliaryHookControl {
     mode: AtomicU8,
     entered: tokio::sync::Notify,
@@ -416,7 +427,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         agent
     };
     let (view, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
-    let mut native_agent = make_agent(&reference, view.history, handle);
+    let mut native_agent = make_agent(&reference, view.history, handle.clone());
     native_agent
         .prepare_frozen_harness_with_hooks(
             pin.clone(),
@@ -572,7 +583,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             result = &mut run => panic!("selected Prompt gate unexpectedly completed: {result:?}"),
             _ = control.entered.notified() => {}
         }
-        let operation = prompt_journal.operation.lock().unwrap().clone().unwrap();
+        let operation = operation_id(&prompt_journal);
         let receipt = store
             .auxiliary_harness_admission(&owner, &operation)
             .unwrap()
@@ -708,7 +719,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             result = &mut run => panic!("Before gate unexpectedly completed: {result:?}"),
             _ = control.entered.notified() => {}
         }
-        let operation = journal.operation.lock().unwrap().clone().unwrap();
+        let operation = operation_id(&journal);
         let receipt = store
             .auxiliary_harness_admission(&owner, &operation)
             .unwrap()
@@ -980,17 +991,15 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             result = &mut run => panic!("provider gate unexpectedly completed: {result:?}"),
             _ = provider.entered.notified() => {}
         }
-        // An independent handle changes durable history, leaving the original
-        // Agent and its source validator pinned to their previously loaded head.
-        let (_, advanced_handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        // The original journal advances its own cursor while the provider is in flight.
         let mut advanced = start.clone();
         advanced.turn_id = 2;
-        advanced.prompt = "Independent history advance.".into();
-        advanced_handle
+        advanced.prompt = "Advance the shared journal.".into();
+        handle
             .begin_with_harness(advanced.clone(), pin.clone())
             .await
             .unwrap();
-        advanced_handle.finish(completed(&advanced)).await.unwrap();
+        handle.finish(completed(&advanced)).await.unwrap();
         assert!(
             branch_in(&store.connection().unwrap(), &session.id, &branch.id)
                 .unwrap()
@@ -1165,7 +1174,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             result = &mut run => panic!("abandoned provider unexpectedly completed: {result:?}"),
             _ = provider.entered.notified() => {}
         }
-        let operation = abandoned_journal.operation.lock().unwrap().clone().unwrap();
+        let operation = operation_id(&abandoned_journal);
         let receipt = store
             .auxiliary_harness_admission(&owner, &operation)
             .unwrap()
@@ -1215,7 +1224,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         stale_journal,
         abandoned_journal,
     ));
-    drop((native_agent, other_agent, fresh_agent));
+    drop((handle, native_agent, other_agent, fresh_agent));
     drop((
         scoped_executor,
         original_executor,

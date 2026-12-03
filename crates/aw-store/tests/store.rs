@@ -470,7 +470,7 @@ fn session_archive_batch_is_atomic_and_local_only_events_cannot_stall_cursors() 
 
 #[tokio::test]
 async fn auxiliary_journal_commits_start_before_settlement_without_history_mutation() {
-    let (store, session, branch, agent, _) = setup();
+    let (store, session, branch, mut agent, _) = setup();
     let actor = agent.actor().clone();
     let identity = agent.default_identity().unwrap();
     let journal = AuxiliaryJournalHandle::new(
@@ -568,6 +568,28 @@ async fn auxiliary_journal_commits_start_before_settlement_without_history_mutat
         .history
         .turns
         .is_empty());
+
+    // The source can advance after the last callback check but before settlement.
+    let next = other.begin(&input, &identity).await.unwrap();
+    other.revalidate_started(&input, &next, None).await.unwrap();
+    agent
+        .prompt("advance", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let InvocationPurpose::Auxiliary { operation_id, .. } = next.purpose else {
+        unreachable!()
+    };
+    let stale = AuxiliaryResult {
+        operation_id,
+        ..result
+    };
+    assert!(matches!(other.finish(&stale).await, Err(Error::Denied(_))));
+    let receipt = store
+        .auxiliary_harness_admission(&actor, &stale.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.outcome, Some(Outcome::Failed));
+    assert_eq!(receipt.meta, stale.meta);
 }
 
 #[tokio::test]
