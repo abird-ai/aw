@@ -1063,57 +1063,27 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
 
     // Metadata-only activation cannot manufacture R2. Native preparation uses
     // the exact registered implementation and reverses the selected order.
-    let mut changed_graph = replacement.clone();
-    let old_context = changed_graph.context.clone();
-    let new_context = ComponentRef {
-        revision: "native-v2".into(),
-        ..old_context.clone()
-    };
-    changed_graph.context = new_context.clone();
-    let old_strategy = changed_graph.strategy.clone();
-    let new_strategy = ComponentRef {
-        revision: "native-v2".into(),
-        ..old_strategy.clone()
-    };
-    changed_graph.strategy = new_strategy.clone();
-    let old_toolset = changed_graph.toolset.clone();
-    let new_toolset = ComponentRef {
-        revision: "native-v2".into(),
-        ..old_toolset.clone()
-    };
-    changed_graph.toolset = new_toolset.clone();
-    let old_route = changed_graph.route.clone();
-    let new_route = ComponentRef {
-        revision: "native-v2".into(),
-        ..old_route.clone()
-    };
-    changed_graph.route = new_route.clone();
-    let old_hook = context_hook_reference();
-    let mut new_hook = old_hook.clone();
-    new_hook.revision = "hook-v2".into();
-    for binding in &mut changed_graph.components {
-        if binding.component == old_context {
-            binding.component = new_context.clone();
-        }
-        if binding.component == old_hook {
-            binding.component = new_hook.clone();
-        }
-        if binding.component == old_strategy {
-            binding.component = new_strategy.clone();
-        }
-        if binding.component == old_toolset {
-            binding.component = new_toolset.clone();
-        }
-        if binding.component == old_route {
-            binding.component = new_route.clone();
-        }
-        for dependency in &mut binding.dependencies {
-            if *dependency == old_hook {
-                *dependency = new_hook.clone();
-            }
-        }
-    }
-    changed_graph.hooks = Some(vec![audit_hook_reference(), new_hook.clone()]);
+    let mut changed_graph = service
+        .harnesses()
+        .fork(&context, &binding2.revision, None)
+        .unwrap();
+    let [new_context, new_strategy, new_toolset, new_route] = [
+        &replacement.context,
+        &replacement.strategy,
+        &replacement.toolset,
+        &replacement.route,
+    ]
+    .map(|root| {
+        changed_graph
+            .repin_component(root, "native-v2")
+            .unwrap()
+            .clone()
+    });
+    let new_hook = changed_graph
+        .repin_component(&context_hook_reference(), "hook-v2")
+        .unwrap()
+        .clone();
+    changed_graph.hooks.as_mut().unwrap().reverse();
     let changed_snapshot = registry.snapshot().unwrap();
     let resolve = |graph: &HarnessDefinition, strategy| {
         FrozenComponents::from_resolved(graph.components.clone(), &changed_snapshot, |resolver| {
@@ -1137,13 +1107,9 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     empty_definition
         .components
         .retain(|binding| binding.component.role != ComponentRole::Hook);
-    empty_definition.strategy = old_strategy.clone();
     empty_definition
-        .components
-        .iter_mut()
-        .find(|binding| binding.component == new_strategy)
-        .unwrap()
-        .component = old_strategy.clone();
+        .repin_component(&new_strategy, &replacement.strategy.revision)
+        .unwrap();
     let empty_prepared = resolve(&empty_definition, &prepared.components().strategy_key)
         .prepare(empty_definition.clone())
         .unwrap()
@@ -1183,57 +1149,22 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
 
     // Every unchanged selected reference keeps its exact dependencies, even
     // when other executable roles have checked replacement handles.
-    for (unchanged_context, unchanged_strategy, unchanged_toolset, unchanged_route, kind) in [
-        (true, false, false, false, "base"),
-        (false, false, false, false, "hook"),
-        (false, true, false, false, "strategy"),
-        (false, false, true, false, "toolset"),
-        (false, false, false, true, "route"),
+    let audit = audit_hook_reference();
+    for (current, retained, kind) in [
+        (&new_context, &replacement.context, "base"),
+        (&audit, &audit, "hook"),
+        (&new_strategy, &replacement.strategy, "strategy"),
+        (&new_toolset, &replacement.toolset, "toolset"),
+        (&new_route, &replacement.route, "route"),
     ] {
         let mut incompatible = changed_prepared.definition().clone();
-        let dependency_owner = if unchanged_context {
-            incompatible.context = old_context.clone();
-            incompatible
-                .components
-                .iter_mut()
-                .find(|binding| binding.component == new_context)
-                .unwrap()
-                .component = old_context.clone();
-            old_context.clone()
-        } else if unchanged_strategy {
-            incompatible.strategy = old_strategy.clone();
-            incompatible
-                .components
-                .iter_mut()
-                .find(|binding| binding.component == new_strategy)
-                .unwrap()
-                .component = old_strategy.clone();
-            old_strategy.clone()
-        } else if unchanged_toolset {
-            incompatible.toolset = old_toolset.clone();
-            incompatible
-                .components
-                .iter_mut()
-                .find(|binding| binding.component == new_toolset)
-                .unwrap()
-                .component = old_toolset.clone();
-            old_toolset.clone()
-        } else if unchanged_route {
-            incompatible.route = old_route.clone();
-            incompatible
-                .components
-                .iter_mut()
-                .find(|binding| binding.component == new_route)
-                .unwrap()
-                .component = old_route.clone();
-            old_route.clone()
-        } else {
-            audit_hook_reference()
-        };
+        incompatible
+            .repin_component(current, &retained.revision)
+            .unwrap();
         incompatible
             .components
             .iter_mut()
-            .find(|binding| binding.component == dependency_owner)
+            .find(|binding| &binding.component == retained)
             .unwrap()
             .dependencies
             .push(new_hook.clone());
@@ -1241,25 +1172,25 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             incompatible.components.clone(),
             changed_snapshot.clone(),
             |resolver| {
-                let key = if unchanged_context {
+                let key = if retained.role == ComponentRole::Context {
                     &prepared.components().context_key
                 } else {
                     &next_context
                 };
                 drop(resolver.context(&incompatible.context, key)?);
-                let strategy_key = if unchanged_strategy {
+                let strategy_key = if retained.role == ComponentRole::Strategy {
                     &prepared.components().strategy_key
                 } else {
                     &next_strategy
                 };
                 drop(resolver.loop_strategy(&incompatible.strategy, strategy_key)?);
-                let tools = if unchanged_toolset {
+                let tools = if retained.role == ComponentRole::Toolset {
                     &prepared.components().toolset
                 } else {
                     &empty_tools
                 };
                 drop(resolver.toolset(&incompatible.toolset, tools)?);
-                let route = if unchanged_route {
+                let route = if retained.role == ComponentRole::Route {
                     &initial_route
                 } else {
                     &next_route

@@ -1393,6 +1393,12 @@ revision IDs remain exact owner references; their definitions are not copied.
 The owner must issue a stable implementation/definition revision. A resettable
 registry counter or equal display metadata cannot authenticate native identity.
 
+In a Rust fork, `draft.repin_component(&original.route, "model-route-v2")?`
+updates that exact declaration wherever selected or referenced as a dependency.
+It keeps the interface version, dependency structure and Hook order. A missing,
+stale or ambiguous pin leaves the draft unchanged. This local edit neither
+resolves code nor publishes a revision; prepare and activate remain explicit.
+
 Normalization rejects unsupported definition schemas, invalid roots, duplicate or
 conflicting logical bindings, undeclared exact dependencies and cycles. Limits
 convert to the existing `aw_agent_kernel::envelope::Budget` and use its validator;

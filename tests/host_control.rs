@@ -1682,7 +1682,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .await
             .unwrap();
         assert_eq!(replayed_candidate, candidate_receipt);
-        let local_copy = client
+        let mut local_copy = client
             .harnesses_fork(aw_control::ForkHarnessRequest {
                 revision: candidate_receipt.revision.clone(),
                 proposed_name: Some("SDK local copy".into()),
@@ -1690,6 +1690,33 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .await
             .unwrap();
         assert_eq!(local_copy.definition.name, "SDK local copy");
+        local_copy
+            .definition
+            .repin_component(&stored_candidate.definition.route, "sdk-route-v2")
+            .unwrap();
+        let edited = client
+            .harnesses_prepare(
+                OperationKey::new("sdk-route-edit").unwrap(),
+                aw_control::PrepareHarnessRequest {
+                    definition: local_copy.definition,
+                },
+            )
+            .await
+            .unwrap();
+        let diff = client
+            .harnesses_diff(aw_control::DiffHarnessRequest {
+                before: stored_candidate.revision,
+                after: edited.revision,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            diff.diff.fields,
+            [
+                aw_control::HarnessField::Name,
+                aw_control::HarnessField::Route
+            ]
+        );
         let described = client.describe().await.unwrap();
         assert!(described
             .capabilities

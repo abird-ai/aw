@@ -187,6 +187,53 @@ pub struct HarnessDefinition {
 }
 
 impl HarnessDefinition {
+    /// Edit one declared implementation revision in a local draft, including its
+    /// exact occurrences in roots, ordered Hooks and dependency edges. Other pins,
+    /// contract versions and graph order stay unchanged. A stale or ambiguous
+    /// declaration leaves the draft untouched. Preparation still validates the
+    /// whole graph and the native owner still checks the implementation's dependencies.
+    pub fn repin_component(
+        &mut self,
+        expected: &ComponentRef,
+        revision: &str,
+    ) -> Result<&ComponentRef, ValidationError> {
+        expected.validate()?;
+        values::identifier(revision, MAX_COMPONENT_REVISION_BYTES)?;
+        let mut declarations = self
+            .components
+            .iter()
+            .enumerate()
+            .filter(|(_, binding)| binding.component.identity() == expected.identity());
+        let Some((index, binding)) = declarations.next() else {
+            return Err(ValidationError("component is not declared in this draft"));
+        };
+        if &binding.component != expected || declarations.next().is_some() {
+            return Err(ValidationError(
+                "draft does not have the expected unique component pin",
+            ));
+        }
+        for reference in [
+            &mut self.context,
+            &mut self.strategy,
+            &mut self.route,
+            &mut self.toolset,
+        ]
+        .into_iter()
+        .chain(self.hooks.iter_mut().flatten())
+        .chain(
+            self.components
+                .iter_mut()
+                .flat_map(|binding| &mut binding.dependencies),
+        ) {
+            if reference == expected {
+                revision.clone_into(&mut reference.revision);
+            }
+        }
+        let edited = &mut self.components[index].component;
+        revision.clone_into(&mut edited.revision);
+        Ok(edited)
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         match (self.definition_schema, &self.hooks) {
             (1, None) | (2, Some(_)) => {}
@@ -638,6 +685,45 @@ mod tests {
             components,
             hooks: None,
         }
+    }
+
+    #[test]
+    fn fork_edit_repins_dependencies_and_selected_hooks_without_partial_edits() {
+        let mut draft = definition();
+        let hooks = ["filter", "audit"].map(|id| ComponentRef {
+            role: ComponentRole::Hook,
+            id: id.into(),
+            ..draft.context.clone()
+        });
+        draft.definition_schema = 2;
+        draft.hooks = Some(hooks.to_vec());
+        draft.components[0].dependencies.extend(hooks.clone());
+        draft
+            .components
+            .extend(hooks.iter().cloned().map(|component| ComponentBinding {
+                component,
+                dependencies: vec![],
+            }));
+        let before = draft.clone();
+        assert!(draft
+            .repin_component(&hooks[0], "invalid revision")
+            .is_err());
+        assert_eq!(draft, before);
+        let next = draft
+            .repin_component(&hooks[0], "native-2")
+            .unwrap()
+            .clone();
+        let order = [next, hooks[1].clone()];
+        assert_eq!(draft.hooks.as_deref(), Some(order.as_slice()));
+        assert_eq!(draft.components[0].dependencies, order);
+        draft.validate().unwrap();
+        let unchanged = draft.clone();
+        assert!(draft.repin_component(&hooks[0], "native-3").is_err());
+        assert_eq!(draft, unchanged);
+        draft.components.push(before.components[4].clone());
+        let ambiguous = draft.clone();
+        assert!(draft.repin_component(&order[0], "native-3").is_err());
+        assert_eq!(draft, ambiguous);
     }
 
     #[test]
