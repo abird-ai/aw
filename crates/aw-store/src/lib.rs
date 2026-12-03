@@ -221,6 +221,7 @@ pub use principal_groups::*;
 pub use provider_credentials::*;
 pub use remote_start::RemoteStartPolicyAdmission;
 pub use remote_view::*;
+pub use resources::sponsored_fork;
 pub use resources::{
     AwNetPeerInfo, DomainFederationInfo, DomainInfo, FederationLeaseInfo, FleetInfo,
     FleetMemberInfo, FleetOperationInfo, FleetOperationMemberInfo, FleetOperationSnapshot,

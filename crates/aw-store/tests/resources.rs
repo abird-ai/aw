@@ -937,6 +937,175 @@ fn trust_fixture_peer(store: &SessionStore, byte: u8, name: &str) -> String {
 }
 
 #[test]
+fn sponsored_fork_requires_both_domains_to_approve_one_exact_offer() {
+    use aw_agent_core::{AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity};
+    use aw_store::sponsored_fork::{Offer, Placement, Side};
+    use serde_json::json;
+
+    let (a, b) = (
+        SessionStore::in_memory().unwrap(),
+        SessionStore::in_memory().unwrap(),
+    );
+    let (alice, bob) = (actor(), PrincipalId::new("partner-admin").unwrap());
+    let node_a = bind_fixture_node(&a, 31);
+    let node_b = bind_fixture_node(&b, 32);
+    trust_fixture_peer(&a, 32, "partner");
+    trust_fixture_peer(&b, 31, "research");
+    let ws_a = a.local_workspace(&alice, None).unwrap();
+    let ws_b = b.local_workspace(&bob, None).unwrap();
+    let (issuer_a, issuer_b) = (a.store_id().unwrap(), b.store_id().unwrap());
+    let source = Placement {
+        authority_store_id: &issuer_a,
+        domain_id: &ws_a.domain_id,
+        workspace_id: &ws_a.id,
+        node_id: &node_a,
+    };
+    let destination = Placement {
+        authority_store_id: &issuer_b,
+        domain_id: &ws_b.domain_id,
+        workspace_id: &ws_b.id,
+        node_id: &node_b,
+    };
+    let identity = InvocationIdentity {
+        actor: PrincipalId::new("reviewer").unwrap(),
+        account_id: "shared-account".into(),
+        account_owner: AccountOwner::Server("research".into()),
+        payer: BillingOwner::Shared("research".into()),
+        credential_custody: CredentialCustody::Server("inference".into()),
+        credential_version: Some(3),
+        inference_executor: "inference".into(),
+        model: "review-model".into(),
+        grant_revision: 4,
+    };
+    let offer = Offer {
+        source,
+        destination,
+        budget_id: "partner-review",
+        terms_revision: 7,
+        terms_sha256: Sha256::digest(b"period=June;max_credits=20;onward=none").into(),
+        identity: &identity,
+    };
+    let scope = offer.federation_scope().unwrap();
+    let export = a
+        .create_domain_federation(
+            &alice,
+            Some(source.domain_id),
+            &node_b,
+            destination.domain_id,
+            "outbound",
+            scope.clone(),
+            json!([Side::Source.action()]),
+            false,
+            false,
+        )
+        .unwrap();
+    let outbound = a.issue_federation_lease(&alice, &export.id, 60).unwrap();
+    let source_lease = (&a, outbound.id.as_str());
+    assert!(offer.preflight(source_lease, (&b, &outbound.id)).is_err());
+
+    let issue_b = |direction, scope| {
+        let f = b
+            .create_domain_federation(
+                &bob,
+                Some(destination.domain_id),
+                &node_a,
+                source.domain_id,
+                direction,
+                scope,
+                json!([Side::Destination.action()]),
+                false,
+                false,
+            )
+            .unwrap();
+        b.issue_federation_lease(&bob, &f.id, 60).unwrap()
+    };
+    let wrong_direction = issue_b("outbound", scope.clone());
+    assert!(offer
+        .preflight(source_lease, (&b, &wrong_direction.id))
+        .is_err());
+    let other = Offer {
+        budget_id: "internal",
+        ..offer
+    };
+    let mismatch = issue_b("inbound", other.federation_scope().unwrap());
+    assert!(
+        offer.preflight(source_lease, (&b, &mismatch.id)).is_err(),
+        "same payer and model, different budget"
+    );
+    b.revoke_domain_federation(&bob, &mismatch.federation_id)
+        .unwrap();
+    let acceptance = issue_b("inbound", scope);
+    let destination_lease = (&b, acceptance.id.as_str());
+    offer.preflight(source_lease, destination_lease).unwrap();
+    assert!(offer
+        .check_side(Side::Destination, &b, &acceptance.id, &node_b)
+        .is_err());
+
+    let stale_identity = InvocationIdentity {
+        grant_revision: identity.grant_revision + 1,
+        ..identity.clone()
+    };
+    for changed in [
+        other,
+        Offer {
+            terms_sha256: Sha256::digest(b"period=June;max_credits=200;onward=none").into(),
+            ..offer
+        },
+        Offer {
+            terms_revision: 8,
+            ..offer
+        },
+        Offer {
+            identity: &stale_identity,
+            ..offer
+        },
+    ] {
+        assert!(changed.preflight(source_lease, destination_lease).is_err());
+    }
+    let reverse = Offer {
+        source: destination,
+        destination: source,
+        ..offer
+    };
+    assert!(reverse.preflight(destination_lease, source_lease).is_err());
+    let node_c = trust_fixture_peer(&b, 33, "third");
+    let onward = Offer {
+        source: destination,
+        destination: Placement {
+            node_id: &node_c,
+            ..source
+        },
+        ..offer
+    };
+    assert!(onward
+        .check_side(Side::Source, &b, &acceptance.id, &node_c)
+        .is_err());
+
+    a.revoke_federation_lease(&alice, &outbound.id).unwrap();
+    assert!(offer.preflight(source_lease, destination_lease).is_err());
+    let fresh = a.issue_federation_lease(&alice, &export.id, 60).unwrap();
+    offer.preflight((&a, &fresh.id), destination_lease).unwrap();
+    b.revoke_domain_federation(&bob, &acceptance.federation_id)
+        .unwrap();
+    assert!(offer.preflight((&a, &fresh.id), destination_lease).is_err());
+
+    // Even a destination-issued matching commitment cannot relocate a Workspace.
+    let other_domain = b.create_domain(&bob, "another", None).unwrap();
+    let wrong_ws = b.local_workspace(&bob, Some(&other_domain.id)).unwrap();
+    let misplaced = Offer {
+        destination: Placement {
+            workspace_id: &wrong_ws.id,
+            ..destination
+        },
+        ..offer
+    };
+    let bad_acceptance = issue_b("inbound", misplaced.federation_scope().unwrap());
+    assert!(misplaced
+        .check_side(Side::Destination, &b, &bad_acceptance.id, &node_a)
+        .is_err());
+}
+
+#[test]
 fn domain_authority_quorum_fences_control_writes_and_remote_double_votes() {
     let a = SessionStore::in_memory().unwrap();
     let b = SessionStore::in_memory().unwrap();

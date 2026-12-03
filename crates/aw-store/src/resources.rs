@@ -1,6 +1,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+pub mod sponsored_fork;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceKind {
@@ -568,6 +570,60 @@ fn federation_lease_row(c: &Connection, id: &str) -> Result<FederationLeaseInfo>
         created_at: row.12,
         revoked_at: row.13,
     })
+}
+
+fn validated_federation_lease_in(
+    c: &Connection,
+    lease_id: &str,
+    peer_node_id: &str,
+    action: &str,
+) -> Result<(FederationLeaseInfo, DomainFederationInfo)> {
+    label(action, 128)?;
+    let lease = federation_lease_row(c, lease_id)?;
+    if lease.status != "active"
+        || lease.expires_at <= now()
+        || lease.issued_to_node_id != peer_node_id
+    {
+        return Err(Error::Denied(
+            "federation capability lease is inactive or expired",
+        ));
+    }
+    let federation = federation_row(c, &lease.federation_id)?;
+    let (domain_policy_revision, domain_security_epoch, domain_status): (u64, u64, String) = db(c
+        .query_row(
+            "SELECT policy_revision,security_epoch,status FROM domains WHERE domain_id=?1",
+            [&federation.local_domain_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ))?;
+    let (peer_node, peer_security_epoch, peer_state): (String, u64, String) = db(c.query_row(
+        "SELECT node_id,security_epoch,trust_state FROM awnet_peers WHERE peer_id=?1",
+        [&lease.remote_peer_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ))?;
+    if federation.remote_peer_id != lease.remote_peer_id
+        || federation.status != "active"
+        || domain_status != "active"
+        || peer_state != "trusted"
+        || peer_node != peer_node_id
+        || federation.policy_epoch != lease.policy_epoch
+        || domain_policy_revision != lease.domain_policy_revision
+        || domain_security_epoch != lease.domain_security_epoch
+        || peer_security_epoch != lease.peer_security_epoch
+    {
+        return Err(Error::Denied(
+            "federation capability lease epoch no longer matches current authority",
+        ));
+    }
+    let allowed = lease
+        .permissions
+        .as_array()
+        .is_some_and(|actions| actions.iter().any(|value| value.as_str() == Some(action)));
+    if !allowed {
+        return Err(Error::Denied(
+            "federation capability lease does not permit this action",
+        ));
+    }
+    Ok((lease, federation))
 }
 
 fn validate_federation_documents(
@@ -2089,51 +2145,10 @@ impl SessionStore {
         peer_node_id: &str,
         action: &str,
     ) -> Result<FederationLeaseInfo> {
-        label(action, 128)?;
-        let c = self.connection()?;
-        let lease = federation_lease_row(&c, lease_id)?;
-        if lease.status != "active"
-            || lease.expires_at <= now()
-            || lease.issued_to_node_id != peer_node_id
-        {
-            return Err(Error::Denied(
-                "federation capability lease is inactive or expired",
-            ));
-        }
-        let federation = federation_row(&c, &lease.federation_id)?;
-        let (domain_policy_revision, domain_security_epoch, domain_status): (u64, u64, String) =
-            db(c.query_row(
-                "SELECT policy_revision,security_epoch,status FROM domains WHERE domain_id=?1",
-                [&federation.local_domain_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            ))?;
-        let (peer_node, peer_security_epoch, peer_state): (String, u64, String) = db(c.query_row(
-            "SELECT node_id,security_epoch,trust_state FROM awnet_peers WHERE peer_id=?1",
-            [&lease.remote_peer_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ))?;
-        if federation.status != "active"
-            || domain_status != "active"
-            || peer_state != "trusted"
-            || peer_node != peer_node_id
-            || federation.policy_epoch != lease.policy_epoch
-            || domain_policy_revision != lease.domain_policy_revision
-            || domain_security_epoch != lease.domain_security_epoch
-            || peer_security_epoch != lease.peer_security_epoch
-        {
-            return Err(Error::Denied(
-                "federation capability lease epoch no longer matches current authority",
-            ));
-        }
-        let allowed = lease
-            .permissions
-            .as_array()
-            .is_some_and(|actions| actions.iter().any(|value| value.as_str() == Some(action)));
-        if !allowed {
-            return Err(Error::Denied(
-                "federation capability lease does not permit this action",
-            ));
-        }
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let (lease, _) = validated_federation_lease_in(&tx, lease_id, peer_node_id, action)?;
+        db(tx.commit())?;
         Ok(lease)
     }
 

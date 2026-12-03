@@ -66,8 +66,10 @@ The opt-in transient path now supports same-Domain self-pay. The Store grants
 only View + Submit on the exact child at start. Its owner-bound Agent has no
 default payer. Each new attempt requires the original child Input, a current
 access generation and the matching model ordinal. The delegation root counts
-attempts, not currency. Sponsored budgets, destination acceptance and onward
-funding rights are not implemented.
+attempts, not currency. For a proposed peer fork, `aw_store::sponsored_fork`
+now checks the source export and destination acceptance against one exact offer.
+This is read-only federation preflight: no sponsored child dispatch, named
+budget reservation/settlement or onward grant yet.
 
 ## Routing classifier — original disclosure and settlement
 

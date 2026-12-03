@@ -227,7 +227,11 @@ No transitive re-sharing is implied. Re-delegation requires an explicit capabili
 For paid forks, [Domain boundaries and budgets](../plans/live-programmable-harness-2026-11-28/DESIGN.md#domain-boundaries-and-budgets)
 describes the AW host’s same-Domain default and external sponsorship rules.
 Embedded harnesses can supply other policies; none can waive the participating
-Domains’ actual grants.
+Domains’ actual grants. The Store's `sponsored_fork::Offer::preflight` checks
+two existing leases for one proposed peer route: outbound `fork.sponsor.export`
+and inbound `fork.sponsor.accept`. Both must cover the same Workspace placements,
+source budget ID, issuer terms revision and digest, and invocation identity.
+The check creates no child, onward right or budget reservation.
 
 ## 12. Effective authority
 
