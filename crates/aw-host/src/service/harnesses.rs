@@ -74,6 +74,21 @@ struct NativePreparation<'a> {
     custody: Arc<dyn Send + Sync>,
 }
 
+impl NativeHarnessPreparation {
+    fn as_native(&self) -> NativePreparation<'_> {
+        NativePreparation {
+            definition: &self.definition,
+            digest: &self.digest,
+            hooks: self.hooks.as_deref(),
+            context_program: self.context_program.as_ref(),
+            loop_strategy: self.loop_strategy.as_ref(),
+            toolset: self.toolset.as_ref(),
+            route: self.route.as_ref(),
+            custody: self.custody.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Harnesses<'a> {
     store: &'a SessionStore,
@@ -238,16 +253,7 @@ impl Harnesses<'_> {
             context,
             operation_key,
             request,
-            Some(NativePreparation {
-                definition: &prepared.definition,
-                digest: &prepared.digest,
-                hooks: prepared.hooks.as_deref(),
-                context_program: prepared.context_program.as_ref(),
-                loop_strategy: prepared.loop_strategy.as_ref(),
-                toolset: prepared.toolset.as_ref(),
-                route: prepared.route.as_ref(),
-                custody: prepared.custody.clone(),
-            }),
+            Some(prepared.as_native()),
             agent,
         )
     }
@@ -315,6 +321,18 @@ impl Harnesses<'_> {
         selected: &aw_store::HarnessBinding,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<()> {
+        self.restore_with_preparation(context, selected, None, agent)
+    }
+
+    /// Catch up an idle original Agent without publishing. Changed components require
+    /// the exact native preparation; unchanged components keep their installed handles.
+    pub fn restore_with_preparation(
+        &self,
+        context: &CallContext<'_>,
+        selected: &aw_store::HarnessBinding,
+        prepared: Option<&NativeHarnessPreparation>,
+        agent: &mut aw_agent_core::Agent,
+    ) -> Result<()> {
         require_native_agent(context, &selected.agent_ref, agent)?;
         let expected =
             agent
@@ -337,9 +355,21 @@ impl Harnesses<'_> {
             binding_revision: selected.binding_revision,
         };
         if expected == next {
+            // Idempotent installation never swaps handles, even with fresh preparation.
+            if prepared.is_some_and(|native| native.digest.as_ref() != next.digest) {
+                return Err(aw_agent_core::Error::Conflict(
+                    "native preparation differs from the installed binding",
+                ));
+            }
             return Ok(());
         }
-        let installation = self.prepare_replacement(context, &expected, &next, None, agent)?;
+        let installation = self.prepare_replacement(
+            context,
+            &expected,
+            &next,
+            prepared.map(NativeHarnessPreparation::as_native),
+            agent,
+        )?;
         check()?;
         installation.install();
         Ok(())

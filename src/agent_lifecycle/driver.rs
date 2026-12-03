@@ -6,15 +6,21 @@ const DRIVER_COMMAND_CAPACITY: usize = 16;
 
 enum DriverCommand {
     Wake,
-    Activate(Box<Activation>),
-    Install(Box<aw_store::HarnessBinding>, mpsc::SyncSender<Result<()>>),
+    Harness(Box<HarnessCommand>),
 }
 
-struct Activation {
-    operation_key: String,
-    request: aw_control::ActivateHarnessRequest,
+struct HarnessCommand {
+    operation: HarnessOperation,
     preparation: Option<aw_host::NativeHarnessPreparation>,
-    reply: mpsc::SyncSender<Result<aw_control::HarnessActivationReceipt>>,
+}
+
+enum HarnessOperation {
+    Activate {
+        operation_key: String,
+        request: aw_control::ActivateHarnessRequest,
+        reply: mpsc::SyncSender<Result<aw_control::HarnessActivationReceipt>>,
+    },
+    Install(aw_store::HarnessBinding, mpsc::SyncSender<Result<()>>),
 }
 
 struct DriverHarnessActivator {
@@ -125,15 +131,17 @@ impl aw_host::HarnessActivator for DriverHarnessActivator {
             // A self-MCP call during a Turn fails before enqueue instead of
             // waiting for its own caller to finish.
             let (reply, receiver) = mpsc::sync_channel(1);
-            let sent = self
-                .wake
-                .sender
-                .try_send(DriverCommand::Activate(Box::new(Activation {
-                    operation_key: operation_key.to_owned(),
-                    request: request.clone(),
-                    preparation,
-                    reply,
-                })));
+            let sent =
+                self.wake
+                    .sender
+                    .try_send(DriverCommand::Harness(Box::new(HarnessCommand {
+                        operation: HarnessOperation::Activate {
+                            operation_key: operation_key.to_owned(),
+                            request: request.clone(),
+                            reply,
+                        },
+                        preparation,
+                    })));
             (receiver, sent)
         };
         // Rejected native custody is released only after the admission fence.
@@ -416,6 +424,16 @@ impl BoundAgentDriver {
     /// Install a published, compatible successor on the idle driver before its next Queue claim.
     /// Does not publish a binding, wake a parked Prompt, or resolve new native components.
     pub fn restore_installed(&self, selected: aw_store::HarnessBinding) -> Result<()> {
+        self.restore_with_preparation(selected, None)
+    }
+
+    /// Install an immediate successor before the next claim, using trusted native
+    /// handles prepared outside driver admission. Does not activate or resolve.
+    pub fn restore_with_preparation(
+        &self,
+        selected: aw_store::HarnessBinding,
+        preparation: Option<aw_host::NativeHarnessPreparation>,
+    ) -> Result<()> {
         if self.harness_activator.is_none() {
             return Err(Error::Denied(
                 "native installation requires an adopted Agent",
@@ -432,7 +450,10 @@ impl BoundAgentDriver {
             self.wake.require_idle()?;
             self.wake
                 .sender
-                .try_send(DriverCommand::Install(Box::new(selected), reply))
+                .try_send(DriverCommand::Harness(Box::new(HarnessCommand {
+                    operation: HarnessOperation::Install(selected, reply),
+                    preparation,
+                })))
         };
         command_reply(receiver, sent, "native installation reply was lost")
     }
@@ -534,18 +555,20 @@ fn drive(
         fn drop(&mut self) {
             self.wake.stopping.store(true, Ordering::Release);
             for command in self.receiver.try_iter() {
-                match command {
-                    DriverCommand::Activate(activation) => {
-                        let _ = activation.reply.send(Err(Error::Conflict(
+                let DriverCommand::Harness(command) = command else {
+                    continue;
+                };
+                match command.operation {
+                    HarnessOperation::Activate { reply, .. } => {
+                        let _ = reply.send(Err(Error::Conflict(
                             "bound Agent driver stopped before activation",
                         )));
                     }
-                    DriverCommand::Install(_, reply) => {
+                    HarnessOperation::Install(_, reply) => {
                         let _ = reply.send(Err(Error::Conflict(
                             "bound Agent driver stopped before installation",
                         )));
                     }
-                    DriverCommand::Wake => {}
                 }
             }
         }
@@ -570,11 +593,9 @@ fn drive(
                 }
                 break;
             }
-            // Cold activation may release the last native Hook, Context or bundle owner.
-            // Retain both installed and candidate custody outside the fence;
-            // these vectors stay empty on ordinary Queue/Turn work.
-            let mut retired_harnesses = Vec::new();
-            let mut processed_preparations = Vec::new();
+            // Drop retired and candidate handles outside admission (including on errors).
+            // Ordinary wakes and claims allocate nothing here.
+            let mut native_custody = Vec::new();
             let (turn_selection, token, guard) = {
                 let _admission = wake.lock_admission()?;
                 if wake.stopping.load(Ordering::Acquire) {
@@ -594,43 +615,45 @@ fn drive(
                     let Some(next) = command.take().or_else(|| receiver.try_recv().ok()) else {
                         break;
                     };
-                    if let DriverCommand::Install(selected, reply) = next {
-                        let result = harness_context(&close).and_then(|context| {
-                            aw_host::Service::from_store(close.store.clone())
-                                .harnesses()
-                                .restore_installed(&context, &selected, &mut agent)
-                        });
-                        let _ = reply.send(result);
-                    } else if let DriverCommand::Activate(activation) = next {
-                        let Activation {
+                    let DriverCommand::Harness(command) = next else {
+                        continue;
+                    };
+                    let prepared = command.preparation.map(|prepared| {
+                        native_custody.push((agent.retain_harness_hook_custody(), prepared));
+                        &native_custody.last().unwrap().1
+                    });
+                    let context = harness_context(&close);
+                    let service = aw_host::Service::from_store(close.store.clone());
+                    let harnesses = service.harnesses();
+                    match command.operation {
+                        HarnessOperation::Install(selected, reply) => {
+                            let _ = reply.send(context.and_then(|context| {
+                                harnesses.restore_with_preparation(
+                                    &context, &selected, prepared, &mut agent,
+                                )
+                            }));
+                        }
+                        HarnessOperation::Activate {
                             operation_key,
                             request,
-                            preparation,
                             reply,
-                        } = *activation;
-                        retired_harnesses.push(agent.retain_harness_hook_custody());
-                        processed_preparations.push(preparation);
-                        let prepared = processed_preparations.last().and_then(Option::as_ref);
-                        let activated = (|| {
-                            let context = harness_context(&close)?;
-                            let service = aw_host::Service::from_store(close.store.clone());
-                            match prepared {
-                                Some(prepared) => service.harnesses().activate_prepared(
+                        } => {
+                            let _ = reply.send(context.and_then(|context| match prepared {
+                                Some(prepared) => harnesses.activate_prepared(
                                     &context,
                                     &operation_key,
                                     &request,
                                     prepared,
                                     &mut agent,
                                 ),
-                                None => service.harnesses().activate_installed(
+                                None => harnesses.activate_installed(
                                     &context,
                                     &operation_key,
                                     &request,
                                     &mut agent,
                                 ),
-                            }
-                        })();
-                        let _ = reply.send(activated);
+                            }));
+                        }
                     }
                 }
                 if wake.stopping.load(Ordering::Acquire) {
@@ -648,8 +671,7 @@ fn drive(
                 let guard = wake.control.begin_turn(token.clone())?;
                 (installed, token, guard)
             };
-            drop(retired_harnesses);
-            drop(processed_preparations);
+            drop(native_custody);
             let ran = runtime.block_on(close.owner.run_once_selected_with_cancel(
                 &mut agent,
                 turn_selection.as_ref().unwrap_or(&selection),

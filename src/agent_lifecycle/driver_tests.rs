@@ -480,7 +480,6 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap();
 
     definition.instructions = vec!["Updated driver instructions.".into()];
-    definition.context = next_context_ref.clone();
     definition.strategy = next_strategy_ref.clone();
     definition.toolset = next_toolset_ref.clone();
     definition.route = next_route_ref.clone();
@@ -864,11 +863,11 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         },
     )
     .unwrap();
-    assert!(next_installation
+    let previous_preparation = next_installation
         .prepare(definition.clone())
         .unwrap()
         .prepared
-        .is_some());
+        .unwrap();
     *next_installed.lock().unwrap() = Some(next_installation);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(matches!(
@@ -1292,6 +1291,16 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     }));
     // Independent publication changes metadata, not the original driver's handles.
     definition.instructions = vec!["Published driver instructions.".into()];
+    definition.context = next_context_ref;
+    let published_preparation = next_installed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .prepare(definition.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
     let published = service
         .harnesses()
         .prepare(&context, "driver-published-candidate", definition)
@@ -1318,7 +1327,21 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         owner.queue_fact(&fourth.request_id).unwrap().state,
         QueueState::Pending
     );
-    driver.restore_installed(selected).unwrap();
+    assert!(matches!(
+        driver.restore_installed(selected.clone()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        driver.restore_with_preparation(selected.clone(), Some(previous_preparation.into())),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        owner.queue_fact(&fourth.request_id).unwrap().state,
+        QueueState::Pending
+    );
+    driver
+        .restore_with_preparation(selected, Some(published_preparation.into()))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
         .await
         .unwrap();
