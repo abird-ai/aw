@@ -27,6 +27,7 @@ pub struct FiniteExposureOwner {
     pub branch_id: String,
 }
 
+pub use crate::exposure::HistoryCursors;
 pub use aw_tools::jobs_list::{
     JobListItem as AgentJobListItem, JobListPage as AgentJobListPage,
     JobListRequest as AgentJobListRequest,

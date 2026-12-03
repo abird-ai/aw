@@ -30,8 +30,12 @@ pub(crate) struct ExposureCursors(hmac::Hmac<sha2::Sha256>);
 
 impl ExposureCursors {
     pub(crate) fn new(key: &[u8; 32], grant: &[u8; 32]) -> Self {
+        Self::scoped(b"aw-job-root-window-v1\0", key, grant)
+    }
+
+    fn scoped(domain: &[u8], key: &[u8; 32], grant: &[u8; 32]) -> Self {
         let mut mac = hmac::Hmac::new_from_slice(key).expect("HMAC accepts a 32-byte key");
-        mac.update(b"aw-job-root-window-v1\0");
+        mac.update(domain);
         mac.update(grant);
         Self(mac)
     }
@@ -78,13 +82,13 @@ impl ExposureCursors {
     }
 
     // Only the already rendered public coordinate is visible; no Store position.
-    pub(crate) fn encode_node(&self, coordinate: u32) -> String {
+    pub(crate) fn encode_index(&self, coordinate: u32) -> String {
         let mut token = [0; 36];
         token[..4].copy_from_slice(&coordinate.to_be_bytes());
         self.seal(token)
     }
 
-    pub(crate) fn decode_node(&self, encoded: &str) -> Result<u32> {
+    pub(crate) fn decode_index(&self, encoded: &str) -> Result<u32> {
         let token = self.open::<36>(encoded)?;
         Ok(u32::from_be_bytes(token[..4].try_into().unwrap()))
     }
@@ -107,6 +111,33 @@ impl ExposureCursors {
             .verify_slice(tag)
             .map_err(|_| Error::Denied("jobs_list cursor is stale or unauthorized"))?;
         Ok(token)
+    }
+}
+
+/// Authenticates the rendered row index without copying the ref or filter into the token.
+/// The caller supplies current disclosure authority; a cursor does not grant it.
+pub struct HistoryCursors(ExposureCursors);
+
+impl HistoryCursors {
+    pub fn new(key: &[u8; 32], disclosure: &[u8; 32], reference: &str, selection: &str) -> Self {
+        let mut scope = ExposureCursors::scoped(b"aw-agent-history-cursor-v2\0", key, disclosure);
+        for part in [reference, selection] {
+            scope.0.update(&(part.len() as u64).to_be_bytes());
+            scope.0.update(part.as_bytes());
+        }
+        Self(scope)
+    }
+
+    pub fn encode(&self, index: usize) -> Result<String> {
+        let index = u32::try_from(index).map_err(|_| Error::Limit("Agent history cursor index"))?;
+        Ok(self.0.encode_index(index))
+    }
+
+    pub fn decode(&self, encoded: &str) -> Result<usize> {
+        self.0
+            .decode_index(encoded)
+            .map(|index| index as usize)
+            .map_err(|_| Error::Denied("invalid or stale Agent history cursor"))
     }
 }
 
@@ -603,8 +634,8 @@ mod tests {
             [0; 16],
             None,
         );
-        assert!(scope.decode(&finite.encode_node(1)).is_err());
-        assert!(finite.decode_node(&encoded).is_err());
+        assert!(scope.decode(&finite.encode_index(1)).is_err());
+        assert!(finite.decode_index(&encoded).is_err());
     }
 
     #[test]

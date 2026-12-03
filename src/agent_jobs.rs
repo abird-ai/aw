@@ -23,11 +23,10 @@ use aw_tools_adapter::agent_jobs::{
     AgentChildrenPage, AgentEventFuture, AgentJobCancel, AgentJobFuture, AgentJobGet,
     AgentJobListFuture, AgentJobListRequest, AgentJobRead, AgentJobRouter, AgentJobSend,
     AgentJobSubscribe, AgentSendInput, AgentSendMode, AgentWakeRecipient, FiniteExposureOwner,
+    HistoryCursors,
 };
 use aw_tools_adapter::job_host::FiniteJobProvenance;
 use aw_tools_adapter::job_runtime::{AgentListHost, JobRuntime};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::HashMap,
@@ -36,7 +35,6 @@ use std::{
 };
 
 const MAX_HISTORY_TURNS: usize = 200;
-const MAX_CURSOR_BYTES: usize = 512;
 const REGISTRY_POISONED: Error = Error::Storage("Agent jobs owner registry poisoned");
 const FOREIGN_UNAVAILABLE: Error = Error::Denied("foreign Agent child anchor unavailable");
 
@@ -977,18 +975,6 @@ impl Router {
         Ok("filter:default".into())
     }
 
-    fn digest_hex(value: [u8; 32]) -> String {
-        value.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-
-    fn cursor_mac(&self, payload: &[u8]) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(b"aw-agent-history-cursor-v1\0");
-        hash.update(self.cursor_key);
-        hash.update(payload);
-        hash.finalize().into()
-    }
-
     fn disclosure_fingerprint(
         viewer: &PrincipalId,
         binding: &AgentBindingInfo,
@@ -1006,63 +992,6 @@ impl Router {
         }
         hash.update(access_generation);
         hash.finalize().into()
-    }
-
-    fn encode_cursor(
-        &self,
-        canonical: &str,
-        selection: &str,
-        disclosure: [u8; 32],
-        index: usize,
-    ) -> Result<String> {
-        let mut payload = serde_json::to_vec(&json!({
-            "v": 1u8,
-            "r": canonical,
-            "s": selection,
-            "d": Self::digest_hex(disclosure),
-            "i": index,
-        }))
-        .map_err(|_| Error::Protocol("cannot encode Agent history cursor"))?;
-        payload.extend_from_slice(&self.cursor_mac(&payload));
-        Ok(URL_SAFE_NO_PAD.encode(payload))
-    }
-
-    fn decode_cursor(
-        &self,
-        encoded: &str,
-        canonical: &str,
-        selection: &str,
-        disclosure: [u8; 32],
-    ) -> Result<usize> {
-        if encoded.is_empty() || encoded.len() > MAX_CURSOR_BYTES {
-            return Err(Error::Denied("invalid Agent history cursor"));
-        }
-        let bytes = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| Error::Denied("invalid Agent history cursor"))?;
-        if bytes.len() <= 32 {
-            return Err(Error::Denied("invalid Agent history cursor"));
-        }
-        let (payload, supplied) = bytes.split_at(bytes.len() - 32);
-        if self.cursor_mac(payload).as_slice() != supplied {
-            return Err(Error::Denied("stale or unauthorized Agent history cursor"));
-        }
-        let value: Value = serde_json::from_slice(payload)
-            .map_err(|_| Error::Denied("invalid Agent history cursor"))?;
-        if value.get("v").and_then(Value::as_u64) != Some(1)
-            || value.get("r").and_then(Value::as_str) != Some(canonical)
-            || value.get("s").and_then(Value::as_str) != Some(selection)
-            || value.get("d").and_then(Value::as_str) != Some(Self::digest_hex(disclosure).as_str())
-        {
-            return Err(Error::Denied(
-                "Agent history cursor selection/disclosure authority changed",
-            ));
-        }
-        value
-            .get("i")
-            .and_then(Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok())
-            .ok_or(Error::Denied("invalid Agent history cursor"))
     }
 
     fn bounded_text(&self, ctx: &ToolContext, value: &str) -> Result<ToolOutput> {
@@ -1166,10 +1095,11 @@ impl Router {
         let selection = Self::normalized_selection(request)?;
         let disclosure =
             Self::disclosure_fingerprint(&ctx.actor, binding, access.access_generation);
+        let cursors = HistoryCursors::new(&self.cursor_key, &disclosure, canonical, &selection);
         let start = request
             .cursor
             .as_deref()
-            .map(|cursor| self.decode_cursor(cursor, canonical, &selection, disclosure))
+            .map(|cursor| cursors.decode(cursor))
             .transpose()?
             .unwrap_or(0);
         let mut records = history::rows(turns, request)?.peekable();
@@ -1215,10 +1145,8 @@ impl Router {
         // Compact JSON escapes embedded newlines: each LF starts one whole record.
         const MORE: &str = "\nmore cursor=";
         loop {
-            let cursor = self.encode_cursor(canonical, &selection, disclosure, end)?;
-            if cursor.len() <= MAX_CURSOR_BYTES
-                && content.len() + MORE.len() + cursor.len() <= budget
-            {
+            let cursor = cursors.encode(end)?;
+            if content.len() + MORE.len() + cursor.len() <= budget {
                 content.push_str(MORE);
                 content.push_str(&cursor);
                 return Ok(ToolOutput::text(content));
@@ -2730,6 +2658,8 @@ mod tests {
         ToolEffect, ToolFuture, ToolSource, ToolSpec, Usage,
     };
     use aw_store::SessionBinding;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use serde_json::{json, Value};
     use std::{
         future::pending,
         path::PathBuf,
@@ -3789,7 +3719,9 @@ mod tests {
         let page = |limit, cursor| AgentJobRead {
             reference: ".".into(),
             view: None,
-            filter: Some(json!({"messages":true})),
+            // Valid selectors can exceed the wire cursor limit; bind them, don't echo them.
+            filter: Some(json!({"messages":true,"tool_calls":true,
+                "tools":["a".repeat(128),"b".repeat(128),"c".repeat(128),"d".repeat(128)]})),
             cursor,
             limit,
             wait_ms: 0,

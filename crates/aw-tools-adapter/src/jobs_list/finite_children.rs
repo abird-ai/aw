@@ -209,7 +209,7 @@ impl NodePage {
         let after = self
             .cursor
             .as_deref()
-            .map(|c| cursors.decode_node(c))
+            .map(|c| cursors.decode_index(c))
             .transpose()?;
         if after.is_some_and(|n| n == 0 || n > total) {
             return Err(Error::Denied("invalid graph node cursor"));
@@ -221,7 +221,7 @@ impl NodePage {
             let Some(n) = next else { break };
             next = next_coordinate(n, total);
             let row = node_row(host, &root.id, n, turn_prefix)?;
-            if !projection.consume(row, &cursors.encode_node(n)) {
+            if !projection.consume(row, &cursors.encode_index(n)) {
                 break;
             }
         }
