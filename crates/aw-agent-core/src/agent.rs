@@ -391,14 +391,23 @@ impl TurnAccess<'_> {
             reader.revalidate()?;
             let pin = self.agent.harness_execution_pin();
             if self.admitted {
-                journal.validate_admitted_harness(self.turn_id, self.identity, self.input, pin)
+                journal
+                    .validate_admitted_context(
+                        self.turn_id,
+                        self.identity,
+                        self.input,
+                        pin,
+                        self.segment,
+                    )
+                    .await?;
             } else {
-                journal.validate_harness(self.identity, self.input, pin)
+                journal
+                    .validate_harness(self.identity, self.input, pin)
+                    .await?;
+                journal
+                    .validate_context_for_segment(self.identity, self.segment)
+                    .await?;
             }
-            .await?;
-            journal
-                .validate_context_for_segment(self.identity, self.segment)
-                .await?;
             if let Some(expected) = self.capture {
                 // Authorizing today's pending set alone misses a withdrawn attachment.
                 let current = journal

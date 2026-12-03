@@ -1745,7 +1745,7 @@ pub(crate) mod tests {
             Err(Error::Conflict(_))
         ));
         let admitted = |turn, pin| {
-            handle.validate_admitted_harness(turn, &start.identity, &start.prompt, Some(pin))
+            handle.validate_admitted_context(turn, &start.identity, &start.prompt, Some(pin), None)
         };
         admitted(start.turn_id, &pin).await.unwrap();
         assert!(admitted(start.turn_id + 1, &pin).await.is_err());

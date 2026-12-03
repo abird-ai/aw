@@ -873,6 +873,23 @@ pub trait TurnJournal: Send + Sync {
         self.validate_harness(identity, prompt, harness)
     }
 
+    /// Authorize disclosure from this Turn under its retained pin and current segment.
+    /// Stores can check both in one snapshot; neither check alone permits delivery.
+    fn validate_admitted_context<'a>(
+        &'a self,
+        turn_id: u64,
+        identity: &'a InvocationIdentity,
+        prompt: &'a str,
+        harness: Option<&'a crate::HarnessExecutionPin>,
+        segment: Option<&'a AuthoritySegment>,
+    ) -> JournalFuture<'a, ()> {
+        Box::pin(async move {
+            self.validate_admitted_harness(turn_id, identity, prompt, harness)
+                .await?;
+            self.validate_context_for_segment(identity, segment).await
+        })
+    }
+
     /// Commit the exact selection with the original Turn admission. There is no
     /// fallback to legacy begin when the journal cannot retain this evidence.
     fn begin_with_harness<'a>(
