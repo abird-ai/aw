@@ -149,14 +149,16 @@ impl<T> Publisher<T> {
     /// Publication is synchronous; read guards only clone an Arc or inspect a bounded authorization verdict.
     /// At most one replacement is unpublished, with no deferred work queue.
     pub fn update<R>(&self, update: impl FnOnce(&T) -> Result<(T, R)>) -> Result<(u64, R)> {
-        self.update_if(None, update)
+        self.update_if(None, false, update)
     }
 
     /// CAS-style publication for a successor already staged against one exact
-    /// immutable generation. A mismatch never invokes the mutator.
+    /// immutable generation. A mismatch never invokes the mutator. Quiescent
+    /// withdrawal also releases the stale publication slot before returning.
     pub(crate) fn update_if<R>(
         &self,
         expected_generation: Option<u64>,
+        reclaim_stale: bool,
         update: impl FnOnce(&T) -> Result<(T, R)>,
     ) -> Result<(u64, R)> {
         check(&self.available)?;
@@ -177,7 +179,15 @@ impl<T> Publisher<T> {
         let (value, result) = update(&writer.current.value)?;
         let next = Arc::new(Version { generation, value });
         writer.handle.append(next.clone()).publish();
-        writer.current = next;
+        if reclaim_stale {
+            // Bring the other slot up to date without another logical update.
+            // `current` still pins the outgoing value through both swaps.
+            writer.handle.publish();
+        }
+        let previous = std::mem::replace(&mut writer.current, next);
+        drop(_panic);
+        drop(writer);
+        drop(previous);
         Ok((generation, result))
     }
 }

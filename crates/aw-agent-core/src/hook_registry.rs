@@ -346,10 +346,9 @@ impl HookRegistry {
         key: &HookKey<H>,
         expected_revision: Option<u64>,
     ) -> Result<u64> {
-        if Arc::get_mut(&mut self.owner).is_none() {
-            return Err(Error::Conflict("Hook registry has live owners or readers"));
-        }
-        let stage = self.owner.stage(
+        let owner = Arc::get_mut(&mut self.owner)
+            .ok_or(Error::Conflict("Hook registry has live owners or readers"))?;
+        let stage = owner.stage(
             None,
             |current, _| {
                 require_revision(&current.hooks, expected_revision)?;
@@ -364,7 +363,7 @@ impl HookRegistry {
             },
             |next| validate_snapshot(&next.hooks),
         )?;
-        self.owner.publish(stage).map(|(_, revision)| revision)
+        owner.withdraw(stage).map(|(_, revision)| revision)
     }
 }
 

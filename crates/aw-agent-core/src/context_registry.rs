@@ -354,12 +354,10 @@ impl ContextProgramRegistry {
         key: &ContextProgramKey<P>,
         expected_revision: Option<u64>,
     ) -> Result<u64> {
-        if Arc::get_mut(&mut self.owner).is_none() {
-            return Err(Error::Conflict(
-                "ContextProgram registry has live owners or readers",
-            ));
-        }
-        let stage = self.owner.stage(
+        let owner = Arc::get_mut(&mut self.owner).ok_or(Error::Conflict(
+            "ContextProgram registry has live owners or readers",
+        ))?;
+        let stage = owner.stage(
             None,
             |current, _| {
                 require_revision(&current.contexts, expected_revision)?;
@@ -374,7 +372,7 @@ impl ContextProgramRegistry {
             },
             |next| validate_snapshot(&next.contexts),
         )?;
-        self.owner.publish(stage).map(|(_, revision)| revision)
+        owner.withdraw(stage).map(|(_, revision)| revision)
     }
 }
 

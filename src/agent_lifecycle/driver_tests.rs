@@ -827,6 +827,12 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(claimed.state, QueueState::Accepted);
     assert_eq!(claimed.claim.unwrap().turn_id, 1);
 
+    let mut hooks = registry.hooks();
+    assert!(matches!(
+        hooks.remove(&hook_key, None),
+        Err(Error::Conflict(_))
+    ));
+
     // Publishing and preparing a future native revision does not mutate the
     // old snapshot or approve the original Runtime's parked continuation.
     let next_hook_key = registry
@@ -1519,6 +1525,10 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .get(&context, "root-five")
         .unwrap()
         .is_some());
+    drop(control);
+    drop(activator);
+    drop(next_installed);
+    drop(registry);
     // Closing is an explicit lifecycle mutation. Its original future remains
     // entered through response loss; ordinary transport shutdown above did not
     // close this Agent or retire its pending work.
@@ -1613,6 +1623,11 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         store.agent_get(&actor, &canonical).unwrap().lifecycle,
         AgentLifecycle::Closed
     );
+    // Only R1 owns the continuation sender. After quiescent removal, retiring
+    // its native implementation must not need another registry publication.
+    assert!(!deferred_rx.is_closed());
+    hooks.remove(&hook_key, None).unwrap();
+    assert!(deferred_rx.is_closed());
     drop(lifecycle);
     drop(service);
     drop(owner);

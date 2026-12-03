@@ -138,13 +138,28 @@ where
     }
 
     pub(crate) fn publish<R>(&self, stage: RegistryStage<T, R>) -> Result<(u64, R)> {
+        self.publish_stage(stage, false)
+    }
+
+    /// Release the publisher's old definition custody after an exclusive withdrawal.
+    pub(crate) fn withdraw<R>(&mut self, stage: RegistryStage<T, R>) -> Result<(u64, R)> {
+        self.publish_stage(stage, true)
+    }
+
+    fn publish_stage<R>(
+        &self,
+        stage: RegistryStage<T, R>,
+        reclaim_stale: bool,
+    ) -> Result<(u64, R)> {
         let RegistryStage {
             base_revision,
             next,
             result,
         } = stage;
         self.publisher
-            .update_if(Some(base_revision), move |_| Ok((next, result)))
+            .update_if(Some(base_revision), reclaim_stale, move |_| {
+                Ok((next, result))
+            })
             .map_err(|error| match error {
                 Error::Conflict(_) => Error::Conflict("registry changed before staged publication"),
                 other => other,

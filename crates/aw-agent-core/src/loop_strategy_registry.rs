@@ -363,12 +363,10 @@ impl LoopStrategyRegistry {
     /// snapshots and retained native Arc/Weak handles must first release custody.
     /// Withdrawal never edits an installed Agent or changes its grants.
     pub fn remove(&mut self, key: &LoopStrategyKey, expected_revision: Option<u64>) -> Result<u64> {
-        if Arc::get_mut(&mut self.owner).is_none() {
-            return Err(Error::Conflict(
-                "LoopStrategy registry has live owners or readers",
-            ));
-        }
-        let stage = self.owner.stage(
+        let owner = Arc::get_mut(&mut self.owner).ok_or(Error::Conflict(
+            "LoopStrategy registry has live owners or readers",
+        ))?;
+        let stage = owner.stage(
             None,
             |current, _| {
                 require_revision(&current.strategies, expected_revision)?;
@@ -383,7 +381,7 @@ impl LoopStrategyRegistry {
             },
             |next| validate_snapshot(&next.strategies),
         )?;
-        self.owner.publish(stage).map(|(_, revision)| revision)
+        owner.withdraw(stage).map(|(_, revision)| revision)
     }
 }
 

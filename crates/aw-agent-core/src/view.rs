@@ -221,10 +221,9 @@ impl ViewRegistry {
         if !Arc::ptr_eq(&self.identity, &handle.identity) {
             return Err(Error::Denied("View belongs to another registry"));
         }
-        if Arc::get_mut(&mut self.owner).is_none() {
-            return Err(Error::Conflict("View registry has live owners or readers"));
-        }
-        let stage = self.owner.stage(
+        let owner = Arc::get_mut(&mut self.owner)
+            .ok_or(Error::Conflict("View registry has live owners or readers"))?;
+        let stage = owner.stage(
             None,
             |current, _| {
                 require_revision(&current.views, expected_revision)?;
@@ -239,7 +238,7 @@ impl ViewRegistry {
             },
             |next| validate_snapshot(&next.views),
         )?;
-        self.owner.publish(stage).map(|(_, revision)| revision)
+        owner.withdraw(stage).map(|(_, revision)| revision)
     }
 }
 

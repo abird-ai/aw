@@ -386,10 +386,9 @@ impl StateRegistry {
         key: &NativeStateKey<T>,
         expected_revision: Option<u64>,
     ) -> Result<u64> {
-        if Arc::get_mut(&mut self.owner).is_none() {
-            return Err(Error::Conflict("State registry has live owners or readers"));
-        }
-        let stage = self.owner.stage(
+        let owner = Arc::get_mut(&mut self.owner)
+            .ok_or(Error::Conflict("State registry has live owners or readers"))?;
+        let stage = owner.stage(
             None,
             |current, _| {
                 require_revision(&current.states, expected_revision)?;
@@ -404,7 +403,7 @@ impl StateRegistry {
             },
             |next| validate_snapshot(&next.states),
         )?;
-        self.owner.publish(stage).map(|(_, revision)| revision)
+        owner.withdraw(stage).map(|(_, revision)| revision)
     }
 }
 
