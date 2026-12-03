@@ -6,12 +6,14 @@ const DRIVER_COMMAND_CAPACITY: usize = 16;
 
 enum DriverCommand {
     Wake,
-    Activate {
-        operation_key: String,
-        request: aw_control::ActivateHarnessRequest,
-        preparation: Option<aw_host::NativeHarnessPreparation>,
-        reply: mpsc::SyncSender<Result<aw_control::HarnessActivationReceipt>>,
-    },
+    Activate(Box<Activation>),
+}
+
+struct Activation {
+    operation_key: String,
+    request: aw_control::ActivateHarnessRequest,
+    preparation: Option<aw_host::NativeHarnessPreparation>,
+    reply: mpsc::SyncSender<Result<aw_control::HarnessActivationReceipt>>,
 }
 
 struct DriverHarnessActivator {
@@ -143,12 +145,15 @@ impl aw_host::HarnessActivator for DriverHarnessActivator {
             // A self-MCP call during a Turn fails before enqueue instead of
             // waiting for its own caller to finish.
             let (reply, receiver) = mpsc::sync_channel(1);
-            let sent = self.wake.sender.try_send(DriverCommand::Activate {
-                operation_key: operation_key.to_owned(),
-                request: request.clone(),
-                preparation,
-                reply,
-            });
+            let sent = self
+                .wake
+                .sender
+                .try_send(DriverCommand::Activate(Box::new(Activation {
+                    operation_key: operation_key.to_owned(),
+                    request: request.clone(),
+                    preparation,
+                    reply,
+                })));
             (receiver, sent)
         };
         // Rejected native custody is released only after the admission fence.
@@ -486,8 +491,8 @@ fn drive(
         fn drop(&mut self) {
             self.wake.stopping.store(true, Ordering::Release);
             for command in self.receiver.try_iter() {
-                if let DriverCommand::Activate { reply, .. } = command {
-                    let _ = reply.send(Err(Error::Conflict(
+                if let DriverCommand::Activate(activation) = command {
+                    let _ = activation.reply.send(Err(Error::Conflict(
                         "bound Agent driver stopped before activation",
                     )));
                 }
@@ -542,13 +547,13 @@ fn drive(
                     let Some(next) = command.take().or_else(|| receiver.try_recv().ok()) else {
                         break;
                     };
-                    if let DriverCommand::Activate {
-                        operation_key,
-                        request,
-                        preparation,
-                        reply,
-                    } = next
-                    {
+                    if let DriverCommand::Activate(activation) = next {
+                        let Activation {
+                            operation_key,
+                            request,
+                            preparation,
+                            reply,
+                        } = *activation;
                         retired_harnesses.push(agent.retain_harness_hook_custody());
                         processed_preparations.push(preparation);
                         let prepared = processed_preparations.last().and_then(Option::as_ref);
