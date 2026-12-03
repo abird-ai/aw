@@ -2272,6 +2272,7 @@ async fn version_two_export_import_is_private_unverified_and_nonbillable() {
     let mut records = archive_records(&store.export_jsonl(a.actor(), &s.id).unwrap());
     records.retain(|record| record["type"] != "prompt_projection");
     records[0]["version"] = serde_json::json!(2);
+    remove_tool_declaration_evidence(&mut records);
     let bytes = encode_archive(&records);
     let (other, branch) = store
         .import_jsonl(a.actor(), &bytes, binding("/fixture"))
