@@ -30,6 +30,7 @@ use std::{
 #[derive(Clone)]
 pub struct Service {
     inner: Arc<Inner>,
+    self_pay_domain: Option<String>,
 }
 struct Inner {
     store: SessionStore,
@@ -66,7 +67,12 @@ pub struct ChildLease {
     child_epoch: Option<NonZeroU64>,
     subagent_id: String,
     child_session: String,
-    controller: AgentSessionController,
+    driver: ChildDriver,
+}
+
+enum ChildDriver {
+    Owner(AgentSessionController),
+    Participant(Box<aw::actor_owner::Service>),
 }
 impl Service {
     pub fn new(
@@ -100,6 +106,7 @@ impl Service {
             }
         }
         Ok(Self {
+            self_pay_domain: None,
             inner: Arc::new(Inner {
                 store,
                 runtime,
@@ -111,6 +118,28 @@ impl Service {
             }),
         })
     }
+    /// Standing authorization from the root Session owner; not inherited by descendants.
+    #[allow(dead_code)] // opt-in host preset
+    pub fn with_self_pay_in_domain(mut self, domain: String) -> Self {
+        self.self_pay_domain = Some(domain);
+        self
+    }
+
+    pub(crate) fn start_participant_child(&self, child: &SubagentInfo) -> Result<()> {
+        if child.parent_session_id != self.inner.root_session {
+            return Err(Error::Denied(
+                "self-pay rule belongs to another root Session",
+            ));
+        }
+        let domain = self.self_pay_domain.as_deref().ok_or(Error::Denied(
+            "participant child requires a standing owner rule",
+        ))?;
+        self.inner
+            .store
+            .start_self_paid_policy_child(&self.inner.owner, &child.id, domain)?;
+        Ok(())
+    }
+
     /// Step-stage decision admission on the SAME authenticated parent Actor,
     /// actual owned Session branch and current provider/account/grant identity.
     /// The existing routing/planner/guardian journal is still the sole paid
@@ -373,7 +402,8 @@ impl Service {
         delegated_gate: Option<(&str, Effect)>,
     ) -> Result<ChildLease> {
         selected.revalidate()?;
-        if delegated_gate.is_some() && selected.identity().actor != self.inner.owner {
+        let participant = delegated_gate.is_some() && selected.identity().actor != self.inner.owner;
+        if participant {
             let participation = self.inner.store.authorize_session_participation(
                 &selected.identity().actor,
                 &durable.parent_session_id,
@@ -400,7 +430,9 @@ impl Service {
             || info.delegation_allocation_id != durable.delegation_allocation_id
             || info.identity != *selected.identity()
             || (delegated_gate.is_none() && info.identity.actor != self.inner.owner)
-            || info.identity != agent.default_identity()?
+            || agent.actor() != &self.inner.owner
+            || (participant && agent.has_default_account())
+            || (!participant && info.identity != agent.default_identity()?)
             || next_turn != agent.history_state().next_turn_id
             || next_turn == 0
             || task.trim().is_empty()
@@ -551,7 +583,21 @@ impl Service {
             &Envelope::new(spec.clone())
                 .map_err(|_| Error::Denied("invalid narrowed child Envelope"))?,
         )?;
-        let session = SessionBinding::from_trusted_host(info.child_session_id.clone(), None)?;
+        let child_epoch = if participant {
+            Some(
+                NonZeroU64::new(
+                    self.inner
+                        .store
+                        .workspace_writer(&self.inner.owner, None, &child.workspace_id)?
+                        .writer_epoch,
+                )
+                .ok_or(Error::Denied("child Workspace writer epoch missing"))?,
+            )
+        } else {
+            None
+        };
+        let session =
+            SessionBinding::from_trusted_host(info.child_session_id.clone(), child_epoch)?;
         let key = if let Some(ref transfer) = transfer {
             runtime.bind_site_child_agent(
                 &self.inner.owner,
@@ -574,29 +620,44 @@ impl Service {
                 &info.title,
             )?
         };
-        runtime.record_state(&self.inner.owner, key, None, ActorState::Running)?;
+        runtime.record_state(&self.inner.owner, key, child_epoch, ActorState::Running)?;
         drop(runtime);
-        let controller = AgentSessionController::new(
-            self.inner.runtime.clone(),
-            self.inner.owner.clone(),
-            key,
-            None,
-        )?;
+        let driver = if let Some(epoch) = child_epoch {
+            let binding = agent
+                .execution_binding()
+                .ok_or(Error::Denied("participant child Agent is unbound"))?;
+            ChildDriver::Participant(Box::new(aw::actor_owner::Service::new(
+                self.inner.store.clone(),
+                self.inner.runtime.clone(),
+                self.inner.owner.clone(),
+                key,
+                epoch,
+                child.id.clone(),
+                binding.branch_id(),
+            )?))
+        } else {
+            ChildDriver::Owner(AgentSessionController::new(
+                self.inner.runtime.clone(),
+                self.inner.owner.clone(),
+                key,
+                None,
+            )?)
+        };
         let lease = ChildLease {
             host: self.clone(),
             key,
             parent: parent.key,
             parent_epoch: parent.epoch,
-            child_epoch: None,
+            child_epoch,
             subagent_id: info.id.clone(),
             child_session: info.child_session_id.clone(),
-            controller,
+            driver,
         };
         children.insert(
             info.child_session_id,
             BoundChild {
                 key,
-                epoch: None,
+                epoch: child_epoch,
                 subagent_id: info.id,
                 next_message: Arc::new(AtomicU64::new(2)),
             },
@@ -605,13 +666,26 @@ impl Service {
         // the SAME Actor Message hooks. If a hook consumes/defers or rejects
         // it, no child provider is started and its Actor is marked Unknown
         // for explicit owner inspection; never auto-retry a phantom input.
-        if let Err(error) = lease.admit_task(task, next_turn) {
+        let admitted = if let ChildDriver::Participant(owner) = &lease.driver {
+            owner
+                .submit_participant_child_text(
+                    parent.key,
+                    agent,
+                    &selected.identity().actor,
+                    selected,
+                    task,
+                )
+                .map(|_| ())
+        } else {
+            lease.admit_task(task, next_turn)
+        };
+        if let Err(error) = admitted {
             let mut r = self
                 .inner
                 .runtime
                 .lock()
                 .map_err(|_| Error::Storage("Actor Runtime lock poisoned"))?;
-            let _ = r.record_state(&self.inner.owner, key, None, ActorState::Unknown);
+            let _ = r.record_state(&self.inner.owner, key, child_epoch, ActorState::Unknown);
             return Err(error);
         }
         Ok(lease)
@@ -905,7 +979,7 @@ impl ChildLease {
     /// Only the original Session Turn is admitted. Further queued followups
     /// would be misleading for the existing one-Turn subagent runner, so this
     /// service does not advertise a general multi-Turn send API.
-    pub fn admit_task(&self, task: &str, next_turn: u64) -> Result<()> {
+    fn admit_task(&self, task: &str, next_turn: u64) -> Result<()> {
         if task.is_empty() || task.len() > aw::config::MAX_PROMPT_BYTES || next_turn == 0 {
             return Err(Error::Denied("invalid bounded child task"));
         }
@@ -1017,11 +1091,20 @@ impl ChildLease {
         selected: &ProviderSelection,
         cancel: CancellationToken,
     ) -> Result<aw_agent_core::Turn> {
-        self.controller
-            .run_once_selected_with_cancel(agent, selected, cancel, |_| Ok(()))
-            .await?
-            .ok_or(Error::Conflict(
-                "child task was not admitted at its exact safe Turn boundary",
-            ))
+        match &self.driver {
+            ChildDriver::Participant(owner) => {
+                owner
+                    .run_once_with_cancel(agent, cancel, |_| Ok(()))
+                    .await?
+            }
+            ChildDriver::Owner(controller) => {
+                controller
+                    .run_once_selected_with_cancel(agent, selected, cancel, |_| Ok(()))
+                    .await?
+            }
+        }
+        .ok_or(Error::Conflict(
+            "child task was not admitted at its exact safe Turn boundary",
+        ))
     }
 }

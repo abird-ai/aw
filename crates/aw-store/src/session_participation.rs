@@ -508,25 +508,38 @@ impl SessionStore {
         participant: &PrincipalId,
         permissions: SessionParticipationPermissions,
     ) -> Result<SessionParticipationEvidence> {
-        let permissions = permissions.validate()?;
         let mut connection = self.connection()?;
         let tx =
             db(connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
-        let _ = session_in(&tx, session)?;
+        let evidence =
+            Self::set_session_participation_in(&tx, requestor, session, participant, permissions)?;
+        db(tx.commit())?;
+        Ok(evidence)
+    }
 
-        let manager = evidence_in(&tx, session, requestor)?;
+    pub(crate) fn set_session_participation_in(
+        tx: &Transaction<'_>,
+        requestor: &PrincipalId,
+        session: &str,
+        participant: &PrincipalId,
+        permissions: SessionParticipationPermissions,
+    ) -> Result<SessionParticipationEvidence> {
+        let permissions = permissions.validate()?;
+        let _ = session_in(tx, session)?;
+
+        let manager = evidence_in(tx, session, requestor)?;
         if !manager.permissions.manage {
             return Err(Error::Denied(
                 "Session participation changes require Manage authority",
             ));
         }
-        if principal_is_session_owner(&tx, session, participant)? {
+        if principal_is_session_owner(tx, session, participant)? {
             return Err(Error::Denied(
                 "Session owner participation is implicit and cannot be replaced",
             ));
         }
-        let participant_user = ensure_user_for_principal(&tx, participant)?;
-        let manager_user = user_for_principal(&tx, requestor)?
+        let participant_user = ensure_user_for_principal(tx, participant)?;
+        let manager_user = user_for_principal(tx, requestor)?
             .ok_or(Error::Denied("Session manager identity is inactive"))?;
 
         let current: Option<(i64, i64, i64, i64, i64, String, u64)> = db(tx
@@ -562,7 +575,7 @@ impl SessionStore {
                 });
         if current_permissions == permissions {
             let revision = current.as_ref().map_or(1, |row| row.6);
-            let (audience_epoch, _) = state(&tx, session)?;
+            let (audience_epoch, _) = state(tx, session)?;
             let evidence = SessionParticipationEvidence {
                 session_id: session.to_owned(),
                 actor: participant.clone(),
@@ -571,15 +584,14 @@ impl SessionStore {
                 audience_epoch,
                 owner: false,
             };
-            db(tx.commit())?;
             return Ok(evidence);
         }
 
         if !current_permissions.view && permissions.view {
-            crate::context::authorize_dependencies_for_grant(&tx, session, participant)?;
+            crate::context::authorize_dependencies_for_grant(tx, session, participant)?;
         }
 
-        let (audience_epoch, management_revision) = state(&tx, session)?;
+        let (audience_epoch, management_revision) = state(tx, session)?;
         let next_revision = current
             .as_ref()
             .map_or(1, |row| row.6.checked_add(1).unwrap_or(0));
@@ -638,7 +650,7 @@ impl SessionStore {
             params![next_audience, next_management, at, session],
         ))?;
         audit(
-            &tx,
+            tx,
             session,
             requestor,
             "session.participation.changed",
@@ -652,7 +664,7 @@ impl SessionStore {
         )?;
         let txid = durability::tx_id()?;
         durability::commit_event(
-            &tx,
+            tx,
             &txid,
             "session.participation.changed",
             "session",
@@ -673,7 +685,6 @@ impl SessionStore {
             audience_epoch: next_audience,
             owner: false,
         };
-        db(tx.commit())?;
         Ok(evidence)
     }
 

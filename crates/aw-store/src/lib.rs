@@ -1784,37 +1784,46 @@ impl SessionStore {
         permissions: SessionParticipationPermissions,
         expected_rev: u64,
     ) -> Result<u64> {
-        let permissions = permissions.validate()?;
-        let principal_ref = {
-            let mut c = self.connection()?;
-            let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let branch = branch_in(&tx, session, branch)?;
-            let participant_user = ensure_user_for_principal(&tx, participant)?;
-            principal_groups::ensure_user_principal_for_agent(
-                &tx,
-                session,
-                &branch.id,
-                &participant_user,
-            )?;
-            let domain: String = db(tx.query_row(
-                "SELECT domain_handle FROM agent_state_current
-                 WHERE session_id=?1 AND branch_id=?2",
-                params![session, branch.id],
-                |row| row.get(0),
-            ))?;
-            db(tx.commit())?;
-            format!("/d:{domain}/i:{participant_user}")
-        };
-        self.agent_access_set(
+        let mut c = self.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let branch = branch_in(&tx, session, branch)?;
+        let next = Self::set_agent_collaboration_access_in(
+            &tx,
             requestor,
-            session,
-            branch,
-            &principal_ref,
+            agent_owner::AgentKey::new(session, &branch.id),
+            participant,
+            permissions,
+            expected_rev,
+        )?;
+        db(tx.commit())?;
+        Ok(next)
+    }
+
+    fn set_agent_collaboration_access_in(
+        tx: &rusqlite::Transaction<'_>,
+        requestor: &PrincipalId,
+        agent: agent_owner::AgentKey<'_>,
+        participant: &PrincipalId,
+        permissions: SessionParticipationPermissions,
+        expected_rev: u64,
+    ) -> Result<u64> {
+        let permissions = permissions.validate()?;
+        let user = ensure_user_for_principal(tx, participant)?;
+        principal_groups::ensure_user_principal_for_agent(tx, agent.session, agent.branch, &user)?;
+        let domain: String = db(tx.query_row(
+            "SELECT domain_handle FROM agent_state_current WHERE session_id=?1 AND branch_id=?2",
+            params![agent.session, agent.branch],
+            |row| row.get(0),
+        ))?;
+        Self::agent_access_set_in(
+            tx,
+            requestor,
+            agent,
+            &format!("/d:{domain}/i:{user}"),
             Some(permissions.into()),
             expected_rev,
         )
     }
-
     pub fn set_agent_title(
         &self,
         actor: &PrincipalId,

@@ -2808,7 +2808,21 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             .min(Duration::from_micros(remaining_micros as u64));
         options.max_output_bytes = inner.settings.max_output_bytes;
 
-        if let Err(error) = inner.store.mark_subagent_running(&resource_owner, &info.id) {
+        let started = if participant_policy_delegate {
+            inner
+                .child_actors
+                .as_ref()
+                .ok_or(Error::Denied(
+                    "participant policy delegate requires the child Actor owner",
+                ))
+                .and_then(|actors| actors.start_participant_child(&info))
+        } else {
+            inner
+                .store
+                .mark_subagent_running(&resource_owner, &info.id)
+                .map(|_| ())
+        };
+        if let Err(error) = started {
             let detail = error.to_string();
             let bounded = detail.chars().take(2048).collect::<String>();
             let _ = inner
@@ -2817,7 +2831,11 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             return Err(error);
         }
         let setup = (|| -> Result<(Agent, Option<Arc<aw_tools_adapter::job_runtime::JobRuntime>>)> {
-            let mut builder = Agent::builder_from_selection(selected.clone(), options);
+            let mut builder = if participant_policy_delegate {
+                Agent::builder_for_explicit_selection(resource_owner.clone(), selected.clone(), options)
+            } else {
+                Agent::builder_from_selection(selected.clone(), options)
+            };
             let mut job_runtime = None;
             let stable_agent = !attach_legacy_child_actor;
             let visible_subscribe = stable_agent && selected.supports_tools();
@@ -2880,6 +2898,9 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             }
             if let Some(gate) = policy_gate.as_ref() {
                 agent.register_host_tool(gate.tool.clone())?;
+                if participant_policy_delegate {
+                    agent.permit_registered_host_tool(ctx.actor.clone(), &gate.name)?;
+                }
             }
             if allow_recursive_tools && allocation.depth < root.limits.max_depth {
                 let descendant_service =
@@ -5896,7 +5917,12 @@ mod tests {
             .await
             .unwrap();
 
-        let child_runtime = actor_owner_for_mode(&store, &actor, &parent.id, 2, ToolMode::ReadOnly);
+        let domain = store
+            .workspace(&actor, None, &parent.workspace_id)
+            .unwrap()
+            .domain_id;
+        let child_runtime = actor_owner_for_mode(&store, &actor, &parent.id, 2, ToolMode::ReadOnly)
+            .with_self_pay_in_domain(domain);
         let service = Service::new(
             store.clone(),
             accounts.clone(),
@@ -6060,6 +6086,23 @@ mod tests {
                 },
             )
             .unwrap();
+        let rev = store
+            .agent_public_revision(&actor, &parent.id, &branch.id)
+            .unwrap();
+        store
+            .set_agent_collaboration_access(
+                &actor,
+                &parent.id,
+                &branch.id,
+                &participant,
+                aw_store::SessionParticipationPermissions {
+                    view: true,
+                    submit: true,
+                    ..Default::default()
+                },
+                rev,
+            )
+            .unwrap();
         let delegate_router = PolicyOperationRouter::new(
             service,
             authority,
@@ -6087,6 +6130,22 @@ mod tests {
             participant_provider_calls.load(Ordering::SeqCst),
             2,
             "participant delegate must use the participant's provider/payer, never the Session owner's"
+        );
+        let children = store.visible_subagents(&actor).unwrap();
+        let child = children
+            .iter()
+            .find(|child| child.identity == participant_context.identity)
+            .unwrap();
+        assert_eq!(child.state, "completed");
+        let budget = store
+            .delegation_root(&actor, child.delegation_root_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(
+            (
+                budget.model_attempts_started,
+                budget.model_attempts_finished
+            ),
+            (2, 2)
         );
         assert!(
             delegate_router

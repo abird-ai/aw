@@ -170,7 +170,7 @@ pub struct AgentBuilder {
     revision_policy: Option<Arc<dyn crate::tool::ToolRevisionPolicy>>,
     account: Option<(AccountDescriptor, PrincipalId, String)>,
     delegated_default: bool,
-    selected_parent: Option<ProviderSelection>,
+    selected_parent: Option<(ProviderSelection, Option<PrincipalId>)>,
 }
 impl AgentBuilder {
     /// Fix one trusted native pending-context program for this Agent lifetime.
@@ -275,7 +275,9 @@ impl AgentBuilder {
                 &tools,
             )?;
         }
-        let (provider, pool, descriptor, actor) = if let Some(selected) = self.selected_parent {
+        let (provider, pool, descriptor, actor) = if let Some((selected, resource_owner)) =
+            self.selected_parent
+        {
             selected.revalidate()?;
             if self.options.profile != selected.identity().account_id
                 || self.options.model != selected.identity().model
@@ -287,8 +289,12 @@ impl AgentBuilder {
             (
                 selected.provider_arc(),
                 selected.pool(),
-                selected.descriptor()?,
-                selected.identity().actor.clone(),
+                if resource_owner.is_none() {
+                    Some(selected.descriptor()?)
+                } else {
+                    None
+                },
+                resource_owner.unwrap_or_else(|| selected.identity().actor.clone()),
             )
         } else {
             let (descriptor, actor, executor) = match self.account {
@@ -314,7 +320,7 @@ impl AgentBuilder {
                 pool.register(descriptor.clone(), self.provider.clone())?;
             }
             pool.select(&actor, &descriptor.id, &self.options.model)?;
-            (self.provider.clone(), pool, descriptor, actor)
+            (self.provider.clone(), pool, Some(descriptor), actor)
         };
         let binding_authority = self.binding_authority.clone();
         binding_authority.publish(&tools, &self.tool_policy)?;
@@ -378,7 +384,7 @@ pub struct Agent {
     tool_policy_lifecycles: Vec<Arc<dyn crate::ToolPolicyLifecycle>>,
     revision_policy: Option<Arc<dyn crate::tool::ToolRevisionPolicy>>,
     default_pool: ProviderAccounts,
-    default_account: AccountDescriptor,
+    default_account: Option<AccountDescriptor>,
     default_actor: PrincipalId,
     events: Option<broadcast::Sender<AgentEvent>>,
     needs_reconciliation: bool,
@@ -419,21 +425,21 @@ impl Agent {
         selection: ProviderSelection,
         options: AgentOptions,
     ) -> AgentBuilder {
-        AgentBuilder {
-            provider: selection.provider_arc(),
-            options,
-            extensions: Vec::new(),
-            context_program: None,
-            tools: Vec::new(),
-            tool_policy: ToolPolicy::default(),
-            binding_authority: crate::tool::ToolBindingAuthority::default(),
-            scope_lifecycles: Vec::new(),
-            tool_policy_lifecycles: Vec::new(),
-            revision_policy: None,
-            account: None,
-            delegated_default: false,
-            selected_parent: Some(selection),
-        }
+        let mut builder = Self::builder(selection.provider_arc(), options);
+        builder.selected_parent = Some((selection, None));
+        builder
+    }
+
+    /// Bind the Agent to a resource owner without configuring a default payer.
+    /// Shares the selection's registry. Shorthand prompts cannot charge it.
+    pub fn builder_for_explicit_selection(
+        owner: PrincipalId,
+        selection: ProviderSelection,
+        options: AgentOptions,
+    ) -> AgentBuilder {
+        let mut builder = Self::builder(selection.provider_arc(), options);
+        builder.selected_parent = Some((selection, Some(owner)));
+        builder
     }
     /// Tool-free side/title execution retains this Agent's context validator.
     /// Fixed Prompt preparation remains in auxiliary_messages; selected Prompt
@@ -621,11 +627,7 @@ impl Agent {
         pin.validate()?;
         self.validate_frozen_harness_preparation(&system_prompt, limits)?;
         let effective_extensions = self.prepare_harness_hook_chain(ordered_hooks)?;
-        let selection = self.default_pool.select(
-            &self.default_actor,
-            &self.default_account.id,
-            &self.options.model,
-        )?;
+        let selection = self.default_selection()?;
         Ok(crate::FrozenHarnessInstallation {
             agent: self,
             harness: crate::harness::FrozenHarness {
@@ -1225,12 +1227,17 @@ impl Agent {
         if let Some(selection) = self.frozen_provider_selection()? {
             Ok(selection)
         } else {
-            self.default_pool.select(
-                &self.default_actor,
-                &self.default_account.id,
-                &self.options.model,
-            )
+            let account = self.default_account.as_ref().ok_or(Error::Denied(
+                "Agent requires an explicit provider selection",
+            ))?;
+            self.default_pool
+                .select(&self.default_actor, &account.id, &self.options.model)
         }
+    }
+
+    /// Whether shorthand prompts have a configured account; not a live grant.
+    pub fn has_default_account(&self) -> bool {
+        self.default_account.is_some()
     }
 
     pub fn default_identity(&self) -> Result<InvocationIdentity> {
@@ -1579,20 +1586,19 @@ impl Agent {
         options.validate()?;
         // Only for this configured single-user default. Explicit per-user leases
         // cannot alter each other's allowed-model set or retained preferences.
+        let account = self
+            .default_account
+            .as_mut()
+            .ok_or(Error::Denied("Agent has no default account to reconfigure"))?;
         if self.provider.delegated_binding().is_some() {
-            self.default_pool.select(
-                &self.default_actor,
-                &self.default_account.id,
-                &options.model,
-            )?;
+            self.default_pool
+                .select(&self.default_actor, &account.id, &options.model)?;
             self.options = options;
             return Ok(());
         }
-        self.default_account
-            .allowed_models
-            .insert(options.model.clone());
+        account.allowed_models.insert(options.model.clone());
         self.default_pool
-            .register(self.default_account.clone(), self.provider.clone())?;
+            .register(account.clone(), self.provider.clone())?;
         self.options = options;
         Ok(())
     }
@@ -4335,6 +4341,39 @@ mod native_context_tests {
             digest: "a".repeat(64),
             binding_revision: revision,
         }
+    }
+
+    #[test]
+    fn explicit_selection_does_not_install_a_default_payer() {
+        let owner = PrincipalId::new("alice").unwrap();
+        let payer = PrincipalId::new("bob").unwrap();
+        let pool = ProviderAccounts::new("local").unwrap();
+        pool.register(
+            AccountDescriptor::personal("main", payer.clone(), "local", ["model".into()]),
+            Arc::new(InertProvider),
+        )
+        .unwrap();
+        let selected = pool.select(&payer, "main", "model").unwrap();
+        let mut agent = Agent::builder_for_explicit_selection(
+            owner.clone(),
+            selected.clone(),
+            AgentOptions::new("main", "model"),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(agent.actor(), &owner);
+        assert!(!agent.has_default_account());
+        assert!(agent.default_identity().is_err());
+        assert!(agent.set_model("other").is_err());
+        assert!(agent
+            .provider_accounts()
+            .select_exact(&payer, selected.identity())
+            .is_ok());
+        pool.revoke("main").unwrap();
+        assert!(agent
+            .provider_accounts()
+            .select_exact(&payer, selected.identity())
+            .is_err());
     }
 
     #[test]

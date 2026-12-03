@@ -1499,6 +1499,11 @@ impl SessionStore {
             if stored != *identity {
                 return Err(Error::Conflict("delegation attempt identity changed"));
             }
+            if &identity.actor != actor {
+                return Err(Error::Conflict(
+                    "participant child attempt already reserved; do not replay",
+                ));
+            }
             return Ok(());
         }
         if root.state != "active" || now() >= root.deadline_at {
@@ -1512,6 +1517,16 @@ impl SessionStore {
         }
         if root.model_attempts_started >= root.limits.max_model_attempts {
             return Err(Error::Limit("delegation model-attempt limit reached"));
+        }
+        if &identity.actor != actor {
+            crate::journal::require_participant_child_attempt_in(
+                &tx,
+                crate::agent_owner::AgentKey::new(&root.root_session_id, &root.root_branch_id),
+                child_session_id,
+                turn_id,
+                ordinal,
+                identity,
+            )?;
         }
         let at = now();
         db(tx.execute(
@@ -3123,6 +3138,26 @@ impl SessionStore {
     }
 
     pub fn mark_subagent_running(&self, actor: &PrincipalId, id: &str) -> Result<SubagentInfo> {
+        self.start_subagent(actor, id, None)
+    }
+
+    /// Owner opt-in for a first-level, one-shot self-paid policy child in one
+    /// owning Domain. Grants child View + Submit only, in the start transaction.
+    pub fn start_self_paid_policy_child(
+        &self,
+        owner: &PrincipalId,
+        id: &str,
+        domain: &str,
+    ) -> Result<SubagentInfo> {
+        self.start_subagent(owner, id, Some(domain))
+    }
+
+    fn start_subagent(
+        &self,
+        actor: &PrincipalId,
+        id: &str,
+        self_pay_domain: Option<&str>,
+    ) -> Result<SubagentInfo> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let info = row(&tx, id)?;
@@ -3175,6 +3210,71 @@ impl SessionStore {
         ))?;
         if changed != 1 {
             return Err(Error::Conflict("subagent is not in admitted state"));
+        }
+        if let Some(domain) = self_pay_domain {
+            use crate::agent_owner::{self, AgentKey};
+            let participant = &info.identity.actor;
+            if participant == actor
+                || info.depth != Some(1)
+                || info.mode != SubagentMode::Foreground
+                || info.tool_mode != "off"
+                || !matches!(&info.identity.payer, aw_agent_core::BillingOwner::User(p) if p == participant)
+            {
+                return Err(Error::Denied(
+                    "standing rule requires a self-paid transient policy child",
+                ));
+            }
+            let (parent, _) = require_active_parent_turn(
+                &tx,
+                actor,
+                &info.parent_session_id,
+                &info.parent_branch_id,
+                info.parent_turn_id,
+            )?;
+            let source = AgentKey::new(&parent.id, &info.parent_branch_id);
+            session_participation::execution_access_in(
+                &tx,
+                participant,
+                source,
+                SessionParticipationAction::Submit,
+            )?;
+            let child = session_in(&tx, &info.child_session_id)?;
+            let in_domain: bool = db(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspaces p JOIN workspaces c ON c.domain_id=p.domain_id
+                 WHERE p.workspace_id=?1 AND c.workspace_id=?2 AND p.domain_id=?3
+                 AND p.archived_at IS NULL AND c.archived_at IS NULL)",
+                params![parent.workspace_id, child.workspace_id, domain], |r| r.get(0),
+            ))?;
+            if !in_domain || child.owner != *actor || child.next_turn != 1 {
+                return Err(Error::Denied(
+                    "child outside standing rule's fresh Session or Domain scope",
+                ));
+            }
+            let branch = agent_owner::delegated_child_branch(&tx, &child.id, source)?;
+            let target = AgentKey::new(&child.id, &branch);
+            let permissions = crate::SessionParticipationPermissions {
+                view: true,
+                submit: true,
+                ..Default::default()
+            };
+            Self::set_session_participation_in(&tx, actor, &child.id, participant, permissions)?;
+            Self::set_agent_collaboration_access_in(
+                &tx,
+                actor,
+                target,
+                participant,
+                permissions,
+                agent_owner::revision(&tx, target)?,
+            )?;
+            audit(
+                &tx,
+                &child.id,
+                actor,
+                "subagent.self_pay.approved",
+                serde_json::json!({
+                    "subagent_id": id, "branch": branch, "domain": domain, "participant": participant,
+                }),
+            )?;
         }
         db(tx.commit())?;
         row(&c, id)

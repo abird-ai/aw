@@ -683,6 +683,33 @@ impl Service {
         selected: &ProviderSelection,
         text: &str,
     ) -> Result<ActorInputFact> {
+        self.submit_participant_text_from(self.actor, agent, participant, selected, text)
+    }
+
+    /// Host-only child Input. Runtime verifies the immediate parent before
+    /// accepting the message; the dispatch receipt retains its original sender.
+    pub fn submit_participant_child_text(
+        &self,
+        parent: ActorKey,
+        agent: &Agent,
+        participant: &PrincipalId,
+        selected: &ProviderSelection,
+        text: &str,
+    ) -> Result<ActorInputFact> {
+        if parent == self.actor {
+            return Err(Error::Denied("child Input requires its parent Actor"));
+        }
+        self.submit_participant_text_from(parent, agent, participant, selected, text)
+    }
+
+    fn submit_participant_text_from(
+        &self,
+        sender: ActorKey,
+        agent: &Agent,
+        participant: &PrincipalId,
+        selected: &ProviderSelection,
+        text: &str,
+    ) -> Result<ActorInputFact> {
         if self.source_execution.is_some() {
             return Err(Error::Denied(
                 "native source Actor does not admit participant Inputs",
@@ -750,7 +777,7 @@ impl Service {
             ActorMessage {
                 id: turn,
                 source_sequence: turn,
-                from: self.actor,
+                from: sender,
                 to: self.actor,
                 kind: Kind::Input,
                 turn: TurnTarget::Exact(turn),
@@ -1086,7 +1113,7 @@ impl Service {
             ));
         }
         if !agent.is_journaled()
-            || agent.default_identity()?.actor != self.owner
+            || (participant.is_none() && agent.default_identity()?.actor != self.owner)
             || message.kind != Kind::Input
             || message.to != self.actor
             || message.id != message.source_sequence

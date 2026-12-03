@@ -633,7 +633,7 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
     participant_identity.account_owner = AccountOwner::User(participant.clone());
     participant_identity.payer = BillingOwner::User(participant.clone());
     let (_, participant_allocation) = reserve_child(&store, &actor, &parent, &branch);
-    let (participant_relation, participant_child, _) = store
+    let (participant_relation, participant_child, participant_branch) = store
         .create_participant_policy_delegate_session(
             &actor,
             &parent.id,
@@ -652,19 +652,241 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
         .unwrap();
     assert_eq!(participant_relation.identity, participant_identity);
     assert_eq!(participant_child.owner, actor);
-    store
-        .mark_subagent_running(&actor, &participant_relation.id)
+    let domain = store
+        .workspace(&actor, None, &parent.workspace_id)
+        .unwrap()
+        .domain_id;
+    let permissions = SessionParticipationPermissions {
+        view: true,
+        submit: true,
+        ..Default::default()
+    };
+    assert!(
+        store
+            .start_self_paid_policy_child(&actor, &participant_relation.id, &domain)
+            .is_err(),
+        "backing Submit is not a parent Agent grant"
+    );
+    let rev = store
+        .agent_public_revision(&actor, &parent.id, &branch.id)
         .unwrap();
     store
-        .reserve_delegation_model_attempt(
+        .set_agent_collaboration_access(
             &actor,
-            &root.id,
-            &participant_child.id,
-            1,
-            1,
-            &participant_identity,
+            &parent.id,
+            &branch.id,
+            &participant,
+            permissions,
+            rev,
         )
         .unwrap();
+    assert!(matches!(
+        store.start_self_paid_policy_child(&actor, &participant_relation.id, "other-domain"),
+        Err(Error::Denied(
+            "child outside standing rule's fresh Session or Domain scope"
+        ))
+    ));
+    assert_eq!(
+        store
+            .subagent(&actor, &participant_relation.id)
+            .unwrap()
+            .state,
+        "admitted"
+    );
+    assert!(store
+        .session_participation(&participant, &participant_child.id)
+        .is_err());
+    assert!(store
+        .authorize_agent_access(
+            &participant,
+            &participant_child.id,
+            &participant_branch.id,
+            SessionParticipationAction::Submit
+        )
+        .is_err());
+    store
+        .start_self_paid_policy_child(&actor, &participant_relation.id, &domain)
+        .unwrap();
+    {
+        let reserve = |ordinal| {
+            store.reserve_delegation_model_attempt(
+                &actor,
+                &root.id,
+                &participant_child.id,
+                1,
+                ordinal,
+                &participant_identity,
+            )
+        };
+        assert!(
+            matches!(reserve(1), Err(Error::Denied(_))),
+            "parent Submit and the linked payer do not authorize a child attempt"
+        );
+        let child = &participant_child.id;
+        let branch_id = &participant_branch.id;
+        let grant = store.session_participation(&participant, child).unwrap();
+        assert_eq!(grant.permissions, permissions);
+        let generation = store
+            .authorize_participant_model_context(
+                &participant,
+                child,
+                branch_id,
+                &participant_identity,
+                SessionParticipationAction::Submit,
+            )
+            .unwrap();
+        let participant_input = ParticipantInputAdmission {
+            actor: participant.clone(),
+            identity: participant_identity.clone(),
+            membership_epoch: grant.membership_epoch,
+            audience_epoch: grant.audience_epoch,
+            access_generation: Some(generation),
+            causal_root: "input:child".into(),
+            payer_ref: AuthoritySegmentEvidence::payer_ref(&participant_identity).unwrap(),
+            provider_model_ceiling_ref: AuthoritySegmentEvidence::provider_model_ceiling_ref(
+                &participant_identity,
+            )
+            .unwrap(),
+            tool_envelope_ref: "no-tools".into(),
+            disclosure_projection_ref: "child".into(),
+            context_fingerprint: [23; 32],
+        };
+        let segment = AuthoritySegment {
+            ordinal: 1,
+            boundary: AuthorityBoundaryKind::Input,
+            boundary_id: "input:1:1".into(),
+            fingerprint: [13; 32],
+            evidence: Some(Box::new(
+                participant_input.authority_segment_evidence().unwrap(),
+            )),
+        };
+        let input = ActorInputAdmission {
+            request_id: "child-task".into(),
+            session_id: child.clone(),
+            branch_id: branch_id.clone(),
+            branch_head: participant_branch.head.clone(),
+            branch_revision: participant_branch.revision,
+            writer_epoch: store
+                .workspace_writer(&actor, None, &participant_child.workspace_id)
+                .unwrap()
+                .writer_epoch,
+            turn_id: 1,
+            sender: "parent".into(),
+            target: "child".into(),
+            message_id: 1,
+            priority: 0,
+            payload_sha256: participant_relation.task_sha256.clone(),
+            participant: Some(participant_input),
+        };
+        store.actor_input_prepare(&actor, input.clone()).unwrap();
+        store
+            .actor_input_transition(
+                &actor,
+                &input,
+                InputAdmissionState::Prepared,
+                InputAdmissionState::Accepted,
+            )
+            .unwrap();
+        store
+            .actor_input_transition(
+                &actor,
+                &input,
+                InputAdmissionState::Accepted,
+                InputAdmissionState::Dispatching,
+            )
+            .unwrap();
+        let (_, journal) = store.activate(&actor, child, branch_id).unwrap();
+        journal
+            .begin(TurnStart {
+                turn_id: 1,
+                prompt: "participant policy task".into(),
+                identity: participant_identity.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(reserve(1), Err(Error::Denied(_))));
+        journal
+            .append(
+                1,
+                JournalEntry::AuthoritySegmentStarted {
+                    segment: segment.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let admit = |ordinal| JournalEntry::ModelInvocationAdmitted {
+            admission: ModelInvocationAdmission {
+                ordinal,
+                invocation_id: format!("child-{ordinal}"),
+                authority_segment: segment.ordinal,
+                authority_fingerprint: segment.fingerprint,
+                identity: participant_identity.clone(),
+                tool_declarations: None,
+            },
+        };
+        journal.append(1, admit(1)).await.unwrap();
+        assert!(
+            matches!(reserve(2), Err(Error::Denied(_))),
+            "admission cannot cover another ordinal"
+        );
+        reserve(1).unwrap();
+        assert!(
+            matches!(reserve(1), Err(Error::Conflict(_))),
+            "a reservation is not dispatch permission on retry"
+        );
+        journal
+            .append(
+                1,
+                JournalEntry::InvocationStarted {
+                    ordinal: 1,
+                    identity: participant_identity.clone(),
+                    tool_declarations: None,
+                },
+            )
+            .await
+            .unwrap();
+        journal
+            .append(
+                1,
+                JournalEntry::InvocationFinished {
+                    record: InvocationRecord {
+                        ordinal: 1,
+                        identity: participant_identity.clone(),
+                        tool_declarations: None,
+                        outcome: "not_dispatched".into(),
+                        meta: None,
+                        usage_verified: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        journal.append(1, admit(2)).await.unwrap();
+        let rev = store
+            .agent_public_revision(&actor, child, branch_id)
+            .unwrap();
+        store
+            .set_agent_collaboration_access(
+                &actor,
+                child,
+                branch_id,
+                &participant,
+                SessionParticipationPermissions::VIEW_ONLY,
+                rev,
+            )
+            .unwrap();
+        assert!(
+            matches!(reserve(2), Err(Error::Denied(_))),
+            "revoked child Submit cannot spend an admitted ordinal"
+        );
+        assert_eq!(
+            store
+                .delegation_root(&actor, &root.id)
+                .unwrap()
+                .model_attempts_started,
+            1
+        );
+    }
     store
         .mark_delegation_model_attempt_unknown(
             &actor,

@@ -380,8 +380,9 @@ impl AgentSessionController {
     }
     fn check_agent_binding(&self, agent: &Agent) -> Result<()> {
         self.verify_writer_fence()?;
-        let identity = agent.default_identity()?;
-        if identity.actor != self.principal {
+        if agent.actor() != &self.principal
+            || (agent.has_default_account() && agent.default_identity()?.actor != self.principal)
+        {
             return Err(Error::Denied(
                 "Agent provider account owner differs from controller",
             ));

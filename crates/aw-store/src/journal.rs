@@ -219,6 +219,121 @@ fn latest_segment_in(c: &Connection, run: &str) -> Result<Option<AuthoritySegmen
         .transpose()
 }
 
+fn participant_segment_input_in(
+    c: &Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+    run: &str,
+    turn: u64,
+    epoch: u64,
+    segment: &AuthoritySegment,
+) -> Result<crate::ActorInputAdmission> {
+    let (head, revision, prompt_node, encoded): (String, u64, String, String) = db(c.query_row(
+        "SELECT produced_from_head,produced_from_revision,prompt_node,identity_json FROM runs WHERE id=?1",
+        [run],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ))?;
+    let original = decode(&encoded)?;
+    let prompt = node_in(c, agent.session, &prompt_node)?;
+    let text = prompt
+        .payload
+        .get("prompt")
+        .and_then(|value| value.as_str())
+        .ok_or(Error::Storage("original participant prompt missing"))?;
+    let input = crate::actor_admission::participant_dispatch_in(
+        c,
+        agent.session,
+        agent.branch,
+        &head,
+        revision,
+        turn,
+        epoch,
+        text,
+        &original,
+    )?;
+    let admitted = input.participant.as_ref().ok_or(Error::Denied(
+        "original participant dispatch evidence missing",
+    ))?;
+    if segment.boundary != AuthorityBoundaryKind::Input
+        || segment.evidence.as_deref() != Some(&admitted.authority_segment_evidence()?)
+        || segment.boundary_id != format!("input:{}:{}", input.message_id, input.message_id)
+    {
+        return Err(Error::Denied(
+            "participant segment differs from original dispatch",
+        ));
+    }
+    Ok(input)
+}
+
+// A running child relation pins the selection, not the authority to spend.
+pub(crate) fn require_participant_child_attempt_in(
+    c: &Connection,
+    parent: crate::agent_owner::AgentKey<'_>,
+    session: &str,
+    turn: u64,
+    ordinal: u32,
+    identity: &aw_agent_core::InvocationIdentity,
+) -> Result<()> {
+    if turn != 1 {
+        return Err(Error::Denied(
+            "one-shot child funding covers only its initial Turn",
+        ));
+    }
+    let branch = crate::agent_owner::delegated_child_branch(c, session, parent)?;
+    let (run, epoch, task): (String, u64, String) = db(c
+        .query_row(
+            "SELECT r.id,r.produced_from_writer_epoch,s.task_sha256
+         FROM runs r JOIN branches b ON b.id=r.branch_id AND b.active_run=r.id
+         JOIN subagent_sessions s ON s.child_session_id=r.session_id
+         WHERE r.session_id=?1 AND r.turn_id=?2 AND r.branch_id=?3 AND r.status='running'",
+            params![session, turn, branch],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional())?
+    .ok_or(Error::Denied(
+        "participant reservation requires an active child Turn",
+    ))?;
+    workspace_writer::verify_writer_epoch_for_session(c, session, epoch)?;
+    let segment = latest_segment_in(c, &run)?
+        .ok_or(Error::Denied("participant child Input segment missing"))?;
+    let input = participant_segment_input_in(
+        c,
+        crate::agent_owner::AgentKey::new(session, &branch),
+        &run,
+        turn,
+        epoch,
+        &segment,
+    )?;
+    if input.payload_sha256 != task
+        || input
+            .participant
+            .as_ref()
+            .is_none_or(|p| &p.identity != identity)
+    {
+        return Err(Error::Denied(
+            "participant reservation differs from the child task or payer",
+        ));
+    }
+    let encoded: Option<String> = db(c
+        .query_row(
+            "SELECT payload FROM run_events WHERE run_id=?1 AND kind='model_invocation_admitted'
+         AND NOT EXISTS(SELECT 1 FROM invocation_receipts WHERE run_id=?1 AND ordinal=?2)
+         ORDER BY seq DESC LIMIT 1",
+            params![run, ordinal],
+            |row| row.get(0),
+        )
+        .optional())?;
+    if !matches!(encoded.as_deref().map(decode::<JournalEntry>).transpose()?,
+        Some(JournalEntry::ModelInvocationAdmitted { admission }) if admission.ordinal == ordinal
+            && admission.authority_segment == segment.ordinal && admission.authority_fingerprint == segment.fingerprint
+            && &admission.identity == identity)
+    {
+        return Err(Error::Denied(
+            "participant reservation lacks its exact model admission",
+        ));
+    }
+    Ok(())
+}
+
 fn same_retry_destination(
     previous: &aw_agent_core::InvocationIdentity,
     current: &aw_agent_core::InvocationIdentity,
@@ -1344,46 +1459,14 @@ impl SessionHandle {
                 if matches!(&entry, JournalEntry::AuthoritySegmentStarted { .. }) {
                     match segment.boundary {
                         AuthorityBoundaryKind::Input => {
-                            let (head, revision, prompt_node, encoded): (String, u64, String, String) =
-                                db(tx.query_row(
-                                    "SELECT produced_from_head,produced_from_revision,prompt_node,identity_json
-                                     FROM runs WHERE id=?1",
-                                    [&run],
-                                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                                ))?;
-                            let original: aw_agent_core::InvocationIdentity = decode(&encoded)?;
-                            let prompt = node_in(&tx, &self.session, &prompt_node)?;
-                            let text = prompt
-                                .payload
-                                .get("prompt")
-                                .and_then(|value| value.as_str())
-                                .ok_or(Error::Storage("original participant prompt missing"))?;
-                            let admission = crate::actor_admission::participant_dispatch_in(
+                            participant_segment_input_in(
                                 &tx,
-                                &self.session,
-                                &branch.id,
-                                &head,
-                                revision,
+                                crate::agent_owner::AgentKey::new(&self.session, &branch.id),
+                                &run,
                                 turn_id,
                                 admitted_epoch,
-                                text,
-                                &original,
+                                segment,
                             )?;
-                            let admitted = admission.participant.as_ref().ok_or(Error::Denied(
-                                "original participant dispatch evidence missing",
-                            ))?;
-                            if segment.evidence.as_deref()
-                                != Some(&admitted.authority_segment_evidence()?)
-                                || segment.boundary_id
-                                    != format!(
-                                        "input:{}:{}",
-                                        admission.message_id, admission.message_id
-                                    )
-                            {
-                                return Err(Error::Denied(
-                                    "participant segment differs from original dispatch",
-                                ));
-                            }
                         }
                         AuthorityBoundaryKind::Steer | AuthorityBoundaryKind::Interrupt => {
                             crate::actor_authority_steer::require_accepted_segment_in(

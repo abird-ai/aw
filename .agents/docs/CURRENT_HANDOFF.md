@@ -42,14 +42,9 @@ delegate failed the Actor Envelope check; the same test reproduced the same
 refusal with both source files restored to signed `a5fc7ca`. The working patch
 was then restored; no child-decision commit.
 
-Participant trace: `bind_child_agent` and the controller authenticate the
-owner; `ChildLease::admit_task` queues a plain Input. The ordinary participant
-path validates child Session Submit **and** the exact child Agent ACL generation,
-then matches the AuthoritySegment to the original child dispatch receipt in
-`SessionHandle`. The parent Submit check and the child relation's exact provider
-identity are not that receipt. Retain the refusal rather than attach under the
-wrong principal, fabricate evidence or grant child access implicitly. The
-participant-success assertion stays intact; the two host files remain local.
+The old child queued a plain Input. Parent Submit and the stored payer could
+not authorize the child. The self-pay path below keeps that refusal for hosts
+without a standing rule; the separate cancellation edits remain unstaged.
 
 ## Participant child prerequisites
 
@@ -67,8 +62,12 @@ Design decision: [per-fork funding](../plans/live-programmable-harness-2026-11-2
 supports participant pays, sponsor pays or participant choice. Permission to
 spend is distinct from permission to pass sponsorship on. A standing owner rule
 can cover matching children; it must authorize the actual child before dispatch.
-Not implemented: the transient delegate still fails the Envelope check. Next:
-qualify self-pay through the original child Input before adding sponsored choice.
+The opt-in transient path now supports same-Domain self-pay. The Store grants
+only View + Submit on the exact child at start. Its owner-bound Agent has no
+default payer. Each new attempt requires the original child Input, a current
+access generation and the matching model ordinal. The delegation root counts
+attempts, not currency. Sponsored budgets, destination acceptance and onward
+funding rights are not implemented.
 
 ## Routing classifier — original disclosure and settlement
 
