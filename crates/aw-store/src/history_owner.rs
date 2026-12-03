@@ -717,50 +717,65 @@ fn verified_span_nodes(
     Ok((source_agent, backing_session, nodes))
 }
 
-fn inherited_projected_nodes(connection: &Connection, base_id: &str) -> Result<Vec<crate::Node>> {
-    let mut nodes = Vec::new();
-    for span in inherited_span_chain(connection, base_id)? {
-        let (_, _, span_nodes) = verified_span_nodes(connection, &span)?;
-        if nodes.len().saturating_add(span_nodes.len()) > crate::MAX_SESSION_NODES {
-            return Err(Error::Limit("inherited history exceeds projection bound"));
+/// Verified spans in order, then the local projection (`None`).
+fn visit_history_nodes(
+    connection: &Connection,
+    branch: &crate::BranchInfo,
+    mut visit: impl FnMut(Option<&str>, Vec<crate::Node>) -> Result<()>,
+) -> Result<()> {
+    let session = &branch.session_id;
+    let base_id: Option<String> = db(connection.query_row(
+        "SELECT history_base_id FROM agent_state_current
+         WHERE session_id=?1 AND branch_id=?2",
+        params![session, branch.id],
+        |row| row.get(0),
+    ))?;
+    let mut count = 0usize;
+    if let Some(base) =
+        inherited_base_for_branch(connection, base_id.as_deref(), session, &branch.id)?
+    {
+        for span in inherited_span_chain(connection, &base)? {
+            let (source, _, nodes) = verified_span_nodes(connection, &span)?;
+            count = count.saturating_add(nodes.len());
+            if count > crate::MAX_SESSION_NODES {
+                return Err(Error::Limit("inherited history exceeds projection bound"));
+            }
+            visit(Some(&source), nodes)?;
         }
-        nodes.extend(span_nodes);
     }
-    Ok(nodes)
+    let local = context::projected(connection, session, &branch.head)?;
+    if count.saturating_add(local.len()) > crate::MAX_SESSION_NODES {
+        return Err(Error::Limit(
+            "effective Agent history exceeds projection bound",
+        ));
+    }
+    visit(None, local)
 }
 
 pub(crate) fn effective_history(
     connection: &Connection,
     session: &crate::SessionInfo,
     branch: &crate::BranchInfo,
+    mut inspect: impl FnMut(Option<&str>, &[crate::Node]) -> Result<()>,
 ) -> Result<aw_agent_core::HistoryState> {
-    let base_id: Option<String> = db(connection.query_row(
-        "SELECT history_base_id FROM agent_state_current
-         WHERE session_id=?1 AND branch_id=?2",
-        params![session.id, branch.id],
-        |row| row.get(0),
-    ))?;
-    let Some(base_id) =
-        inherited_base_for_branch(connection, base_id.as_deref(), &session.id, &branch.id)?
-    else {
-        return context::projected_history(connection, session, branch);
-    };
-    let mut nodes = inherited_projected_nodes(connection, &base_id)?;
-    let local = context::projected(connection, &session.id, &branch.head)?;
-    if nodes.len().saturating_add(local.len()) > crate::MAX_SESSION_NODES {
-        return Err(Error::Limit(
-            "effective Agent history exceeds projection bound",
-        ));
-    }
-    nodes.extend(local);
+    let mut nodes = Vec::new();
+    visit_history_nodes(connection, branch, |source, segment| {
+        inspect(source, &segment)?;
+        if nodes.is_empty() {
+            nodes = segment;
+        } else {
+            nodes.extend(segment);
+        }
+        Ok(())
+    })?;
     context::history_from_projected_nodes(connection, session, nodes, session.next_turn)
 }
 
 fn collect_turn_provenance(
     out: &mut BTreeMap<u64, TurnFactProvenance>,
-    wanted: &BTreeSet<u64>,
+    wanted: impl Fn(u64) -> bool,
     original_agent: &str,
-    nodes: impl IntoIterator<Item = crate::Node>,
+    nodes: &[crate::Node],
 ) -> Result<()> {
     for node in nodes {
         if node.kind != "turn" {
@@ -769,13 +784,13 @@ fn collect_turn_provenance(
         let Some(turn) = node.payload.get("id").and_then(serde_json::Value::as_u64) else {
             return Err(Error::Storage("committed Turn node is missing its Turn ID"));
         };
-        if !wanted.contains(&turn) {
+        if !wanted(turn) {
             continue;
         }
         let provenance = TurnFactProvenance {
             original_agent: original_agent.to_owned(),
             original_turn: turn,
-            actor: node.actor,
+            actor: node.actor.clone(),
             created_at: node.created_at,
         };
         if let Some(existing) = out.get(&turn) {
@@ -792,6 +807,28 @@ fn collect_turn_provenance(
 }
 
 impl SessionStore {
+    /// Exact idle Agent view with [`Self::agent_turn_provenance`] labels from the same nodes.
+    /// For original execution identity across forks, use [`Self::committed_turn_fact`].
+    pub fn read_agent_branch_view_with_provenance(
+        &self,
+        actor: &PrincipalId,
+        session_id: &str,
+        branch_id: &str,
+    ) -> Result<(crate::SessionView, BTreeMap<u64, TurnFactProvenance>)> {
+        let mut out = BTreeMap::new();
+        let view =
+            self.read_agent_view_with(actor, session_id, branch_id, |c, session, branch| {
+                let local = agent_owner::canonical_ref(
+                    c,
+                    agent_owner::AgentKey::new(session_id, branch_id),
+                )?;
+                effective_history(c, session, branch, |source, nodes| {
+                    collect_turn_provenance(&mut out, |_| true, source.unwrap_or(&local), nodes)
+                })
+            })?;
+        Ok((view, out))
+    }
+
     /// Batch immutable attribution for already-committed Turns. This is a
     /// projection over the v40 HistoryBase/span chain plus the current local
     /// branch; it owns no authority and performs no lazy sealing/write.
@@ -815,34 +852,24 @@ impl SessionStore {
             return Ok(BTreeMap::new());
         }
 
-        let connection = self.connection()?;
-        let branch = branch_in(&connection, session_id, branch_id)?;
-        let agent = agent_owner::AgentKey::new(session_id, &branch.id);
-        agent_owner::authorize_permission(
-            &connection,
-            actor,
-            agent,
-            agent_owner::AgentPermission::View,
-        )?;
-        let current_agent = agent_owner::canonical_ref(&connection, agent)?;
-        let base_id: Option<String> = db(connection.query_row(
-            "SELECT history_base_id FROM agent_state_current
-             WHERE session_id=?1 AND branch_id=?2",
-            params![session_id, branch_id],
-            |row| row.get(0),
-        ))?;
-
-        let mut out = BTreeMap::new();
-        if let Some(base_id) =
-            inherited_base_for_branch(&connection, base_id.as_deref(), session_id, &branch.id)?
-        {
-            for span in inherited_span_chain(&connection, &base_id)? {
-                let (source_agent, _, nodes) = verified_span_nodes(&connection, &span)?;
-                collect_turn_provenance(&mut out, &wanted, &source_agent, nodes)?;
-            }
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let branch = branch_in(&tx, session_id, branch_id)?;
+        if branch.id != branch_id {
+            return Err(Error::Denied("Turn provenance requires an exact branch ID"));
         }
-        let local = context::projected(&connection, session_id, &branch.head)?;
-        collect_turn_provenance(&mut out, &wanted, &current_agent, local)?;
+        let agent = agent_owner::AgentKey::new(session_id, branch_id);
+        agent_owner::authorize_permission(&tx, actor, agent, agent_owner::AgentPermission::View)?;
+        let current_agent = agent_owner::canonical_ref(&tx, agent)?;
+        let mut out = BTreeMap::new();
+        visit_history_nodes(&tx, &branch, |source, nodes| {
+            collect_turn_provenance(
+                &mut out,
+                |id| wanted.contains(&id),
+                source.unwrap_or(&current_agent),
+                &nodes,
+            )
+        })?;
 
         if out.len() != wanted.len() {
             return Err(Error::Storage(
@@ -3591,8 +3618,8 @@ mod tests {
                 rev,
             )
             .unwrap();
-        let view = store
-            .read_agent_branch_view(&newcomer, &inherited.id, &inherited_branch.id)
+        let (view, provenance) = store
+            .read_agent_branch_view_with_provenance(&newcomer, &inherited.id, &inherited_branch.id)
             .unwrap();
         assert_eq!(
             view.history
@@ -3603,9 +3630,6 @@ mod tests {
             [1, 2]
         );
         assert_eq!(view.history.next_turn_id, 3);
-        let provenance = store
-            .agent_turn_provenance(&newcomer, &inherited.id, &inherited_branch.id, &[1, 2])
-            .unwrap();
         assert_eq!(provenance[&1], source_provenance);
         assert_eq!(provenance[&2].original_agent, inherited_ref);
         let (again, again_branch) = store

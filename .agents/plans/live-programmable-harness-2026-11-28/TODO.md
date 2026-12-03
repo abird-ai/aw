@@ -89,7 +89,8 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] `174701c` — Wire `jobs_read` refuses byte offsets and Base64 for Agent/Turn history. The journaled Jobs test reproduced an ignored offset on `8f1d498`; CLI Jobs (15), adapter library (359) and strict affected Clippy passed.
 - [x] `8f61348` — Jobs routing looks up the stored parent only for `^`. CLI Jobs (15, including a delegated child's parent lookup), router (7) and strict CLI library/Jobs Clippy passed.
 - [x] `6d67464` — Agent history pages select borrowed rows before JSON rendering. Original Store provenance checks, redactions and cursor indices are unchanged. All-features CLI router (7), Jobs (15, including named exclusion) and strict library/Jobs Clippy passed.
-- [x] Core restore validation borrows history for SQLite, JSONL and portable readers. Agent load moves owned history after the same validation. Core lib (154 passed, 1 ignored), context/hardening (37), JSONL (12), portable format (5), SQLite context/import (32 + 1), CLI bounded history (1) and strict affected-library Clippy passed. `d83c44d` fixed the legacy v2 fixture, not the importer.
+- [x] `73f8a58` — Core restore validation borrows history for SQLite, JSONL and portable readers. Agent load moves owned history after the same validation. Core lib (154 passed, 1 ignored), context/hardening (37), JSONL (12), portable format (5), SQLite context/import (32 + 1), CLI bounded history (1) and strict affected-library Clippy passed. `d83c44d` fixed the legacy v2 fixture, not the importer.
+- [x] Paged Jobs history collects view and provenance from the same verified Store nodes. Local/sealed, 128 journaled Turns, 21-read medians (in-memory SQLite, test profile): separate view + attribution 25.4 + 18.7 / 25.0 + 18.2 ms; combined 26.7 / 25.5 ms. Existing Store history (38), CLI router (7), Jobs (15) and strict affected Clippy passed.
 
 ### `414e127` — routing classifier disclosure and settlement
 

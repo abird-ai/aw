@@ -2161,11 +2161,21 @@ impl SessionStore {
         session_id: &str,
         branch_id: &str,
     ) -> Result<SessionView> {
+        self.read_agent_view_with(actor, session_id, branch_id, history_in)
+    }
+
+    fn read_agent_view_with(
+        &self,
+        actor: &PrincipalId,
+        session_id: &str,
+        branch_id: &str,
+        project: impl FnOnce(&Connection, &SessionInfo, &BranchInfo) -> Result<HistoryState>,
+    ) -> Result<SessionView> {
         let mut connection = self.connection()?;
         let c = db(connection.transaction_with_behavior(TransactionBehavior::Deferred))?;
         let branch = idle_agent_branch_in(&c, actor, session_id, branch_id)?;
         let session = session_in(&c, session_id)?;
-        let history = history_in(&c, &session, &branch)?;
+        let history = project(&c, &session, &branch)?;
         Conversation::validate_history(&session.binding.system_prompt, &history)?;
         Ok(SessionView {
             session,
@@ -5324,7 +5334,7 @@ fn read_branch_view_in(
 }
 
 pub(crate) fn history_in(c: &Connection, s: &SessionInfo, b: &BranchInfo) -> Result<HistoryState> {
-    history_owner::effective_history(c, s, b)
+    history_owner::effective_history(c, s, b, |_, _| Ok(()))
 }
 pub(crate) fn private_new(path: &Path) -> Result<File> {
     aw_platform::open_private_new(path).map_err(Into::into)

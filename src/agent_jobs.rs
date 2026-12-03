@@ -1125,7 +1125,25 @@ impl Router {
                 canonical, binding, ..
             } => (canonical, binding),
         };
-        let view = self.view(&ctx.actor, binding)?;
+        let latest = match (request.view.as_deref(), request.filter.as_ref()) {
+            (None | Some("result"), None) => true,
+            (None, Some(filter)) => filter == "default",
+            (Some(_), Some(_)) => {
+                return Err(Error::Denied(
+                    "jobs_read view and filter are mutually exclusive",
+                ))
+            }
+            _ => false,
+        };
+        let (view, provenance) = if latest {
+            (self.view(&ctx.actor, binding)?, Default::default())
+        } else {
+            self.store.read_agent_branch_view_with_provenance(
+                &ctx.actor,
+                &binding.session_id,
+                &binding.branch_id,
+            )?
+        };
         if view.history.needs_reconciliation {
             return Err(Error::Denied(
                 "unreconciled Agent history is not disclosed; inspect the original owner",
@@ -1138,16 +1156,6 @@ impl Router {
             aw_store::SessionParticipationAction::View,
         )?;
         let turns = Self::turn_records(target, &view)?;
-        let latest = match (request.view.as_deref(), request.filter.as_ref()) {
-            (None | Some("result"), None) => true,
-            (None, Some(filter)) => filter == "default",
-            (Some(_), Some(_)) => {
-                return Err(Error::Denied(
-                    "jobs_read view and filter are mutually exclusive",
-                ))
-            }
-            _ => false,
-        };
         if latest {
             if request.cursor.is_some() {
                 return Err(Error::Denied("latest Agent result has no history cursor"));
@@ -1165,13 +1173,6 @@ impl Router {
             .transpose()?
             .unwrap_or(0);
         let mut records = history::rows(turns, request)?.peekable();
-        let turn_ids = turns.iter().map(|turn| turn.id).collect::<Vec<_>>();
-        let provenance = self.store.agent_turn_provenance(
-            &ctx.actor,
-            &binding.session_id,
-            &binding.branch_id,
-            &turn_ids,
-        )?;
         if records.by_ref().take(start).count() != start {
             return Err(Error::Denied(
                 "Agent history cursor is past retained projection",

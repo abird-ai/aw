@@ -21,8 +21,9 @@ Base64 rather than silently returning history text. Finite stream reads are unch
 Only `^` queries the parent relation. History paging skips borrowed rows and encodes
 only page candidates; the original Store still verifies committed provenance.
 SQLite, JSONL and portable readers now borrow the core restore validator rather than
-building a disposable conversation. Agent load moves its validated history. Store
-history/provenance traversal is still eager; measure it before changing that API.
+building a disposable conversation. Agent load moves its validated history. Paged history now collects provenance in that same SQLite snapshot rather than
+walking every verified node twice. Latest results still use the plain view; neither
+operation is an indexed history seek.
 
 ## Auxiliary Prompt admission and cancellation — 2026-12-03
 
