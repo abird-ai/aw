@@ -424,12 +424,12 @@ fn frozen_components(
             Ok((context, strategy, view, hook, audit))
         })
         .unwrap();
-    let installed = FrozenComponents::from_snapshot(
+    let installed = FrozenComponents::from_resolved(
         definition.components.clone(),
-        registry.snapshot().unwrap(),
+        &registry.snapshot().unwrap(),
         |resolver| {
             // Resolve exact native membership, then release the returned Arc.
-            // Registry/snapshot custody carries the View, with no extra Arc in T.
+            // Fixed custody carries the checked View, with no extra Arc in T.
             drop(resolver.context(&definition.context, &context)?);
             drop(resolver.loop_strategy(&definition.strategy, &strategy)?);
             drop(resolver.view(&context_view_reference(), &view)?);
@@ -928,7 +928,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     );
     assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
     assert_eq!(registry.hooks().list().unwrap().len(), 3);
-    let next_hook_weak = Arc::downgrade(&registry.hooks().get(&next_hook).unwrap());
+    let mut registered_hooks = registry.hooks();
     assert!(Arc::ptr_eq(
         &registry.snapshot().unwrap().hook(&next_hook).unwrap(),
         &registry.hooks().get(&next_hook).unwrap(),
@@ -1114,9 +1114,9 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     }
     changed_graph.hooks = Some(vec![audit_hook_reference(), new_hook.clone()]);
     let changed_snapshot = registry.snapshot().unwrap();
-    let changed_installed = FrozenComponents::from_snapshot(
+    let changed_installed = FrozenComponents::from_resolved(
         changed_graph.components.clone(),
-        changed_snapshot.clone(),
+        &changed_snapshot,
         |resolver| {
             drop(resolver.context(&new_context, &next_context)?);
             drop(resolver.loop_strategy(&new_strategy, &next_strategy)?);
@@ -1124,7 +1124,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             drop(resolver.route(&new_route, &next_route)?);
             drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
             drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
-            resolver.hook(&new_hook, &next_hook)
+            drop(resolver.hook(&new_hook, &next_hook)?);
+            Ok(())
         },
     )
     .unwrap();
@@ -1549,16 +1550,26 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     };
     let emptied = service
         .harnesses()
-        .activate_native(
+        .activate_prepared(
             &context,
             "clear-selected-hooks",
             &empty_request,
-            &empty_prepared,
+            &empty_prepared.into(),
             &mut agent,
         )
         .unwrap();
     assert_eq!(emptied.binding.binding_revision.get(), 4);
     assert_eq!(agent.tool_parallelism(), PARALLEL_STRATEGY);
+    // Only the idle R2 executor still owns its selected Hook, not the live R2 Context.
+    drop(changed_prepared);
+    drop(changed_installed);
+    assert!(matches!(
+        registered_hooks.remove(&next_hook, None),
+        Err(aw_agent_core::Error::Conflict(_))
+    ));
+    drop(idle_r2);
+    registered_hooks.remove(&next_hook, None).unwrap();
+    drop(registered_hooks);
     let fourth = agent
         .prompt("fourth host-only turn", std::future::pending(), |_| Ok(()))
         .await
@@ -1599,7 +1610,6 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
                 && message.content != TOOL_GUIDANCE
         })
     }));
-    drop(empty_prepared);
 
     let rollback = ActivateHarnessRequest {
         agent_ref: activation.agent_ref.clone(),
@@ -1686,11 +1696,6 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .is_err());
     assert_eq!(provider.prompts.lock().unwrap().len(), 4);
     drop(stale_journal);
-    drop(changed_prepared);
-    drop(changed_installed);
-    assert!(next_hook_weak.upgrade().is_some());
-    drop(idle_r2);
-    assert!(next_hook_weak.upgrade().is_none());
     drop(replacement_prepared);
     drop(replacement_installed);
     assert_eq!(replacement_retired.load(Ordering::Relaxed), 1);

@@ -26,13 +26,26 @@ struct NativeSelections {
     routes: BTreeMap<ComponentRef, ProviderSelection>,
 }
 
+type NativeHandle = Arc<dyn Send + Sync>;
+
+struct FixedBundle<T> {
+    components: T,
+    _handles: Vec<NativeHandle>,
+}
+
+enum Bundle<T> {
+    Attested(T),
+    Snapshot {
+        components: T,
+        _snapshot: ExtensionRegistrySnapshot,
+    },
+    Resolved(Arc<FixedBundle<T>>),
+}
+
 struct Frozen<T> {
     bindings: Vec<ComponentBinding>,
-    components: T,
+    bundle: Bundle<T>,
     selections: NativeSelections,
-    // Retain coherent definition custody, including the original View retirement
-    // fence. Native invocation still uses the concrete bundle and its owners.
-    _snapshot: Option<ExtensionRegistrySnapshot>,
 }
 
 /// An immutable descriptor set and its trusted concrete native handle bundle.
@@ -58,16 +71,15 @@ impl<T> FrozenComponents<T> {
     ///
     /// Registration identity, schema and dependency declarations are exact.
     /// The set may include components unused by a particular harness. Schema-2
-    /// managed hooks require checked native resolution through [`Self::from_snapshot`];
-    /// metadata and arbitrary fields of `T` cannot substitute for those handles.
+    /// managed hooks require checked snapshot resolution; metadata and arbitrary
+    /// fields of `T` cannot substitute for those handles.
     pub fn new(bindings: Vec<ComponentBinding>, components: T) -> Result<Self> {
         let bindings = normalize_component_bindings(bindings).map_err(invalid_definition)?;
         Ok(Self {
             inner: Arc::new(Frozen {
                 bindings,
-                components,
+                bundle: Bundle::Attested(components),
                 selections: NativeSelections::default(),
-                _snapshot: None,
             }),
         })
     }
@@ -100,9 +112,57 @@ impl<T> FrozenComponents<T> {
         resolve: impl FnOnce(&mut SnapshotResolver<'_>) -> Result<T>,
     ) -> Result<Self> {
         let bindings = normalize_component_bindings(bindings).map_err(invalid_definition)?;
+        let (components, selections) = Self::resolve(&bindings, &snapshot, resolve, None)?;
+        Ok(Self {
+            inner: Arc::new(Frozen {
+                bindings,
+                bundle: Bundle::Snapshot {
+                    components,
+                    _snapshot: snapshot,
+                },
+                selections,
+            }),
+        })
+    }
+
+    /// Resolve against one coherent snapshot, retaining exact handles rather than the root.
+    ///
+    /// The returned `T` owns fixed host dependencies. Do not put replaceable Hooks in
+    /// `T` unless the base really needs them. Installed ordered Hooks and captured
+    /// executions retain their own handles. Hooks named as dependencies stay fixed;
+    /// a declared but unselected Hook conservatively pins the entire bundle.
+    /// Unlike [`Self::from_snapshot`], this does not keep the registry snapshot alive.
+    pub fn from_resolved(
+        bindings: Vec<ComponentBinding>,
+        snapshot: &ExtensionRegistrySnapshot,
+        resolve: impl FnOnce(&mut SnapshotResolver<'_>) -> Result<T>,
+    ) -> Result<Self> {
+        let bindings = normalize_component_bindings(bindings).map_err(invalid_definition)?;
+        let mut handles = Vec::new();
+        let (components, selections) =
+            Self::resolve(&bindings, snapshot, resolve, Some(&mut handles))?;
+        Ok(Self {
+            inner: Arc::new(Frozen {
+                bindings,
+                bundle: Bundle::Resolved(Arc::new(FixedBundle {
+                    components,
+                    _handles: handles,
+                })),
+                selections,
+            }),
+        })
+    }
+
+    fn resolve(
+        bindings: &[ComponentBinding],
+        snapshot: &ExtensionRegistrySnapshot,
+        resolve: impl FnOnce(&mut SnapshotResolver<'_>) -> Result<T>,
+        fixed: Option<&mut Vec<NativeHandle>>,
+    ) -> Result<(T, NativeSelections)> {
         let mut resolver = SnapshotResolver {
-            bindings: &bindings,
-            snapshot: &snapshot,
+            bindings,
+            snapshot,
+            fixed,
             resolved: bindings
                 .iter()
                 .map(|binding| {
@@ -125,14 +185,7 @@ impl<T> FrozenComponents<T> {
         };
         let components = resolve(&mut resolver)?;
         let selections = resolver.finish()?;
-        Ok(Self {
-            inner: Arc::new(Frozen {
-                bindings,
-                components,
-                selections,
-                _snapshot: Some(snapshot),
-            }),
-        })
+        Ok((components, selections))
     }
 
     pub fn bindings(&self) -> &[ComponentBinding] {
@@ -186,24 +239,25 @@ impl<T> FrozenComponents<T> {
                     )
                     .collect()
             });
+        let checked = !matches!(self.inner.bundle, Bundle::Attested(_));
         let context_ref = &metadata.definition.as_definition().context;
         let context_program = self.inner.selections.contexts.get(context_ref).cloned();
-        if self.inner._snapshot.is_some() && context_program.is_none() {
+        if checked && context_program.is_none() {
             missing.push(context_ref.clone());
         }
         let strategy_ref = &metadata.definition.as_definition().strategy;
         let loop_strategy = self.inner.selections.strategies.get(strategy_ref).cloned();
-        if self.inner._snapshot.is_some() && loop_strategy.is_none() {
+        if checked && loop_strategy.is_none() {
             missing.push(strategy_ref.clone());
         }
         let toolset_ref = &metadata.definition.as_definition().toolset;
         let toolset = self.inner.selections.toolsets.get(toolset_ref).cloned();
-        if self.inner._snapshot.is_some() && toolset.is_none() {
+        if checked && toolset.is_none() {
             missing.push(toolset_ref.clone());
         }
         let route_ref = &metadata.definition.as_definition().route;
         let route = self.inner.selections.routes.get(route_ref).cloned();
-        if self.inner._snapshot.is_some() && route.is_none() {
+        if checked && route.is_none() {
             missing.push(route_ref.clone());
         }
         missing.sort_unstable();
@@ -212,6 +266,16 @@ impl<T> FrozenComponents<T> {
         let prepared = missing.is_empty().then(|| PreparedHarness {
             definition: metadata.clone(),
             installed: self.inner.clone(),
+            independent_hooks: matches!(self.inner.bundle, Bundle::Resolved(_)) && {
+                let graph = metadata.definition.as_definition();
+                // Normalization already proved selection is a distinct subset of declarations.
+                graph.hooks.as_deref().unwrap_or_default().len()
+                    == graph
+                        .components
+                        .iter()
+                        .filter(|b| b.component.role == ComponentRole::Hook)
+                        .count()
+            },
             ordered_hooks,
             context_program,
             loop_strategy,
@@ -232,7 +296,7 @@ fn invalid_definition(error: aw_control::ValidationError) -> Error {
     Error::Config(error.to_string())
 }
 
-/// Checked typed lookup during [`FrozenComponents::from_snapshot`] construction.
+/// Checked typed lookup during native snapshot resolution.
 ///
 /// This transient facade owns no registry or execution authority. Each successful
 /// lookup covers one declared component; repeated lookup of the same exact
@@ -246,6 +310,7 @@ fn invalid_definition(error: aw_control::ValidationError) -> Error {
 pub struct SnapshotResolver<'a> {
     bindings: &'a [ComponentBinding],
     snapshot: &'a ExtensionRegistrySnapshot,
+    fixed: Option<&'a mut Vec<NativeHandle>>,
     resolved: Vec<bool>,
     selections: NativeSelections,
     failed: bool,
@@ -282,9 +347,25 @@ impl SnapshotResolver<'_> {
         Ok(())
     }
 
-    fn record<T>(&mut self, result: Result<(usize, T)>) -> Result<T> {
+    fn record<T>(
+        &mut self,
+        result: Result<(usize, T)>,
+        retain: impl FnOnce(&T) -> NativeHandle,
+    ) -> Result<T> {
         match result {
             Ok((index, value)) => {
+                if let Some(fixed) = self.fixed.as_mut() {
+                    let component = &self.bindings[index].component;
+                    if !self.resolved[index]
+                        && (component.role != ComponentRole::Hook
+                            || self
+                                .bindings
+                                .iter()
+                                .any(|b| b.dependencies.contains(component)))
+                    {
+                        fixed.push(retain(&value));
+                    }
+                }
                 self.resolved[index] = true;
                 Ok(value)
             }
@@ -325,7 +406,7 @@ impl SnapshotResolver<'_> {
             )?;
             Ok((index, key.clone()))
         })();
-        self.record(result)
+        self.record(result, |key| Arc::new(key.clone()))
     }
 
     pub fn event_handler<H: Send + Sync + 'static>(
@@ -339,7 +420,7 @@ impl SnapshotResolver<'_> {
             Self::validate_contract(reference, key.extension(), key.id(), key.schema_version())?;
             Ok((index, handler))
         })();
-        self.record(result)
+        self.record(result, |value| value.clone())
     }
 
     /// Resolve and retain the exact registered native hook without invoking it.
@@ -366,7 +447,7 @@ impl SnapshotResolver<'_> {
             }
             Ok((index, hook))
         })();
-        let hook = self.record(result)?;
+        let hook = self.record(result, |value| value.clone())?;
         self.selections
             .hooks
             .entry(reference.clone())
@@ -398,7 +479,7 @@ impl SnapshotResolver<'_> {
             }
             Ok((index, program))
         })();
-        let program = self.record(result)?;
+        let program = self.record(result, |value| value.clone())?;
         self.selections
             .contexts
             .entry(reference.clone())
@@ -429,7 +510,7 @@ impl SnapshotResolver<'_> {
             }
             Ok((index, strategy))
         })();
-        let strategy = self.record(result)?;
+        let strategy = self.record(result, |value| value.clone())?;
         self.selections
             .strategies
             .entry(reference.clone())
@@ -459,7 +540,7 @@ impl SnapshotResolver<'_> {
             }
             Ok((index, selection.clone()))
         })();
-        let selected = self.record(result)?;
+        let selected = self.record(result, |value| value.clone())?;
         self.selections
             .toolsets
             .entry(reference.clone())
@@ -492,7 +573,7 @@ impl SnapshotResolver<'_> {
             }
             Ok((index, selection.clone()))
         })();
-        let selected = self.record(result)?;
+        let selected = self.record(result, |route| Arc::new(route.clone()))?;
         self.selections
             .routes
             .entry(reference.clone())
@@ -530,7 +611,7 @@ impl SnapshotResolver<'_> {
             }
             Ok((index, self.snapshot.state(key)?))
         })();
-        self.record(result)
+        self.record(result, |value| value.clone())
     }
 
     pub fn view<V: View>(
@@ -549,7 +630,7 @@ impl SnapshotResolver<'_> {
             Self::validate_contract(reference, owner, id, descriptor.schema_version)?;
             Ok((index, view))
         })();
-        self.record(result)
+        self.record(result, |value| value.clone())
     }
 }
 
@@ -616,6 +697,7 @@ pub struct HarnessResolution<T> {
 pub struct PreparedHarness<T> {
     definition: Arc<ResolvedDefinition>,
     installed: Arc<Frozen<T>>,
+    independent_hooks: bool,
     ordered_hooks: Option<Vec<Arc<dyn Extension>>>,
     context_program: Option<Arc<dyn ContextProgram>>,
     loop_strategy: Option<Arc<LoopStrategy>>,
@@ -628,6 +710,7 @@ impl<T> Clone for PreparedHarness<T> {
         Self {
             definition: self.definition.clone(),
             installed: self.installed.clone(),
+            independent_hooks: self.independent_hooks,
             ordered_hooks: self.ordered_hooks.clone(),
             context_program: self.context_program.clone(),
             loop_strategy: self.loop_strategy.clone(),
@@ -674,17 +757,25 @@ impl<T> PreparedHarness<T> {
         self.route.as_ref()
     }
 
-    /// The frozen installation already owns the bundle, snapshot and every checked selection.
+    /// Installed Hook chains retain their own members; never split an opaque dependency.
     #[cfg(feature = "service")]
     pub(crate) fn custody(&self) -> Arc<dyn Send + Sync>
     where
         T: Send + Sync + 'static,
     {
+        if let Bundle::Resolved(fixed) = &self.installed.bundle {
+            if self.independent_hooks {
+                return fixed.clone();
+            }
+        }
         self.installed.clone()
     }
 
     /// The trusted host's original concrete handles, with their normal contracts.
     pub fn components(&self) -> &T {
-        &self.installed.components
+        match &self.installed.bundle {
+            Bundle::Attested(components) | Bundle::Snapshot { components, .. } => components,
+            Bundle::Resolved(fixed) => &fixed.components,
+        }
     }
 }
