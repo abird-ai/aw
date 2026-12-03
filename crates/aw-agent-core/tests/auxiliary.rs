@@ -74,6 +74,7 @@ struct Journal {
     began: AtomicBool,
     finished: Mutex<Vec<AuxiliaryResult>>,
     fail_finish: bool,
+    stop_in_finish: Option<CancellationToken>,
 }
 
 impl AuxiliaryJournal for Journal {
@@ -117,6 +118,10 @@ impl AuxiliaryJournal for Journal {
 
     fn finish<'a>(&'a self, result: &'a AuxiliaryResult) -> JournalFuture<'a, ()> {
         Box::pin(async move {
+            if let Some(token) = &self.stop_in_finish {
+                token.cancel();
+                tokio::task::yield_now().await;
+            }
             self.finished.lock().unwrap().push(result.clone());
             if self.fail_finish {
                 Err(Error::Storage("auxiliary settlement lost"))
@@ -153,6 +158,7 @@ fn setup(
         began: AtomicBool::new(false),
         finished: Mutex::new(Vec::new()),
         fail_finish,
+        stop_in_finish: None,
     };
     (agent, calls, contexts, journal)
 }
@@ -268,6 +274,40 @@ async fn output_limit_and_settlement_failure_never_publish_success() {
         1,
         "settlement failure must not cause automatic replay"
     );
+}
+
+#[tokio::test]
+async fn cancellation_during_auxiliary_finish_withholds_delivery_not_the_receipt() {
+    for stop_owner in [false, true] {
+        let (mut agent, calls, _, mut journal) = setup(false, false, false);
+        let owner = CancellationToken::new();
+        let caller = CancellationToken::new();
+        agent
+            .bind_execution_scope(
+                ExecutionOwnershipScope::from_trusted_host("/owner", owner.clone()).unwrap(),
+            )
+            .unwrap();
+        journal.stop_in_finish = Some(if stop_owner { owner } else { caller.clone() });
+        let result = agent
+            .auxiliary_executor()
+            .unwrap()
+            .execute(
+                &selected(&agent),
+                &input(4096),
+                &journal,
+                caller.cancelled(),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        let receipts = journal.finished.lock().unwrap();
+        let [receipt] = receipts.as_slice() else {
+            panic!("expected one settled auxiliary attempt")
+        };
+        assert_eq!(receipt.outcome, Outcome::Completed);
+        assert_eq!(receipt.text, "auxiliary answer");
+        assert_eq!(receipt.meta.as_ref().unwrap().usage.output_tokens, Some(3));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]

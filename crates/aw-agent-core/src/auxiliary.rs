@@ -289,6 +289,8 @@ impl AuxiliaryExecutor {
     /// message; its content is passed verbatim, never inferred from history.
     /// The original input/digest remain immutable at every journal fence. Prompt
     /// output is invocation-local provider context, not archived by that digest.
+    /// A complete reply requires current journal authority even without Hooks.
+    /// Cancellation during finish withholds delivery, not the settled attempt.
     pub async fn execute<C>(
         &self,
         selected: &ProviderSelection,
@@ -349,8 +351,6 @@ impl AuxiliaryExecutor {
         validate_messages(&input.messages)?;
         let digest = input.digest()?;
         let harness = self.harness.as_ref().map(|h| &h.scope);
-        let configured =
-            harness.is_some() || self.context_journal.is_some() || !self.extensions.is_empty();
         let context = HookContext::new(0, selected.identity());
         let kind = match input.kind {
             AuxiliaryKind::Side => crate::extension::DecisionKind::Side,
@@ -469,21 +469,16 @@ impl AuxiliaryExecutor {
                     validate_messages(&messages)?;
                     Some(messages)
                 };
-                if configured {
-                    crate::hooks::dispatch_checked(
+                delivery
+                    .decision_step(
                         &self.extensions,
                         context,
-                        crate::extension::HookEvent::Step {
-                            kind,
-                            phase: crate::extension::DecisionPhase::Before,
-                            evidence: digest.clone(),
-                        },
                         self.hook_timeout,
-                        &mut delivery,
+                        kind,
+                        crate::DecisionPhase::Before,
+                        || Ok(digest),
                     )
                     .await?;
-                }
-                delivery.revalidate().await?;
                 delivery
                     .window
                     .run(async {
@@ -555,27 +550,17 @@ impl AuxiliaryExecutor {
         };
         if result.outcome == Outcome::Completed {
             let gate = async {
-                if configured {
-                    delivery.reader.revalidate()?;
-                    input.validate()?;
-                    crate::hooks::dispatch_checked(
+                input.validate()?;
+                delivery
+                    .decision_step(
                         &self.extensions,
                         context,
-                        crate::extension::HookEvent::Step {
-                            kind,
-                            phase: crate::extension::DecisionPhase::After,
-                            evidence: result.text.clone(),
-                        },
                         self.hook_timeout,
-                        &mut delivery,
+                        kind,
+                        crate::DecisionPhase::After,
+                        || Ok(result.text.clone()),
                     )
-                    .await?;
-                    delivery.revalidate().await?;
-                } else {
-                    delivery.reader.revalidate()?;
-                    input.validate()?;
-                }
-                delivery.window.check().await
+                    .await
             }
             .await;
             if let Err(error) = gate {
@@ -590,6 +575,9 @@ impl AuxiliaryExecutor {
         }
         // Settlement is deliberately not raced with UI cancellation.
         journal.finish(&result).await?;
+        if result.outcome == Outcome::Completed {
+            delivery.window.check().await?;
+        }
         Ok(result)
     }
 }

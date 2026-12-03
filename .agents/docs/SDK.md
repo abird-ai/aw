@@ -98,8 +98,12 @@ For a tool-free side question or generated title, call
 `agent.run_auxiliary(&selection, AuxiliaryPrompt { kind, prompt, max_output_bytes, timeout }, &journal, cancel)`.
 Supply the original auxiliary journal for the target. Fixed Prompt hooks see
 authorized public context before intent; selected hooks run after admission.
-Cancellation during preparation creates no attempt. After admission, inspect
-`AuxiliaryResult.outcome` before using its text. Title publication is separate.
+Cancellation during preparation creates no attempt. Even without hooks, a complete
+reply must pass the original journal’s disclosure check before settlement. If access
+was withdrawn, the executor withholds the text and retains reported usage. Check
+`AuxiliaryResult.outcome` before using the text. If cancellation arrives during a
+successful `finish`, the caller gets `Error::Cancelled` but the receipt is complete:
+inspect it rather than retrying. Title publication is separate.
 
 ## Phase 11 — same API shape, tighter boundaries
 

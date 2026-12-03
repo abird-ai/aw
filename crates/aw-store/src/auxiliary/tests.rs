@@ -116,6 +116,7 @@ impl Extension for NativeAuxiliaryHook {
     }
 }
 
+#[derive(Default)]
 struct NativeAuxiliaryProvider {
     invocations: Arc<Mutex<Vec<InvocationContext>>>,
     prompts: Arc<Mutex<Vec<Vec<Message>>>>,
@@ -178,6 +179,119 @@ impl aw_agent_core::Provider for NativeAuxiliaryProvider {
             })
         })
     }
+}
+
+#[tokio::test]
+async fn hook_free_guardian_withholds_reply_after_participant_view_is_revoked() {
+    let temp = PrivateTemp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let owner = PrincipalId::new("internal:fixture:guardian-owner").unwrap();
+    let (session, branch, target) = create(&store, &owner, &temp.0);
+    let (_, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
+    handle.begin(turn_start(&owner)).await.unwrap();
+    let provider = Arc::new(NativeAuxiliaryProvider {
+        gate: AtomicU8::new(1),
+        ..Default::default()
+    });
+    let agent = Agent::builder(provider.clone(), AgentOptions::new("guardian", "model"))
+        .build()
+        .unwrap();
+    let actor = agent.actor();
+    let selected = agent
+        .provider_accounts()
+        .select(actor, "guardian", "model")
+        .unwrap();
+    let grant = store
+        .set_session_participation(
+            &owner,
+            &session.id,
+            actor,
+            SessionParticipationPermissions {
+                view: true,
+                submit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let claim = store
+        .policy_admission_claim(PolicyAdmissionRequest {
+            session_id: session.id.clone(),
+            branch_id: branch.id.clone(),
+            turn_id: 1,
+            writer_epoch: store
+                .workspace_writer(&owner, None, &session.workspace_id)
+                .unwrap()
+                .writer_epoch,
+            call_id: "guarded-call".into(),
+            canonical_target: target,
+            request_sha256: "a".repeat(64),
+            subject: PolicyAdmissionSubject::from_participation(&grant),
+            policy_revision_sha256: "b".repeat(64),
+            authority_sha256: "c".repeat(64),
+            candidate_local: true,
+            candidate_delegate_agent: false,
+            guardian_required: true,
+            guardian_identity: Some(selected.identity().clone()),
+            guardian_site: Some(selected.identity().inference_executor.clone()),
+            approval_scope: None,
+            authorized_approvers: Vec::new(),
+            approval_expires_at: None,
+        })
+        .unwrap();
+    let input = AuxiliaryInput {
+        kind: AuxiliaryKind::Side,
+        messages: vec![Message::text(1, Role::User, "Review this call.")],
+        max_output_bytes: 512,
+        timeout: std::time::Duration::from_secs(5),
+    };
+    let result = {
+        let executor = AuxiliaryExecutor::default();
+        let journal =
+            PolicyGuardianJournal::new(store.clone(), actor.clone(), &session.id, &claim.id);
+        let run = executor.execute(&selected, &input, &journal, std::future::pending());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("guardian did not reach provider gate: {result:?}"),
+            _ = provider.entered.notified() => {}
+        }
+        store
+            .revoke_session_participation(&owner, &session.id, actor)
+            .unwrap();
+        assert!(store
+            .policy_admission_fact(actor, &session.id, &claim.id)
+            .is_err());
+        provider.release.notify_one();
+        run.await.unwrap()
+    };
+    assert_eq!(result.outcome, Outcome::Failed);
+    assert!(result.text.is_empty());
+    drop((handle, store));
+    let store = SessionStore::open(&temp.0).unwrap();
+    let receipt = store
+        .policy_admission_fact(&owner, &session.id, &claim.id)
+        .unwrap();
+    assert_eq!(receipt.state, PolicyAdmissionState::GuardianUnknown);
+    assert!(receipt.guardian_result_sha256.is_none());
+    assert!(receipt.decision_sha256.is_none());
+    assert_eq!(
+        receipt.guardian_meta.unwrap().usage,
+        Usage {
+            input_tokens: Some(7),
+            output_tokens: Some(5)
+        }
+    );
+    store
+        .set_session_participation(&owner, &session.id, actor, grant.permissions)
+        .unwrap();
+    let replay = store.policy_admission_claim(claim.request).unwrap();
+    assert_eq!(replay.id, claim.id);
+    assert_eq!(replay.state, PolicyAdmissionState::GuardianUnknown);
+    let journal = PolicyGuardianJournal::new(store, actor.clone(), session.id, claim.id);
+    assert!(AuxiliaryExecutor::default()
+        .execute(&selected, &input, &journal, std::future::pending())
+        .await
+        .is_err());
+    assert_eq!(provider.invocations.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -268,9 +382,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     let provider = Arc::new(NativeAuxiliaryProvider {
         invocations: invocations.clone(),
         prompts: provider_prompts.clone(),
-        gate: AtomicU8::new(0),
-        entered: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
+        ..Default::default()
     });
     let make_agent = |reference: &str, history, journal: crate::SessionHandle| {
         let mut agent = Agent::builder(
