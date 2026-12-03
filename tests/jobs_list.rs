@@ -1792,6 +1792,20 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
         rows[1]
     );
 
+    let excluded = target
+        .observe(
+            "jobs_read",
+            json!({"ref":summary_turn, "filter":{"tool_calls":true,"tools":["jobs_read"],
+                "exclude":true,"result":true,"messages":true}}),
+        )
+        .await;
+    let remaining: Vec<Value> = excluded
+        .content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(remaining, [rows[0].clone(), rows[2].clone()]);
+
     // Resume the same Agent's message projection at the cursor emitted by the Tool.
     let summary_agent = agent_ref(&binding);
     let messages = |cursor| {

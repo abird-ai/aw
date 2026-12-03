@@ -4,6 +4,7 @@
 //! remains the only live queue/control owner. This router is a thin resolver and
 //! sanitizer; it stores no duplicate Agent lifecycle or transcript state.
 
+mod history;
 mod mixed_roots;
 mod turn_timeline;
 
@@ -11,9 +12,8 @@ use crate::{actor_owner, Error, Result};
 use aw_agent_core::{
     tool::{ToolBindingAuthority, ToolBindingSnapshot, ToolCapabilitySnapshot},
     AgentExecutionBinding, Outcome, PrincipalId, ToolContext, ToolEffect, ToolOutput, ToolSource,
-    ToolStatus,
 };
-use aw_store::{SessionStore, TurnFactProvenance};
+use aw_store::SessionStore;
 use aw_store_api::{AgentBindingInfo, SessionBackend, SessionView};
 use aw_tools::{
     execution_ref::{AgentRef, ExecutionRef, ExecutionSegment},
@@ -30,7 +30,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -1107,209 +1107,6 @@ impl Router {
         }
     }
 
-    fn tool_status(status: &ToolStatus) -> &'static str {
-        match status {
-            ToolStatus::Running => "running",
-            ToolStatus::Succeeded => "succeeded",
-            ToolStatus::Failed => "failed",
-            ToolStatus::Denied => "denied",
-            ToolStatus::Interrupted => "interrupted",
-        }
-    }
-
-    fn provenance(
-        provenance: &BTreeMap<u64, TurnFactProvenance>,
-        turn: u64,
-    ) -> Result<&TurnFactProvenance> {
-        provenance
-            .get(&turn)
-            .ok_or(Error::Storage("committed Turn provenance disappeared"))
-    }
-
-    fn message_records(turn: &aw_agent_core::Turn, provenance: &TurnFactProvenance) -> Vec<Value> {
-        let mut records = vec![json!({
-            "turn": turn.id,
-            "kind": "message",
-            "role": "user",
-            "content": turn.prompt,
-            "provenance": provenance,
-        })];
-        if !turn.answer.is_empty() {
-            records.push(json!({
-                "turn": turn.id,
-                "kind": "message",
-                "role": "assistant",
-                "content": turn.answer,
-                "provenance": provenance,
-            }));
-        }
-        records
-    }
-
-    fn tool_call_records(
-        turn: &aw_agent_core::Turn,
-        provenance: &TurnFactProvenance,
-        tools: Option<&[String]>,
-        exclude: bool,
-    ) -> Vec<Value> {
-        turn.tool_records
-            .iter()
-            .filter(|record| {
-                let matched =
-                    tools.is_none_or(|tools| tools.iter().any(|tool| tool == &record.call.name));
-                if exclude {
-                    !matched
-                } else {
-                    matched
-                }
-            })
-            .map(|record| {
-                let mut row = json!({
-                    "turn": turn.id,
-                    "kind": "tool_call",
-                    "id": record.call.id,
-                    "tool": record.call.name,
-                    "status": Self::tool_status(&record.status),
-                    "provenance": provenance,
-                    // Arguments are intentionally omitted until current resource
-                    // disclosure can be revalidated independently.
-                    "arguments_redacted": true,
-                });
-                // Same-Turn identity only; the authored source is not part of
-                // this redacted history view.
-                if let Some(origin) = &record.authored {
-                    row["authored_parent_call_id"] = json!(origin.parent_call_id);
-                }
-                row
-            })
-            .collect()
-    }
-
-    fn history_records(
-        &self,
-        binding: &AgentBindingInfo,
-        caller: &PrincipalId,
-        request: &AgentJobRead,
-        turns: &[aw_agent_core::Turn],
-    ) -> Result<Vec<Value>> {
-        let selected_view = request.view.as_deref();
-        if matches!(selected_view, Some("tool_outputs" | "trace")) {
-            return Err(Error::Denied(
-                "historical tool output/trace disclosure requires current resource revalidation",
-            ));
-        }
-        if matches!(selected_view, Some("stdout" | "stderr")) {
-            return Err(Error::Denied("Agent history has no stdout/stderr view"));
-        }
-
-        let turn_ids = turns.iter().map(|turn| turn.id).collect::<Vec<_>>();
-        let provenance = self.store.agent_turn_provenance(
-            caller,
-            &binding.session_id,
-            &binding.branch_id,
-            &turn_ids,
-        )?;
-
-        if selected_view == Some("messages") {
-            let mut records = Vec::new();
-            for turn in turns {
-                records.extend(Self::message_records(
-                    turn,
-                    Self::provenance(&provenance, turn.id)?,
-                ));
-            }
-            return Ok(records);
-        }
-        if selected_view == Some("tool_calls") {
-            let mut records = Vec::new();
-            for turn in turns {
-                records.extend(Self::tool_call_records(
-                    turn,
-                    Self::provenance(&provenance, turn.id)?,
-                    None,
-                    false,
-                ));
-            }
-            return Ok(records);
-        }
-
-        let Some(filter) = request.filter.as_ref() else {
-            return Err(Error::Denied("invalid Agent history selection"));
-        };
-        if filter == "none" {
-            let mut records = Vec::new();
-            for turn in turns {
-                let provenance = Self::provenance(&provenance, turn.id)?;
-                records.extend(Self::message_records(turn, provenance));
-                records.extend(Self::tool_call_records(turn, provenance, None, false));
-                if !turn.answer.is_empty() {
-                    records.push(json!({
-                        "turn": turn.id,
-                        "kind": "result",
-                        "content": turn.answer,
-                        "provenance": provenance,
-                    }));
-                }
-            }
-            records.push(json!({
-                "kind": "projection",
-                "redacted": ["tool_outputs", "trace", "tool_arguments"],
-            }));
-            return Ok(records);
-        }
-
-        let object = filter
-            .as_object()
-            .ok_or(Error::Denied("invalid Agent history filter"))?;
-        let exclude = object
-            .get("exclude")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let result = object.get("result").and_then(Value::as_bool) == Some(true);
-        let messages = object.get("messages").and_then(Value::as_bool) == Some(true);
-        let tool_calls = object.get("tool_calls").and_then(Value::as_bool) == Some(true);
-        let tool_outputs = object.get("tool_outputs").and_then(Value::as_bool) == Some(true);
-        if tool_outputs && !exclude {
-            return Err(Error::Denied(
-                "historical tool output disclosure requires current resource revalidation",
-            ));
-        }
-        let tools = object.get("tools").and_then(Value::as_array).map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        });
-
-        let mut records = Vec::new();
-        for turn in turns {
-            let provenance = Self::provenance(&provenance, turn.id)?;
-            if messages != exclude {
-                records.extend(Self::message_records(turn, provenance));
-            }
-            if tool_calls {
-                records.extend(Self::tool_call_records(
-                    turn,
-                    provenance,
-                    tools.as_deref(),
-                    exclude,
-                ));
-            } else if exclude {
-                records.extend(Self::tool_call_records(turn, provenance, None, false));
-            }
-            if result != exclude && !turn.answer.is_empty() {
-                records.push(json!({
-                    "turn": turn.id,
-                    "kind": "result",
-                    "content": turn.answer,
-                    "provenance": provenance,
-                }));
-            }
-        }
-        Ok(records)
-    }
-
     fn render_history(
         &self,
         ctx: &ToolContext,
@@ -1367,8 +1164,15 @@ impl Router {
             .map(|cursor| self.decode_cursor(cursor, canonical, &selection, disclosure))
             .transpose()?
             .unwrap_or(0);
-        let records = self.history_records(binding, &ctx.actor, request, turns)?;
-        if start > records.len() {
+        let mut records = history::rows(turns, request)?.peekable();
+        let turn_ids = turns.iter().map(|turn| turn.id).collect::<Vec<_>>();
+        let provenance = self.store.agent_turn_provenance(
+            &ctx.actor,
+            &binding.session_id,
+            &binding.branch_id,
+            &turn_ids,
+        )?;
+        if records.by_ref().take(start).count() != start {
             return Err(Error::Denied(
                 "Agent history cursor is past retained projection",
             ));
@@ -1379,8 +1183,9 @@ impl Router {
             .min(aw_agent_core::tool::MAX_TOOL_RESULT_BYTES);
         let mut content = String::new();
         let mut end = start;
-        for record in records[start..].iter().take(record_limit) {
-            let line = serde_json::to_string(record)
+        while end - start < record_limit {
+            let Some(record) = records.peek() else { break };
+            let line = serde_json::to_string(&record.json(&provenance)?)
                 .map_err(|_| Error::Protocol("cannot encode Agent history record"))?;
             if content.len() + usize::from(!content.is_empty()) + line.len() > budget {
                 break;
@@ -1391,9 +1196,10 @@ impl Router {
                 content.push('\n');
                 content.push_str(&line);
             }
+            records.next();
             end += 1;
         }
-        if end == records.len() {
+        if records.peek().is_none() {
             return Ok(ToolOutput::text(content));
         }
         if end == start {

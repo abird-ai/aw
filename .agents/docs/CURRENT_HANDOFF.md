@@ -18,8 +18,9 @@ history backs up by whole records to fit its cursor; exact Turns never return a
 cursor they cannot resume. The latest result is read directly from the authorized
 Turn and rejects history cursors. Wire Agent/Turn reads reject byte offsets and
 Base64 rather than silently returning history text. Finite stream reads are unchanged.
-Only `^` now queries the parent relation. Next candidate: avoid constructing JSON
-for history rows outside the requested page without changing disclosure or cursors.
+Only `^` queries the parent relation. History paging skips borrowed rows and encodes
+only page candidates; the original Store still verifies committed provenance.
+Next: reuse core restore validation in readers that discard the restored conversation.
 
 ## Auxiliary Prompt admission and cancellation — 2026-12-03
 
