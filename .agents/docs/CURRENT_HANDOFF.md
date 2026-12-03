@@ -67,9 +67,11 @@ attempts, not currency. For a proposed peer fork, `aw_store::sponsored_fork`
 checks the source export and destination acceptance against one exact offer.
 `Offer::prepare_input` binds it to the resolved peer child's first participant
 Input, using the destination writer and existing Submit/disclosure checks. The
-owner can inspect or reject this Prepared proposal. It cannot enter the inbox
-or charge either side: issuer reservation/settlement and paid dispatch are
-still open. No onward grant.
+owner can inspect or reject this Prepared proposal. An explicitly configured
+native `BudgetIssuer` enables acceptance/claim and reserves once per original
+model attempt before provider dispatch. Separate settlement reads the durable
+receipt even after revocation. Unknown outcomes remain held. AW ships no
+monetary backend, default CLI sponsor, or onward grant.
 
 ## Routing classifier — original disclosure and settlement
 

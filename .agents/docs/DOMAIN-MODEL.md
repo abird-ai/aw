@@ -239,6 +239,16 @@ owner records the offer on the first participant Input; the writer, child
 Submit and context checks still apply. `Prepared` is inspectable, not permission
 to deliver or charge. Ordinary Inputs retain their existing encoding.
 
+A trusted native host can bind the exact selection and a named `BudgetIssuer`
+with `Offer::funding`. On a sponsored journal the original model start reserves
+at that issuer, then rechecks the route and child before committing intent.
+The issuer runs outside both Store locks; these checks are not a distributed
+transaction. The issuer owns expiry, price and shared capacity. It must refuse
+unbounded cost and duplicate reservations. `sponsored_fork::settle` forwards
+only the original definitive receipt, including proven non-dispatch. An unknown
+provider outcome cannot release the hold. If a settlement acknowledgement is
+lost, redeliver the same receipt to the issuer; do not repeat the model call.
+
 ## 12. Effective authority
 
 An operation is permitted only by the intersection of all relevant ceilings:

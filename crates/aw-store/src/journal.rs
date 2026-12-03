@@ -52,6 +52,7 @@ pub struct SessionHandle {
     actor: PrincipalId,
     session: String,
     cursor: Arc<Mutex<BranchInfo>>,
+    sponsor: Option<Arc<crate::sponsored_fork::Funding>>,
     pending_web_receipt: Arc<Mutex<Option<u64>>>,
     pending_event_input: Arc<Mutex<Option<String>>>,
     pending_retry_operation: PendingOperationSlot,
@@ -264,6 +265,66 @@ fn participant_segment_input_in(
     Ok(input)
 }
 
+/// Source and issuer checks run outside this snapshot. Both the reservation
+/// request and the final SQLite start must match the same original admission.
+pub(crate) fn sponsored_attempt_in(
+    c: &Connection,
+    input: &crate::ActorInputAdmission,
+    binding: &crate::sponsored_fork::InputBinding,
+    ordinal: u32,
+) -> Result<(String, aw_agent_core::ModelInvocationAdmission)> {
+    let (session, branch, turn) = (&input.session_id, &input.branch_id, input.turn_id);
+    let fact = crate::sponsored_fork::sponsored_dispatch_in(c, session, branch, turn)?;
+    if !fact.is_some_and(|f| &f.admission == input && f.sponsorship.as_deref() == Some(binding)) {
+        return Err(Error::Denied("sponsorship differs from original dispatch"));
+    }
+    let run = crate::sponsored_fork::original_run_in(c, input)?;
+    if active_run(c, session, branch, turn)?.0 != run {
+        return Err(Error::Conflict("sponsored Run is no longer active"));
+    }
+    workspace_writer::verify_writer_epoch_for_session(c, session, input.writer_epoch)?;
+    let segment =
+        latest_segment_in(c, &run)?.ok_or(Error::Denied("sponsored Input segment missing"))?;
+    let model = crate::sponsored_fork::model_in(c, &run, ordinal)?;
+    if participant_segment_input_in(
+        c,
+        crate::agent_owner::AgentKey::new(session, branch),
+        &run,
+        turn,
+        input.writer_epoch,
+        &segment,
+    )? != *input
+        || model.authority_segment != segment.ordinal
+        || model.authority_fingerprint != segment.fingerprint
+        || input
+            .participant
+            .as_ref()
+            .is_none_or(|p| p.identity != model.identity)
+    {
+        return Err(Error::Denied(
+            "sponsored attempt differs from original Input segment",
+        ));
+    }
+    context::authorize_model_context_with_source(
+        c,
+        session,
+        &branch_in(c, session, branch)?,
+        &model.identity,
+        crate::SessionParticipationAction::Submit,
+        None,
+        context::ModelContextScope::Admitted,
+    )?;
+    let started = db(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invocation_receipts WHERE run_id=?1 AND ordinal=?2)",
+        params![run, ordinal],
+        |r| r.get::<_, bool>(0),
+    ))?;
+    if started {
+        return Err(Error::Conflict("sponsored model attempt already started"));
+    }
+    Ok((run, model))
+}
+
 // A running child relation pins the selection, not the authority to spend.
 pub(crate) fn require_participant_child_attempt_in(
     c: &Connection,
@@ -388,6 +449,7 @@ impl SessionHandle {
             actor,
             session,
             cursor: Arc::new(Mutex::new(branch)),
+            sponsor: None,
             pending_web_receipt: Arc::new(Mutex::new(None)),
             pending_event_input: Arc::new(Mutex::new(None)),
             pending_retry_operation: Arc::new(Mutex::new(None)),
@@ -1377,7 +1439,75 @@ impl SessionHandle {
         *cursor = next;
         Ok(())
     }
-    fn append_sync(&self, turn_id: u64, mut entry: JournalEntry) -> Result<()> {
+    /// Install the issuer on the original child journal; no alternate Agent or provider loop.
+    pub fn with_sponsored_funding(
+        mut self,
+        sponsor: Arc<crate::sponsored_fork::Funding>,
+    ) -> Result<Self> {
+        sponsor.require_target(&self)?;
+        self.sponsor = Some(sponsor);
+        Ok(self)
+    }
+
+    pub(crate) fn require_sponsor_target(
+        &self,
+        store: &SessionStore,
+        owner: &PrincipalId,
+        input: &crate::ActorInputAdmission,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(&self.store.inner, &store.inner)
+            || &self.actor != owner
+            || self.session != input.session_id
+            || self.branch()?.id != input.branch_id
+            || self.source_execution.is_some()
+        {
+            return Err(Error::Denied(
+                "sponsorship requires exact destination owner journal",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start_reserved(
+        &self,
+        attempt: &crate::sponsored_fork::ReservedStart<'_>,
+        proposal: &crate::sponsored_fork::SourceProposal<'_>,
+    ) -> Result<()> {
+        self.append_bound_sync(
+            attempt.input.turn_id,
+            JournalEntry::InvocationStarted {
+                ordinal: attempt.model.ordinal,
+                identity: attempt.model.identity.clone(),
+                tool_declarations: attempt.model.tool_declarations,
+            },
+            Some((attempt, proposal)),
+        )
+    }
+
+    fn append_sync(&self, turn_id: u64, entry: JournalEntry) -> Result<()> {
+        if let (
+            Some(sponsor),
+            JournalEntry::InvocationStarted {
+                ordinal,
+                identity,
+                tool_declarations,
+            },
+        ) = (&self.sponsor, &entry)
+        {
+            return sponsor.start(self, turn_id, *ordinal, identity, tool_declarations);
+        }
+        self.append_bound_sync(turn_id, entry, None)
+    }
+
+    fn append_bound_sync(
+        &self,
+        turn_id: u64,
+        mut entry: JournalEntry,
+        funded: Option<(
+            &crate::sponsored_fork::ReservedStart<'_>,
+            &crate::sponsored_fork::SourceProposal<'_>,
+        )>,
+    ) -> Result<()> {
         if matches!(&entry, JournalEntry::ToolStarted { source: Some(evidence), .. } if evidence.claim_route.is_some())
         {
             return Err(Error::Denied(
@@ -1813,6 +1943,31 @@ impl SessionHandle {
                         source.as_ref(),
                         context::ModelContextScope::Admitted,
                     )?;
+                }
+                if let Some((attempt, proposal)) = funded {
+                    let binding = proposal.bind_in(&tx, attempt.input)?;
+                    if &binding != attempt.binding || run != attempt.run {
+                        return Err(Error::Denied(
+                            "sponsored start differs from issuer reservation",
+                        ));
+                    }
+                    let (_, model) = sponsored_attempt_in(&tx, attempt.input, &binding, *ordinal)?;
+                    if &model != attempt.model {
+                        return Err(Error::Denied(
+                            "sponsored model admission changed after reservation",
+                        ));
+                    }
+                } else if crate::sponsored_fork::sponsored_dispatch_in(
+                    &tx,
+                    &self.session,
+                    &branch.id,
+                    turn_id,
+                )?
+                .is_some()
+                {
+                    return Err(Error::Denied(
+                        "sponsored invocation requires a fresh issuer reservation",
+                    ));
                 }
                 // AW-P6-10H: original paid provider invocations are SERIAL
                 // and strictly ordinal. The primary key (run_id,ordinal)

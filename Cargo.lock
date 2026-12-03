@@ -681,6 +681,7 @@ name = "aw-store"
 version = "0.15.0"
 dependencies = [
  "aw-agent-core",
+ "aw-agent-kernel",
  "aw-collab",
  "aw-control",
  "aw-pipeline",

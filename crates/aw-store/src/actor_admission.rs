@@ -166,8 +166,14 @@ impl ActorInputAdmission {
 pub struct ActorInputFact {
     pub admission: ActorInputAdmission,
     pub state: InputAdmissionState,
-    /// Exact peer funding proposal, never a reservation or execution grant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Exact peer funding binding, never a reservation or execution grant.
+    /// Read the prepare-only spelling; those older readers must refuse new funded facts.
+    #[serde(
+        default,
+        rename = "issuer_funding_v1",
+        alias = "sponsorship",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sponsorship: Option<Box<crate::sponsored_fork::InputBinding>>,
     /// Deliberately not the tool-result state. Only factual Run journal
     /// completion can cause Settled; Unknown requires explicit inspection.
@@ -652,7 +658,7 @@ impl SessionStore {
         expect: InputAdmissionState,
         next: InputAdmissionState,
     ) -> Result<ActorInputFact> {
-        self.actor_input_transition_in(actor, admission, expect, next, None)
+        self.actor_input_transition_in(actor, admission, expect, next, None, None)
     }
 
     pub fn actor_input_transition_with_source(
@@ -662,16 +668,17 @@ impl SessionStore {
         expect: InputAdmissionState,
         next: InputAdmissionState,
     ) -> Result<ActorInputFact> {
-        self.actor_input_transition_in(source.actor(), admission, expect, next, Some(source))
+        self.actor_input_transition_in(source.actor(), admission, expect, next, Some(source), None)
     }
 
-    fn actor_input_transition_in(
+    pub(crate) fn actor_input_transition_in(
         &self,
         actor: &PrincipalId,
         admission: &ActorInputAdmission,
         expect: InputAdmissionState,
         next: InputAdmissionState,
         source: Option<&crate::SandboxExecution>,
+        funding: Option<&crate::sponsored_fork::SourceProposal<'_>>,
     ) -> Result<ActorInputFact> {
         admission.validate()?;
         let legal = matches!(
@@ -744,10 +751,17 @@ impl SessionStore {
                 "Actor Input changed or CAS already advanced",
             ));
         }
-        if admits && old.sponsorship.is_some() {
-            return Err(Error::Denied(
-                "sponsored child Input requires issuer-backed admission",
-            ));
+        if admits {
+            match (old.sponsorship.as_deref(), funding) {
+                (None, None) => {}
+                (Some(original), Some(proposal))
+                    if &proposal.bind_in(&tx, admission)? == original => {}
+                _ => {
+                    return Err(Error::Denied(
+                        "sponsored child Input requires issuer-backed admission",
+                    ))
+                }
+            }
         }
         if next == InputAdmissionState::Settled {
             let result: Option<(String, Option<String>)> = db(tx
@@ -903,6 +917,16 @@ mod tests {
                 acceptance_lease: "accept".into(),
             })),
         };
+        let mut legacy = serde_json::to_value(&fact).unwrap();
+        legacy["sponsorship"] = legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("issuer_funding_v1")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_value::<ActorInputFact>(legacy).unwrap(),
+            fact
+        );
         let c = store.connection().unwrap();
         append(&c, &owner(), &fact).unwrap();
         let metadata: String = c.query_row(
@@ -926,7 +950,7 @@ mod tests {
         assert_eq!(prepared.state, InputAdmissionState::Prepared);
         assert!(serde_json::to_value(&prepared)
             .unwrap()
-            .get("sponsorship")
+            .get("issuer_funding_v1")
             .is_none());
         assert!(prepared.state.needs_inspection());
         assert!(store

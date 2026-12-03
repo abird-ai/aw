@@ -1,6 +1,6 @@
-//! Directional federation checks and child Input preparation for a sponsored
-//! fork. Neither grants Session access, reserves a budget, delegates funding
-//! onward, or transports an offer to a peer.
+//! Direct-host sponsorship for a peer child's first participant Input. A
+//! federation decision is not spending authority. Only the configured
+//! [`BudgetIssuer`] can reserve funds; no transport, Session grant or onward right.
 //!
 //! Each Domain admin configures its own federation with
 //! [`Offer::federation_scope`], the corresponding [`Side::action`], and
@@ -22,6 +22,14 @@
 //! check the live child, provider selection, spending terms and issuer reservation.
 //! [`Offer::prepare_input`] records the proposal on a resolved peer child.
 //! Ordinary Input acceptance refuses it; rejection and inspection remain available.
+//!
+//! To execute, build [`Offer::funding`] with the exact selection and issuer.
+//! Attach it to the original journal with [`crate::SessionHandle::with_sponsored_funding`].
+//! The owning Actor uses [`Funding::advance`] for its queue acceptance and
+//! verified claim, not as a substitute for sending or claiming a message.
+//! Each model start needs a fresh reservation against its journaled admission.
+//! After the original result is recorded, call [`settle`] for that ordinal.
+//! Settlement is separate so an issuer outage cannot discard a paid reply.
 
 use super::{
     active_local_hosted_workspace_exact_in, remote_session_ref_row, validated_federation_lease_in,
@@ -32,6 +40,10 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{digest::Output, Digest, Sha256};
+
+mod issuer;
+pub(crate) use issuer::{model_in, original_run_in, sponsored_dispatch_in, ReservedStart};
+pub use issuer::{settle, Attempt, BudgetIssuer, BudgetName, ChargeEvidence, Funding};
 
 /// Exact hosted Workspace, not a selector. The hosting node need not be
 /// the Domain authority or the model's inference executor.
@@ -233,6 +245,18 @@ impl Offer<'_> {
         owner: &aw_agent_core::PrincipalId,
         input: ActorInputAdmission,
     ) -> Result<ActorInputFact> {
+        let funding = self.source_proposal(source, destination, &input)?;
+        destination
+            .0
+            .actor_input_prepare_in(owner, input, None, Some(&funding))
+    }
+
+    fn source_proposal<'a>(
+        &'a self,
+        source: ChildSource<'a>,
+        destination: (&SessionStore, &'a str),
+        input: &ActorInputAdmission,
+    ) -> Result<SourceProposal<'a>> {
         if input.turn_id != 1
             || input
                 .participant
@@ -299,7 +323,7 @@ impl Offer<'_> {
             child
         };
 
-        let funding = SourceProposal {
+        Ok(SourceProposal {
             offer: *self,
             digest,
             child,
@@ -307,10 +331,7 @@ impl Offer<'_> {
             parent_branch: source.parent_branch_id,
             export_lease: source.export_lease,
             acceptance_lease: destination.1,
-        };
-        destination
-            .0
-            .actor_input_prepare_in(owner, input, None, Some(&funding))
+        })
     }
 }
 

@@ -936,16 +936,52 @@ fn trust_fixture_peer(store: &SessionStore, byte: u8, name: &str) -> String {
     node
 }
 
-#[test]
-fn sponsored_fork_requires_both_domains_to_approve_one_exact_offer() {
+#[cfg(unix)]
+#[path = "support/temp.rs"]
+mod temp;
+
+#[path = "resources/fork_issuer.rs"]
+mod fork_issuer;
+
+#[tokio::test]
+async fn sponsored_fork_requires_both_domains_to_approve_one_exact_offer() {
+    sponsored_peer_case(fork_issuer::Exercise::Journal).await
+}
+#[tokio::test]
+async fn sponsored_fork_actor_calls_once_and_settles_original_reply() {
+    sponsored_peer_case(fork_issuer::Exercise::Reply).await
+}
+#[tokio::test]
+async fn sponsored_fork_actor_lost_reply_retains_issuer_hold() {
+    sponsored_peer_case(fork_issuer::Exercise::LostReply).await
+}
+#[tokio::test]
+async fn sponsored_fork_proven_no_dispatch_releases_same_hold() {
+    sponsored_peer_case(fork_issuer::Exercise::BeforeDispatch).await
+}
+#[tokio::test]
+async fn sponsored_fork_withdrawal_during_reserve_cannot_start_or_release() {
+    sponsored_peer_case(fork_issuer::Exercise::Withdraw).await
+}
+async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
     use aw_agent_core::{AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity};
     use aw_store::sponsored_fork::{Offer, Placement, Side};
     use serde_json::json;
 
-    let (a, b) = (
-        SessionStore::in_memory().unwrap(),
-        SessionStore::in_memory().unwrap(),
-    );
+    #[cfg(unix)]
+    let temp = matches!(
+        exercise,
+        fork_issuer::Exercise::Reply | fork_issuer::Exercise::LostReply
+    )
+    .then(temp::Temp::new);
+    #[cfg(unix)]
+    let dir = temp.as_ref().map(|temp| temp.0.as_path());
+    #[cfg(not(unix))]
+    let dir = None;
+    let a = SessionStore::in_memory().unwrap();
+    let b = dir
+        .map_or_else(SessionStore::in_memory, SessionStore::open)
+        .unwrap();
     let (alice, bob) = (actor(), PrincipalId::new("partner-admin").unwrap());
     let node_a = bind_fixture_node(&a, 31);
     let node_b = bind_fixture_node(&b, 32);
@@ -1003,7 +1039,7 @@ fn sponsored_fork_requires_both_domains_to_approve_one_exact_offer() {
         credential_version: Some(3),
         inference_executor: "inference".into(),
         model: "review-model".into(),
-        grant_revision: 4,
+        grant_revision: 1,
     };
     let offer = Offer {
         source,
@@ -1100,17 +1136,17 @@ fn sponsored_fork_requires_both_domains_to_approve_one_exact_offer() {
         };
         let child_id = &child.session.id;
         let branch = &child.branch;
-        let backing = grant(&b, &bob, child_id, &branch.id);
-        let access = b
-            .authorize_participant_model_context(
-                &identity.actor,
-                child_id,
-                &branch.id,
-                &identity,
-                Submit,
-            )
-            .unwrap();
-        let input =
+        let make_input = |child_id: &String, branch: &aw_store::BranchInfo| {
+            let backing = grant(&b, &bob, child_id, &branch.id);
+            let access = b
+                .authorize_participant_model_context(
+                    &identity.actor,
+                    child_id,
+                    &branch.id,
+                    &identity,
+                    Submit,
+                )
+                .unwrap();
             ActorInputAdmission {
                 request_id: "review-input".into(),
                 session_id: child_id.clone(),
@@ -1141,7 +1177,12 @@ fn sponsored_fork_requires_both_domains_to_approve_one_exact_offer() {
                     disclosure_projection_ref: "review".into(),
                     context_fingerprint: [32; 32],
                 }),
-            };
+            }
+        };
+        let mut input = make_input(child_id, branch);
+        let recipient = fork_issuer::Recipient::new(&bob, child_id, input.writer_epoch);
+        input.sender = recipient.label();
+        input.target = recipient.label();
         let prepare = |ref_id: &str, input| {
             offer.prepare_input(
                 ChildSource {
@@ -1225,15 +1266,343 @@ fn sponsored_fork_requires_both_domains_to_approve_one_exact_offer() {
                 "sponsored child Input requires issuer-backed admission"
             ))
         ));
+        use aw_agent_core::{
+            AuthorityBoundaryKind, AuthoritySegment, CompletionMeta, InvocationRecord,
+            JournalEntry, ModelInvocationAdmission, TurnJournal, TurnStart, Usage,
+        };
+        use std::sync::{atomic::Ordering, Arc};
+        let mut issuer = fork_issuer::LastSlot::new(&offer);
+        if exercise == fork_issuer::Exercise::Withdraw {
+            let (b, bob, lease) = (b.clone(), bob.clone(), acceptance.id.clone());
+            issuer.after_reserve = Some(Box::new(move || {
+                b.revoke_federation_lease(&bob, &lease).unwrap();
+            }));
+        }
+        let issuer = Arc::new(issuer);
+        let (accounts, selection) = fork_issuer::provider(&identity, issuer.clone(), exercise);
+        let bind = |ref_id: &str, input: &ActorInputAdmission| {
+            offer
+                .funding(
+                    ChildSource {
+                        store: &a,
+                        export_lease: &outbound.id,
+                        remote_ref_id: ref_id,
+                        parent_branch_id: &parent_branch.id,
+                    },
+                    destination_lease,
+                    &bob,
+                    input.clone(),
+                    selection.clone(),
+                    issuer.clone(),
+                )
+                .unwrap()
+        };
+        let funding = bind(&reference.id, &input);
+        if matches!(
+            exercise,
+            fork_issuer::Exercise::Reply
+                | fork_issuer::Exercise::LostReply
+                | fork_issuer::Exercise::BeforeDispatch
+        ) {
+            let turn = recipient.drive(&bob, &input, &selection, &b, funding).await;
+            assert!(issuer.called.load(Ordering::Acquire));
+            assert_eq!(turn.invocations.len(), 1);
+            assert_eq!(turn.invocations[0].identity, identity);
+            accounts.revoke(&identity.account_id).unwrap();
+            a.revoke_federation_lease(&alice, &outbound.id).unwrap();
+            b.revoke_domain_federation(&bob, &acceptance.federation_id)
+                .unwrap();
+            issuer.expired.store(true, Ordering::Release);
+            // No live Agent, journal or provider selection is needed for settlement.
+            drop(selection);
+            let b = if let Some(dir) = dir {
+                drop(b);
+                SessionStore::open(dir).unwrap()
+            } else {
+                b
+            };
+            let result = aw_store::sponsored_fork::settle(
+                issuer.as_ref(),
+                &b,
+                &bob,
+                child_id,
+                &input.request_id,
+                1,
+            );
+            match exercise {
+                fork_issuer::Exercise::BeforeDispatch => {
+                    assert_eq!(turn.outcome, aw_agent_core::Outcome::Failed);
+                    assert_eq!(turn.invocations[0].outcome, "not_dispatched");
+                    result.unwrap();
+                    assert_eq!(issuer.state(), Some(fork_issuer::Slot::Released));
+                }
+                fork_issuer::Exercise::Reply => {
+                    assert_eq!(turn.outcome, aw_agent_core::Outcome::Completed);
+                    assert_eq!(turn.answer, "funded review");
+                    result.unwrap();
+                    assert_eq!(issuer.state(), Some(fork_issuer::Slot::Charged));
+                }
+                fork_issuer::Exercise::LostReply => {
+                    assert_eq!(turn.outcome, aw_agent_core::Outcome::Failed);
+                    assert!(matches!(result, Err(Error::Conflict(_))));
+                    assert_eq!(issuer.state(), Some(fork_issuer::Slot::Held));
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
+        funding.advance(State::Prepared).unwrap();
+        funding.advance(State::Accepted).unwrap();
+        assert!(funding.advance(State::Accepted).is_err());
+
+        let (_, bare) = b.activate(&bob, child_id, &branch.id).unwrap();
+        let journal = bare.clone().with_sponsored_funding(funding).unwrap();
+        journal
+            .begin(TurnStart {
+                turn_id: 1,
+                prompt: "review task".into(),
+                identity: identity.clone(),
+            })
+            .await
+            .unwrap();
+        let segment = AuthoritySegment {
+            boundary: AuthorityBoundaryKind::Input,
+            boundary_id: "input:1:1".into(),
+            ordinal: 1,
+            fingerprint: [13; 32],
+            evidence: Some(Box::new(
+                input
+                    .participant
+                    .as_ref()
+                    .unwrap()
+                    .authority_segment_evidence()
+                    .unwrap(),
+            )),
+        };
+        journal
+            .append(
+                1,
+                JournalEntry::AuthoritySegmentStarted {
+                    segment: segment.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let model = |ordinal| JournalEntry::ModelInvocationAdmitted {
+            admission: ModelInvocationAdmission {
+                ordinal,
+                invocation_id: format!("sponsored-{ordinal}"),
+                authority_segment: 1,
+                authority_fingerprint: segment.fingerprint,
+                identity: identity.clone(),
+                tool_declarations: None,
+            },
+        };
+        let start = |ordinal| JournalEntry::InvocationStarted {
+            ordinal,
+            identity: identity.clone(),
+            tool_declarations: None,
+        };
+        journal.append(1, model(1)).await.unwrap();
+        assert!(matches!(
+            bare.append(1, start(1)).await,
+            Err(Error::Denied(
+                "sponsored invocation requires a fresh issuer reservation"
+            ))
+        ));
+        assert!(
+            journal.append(1, start(2)).await.is_err(),
+            "different ordinal cannot reserve"
+        );
+        issuer.expired.store(true, Ordering::Release);
+        assert!(matches!(
+            journal.append(1, start(1)).await,
+            Err(Error::Denied("issuer terms unavailable"))
+        ));
+        issuer.expired.store(false, Ordering::Release);
+        assert_eq!(issuer.state(), None, "refused starts must not reserve");
+        if exercise == fork_issuer::Exercise::Withdraw {
+            assert!(matches!(
+                journal.append(1, start(1)).await,
+                Err(Error::Denied(_))
+            ));
+            assert!(matches!(
+                bare.append(1, start(1)).await,
+                Err(Error::Denied(_))
+            ));
+            assert!(matches!(
+                aw_store::sponsored_fork::settle(
+                    issuer.as_ref(),
+                    &b,
+                    &bob,
+                    child_id,
+                    &input.request_id,
+                    1
+                ),
+                Err(Error::Conflict(_))
+            ));
+            assert!(!issuer.called.load(Ordering::Acquire));
+            assert_eq!(issuer.state(), Some(fork_issuer::Slot::Held));
+            return;
+        }
+        journal.append(1, start(1)).await.unwrap();
+
+        // A second real child using the same budget cannot take the held slot.
+        let sibling_ref = a
+            .begin_remote_session_ref(
+                &alice,
+                "fork-sibling",
+                &intent,
+                &ws_a.id,
+                Some(&parent.id),
+                &node_b,
+            )
+            .unwrap();
+        let sibling = b
+            .create_peer_session_idempotent(
+                &bob,
+                &issuer_a,
+                &ws_a.domain_id,
+                &ws_a.id,
+                &ws_a.name,
+                &node_a,
+                Some(&parent.id),
+                Some(&parent_branch.id),
+                &sibling_ref.operation_id,
+                &intent,
+                "sibling",
+                SessionBinding {
+                    working_directory: "/sibling".into(),
+                    tool_root: "/sibling".into(),
+                    ..binding()
+                },
+            )
+            .unwrap();
+        let si = make_input(&sibling.session.id, &sibling.branch);
+        a.resolve_remote_session_ref(
+            &alice,
+            &sibling_ref.id,
+            &issuer_b,
+            &ws_b.id,
+            &si.session_id,
+            &si.branch_id,
+        )
+        .unwrap();
+        prepare(&sibling_ref.id, si.clone()).unwrap();
+        let sf = bind(&sibling_ref.id, &si);
+        sf.advance(State::Prepared).unwrap();
+        sf.advance(State::Accepted).unwrap();
+        let sj = b
+            .activate(&bob, &si.session_id, &si.branch_id)
+            .unwrap()
+            .1
+            .with_sponsored_funding(sf)
+            .unwrap();
+        sj.begin(TurnStart {
+            turn_id: 1,
+            prompt: "review task".into(),
+            identity: identity.clone(),
+        })
+        .await
+        .unwrap();
+        sj.append(
+            1,
+            JournalEntry::AuthoritySegmentStarted {
+                segment: AuthoritySegment {
+                    evidence: Some(Box::new(
+                        si.participant
+                            .as_ref()
+                            .unwrap()
+                            .authority_segment_evidence()
+                            .unwrap(),
+                    )),
+                    ..segment.clone()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        sj.append(1, model(1)).await.unwrap();
+        assert!(matches!(
+            sj.append(1, start(1)).await,
+            Err(Error::Limit("issuer shared budget exhausted"))
+        ));
+
+        assert!(matches!(
+            journal.append(1, start(1)).await,
+            Err(Error::Conflict("sponsored model attempt already started"))
+        ));
+        assert!(matches!(
+            aw_store::sponsored_fork::settle(
+                &fork_issuer::LastSlot::new(&other),
+                &b,
+                &bob,
+                child_id,
+                &input.request_id,
+                1
+            ),
+            Err(Error::Denied("settlement requires original budget issuer"))
+        ));
+        let settle = || {
+            aw_store::sponsored_fork::settle(
+                issuer.as_ref(),
+                &b,
+                &bob,
+                child_id,
+                &input.request_id,
+                1,
+            )
+        };
+        assert!(
+            matches!(settle(), Err(Error::Conflict(_))),
+            "in-flight is not zero usage"
+        );
+        assert_eq!(issuer.state(), Some(fork_issuer::Slot::Held));
+        journal
+            .append(
+                1,
+                JournalEntry::InvocationFinished {
+                    record: InvocationRecord {
+                        ordinal: 1,
+                        identity: identity.clone(),
+                        tool_declarations: None,
+                        outcome: "response_received".into(),
+                        meta: Some(CompletionMeta {
+                            finish_reason: "stop".into(),
+                            usage: Usage {
+                                input_tokens: Some(3),
+                                output_tokens: Some(2),
+                            },
+                        }),
+                        usage_verified: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        journal.append(1, model(2)).await.unwrap();
+        assert!(matches!(
+            journal.append(1, start(2)).await,
+            Err(Error::Limit("issuer shared budget exhausted"))
+        ));
+        accounts.revoke(&identity.account_id).unwrap();
+        assert!(matches!(
+            journal.append(1, start(2)).await,
+            Err(Error::Denied(_))
+        ));
         b.revoke_session_participation(&bob, child_id, &identity.actor)
             .unwrap();
+        issuer.expired.store(true, Ordering::Release);
+        settle().unwrap();
+        settle().unwrap(); // issuer receives the same key and factual evidence
+        assert_eq!(issuer.state(), Some(fork_issuer::Slot::Charged));
         let inspected = b
             .actor_input_inspect(
                 &bob,
                 child_id,
                 &input.request_id,
                 input.writer_epoch,
-                "not funded",
+                "inspected after issuer settlement",
             )
             .unwrap();
         assert_eq!(inspected.sponsorship, prepared.sponsorship);

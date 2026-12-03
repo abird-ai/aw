@@ -2567,30 +2567,10 @@ fn stranger_receipt_lookup_cannot_reveal_owner_request() {
 }
 
 #[cfg(unix)]
-struct Temp(PathBuf);
+#[path = "support/temp.rs"]
+mod temp;
 #[cfg(unix)]
-impl Temp {
-    fn new() -> Self {
-        use std::os::unix::fs::DirBuilderExt;
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "aw-store-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .unwrap();
-        Self(path)
-    }
-}
-#[cfg(unix)]
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use temp::Temp;
 
 fn turn_children_owner(origin: &AgentBindingInfo) -> AgentExecutionBinding {
     AgentExecutionBinding::from_trusted_host(
