@@ -14111,13 +14111,13 @@ async fn aw_p6_9d2b2b2_model_agent_settled_future_pause_persists_restart_until_e
     assert_eq!(prepared.state, InputAdmissionState::Prepared);
 }
 
-mod native_authored_read {
+mod native_tool_ports {
     use super::*;
     use serde_json::{json, Value};
     use std::sync::OnceLock;
     use tokio::sync::Notify;
 
-    struct Script(Arc<AtomicUsize>);
+    struct Script(Arc<AtomicUsize>, ToolCall);
     impl Provider for Script {
         fn supports_tools(&self) -> bool {
             true
@@ -14145,11 +14145,7 @@ mod native_authored_read {
                             finish_reason: "tool_calls".into(),
                             ..Default::default()
                         },
-                        tool_calls: vec![ToolCall {
-                            id: "parent-1".into(),
-                            name: "parent_read".into(),
-                            arguments: json!({"parallel": true}),
-                        }],
+                        tool_calls: vec![self.1.clone()],
                         provider_context: None,
                     });
                 }
@@ -14158,7 +14154,7 @@ mod native_authored_read {
                     .filter(|m| m.role == Role::Tool)
                     .collect::<Vec<_>>();
                 assert_eq!(results.len(), 1, "child must not become a provider result");
-                assert_eq!(results[0].tool_call_id.as_deref(), Some("parent-1"));
+                assert_eq!(results[0].tool_call_id.as_deref(), Some(self.1.id.as_str()));
                 sink("done")?;
                 Ok(ModelReply {
                     meta: CompletionMeta {
@@ -14177,6 +14173,161 @@ mod native_authored_read {
             description: "native fixture".into(),
             parameters: json!({"type":"object"}),
             effect: ToolEffect::Read,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_state_write_settles_or_reopens_without_replay() {
+        use aw_agent_core::publication;
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Boundary {
+            Complete,
+            Withdraw,
+            Reload,
+            LoseReceipt,
+        }
+        struct Decision {
+            writer: OnceLock<NativeStateWriter<String>>,
+            available: AtomicBool,
+            boundary: Boundary,
+            published: Notify,
+        }
+        impl Tool for Decision {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    effect: ToolEffect::Write,
+                    ..spec("accept_decision")
+                }
+            }
+            fn is_available(&self) -> bool {
+                self.available.load(Ordering::Acquire)
+            }
+            fn validate(&self, args: &Value) -> aw_agent_core::Result<()> {
+                if args == &json!({"decision": "retain"}) {
+                    Ok(())
+                } else {
+                    Err(Error::Denied("expected one bounded decision"))
+                }
+            }
+            fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+                Box::pin(async { Err(Error::Denied("requires original Write invocation")) })
+            }
+            fn execute_write<'a>(
+                &'a self,
+                mut call: NativeToolWrite<'a>,
+                args: &'a Value,
+            ) -> ToolFuture<'a> {
+                Box::pin(async move {
+                    let writer = self.writer.get().unwrap();
+                    let base = call.snapshot(writer).await?;
+                    if self.boundary == Boundary::Withdraw {
+                        self.available.store(false, Ordering::Release);
+                    }
+                    let generation = call
+                        .replace(writer, &base, args["decision"].as_str().unwrap().into())
+                        .await?;
+                    if self.boundary == Boundary::LoseReceipt {
+                        self.published.notify_one();
+                        return pending().await;
+                    }
+                    Ok(ToolOutput::text(format!("accepted revision {generation}")))
+                })
+            }
+        }
+
+        for boundary in [
+            Boundary::Complete,
+            Boundary::Withdraw,
+            Boundary::Reload,
+            Boundary::LoseReceipt,
+        ] {
+            let temp = Temp::new();
+            let rounds = Arc::new(AtomicUsize::new(0));
+            let state = Arc::new(publication::channel(String::new()).0);
+            let tool = Arc::new(Decision {
+                writer: OnceLock::new(),
+                available: AtomicBool::new(true),
+                boundary,
+                published: Notify::new(),
+            });
+            let (actor, session, branch) = {
+                let store = SessionStore::open(&temp.0).unwrap();
+                let mut agent = Agent::builder(
+                    Arc::new(Script(
+                        rounds.clone(),
+                        ToolCall {
+                            id: "decision-1".into(),
+                            name: "accept_decision".into(),
+                            arguments: json!({"decision":"retain"}),
+                        },
+                    )),
+                    AgentOptions::new("fixture", "m"),
+                )
+                .build()
+                .unwrap();
+                agent.register_host_tool(tool.clone()).unwrap();
+                let actor = agent.actor().clone();
+                let (session, branch) = store.create(&actor, "native decision", binding()).unwrap();
+                let (view, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
+                agent
+                    .load_history(view.history, Some(Arc::new(journal)))
+                    .unwrap();
+                let writer = agent
+                    .bind_state_writer(&actor, "accept_decision", state.clone())
+                    .unwrap();
+                assert!(tool.writer.set(writer).is_ok());
+                if boundary == Boundary::Reload {
+                    let (view, replacement) =
+                        store.activate(&actor, &session.id, &branch.id).unwrap();
+                    agent
+                        .load_history(view.history, Some(Arc::new(replacement)))
+                        .unwrap();
+                }
+                let prompt = agent.prompt("retain decision", pending::<()>(), |_| Ok(()));
+                if boundary == Boundary::LoseReceipt {
+                    // Drop the original callback and Store after the swap, before ToolFinished.
+                    tokio::select! { _ = tool.published.notified() => {}, t = prompt => panic!("unexpected return: {t:?}") }
+                } else {
+                    let turn = prompt.await.unwrap();
+                    assert_eq!(
+                        turn.outcome == Outcome::Completed,
+                        boundary == Boundary::Complete,
+                        "{boundary:?}: {:?}",
+                        turn.error
+                    );
+                }
+                (actor, session.id, branch.id)
+            };
+            let reopened = SessionStore::open(&temp.0).unwrap();
+            let (view, _) = reopened.activate(&actor, &session, &branch).unwrap();
+            let turn = &view.history.turns[0];
+            let [receipt] = turn.tool_records.as_slice() else {
+                panic!("expected the original Write")
+            };
+            assert_eq!(receipt.call.id, "decision-1");
+            if boundary == Boundary::Complete {
+                assert_eq!(receipt.status, ToolStatus::Succeeded);
+                assert_eq!(
+                    receipt.output.as_ref().unwrap().content,
+                    "accepted revision 1"
+                );
+            } else {
+                assert_eq!(receipt.status, ToolStatus::Interrupted);
+                assert!(receipt.output.is_none() && turn.needs_reconciliation);
+            }
+            let committed = matches!(boundary, Boundary::Complete | Boundary::LoseReceipt);
+            let actual = state.current().unwrap();
+            assert_eq!(
+                (actual.generation, actual.value.as_str()),
+                if committed { (1, "retain") } else { (0, "") }
+            );
+            assert_eq!(
+                rounds.load(Ordering::SeqCst),
+                if boundary == Boundary::Complete { 2 } else { 1 }
+            );
         }
     }
 
@@ -14392,7 +14543,14 @@ mod native_authored_read {
                 result_ceiling,
             });
             let mut agent = Agent::builder(
-                Arc::new(Script(rounds.clone())),
+                Arc::new(Script(
+                    rounds.clone(),
+                    ToolCall {
+                        id: "parent-1".into(),
+                        name: "parent_read".into(),
+                        arguments: json!({"parallel": true}),
+                    },
+                )),
                 AgentOptions::new("fixture", "m"),
             )
             .tool_policy(ToolPolicy {

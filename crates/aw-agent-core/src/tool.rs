@@ -701,6 +701,16 @@ pub trait Tool: Send + Sync {
     ) -> ToolFuture<'a> {
         self.execute(ctx, arguments)
     }
+    /// Journaled fixed-host Write, without a claim route or authored children.
+    /// Other dispatch paths retain their original callback. A State-only Tool
+    /// should refuse direct `execute` rather than mutate without this port.
+    fn execute_write<'a>(
+        &'a self,
+        write: crate::NativeToolWrite<'a>,
+        arguments: &'a Value,
+    ) -> ToolFuture<'a> {
+        self.execute(write.into_context(), arguments)
+    }
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a>;
 }
 /// A trusted tool's scheduling hint is still untrusted computation over
@@ -725,6 +735,70 @@ pub struct ToolBindingSnapshot {
     pub effect: ToolEffect,
     pub claim_route: Option<ToolClaimRoute>,
     pub execution_site: String,
+}
+
+/// One host-selected Tool grant, pinned to its actor and process-local issuer.
+/// Equal portable binding fields from another Agent are not interchangeable.
+#[derive(Clone, Debug)]
+pub struct CapturedToolGrant {
+    issuer: WeakToolBindingAuthority,
+    registration: Weak<()>,
+    actor: PrincipalId,
+    binding: ToolBindingSnapshot,
+}
+
+impl CapturedToolGrant {
+    pub fn capture(
+        authority: &ToolBindingAuthority,
+        actor: &PrincipalId,
+        name: &str,
+    ) -> Result<Self> {
+        let view = authority.view()?;
+        let entry = view.permitted_entry(actor, name)?;
+        Ok(Self {
+            registration: Arc::downgrade(&entry.registration),
+            binding: view.snapshot_of(actor, entry)?,
+            issuer: authority.downgrade(),
+            actor: actor.clone(),
+        })
+    }
+
+    pub fn actor(&self) -> &PrincipalId {
+        &self.actor
+    }
+
+    pub fn binding(&self) -> &ToolBindingSnapshot {
+        &self.binding
+    }
+
+    pub(crate) fn require_registration(&self, registry: &ToolRegistry) -> Result<()> {
+        if registry
+            .tools
+            .get(&self.binding.name)
+            .is_some_and(|entry| self.registration.as_ptr() == Arc::as_ptr(&entry.registration))
+        {
+            Ok(())
+        } else {
+            Err(Error::Denied(
+                "Tool grant registration differs from dispatch",
+            ))
+        }
+    }
+
+    /// Short synchronous owner commit; never await or reenter the authority.
+    pub fn with_revalidated_binding<T>(
+        &self,
+        authority: &ToolBindingAuthority,
+        actor: &PrincipalId,
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if actor != &self.actor || !self.issuer.belongs_to(authority) {
+            return Err(Error::Denied(
+                "Tool grant actor or issuing authority changed",
+            ));
+        }
+        authority.with_revalidated_binding(actor, &self.binding, commit)
+    }
 }
 
 /// Exact grant snapshot for a host capability that is intentionally not in the
@@ -762,6 +836,9 @@ impl ToolSource {
             id: "trusted-host".into(),
             epoch: 1,
         }
+    }
+    pub(crate) fn is_trusted_host(&self) -> bool {
+        self.kind == SourceKind::Host && self.id == "trusted-host" && self.epoch == 1
     }
     pub fn kind_label(&self) -> &'static str {
         match self.kind {
@@ -983,6 +1060,10 @@ pub(crate) struct RegisteredTool {
     claim_route: Option<ToolClaimRoute>,
 }
 impl RegisteredTool {
+    fn allowed(&self, actor: &PrincipalId, policy: &ToolPolicy) -> bool {
+        self.tool.is_available() && policy.allows_registration(actor, self)
+    }
+
     fn capability(&self) -> Result<Capability<'_>> {
         Capability::new(
             &self.spec.name,
@@ -1014,7 +1095,7 @@ impl ToolRegistry {
         let spec = tool.spec();
         let claim_route = tool.claim_route();
         if claim_route.is_some()
-            && (source != ToolSource::trusted_host()
+            && (!source.is_trusted_host()
                 || !matches!(
                     (claim_route, &spec.effect),
                     (
@@ -1117,14 +1198,14 @@ impl ToolRegistry {
             .filter(|item| {
                 selection.is_none_or(|selection| selection.entries.contains_key(&item.spec.name))
             })
-            .filter(|item| item.tool.is_available() && policy.allows_registration(actor, item))
+            .filter(|item| item.allowed(actor, policy))
             .map(|item| item.spec.clone())
             .collect()
     }
     pub fn allows(&self, actor: &PrincipalId, policy: &ToolPolicy, name: &str) -> bool {
         self.tools
             .get(name)
-            .is_some_and(|item| item.tool.is_available() && policy.allows_registration(actor, item))
+            .is_some_and(|item| item.allowed(actor, policy))
     }
     /// Every actual tool admission, dispatch and post-effect disclosure must
     /// recheck BOTH the trusted current ToolPolicy and the Actor Envelope.
@@ -1138,8 +1219,7 @@ impl ToolRegistry {
         gate: Option<&dyn crate::control::AgentStepGate>,
     ) -> bool {
         self.tools.get(name).is_some_and(|item| {
-            item.tool.is_available()
-                && policy.allows_registration(actor, item)
+            item.allowed(actor, policy)
                 && gate.is_none_or(|g| g.allow_tool(name, &item.source, &item.spec.effect).is_ok())
         })
     }
@@ -1659,6 +1739,43 @@ struct BindingView {
     publication_revision: u64,
 }
 
+impl BindingView {
+    fn permitted_entry(&self, actor: &PrincipalId, name: &str) -> Result<&RegisteredTool> {
+        self.registry
+            .tools
+            .get(name)
+            .filter(|entry| entry.allowed(actor, &self.policy))
+            .ok_or(Error::Denied("tool is not currently permitted"))
+    }
+
+    fn snapshot_of(
+        &self,
+        actor: &PrincipalId,
+        entry: &RegisteredTool,
+    ) -> Result<ToolBindingSnapshot> {
+        let site = &self.policy.execution_site;
+        let key = binding_key(
+            actor,
+            &entry.spec.name,
+            &entry.source,
+            &entry.spec.effect,
+            site,
+        );
+        Ok(ToolBindingSnapshot {
+            name: entry.spec.name.clone(),
+            registry_revision: entry.registered_revision,
+            authority_revision: *self
+                .generations
+                .get(&key)
+                .ok_or(Error::Denied("tool grant generation unavailable"))?,
+            source: entry.source.clone(),
+            effect: entry.spec.effect.clone(),
+            claim_route: entry.claim_route,
+            execution_site: site.clone(),
+        })
+    }
+}
+
 /// Read-only live view of the current tool registry + grants for long-lived
 /// host services such as Job execution. It can never register or grant tools.
 struct ToolBindingAuthorityInner {
@@ -1739,7 +1856,7 @@ impl ToolBindingAuthority {
             .tools
             .get(parent)
             .ok_or(Error::Denied("authored parent is not registered"))?;
-        if parent_entry.source != ToolSource::trusted_host() || parent_entry.claim_route.is_some() {
+        if !parent_entry.source.is_trusted_host() || parent_entry.claim_route.is_some() {
             return Err(Error::Denied(
                 "authored Read requires native non-claim parent",
             ));
@@ -1756,7 +1873,7 @@ impl ToolBindingAuthority {
                 .ok_or(Error::Denied("authored Read target is not registered"))?;
             if parent == target
                 || Arc::ptr_eq(&parent_entry.tool, &entry.tool)
-                || entry.source != ToolSource::trusted_host()
+                || !entry.source.is_trusted_host()
                 || entry.claim_route.is_some()
                 || entry.spec.effect != ToolEffect::Read
             {
@@ -1845,11 +1962,28 @@ impl ToolBindingAuthority {
                 })
             })
             .collect::<BTreeSet<_>>();
-        let previous = std::mem::take(&mut view.generations);
+        let previous = &view.generations;
         let mut generations = BTreeMap::new();
         let mut next_generation = view.next_generation;
         for key in current {
-            let generation = if let Some(existing) = previous.get(&key) {
+            // Sibling Agent registries can publish different implementations
+            // with the same name and local revision under this shared issuer.
+            let registration = |registry: &ToolRegistry| {
+                registry
+                    .tools
+                    .get(&key.name)
+                    .filter(|entry| {
+                        binding_source_key(entry.source.kind) == key.source_kind
+                            && entry.source.id == key.source_id
+                            && entry.source.epoch == key.source_epoch
+                            && binding_effect_key(&entry.spec.effect) == key.effect
+                    })
+                    .map(|entry| Arc::as_ptr(&entry.registration))
+            };
+            let generation = if let Some(existing) = previous
+                .get(&key)
+                .filter(|_| registration(&view.registry) == registration(registry))
+            {
                 *existing
             } else {
                 next_generation = next_generation
@@ -1873,46 +2007,21 @@ impl ToolBindingAuthority {
         Ok(())
     }
 
-    pub fn permitted_bindings(&self, actor: &PrincipalId) -> Result<Vec<ToolBindingSnapshot>> {
-        let view = self
-            .inner
+    fn view(&self) -> Result<std::sync::RwLockReadGuard<'_, BindingView>> {
+        self.inner
             .view
             .read()
-            .map_err(|_| Error::Denied("tool binding authority poisoned"))?;
-        let mut out = Vec::new();
-        for name in view.registry.tools.keys() {
-            if !view.registry.allows(actor, &view.policy, name) {
-                continue;
-            }
-            let source = view
-                .registry
-                .source_of(name)
-                .ok_or(Error::Denied("tool source unavailable"))?
-                .clone();
-            let effect = view
-                .registry
-                .effect_of(name)
-                .ok_or(Error::Denied("tool effect unavailable"))?
-                .clone();
-            let key = binding_key(actor, name, &source, &effect, &view.policy.execution_site);
-            let authority_revision = *view
-                .generations
-                .get(&key)
-                .ok_or(Error::Denied("tool grant generation unavailable"))?;
-            out.push(ToolBindingSnapshot {
-                name: name.clone(),
-                registry_revision: view
-                    .registry
-                    .binding_revision(name)
-                    .ok_or(Error::Denied("tool registry binding unavailable"))?,
-                authority_revision,
-                source,
-                effect,
-                claim_route: view.registry.claim_route_of(name),
-                execution_site: view.policy.execution_site.clone(),
-            });
-        }
-        Ok(out)
+            .map_err(|_| Error::Denied("tool binding authority poisoned"))
+    }
+
+    pub fn permitted_bindings(&self, actor: &PrincipalId) -> Result<Vec<ToolBindingSnapshot>> {
+        let view = self.view()?;
+        view.registry
+            .tools
+            .values()
+            .filter(|entry| entry.allowed(actor, &view.policy))
+            .map(|entry| view.snapshot_of(actor, entry))
+            .collect()
     }
 
     pub fn permitted_binding(
@@ -1920,41 +2029,8 @@ impl ToolBindingAuthority {
         actor: &PrincipalId,
         name: &str,
     ) -> Result<ToolBindingSnapshot> {
-        let view = self
-            .inner
-            .view
-            .read()
-            .map_err(|_| Error::Denied("tool binding authority poisoned"))?;
-        if !view.registry.allows(actor, &view.policy, name) {
-            return Err(Error::Denied("tool is not currently permitted"));
-        }
-        let source = view
-            .registry
-            .source_of(name)
-            .ok_or(Error::Denied("tool source unavailable"))?
-            .clone();
-        let effect = view
-            .registry
-            .effect_of(name)
-            .ok_or(Error::Denied("tool effect unavailable"))?
-            .clone();
-        let key = binding_key(actor, name, &source, &effect, &view.policy.execution_site);
-        let authority_revision = *view
-            .generations
-            .get(&key)
-            .ok_or(Error::Denied("tool grant generation unavailable"))?;
-        Ok(ToolBindingSnapshot {
-            name: name.to_owned(),
-            registry_revision: view
-                .registry
-                .binding_revision(name)
-                .ok_or(Error::Denied("tool registry binding unavailable"))?,
-            authority_revision,
-            source,
-            effect,
-            claim_route: view.registry.claim_route_of(name),
-            execution_site: view.policy.execution_site.clone(),
-        })
+        let view = self.view()?;
+        view.snapshot_of(actor, view.permitted_entry(actor, name)?)
     }
 
     /// Capture one exact current capability that is intentionally not a
@@ -2652,6 +2728,13 @@ mod binding_authority_tests {
         let current = authority.permitted_binding(&actor, "one").unwrap();
         assert_eq!(original, current);
         authority.revalidate(&actor, &original).unwrap();
+
+        let mut replacement = ToolRegistry::default();
+        replacement.register(Arc::new(ReadTool("one"))).unwrap();
+        authority.publish(&replacement, &policy).unwrap();
+        assert!(authority.revalidate(&actor, &original).is_err());
+        authority.publish(&registry, &policy).unwrap();
+        assert!(authority.revalidate(&actor, &original).is_err());
     }
 
     #[tokio::test]

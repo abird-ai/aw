@@ -11,7 +11,9 @@ use aw_agent_kernel::{
 use futures_util::{stream::FuturesUnordered, StreamExt};
 
 mod authored_read;
+mod native_write;
 pub use authored_read::NativeReadPort;
+pub use native_write::{NativeStateWriter, NativeToolWrite};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -423,11 +425,16 @@ impl TurnAccess<'_> {
         reader.revalidate()
     }
 
-    fn check_tool(&self, name: &str, revision: Option<RevisionEvidence<'_>>) -> Result<()> {
+    fn check_revision(&self, revision: Option<RevisionEvidence<'_>>) -> Result<()> {
         if let Some(revision) = revision {
             self.agent
                 .revalidate_tool_revision(revision, self.identity, self.gate)?;
         }
+        Ok(())
+    }
+
+    fn check_tool(&self, name: &str, revision: Option<RevisionEvidence<'_>>) -> Result<()> {
+        self.check_revision(revision)?;
         if !self.agent.tools.allows_bound(
             &self.identity.actor,
             &self.agent.tool_policy,
@@ -3459,9 +3466,9 @@ impl Agent {
                     let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
                         original, revised: &call, spec: &spec, source, effect,
                     });
-                    let entry = async {
+                    let entry = async |reader: &mut SelectionReader| {
                             // An acknowledged intent is not a grant to enter Tool code.
-                            access.check(&mut selection_reader).await?;
+                            access.check(reader).await?;
                             access.check_tool(&call.name, revision)?;
                             portable_trace.push(portable_step(machine.start_effect(true))?);
                             Ok::<ToolContext, Error>(ToolContext {
@@ -3489,7 +3496,7 @@ impl Agent {
                                 })
                     };
                     let output = if let Some(scope) = authored_scope.as_deref() {
-                        match controlled(entry, cancel.as_mut(), tool_deadline).await {
+                        match controlled(entry(&mut selection_reader), cancel.as_mut(), tool_deadline).await {
                             Ok(context) => {
                                 let mut read = NativeReadPort::new(
                                     &access, scope, &call, context.clone(), &mut selection_reader,
@@ -3511,8 +3518,18 @@ impl Agent {
                         }
                     } else {
                         controlled(async {
-                            let context = entry.await?;
-                            tool.execute(context, &call.arguments).await
+                            let context = entry(&mut selection_reader).await?;
+                            if context.effect == ToolEffect::Write && self.frozen_harness.is_none()
+                                && self.journal.is_some() && context.source.is_trusted_host()
+                                && self.tools.claim_route_of(&call.name).is_none()
+                            {
+                                tool.execute_write(NativeToolWrite {
+                                    context, access: &access, reader: &mut selection_reader,
+                                    name: &call.name, revision, deadline: tool_deadline,
+                                }, &call.arguments).await
+                            } else {
+                                tool.execute(context, &call.arguments).await
+                            }
                         }, cancel.as_mut(), tool_deadline).await
                     };
                     drop(guard);

@@ -28,7 +28,7 @@ impl LiveSourceTool {
         self.evidence.revalidate(&self.authority).is_ok()
             && self.constructor.as_ref().is_none_or(|binding| {
                 self.authority
-                    .revalidate(&self.evidence.actor, binding)
+                    .revalidate(self.evidence.grant.actor(), binding)
                     .is_ok()
             })
     }
@@ -36,11 +36,11 @@ impl LiveSourceTool {
     pub(crate) async fn wait_until_not_live(&self) {
         let peer = self
             .authority
-            .wait_until_not_live(&self.evidence.actor, self.evidence.binding());
+            .wait_until_not_live(self.evidence.grant.actor(), self.evidence.binding());
         if let Some(constructor) = &self.constructor {
             tokio::select! {
                 _ = peer => {},
-                _ = self.authority.wait_until_not_live(&self.evidence.actor, constructor) => {},
+                _ = self.authority.wait_until_not_live(self.evidence.grant.actor(), constructor) => {},
             }
         } else {
             peer.await;
@@ -64,7 +64,7 @@ impl<A: SandboxEffectAuthority> SourceToolAuthority<A> {
         evidence: AuthenticatedToolGrantEvidence,
     ) -> Result<Self> {
         let policy = source.policy();
-        if evidence.actor != policy.actor
+        if evidence.grant.actor() != &policy.actor
             || evidence.resource_scope != policy.sandbox_ref
             || !matches!(
                 evidence.binding().effect,
@@ -102,7 +102,7 @@ impl<A: SandboxEffectAuthority> SourceToolAuthority<A> {
     /// Bind the existing Actor Envelope for direct runtime dispatch.
     pub fn for_invocation(mut self, ctx: aw_agent_core::ToolContext) -> Result<Self> {
         let binding = self.tool.evidence.binding();
-        if self.tool.evidence.actor != ctx.actor
+        if self.tool.evidence.grant.actor() != &ctx.actor
             || ctx.identity.actor != ctx.actor
             || binding.source != ctx.source
             || binding.effect != ctx.effect
@@ -125,7 +125,7 @@ impl<A: SandboxEffectAuthority> SourceToolAuthority<A> {
         constructor: aw_agent_core::tool::ToolBindingSnapshot,
     ) -> Result<Self> {
         let binding = self.tool.evidence.binding();
-        if self.tool.evidence.actor != ctx.actor
+        if self.tool.evidence.grant.actor() != &ctx.actor
             || ctx.identity.actor != ctx.actor
             || ctx.effect != ToolEffect::Control
             || ctx.source != constructor.source
@@ -180,13 +180,13 @@ impl<A: SandboxEffectAuthority> SandboxEffectAuthority for SourceToolAuthority<A
                     .as_ref()
                     .ok_or(Error::Denied("source Graph has no Actor invocation"))?;
                 return self.tool.authority.with_revalidated_bindings(
-                    &self.tool.evidence.actor,
+                    self.tool.evidence.grant.actor(),
                     &bindings,
                     || ctx.with_peer_tool_commits(&bindings, admit),
                 );
             }
             self.tool.authority.with_revalidated_binding(
-                &self.tool.evidence.actor,
+                self.tool.evidence.grant.actor(),
                 self.tool.evidence.binding(),
                 || match &self.invocation {
                     Some(ctx) => ctx.with_peer_tool_commit(self.tool.evidence.binding(), admit),

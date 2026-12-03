@@ -1574,11 +1574,34 @@ the registered owner's actual Arc, including preexisting Weak handles. Nested
 application aliases, logical users and checkpoints remain the original owner's
 responsibility; handle withdrawal does not prove physical state retirement.
 
-This native slice adds no value port, state sequence/CAS, migration, authority grant
-or wire schema. Actual per-Agent isolation, current authorized reads/writes and
-compatibility of overlapping writers still need a concrete original owner. Native
-Hook activation retains unchanged non-Hook references/dependencies and existing
-drain rules; this does not enable live State replacement.
+### Fixed-host native State values
+
+After attaching its journal, a host may bind one registered Write Tool to an
+application-owned `Arc<Publisher<T>>` with `Agent::bind_state_writer`. The host
+allocates one publisher per isolated instance; binding does not copy State.
+Give the Tool the resulting `NativeStateWriter<T>`, not the publisher. In its
+`Tool::execute_write` callback, it can derive one replacement from immutable State:
+
+```rust
+let base = call.snapshot(writer).await?;
+let next = decide(&base.value, arguments)?;
+let generation = call.replace(writer, &base, next).await?;
+```
+
+Both operations check the original journal instance and Session/branch, admitted
+access, actor, issuer, current Tool grant and Actor Envelope when present. The
+synchronous swap additionally checks the owner's exact snapshot, cancellation
+and deadline. Prepare the replacement outside the owner lock. Revoking and
+regranting the Tool, or loading another journal, does not revive an old writer.
+The returned generation describes the process-local value, not a durable receipt.
+
+The original Tool intent precedes the callback. If the owner disappears after a
+swap but before the receipt, the journal reports an interrupted Write requiring
+inspection; it neither rebuilds the value nor repeats the swap. State-only Tools
+must refuse ordinary `execute` rather than falling back to an unfenced mutation.
+No wire format, durable State or credential is implied. Adopted harnesses cannot
+use this fixed-host port: they still need an exact prepared State dependency,
+and activation retains its existing drain rule.
 
 ### Implemented durable candidate metadata
 

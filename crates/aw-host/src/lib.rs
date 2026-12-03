@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use aw_agent_core::{
-    tool::{ToolBindingAuthority, ToolBindingSnapshot, WeakToolBindingAuthority},
+    tool::{CapturedToolGrant, ToolBindingAuthority, ToolBindingSnapshot},
     AgentBuilder, Error, PrincipalId, Result, ToolEffect, ToolPolicy,
 };
 use aw_policy::{EffectivePolicy, Strategy};
@@ -64,14 +64,12 @@ pub mod source_process;
 
 #[derive(Clone, Debug)]
 pub struct AuthenticatedToolGrantEvidence {
-    issuer: WeakToolBindingAuthority,
-    actor: PrincipalId,
+    grant: CapturedToolGrant,
     operation: String,
     target_domain: String,
     resource_scope: String,
     grant_scope: String,
     proof_ref: String,
-    binding: ToolBindingSnapshot,
 }
 
 impl AuthenticatedToolGrantEvidence {
@@ -87,10 +85,9 @@ impl AuthenticatedToolGrantEvidence {
         resource_scope: impl Into<String>,
         grant_scope: impl Into<String>,
     ) -> Result<Self> {
-        let binding = authority.permitted_binding(actor, tool_name)?;
+        let grant = CapturedToolGrant::capture(authority, actor, tool_name)?;
+        let binding = grant.binding();
         let value = Self {
-            issuer: authority.downgrade(),
-            actor: actor.clone(),
             operation: operation.into(),
             target_domain: target_domain.into(),
             resource_scope: resource_scope.into(),
@@ -99,7 +96,7 @@ impl AuthenticatedToolGrantEvidence {
                 "tb:r{}:a{}",
                 binding.registry_revision, binding.authority_revision
             ),
-            binding,
+            grant,
         };
         value.as_policy_path().validate().map_err(|_| {
             Error::Denied("live tool binding cannot form bounded policy grant evidence")
@@ -108,7 +105,7 @@ impl AuthenticatedToolGrantEvidence {
     }
 
     pub fn revalidate(&self, authority: &ToolBindingAuthority) -> Result<()> {
-        self.with_revalidated_binding(authority, &self.actor, || Ok(()))
+        self.with_revalidated_binding(authority, self.grant.actor(), || Ok(()))
     }
 
     /// Fence a short owner commit with the original actor and live grant. The
@@ -119,37 +116,33 @@ impl AuthenticatedToolGrantEvidence {
         actor: &PrincipalId,
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        if actor != &self.actor || !self.issuer.belongs_to(authority) {
-            return Err(Error::Denied(
-                "Tool grant actor or issuing authority changed",
-            ));
-        }
-        authority.with_revalidated_binding(actor, &self.binding, commit)
+        self.grant
+            .with_revalidated_binding(authority, actor, commit)
     }
 
     pub fn binding(&self) -> &ToolBindingSnapshot {
-        &self.binding
+        self.grant.binding()
     }
 
     pub fn operation_context(&self) -> OperationContext<'_> {
         OperationContext {
             operation: &self.operation,
-            source_kind: match self.binding.source.kind_label() {
+            source_kind: match self.binding().source.kind_label() {
                 "host" => SourceKind::Host,
                 "mcp" => SourceKind::Mcp,
                 "extension" => SourceKind::Extension,
                 _ => unreachable!("ToolSource exposes a closed SourceKind"),
             },
-            source_id: &self.binding.source.id,
-            source_epoch: self.binding.source.epoch,
-            effect: match self.binding.effect {
+            source_id: &self.binding().source.id,
+            source_epoch: self.binding().source.epoch,
+            effect: match self.binding().effect {
                 ToolEffect::Read => Effect::Read,
                 ToolEffect::Write => Effect::Write,
                 ToolEffect::Process => Effect::Process,
                 ToolEffect::Control => Effect::Control,
                 ToolEffect::Unknown => Effect::Unknown,
             },
-            site: &self.binding.execution_site,
+            site: &self.binding().execution_site,
             target_domain: &self.target_domain,
             resource_scope: &self.resource_scope,
         }
@@ -159,11 +152,11 @@ impl AuthenticatedToolGrantEvidence {
         let operation = self.operation_context();
         AuthenticatedGrantPath {
             issuer: "host:tool-binding",
-            issuer_authority_epoch: self.binding.authority_revision,
+            issuer_authority_epoch: self.binding().authority_revision,
             grant_scope: &self.grant_scope,
             proof_ref: &self.proof_ref,
             subject: GrantSubject::DirectIdentity {
-                identity: self.actor.as_str(),
+                identity: self.grant.actor().as_str(),
             },
             restrictions: GrantRestrictions {
                 operation: operation.operation,
@@ -184,22 +177,22 @@ impl AuthenticatedToolGrantEvidence {
         let mut hash = Sha256::new();
         hash.update(b"aw-authenticated-tool-grant-v1\0");
         for part in [
-            self.actor.as_str().as_bytes(),
+            self.grant.actor().as_str().as_bytes(),
             self.operation.as_bytes(),
             self.target_domain.as_bytes(),
             self.resource_scope.as_bytes(),
             self.grant_scope.as_bytes(),
-            self.binding.name.as_bytes(),
-            self.binding.source.id.as_bytes(),
-            self.binding.execution_site.as_bytes(),
+            self.binding().name.as_bytes(),
+            self.binding().source.id.as_bytes(),
+            self.binding().execution_site.as_bytes(),
         ] {
             hash.update((part.len() as u64).to_be_bytes());
             hash.update(part);
         }
-        hash.update(self.binding.registry_revision.to_be_bytes());
-        hash.update(self.binding.authority_revision.to_be_bytes());
-        hash.update(self.binding.source.epoch.to_be_bytes());
-        hash.update([match self.binding.effect {
+        hash.update(self.binding().registry_revision.to_be_bytes());
+        hash.update(self.binding().authority_revision.to_be_bytes());
+        hash.update(self.binding().source.epoch.to_be_bytes());
+        hash.update([match self.binding().effect {
             ToolEffect::Read => 1,
             ToolEffect::Write => 2,
             ToolEffect::Process => 3,
