@@ -173,13 +173,13 @@ impl JobsTool {
         }
     }
 
-    fn filter(arguments: &Value) -> Result<Option<Value>> {
+    fn filter(arguments: &Value) -> Result<Option<&Value>> {
         let Some(filter) = arguments.get("filter").filter(|value| !value.is_null()) else {
             return Ok(None);
         };
         match filter {
             Value::String(value) if matches!(value.as_str(), "default" | "none") => {
-                Ok(Some(filter.clone()))
+                Ok(Some(filter))
             }
             Value::Object(object) => {
                 const ALLOWED: &[&str] = &[
@@ -227,7 +227,7 @@ impl JobsTool {
                     if tools.len() > 64
                         || tools.iter().any(|value| {
                             value.as_str().is_none_or(|tool| {
-                                tool.is_empty() || tool.len() > 128 || !seen.insert(tool.to_owned())
+                                tool.is_empty() || tool.len() > 128 || !seen.insert(tool)
                             })
                         })
                     {
@@ -236,7 +236,7 @@ impl JobsTool {
                         ));
                     }
                 }
-                Ok(Some(filter.clone()))
+                Ok(Some(filter))
             }
             _ => Err(Error::Denied("invalid Agent history filter")),
         }
@@ -690,14 +690,11 @@ impl Tool for JobsTool {
                         .await?
                 }
                 JobsKind::Read => {
-                    let reference = Self::reference(arguments, true)?.to_owned();
+                    let reference = Self::reference(arguments, true)?;
                     let position = Self::read_position(arguments);
-                    let view = Self::view(arguments)?.map(str::to_owned);
+                    let view = Self::view(arguments)?;
                     let filter = Self::filter(arguments)?;
-                    let cursor = arguments
-                        .get("cursor")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    let cursor = arguments.get("cursor").and_then(Value::as_str);
                     let requested_limit = arguments
                         .get("limit")
                         .and_then(Value::as_u64)
@@ -717,10 +714,10 @@ impl Tool for JobsTool {
                             .read(
                                 &ctx,
                                 AgentJobRead {
-                                    reference: reference.clone(),
-                                    view: view.clone(),
-                                    filter: filter.clone(),
-                                    cursor: cursor.clone(),
+                                    reference: reference.to_owned(),
+                                    view: view.map(str::to_owned),
+                                    filter: filter.cloned(),
+                                    cursor: cursor.map(str::to_owned),
                                     limit,
                                     wait_ms,
                                 },
@@ -737,7 +734,7 @@ impl Tool for JobsTool {
                     }
                     if filter.is_some()
                         || cursor.is_some()
-                        || view.as_deref().is_some_and(|view| {
+                        || view.is_some_and(|view| {
                             matches!(view, "messages" | "tool_calls" | "tool_outputs" | "trace")
                         })
                     {
@@ -745,7 +742,7 @@ impl Tool for JobsTool {
                             "Agent history fields are invalid for finite Job output",
                         ));
                     }
-                    let view = match view.as_deref() {
+                    let view = match view {
                         None => None,
                         Some("result") => Some(OutputStream::Result),
                         Some("stdout") => Some(OutputStream::Stdout),
@@ -759,7 +756,7 @@ impl Tool for JobsTool {
                             &ctx,
                             &host,
                             FiniteJobRead {
-                                reference: &reference,
+                                reference,
                                 view,
                                 position,
                                 limit: Some(limit),

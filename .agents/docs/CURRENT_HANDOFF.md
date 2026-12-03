@@ -12,8 +12,9 @@ Finite native and model-facing reads now share the legacy Job tool’s page sema
 in `aw-tools`: return the complete page when it fits, otherwise report the raw
 continuation and credit only the represented bytes. No change to retention or
 ACK authority. See the [live TODO](../plans/live-programmable-harness-2026-11-28/TODO.md#shared-retained-job-page-rendering)
-for the regression and results. The authored history consumer still encodes its
-`jobs_read` request by hand; typed Get already uses the original Read port.
+for the regression and results. The native history consumer now uses
+`JobsHistoryRead` and `JobsGet` through the same scoped Read port. Next candidate:
+check Agent-root history packing when one more row fits but its cursor does not.
 
 ## Auxiliary Prompt admission and cancellation — 2026-12-03
 

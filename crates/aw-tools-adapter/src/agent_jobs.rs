@@ -41,6 +41,56 @@ pub struct AgentJobGet {
     pub wait_ms: u64,
 }
 
+/// Projected Agent/Turn history rows, not raw Tool output or trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryView {
+    Messages,
+    ToolCalls,
+}
+
+/// One page through the registered `jobs_read` Tool. An omitted limit uses
+/// the host default; only Agent-root history accepts a continuation cursor.
+#[derive(Clone, Copy, Debug)]
+pub struct JobsHistoryRead<'a> {
+    pub reference: &'a str,
+    pub view: HistoryView,
+    pub cursor: Option<&'a str>,
+    pub limit: Option<usize>,
+}
+
+impl<'a> JobsHistoryRead<'a> {
+    pub fn new(reference: &'a str, view: HistoryView) -> Self {
+        Self {
+            reference,
+            view,
+            cursor: None,
+            limit: None,
+        }
+    }
+}
+
+impl aw_agent_core::AuthoredReadRequest for JobsHistoryRead<'_> {
+    const TOOL_NAME: &'static str = "jobs_read";
+
+    fn into_arguments(self) -> Result<Value> {
+        let view = match self.view {
+            HistoryView::Messages => "messages",
+            HistoryView::ToolCalls => "tool_calls",
+        };
+        let mut args = serde_json::json!({
+            "ref": crate::jobs_tools::job_reference(self.reference)?,
+            "view": view,
+        });
+        if let Some(cursor) = self.cursor {
+            args["cursor"] = cursor.into();
+        }
+        if let Some(limit) = self.limit {
+            args["limit"] = limit.into();
+        }
+        Ok(args)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentJobRead {
     pub reference: String,

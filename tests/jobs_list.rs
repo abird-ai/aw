@@ -6,6 +6,7 @@ use aw_agent_core::*;
 use aw_store::{SessionBinding, SessionStore};
 use aw_store_api::{AgentBindingInfo, SessionBackend as _};
 use aw_tools::filesystem::job_manager::OutputStream;
+use aw_tools_adapter::agent_jobs::{HistoryView, JobsHistoryRead};
 use aw_tools_adapter::{
     configure_with_runtime, finite_job_subscribe::FiniteJobSubscribe, job_host::JobHost,
     job_runtime::JobRuntime, jobs_list::JobsList, LocalToolOptions, ToolMode,
@@ -1510,11 +1511,11 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
             port: &'a mut NativeReadPort<'_>,
         ) -> ToolFuture<'a> {
             Box::pin(async move {
+                let reference = arguments["ref"]
+                    .as_str()
+                    .ok_or(Error::Denied("expected a settled Turn reference"))?;
                 let receipt = port
-                    .call_record(
-                        "jobs_read",
-                        json!({"ref": arguments["ref"], "view":"tool_calls"}),
-                    )
+                    .call_typed(JobsHistoryRead::new(reference, HistoryView::ToolCalls))
                     .await?;
                 let output = receipt
                     .output
@@ -1530,7 +1531,7 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
                 );
                 let request = aw_tools_adapter::JobsGet {
                     tail: Some(0), // Metadata only, even on a host with a default Process tail.
-                    ..aw_tools_adapter::JobsGet::new(arguments["ref"].as_str().unwrap())
+                    ..aw_tools_adapter::JobsGet::new(reference)
                 };
                 let status = port.call_typed(request).await?;
                 if !status.output.as_ref().is_some_and(|output| {
@@ -1674,6 +1675,10 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
         &ToolOutput::text("1 tool receipts")
     );
     assert_eq!(child.call.name, "jobs_read");
+    assert_eq!(
+        child.call.arguments,
+        json!({"ref": target_turn, "view": "tool_calls"})
+    );
     assert_eq!(child.status, ToolStatus::Succeeded);
     assert_eq!(status.call.name, "jobs_get");
     assert_eq!(
@@ -1777,6 +1782,27 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
     assert_eq!(
         serde_json::from_str::<Value>(&filtered.content).unwrap(),
         rows[1]
+    );
+
+    // Resume the same Agent's message projection at the cursor emitted by the Tool.
+    let summary_agent = agent_ref(&binding);
+    let messages = |cursor| {
+        JobsHistoryRead {
+            reference: &summary_agent,
+            view: HistoryView::Messages,
+            cursor,
+            limit: Some(1),
+        }
+        .into_arguments()
+        .unwrap()
+    };
+    let first = target.observe("jobs_read", messages(None)).await;
+    let (row, cursor) = continued(&first);
+    assert_eq!(serde_json::from_str::<Value>(row).unwrap()["role"], "user");
+    let last = target.observe("jobs_read", messages(Some(cursor))).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&last.content).unwrap()["role"],
+        "assistant"
     );
 
     // Captured second registration is not a current grant. First sibling's

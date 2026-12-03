@@ -74,8 +74,13 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 ### Shared retained Job page rendering
 
-- [x] `job_output`, finite `jobs_read` and native reads use `aw_tools::filesystem::job_manager::OutputPage::render`. EOF can fit without a continuation; partial text stops at a lossy UTF-8 boundary. Only the finite delivery owner records the returned raw prefix.
+- [x] `ec9d605` — `job_output`, finite `jobs_read` and native reads use `aw_tools::filesystem::job_manager::OutputPage::render`. EOF can fit without a continuation; partial text stops at a lossy UTF-8 boundary. Only the finite delivery owner records the returned raw prefix.
 - On `f9870d3`, reading the final 384 bytes as Base64 under a 512-byte budget incorrectly returned a shorter page and continuation. Locked/offline: shared renderer (2) and adapter library (359) tests passed, including the real read/ACK regression. Strict all-features library Clippy passed for both crates.
+
+### Native Jobs history reads
+
+- [x] `JobsHistoryRead` requests messages or redacted Tool calls through the existing typed Read port. The wire adapter borrows validated fields until the router needs ownership. No new grants, registration or journal format.
+- Locked/offline: `aw-cli --test jobs_list` (15) and `aw-tools-adapter --lib` (359) passed. The SQLite consumer checks persisted sibling arguments, grant revocation and a two-page Agent message read. Strict all-features Clippy for the affected libraries and Jobs integration passed.
 
 ### `414e127` — routing classifier disclosure and settlement
 
