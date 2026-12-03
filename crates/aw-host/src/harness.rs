@@ -674,6 +674,15 @@ impl<T> PreparedHarness<T> {
         self.route.as_ref()
     }
 
+    /// The frozen installation already owns the bundle, snapshot and every checked selection.
+    #[cfg(feature = "service")]
+    pub(crate) fn custody(&self) -> Arc<dyn Send + Sync>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.installed.clone()
+    }
+
     /// The trusted host's original concrete handles, with their normal contracts.
     pub fn components(&self) -> &T {
         &self.installed.components

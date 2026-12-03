@@ -37,7 +37,7 @@ impl<T: Send + Sync + 'static> From<crate::harness::PreparedHarness<T>>
             loop_strategy: prepared.loop_strategy().cloned(),
             toolset: prepared.toolset().cloned(),
             route: prepared.route().cloned(),
-            custody: Arc::new(prepared),
+            custody: prepared.custody(),
         }
     }
 }
@@ -159,32 +159,25 @@ impl Harnesses<'_> {
         let limits = candidate.definition.limits.try_into().map_err(
             |error: aw_control::ValidationError| aw_agent_core::Error::Config(error.to_string()),
         )?;
-        let mut installation = match prepared.ordered_hooks() {
-            Some(hooks) => agent.prepare_frozen_harness_with_hooks(
-                pin.clone(),
-                instructions,
-                limits,
-                hooks.to_vec(),
-                Arc::new(prepared.clone()),
-            )?,
-            None => {
-                agent.prepare_frozen_harness(pin.clone(), instructions, limits, prepared.clone())?
-            }
-        };
+        let mut installation = agent.prepare_frozen_harness_with_hooks(
+            pin.clone(),
+            instructions,
+            limits,
+            prepared.ordered_hooks().unwrap_or_default().to_vec(),
+            prepared.custody(),
+        )?;
         if let Some(program) = prepared.context_program() {
             installation =
-                installation.with_context_program(program.clone(), Arc::new(prepared.clone()))?;
+                installation.with_context_program(program.clone(), prepared.custody())?;
         }
         if let Some(strategy) = prepared.loop_strategy() {
-            installation =
-                installation.with_loop_strategy(strategy.clone(), Arc::new(prepared.clone()))?;
+            installation = installation.with_loop_strategy(strategy.clone(), prepared.custody())?;
         }
         if let Some(toolset) = prepared.toolset() {
-            installation =
-                installation.with_toolset(toolset.clone(), Arc::new(prepared.clone()))?;
+            installation = installation.with_toolset(toolset.clone(), prepared.custody())?;
         }
         if let Some(route) = prepared.route() {
-            installation = installation.with_route(route.clone(), Arc::new(prepared.clone()))?;
+            installation = installation.with_route(route.clone(), prepared.custody())?;
         }
         let binding = self.store.host_harness_bind_native(
             context.caller,
@@ -232,7 +225,7 @@ impl Harnesses<'_> {
                 loop_strategy: prepared.loop_strategy(),
                 toolset: prepared.toolset(),
                 route: prepared.route(),
-                custody: Arc::new(prepared.clone()),
+                custody: prepared.custody(),
             }),
             agent,
         )
