@@ -3,6 +3,7 @@
 use aw_agent_core::tool::ToolBindingAuthority;
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
+    publication::{self, Publisher, Version},
     AccountDescriptor, ContextFuture, ContextInput, ContextProgram, ContextProjection, EventKey,
     Extension, ExtensionRegistry, LoopStrategy, Message, PrincipalId, ProviderAccounts,
     ProviderSelection, StateContract, StateScope, ToolParallelism, ToolSelection, View,
@@ -17,7 +18,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc,
     },
 };
 
@@ -151,13 +152,28 @@ impl ContextProgram for NativeContext {
 }
 
 struct NativeMemory {
-    value: Mutex<(u64, Vec<String>)>,
+    decisions: Publisher<Vec<String>>,
     reads: Arc<AtomicUsize>,
 }
 impl NativeMemory {
-    fn snapshot(&self) -> (u64, Vec<String>) {
+    fn new(reads: Arc<AtomicUsize>) -> Self {
+        let (decisions, _) = publication::channel(vec!["retain the accepted decision".into()]);
+        Self { decisions, reads }
+    }
+
+    fn snapshot(&self) -> Arc<Version<Vec<String>>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        self.value.lock().unwrap().clone()
+        self.decisions.current().unwrap()
+    }
+
+    fn accept(&self, base: &Version<Vec<String>>, decision: &str) -> aw_agent_core::Result<u64> {
+        self.decisions
+            .update_from(base, |current| {
+                let mut next = current.clone();
+                next.push(decision.to_owned());
+                Ok((next, ()))
+            })
+            .map(|(generation, ())| generation)
     }
 }
 
@@ -356,10 +372,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let handler_calls = Arc::new(AtomicUsize::new(0));
     let state_reads = Arc::new(AtomicUsize::new(0));
     let context_calls = Arc::new(AtomicUsize::new(0));
-    let original_state = Arc::new(NativeMemory {
-        value: Mutex::new((11, vec!["retain the accepted decision".into()])),
-        reads: state_reads.clone(),
-    });
+    let original_state = Arc::new(NativeMemory::new(state_reads.clone()));
     let state_contract = StateContract {
         owner: "example.memory-owner".into(),
         namespace: "project-decisions".into(),
@@ -956,10 +969,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         semantic_contract: "accepted-decisions-v2".into(),
         ..state_contract.clone()
     };
-    let next_state_owner = Arc::new(NativeMemory {
-        value: Mutex::new((11, vec!["retain the accepted decision".into()])),
-        reads: state_reads.clone(),
-    });
+    let next_state_owner = Arc::new(NativeMemory::new(state_reads.clone()));
     let (next_hook, next_state) = root
         .register("example.native", Some(1), |registration| {
             let hook = registration.hook(
@@ -1122,19 +1132,27 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
     assert_eq!(state_reads.load(Ordering::Relaxed), 0);
     assert_eq!(context_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        *original_state.value.lock().unwrap(),
-        (11, vec!["retain the accepted decision".into()])
-    );
 
     // Native use is explicit, after preparation, through the original typed
-    // interfaces. The View consumes an already-authorized host projection.
+    // interfaces. Equal values and sequences are not interchangeable owners.
     let native = prepared.components();
+    let base = native.state.snapshot();
+    assert_eq!(base.value, ["retain the accepted decision"]);
+    assert_eq!(base.generation, 0);
+    assert!(matches!(
+        next_state_owner.accept(&base, "wrong owner"),
+        Err(aw_agent_core::Error::Conflict(_))
+    ));
+    assert_eq!(native.state.accept(&base, "keep history").unwrap(), 1);
+    assert!(matches!(
+        native.state.accept(&base, "stale decision"),
+        Err(aw_agent_core::Error::Conflict(_))
+    ));
     assert_eq!(
-        native.state.snapshot(),
-        (11, vec!["retain the accepted decision".into()])
+        native.state.snapshot().value,
+        ["retain the accepted decision", "keep history"]
     );
-    assert_eq!(state_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(next_state_owner.snapshot().generation, 0);
     let decision = root
         .event_types()
         .reader()

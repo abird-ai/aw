@@ -152,12 +152,20 @@ impl<T> Publisher<T> {
         self.update_if(None, false, update)
     }
 
-    /// CAS-style publication for a successor already staged against one exact
-    /// immutable generation. A mismatch never invokes the mutator. Quiescent
-    /// withdrawal also releases the stale publication slot before returning.
+    /// Publish only if `base` is still this publisher's current snapshot.
+    /// A stale or foreign snapshot never enters the mutator, even at the same
+    /// generation. Snapshot identity is process-local and does not grant access.
+    pub fn update_from<R>(
+        &self,
+        base: &Version<T>,
+        update: impl FnOnce(&T) -> Result<(T, R)>,
+    ) -> Result<(u64, R)> {
+        self.update_if(Some(base), false, update)
+    }
+
     pub(crate) fn update_if<R>(
         &self,
-        expected_generation: Option<u64>,
+        base: Option<&Version<T>>,
         reclaim_stale: bool,
         update: impl FnOnce(&T) -> Result<(T, R)>,
     ) -> Result<(u64, R)> {
@@ -167,8 +175,8 @@ impl<T> Publisher<T> {
             Error::Storage("publication writer poisoned")
         })?;
         check(&self.available)?;
-        if expected_generation.is_some_and(|expected| expected != writer.current.generation) {
-            return Err(Error::Conflict("published generation changed"));
+        if base.is_some_and(|base| !std::ptr::eq(base, writer.current.as_ref())) {
+            return Err(Error::Conflict("publication snapshot is not current"));
         }
         let _panic = PanicFence(&self.available);
         let generation = writer

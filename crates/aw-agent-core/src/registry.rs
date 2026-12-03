@@ -96,7 +96,7 @@ pub(crate) struct StagedRegistry<T> {
 }
 
 pub(crate) struct RegistryStage<T, R> {
-    base_revision: u64,
+    base: Arc<publication::Version<T>>,
     next: T,
     result: R,
 }
@@ -131,7 +131,7 @@ where
         let (next, result) = build(&current.value, next_revision)?;
         validate(&next)?;
         Ok(RegistryStage {
-            base_revision: current.generation,
+            base: current,
             next,
             result,
         })
@@ -151,15 +151,9 @@ where
         stage: RegistryStage<T, R>,
         reclaim_stale: bool,
     ) -> Result<(u64, R)> {
-        let RegistryStage {
-            base_revision,
-            next,
-            result,
-        } = stage;
+        let RegistryStage { base, next, result } = stage;
         self.publisher
-            .update_if(Some(base_revision), reclaim_stale, move |_| {
-                Ok((next, result))
-            })
+            .update_if(Some(&base), reclaim_stale, move |_| Ok((next, result)))
             .map_err(|error| match error {
                 Error::Conflict(_) => Error::Conflict("registry changed before staged publication"),
                 other => other,
