@@ -560,8 +560,8 @@ impl JsonlStore {
                             "JSONL snapshot must occur once after header",
                         ));
                     }
-                    aw_agent_core::Conversation::from_history(
-                        session_info.binding.system_prompt.clone(),
+                    aw_agent_core::Conversation::validate_history(
+                        &session_info.binding.system_prompt,
                         &snapshot,
                     )?;
                     history = snapshot;
@@ -724,8 +724,8 @@ impl JsonlStore {
                     }
                     history = plan.projected(&history, &result)?;
                     history.needs_reconciliation = false;
-                    aw_agent_core::Conversation::from_history(
-                        session_info.binding.system_prompt.clone(),
+                    aw_agent_core::Conversation::validate_history(
+                        &session_info.binding.system_prompt,
                         &history,
                     )?;
                 }
@@ -739,8 +739,8 @@ impl JsonlStore {
         // event log is replayed. Previously it was checked after EVERY
         // TurnFinished while scanning all preceding events: long sessions
         // caused quadratic revalidation inside quadratic repeated file reads.
-        aw_agent_core::Conversation::from_history(
-            session_info.binding.system_prompt.clone(),
+        aw_agent_core::Conversation::validate_history(
+            &session_info.binding.system_prompt,
             &history,
         )?;
         session_info.next_turn = history.next_turn_id;
@@ -1308,10 +1308,7 @@ impl SessionBackend for JsonlStore {
     ) -> Result<(SessionInfo, BranchInfo, Arc<dyn SessionCursor>)> {
         validate_document(&document)?;
         validate_binding(&binding)?;
-        aw_agent_core::Conversation::from_history(
-            binding.system_prompt.clone(),
-            &document.history,
-        )?;
+        aw_agent_core::Conversation::validate_history(&binding.system_prompt, &document.history)?;
         let _gate = self.gate()?;
         let at = now()?;
         let session_id = id("js")?;
@@ -1432,8 +1429,8 @@ impl SessionCursor for JsonlCursor {
         }
         let mut next = plan.projected(&loaded.history, &result)?;
         next.needs_reconciliation = false;
-        aw_agent_core::Conversation::from_history(
-            loaded.header.session.binding.system_prompt.clone(),
+        aw_agent_core::Conversation::validate_history(
+            &loaded.header.session.binding.system_prompt,
             &next,
         )?;
         self.store.append(

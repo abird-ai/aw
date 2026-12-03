@@ -20,7 +20,9 @@ Turn and rejects history cursors. Wire Agent/Turn reads reject byte offsets and
 Base64 rather than silently returning history text. Finite stream reads are unchanged.
 Only `^` queries the parent relation. History paging skips borrowed rows and encodes
 only page candidates; the original Store still verifies committed provenance.
-Next: reuse core restore validation in readers that discard the restored conversation.
+SQLite, JSONL and portable readers now borrow the core restore validator rather than
+building a disposable conversation. Agent load moves its validated history. Store
+history/provenance traversal is still eager; measure it before changing that API.
 
 ## Auxiliary Prompt admission and cancellation — 2026-12-03
 

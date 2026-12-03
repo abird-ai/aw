@@ -288,8 +288,8 @@ impl SessionStore {
         branch = branch_in(&tx, &session.id, &branch.id)?;
         // Validate projected byte/order limits before committing a broken view.
         if pending_id.is_none() {
-            Conversation::from_history(
-                session.binding.system_prompt.clone(),
+            Conversation::validate_history(
+                &session.binding.system_prompt,
                 &projected_history(&tx, &session, &branch)?,
             )?;
         }

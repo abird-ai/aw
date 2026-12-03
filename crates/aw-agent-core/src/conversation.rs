@@ -6,7 +6,7 @@ use crate::{
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
-use std::{future::Future, time::Duration};
+use std::{borrow::Cow, future::Future, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -231,7 +231,27 @@ impl Conversation {
     }
     /// Restore a bounded, validated ancestry without contacting a provider.
     pub fn from_history(system: String, state: &crate::HistoryState) -> Result<Self> {
-        let mut out = Self::new(system)?;
+        Self::restore(system, Cow::Borrowed(state))
+    }
+
+    pub(crate) fn restore(system: String, state: Cow<'_, crate::HistoryState>) -> Result<Self> {
+        Self::validate_history(&system, &state)?;
+        let state = state.into_owned();
+        Ok(Self {
+            system,
+            turns: state.turns,
+            next_id: state.next_turn_id,
+            summary: state.summary,
+            compacted_through: state.compacted_through,
+            summary_provenance_sha256: state.summary_provenance_sha256,
+            context_blocks: state.context_blocks,
+        })
+    }
+
+    /// Check the same restore invariants without constructing a conversation.
+    /// The actual system prompt counts toward the restored history byte budget.
+    pub fn validate_history(system: &str, state: &crate::HistoryState) -> Result<()> {
+        Self::validate_system(system)?;
         if !matches!(state.version, 1 | 2)
             || (state.version == 1 && !state.context_blocks.is_empty())
             || state.next_turn_id == 0
@@ -272,7 +292,7 @@ impl Conversation {
             slot = block.before_turn;
         }
         let mut previous = state.compacted_through;
-        let mut total = out.system.len()
+        let mut total = system.len()
             + state.summary.as_ref().map_or(0, String::len)
             + state
                 .context_blocks
@@ -354,13 +374,7 @@ impl Conversation {
             }
             previous = t.id;
         }
-        out.turns = state.turns.clone();
-        out.next_id = state.next_turn_id;
-        out.summary = state.summary.clone();
-        out.compacted_through = state.compacted_through;
-        out.summary_provenance_sha256 = state.summary_provenance_sha256.clone();
-        out.context_blocks = state.context_blocks.clone();
-        Ok(out)
+        Ok(())
     }
     pub fn history_state(&self, needs_reconciliation: bool) -> crate::HistoryState {
         crate::HistoryState {

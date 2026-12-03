@@ -2166,7 +2166,7 @@ impl SessionStore {
         let branch = idle_agent_branch_in(&c, actor, session_id, branch_id)?;
         let session = session_in(&c, session_id)?;
         let history = history_in(&c, &session, &branch)?;
-        Conversation::from_history(session.binding.system_prompt.clone(), &history)?;
+        Conversation::validate_history(&session.binding.system_prompt, &history)?;
         Ok(SessionView {
             session,
             branch,
@@ -2709,8 +2709,7 @@ impl SessionStore {
         branch: &str,
     ) -> Result<ContextInfo> {
         let (view, _) = self.activate(actor, session, branch)?;
-        let c =
-            Conversation::from_history(view.session.binding.system_prompt.clone(), &view.history)?;
+        Conversation::validate_history(&view.session.binding.system_prompt, &view.history)?;
         let completed = view
             .history
             .turns
@@ -2736,7 +2735,6 @@ impl SessionStore {
                     }
                 })
                 .sum::<usize>();
-        let _ = c; // restoration validation above is intentional, no provider request.
         Ok(ContextInfo {
             active_turns: view.history.turns.len(),
             completed_turns: view
@@ -5317,7 +5315,7 @@ fn read_branch_view_in(
         ));
     }
     let history = history_in(c, &s, &b)?;
-    Conversation::from_history(s.binding.system_prompt.clone(), &history)?;
+    Conversation::validate_history(&s.binding.system_prompt, &history)?;
     Ok(SessionView {
         session: s,
         branch: b,
@@ -8030,7 +8028,7 @@ fn import_portable_session(
         ));
     }
     validate_binding(&binding)?;
-    Conversation::from_history(binding.system_prompt.clone(), &document.history)?;
+    Conversation::validate_history(&binding.system_prompt, &document.history)?;
     for turn in &document.history.turns {
         types::validate_turn(turn)?;
     }

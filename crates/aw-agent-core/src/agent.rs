@@ -15,6 +15,7 @@ pub use authored_read::NativeReadPort;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
+    borrow::Cow,
     future::Future,
     pin::Pin,
     sync::{
@@ -1513,7 +1514,9 @@ impl Agent {
         state: HistoryState,
         journal: Option<Arc<dyn TurnJournal>>,
     ) -> Result<()> {
-        let restored = Conversation::from_history(self.options.system_prompt.clone(), &state)?;
+        let needs_reconciliation = state.needs_reconciliation;
+        let restored =
+            Conversation::restore(self.options.system_prompt.clone(), Cow::Owned(state))?;
         let previous_scope = self.journal_scope()?;
         let next_scope = journal
             .as_ref()
@@ -1539,7 +1542,7 @@ impl Agent {
         }
         self.conversation = restored;
         self.last_portable_trace.clear();
-        self.needs_reconciliation = state.needs_reconciliation;
+        self.needs_reconciliation = needs_reconciliation;
         self.journal = journal;
         self.persistence_fault = false;
         Ok(())

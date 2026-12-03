@@ -96,5 +96,5 @@ pub(crate) fn validate_turn(turn: &Turn) -> aw_agent_core::Result<()> {
         summary_provenance_sha256: None,
         needs_reconciliation: turn.needs_reconciliation,
     };
-    aw_agent_core::Conversation::from_history(String::new(), &state).map(|_| ())
+    aw_agent_core::Conversation::validate_history("", &state)
 }

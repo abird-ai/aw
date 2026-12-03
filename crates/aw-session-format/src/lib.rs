@@ -219,8 +219,7 @@ fn validate_document(document: &PortableSession) -> aw_agent_core::Result<()> {
                 .into(),
         ));
     }
-    aw_agent_core::Conversation::from_history(String::new(), &document.history)?;
-    Ok(())
+    aw_agent_core::Conversation::validate_history("", &document.history)
 }
 
 struct PiTurn {
