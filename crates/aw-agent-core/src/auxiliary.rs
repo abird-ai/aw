@@ -160,7 +160,8 @@ pub struct AuxiliaryExecutor {
     owner_cancel: Option<crate::CancellationToken>,
 }
 
-struct AdmittedDelivery<'a> {
+struct AdmittedDelivery<'a, C> {
+    window: crate::cancellation::ExecutionWindow<'a, C>,
     executor: &'a AuxiliaryExecutor,
     input: &'a AuxiliaryInput,
     invocation: &'a InvocationContext,
@@ -168,33 +169,36 @@ struct AdmittedDelivery<'a> {
     reader: crate::SelectionReader,
 }
 
-impl AdmittedDelivery<'_> {
+impl<C: Future<Output = ()>> AdmittedDelivery<'_, C> {
     async fn revalidate(&mut self) -> Result<Option<AuxiliaryKind>> {
         let kind = self
-            .executor
-            .authorize(
+            .window
+            .run(self.executor.authorize(
                 self.input,
                 &self.invocation.identity,
                 self.journal,
                 Some(self.invocation),
-            )
+            ))
             .await?;
         self.reader.revalidate()?;
         Ok(kind)
     }
 }
 
-impl crate::hooks::HookAdmission for &mut AdmittedDelivery<'_> {
-    async fn context<'a>(
+impl<C: Future<Output = ()> + Send> crate::hooks::HookAdmission for &mut AdmittedDelivery<'_, C> {
+    async fn deliver(
         &mut self,
-        mut ctx: HookContext<'a>,
-        stage: crate::HookStage,
-    ) -> Result<HookContext<'a>> {
+        extension: &dyn Extension,
+        mut ctx: HookContext<'_>,
+        event: &crate::HookEvent,
+    ) -> Result<crate::HookFlow<crate::HookEvent>> {
         let kind = self.revalidate().await?;
-        if stage == crate::HookStage::Prompt {
+        if matches!(event, crate::HookEvent::Prompt { .. }) {
             ctx.auxiliary_kind = kind;
         }
-        Ok(ctx)
+        self.window
+            .run(async { extension.on_hook(ctx, event.clone()).await })
+            .await
     }
 }
 
@@ -254,18 +258,6 @@ impl AuxiliaryExecutor {
         self
     }
 
-    fn check_owner(&self) -> Result<()> {
-        if self
-            .owner_cancel
-            .as_ref()
-            .is_some_and(crate::CancellationToken::is_cancelled)
-        {
-            Err(Error::Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-
     async fn authorize(
         &self,
         input: &AuxiliaryInput,
@@ -296,9 +288,6 @@ impl AuxiliaryExecutor {
                 None
             }
         };
-        // A synchronous Hook or journal callback may cancel while the reply
-        // branch is running, before the outer select can poll the signal again.
-        self.check_owner()?;
         Ok(kind)
     }
 
@@ -340,7 +329,9 @@ impl AuxiliaryExecutor {
             cancel.as_mut(),
             owner_cancel.as_mut().as_pin_mut(),
         );
-        tokio::pin!(cancel);
+        let timer = tokio::time::sleep_until(deadline);
+        tokio::pin!(cancel, timer);
+        let mut window = crate::cancellation::ExecutionWindow { cancel, timer };
         let prepare = async {
             self.authorize(input, selected.identity(), journal, None)
                 .await?;
@@ -349,12 +340,8 @@ impl AuxiliaryExecutor {
                 .await?;
             Ok::<(), Error>(())
         };
-        tokio::select! {
-            biased;
-            _ = &mut cancel => return Err(Error::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => return Err(Error::Timeout),
-            result = prepare => result?,
-        }
+        window.run(prepare).await?;
+        window.check().await?;
         // Once begin() is entered, never race/destroy that future: it may be
         // committing provider-dispatch intent. Cancellation applies only after
         // begin has returned a durable invocation context.
@@ -362,6 +349,7 @@ impl AuxiliaryExecutor {
             .begin_with_harness(input, selected.identity(), harness)
             .await?;
         let mut delivery = AdmittedDelivery {
+            window,
             executor: self,
             input,
             invocation: &invocation,
@@ -390,86 +378,105 @@ impl AuxiliaryExecutor {
                 text.push_str(fragment);
                 Ok(())
             };
-            tokio::select! {
-                biased;
-                _ = &mut cancel => Err(Error::Cancelled),
-                _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout),
-                reply = async {
-                    delivery.reader.revalidate()?;
-                    match &invocation.purpose {
-                        InvocationPurpose::Auxiliary {
-                            input_sha256,
-                            auxiliary_kind,
-                            ..
-                        } if input_sha256 == &digest
-                            && auxiliary_kind == input.kind.label()
-                            && &invocation.identity == selected.identity()
-                            && invocation.ordinal > 0 => {}
-                        _ => {
-                            return Err(Error::Protocol(
-                                "journal supplied a mismatched auxiliary invocation",
-                            ))
-                        }
+            async {
+                delivery.window.check().await?;
+                delivery.reader.revalidate()?;
+                match &invocation.purpose {
+                    InvocationPurpose::Auxiliary {
+                        input_sha256,
+                        auxiliary_kind,
+                        ..
+                    } if input_sha256 == &digest
+                        && auxiliary_kind == input.kind.label()
+                        && &invocation.identity == selected.identity()
+                        && invocation.ordinal > 0 => {}
+                    _ => {
+                        return Err(Error::Protocol(
+                            "journal supplied a mismatched auxiliary invocation",
+                        ))
                     }
-                    if let Some(harness) = harness {
-                        let binding = harness.binding();
-                        if invocation.turn_id != 0 || invocation.ordinal != 1
-                            || !invocation.scope.as_ref().is_some_and(|scope|
-                                scope.session_id == binding.session_id() && scope.branch_id == binding.branch_id())
-                        {
-                            return Err(Error::Denied("auxiliary invocation differs from captured Agent"));
-                        }
+                }
+                if let Some(harness) = harness {
+                    let binding = harness.binding();
+                    if invocation.turn_id != 0
+                        || invocation.ordinal != 1
+                        || !invocation.scope.as_ref().is_some_and(|scope| {
+                            scope.session_id == binding.session_id()
+                                && scope.branch_id == binding.branch_id()
+                        })
+                    {
+                        return Err(Error::Denied(
+                            "auxiliary invocation differs from captured Agent",
+                        ));
                     }
-                    let prompt_hooks = &self.extensions[self.selected_prompt_start..];
-                    let projected_messages = if prompt_hooks.is_empty() {
-                        None
-                    } else {
-                        if input.messages.iter().any(|message| message.provider_context.is_some()) {
-                            return Err(Error::Denied(
-                                "selected auxiliary Prompt requires public context",
-                            ));
-                        }
-                        let prompt = input.messages.last()
-                            .filter(|message| message.role == Role::User)
-                            .ok_or(Error::Protocol(
-                                "selected auxiliary Prompt requires a final User message",
-                            ))?;
-                        let messages = crate::hooks::dispatch_admitted(
-                            prompt_hooks,
-                            context,
-                            crate::extension::HookEvent::Prompt {
-                                input: prompt.content.clone(),
-                                messages: input.messages.clone(),
-                            },
-                            self.hook_timeout,
-                            &mut delivery,
-                        ).await?.prompt()?;
-                        validate_messages(&messages)?;
-                        Some(messages)
-                    };
-                    if configured {
-                        crate::hooks::dispatch_admitted(
-                            &self.extensions,
-                            context,
-                            crate::extension::HookEvent::Step {
-                                kind,
-                                phase: crate::extension::DecisionPhase::Before,
-                                evidence: digest.clone(),
-                            },
-                            self.hook_timeout,
-                            &mut delivery,
-                        ).await?;
+                }
+                let prompt_hooks = &self.extensions[self.selected_prompt_start..];
+                let projected_messages = if prompt_hooks.is_empty() {
+                    None
+                } else {
+                    if input
+                        .messages
+                        .iter()
+                        .any(|message| message.provider_context.is_some())
+                    {
+                        return Err(Error::Denied(
+                            "selected auxiliary Prompt requires public context",
+                        ));
                     }
-                    delivery.revalidate().await?;
-                    selected.provider().invoke(
-                        &invocation,
-                        projected_messages.as_deref().unwrap_or(&input.messages),
-                        &selected.identity().model,
-                        &[],
-                        &mut sink,
-                    ).await
-                } => reply,
+                    let prompt = input
+                        .messages
+                        .last()
+                        .filter(|message| message.role == Role::User)
+                        .ok_or(Error::Protocol(
+                            "selected auxiliary Prompt requires a final User message",
+                        ))?;
+                    let messages = crate::hooks::dispatch_admitted(
+                        prompt_hooks,
+                        context,
+                        crate::extension::HookEvent::Prompt {
+                            input: prompt.content.clone(),
+                            messages: input.messages.clone(),
+                        },
+                        self.hook_timeout,
+                        &mut delivery,
+                    )
+                    .await?
+                    .prompt()?;
+                    validate_messages(&messages)?;
+                    Some(messages)
+                };
+                if configured {
+                    crate::hooks::dispatch_admitted(
+                        &self.extensions,
+                        context,
+                        crate::extension::HookEvent::Step {
+                            kind,
+                            phase: crate::extension::DecisionPhase::Before,
+                            evidence: digest.clone(),
+                        },
+                        self.hook_timeout,
+                        &mut delivery,
+                    )
+                    .await?;
+                }
+                delivery.revalidate().await?;
+                delivery
+                    .window
+                    .run(async {
+                        selected
+                            .provider()
+                            .invoke(
+                                &invocation,
+                                projected_messages.as_deref().unwrap_or(&input.messages),
+                                &selected.identity().model,
+                                &[],
+                                &mut sink,
+                            )
+                            .await
+                    })
+                    .await
             }
+            .await
         };
 
         let rejected_meta = reply.as_ref().ok().map(|reply| reply.meta.clone());
@@ -523,8 +530,8 @@ impl AuxiliaryExecutor {
             }
         };
         if result.outcome == Outcome::Completed {
-            let gate = if configured {
-                let validate = async {
+            let gate = async {
+                if configured {
                     delivery.reader.revalidate()?;
                     input.validate()?;
                     crate::hooks::dispatch_admitted(
@@ -540,19 +547,13 @@ impl AuxiliaryExecutor {
                     )
                     .await?;
                     delivery.revalidate().await?;
-                    Ok::<(), Error>(())
-                };
-                tokio::select! {
-                    biased;
-                    _ = &mut cancel => Err(Error::Cancelled),
-                    _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout),
-                    result = validate => result,
+                } else {
+                    delivery.reader.revalidate()?;
+                    input.validate()?;
                 }
-            } else {
-                self.check_owner()
-                    .and_then(|()| delivery.reader.revalidate())
-                    .and_then(|()| input.validate())
-            };
+                delivery.window.check().await
+            }
+            .await;
             if let Err(error) = gate {
                 result.text.clear();
                 result.outcome = if matches!(error, Error::Cancelled) {

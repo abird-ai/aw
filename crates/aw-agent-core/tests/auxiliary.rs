@@ -281,12 +281,19 @@ async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() 
             })
         }
     }
-    for phase in [DecisionPhase::Before, DecisionPhase::After] {
+    for (phase, cancel_owner) in [
+        (DecisionPhase::Before, true),
+        (DecisionPhase::Before, false),
+        (DecisionPhase::After, true),
+        (DecisionPhase::After, false),
+    ] {
         let (mut agent, calls, _, journal) = setup(false, false, false);
-        let token = CancellationToken::new();
+        let owner = CancellationToken::new();
+        let caller = CancellationToken::new();
+        let token = if cancel_owner { &owner } else { &caller };
         agent
             .bind_execution_scope(
-                ExecutionOwnershipScope::from_trusted_host("/owner", token.clone()).unwrap(),
+                ExecutionOwnershipScope::from_trusted_host("/owner", owner.clone()).unwrap(),
             )
             .unwrap();
         for name in ["first", "next"] {
@@ -297,7 +304,12 @@ async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() 
         let result = agent
             .auxiliary_executor()
             .unwrap()
-            .execute(&selected(&agent), &input(4096), &journal, pending())
+            .execute(
+                &selected(&agent),
+                &input(4096),
+                &journal,
+                caller.cancelled(),
+            )
             .await
             .unwrap();
         assert_eq!(result.outcome, Outcome::Cancelled);

@@ -342,8 +342,9 @@ async fn dispatch_report<'a>(
         let response = AssertUnwindSafe(tokio::time::timeout(
             per_hook_timeout.min(remaining),
             async {
-                let ctx = admission.context(handler_ctx, original.stage()).await?;
-                extension.on_hook(ctx, event.clone()).await
+                admission
+                    .deliver(extension.as_ref(), handler_ctx, &event)
+                    .await
             },
         ))
         .catch_unwind()
@@ -410,20 +411,22 @@ async fn dispatch_report<'a>(
 }
 /// Private delivery gate, statically dispatched on the original chain.
 pub(crate) trait HookAdmission: Send {
-    fn context<'a>(
+    fn deliver(
         &mut self,
-        ctx: HookContext<'a>,
-        stage: Stage,
-    ) -> impl std::future::Future<Output = Result<HookContext<'a>>> + Send;
+        extension: &dyn Extension,
+        ctx: HookContext<'_>,
+        event: &HookEvent,
+    ) -> impl std::future::Future<Output = Result<HookFlow<HookEvent>>> + Send;
 }
 
 impl HookAdmission for () {
-    fn context<'a>(
+    async fn deliver(
         &mut self,
-        ctx: HookContext<'a>,
-        _: Stage,
-    ) -> impl std::future::Future<Output = Result<HookContext<'a>>> + Send {
-        std::future::ready(Ok(ctx))
+        extension: &dyn Extension,
+        ctx: HookContext<'_>,
+        event: &HookEvent,
+    ) -> Result<HookFlow<HookEvent>> {
+        extension.on_hook(ctx, event.clone()).await
     }
 }
 

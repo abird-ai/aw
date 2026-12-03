@@ -21,10 +21,15 @@ did not see paid text; usage still settled. Core all-features lib (147 passed/1
 ignored), auxiliary (7), SQLite (1), normal-stack CLI Jobs (15), strict core
 Clippy, full CLI check and all-features host test build passed.
 
-Next: qualify the independent caller signal becoming ready during a synchronous
-handler, before the outer select gets another poll. Keep begin/finish on the
-original journal; do not synthesize a Tool parent or receipt. A live vLLM run
-needs an explicit endpoint and model; no baseline or release qualification claimed.
+Caller cancellation inside a synchronous Hook reproduced on `e66de07`.
+The same pinned caller/owner signal and absolute timer now guard each delivery,
+provider dispatch and final output release. Begin/finish remain non-cancellable.
+Core auxiliary 7, SQLite native/reopen 1, CLI policy 4 and Jobs 15 passed;
+strict core Clippy and full CLI check passed.
+
+Next: carry that window through the CLI's earlier fixed Prompt preparation,
+rechecking actual source and selected provider before each disclosure. No Tool
+grant, synthetic Turn or child receipt. No live vLLM baseline or release claim.
 
 ## Signed authored Read checkpoints — 2026-12-03
 

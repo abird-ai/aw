@@ -54,6 +54,36 @@ where
     })
 }
 
+/// One caller signal and absolute timer, borrowed across cancellable boundaries.
+pub(crate) struct ExecutionWindow<'a, C> {
+    pub cancel: std::pin::Pin<&'a mut C>,
+    pub timer: std::pin::Pin<&'a mut tokio::time::Sleep>,
+}
+
+impl<C: std::future::Future<Output = ()>> ExecutionWindow<'_, C> {
+    pub async fn run<T>(
+        &mut self,
+        work: impl std::future::Future<Output = crate::Result<T>>,
+    ) -> crate::Result<T> {
+        let deadline = self.timer.deadline();
+        tokio::select! {
+            biased;
+            _ = self.cancel.as_mut() => Err(crate::Error::Cancelled),
+            _ = self.timer.as_mut() => Err(crate::Error::Timeout),
+            result = async {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(crate::Error::Timeout);
+                }
+                work.await
+            } => result,
+        }
+    }
+
+    pub async fn check(&mut self) -> crate::Result<()> {
+        self.run(std::future::ready(Ok(()))).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
