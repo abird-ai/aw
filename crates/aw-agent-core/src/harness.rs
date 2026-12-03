@@ -117,8 +117,7 @@ pub(crate) struct FrozenHarness {
     pub _route_custody: Option<Arc<dyn Send + Sync>>,
     // Lifetime custody only. Invocation stays on the original typed owners.
     pub _custody: Arc<dyn Send + Sync>,
-    // Current selected-hook custody can change without replacing original
-    // provider/tool/component custody. The initial preparation remains retained.
+    // May share the fixed base or retain independent Hook dependencies.
     pub _hook_custody: Arc<dyn Send + Sync>,
 }
 
@@ -156,6 +155,18 @@ pub struct FrozenHarnessInstallation<'a> {
 }
 
 impl FrozenHarnessInstallation<'_> {
+    /// Stage a replaceable Hook suffix and its dependencies. Fixed host hooks
+    /// and base custody stay installed. Captured executions keep their old suffix.
+    pub fn with_hooks(
+        mut self,
+        ordered_hooks: Vec<Arc<dyn Extension>>,
+        custody: Arc<dyn Send + Sync>,
+    ) -> Result<Self> {
+        self.harness.effective_extensions = self.agent.prepare_harness_hook_chain(ordered_hooks)?;
+        self.harness._hook_custody = custody;
+        Ok(self)
+    }
+
     /// Stage the trusted host's exact checked Context selection before binding CAS.
     /// It replaces the managed program while retaining the fixed host fallback.
     /// Scope is checked without evaluating project or changing Agent state.

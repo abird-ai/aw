@@ -641,6 +641,8 @@ impl Agent {
     /// Prepare adoption or restoration of the existing native tools, hooks and route.
     /// The host supplies the exact current binding pin when restoring a fresh Agent.
     /// No registry, grant, history or durable binding changes during preparation.
+    /// Pass fixed dependencies as `custody`; stage independently owned Hook
+    /// dependencies with [`crate::FrozenHarnessInstallation::with_hooks`].
     ///
     /// Instructions and model/tool/output ceilings are installed together.
     /// Hosted execution also requires the original Envelope to enforce the
@@ -770,17 +772,11 @@ impl Agent {
         ordered_hooks: Vec<Arc<dyn Extension>>,
         hook_custody: Arc<dyn Send + Sync>,
     ) -> Result<crate::FrozenHarnessInstallation<'_>> {
-        let mut installation =
-            self.prepare_frozen_harness_replacement(expected, next, system_prompt, limits)?;
-        let effective_extensions = installation
-            .agent
-            .prepare_harness_hook_chain(ordered_hooks)?;
-        installation.harness.effective_extensions = effective_extensions;
-        installation.harness._hook_custody = hook_custody;
-        Ok(installation)
+        self.prepare_frozen_harness_replacement(expected, next, system_prompt, limits)?
+            .with_hooks(ordered_hooks, hook_custody)
     }
 
-    fn prepare_harness_hook_chain(
+    pub(crate) fn prepare_harness_hook_chain(
         &self,
         ordered_hooks: Vec<Arc<dyn Extension>>,
     ) -> Result<Vec<Arc<dyn Extension>>> {

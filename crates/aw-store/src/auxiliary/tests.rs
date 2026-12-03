@@ -428,19 +428,34 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     };
     let (view, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
     let mut native_agent = make_agent(&reference, view.history, handle.clone());
-    native_agent
-        .prepare_frozen_harness_with_hooks(
-            pin.clone(),
-            original_definition.instructions.join("\n\n"),
-            original_definition.limits.try_into().unwrap(),
-            vec![Arc::new(NativeAuxiliaryHook {
+    let mut hooks = aw_agent_core::HookRegistry::new();
+    let r1 = hooks
+        .register(
+            "fixture",
+            "auxiliary",
+            "r1",
+            1,
+            NativeAuxiliaryHook {
                 name: "r1",
                 order: order.clone(),
                 prompts: prompt_order.clone(),
                 control: Some(control.clone()),
-            })],
-            Arc::new(()),
+            },
         )
+        .unwrap();
+    let base = Arc::new(());
+    let base_alive = Arc::downgrade(&base);
+    let r1_dependencies = Arc::new(hooks.clone());
+    let r1_alive = Arc::downgrade(&r1_dependencies);
+    native_agent
+        .prepare_frozen_harness(
+            pin.clone(),
+            original_definition.instructions.join("\n\n"),
+            original_definition.limits.try_into().unwrap(),
+            base,
+        )
+        .unwrap()
+        .with_hooks(vec![hooks.get(&r1).unwrap()], r1_dependencies)
         .unwrap()
         .install();
     let selected = native_agent.frozen_provider_selection().unwrap().unwrap();
@@ -837,6 +852,14 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     // The other R1 call returns after revocation; settle usage but withhold the answer.
     control.mode.store(2, Ordering::SeqCst);
     let denied = side.await.unwrap();
+    // Idle R1 captures still own their Hook and its dependencies, not admission.
+    drop(scoped_executor);
+    assert!(r1_alive.upgrade().is_some());
+    assert!(matches!(hooks.remove(&r1, None), Err(Error::Conflict(_))));
+    drop(original_executor);
+    hooks.remove(&r1, None).unwrap();
+    assert!(r1_alive.upgrade().is_none());
+    assert!(base_alive.upgrade().is_some());
     assert_eq!(denied.outcome, Outcome::Failed);
     assert!(denied.text.is_empty());
     assert_eq!(denied.meta.as_ref().unwrap().usage, paid_usage);
@@ -1191,13 +1214,8 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         abandoned_journal,
     ));
     drop((handle, native_agent, other_agent, fresh_agent));
-    drop((
-        scoped_executor,
-        original_executor,
-        future_executor,
-        other_executor,
-        control,
-    ));
+    drop((future_executor, other_executor, control));
+    assert!(base_alive.upgrade().is_none());
     drop(store);
     let reopened = SessionStore::open(&temp.0).unwrap();
     let recovered = reopened
