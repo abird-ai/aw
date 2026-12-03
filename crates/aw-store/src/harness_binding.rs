@@ -14,6 +14,17 @@ pub struct HarnessBinding {
     pub binding_revision: u64,
 }
 
+impl HarnessBinding {
+    fn from_pin(agent_ref: String, pin: HarnessExecutionPin) -> Self {
+        Self {
+            agent_ref,
+            revision: pin.revision,
+            digest: pin.digest,
+            binding_revision: pin.binding_revision,
+        }
+    }
+}
+
 /// Original publication is recovered before any native preparation.
 pub enum HarnessActivationStart {
     Replay(aw_control::HarnessActivationReceipt),
@@ -108,11 +119,9 @@ fn activation_state_in(
     if agent_owner::lifecycle(connection, agent)?.0 != "open" {
         return Err(Error::Denied("harness activation requires an open Agent"));
     }
-    let expected = pin(
-        &binding_in(connection, caller, &scope)?.ok_or(Error::Conflict(
-            "native activation requires an already adopted harness",
-        ))?,
-    );
+    let expected = current_pin_in(connection, caller, &scope)?.ok_or(Error::Conflict(
+        "native activation requires an already adopted harness",
+    ))?;
     if expected.binding_revision != request.expected_binding.get() {
         return Err(Error::Conflict("harness expected binding changed"));
     }
@@ -208,43 +217,48 @@ fn require_activation_quiescence_in(
     Ok(())
 }
 
-fn binding_in(
+fn selected_revision_in(
     connection: &Connection,
-    caller: &PrincipalId,
-    scope: &harness::Scope,
-) -> Result<Option<HarnessBinding>> {
-    let (revision, binding_revision): (Option<String>, u64) = db(connection.query_row(
+    session: &str,
+    branch: &str,
+) -> Result<Option<(String, u64)>> {
+    let (revision, generation): (Option<String>, u64) = db(connection.query_row(
         "SELECT desired_harness_revision,harness_binding_rev FROM agent_state_current
          WHERE session_id=?1 AND branch_id=?2",
-        params![scope.session, scope.branch],
+        params![session, branch],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ))?;
     match revision {
-        None if binding_revision == 0 => Ok(None),
-        Some(revision) if binding_revision > 0 => {
-            let digest = harness::candidate_digest_in(connection, caller, scope, &revision)?;
-            let binding = HarnessBinding {
-                agent_ref: agent_owner::canonical_ref(
-                    connection,
-                    agent_owner::AgentKey::new(&scope.session, &scope.branch),
-                )?,
-                revision,
-                digest,
-                binding_revision,
-            };
-            pin(&binding).validate()?;
-            Ok(Some(binding))
-        }
+        None if generation == 0 => Ok(None),
+        Some(revision) if generation > 0 => Ok(Some((revision, generation))),
         _ => Err(Error::Storage("invalid stored harness binding")),
     }
 }
 
-fn pin(binding: &HarnessBinding) -> HarnessExecutionPin {
-    HarnessExecutionPin {
-        revision: binding.revision.clone(),
-        digest: binding.digest.clone(),
-        binding_revision: binding.binding_revision,
-    }
+fn resolve_pin_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    scope: &harness::Scope,
+    (revision, binding_revision): (String, u64),
+) -> Result<HarnessExecutionPin> {
+    let digest = harness::candidate_digest_in(connection, caller, scope, &revision)?;
+    let pin = HarnessExecutionPin {
+        revision,
+        digest,
+        binding_revision,
+    };
+    pin.validate()?;
+    Ok(pin)
+}
+
+fn current_pin_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    scope: &harness::Scope,
+) -> Result<Option<HarnessExecutionPin>> {
+    selected_revision_in(connection, &scope.session, &scope.branch)?
+        .map(|selected| resolve_pin_in(connection, caller, scope, selected))
+        .transpose()
 }
 
 /// The original operation owner, rather than a caller-provided pin, selects this
@@ -262,21 +276,13 @@ pub(crate) fn current_constraint_in(
     session: &str,
     branch: &str,
 ) -> Result<HarnessConstraint> {
-    let selected: Option<String> = db(connection.query_row(
-        "SELECT desired_harness_revision FROM agent_state_current
-         WHERE session_id=?1 AND branch_id=?2",
-        params![session, branch],
-        |row| row.get(0),
-    ))?;
-    if selected.is_none() {
+    let Some(selected) = selected_revision_in(connection, session, branch)? else {
         return Ok(HarnessConstraint::Unbound);
-    }
+    };
     let reference =
         agent_owner::canonical_ref(connection, agent_owner::AgentKey::new(session, branch))?;
     let scope = harness::authorize_origin(connection, caller, &reference, false)?;
-    let binding = binding_in(connection, caller, &scope)?
-        .ok_or(Error::Storage("selected harness binding disappeared"))?;
-    Ok(HarnessConstraint::Exact(pin(&binding)))
+    resolve_pin_in(connection, caller, &scope, selected).map(HarnessConstraint::Exact)
 }
 
 pub(crate) fn constraint_from_run_in(
@@ -627,12 +633,12 @@ impl SessionStore {
         revision: &str,
         digest: &str,
     ) -> Result<HarnessBinding> {
-        HarnessExecutionPin {
+        let initial = HarnessExecutionPin {
             revision: revision.to_owned(),
             digest: digest.to_owned(),
             binding_revision: 1,
-        }
-        .validate()?;
+        };
+        initial.validate()?;
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         harness::authorize_origin(&transaction, caller, origin_ref, false)?;
@@ -646,14 +652,14 @@ impl SessionStore {
                 "native preparation differs from candidate digest",
             ));
         }
-        if let Some(existing) = binding_in(&transaction, caller, &scope)? {
+        if let Some(existing) = current_pin_in(&transaction, caller, &scope)? {
             if existing.revision != revision || existing.digest != digest {
                 return Err(Error::Conflict(
                     "Agent adopted a different harness; restore requires its current exact selection",
                 ));
             }
             db(transaction.commit())?;
-            return Ok(existing);
+            return Ok(HarnessBinding::from_pin(target_ref.to_owned(), existing));
         }
         let (lifecycle, _) = agent_owner::lifecycle(&transaction, agent)?;
         if lifecycle != "open" {
@@ -698,15 +704,9 @@ impl SessionStore {
                 "binding_revision": 1,
             }),
         )?;
-        let result = HarnessBinding {
-            agent_ref: target_ref.to_owned(),
-            revision: revision.to_owned(),
-            digest: digest.to_owned(),
-            binding_revision: 1,
-        };
         db(transaction.commit())?;
         self.signal_event_wake();
-        Ok(result)
+        Ok(HarnessBinding::from_pin(target_ref.to_owned(), initial))
     }
 
     /// Check the current selection before advertising a receiver. This read-only
@@ -743,7 +743,8 @@ impl SessionStore {
         let transaction = db(connection.transaction())?;
         harness::authorize_origin(&transaction, caller, origin_ref, false)?;
         let scope = harness::authorize_origin(&transaction, caller, target_ref, false)?;
-        let result = binding_in(&transaction, caller, &scope)?;
+        let result = current_pin_in(&transaction, caller, &scope)?
+            .map(|pin| HarnessBinding::from_pin(target_ref.to_owned(), pin));
         db(transaction.commit())?;
         Ok(result)
     }
@@ -780,18 +781,9 @@ impl SessionStore {
             )
             .optional())?;
         let result = stored
-            .map(|(revision, binding_revision)| -> Result<HarnessBinding> {
-                let digest = harness::candidate_digest_in(&transaction, caller, &scope, &revision)?;
-                let result = HarnessBinding {
-                    agent_ref: target_ref,
-                    revision,
-                    digest,
-                    binding_revision,
-                };
-                pin(&result).validate()?;
-                Ok(result)
-            })
-            .transpose()?;
+            .map(|selected| resolve_pin_in(&transaction, caller, &scope, selected))
+            .transpose()?
+            .map(|pin| HarnessBinding::from_pin(target_ref, pin));
         db(transaction.commit())?;
         Ok(result)
     }
@@ -811,6 +803,14 @@ pub(crate) mod tests {
         collections::BTreeMap,
         path::{Path, PathBuf},
     };
+
+    fn pin(binding: &HarnessBinding) -> HarnessExecutionPin {
+        HarnessExecutionPin {
+            revision: binding.revision.clone(),
+            digest: binding.digest.clone(),
+            binding_revision: binding.binding_revision,
+        }
+    }
 
     pub(crate) struct PrivateTemp(pub(crate) PathBuf);
     impl PrivateTemp {
