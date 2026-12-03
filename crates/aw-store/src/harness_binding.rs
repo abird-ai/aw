@@ -709,6 +709,29 @@ impl SessionStore {
         Ok(result)
     }
 
+    /// Check the current selection before advertising a receiver. This read-only
+    /// snapshot does not replace the checks at Queue claim and Turn admission.
+    pub fn check_current_harness(
+        &self,
+        caller: &PrincipalId,
+        session: &str,
+        branch: &str,
+        installed: Option<&HarnessExecutionPin>,
+    ) -> Result<()> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        agent_owner::authorize_permission(
+            &tx,
+            caller,
+            agent_owner::AgentKey::new(session, branch),
+            AgentPermission::View,
+        )?;
+        current_constraint_in(&tx, caller, session, branch)?
+            .require_prepared(installed)
+            .map_err(|_| Error::Unavailable("receiver lacks the current harness composition"))?;
+        db(tx.commit())
+    }
+
     /// Current private selection, with no executable-readiness assertion.
     pub fn host_harness_binding(
         &self,

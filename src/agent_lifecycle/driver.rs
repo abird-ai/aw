@@ -288,16 +288,9 @@ impl BoundAgentDriver {
         close: Arc<RootAgentClose>,
         resolver: Option<Arc<dyn aw_host::HarnessResolver>>,
     ) -> Result<Self> {
-        close.owner.verify_rpc_agent(&agent)?;
+        verify_receiver(&close, &agent)?;
         if resolver.is_some() && agent.harness_execution_pin().is_none() {
             return Err(Error::Denied("native resolution requires an adopted Agent"));
-        }
-        if agent
-            .execution_binding()
-            .map(|binding| binding.canonical_ref())
-            != Some(close.canonical_ref.as_str())
-        {
-            return Err(Error::Denied("bound driver requires its original Agent"));
         }
         let (wake, receiver) = channel();
         close.router.attach_capabilities(
@@ -452,12 +445,27 @@ impl Drop for BoundAgentDriver {
     }
 }
 
+fn verify_receiver(close: &RootAgentClose, agent: &Agent) -> Result<()> {
+    close.owner.verify_rpc_agent(agent)?;
+    let (actor, session, branch, _, _) = close.owner.bound_peer_scope();
+    if !agent.execution_binding().is_some_and(|binding| {
+        binding.canonical_ref() == close.canonical_ref
+            && binding.session_id() == session
+            && binding.branch_id() == branch
+    }) {
+        return Err(Error::Denied("bound driver requires its original Agent"));
+    }
+    close
+        .store
+        .check_current_harness(actor, session, branch, agent.harness_execution_pin())
+}
+
 pub(super) fn activate(
     agent: Agent,
     selection: ProviderSelection,
     close: Arc<RootAgentClose>,
 ) -> Result<Option<ActivatedHostAgent>> {
-    close.owner.verify_rpc_agent(&agent)?;
+    verify_receiver(&close, &agent)?;
     let (wake, receiver) = channel();
     if !close.router.install_live_owner(
         &close.canonical_ref,

@@ -66,10 +66,12 @@ An embedding owns its Agent driver and shutdown separately from the generic
 ControlServer. For the existing root lifecycle owner,
 `HostAgentClose::start_driver(agent, selection)` consumes the original Agent and
 returns a `BoundAgentDriver`; `BoundAgentDriver::shutdown(self)` stops new Queue
-claims and joins its worker after the admitted Turn finishes. Starting another
-driver for that same live owner is rejected. Shutdown is blocking: async hosts
-must run the join on a blocking lane while continuing to poll attached transport
-tasks. The CLI reuses its existing Tokio runtime for that lifetime. Dropping the
+claims and joins its worker after the admitted Turn finishes. If the Store has a
+selected native harness, restore that exact binding before starting the driver.
+Starting from the journal alone returns `Unavailable` without attaching a wake
+or claiming pending input. Starting another driver for the same live owner is
+rejected. Shutdown is blocking: async hosts must run the join on a blocking lane
+while continuing to poll attached transport tasks. The CLI reuses its existing Tokio runtime for that lifetime. Dropping the
 driver requests stop but does not join it.
 
 ## Tools and arguments

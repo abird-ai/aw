@@ -656,26 +656,27 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         "operation_key".into(),
         serde_json::json!("driver-native-activate"),
     );
-    let owner =
-        actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
-            .unwrap();
     let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
-    router
-        .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
-        .unwrap();
-    let root_close = Arc::new(
-        RootAgentClose::new(
+    let attach = |agent: &Agent| {
+        let owner =
+            actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, agent)
+                .unwrap();
+        router
+            .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
+            .unwrap();
+        let root = RootAgentClose::new(
             store.clone(),
             actor.clone(),
             canonical.clone(),
-            owner.clone(),
+            owner,
             None,
             router.clone(),
         )
-        .unwrap(),
-    );
-    let lifecycle =
-        HostAgentClose::new(store.clone(), actor.clone(), root_close, router.clone()).unwrap();
+        .unwrap();
+        HostAgentClose::new(store.clone(), actor.clone(), Arc::new(root), router.clone()).unwrap()
+    };
+    let reloaded = load_agent();
+    let receiver = attach(&reloaded);
     let original = service
         .agents()
         .send(
@@ -689,11 +690,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap();
     assert_eq!(original.state, QueueState::Pending);
     // Reloading the journal alone must not consume work for the selected harness.
-    let reloaded = load_agent();
-    let receiver =
-        actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &reloaded)
-            .unwrap();
-    let claim = receiver.admit_next_queued(&reloaded);
+    let claim = receiver.root.owner.admit_next_queued(&reloaded);
     assert!(
         matches!(
             claim,
@@ -703,11 +700,23 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         ),
         "{claim:?}"
     );
+    assert!(matches!(
+        receiver.start_driver(reloaded, selection.clone()),
+        Err(Error::Unavailable(_))
+    ));
+    assert!(!router.has_live_close_controller(&canonical).unwrap());
     assert_eq!(
-        owner.queue_fact(&original.request_id).unwrap().state,
+        receiver
+            .root
+            .owner
+            .queue_fact(&original.request_id)
+            .unwrap()
+            .state,
         QueueState::Pending
     );
 
+    let lifecycle = attach(&agent);
+    let owner = lifecycle.root.owner.clone();
     let driver = lifecycle
         .start_driver_with_harness_resolver(agent, selection.clone(), resolver)
         .unwrap();
