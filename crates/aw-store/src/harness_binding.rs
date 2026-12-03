@@ -3,7 +3,7 @@ use crate::{
     actor_queue, agent_owner, audit, db, harness, host_operation, turn_observation,
     workspace_writer, AgentPermission, SessionStore,
 };
-use aw_agent_core::{Error, HarnessExecutionPin, PrincipalId, Result};
+use aw_agent_core::{Error, HarnessExecutionPin, HarnessExecutionScope, PrincipalId, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -424,6 +424,33 @@ pub(crate) fn require_open_admission_in(
         agent_owner::lifecycle(connection, agent_owner::AgentKey::new(session, branch))?;
     if lifecycle != "open" || admission != "open" {
         return Err(Error::Denied("harness Agent is not open for admission"));
+    }
+    Ok(())
+}
+
+/// Check a live native callback against its target and the current selection in this transaction.
+pub(crate) fn require_current_scope_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    target: agent_owner::AgentKey<'_>,
+    native: &HarnessExecutionScope,
+) -> Result<()> {
+    use agent_owner::AgentKey;
+    let binding = native.binding();
+    if AgentKey::new(binding.session_id(), binding.branch_id()) != target {
+        return Err(Error::Denied("native harness belongs to a different Agent"));
+    }
+    let scope = harness::authorize_origin(connection, caller, binding.canonical_ref(), false)?;
+    if AgentKey::new(&scope.session, &scope.branch) != target {
+        return Err(Error::Denied(
+            "native harness canonical Agent differs from target",
+        ));
+    }
+    require_open_admission_in(connection, target.session, target.branch)?;
+    if current_pin_in(connection, caller, &scope)?.as_ref() != Some(native.pin()) {
+        return Err(Error::Conflict(
+            "prepared harness differs from current selection",
+        ));
     }
     Ok(())
 }

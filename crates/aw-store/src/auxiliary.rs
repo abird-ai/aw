@@ -299,32 +299,11 @@ impl AuxiliaryJournalHandle {
         let source = self.source_branch_in(c)?;
         let branch = source.id.as_str();
         if let Some(scope) = harness {
-            let canonical = crate::agent_owner::canonical_ref(
+            crate::harness_binding::require_current_scope_in(
                 c,
+                &self.actor,
                 crate::agent_owner::AgentKey::new(&self.session, branch),
-            )?;
-            if scope.binding().session_id() != self.session
-                || scope.binding().branch_id() != branch
-                || scope.binding().canonical_ref() != canonical
-            {
-                return Err(Error::Denied(
-                    "auxiliary native scope differs from original Agent",
-                ));
-            }
-            crate::harness_binding::require_open_admission_in(c, &self.session, branch)?;
-            let constraint = crate::harness_binding::current_constraint_in(
-                c,
-                &self.actor,
-                &self.session,
-                branch,
-            )?;
-            crate::harness_binding::validate_constraint_in(
-                c,
-                &self.actor,
-                &self.session,
-                branch,
-                &constraint,
-                Some(scope.pin()),
+                scope,
             )?;
         }
         if let Some(admission) = operation {

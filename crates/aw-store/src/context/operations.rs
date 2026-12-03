@@ -401,40 +401,11 @@ impl ContextJournal {
             ));
         }
         if let Some(harness) = harness {
-            let binding = harness.binding();
-            if binding.session_id() != p.target.session_id
-                || binding.branch_id() != p.target.branch_id
-                || binding.canonical_ref()
-                    != crate::agent_owner::canonical_ref(
-                        c,
-                        crate::agent_owner::AgentKey::new(
-                            &p.target.session_id,
-                            &p.target.branch_id,
-                        ),
-                    )?
-            {
-                return Err(Error::Denied(
-                    "native summary harness belongs to a different Agent",
-                ));
-            }
-            crate::harness_binding::require_open_admission_in(
-                c,
-                &p.target.session_id,
-                &p.target.branch_id,
-            )?;
-            let constraint = crate::harness_binding::current_constraint_in(
+            crate::harness_binding::require_current_scope_in(
                 c,
                 &self.actor,
-                &p.target.session_id,
-                &p.target.branch_id,
-            )?;
-            crate::harness_binding::validate_constraint_in(
-                c,
-                &self.actor,
-                &p.target.session_id,
-                &p.target.branch_id,
-                &constraint,
-                Some(harness.pin()),
+                crate::agent_owner::AgentKey::new(&p.target.session_id, &p.target.branch_id),
+                harness,
             )?;
         }
         Ok(p)
