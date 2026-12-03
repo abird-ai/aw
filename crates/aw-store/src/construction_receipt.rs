@@ -1616,6 +1616,7 @@ mod tests {
         drop(store);
         {
             let connection = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+            crate::remove_post_v62_fixture_objects(&connection);
             connection
                 .execute_batch(
                     "DROP TABLE node_context_disclosure;

@@ -1206,6 +1206,7 @@ mod tests {
         // partial index, with no new facts for ordinary ambient layouts.
         {
             let connection = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+            crate::remove_post_v62_fixture_objects(&connection);
             connection
                 .execute_batch(
                     "DROP TABLE node_context_disclosure;
@@ -1225,7 +1226,7 @@ mod tests {
                 connection
                     .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                     .unwrap(),
-                62
+                crate::LATEST_SCHEMA_VERSION
             );
             assert!(connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='sandbox_held_source_boundary')",
@@ -1275,6 +1276,7 @@ mod tests {
         // Exercise a real v54 disk restart, not merely the migration SQL in isolation.
         {
             let connection = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+            crate::remove_post_v62_fixture_objects(&connection);
             connection
                 .execute_batch(
                     "DROP TABLE node_context_disclosure;

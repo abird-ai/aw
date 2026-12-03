@@ -2808,6 +2808,10 @@ fn phase34_after_restore_commit_crash_hook() {
 fn phase34_after_restore_commit_crash_hook() {}
 
 fn initialize(c: &mut Connection) -> Result<()> {
+    initialize_through(c, LATEST_SCHEMA_VERSION)
+}
+
+fn initialize_through(c: &mut Connection, target: i64) -> Result<()> {
     configure_connection(c)?;
     let version: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     let app: i64 = db(c.pragma_query_value(None, "application_id", |r| r.get(0)))?;
@@ -2831,323 +2835,129 @@ fn initialize(c: &mut Connection) -> Result<()> {
             "unsupported schema/application ID; preserve database and upgrade explicitly",
         ));
     }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 1 {
-        migrate_context(c)?;
+    let mut current = version.max(1);
+    while current < target {
+        match current {
+            1 => migrate_context(c)?,
+            2 => migrate_durable_runtime(c)?,
+            3 => migrate_domains_workspaces(c)?,
+            4 => migrate_peer_remote_sessions(c)?,
+            5 => migrate_fleet_operations(c)?,
+            6 => migrate_federation_leases(c)?,
+            7 => migrate_semantic_sync(c)?,
+            8 => migrate_remote_session_execution(c)?,
+            9 => migrate_semantic_materialization(c)?,
+            10 => migrate_domain_authority(c)?,
+            11 => migrate_domain_authority_replica(c)?,
+            12 => migrate_workspace_writer(c)?,
+            13 => migrate_workspace_replica(c)?,
+            14 => migrate_identity_continuity(c)?,
+            15 => migrate_auth_secret_store(c)?,
+            16 => migrate_oidc_oauth(c)?,
+            17 => migrate_materialized_context(c)?,
+            18 => migrate_sqlite_coordination(c)?,
+            19 => migrate_trusted_local_direct(c)?,
+            20 => migrate_multiplayer_drafts(c)?,
+            21 => migrate_pipelines(c)?,
+            22 => migrate_coordination_shape_repair(c)?,
+            23 => migrate_routing_affinity(c)?,
+            24 => migrate_subagents(c)?,
+            25 => migrate_subagent_execution_bindings(c)?,
+            26 => migrate_delegation_budgets(c)?,
+            27 => migrate_recursive_subagents(c)?,
+            28 => migrate_child_routing(c)?,
+            29 => migrate_team_topology(c)?,
+            30 => migrate_planner_dags(c)?,
+            31 => migrate_guardian_reviews(c)?,
+            32 => migrate_pipeline_schedules(c)?,
+            33 => migrate_shared_session_participation(c)?,
+            34 => migrate_remote_view_trust(c)?,
+            35 => migrate_runtime_admission_indexes(c)?,
+            36 => migrate_job_exposure_repair(c)?,
+            37 => migrate_agent_owner(c)?,
+            38 => migrate_domain_principals(c)?,
+            39 => migrate_history_owner(c)?,
+            40 => migrate_sandbox_owner(c)?,
+            41 => migrate_agent_input_plan(c)?,
+            42 => migrate_agent_input_replay(c)?,
+            43 => migrate_event_projection(c)?,
+            44 => migrate_event_sources(c)?,
+            45 => migrate_event_read_cursors(c)?,
+            46 => migrate_event_read_placement(c)?,
+            47 => migrate_event_subscriptions(c)?,
+            48 => migrate_event_inputs(c)?,
+            49 => migrate_event_disclosure_causal(c)?,
+            50 => migrate_custom_events(c)?,
+            51 => migrate_event_handlers(c)?,
+            52 => migrate_event_universe_placement(c)?,
+            53 => migrate_event_delivery_cutover(c)?,
+            54 => migrate_source_schema(c, 55, "source-bindings", SOURCE_BINDING_SCHEMA)?,
+            55 => migrate_source_schema(c, 56, "checkpoints", CHECKPOINT_SCHEMA)?,
+            56 => {
+                migrate_source_schema(c, 57, "construction-receipts", CONSTRUCTION_RECEIPT_SCHEMA)?
+            }
+            57 => migrate_source_schema(c, 58, "sandbox-grants", SANDBOX_GRANT_SCHEMA)?,
+            58 => migrate_source_schema(c, 59, "vault-grants", VAULT_GRANT_SCHEMA)?,
+            59 => migrate_source_schema(
+                c,
+                60,
+                "project-construction-origin",
+                PROJECT_CONSTRUCTION_ORIGIN_SCHEMA,
+            )?,
+            60 => {
+                migrate_source_schema(c, 61, "held-source-boundary", HELD_SOURCE_BOUNDARY_SCHEMA)?
+            }
+            61 => migrate_source_schema(c, 62, "context-disclosure", CONTEXT_DISCLOSURE_SCHEMA)?,
+            62 => migrate_source_schema(c, 63, "harness-candidates", HARNESS_CANDIDATE_SCHEMA)?,
+            63 => migrate_source_schema(c, 64, "harness-bindings", HARNESS_BINDING_SCHEMA)?,
+            64 => migrate_source_schema(
+                c,
+                65,
+                "pipeline-harness-constraints",
+                PIPELINE_HARNESS_CONSTRAINT_SCHEMA,
+            )?,
+            65 => migrate_source_schema(
+                c,
+                66,
+                "routing-harness-constraints",
+                ROUTING_HARNESS_CONSTRAINT_SCHEMA,
+            )?,
+            66 => migrate_source_schema(
+                c,
+                67,
+                "context-harness-quiescence",
+                CONTEXT_HARNESS_QUIESCENCE_SCHEMA,
+            )?,
+            67 => migrate_source_schema(
+                c,
+                68,
+                "auxiliary-harness-quiescence",
+                AUXILIARY_HARNESS_QUIESCENCE_SCHEMA,
+            )?,
+            68 => migrate_source_schema(
+                c,
+                69,
+                "prompt-context-projections",
+                PROMPT_CONTEXT_PROJECTION_SCHEMA,
+            )?,
+            69 => migrate_source_schema(
+                c,
+                70,
+                "prompt-context-prefixes",
+                PROMPT_CONTEXT_PREFIX_SCHEMA,
+            )?,
+            // Reader contract only: older binaries must not discard typed invocation evidence.
+            70 => migrate_source_schema(c, 71, "tool-declaration-evidence", "")?,
+            _ => return Err(Error::Storage("missing Store migration")),
+        }
+        let migrated = db(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)))?;
+        if migrated != current + 1 {
+            return Err(Error::Storage(
+                "Store migration did not advance one version",
+            ));
+        }
+        current = migrated;
     }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 2 {
-        migrate_durable_runtime(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 3 {
-        migrate_domains_workspaces(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 4 {
-        migrate_peer_remote_sessions(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 5 {
-        migrate_fleet_operations(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 6 {
-        migrate_federation_leases(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 7 {
-        migrate_semantic_sync(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 8 {
-        migrate_remote_session_execution(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 9 {
-        migrate_semantic_materialization(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 10 {
-        migrate_domain_authority(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 11 {
-        migrate_domain_authority_replica(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 12 {
-        migrate_workspace_writer(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 13 {
-        migrate_workspace_replica(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 14 {
-        migrate_identity_continuity(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 15 {
-        migrate_auth_secret_store(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 16 {
-        migrate_oidc_oauth(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 17 {
-        migrate_materialized_context(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 18 {
-        migrate_sqlite_coordination(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 19 {
-        migrate_trusted_local_direct(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 20 {
-        migrate_multiplayer_drafts(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 21 {
-        migrate_pipelines(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 22 {
-        migrate_coordination_shape_repair(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 23 {
-        migrate_routing_affinity(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 24 {
-        migrate_subagents(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 25 {
-        migrate_subagent_execution_bindings(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 26 {
-        migrate_delegation_budgets(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 27 {
-        migrate_recursive_subagents(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 28 {
-        migrate_child_routing(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 29 {
-        migrate_team_topology(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 30 {
-        migrate_planner_dags(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 31 {
-        migrate_guardian_reviews(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 32 {
-        migrate_pipeline_schedules(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 33 {
-        migrate_shared_session_participation(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 34 {
-        migrate_remote_view_trust(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 35 {
-        migrate_runtime_admission_indexes(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 36 {
-        migrate_job_exposure_repair(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 37 {
-        migrate_agent_owner(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 38 {
-        migrate_domain_principals(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 39 {
-        migrate_history_owner(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 40 {
-        migrate_sandbox_owner(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 41 {
-        migrate_agent_input_plan(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 42 {
-        migrate_agent_input_replay(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 43 {
-        migrate_event_projection(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 44 {
-        migrate_event_sources(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 45 {
-        migrate_event_read_cursors(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 46 {
-        migrate_event_read_placement(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 47 {
-        migrate_event_subscriptions(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 48 {
-        migrate_event_inputs(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 49 {
-        migrate_event_disclosure_causal(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 50 {
-        migrate_custom_events(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 51 {
-        migrate_event_handlers(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 52 {
-        migrate_event_universe_placement(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 53 {
-        migrate_event_delivery_cutover(c)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 54 {
-        migrate_source_schema(c, 55, "source-bindings", SOURCE_BINDING_SCHEMA)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 55 {
-        migrate_source_schema(c, 56, "checkpoints", CHECKPOINT_SCHEMA)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 56 {
-        migrate_source_schema(c, 57, "construction-receipts", CONSTRUCTION_RECEIPT_SCHEMA)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 57 {
-        migrate_source_schema(c, 58, "sandbox-grants", SANDBOX_GRANT_SCHEMA)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 58 {
-        migrate_source_schema(c, 59, "vault-grants", VAULT_GRANT_SCHEMA)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 59 {
-        migrate_source_schema(
-            c,
-            60,
-            "project-construction-origin",
-            PROJECT_CONSTRUCTION_ORIGIN_SCHEMA,
-        )?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 60 {
-        migrate_source_schema(c, 61, "held-source-boundary", HELD_SOURCE_BOUNDARY_SCHEMA)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 61 {
-        migrate_source_schema(c, 62, "context-disclosure", CONTEXT_DISCLOSURE_SCHEMA)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 62 {
-        migrate_source_schema(c, 63, "harness-candidates", HARNESS_CANDIDATE_SCHEMA)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 63 {
-        migrate_source_schema(c, 64, "harness-bindings", HARNESS_BINDING_SCHEMA)?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 64 {
-        migrate_source_schema(
-            c,
-            65,
-            "pipeline-harness-constraints",
-            PIPELINE_HARNESS_CONSTRAINT_SCHEMA,
-        )?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 65 {
-        migrate_source_schema(
-            c,
-            66,
-            "routing-harness-constraints",
-            ROUTING_HARNESS_CONSTRAINT_SCHEMA,
-        )?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 66 {
-        migrate_source_schema(
-            c,
-            67,
-            "context-harness-quiescence",
-            CONTEXT_HARNESS_QUIESCENCE_SCHEMA,
-        )?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 67 {
-        migrate_source_schema(
-            c,
-            68,
-            "auxiliary-harness-quiescence",
-            AUXILIARY_HARNESS_QUIESCENCE_SCHEMA,
-        )?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 68 {
-        migrate_source_schema(
-            c,
-            69,
-            "prompt-context-projections",
-            PROMPT_CONTEXT_PROJECTION_SCHEMA,
-        )?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 69 {
-        migrate_source_schema(
-            c,
-            70,
-            "prompt-context-prefixes",
-            PROMPT_CONTEXT_PREFIX_SCHEMA,
-        )?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if current == 70 {
-        // Reader contract only: older binaries must not discard typed invocation evidence.
-        migrate_source_schema(c, 71, "tool-declaration-evidence", "")?;
-    }
-    let current: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
     if current >= 38 {
         job_exposure::normalize_agent_exposures(c)?;
     }
@@ -5366,6 +5176,47 @@ fn migrate_context(c: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Seed a historical Session before later migrations assign its durable owners.
+#[cfg(test)]
+fn seed_v1_session(
+    c: &mut Connection,
+    owner: &PrincipalId,
+    binding: &SessionBinding,
+) -> resources::SessionCandidateIds {
+    initialize_through(c, 1).unwrap();
+    let ids = resources::mint_session_candidate_ids().unwrap();
+    let tx = c.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO sessions(id,owner,title,binding_json,root_key,root_node,created_at,updated_at)
+         VALUES(?1,?2,'fixture',?3,?4,?5,1,1)",
+        params![
+            ids.session,
+            owner.as_str(),
+            json(binding).unwrap(),
+            key(binding).unwrap(),
+            ids.root
+        ],
+    )
+    .unwrap();
+    insert_node(
+        &tx,
+        &ids.session,
+        &ids.root,
+        None,
+        "root",
+        owner,
+        serde_json::json!({"format":"aw.session","version":1}),
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO branches(id,session_id,name,head,created_at) VALUES(?1,?2,'main',?3,1)",
+        params![ids.branch, ids.session, ids.root],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    ids
+}
+
 /// Remove the v67–70 indexes and projection table from a migration fixture.
 #[cfg(test)]
 fn remove_post_v66_fixture_objects(c: &Connection) {
@@ -5375,6 +5226,28 @@ fn remove_post_v66_fixture_objects(c: &Connection) {
          DROP INDEX commit_log_auxiliary_operation;
          DROP INDEX context_plans_by_target;
          DROP INDEX context_operations_by_plan_state;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+fn remove_post_v62_fixture_objects(c: &Connection) {
+    remove_post_v66_fixture_objects(c);
+    c.execute_batch(
+        "DROP TABLE routing_harness_constraints;
+         DROP TABLE pipeline_harness_constraints;
+         DROP TRIGGER pipeline_step_agent_target_immutable;
+         DROP TRIGGER pipeline_step_native_run_immutable;
+         DROP INDEX pipeline_step_native_run;
+         ALTER TABLE pipeline_step_attempts DROP COLUMN native_run_id;
+         ALTER TABLE pipeline_step_attempts DROP COLUMN agent_prompt_sha256;
+         ALTER TABLE pipeline_step_attempts DROP COLUMN agent_branch_id;
+         ALTER TABLE pipeline_step_attempts DROP COLUMN agent_session_id;
+         ALTER TABLE pipeline_runs DROP COLUMN harness_constraint_version;
+         DROP TABLE run_harness;
+         ALTER TABLE agent_state_current DROP COLUMN harness_binding_rev;
+         ALTER TABLE agent_state_current DROP COLUMN desired_harness_revision;
+         DROP TABLE harness_candidates;",
     )
     .unwrap();
 }

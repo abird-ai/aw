@@ -730,68 +730,49 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn v35_open_migrates_legacy_remote_start_and_agent_exposure_indexes() {
-        let (temp, store, actor, session, policy_id, request_digest) = admitted_fixture().await;
-        let intent = intent(request_digest);
-        let current = store
-            .remote_start_authorize(
-                &actor,
-                &session,
-                policy(&policy_id),
-                intent.clone(),
-                source(),
-                issuer(),
+    #[test]
+    fn v35_open_migrates_legacy_remote_start_and_agent_exposure_indexes() {
+        let temp = Temp::new();
+        let actor = PrincipalId::new("internal:fixture:legacy-start").unwrap();
+        let database = temp.0.join("sessions.sqlite3");
+        drop(aw_platform::open_private_rw_create(&database).unwrap());
+        let mut connection = rusqlite::Connection::open(database).unwrap();
+        let ids = crate::seed_v1_session(&mut connection, &actor, &binding());
+        let session = ids.session;
+        crate::initialize_through(&mut connection, 35).unwrap();
+        let legacy = RemoteStartAuthorization::new(
+            intent([2; 32]),
+            RemoteStartProvenance {
+                actor: actor.as_str().to_owned(),
+                source: source(),
+                issuer: None,
+                policy_revision_sha256: [4; 32],
+                policy_admission_id: "legacy-policy".into(),
+                session_id: session.clone(),
+                branch_id: ids.branch,
+                writer_epoch: 1,
+                membership_epoch: 1,
+                audience_epoch: 1,
+            },
+        )
+        .unwrap();
+        audit(
+            &connection,
+            &session,
+            &actor,
+            ACTION,
+            serde_json::to_value(&legacy).unwrap(),
+        )
+        .unwrap();
+        connection
+            .execute(
+                "INSERT INTO branches(id,session_id,name,head,created_at)
+             SELECT 'b_legacy_missing',id,'legacy-missing',root_node,created_at+1
+             FROM sessions WHERE id=?1",
+                [&session],
             )
             .unwrap();
-
-        let mut legacy_intent = intent;
-        legacy_intent.effect_attempt_id = "attempt-legacy-v35".into();
-        let mut legacy_provenance = current.provenance.clone();
-        legacy_provenance.issuer = None;
-        let legacy =
-            RemoteStartAuthorization::new(legacy_intent.clone(), legacy_provenance).unwrap();
-        assert!(legacy.provenance.issuer.is_none());
-        {
-            let connection = store.connection().unwrap();
-            audit(
-                &connection,
-                &session,
-                &actor,
-                ACTION,
-                serde_json::to_value(&legacy).unwrap(),
-            )
-            .unwrap();
-            connection
-                .execute(
-                    "INSERT INTO branches(id,session_id,name,head,created_at)
-                     SELECT 'b_legacy_missing',id,'legacy-missing',root_node,created_at+1
-                     FROM sessions WHERE id=?1",
-                    [&session],
-                )
-                .unwrap();
-            connection
-                .execute_batch(
-                    "DROP TABLE policy_admission_current;
-                     DROP TABLE remote_start_current;
-                     DROP TABLE agent_job_event_sources;
-                     DROP TABLE agent_job_wake_admissions;
-                     DROP TABLE job_exposure_current;
-                     DROP INDEX sessions_agent_namespace;
-                     DROP INDEX branches_agent_namespace;
-                     UPDATE store_meta SET value='35' WHERE key='schema_epoch';
-                     UPDATE schema_meta
-                        SET schema_epoch=35,activation_epoch=35,migration_phase='ready',updated_at=0
-                      WHERE singleton=1;
-                     UPDATE migration_lease
-                        SET holder_client_id=NULL,generation=generation+1,current_epoch=35,
-                            target_epoch=NULL,lease_expires_at=NULL,updated_at=0
-                      WHERE singleton=1;
-                     PRAGMA user_version=35;",
-                )
-                .unwrap();
-        }
-        drop(store);
+        drop(connection);
 
         let migrated = SessionStore::open(&temp.0).unwrap();
         let connection = migrated.connection().unwrap();
@@ -813,7 +794,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 37);
+        assert_eq!(version, crate::LATEST_SCHEMA_VERSION);
         assert!(projected_agents >= 2);
         assert_eq!(
             repaired_missing, 1,
@@ -825,8 +806,8 @@ mod tests {
             .remote_start_lookup_attempt(
                 &actor,
                 &session,
-                &legacy_intent.original_invocation_id,
-                &legacy_intent.effect_attempt_id,
+                &legacy.intent.original_invocation_id,
+                &legacy.intent.effect_attempt_id,
             )
             .unwrap()
             .unwrap();

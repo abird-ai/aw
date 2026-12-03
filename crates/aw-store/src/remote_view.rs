@@ -830,7 +830,7 @@ mod tests {
     #[test]
     fn remote_view_v34_to_v35_migration_preserves_store_identity() {
         let mut c = Connection::open_in_memory().unwrap();
-        crate::initialize(&mut c).unwrap();
+        crate::initialize_through(&mut c, 34).unwrap();
         let store_id: String = c
             .query_row(
                 "SELECT value FROM store_meta WHERE key='store_id'",
@@ -838,20 +838,6 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-
-        c.execute_batch(
-            "DROP TABLE remote_view_grants;
-             UPDATE store_meta SET value='34' WHERE key='schema_epoch';
-             UPDATE schema_meta
-                SET schema_epoch=34,activation_epoch=34,migration_phase='ready',updated_at=0
-              WHERE singleton=1;
-             UPDATE migration_lease
-                SET holder_client_id=NULL,generation=generation+1,current_epoch=34,
-                    target_epoch=NULL,lease_expires_at=NULL,updated_at=0
-              WHERE singleton=1;
-             PRAGMA user_version=34;",
-        )
-        .unwrap();
 
         crate::initialize(&mut c).unwrap();
         let version: i64 = c
@@ -877,7 +863,7 @@ mod tests {
         let check: String = c
             .query_row("PRAGMA quick_check", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 35);
+        assert_eq!(version, crate::LATEST_SCHEMA_VERSION);
         assert_eq!(migrated_store, store_id);
         assert!(table_exists);
         assert_eq!(check, "ok");
@@ -886,13 +872,6 @@ mod tests {
     #[test]
     fn remote_view_grant_is_reconnectable_only_for_exact_read_identity() {
         let f = fixture();
-        let c = f.store.connection().unwrap();
-        let version: i64 = c
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 35);
-        drop(c);
-
         let grant = issue(&f);
         assert_eq!(grant.state, RemoteViewGrantState::Active);
         assert_eq!(

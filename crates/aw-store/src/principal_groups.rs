@@ -774,42 +774,26 @@ mod tests {
 
     #[test]
     fn v38_to_v39_backfills_domain_user_principals_without_changing_handles() {
-        let store = SessionStore::in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         let owner = PrincipalId::new("internal:fixture:v39-owner").unwrap();
         let member = PrincipalId::new("internal:fixture:v39-member").unwrap();
-        let (session, branch) = store.create(&owner, "Agent", binding()).unwrap();
-        let domain = store.default_domain(&owner).unwrap();
-        let rev = store
-            .agent_public_revision(&owner, &session.id, &branch.id)
-            .unwrap();
-        store
-            .set_agent_collaboration_access(
-                &owner,
-                &session.id,
-                &branch.id,
-                &member,
-                crate::SessionParticipationPermissions::VIEW_ONLY,
-                rev,
+        let ids = crate::seed_v1_session(&mut connection, &owner, &binding());
+        crate::initialize_through(&mut connection, 38).unwrap();
+        let owner_user = user_for_principal(&connection, &owner).unwrap().unwrap();
+        let member_user = ensure_user_for_principal(&connection, &member).unwrap();
+        let domain: String = connection
+            .query_row(
+                "SELECT domain_handle FROM agent_state_current WHERE session_id=?1 AND branch_id=?2",
+                params![ids.session, ids.branch],
+                |r| r.get(0),
             )
             .unwrap();
-        let mut connection = store.connection().unwrap();
-        let owner_user = user_for_principal(&connection, &owner).unwrap().unwrap();
-        let member_user = user_for_principal(&connection, &member).unwrap().unwrap();
         connection
-            .execute_batch(
-                "DROP TRIGGER domain_membership_principal_collision;
-                 DROP TRIGGER domain_membership_principal_register;
-                 DROP TABLE principal_group_members;
-                 DROP TABLE principal_groups;
-                 DROP TABLE domain_principals;
-                 UPDATE store_meta SET value='38' WHERE key='schema_epoch';
-                 UPDATE schema_meta
-                    SET schema_epoch=38,activation_epoch=38,migration_phase='ready'
-                    WHERE singleton=1;
-                 UPDATE migration_lease
-                    SET holder_client_id=NULL,current_epoch=38,target_epoch=NULL,lease_expires_at=NULL
-                    WHERE singleton=1;
-                 PRAGMA user_version=38;",
+            .execute(
+                "INSERT INTO agent_acl_current(session_id,branch_id,principal_kind,principal_handle,
+                    can_view,can_contribute,can_submit,can_control,can_derive,can_share,can_manage,
+                    grant_rev,granted_by_handle,updated_at) VALUES(?1,?2,'user',?3,1,0,0,0,0,0,0,1,?4,1)",
+                params![ids.session, ids.branch, member_user, owner_user],
             )
             .unwrap();
 
@@ -825,7 +809,7 @@ mod tests {
                 .query_row(
                     "SELECT kind FROM domain_principals
                      WHERE domain_id=?1 AND principal_handle=?2",
-                    params![domain.id, handle],
+                    params![domain, handle],
                     |row| row.get(0),
                 )
                 .unwrap();

@@ -517,23 +517,9 @@ mod tests {
         // Reopen a populated predecessor under the normal exclusive migration path.
         {
             let connection = store.connection().unwrap();
-            crate::remove_post_v66_fixture_objects(&connection);
+            crate::remove_post_v62_fixture_objects(&connection);
             connection.execute_batch(
-                "DROP TABLE routing_harness_constraints;
-                 DROP TABLE pipeline_harness_constraints;
-                 DROP TRIGGER pipeline_step_agent_target_immutable;
-                 DROP TRIGGER pipeline_step_native_run_immutable;
-                 DROP INDEX pipeline_step_native_run;
-                 ALTER TABLE pipeline_step_attempts DROP COLUMN native_run_id;
-                 ALTER TABLE pipeline_step_attempts DROP COLUMN agent_prompt_sha256;
-                 ALTER TABLE pipeline_step_attempts DROP COLUMN agent_branch_id;
-                 ALTER TABLE pipeline_step_attempts DROP COLUMN agent_session_id;
-                 ALTER TABLE pipeline_runs DROP COLUMN harness_constraint_version;
-                 DROP TABLE run_harness;
-                 ALTER TABLE agent_state_current DROP COLUMN harness_binding_rev;
-                 ALTER TABLE agent_state_current DROP COLUMN desired_harness_revision;
-                 DROP TABLE harness_candidates;
-                 UPDATE store_meta SET value='62' WHERE key='schema_epoch';
+                "UPDATE store_meta SET value='62' WHERE key='schema_epoch';
                  UPDATE schema_meta SET schema_epoch=62,activation_epoch=62,migration_phase='ready' WHERE singleton=1;
                  UPDATE migration_lease SET holder_client_id=NULL,current_epoch=62,target_epoch=NULL,lease_expires_at=NULL WHERE singleton=1;
                  PRAGMA user_version=62;"

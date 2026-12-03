@@ -1237,8 +1237,9 @@ mod tests {
         // Populated v58 -> v59. No legacy Agent or shared Sandbox is
         // assigned any implicit Vault grant during migration.
         let database = state.join("sessions.sqlite3");
-        Connection::open(&database)
-            .unwrap()
+        let connection = Connection::open(&database).unwrap();
+        crate::remove_post_v62_fixture_objects(&connection);
+        connection
             .execute_batch(
                 "DROP TABLE node_context_disclosure;
              DROP TABLE context_plan_disclosure;
@@ -1249,6 +1250,7 @@ mod tests {
              PRAGMA user_version=58;",
             )
             .unwrap();
+        drop(connection);
         let store = SessionStore::open(&state).unwrap();
         assert_eq!(store.agent_get(&owner, &reference).unwrap(), original);
         assert!(store
