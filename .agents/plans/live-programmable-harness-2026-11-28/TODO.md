@@ -40,7 +40,8 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 ### Bound Agent driver queue
 
-- [x] Box the activation payload, not the coalesced wake. On `2a7e2df` strict default CLI Clippy reported an inline command of at least 472 bytes. `cargo clippy --locked --offline -p aw-cli -- -D warnings` and all-features CLI check now pass. The original root-driver regression passed with a private fixture (`umask 077`), including native activation replay after shutdown.
+- [x] `e82405c` — Box the activation payload, not the coalesced wake. On `2a7e2df` strict default CLI Clippy reported an inline command of at least 472 bytes. `cargo clippy --locked --offline -p aw-cli -- -D warnings` and all-features CLI check passed.
+- [x] Create shared Unix test roots with mode `0700`. Under `umask 022` the old helper created `0755` roots and the driver test stopped at the Store privacy check. Both lib/bin fixture collision tests and the root-driver wake/activation/replay/shutdown test now pass under `022`; the fixture test also passed under `000`. No change to production permission checks.
 
 ### `414e127` — routing classifier disclosure and settlement
 

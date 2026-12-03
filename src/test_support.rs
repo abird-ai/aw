@@ -16,6 +16,11 @@ pub(crate) fn temp_dir(prefix: &str) -> PathBuf {
 fn reserve_dir(base: &Path, prefix: &str, stamp: u128, next: &AtomicUsize) -> PathBuf {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
     for _ in 0..32 {
         let nonce = next.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!(
@@ -51,6 +56,14 @@ fn concurrent_fixture_roots_skip_preclaimed_directory() {
     let distinct: HashSet<_> = roots.iter().collect();
     assert_eq!(distinct.len(), 8);
     assert!(!distinct.contains(&existing));
+    #[cfg(unix)]
+    for root in &roots {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(root).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
     assert_eq!(
         std::fs::read(existing.join("sentinel")).unwrap(),
         b"preserve existing bytes"
