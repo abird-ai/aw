@@ -221,7 +221,7 @@ pub fn authorize_remote_start(
         grant_sha256: decode_sha256(&evidence.authority_sha256())?,
     };
 
-    authority.with_revalidated_binding(actor, evidence.binding(), || {
+    evidence.with_revalidated_binding(authority, actor, || {
         store.remote_start_authorize(
             actor,
             session,
@@ -870,10 +870,14 @@ mod tests {
         let provider = Arc::new(GuardianProvider {
             calls: Arc::new(AtomicUsize::new(0)),
         });
-        let mut agent = Agent::builder(provider, AgentOptions::new("fixture", "model"))
-            .build()
-            .unwrap();
-        agent.register_host_tool(Arc::new(RemoteBashTool)).unwrap();
+        let make_agent = || {
+            let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
+                .build()
+                .unwrap();
+            agent.register_host_tool(Arc::new(RemoteBashTool)).unwrap();
+            agent
+        };
+        let mut agent = make_agent();
         let actor = agent.actor().clone();
         let authority = agent.tool_binding_authority();
         let store = SessionStore::open(&temp.0).unwrap();
@@ -968,21 +972,32 @@ mod tests {
             client_id: "aw-client".into(),
             trust_epoch: 1,
         };
-        let first = authorize_remote_start(RemoteStartAdmissionRequest {
-            store: &store,
-            authority: &authority,
-            actor: &actor,
-            evidence: &evidence,
-            session: &session.id,
-            policy_admission_id: &decided.id,
-            current_policy_revision_sha256: &"04".repeat(32),
-            current_authority_sha256: &evidence.authority_sha256(),
-            selected_route: Strategy::Local,
-            authorized_narrow_ref: None,
-            intent: intent.clone(),
-            issuer: issuer.clone(),
-        })
-        .unwrap();
+        let start = |authority: &ToolBindingAuthority, intent| {
+            authorize_remote_start(RemoteStartAdmissionRequest {
+                store: &store,
+                authority,
+                actor: &actor,
+                evidence: &evidence,
+                session: &session.id,
+                policy_admission_id: &decided.id,
+                current_policy_revision_sha256: &"04".repeat(32),
+                current_authority_sha256: &evidence.authority_sha256(),
+                selected_route: Strategy::Local,
+                authorized_narrow_ref: None,
+                intent,
+                issuer: issuer.clone(),
+            })
+        };
+        let other = make_agent();
+        assert!(matches!(
+            start(&other.tool_binding_authority(), intent.clone()),
+            Err(Error::Denied(_))
+        ));
+        assert!(store
+            .remote_start_lookup(&actor, &session.id, &intent)
+            .unwrap()
+            .is_none());
+        let first = start(&authority, intent.clone()).unwrap();
         assert_eq!(
             store
                 .policy_admission_fact(&actor, &session.id, &decided.id)
@@ -1013,40 +1028,11 @@ mod tests {
         .unwrap();
         assert_eq!(recovered, first);
 
-        let replay = authorize_remote_start(RemoteStartAdmissionRequest {
-            store: &store,
-            authority: &authority,
-            actor: &actor,
-            evidence: &evidence,
-            session: &session.id,
-            policy_admission_id: &decided.id,
-            current_policy_revision_sha256: &"04".repeat(32),
-            current_authority_sha256: &evidence.authority_sha256(),
-            selected_route: Strategy::Local,
-            authorized_narrow_ref: None,
-            intent: intent.clone(),
-            issuer: issuer.clone(),
-        })
-        .unwrap();
-        assert_eq!(replay, first);
+        assert_eq!(start(&authority, intent.clone()).unwrap(), first);
 
         let mut fresh = intent;
         fresh.effect_attempt_id = "effect-2".into();
-        assert!(authorize_remote_start(RemoteStartAdmissionRequest {
-            store: &store,
-            authority: &authority,
-            actor: &actor,
-            evidence: &evidence,
-            session: &session.id,
-            policy_admission_id: &decided.id,
-            current_policy_revision_sha256: &"04".repeat(32),
-            current_authority_sha256: &evidence.authority_sha256(),
-            selected_route: Strategy::Local,
-            authorized_narrow_ref: None,
-            intent: fresh,
-            issuer,
-        })
-        .is_err());
+        assert!(start(&authority, fresh).is_err());
     }
 
     #[test]

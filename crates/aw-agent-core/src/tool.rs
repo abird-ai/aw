@@ -1672,7 +1672,7 @@ pub struct ToolBindingAuthority {
 
 /// Registration-owned adapters must not retain their own registry through
 /// an authority cycle. Upgrade only for the lifetime of an invocation.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct WeakToolBindingAuthority {
     inner: Weak<ToolBindingAuthorityInner>,
 }

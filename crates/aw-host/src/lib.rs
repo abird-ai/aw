@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use aw_agent_core::{
-    tool::{ToolBindingAuthority, ToolBindingSnapshot},
+    tool::{ToolBindingAuthority, ToolBindingSnapshot, WeakToolBindingAuthority},
     AgentBuilder, Error, PrincipalId, Result, ToolEffect, ToolPolicy,
 };
 use aw_policy::{EffectivePolicy, Strategy};
@@ -64,6 +64,7 @@ pub mod source_process;
 
 #[derive(Clone, Debug)]
 pub struct AuthenticatedToolGrantEvidence {
+    issuer: WeakToolBindingAuthority,
     actor: PrincipalId,
     operation: String,
     target_domain: String,
@@ -88,6 +89,7 @@ impl AuthenticatedToolGrantEvidence {
     ) -> Result<Self> {
         let binding = authority.permitted_binding(actor, tool_name)?;
         let value = Self {
+            issuer: authority.downgrade(),
             actor: actor.clone(),
             operation: operation.into(),
             target_domain: target_domain.into(),
@@ -106,7 +108,23 @@ impl AuthenticatedToolGrantEvidence {
     }
 
     pub fn revalidate(&self, authority: &ToolBindingAuthority) -> Result<()> {
-        authority.revalidate(&self.actor, &self.binding)
+        self.with_revalidated_binding(authority, &self.actor, || Ok(()))
+    }
+
+    /// Fence a short owner commit with the original actor and live grant. The
+    /// issuer is process-local; its identity never enters the portable digest.
+    pub fn with_revalidated_binding<T>(
+        &self,
+        authority: &ToolBindingAuthority,
+        actor: &PrincipalId,
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if actor != &self.actor || !self.issuer.belongs_to(authority) {
+            return Err(Error::Denied(
+                "Tool grant actor or issuing authority changed",
+            ));
+        }
+        authority.with_revalidated_binding(actor, &self.binding, commit)
     }
 
     pub fn binding(&self) -> &ToolBindingSnapshot {
@@ -970,6 +988,12 @@ mod tests {
         )
         .unwrap();
         first.revalidate(&authority).unwrap();
+        let (_other_agent, other_authority, other_evidence) = read_agent(&actor);
+        assert_eq!(first.binding(), other_evidence.binding());
+        assert!(matches!(
+            first.revalidate(&other_authority),
+            Err(Error::Denied(_))
+        ));
         let first_digest = first.authority_sha256();
         let operation = first.operation_context();
         let context = PolicyContext {
