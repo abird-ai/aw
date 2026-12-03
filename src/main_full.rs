@@ -5450,17 +5450,7 @@ impl Host {
             .as_ref()
             .ok_or(Error::Storage("runtime missing"))?;
         let selected = self.current_provider_selection()?;
-        let messages = runtime.block_on(
-            self.agent
-                .as_ref()
-                .ok_or(Error::Storage("agent missing"))?
-                .auxiliary_messages(&selected, prompt),
-        )?;
-        let executor = self
-            .agent
-            .as_ref()
-            .ok_or(Error::Storage("agent missing"))?
-            .auxiliary_executor()?;
+        let agent = self.agent.as_ref().ok_or(Error::Storage("agent missing"))?;
         let branch = persistent.handle.branch()?.name;
         let journal = aw_store::AuxiliaryJournalHandle::new(
             persistent.store.clone(),
@@ -5468,9 +5458,9 @@ impl Host {
             persistent.handle.session_id(),
             branch,
         );
-        let input = aw_agent_core::AuxiliaryInput {
+        let request = aw_agent_core::AuxiliaryPrompt {
             kind,
-            messages,
+            prompt,
             max_output_bytes: match kind {
                 aw_agent_core::AuxiliaryKind::Title => 512,
                 aw_agent_core::AuxiliaryKind::Side => self
@@ -5481,7 +5471,7 @@ impl Host {
             timeout: self.settings.request_timeout.min(Duration::from_secs(600)),
         };
         let result =
-            runtime.block_on(executor.execute(&selected, &input, &journal, interrupt()))?;
+            runtime.block_on(agent.run_auxiliary(&selected, request, &journal, interrupt()))?;
         if result.outcome != Outcome::Completed {
             return Err(Error::Config(
                 result

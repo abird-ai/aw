@@ -34,18 +34,32 @@ pub struct AuxiliaryInput {
     pub timeout: Duration,
 }
 
+/// Tool-free request over the Agent's authorized public context. The deadline
+/// covers fixed Prompt preparation and the original journaled side/title attempt.
+#[derive(Clone, Copy, Debug)]
+pub struct AuxiliaryPrompt<'a> {
+    pub kind: AuxiliaryKind,
+    pub prompt: &'a str,
+    pub max_output_bytes: usize,
+    pub timeout: Duration,
+}
+
+fn validate_limits(max_output_bytes: usize, timeout: Duration) -> Result<()> {
+    if max_output_bytes == 0 || max_output_bytes > MAX_AUXILIARY_OUTPUT {
+        return Err(Error::Limit(
+            "auxiliary output limit must be 1..65536 bytes",
+        ));
+    }
+    if timeout.is_zero() || timeout > Duration::from_secs(600) {
+        return Err(Error::Limit("auxiliary timeout must be 1..600 seconds"));
+    }
+    Ok(())
+}
+
 impl AuxiliaryInput {
     pub fn validate(&self) -> Result<()> {
         validate_messages(&self.messages)?;
-        if self.max_output_bytes == 0 || self.max_output_bytes > MAX_AUXILIARY_OUTPUT {
-            return Err(Error::Limit(
-                "auxiliary output limit must be 1..65536 bytes",
-            ));
-        }
-        if self.timeout.is_zero() || self.timeout > Duration::from_secs(600) {
-            return Err(Error::Limit("auxiliary timeout must be 1..600 seconds"));
-        }
-        Ok(())
+        validate_limits(self.max_output_bytes, self.timeout)
     }
 
     /// Exact admitted input anchor, before any selected Prompt projection.
@@ -151,8 +165,8 @@ pub trait AuxiliaryJournal: Send + Sync {
 #[derive(Clone)]
 pub struct AuxiliaryExecutor {
     extensions: Vec<Arc<dyn Extension>>,
-    // Fixed Prompt Hooks already ran in Agent::auxiliary_messages. Only this
-    // captured native suffix projects the admitted input; Steps use the full chain.
+    // Only the native suffix projects the admitted input; fixed Prompt Hooks
+    // belong to context preparation. Steps use the full chain.
     selected_prompt_start: usize,
     hook_timeout: Duration,
     harness: Option<crate::harness::HarnessExecutionCapture>,
@@ -160,32 +174,31 @@ pub struct AuxiliaryExecutor {
     owner_cancel: Option<crate::CancellationToken>,
 }
 
-struct AdmittedDelivery<'a, C> {
-    window: crate::cancellation::ExecutionWindow<'a, C>,
-    executor: &'a AuxiliaryExecutor,
-    input: &'a AuxiliaryInput,
-    invocation: &'a InvocationContext,
-    journal: &'a dyn AuxiliaryJournal,
-    reader: crate::SelectionReader,
+pub(crate) struct AuxiliaryDelivery<'w, 'a, C, A> {
+    pub window: &'w mut crate::cancellation::ExecutionWindow<'a, C>,
+    pub authorize: A,
+    pub reader: crate::SelectionReader,
 }
 
-impl<C: Future<Output = ()>> AdmittedDelivery<'_, C> {
-    async fn revalidate(&mut self) -> Result<Option<AuxiliaryKind>> {
-        let kind = self
-            .window
-            .run(self.executor.authorize(
-                self.input,
-                &self.invocation.identity,
-                self.journal,
-                Some(self.invocation),
-            ))
-            .await?;
+impl<C, A, F> AuxiliaryDelivery<'_, '_, C, A>
+where
+    C: Future<Output = ()>,
+    A: Fn() -> F,
+    F: Future<Output = Result<Option<AuxiliaryKind>>>,
+{
+    pub async fn revalidate(&mut self) -> Result<Option<AuxiliaryKind>> {
+        let kind = self.window.run((self.authorize)()).await?;
         self.reader.revalidate()?;
         Ok(kind)
     }
 }
 
-impl<C: Future<Output = ()> + Send> crate::hooks::HookAdmission for &mut AdmittedDelivery<'_, C> {
+impl<C, A, F> crate::hooks::HookAdmission for &mut AuxiliaryDelivery<'_, '_, C, A>
+where
+    C: Future<Output = ()> + Send,
+    A: Fn() -> F + Send,
+    F: Future<Output = Result<Option<AuxiliaryKind>>> + Send,
+{
     async fn deliver(
         &mut self,
         extension: &dyn Extension,
@@ -198,6 +211,27 @@ impl<C: Future<Output = ()> + Send> crate::hooks::HookAdmission for &mut Admitte
         }
         self.window
             .run(async { extension.on_hook(ctx, event.clone()).await })
+            .await
+    }
+}
+
+enum Input<'a> {
+    Prepared(&'a AuxiliaryInput),
+    Prompt(&'a crate::Agent, AuxiliaryPrompt<'a>),
+}
+
+impl crate::Agent {
+    /// Project fixed public context and run one admitted auxiliary attempt.
+    /// Preparation is cancellable and has neither a durable intent nor selected Hook authority.
+    pub async fn run_auxiliary(
+        &self,
+        selected: &ProviderSelection,
+        prompt: AuxiliaryPrompt<'_>,
+        journal: &dyn AuxiliaryJournal,
+        cancel: impl Future<Output = ()> + Send,
+    ) -> Result<AuxiliaryResult> {
+        self.auxiliary_executor()?
+            .run(selected, Input::Prompt(self, prompt), journal, cancel)
             .await
     }
 }
@@ -306,7 +340,54 @@ impl AuxiliaryExecutor {
     where
         C: Future<Output = ()> + Send,
     {
-        input.validate()?;
+        self.run(selected, Input::Prepared(input), journal, cancel)
+            .await
+    }
+
+    async fn run(
+        &self,
+        selected: &ProviderSelection,
+        source: Input<'_>,
+        journal: &dyn AuxiliaryJournal,
+        cancel: impl Future<Output = ()> + Send,
+    ) -> Result<AuxiliaryResult> {
+        let (bytes, timeout) = match &source {
+            Input::Prepared(input) => (input.max_output_bytes, input.timeout),
+            Input::Prompt(_, request) => (request.max_output_bytes, request.timeout),
+        };
+        validate_limits(bytes, timeout)?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let owner_cancel = self
+            .owner_cancel
+            .as_ref()
+            .map(crate::CancellationToken::cancelled);
+        tokio::pin!(cancel, owner_cancel);
+        let cancel = crate::cancellation::cancelled_with(
+            cancel.as_mut(),
+            owner_cancel.as_mut().as_pin_mut(),
+        );
+        let timer = tokio::time::sleep_until(deadline);
+        tokio::pin!(cancel, timer);
+        let mut window = crate::cancellation::ExecutionWindow {
+            cancel,
+            timer: Some(timer),
+        };
+        let projected;
+        let input = match source {
+            Input::Prepared(input) => input,
+            Input::Prompt(agent, request) => {
+                projected = AuxiliaryInput {
+                    kind: request.kind,
+                    messages: agent
+                        .auxiliary_messages_in(selected, request.prompt, &mut window)
+                        .await?,
+                    max_output_bytes: bytes,
+                    timeout,
+                };
+                &projected
+            }
+        };
+        validate_messages(&input.messages)?;
         let digest = input.digest()?;
         let harness = self.harness.as_ref().map(|h| &h.scope);
         let configured =
@@ -319,19 +400,6 @@ impl AuxiliaryExecutor {
         let mut selection_reader = selected.reader()?;
         let mut sink_reader = selected.reader()?;
         selection_reader.revalidate()?;
-        let deadline = tokio::time::Instant::now() + input.timeout;
-        let owner_cancel = self
-            .owner_cancel
-            .as_ref()
-            .map(crate::CancellationToken::cancelled);
-        tokio::pin!(cancel, owner_cancel);
-        let cancel = crate::cancellation::cancelled_with(
-            cancel.as_mut(),
-            owner_cancel.as_mut().as_pin_mut(),
-        );
-        let timer = tokio::time::sleep_until(deadline);
-        tokio::pin!(cancel, timer);
-        let mut window = crate::cancellation::ExecutionWindow { cancel, timer };
         let prepare = async {
             self.authorize(input, selected.identity(), journal, None)
                 .await?;
@@ -348,12 +416,9 @@ impl AuxiliaryExecutor {
         let invocation = journal
             .begin_with_harness(input, selected.identity(), harness)
             .await?;
-        let mut delivery = AdmittedDelivery {
-            window,
-            executor: self,
-            input,
-            invocation: &invocation,
-            journal,
+        let mut delivery = AuxiliaryDelivery {
+            window: &mut window,
+            authorize: || self.authorize(input, &invocation.identity, journal, Some(&invocation)),
             reader: selection_reader,
         };
         let mut text = String::new();
@@ -430,7 +495,7 @@ impl AuxiliaryExecutor {
                         .ok_or(Error::Protocol(
                             "selected auxiliary Prompt requires a final User message",
                         ))?;
-                    let messages = crate::hooks::dispatch_admitted(
+                    let messages = crate::hooks::dispatch_checked(
                         prompt_hooks,
                         context,
                         crate::extension::HookEvent::Prompt {
@@ -446,7 +511,7 @@ impl AuxiliaryExecutor {
                     Some(messages)
                 };
                 if configured {
-                    crate::hooks::dispatch_admitted(
+                    crate::hooks::dispatch_checked(
                         &self.extensions,
                         context,
                         crate::extension::HookEvent::Step {
@@ -534,7 +599,7 @@ impl AuxiliaryExecutor {
                 if configured {
                     delivery.reader.revalidate()?;
                     input.validate()?;
-                    crate::hooks::dispatch_admitted(
+                    crate::hooks::dispatch_checked(
                         &self.extensions,
                         context,
                         crate::extension::HookEvent::Step {

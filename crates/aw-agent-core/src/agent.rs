@@ -1259,10 +1259,38 @@ impl Agent {
     /// Trusted hosts use this with the independently journaled, tool-free
     /// AuxiliaryExecutor for side questions/generated metadata. A native captured
     /// executor applies its selected Prompt suffix only after that admission.
+    /// Use run_auxiliary to include this preparation in the caller's deadline.
     pub async fn auxiliary_messages(
         &self,
         selected: &ProviderSelection,
         prompt: &str,
+    ) -> Result<Vec<Message>> {
+        let owner = self
+            .execution_scope()
+            .map(ExecutionOwnershipScope::cancellation);
+        let cancel = async {
+            match owner {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(cancel);
+        self.auxiliary_messages_in(
+            selected,
+            prompt,
+            &mut crate::cancellation::ExecutionWindow {
+                cancel,
+                timer: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn auxiliary_messages_in<C: Future<Output = ()> + Send>(
+        &self,
+        selected: &ProviderSelection,
+        prompt: &str,
+        window: &mut crate::cancellation::ExecutionWindow<'_, C>,
     ) -> Result<Vec<Message>> {
         if self.persistence_fault {
             return Err(Error::Storage(
@@ -1274,18 +1302,29 @@ impl Agent {
                 "interrupted tool effects require explicit host inspection/acknowledgement",
             ));
         }
-        let mut selection_reader = selected.reader()?;
-        selection_reader.revalidate()?;
         let identity = selected.identity();
-        if let Some(journal) = &self.journal {
-            journal.validate_context_as(identity).await?;
-        }
+        let mut delivery = crate::auxiliary::AuxiliaryDelivery {
+            reader: selected.reader()?,
+            window,
+            authorize: || async {
+                if let Some(journal) = &self.journal {
+                    journal.validate_context_as(identity).await?;
+                }
+                Ok(None)
+            },
+        };
+        delivery.reader.revalidate()?;
+        delivery.revalidate().await?;
         let mut messages = self.conversation.messages_for(prompt)?;
         if let Some(journal) = &self.journal {
             let current = messages
                 .pop()
                 .ok_or(Error::Protocol("missing auxiliary user prompt"))?;
-            for block in journal.additional_context().await? {
+            for block in delivery
+                .window
+                .run(async { journal.additional_context().await })
+                .await?
+            {
                 block.validate(0)?;
                 messages.push(block.message(2 + messages.len() as u64));
             }
@@ -1295,7 +1334,7 @@ impl Agent {
             message.provider_context = None;
         }
         let context = HookContext::new(0, identity);
-        messages = crate::hooks::dispatch_extension(
+        messages = crate::hooks::dispatch_checked(
             &self.extensions,
             context,
             crate::extension::HookEvent::Prompt {
@@ -1303,15 +1342,13 @@ impl Agent {
                 messages,
             },
             self.options.hook_timeout,
-            None,
+            &mut delivery,
         )
         .await?
         .prompt()?;
         validate_messages(&messages)?;
-        selection_reader.revalidate()?;
-        if let Some(journal) = &self.journal {
-            journal.validate_context_as(identity).await?;
-        }
+        delivery.revalidate().await?;
+        delivery.window.check().await?;
         Ok(messages)
     }
 

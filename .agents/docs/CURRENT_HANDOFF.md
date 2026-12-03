@@ -27,9 +27,16 @@ provider dispatch and final output release. Begin/finish remain non-cancellable.
 Core auxiliary 7, SQLite native/reopen 1, CLI policy 4 and Jobs 15 passed;
 strict core Clippy and full CLI check passed.
 
-Next: carry that window through the CLI's earlier fixed Prompt preparation,
-rechecking actual source and selected provider before each disclosure. No Tool
-grant, synthetic Turn or child receipt. No live vLLM baseline or release claim.
+Signed `65680d5` closes the synchronous caller race. The CLI now uses
+`Agent::run_auxiliary` for `/btw` and `/title-generate`: fixed Prompt preparation
+and original execution share one deadline and interrupt. Fixed callbacks still
+receive no admitted purpose or Tool port. Core auxiliary 8, SQLite native/reopen
+1 and CLI policy 4 passed; core lib 147 passed/1 ignored, strict core Clippy,
+full CLI check and all-features host test build passed.
+
+Next: use the original ToolContext's two cancellation sources for child decisions;
+the guardian and routing classifier currently receive the invocation token alone.
+No new effectful non-Tool port, live vLLM baseline or release claim.
 
 ## Signed authored Read checkpoints — 2026-12-03
 

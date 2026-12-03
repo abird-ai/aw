@@ -430,9 +430,9 @@ impl HookAdmission for () {
     }
 }
 
-/// Recheck an operation's original owner before each interested callback.
+/// Check the original disclosure or operation owner before each interested callback.
 /// Uses the same chain deadline, validated transformations and panic boundary.
-pub(crate) async fn dispatch_admitted<'a>(
+pub(crate) async fn dispatch_checked<'a>(
     extensions: &'a [Arc<dyn Extension>],
     ctx: HookContext<'a>,
     event: HookEvent,

@@ -179,8 +179,18 @@ fn input(limit: usize) -> AuxiliaryInput {
 #[tokio::test]
 async fn auxiliary_is_tool_free_journaled_and_never_enters_chat_history() {
     let (agent, calls, contexts, journal) = setup(false, false, false);
-    let result = AuxiliaryExecutor::default()
-        .execute(&selected(&agent), &input(4096), &journal, pending())
+    let result = agent
+        .run_auxiliary(
+            &selected(&agent),
+            AuxiliaryPrompt {
+                kind: AuxiliaryKind::Side,
+                prompt: "side question",
+                max_output_bytes: 4096,
+                timeout: Duration::from_secs(5),
+            },
+            &journal,
+            pending(),
+        )
         .await
         .unwrap();
     assert_eq!(result.outcome, Outcome::Completed);
@@ -262,7 +272,7 @@ async fn output_limit_and_settlement_failure_never_publish_success() {
 
 #[tokio::test]
 async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() {
-    struct CancelAt(DecisionPhase, CancellationToken, &'static str);
+    struct CancelAt(Option<DecisionPhase>, CancellationToken, &'static str);
     impl Extension for CancelAt {
         fn name(&self) -> &str {
             self.2
@@ -270,7 +280,9 @@ async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() 
 
         fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
             Box::pin(async move {
-                if matches!(event, HookEvent::Step { phase, .. } if phase == self.0) {
+                if matches!(event, HookEvent::Prompt { .. } if self.0.is_none())
+                    || matches!(event, HookEvent::Step { phase, .. } if Some(phase) == self.0)
+                {
                     assert!(
                         !self.1.is_cancelled(),
                         "cancelled chain delivered to a later Hook"
@@ -282,10 +294,11 @@ async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() 
         }
     }
     for (phase, cancel_owner) in [
-        (DecisionPhase::Before, true),
-        (DecisionPhase::Before, false),
-        (DecisionPhase::After, true),
-        (DecisionPhase::After, false),
+        (None, false),
+        (Some(DecisionPhase::Before), true),
+        (Some(DecisionPhase::Before), false),
+        (Some(DecisionPhase::After), true),
+        (Some(DecisionPhase::After), false),
     ] {
         let (mut agent, calls, _, journal) = setup(false, false, false);
         let owner = CancellationToken::new();
@@ -302,19 +315,29 @@ async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() 
                 .unwrap();
         }
         let result = agent
-            .auxiliary_executor()
-            .unwrap()
-            .execute(
+            .run_auxiliary(
                 &selected(&agent),
-                &input(4096),
+                AuxiliaryPrompt {
+                    kind: AuxiliaryKind::Side,
+                    prompt: "side question",
+                    max_output_bytes: 4096,
+                    timeout: Duration::from_secs(5),
+                },
                 &journal,
                 caller.cancelled(),
             )
-            .await
-            .unwrap();
+            .await;
+        if phase.is_none() {
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!journal.began.load(Ordering::SeqCst));
+            assert!(journal.finished.lock().unwrap().is_empty());
+            continue;
+        }
+        let result = result.unwrap();
         assert_eq!(result.outcome, Outcome::Cancelled);
         assert!(result.text.is_empty());
-        let paid = phase == DecisionPhase::After;
+        let paid = phase == Some(DecisionPhase::After);
         assert_eq!(calls.load(Ordering::SeqCst), usize::from(paid));
         let receipts = journal.finished.lock().unwrap();
         assert_eq!(receipts.len(), 1);
@@ -351,6 +374,60 @@ impl TurnJournal for SourceJournal {
             }
         })
     }
+}
+
+#[tokio::test]
+async fn fixed_prompt_source_revocation_stops_disclosure_before_intent() {
+    struct Revoke(&'static str, Arc<AtomicBool>);
+    impl Extension for Revoke {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+            Box::pin(async move {
+                assert!(matches!(event, HookEvent::Prompt { .. }));
+                assert!(ctx.auxiliary_kind.is_none());
+                assert!(
+                    self.1.swap(false, Ordering::SeqCst),
+                    "source reached another fixed Prompt"
+                );
+                Ok(HookFlow::Next(Some(event)))
+            })
+        }
+    }
+
+    let (mut agent, calls, _, journal) = setup(false, false, false);
+    let allowed = Arc::new(AtomicBool::new(true));
+    agent
+        .load_history(
+            HistoryState::default(),
+            Some(Arc::new(SourceJournal(allowed.clone()))),
+        )
+        .unwrap();
+    for name in ["revoke", "later"] {
+        agent
+            .register_host_extension(Arc::new(Revoke(name, allowed.clone())))
+            .unwrap();
+    }
+    let result = agent
+        .run_auxiliary(
+            &selected(&agent),
+            AuxiliaryPrompt {
+                kind: AuxiliaryKind::Title,
+                prompt: "title",
+                max_output_bytes: 512,
+                timeout: Duration::from_secs(5),
+            },
+            &journal,
+            pending(),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(Error::Denied("source context revoked"))
+    ));
+    assert!(!journal.began.load(Ordering::SeqCst));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 struct ManagedJournal<'a>(&'a Journal);

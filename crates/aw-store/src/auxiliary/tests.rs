@@ -1022,16 +1022,12 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         .unwrap()
         .install();
     let fresh_selected = fresh_agent.frozen_provider_selection().unwrap().unwrap();
-    let fresh_input = AuxiliaryInput {
+    let fresh_prompt = aw_agent_core::AuxiliaryPrompt {
         kind: AuxiliaryKind::Side,
-        messages: fresh_agent
-            .auxiliary_messages(&fresh_selected, "A fresh side question.")
-            .await
-            .unwrap(),
+        prompt: "A fresh side question.",
         max_output_bytes: 4096,
         timeout: Duration::from_secs(30),
     };
-    let fresh_executor = fresh_agent.auxiliary_executor().unwrap();
     let abandoned_journal = AuxiliaryJournalHandle::new(
         store.clone(),
         owner.clone(),
@@ -1046,9 +1042,9 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     };
     provider.gate.store(1, Ordering::SeqCst);
     let abandoned = {
-        let run = fresh_executor.execute(
+        let run = fresh_agent.run_auxiliary(
             &fresh_selected,
-            &fresh_input,
+            fresh_prompt,
             &abandoned_journal,
             std::future::pending(),
         );
@@ -1089,9 +1085,13 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     {
         let prompts = provider_prompts.lock().unwrap();
         assert_eq!(prompts[4][0].content, "r2 side Prompt prefix");
+        let seen = prompt_order.lock().unwrap();
+        let (hook, prompt, fixed_messages) = seen.last().unwrap();
+        assert_eq!((*hook, prompt.as_str()), ("r2", fresh_prompt.prompt));
+        assert_eq!(seen[seen.len() - 2].0, "host");
         assert_eq!(
             serde_json::to_value(&prompts[4][1..]).unwrap(),
-            serde_json::to_value(&fresh_input.messages).unwrap()
+            serde_json::to_value(fixed_messages).unwrap()
         );
     }
     drop((
@@ -1109,7 +1109,6 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         original_executor,
         future_executor,
         other_executor,
-        fresh_executor,
         control,
     ));
     drop(store);
