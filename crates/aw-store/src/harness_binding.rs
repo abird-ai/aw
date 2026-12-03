@@ -140,7 +140,7 @@ fn activation_state_in(
     };
     next.validate()?;
     actor_queue::require_structural_quiescence_in(connection, &scope.session, &scope.branch)?;
-    require_activation_quiescence_in(connection, &scope.session, &scope.branch)?;
+    require_activation_quiescence_in(connection, &scope.session, &scope.branch, &expected)?;
     Ok((scope, expected, next))
 }
 
@@ -148,8 +148,9 @@ fn require_activation_quiescence_in(
     connection: &Connection,
     session: &str,
     branch: &str,
+    replacing: &HarnessExecutionPin,
 ) -> Result<()> {
-    crate::auxiliary::require_quiescence_in(connection, session, branch)?;
+    crate::auxiliary::require_change_boundary_in(connection, session, branch, Some(replacing))?;
     // Original outstanding work owns its own selection. Historical budgets and
     // retained settled worktrees do not imply a running native implementation.
     let outstanding: bool = db(connection.query_row(
@@ -333,18 +334,28 @@ pub(crate) fn authorize_constraint_in(
     let reference =
         agent_owner::canonical_ref(connection, agent_owner::AgentKey::new(session, branch))?;
     let scope = harness::authorize_origin(connection, caller, &reference, false)?;
-    let digest = harness::candidate_digest_in(connection, caller, &scope, &expected.revision)?;
-    if digest != expected.digest {
-        return Err(Error::Storage(
-            "admitted harness digest differs from candidate",
-        ));
-    }
+    let digest = admitted_digest_in(connection, caller, &scope, expected)?;
     Ok(Some(HarnessBinding {
         agent_ref: reference,
         revision: expected.revision.clone(),
         digest,
         binding_revision: expected.binding_revision,
     }))
+}
+
+fn admitted_digest_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    scope: &harness::Scope,
+    expected: &HarnessExecutionPin,
+) -> Result<String> {
+    let digest = harness::candidate_digest_in(connection, caller, scope, &expected.revision)?;
+    if digest != expected.digest {
+        return Err(Error::Storage(
+            "admitted harness digest differs from candidate",
+        ));
+    }
+    Ok(digest)
 }
 
 /// A paid decision keeps an active source Turn's provenance. A new ordinary
@@ -428,12 +439,13 @@ pub(crate) fn require_open_admission_in(
     Ok(())
 }
 
-/// Check a live native callback against its target and the current selection in this transaction.
-pub(crate) fn require_current_scope_in(
+/// Authorize the original target and candidate. Only a journaled admission can pin an older selection.
+pub(crate) fn require_native_scope_in(
     connection: &Connection,
     caller: &PrincipalId,
     target: agent_owner::AgentKey<'_>,
     native: &HarnessExecutionScope,
+    admitted: Option<&HarnessExecutionPin>,
 ) -> Result<()> {
     use agent_owner::AgentKey;
     let binding = native.binding();
@@ -447,7 +459,14 @@ pub(crate) fn require_current_scope_in(
         ));
     }
     require_open_admission_in(connection, target.session, target.branch)?;
-    if current_pin_in(connection, caller, &scope)?.as_ref() != Some(native.pin()) {
+    if let Some(pin) = admitted {
+        if pin != native.pin() {
+            return Err(Error::Conflict(
+                "prepared harness differs from original admission",
+            ));
+        }
+        admitted_digest_in(connection, caller, &scope, pin)?;
+    } else if current_pin_in(connection, caller, &scope)?.as_ref() != Some(native.pin()) {
         return Err(Error::Conflict(
             "prepared harness differs from current selection",
         ));
@@ -558,7 +577,7 @@ fn require_workflow_quiescence_in(
     session: &str,
     branch: &str,
 ) -> Result<()> {
-    crate::auxiliary::require_quiescence_in(connection, session, branch)?;
+    crate::auxiliary::require_change_boundary_in(connection, session, branch, None)?;
     // These original owner tables exist independently of compiled adapters.
     // Pending work without an exact target does not own every Agent.
     let outstanding: bool = db(connection.query_row(

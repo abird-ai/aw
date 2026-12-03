@@ -401,11 +401,12 @@ impl ContextJournal {
             ));
         }
         if let Some(harness) = harness {
-            crate::harness_binding::require_current_scope_in(
+            crate::harness_binding::require_native_scope_in(
                 c,
                 &self.actor,
                 crate::agent_owner::AgentKey::new(&p.target.session_id, &p.target.branch_id),
                 harness,
+                None,
             )?;
         }
         Ok(p)

@@ -490,23 +490,6 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     let original_executor = native_agent.auxiliary_executor().unwrap();
     assert_eq!(native_agent.turns().len(), 1);
     let original_nodes = store.tree(&owner, &session.id).unwrap().len();
-    native_agent
-        .prepare_frozen_harness_replacement_with_hooks(
-            &pin,
-            future_pin.clone(),
-            original_definition.instructions.join("\n\n"),
-            original_definition.limits.try_into().unwrap(),
-            vec![Arc::new(NativeAuxiliaryHook {
-                name: "r2",
-                order: order.clone(),
-                prompts: prompt_order.clone(),
-                control: None,
-            })],
-            Arc::new(()),
-        )
-        .unwrap()
-        .install();
-    let future_executor = native_agent.auxiliary_executor().unwrap();
     let (other_session, other_branch, other_ref) = create(&store, &owner, &temp.0);
     let other_binding = store
         .host_harness_bind_native(
@@ -547,30 +530,20 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         .unwrap()
         .install();
     let other_executor = other_agent.auxiliary_executor().unwrap();
-    let journal = AuxiliaryJournalHandle::new(
-        store.clone(),
-        owner.clone(),
-        session.id.clone(),
-        branch.name.clone(),
-    );
-    for executor in [&future_executor, &other_executor] {
-        assert!(executor
-            .execute(&selected, &side_input, &journal, std::future::pending())
-            .await
-            .is_err());
-    }
+    let new_journal =
+        || AuxiliaryJournalHandle::new(store.clone(), owner.clone(), &session.id, &branch.name);
+    let journal = new_journal();
+    assert!(other_executor
+        .execute(&selected, &side_input, &journal, std::future::pending())
+        .await
+        .is_err());
     assert!(journal.operation.lock().unwrap().is_none());
     assert!(order.lock().unwrap().is_empty());
     assert!(invocations.lock().unwrap().is_empty());
     assert_eq!(prompt_order.lock().unwrap().len(), 2);
 
     control.mode.store(3, Ordering::SeqCst);
-    let prompt_journal = AuxiliaryJournalHandle::new(
-        store.clone(),
-        owner.clone(),
-        session.id.clone(),
-        branch.name.clone(),
-    );
+    let prompt_journal = new_journal();
     let prompt_cancelled = {
         let run = scoped_executor.execute(
             &selected,
@@ -611,15 +584,6 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
                 .active_run
                 .is_none()
         );
-        assert!(matches!(
-            store.host_harness_activate_prepare(
-                &owner,
-                &reference,
-                "auxiliary-prompt-busy",
-                &activation,
-            ),
-            Err(Error::Conflict(_))
-        ));
         owner_cancel.cancel();
         run.await.unwrap()
     };
@@ -660,12 +624,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         (4, side_input.clone()),
     ] {
         control.mode.store(mode, Ordering::SeqCst);
-        let rejected_journal = AuxiliaryJournalHandle::new(
-            store.clone(),
-            owner.clone(),
-            session.id.clone(),
-            branch.name.clone(),
-        );
+        let rejected_journal = new_journal();
         let prompt_count = prompt_order.lock().unwrap().len();
         let rejected = original_executor
             .execute(
@@ -748,15 +707,6 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
                 .active_run
                 .is_none()
         );
-        assert!(matches!(
-            store.host_harness_activate_prepare(
-                &owner,
-                &reference,
-                "auxiliary-before-busy",
-                &activation
-            ),
-            Err(Error::Conflict(_))
-        ));
         cancel.notify_one();
         run.await.unwrap()
     };
@@ -776,21 +726,76 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     );
 
     control.mode.store(0, Ordering::SeqCst);
-    let title_journal = AuxiliaryJournalHandle::new(
-        store.clone(),
-        owner.clone(),
-        session.id.clone(),
-        branch.name.clone(),
-    );
-    let title = original_executor
-        .execute(
+    let title_journal = new_journal();
+    let denied_journal = new_journal();
+    let mut side = Box::pin(original_executor.execute(
+        &selected,
+        &side_input,
+        &denied_journal,
+        std::future::pending(),
+    ));
+    let rollback = aw_control::ActivateHarnessRequest {
+        agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+        revision: candidate.revision.clone(),
+        expected_binding: aw_control::DecimalU64::new(2),
+        boundary: aw_control::HarnessActivationBoundary::NextTurn,
+    };
+    provider.gate.store(1, Ordering::SeqCst);
+    let title = {
+        let run = original_executor.execute(
             &selected,
             &title_input,
             &title_journal,
             std::future::pending(),
-        )
-        .await
-        .unwrap();
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("title never reached the provider: {result:?}"),
+            _ = provider.entered.notified() => {}
+        }
+        tokio::select! {
+            result = &mut side => panic!("side never reached the provider: {result:?}"),
+            _ = provider.entered.notified() => {}
+        }
+        let HarnessActivationStart::Prepared(change) = store
+            .host_harness_activate_prepare(&owner, &reference, "auxiliary-overlap", &activation)
+            .unwrap()
+        else {
+            panic!("new activation unexpectedly replayed")
+        };
+        let installation = native_agent
+            .prepare_frozen_harness_replacement_with_hooks(
+                &pin,
+                future_pin.clone(),
+                original_definition.instructions.join("\n\n"),
+                original_definition.limits.try_into().unwrap(),
+                vec![Arc::new(NativeAuxiliaryHook {
+                    name: "r2",
+                    order: order.clone(),
+                    prompts: prompt_order.clone(),
+                    control: None,
+                })],
+                Arc::new(()),
+            )
+            .unwrap();
+        change.commit().unwrap();
+        installation.install();
+        // R1 can finish. It cannot admit a fresh call or carry a third selection.
+        let fresh = new_journal();
+        assert!(original_executor
+            .execute(&selected, &title_input, &fresh, std::future::pending())
+            .await
+            .is_err());
+        assert!(fresh.operation.lock().unwrap().is_none());
+        assert!(matches!(
+            store.host_harness_activate_prepare(&owner, &reference, "overlap-rollback", &rollback),
+            Err(Error::Conflict(_))
+        ));
+        provider.gate.store(0, Ordering::SeqCst);
+        provider.release.notify_waiters();
+        run.await.unwrap()
+    };
+    let future_executor = native_agent.auxiliary_executor().unwrap();
     assert_eq!(title.outcome, Outcome::Completed);
     assert_eq!(title.text, "Concise native title");
     assert_eq!(
@@ -825,26 +830,13 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         .is_err());
     assert_eq!(
         invocations.lock().unwrap().len(),
-        1,
+        2,
         "one original journal never rebills"
     );
 
-    let denied_journal = AuxiliaryJournalHandle::new(
-        store.clone(),
-        owner.clone(),
-        session.id.clone(),
-        branch.name.clone(),
-    );
+    // The other R1 call returns after revocation; settle usage but withhold the answer.
     control.mode.store(2, Ordering::SeqCst);
-    let denied = original_executor
-        .execute(
-            &selected,
-            &side_input,
-            &denied_journal,
-            std::future::pending(),
-        )
-        .await
-        .unwrap();
+    let denied = side.await.unwrap();
     assert_eq!(denied.outcome, Outcome::Failed);
     assert!(denied.text.is_empty());
     assert_eq!(denied.meta.as_ref().unwrap().usage, paid_usage);
@@ -871,24 +863,35 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     assert_eq!(denied_receipt.meta.as_ref().unwrap().usage, paid_usage);
     assert_eq!(denied_receipt.harness, Some(binding.clone()));
 
-    let fixed_journal = AuxiliaryJournalHandle::new(
-        store.clone(),
-        owner.clone(),
-        session.id.clone(),
-        branch.name.clone(),
-    );
+    let fixed_journal = new_journal();
     let fixed_executor = AuxiliaryExecutor::default();
     let before_fixed = order.lock().unwrap().len();
     let prompts_before_fixed = prompt_order.lock().unwrap().len();
-    let fixed = fixed_executor
-        .execute(
+    // A fixed-host call admitted after preflight still fences the actual CAS.
+    let HarnessActivationStart::Prepared(change) = store
+        .host_harness_activate_prepare(&owner, &reference, "fixed-rollback", &rollback)
+        .unwrap()
+    else {
+        panic!("new activation unexpectedly replayed")
+    };
+    provider.gate.store(1, Ordering::SeqCst);
+    let fixed = {
+        let run = fixed_executor.execute(
             &selected,
             &side_input,
             &fixed_journal,
             std::future::pending(),
-        )
-        .await
-        .unwrap();
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("fixed call never reached the provider: {result:?}"),
+            _ = provider.entered.notified() => {}
+        }
+        assert!(matches!(change.commit(), Err(Error::Conflict(_))));
+        provider.gate.store(0, Ordering::SeqCst);
+        provider.release.notify_one();
+        run.await.unwrap()
+    };
     assert_eq!(fixed.outcome, Outcome::Completed);
     assert_eq!(
         order.lock().unwrap().len(),
@@ -942,7 +945,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             (DecisionKind::Title, DecisionPhase::Before)
         );
         assert_eq!(
-            (seen[4].1, seen[4].2),
+            (seen[6].1, seen[6].2),
             (DecisionKind::Title, DecisionPhase::After)
         );
         assert_eq!(
@@ -957,7 +960,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             prompts.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
             ["host", "host", "r1", "r1", "r1", "r1", "r1"]
         );
-        for (_, input, messages) in prompts.iter().filter(|(name, _, _)| *name == "r1") {
+        for (_, input, messages) in prompts.iter().filter(|(name, _, _)| *name != "host") {
             let expected = if input == "Return only a concise title." {
                 &title_input
             } else {
@@ -972,15 +975,10 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         }
     }
 
-    let stale_journal = AuxiliaryJournalHandle::new(
-        store.clone(),
-        owner.clone(),
-        session.id.clone(),
-        branch.name.clone(),
-    );
+    let stale_journal = new_journal();
     provider.gate.store(1, Ordering::SeqCst);
     let stale = {
-        let run = original_executor.execute(
+        let run = future_executor.execute(
             &selected,
             &side_input,
             &stale_journal,
@@ -996,7 +994,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         advanced.turn_id = 2;
         advanced.prompt = "Advance the shared journal.".into();
         handle
-            .begin_with_harness(advanced.clone(), pin.clone())
+            .begin_with_harness(advanced.clone(), future_pin.clone())
             .await
             .unwrap();
         handle.finish(completed(&advanced)).await.unwrap();
@@ -1006,15 +1004,6 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
                 .active_run
                 .is_none()
         );
-        assert!(matches!(
-            store.host_harness_activate_prepare(
-                &owner,
-                &reference,
-                "auxiliary-provider-busy",
-                &activation
-            ),
-            Err(Error::Conflict(_))
-        ));
         provider.release.notify_one();
         run.await.unwrap()
     };
@@ -1037,13 +1026,6 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         .unwrap();
     assert_eq!(stale_receipt.outcome, Some(Outcome::Failed));
     assert_eq!(stale_receipt.meta.as_ref().unwrap().usage, paid_usage);
-    let activation = store
-        .host_harness_activate_prepare(&owner, &reference, "auxiliary-settled", &activation)
-        .unwrap();
-    let HarnessActivationStart::Prepared(activation) = activation else {
-        panic!("new activation unexpectedly replayed");
-    };
-    activation.commit().unwrap();
     assert_eq!(
         store
             .auxiliary_harness_admission(&owner, &title.operation_id)
@@ -1099,7 +1081,11 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             if selected_prefix != 0 {
                 assert_eq!(
                     prompts[index][0].content,
-                    format!("r1 {} Prompt prefix", input.kind.label())
+                    format!(
+                        "{} {} Prompt prefix",
+                        if index < 2 { "r1" } else { "r2" },
+                        input.kind.label()
+                    )
                 );
             }
             assert_eq!(
@@ -1149,18 +1135,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         max_output_bytes: 4096,
         timeout: Duration::from_secs(30),
     };
-    let abandoned_journal = AuxiliaryJournalHandle::new(
-        store.clone(),
-        owner.clone(),
-        session.id.clone(),
-        branch.name.clone(),
-    );
-    let rollback = aw_control::ActivateHarnessRequest {
-        agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
-        revision: candidate.revision.clone(),
-        expected_binding: aw_control::DecimalU64::new(2),
-        boundary: aw_control::HarnessActivationBoundary::NextTurn,
-    };
+    let abandoned_journal = new_journal();
     provider.gate.store(1, Ordering::SeqCst);
     let abandoned = {
         let run = fresh_agent.run_auxiliary(
@@ -1185,15 +1160,6 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             receipt.harness.as_ref().unwrap().revision,
             future.revision.as_str()
         );
-        assert!(matches!(
-            store.host_harness_activate_prepare(
-                &owner,
-                &reference,
-                "auxiliary-abandoned-busy",
-                &rollback
-            ),
-            Err(Error::Conflict(_))
-        ));
         operation
     };
     assert!(store

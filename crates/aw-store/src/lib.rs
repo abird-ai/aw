@@ -5665,27 +5665,16 @@ mod session_view_regressions {
                 .unwrap(),
             LATEST_SCHEMA_VERSION
         );
-        let query = "SELECT EXISTS(
-            SELECT 1 FROM commit_log s
-            WHERE s.entity_type='session' AND s.kind='auxiliary.started'
-              AND s.entity_id=?1 AND json_extract(s.payload_json,'$.branch_id')=?2
-              AND NOT EXISTS(
-                SELECT 1 FROM commit_log f
-                WHERE f.entity_type='session'
-                  AND f.kind IN ('auxiliary.started','auxiliary.finished')
-                  AND f.kind='auxiliary.finished'
-                  AND json_extract(f.payload_json,'$.operation_id')=
-                      json_extract(s.payload_json,'$.operation_id')
-                  AND f.entity_id=s.entity_id
-                  AND f.store_id=s.store_id AND f.actor=s.actor))";
-        assert!(c
-            .query_row(query, params![session.id, branch.id], |row| row
-                .get::<_, bool>(0))
-            .unwrap());
-        assert!(!c
-            .query_row(query, params![session.id, "another-branch"], |row| row
-                .get::<_, bool>(0))
-            .unwrap());
+        let query = auxiliary::PENDING_ON_BRANCH;
+        let pending = |c: &Connection, branch: &str| {
+            c.query_row(query, params![session.id, branch], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(pending(&c, &branch.id).as_deref(), Some("aux_upgrade"));
+        assert!(pending(&c, "another-branch").is_none());
         let details: Vec<String> = c
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
             .unwrap()
@@ -5722,10 +5711,7 @@ mod session_view_regressions {
             serde_json::json!({"operation_id": "aux_upgrade", "metadata": null}),
         )
         .unwrap();
-        assert!(!c
-            .query_row(query, params![session.id, branch.id], |row| row
-                .get::<_, bool>(0))
-            .unwrap());
+        assert!(pending(&c, &branch.id).is_none());
     }
 
     #[test]
@@ -5748,11 +5734,18 @@ mod session_view_regressions {
             }),
         )
         .unwrap();
-        assert!(auxiliary::require_quiescence_in(&c, &session.id, &branch.id).is_err());
+        let pin = aw_agent_core::HarnessExecutionPin {
+            revision: "r1".into(),
+            digest: "a".repeat(64),
+            binding_revision: 1,
+        };
+        let activate =
+            || auxiliary::require_change_boundary_in(&c, &session.id, &branch.id, Some(&pin));
+        assert!(activate().is_err());
         assert!(auxiliary::recover_in(&c, true).is_err());
-        assert!(auxiliary::require_quiescence_in(&c, &session.id, &branch.id).is_err());
+        assert!(activate().is_err());
         auxiliary::recover_in(&c, false).unwrap();
-        auxiliary::require_quiescence_in(&c, &session.id, &branch.id).unwrap();
+        activate().unwrap();
         auxiliary::recover_in(&c, false).unwrap();
         let (count, payload): (i64, String) = c
             .query_row(

@@ -298,15 +298,7 @@ impl AuxiliaryJournalHandle {
         context::authorize_tree(c, &self.session, &self.actor)?;
         let source = self.source_branch_in(c)?;
         let branch = source.id.as_str();
-        if let Some(scope) = harness {
-            crate::harness_binding::require_current_scope_in(
-                c,
-                &self.actor,
-                crate::agent_owner::AgentKey::new(&self.session, branch),
-                scope,
-            )?;
-        }
-        if let Some(admission) = operation {
+        let admitted = if let Some(admission) = operation {
             admission.require_source(&source)?;
             let operation = &admission.id;
             let (_, started) = started_in(c, operation)?;
@@ -344,8 +336,21 @@ impl AuxiliaryJournalHandle {
             if finished_in(c, &started)?.is_some() {
                 return Err(Error::Conflict("auxiliary operation already settled"));
             }
-        } else if invocation.is_some() {
-            return Err(Error::Denied("auxiliary journal has no admitted operation"));
+            invocation.and(started.native_harness)
+        } else {
+            if invocation.is_some() {
+                return Err(Error::Denied("auxiliary journal has no admitted operation"));
+            }
+            None
+        };
+        if let Some(scope) = harness {
+            crate::harness_binding::require_native_scope_in(
+                c,
+                &self.actor,
+                crate::agent_owner::AgentKey::new(&self.session, branch),
+                scope,
+                admitted.as_ref(),
+            )?;
         }
         Ok(source)
     }
@@ -480,6 +485,13 @@ impl AuxiliaryJournalHandle {
             {
                 return Err(Error::Denied("auxiliary original actor ownership changed"));
             }
+            if started.native_harness.is_some() {
+                crate::harness_binding::require_open_admission_in(
+                    &tx,
+                    &self.session,
+                    &started.branch_id,
+                )?;
+            }
             retained_harness_in(&tx, &self.actor, &started).map(|_| ())
         });
         let withheld = result.outcome == Outcome::Completed && authority.is_err();
@@ -578,25 +590,36 @@ impl AuxiliaryJournal for AuxiliaryJournalHandle {
     }
 }
 
-/// Pending intent belongs to the original operation facts, including fixed-host work.
-pub(crate) fn require_quiescence_in(c: &Connection, session: &str, branch: &str) -> Result<()> {
-    let pending: bool = db(c.query_row(
-        "SELECT EXISTS(
-           SELECT 1 FROM commit_log s
-           WHERE s.entity_type='session' AND s.kind='auxiliary.started'
-             AND s.entity_id=?1 AND json_extract(s.payload_json,'$.branch_id')=?2
-             AND NOT EXISTS(
-               SELECT 1 FROM commit_log f
-               WHERE f.entity_type='session'
-                 AND f.kind IN ('auxiliary.started','auxiliary.finished')
-                 AND f.kind='auxiliary.finished'
-                 AND f.entity_id=s.entity_id AND f.store_id=s.store_id AND f.actor=s.actor
-                 AND json_extract(f.payload_json,'$.operation_id')=
-                     json_extract(s.payload_json,'$.operation_id')))",
-        params![session, branch],
-        |r| r.get(0),
-    ))?;
-    if pending {
+pub(super) const PENDING_ON_BRANCH: &str =
+    "SELECT json_extract(s.payload_json,'$.operation_id') FROM commit_log s
+    WHERE s.entity_type='session' AND s.kind='auxiliary.started'
+      AND s.entity_id=?1 AND json_extract(s.payload_json,'$.branch_id')=?2
+      AND NOT EXISTS(
+        SELECT 1 FROM commit_log f
+        WHERE f.entity_type='session'
+          AND f.kind IN ('auxiliary.started','auxiliary.finished')
+          AND f.kind='auxiliary.finished'
+          AND f.entity_id=s.entity_id AND f.store_id=s.store_id AND f.actor=s.actor
+          AND json_extract(f.payload_json,'$.operation_id')=
+              json_extract(s.payload_json,'$.operation_id'))";
+
+/// Only a tool-free native call admitted on the revision being replaced can overlap.
+pub(crate) fn require_change_boundary_in(
+    c: &Connection,
+    session: &str,
+    branch: &str,
+    replacing: Option<&HarnessExecutionPin>,
+) -> Result<()> {
+    let mut pending = db(c.prepare(PENDING_ON_BRANCH))?;
+    let mut rows = db(pending.query(params![session, branch]))?;
+    while let Some(row) = db(rows.next())? {
+        if let Some(pin) = replacing {
+            let operation: String = db(row.get(0))?;
+            let (_, started) = started_in(c, &operation)?;
+            if started.and_then(|s| s.native_harness).as_ref() == Some(pin) {
+                continue;
+            }
+        }
         return Err(Error::Conflict(
             "harness change requires original auxiliary custody to settle",
         ));
