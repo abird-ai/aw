@@ -625,6 +625,44 @@ A checkpoint does not undo an email, API mutation or other external effect.
 An unknown original operation is reconciled through its existing owner before
 any retry or compensating action.
 
+### 9.6 Who pays for a fork
+
+A normal run uses the caller’s configured, authorized account. Sharing a fork
+adds one owner-facing setting: **participant pays**, **sponsor pays**, or
+**let the participant choose**. These are presets over allowed funding sources,
+not separate execution modes. Self-pay requires the participant’s consent;
+sponsorship names a funding source its payer has authorized. With one agreed
+source, no prompt. With several, honor an explicit choice or a previously agreed
+default; otherwise return “funding choice required” before any paid work. An
+unavailable choice is an error, never permission to charge a different account.
+
+- **Use and pass on are separate rights.** A fork owner may narrow an inherited
+  offer, fix its payer, or pass the choice to a child only within the rights
+  they received. Passing on sponsorship is off by default. A fork owner can
+  offer their own funds where policy permits, not reinstate a forbidden source.
+  Example: Alice lets Bob choose his account or Team A’s budget, but grants only
+  use of that budget. Bob can spend it here; he cannot offer it to Carol.
+- **Enterprise rules narrow the same choices.** Intersect organization limits,
+  ancestor delegation and current payer grants. A deny wins. Rules can constrain
+  subject/group, fork scope/depth, account/model/executor, expiry and budget.
+  Siblings share the original allowance; a child cap can tighten it, not copy it.
+  A hard cost limit requires an enforceable reservation before dispatch, not a
+  usage estimate after the call. Ordinary users need no policy language.
+- **Payment does not authorize execution or disclosure.** A standing owner rule
+  may authorize creating and running matching children without an interactive
+  approval for each. Apply it to the *actual* child Session and Agent before its
+  participant Input is admitted. Parent Submit, funding choice and model output
+  are not child grants. The actor remains the participant; private credentials
+  remain with their executor, and tools/context retain their own checks.
+- **One admission path.** Resolve funding before paid intent. Bind the chosen
+  account/payer and the authorizing grant revisions to the original child
+  dispatch; recheck them before each fresh paid attempt. Revocation stops new
+  spending, not settlement of work already started. Retry never picks a new
+  payer for an old attempt. An authorized reviewer should be able to see who
+  acted, who paid, which rule allowed it, and reported or unknown usage. Use
+  the existing account, budget and Turn journal owners; no second billing ledger
+  or general-purpose policy engine.
+
 ## 10. ZeroGravity integration contract
 
 Baseline integration: an existing OpenAI-compatible/provider endpoint with

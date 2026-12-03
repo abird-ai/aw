@@ -63,11 +63,12 @@ refuses (`c2a2103`). Assistant/Tool journal writes now move the original entry
 without a wrapper future or payload clone. Stable-child, whole-graph and
 recursive-budget tests and the all-features CLI check passed.
 
-The transient delegate still fails the Envelope check. Its constructor creates
-and starts a fresh child in one call; there is no owner approval step for that
-child's Session Submit and Agent ACL. Before wiring a paid participant child,
-settle how its owner explicitly grants access to that exact child. Do not infer
-it from parent Submit, or change the positive router assertion to a refusal.
+Design decision: [per-fork funding](../plans/live-programmable-harness-2026-11-28/DESIGN.md#96-who-pays-for-a-fork)
+supports participant pays, sponsor pays or participant choice. Permission to
+spend is distinct from permission to pass sponsorship on. A standing owner rule
+can cover matching children; it must authorize the actual child before dispatch.
+Not implemented: the transient delegate still fails the Envelope check. Next:
+qualify self-pay through the original child Input before adding sponsored choice.
 
 ## Routing classifier — original disclosure and settlement
 
