@@ -486,7 +486,7 @@ impl Agent {
     }
     #[cfg(feature = "routing")]
     pub fn routing_executor(&self) -> Result<crate::RoutingExecutor> {
-        match &self.frozen_harness {
+        let executor = match &self.frozen_harness {
             Some(harness) => crate::RoutingExecutor::from_harness(
                 harness,
                 self.execution_binding.as_ref().ok_or(Error::Denied(
@@ -495,7 +495,8 @@ impl Agent {
                 self.options.hook_timeout,
             ),
             None => crate::RoutingExecutor::new(self.extensions.clone(), self.options.hook_timeout),
-        }
+        }?;
+        Ok(executor.with_owner(self.execution_scope.as_ref()))
     }
     #[cfg(feature = "planner")]
     pub fn planner_executor(&self) -> Result<crate::PlannerExecutor> {
@@ -1303,7 +1304,7 @@ impl Agent {
             ));
         }
         let identity = selected.identity();
-        let mut delivery = crate::auxiliary::AuxiliaryDelivery {
+        let mut delivery = crate::hooks::ProviderDelivery {
             reader: selected.reader()?,
             window,
             authorize: || async {

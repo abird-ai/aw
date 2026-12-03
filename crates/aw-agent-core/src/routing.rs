@@ -124,6 +124,7 @@ pub struct RoutingExecutor {
     extensions: Vec<Arc<dyn Extension>>,
     hook_timeout: Duration,
     harness: Option<crate::harness::HarnessExecutionCapture>,
+    owner_cancel: Option<crate::CancellationToken>,
 }
 
 impl RoutingExecutor {
@@ -136,6 +137,7 @@ impl RoutingExecutor {
             extensions,
             hook_timeout,
             harness: None,
+            owner_cancel: None,
         })
     }
 
@@ -151,6 +153,11 @@ impl RoutingExecutor {
         Ok(executor)
     }
 
+    pub(crate) fn with_owner(mut self, scope: Option<&crate::ExecutionOwnershipScope>) -> Self {
+        self.owner_cancel = scope.map(crate::ExecutionOwnershipScope::cancellation);
+        self
+    }
+
     pub async fn execute<C>(
         &self,
         selected: &ProviderSelection,
@@ -162,18 +169,37 @@ impl RoutingExecutor {
         C: Future<Output = ()> + Send,
     {
         let messages = input.messages()?;
-        let mut selection_reader = selected.reader()?;
+        let mut reader = selected.reader()?;
         let mut sink_reader = selected.reader()?;
-        selection_reader.revalidate()?;
+        reader.revalidate()?;
         let context = HookContext::new(0, selected.identity());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(input.timeout_seconds);
+        let timer = tokio::time::sleep(Duration::from_secs(input.timeout_seconds));
         let harness = self.harness.as_ref().map(|harness| &harness.scope);
-        tokio::pin!(cancel);
-        let prepare = async {
-            journal
-                .authorize_with_harness(input, selected.identity(), harness)
-                .await?;
-            crate::hooks::dispatch_extension(
+        let owner = self
+            .owner_cancel
+            .as_ref()
+            .map(crate::CancellationToken::cancelled);
+        tokio::pin!(cancel, owner, timer);
+        let signals =
+            crate::cancellation::cancelled_with(cancel.as_mut(), owner.as_mut().as_pin_mut());
+        tokio::pin!(signals);
+        let mut window = crate::cancellation::ExecutionWindow {
+            cancel: signals,
+            timer: Some(timer),
+        };
+        let mut delivery = crate::hooks::ProviderDelivery {
+            window: &mut window,
+            reader,
+            authorize: || async {
+                journal
+                    .authorize_with_harness(input, selected.identity(), harness)
+                    .await?;
+                Ok(None)
+            },
+        };
+        if !self.extensions.is_empty() {
+            delivery.revalidate().await?;
+            crate::hooks::dispatch_checked(
                 &self.extensions,
                 context,
                 crate::extension::HookEvent::Step {
@@ -182,20 +208,12 @@ impl RoutingExecutor {
                     evidence: input.evidence.prompt.clone(),
                 },
                 self.hook_timeout,
-                None,
+                &mut delivery,
             )
             .await?;
-            selection_reader.revalidate()?;
-            journal
-                .authorize_with_harness(input, selected.identity(), harness)
-                .await?;
-            Ok::<(), Error>(())
-        };
-        tokio::select! { biased;
-            _=&mut cancel=>return Err(Error::Cancelled),
-            _=tokio::time::sleep_until(deadline)=>return Err(Error::Timeout),
-            result=prepare=>result?,
         }
+        delivery.revalidate().await?;
+        delivery.window.check().await?;
 
         let invocation = journal
             .begin_with_harness(input, selected.identity(), harness)
@@ -222,35 +240,42 @@ impl RoutingExecutor {
                 text.push_str(fragment);
                 Ok(())
             };
-            tokio::select! { biased;
-                _=&mut cancel=>Err(Error::Cancelled),
-                _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
-                reply=async {
-                    selection_reader.revalidate()?;
-                    journal.authorize_with_harness(input, selected.identity(), harness).await?;
-                    selection_reader.revalidate()?;
-                    match &invocation.purpose {
-                        InvocationPurpose::Routing {
-                            input_sha256,
-                            strategy_revision_id,
-                            candidate_ids_sha256,
-                            ..
-                        } if input_sha256 == &input.digest()?
-                            && strategy_revision_id == &input.evidence.strategy_revision_id
-                            && candidate_ids_sha256 == &input.candidate_ids_digest()?
-                            && &invocation.identity == selected.identity()
-                            && invocation.ordinal > 0 => {}
-                        _ => return Err(Error::Protocol("journal supplied a mismatched routing invocation")),
+            async {
+                delivery.revalidate().await?;
+                match &invocation.purpose {
+                    InvocationPurpose::Routing {
+                        input_sha256,
+                        strategy_revision_id,
+                        candidate_ids_sha256,
+                        ..
+                    } if input_sha256 == &input.digest()?
+                        && strategy_revision_id == &input.evidence.strategy_revision_id
+                        && candidate_ids_sha256 == &input.candidate_ids_digest()?
+                        && &invocation.identity == selected.identity()
+                        && invocation.ordinal > 0 => {}
+                    _ => {
+                        return Err(Error::Protocol(
+                            "journal supplied a mismatched routing invocation",
+                        ))
                     }
-                    selected.provider().invoke(
-                        &invocation,
-                        &messages,
-                        &selected.identity().model,
-                        &[],
-                        &mut sink,
-                    ).await
-                }=>reply,
+                }
+                delivery
+                    .window
+                    .run(async {
+                        selected
+                            .provider()
+                            .invoke(
+                                &invocation,
+                                &messages,
+                                &selected.identity().model,
+                                &[],
+                                &mut sink,
+                            )
+                            .await
+                    })
+                    .await
             }
+            .await
         };
 
         let rejected_meta = provider_result
@@ -304,40 +329,32 @@ impl RoutingExecutor {
         };
 
         if result.outcome == Outcome::Completed {
-            let proposal = result
-                .proposal
-                .as_ref()
-                .ok_or(Error::Protocol("completed routing result has no proposal"))?;
-            let validate = async {
-                selection_reader.revalidate()?;
-                journal
-                    .authorize_with_harness(input, selected.identity(), harness)
+            let gate = async {
+                if !self.extensions.is_empty() {
+                    delivery.revalidate().await?;
+                    let proposal = result
+                        .proposal
+                        .as_ref()
+                        .ok_or(Error::Protocol("completed routing result has no proposal"))?;
+                    crate::hooks::dispatch_checked(
+                        &self.extensions,
+                        context,
+                        crate::extension::HookEvent::Step {
+                            kind: crate::extension::DecisionKind::Routing,
+                            phase: crate::extension::DecisionPhase::After,
+                            evidence: serde_json::to_string(proposal).map_err(|_| {
+                                Error::Protocol("invalid routing proposal projection")
+                            })?,
+                        },
+                        self.hook_timeout,
+                        &mut delivery,
+                    )
                     .await?;
-                crate::hooks::dispatch_extension(
-                    &self.extensions,
-                    context,
-                    crate::extension::HookEvent::Step {
-                        kind: crate::extension::DecisionKind::Routing,
-                        phase: crate::extension::DecisionPhase::After,
-                        evidence: serde_json::to_string(proposal)
-                            .map_err(|_| Error::Protocol("invalid routing proposal projection"))?,
-                    },
-                    self.hook_timeout,
-                    None,
-                )
-                .await?;
-                selection_reader.revalidate()?;
-                journal
-                    .authorize_with_harness(input, selected.identity(), harness)
-                    .await?;
-                selection_reader.revalidate()?;
-                Ok::<(), Error>(())
-            };
-            let gate = tokio::select! { biased;
-                _=&mut cancel=>Err(Error::Cancelled),
-                _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
-                result=validate=>result,
-            };
+                }
+                delivery.revalidate().await?;
+                delivery.window.check().await
+            }
+            .await;
             if let Err(error) = gate {
                 result.proposal = None;
                 result.outcome = if matches!(error, Error::Cancelled) {
@@ -352,6 +369,10 @@ impl RoutingExecutor {
         // Settlement is not raced with UI cancellation. A failed commit is an
         // inspect/recovery condition, never authority for automatic replay.
         journal.finish(&result).await?;
+        if result.outcome == Outcome::Completed {
+            // A selected receipt remains factual if the caller leaves during settlement.
+            delivery.window.check().await?;
+        }
         Ok(result)
     }
 }
@@ -387,6 +408,7 @@ mod tests {
     struct Journal {
         begun: Mutex<bool>,
         finished: Mutex<Option<Outcome>>,
+        cancel_on_finish: Option<crate::CancellationToken>,
         input_digest: String,
         candidates_digest: String,
         revision: String,
@@ -428,7 +450,15 @@ mod tests {
         }
         fn finish<'a>(&'a self, result: &'a RoutingResult) -> JournalFuture<'a, ()> {
             Box::pin(async move {
-                *self.finished.lock().unwrap() = Some(result.outcome);
+                assert!(self
+                    .finished
+                    .lock()
+                    .unwrap()
+                    .replace(result.outcome)
+                    .is_none());
+                if let Some(token) = &self.cancel_on_finish {
+                    token.cancel();
+                }
                 Ok(())
             })
         }
@@ -467,18 +497,92 @@ mod tests {
         pool.select(&actor, "router", "judge").unwrap()
     }
 
-    #[tokio::test]
-    async fn strict_candidate_is_returned_after_durable_begin() {
-        let input = input();
-        let selection = selected(r#"{"candidate_id":"deep"}"#);
-        let journal = Journal {
+    fn journal(input: &RoutingInput, selection: &ProviderSelection) -> Journal {
+        Journal {
             begun: Mutex::new(false),
             finished: Mutex::new(None),
+            cancel_on_finish: None,
             input_digest: input.digest().unwrap(),
             candidates_digest: input.candidate_ids_digest().unwrap(),
             revision: input.evidence.strategy_revision_id.clone(),
             identity: selection.identity().clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_between_routing_steps_withholds_the_next_delivery() {
+        use crate::{
+            Agent, AgentOptions, CancellationToken, DecisionPhase, ExecutionOwnershipScope,
+            HookEvent,
         };
+        struct Stop(&'static str, DecisionPhase, CancellationToken);
+        impl Extension for Stop {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn on_hook<'a>(
+                &'a self,
+                _: HookContext<'a>,
+                event: HookEvent,
+            ) -> crate::HookFuture<'a> {
+                Box::pin(async move {
+                    if matches!(event, HookEvent::Step { phase, .. } if phase == self.1) {
+                        assert_eq!(
+                            self.0, "first",
+                            "cancelled classifier delivered to next Hook"
+                        );
+                        self.2.cancel();
+                    }
+                    Ok(crate::HookFlow::Next(Some(event)))
+                })
+            }
+        }
+        for phase in [DecisionPhase::Before, DecisionPhase::After] {
+            for owner in [false, true] {
+                let caller = CancellationToken::new();
+                let causal = CancellationToken::new();
+                let token = if owner { &causal } else { &caller };
+                let input = input();
+                let selection = selected(r#"{"candidate_id":"fast"}"#);
+                let journal = journal(&input, &selection);
+                let mut agent = Agent::builder_from_selection(
+                    selection.clone(),
+                    AgentOptions::new("router", "judge"),
+                )
+                .extension(Stop("first", phase, token.clone()))
+                .extension(Stop("next", phase, token.clone()))
+                .build()
+                .unwrap();
+                agent
+                    .bind_execution_scope(
+                        ExecutionOwnershipScope::from_trusted_host("/classifier", causal).unwrap(),
+                    )
+                    .unwrap();
+                let executor = agent.routing_executor().unwrap();
+                agent.clear_execution_scope();
+                let result = executor
+                    .execute(&selection, &input, &journal, caller.cancelled())
+                    .await;
+                if phase == DecisionPhase::Before {
+                    assert!(matches!(result, Err(Error::Cancelled)));
+                    assert!(!*journal.begun.lock().unwrap());
+                    assert!(journal.finished.lock().unwrap().is_none());
+                } else {
+                    let result = result.unwrap();
+                    assert_eq!(result.outcome, Outcome::Cancelled);
+                    assert!(result.proposal.is_none());
+                    assert!(result.meta.is_some());
+                    assert_eq!(*journal.finished.lock().unwrap(), Some(Outcome::Cancelled));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_candidate_is_returned_after_durable_begin() {
+        let input = input();
+        let selection = selected(r#"{"candidate_id":"deep"}"#);
+        let journal = journal(&input, &selection);
         let scope = HarnessExecutionScope::new(
             crate::AgentExecutionBinding::from_trusted_host(
                 "/d:test/s:session/a:agent",
@@ -519,18 +623,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_during_settlement_keeps_selection_but_withholds_delivery() {
+        let input = input();
+        let selection = selected(r#"{"candidate_id":"fast"}"#);
+        let cancel = crate::CancellationToken::new();
+        let mut journal = journal(&input, &selection);
+        journal.cancel_on_finish = Some(cancel.clone());
+        let result = RoutingExecutor::new(Vec::new(), Duration::from_secs(1))
+            .unwrap()
+            .execute(&selection, &input, &journal, cancel.cancelled())
+            .await;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(*journal.finished.lock().unwrap(), Some(Outcome::Completed));
+    }
+
+    #[tokio::test]
     async fn malformed_or_unknown_proposal_fails_closed() {
         for output in ["deep", r#"{"candidate_id":"missing"}"#] {
             let input = input();
             let selection = selected(output);
-            let journal = Journal {
-                begun: Mutex::new(false),
-                finished: Mutex::new(None),
-                input_digest: input.digest().unwrap(),
-                candidates_digest: input.candidate_ids_digest().unwrap(),
-                revision: input.evidence.strategy_revision_id.clone(),
-                identity: selection.identity().clone(),
-            };
+            let journal = journal(&input, &selection);
             let result = RoutingExecutor::new(Vec::new(), Duration::from_secs(1))
                 .unwrap()
                 .execute(&selection, &input, &journal, std::future::pending())

@@ -2795,6 +2795,7 @@ mod tests {
         let provider = Arc::new(NativeRoutingProvider {
             invocations: invocations.clone(),
         });
+        let revoke = Arc::new(AtomicU8::new(0));
         let mut native_agent = Agent::builder(provider, AgentOptions::new("router", "judge-model"))
             .account(
                 AccountDescriptor::personal(
@@ -2809,7 +2810,7 @@ mod tests {
             .extension(NativeRoutingHook {
                 name: "host",
                 order: order.clone(),
-                revoke: None,
+                revoke: Some((store.clone(), actor.clone(), revoke.clone())),
             })
             .build()
             .unwrap();
@@ -2927,7 +2928,6 @@ mod tests {
                 )
                 .is_err());
         }
-        let revoke = Arc::new(AtomicU8::new(0));
         native_agent
             .prepare_frozen_harness_replacement_with_hooks(
                 &pin,
@@ -2937,7 +2937,7 @@ mod tests {
                 vec![Arc::new(NativeRoutingHook {
                     name: "r2",
                     order: order.clone(),
-                    revoke: Some((store.clone(), actor.clone(), revoke.clone())),
+                    revoke: None,
                 })],
                 Arc::new(()),
             )
@@ -3135,6 +3135,7 @@ mod tests {
         let denied_journal = store
             .routing_classifier_journal(actor.clone(), &denied_route.id)
             .unwrap();
+        order.lock().unwrap().clear();
         revoke.store(1, Ordering::SeqCst);
         assert!(current_executor
             .execute(
@@ -3145,6 +3146,7 @@ mod tests {
             )
             .await
             .is_err());
+        assert_eq!(*order.lock().unwrap(), [("host", DecisionPhase::Before)]);
         assert_eq!(invocations.lock().unwrap().len(), 2);
         assert!(store
             .routing_attempt(&actor, &denied_route.id)
@@ -3158,6 +3160,7 @@ mod tests {
                 [&user],
             )
             .unwrap();
+        order.lock().unwrap().clear();
         revoke.store(2, Ordering::SeqCst);
         let withheld = current_executor
             .execute(
@@ -3168,6 +3171,14 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            [
+                ("host", DecisionPhase::Before),
+                ("r2", DecisionPhase::Before),
+                ("host", DecisionPhase::After)
+            ]
+        );
         assert_eq!(withheld.outcome, Outcome::Failed);
         assert!(withheld.proposal.is_none());
         assert_eq!(withheld.meta.as_ref().unwrap().usage.input_tokens, Some(7));

@@ -34,9 +34,39 @@ receive no admitted purpose or Tool port. Core auxiliary 8, SQLite native/reopen
 1 and CLI policy 4 passed; core lib 147 passed/1 ignored, strict core Clippy,
 full CLI check and all-features host test build passed.
 
-Next: use the original ToolContext's two cancellation sources for child decisions;
-the guardian and routing classifier currently receive the invocation token alone.
-No new effectful non-Tool port, live vLLM baseline or release claim.
+Signed combined path: `a5fc7ca`. Child decision cancellation is **unstaged**
+in `src/child_actors.rs` and `src/subagents.rs`. Actor preflight, nested graph,
+3 Store classifier and 4 CLI policy-runtime tests passed. The policy router's cancelled guardian
+stayed Claimed without a provider call or Tool effect. Its later participant
+delegate failed the Actor Envelope check; the same test reproduced the same
+refusal with both source files restored to signed `a5fc7ca`. The working patch
+was then restored; no child-decision commit.
+
+Participant trace: `bind_child_agent` and the controller authenticate the
+owner; `ChildLease::admit_task` queues a plain Input. The ordinary participant
+path validates child Session Submit **and** the exact child Agent ACL generation,
+then matches the AuthoritySegment to the original child dispatch receipt in
+`SessionHandle`. The parent Submit check and the child relation's exact provider
+identity are not that receipt. Retain the refusal rather than attach under the
+wrong principal, fabricate evidence or grant child access implicitly. The
+participant-success assertion stays intact; the two host files remain local.
+
+## Routing classifier — original disclosure and settlement
+
+On `a5fc7ca`, the second classifier Step saw evidence after immediate caller
+cancellation; the actual SQLite R2 Hook also ran after the host revoked source
+access. Routing now shares the static provider-delivery gate with auxiliary
+execution. One pinned caller/owner signal and timer span callbacks, dispatch and
+release; original journal begin/finish remain non-cancellable. No new Tool or
+receipt. After-reply revocation withheld the candidate but settled usage (7/5).
+Cancellation during finish withholds delivery without erasing the selected fact.
+
+Locked/offline: core lib 149 passed / 1 ignored, auxiliary 8, Store routing 10,
+CLI lib policy 4 and whole-graph delegate 1; strict core Clippy, all-features CLI
+check and scoped format/diff passed. Separate from the unsigned child patch.
+Next: check cancellation at the prepared original Tool itself, after validation
+and before dispatch. Leave participant success open pending exact child Input
+authority. HP-1–3, effectful non-Tool ports and matched vLLM remain open.
 
 ## Signed authored Read checkpoints — 2026-12-03
 

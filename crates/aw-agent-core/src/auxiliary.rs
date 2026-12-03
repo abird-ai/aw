@@ -174,47 +174,6 @@ pub struct AuxiliaryExecutor {
     owner_cancel: Option<crate::CancellationToken>,
 }
 
-pub(crate) struct AuxiliaryDelivery<'w, 'a, C, A> {
-    pub window: &'w mut crate::cancellation::ExecutionWindow<'a, C>,
-    pub authorize: A,
-    pub reader: crate::SelectionReader,
-}
-
-impl<C, A, F> AuxiliaryDelivery<'_, '_, C, A>
-where
-    C: Future<Output = ()>,
-    A: Fn() -> F,
-    F: Future<Output = Result<Option<AuxiliaryKind>>>,
-{
-    pub async fn revalidate(&mut self) -> Result<Option<AuxiliaryKind>> {
-        let kind = self.window.run((self.authorize)()).await?;
-        self.reader.revalidate()?;
-        Ok(kind)
-    }
-}
-
-impl<C, A, F> crate::hooks::HookAdmission for &mut AuxiliaryDelivery<'_, '_, C, A>
-where
-    C: Future<Output = ()> + Send,
-    A: Fn() -> F + Send,
-    F: Future<Output = Result<Option<AuxiliaryKind>>> + Send,
-{
-    async fn deliver(
-        &mut self,
-        extension: &dyn Extension,
-        mut ctx: HookContext<'_>,
-        event: &crate::HookEvent,
-    ) -> Result<crate::HookFlow<crate::HookEvent>> {
-        let kind = self.revalidate().await?;
-        if matches!(event, crate::HookEvent::Prompt { .. }) {
-            ctx.auxiliary_kind = kind;
-        }
-        self.window
-            .run(async { extension.on_hook(ctx, event.clone()).await })
-            .await
-    }
-}
-
 enum Input<'a> {
     Prepared(&'a AuxiliaryInput),
     Prompt(&'a crate::Agent, AuxiliaryPrompt<'a>),
@@ -416,7 +375,7 @@ impl AuxiliaryExecutor {
         let invocation = journal
             .begin_with_harness(input, selected.identity(), harness)
             .await?;
-        let mut delivery = AuxiliaryDelivery {
+        let mut delivery = crate::hooks::ProviderDelivery {
             window: &mut window,
             authorize: || self.authorize(input, &invocation.identity, journal, Some(&invocation)),
             reader: selection_reader,

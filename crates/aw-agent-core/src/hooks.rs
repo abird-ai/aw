@@ -9,6 +9,7 @@ use aw_agent_kernel::{
     message::{ActorMessage, ControlKind, Kind},
 };
 use futures_util::FutureExt;
+use std::future::Future;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc,
@@ -417,6 +418,48 @@ pub(crate) trait HookAdmission: Send {
         ctx: HookContext<'_>,
         event: &HookEvent,
     ) -> impl std::future::Future<Output = Result<HookFlow<HookEvent>>> + Send;
+}
+
+/// Recheck the original journal and provider in the caller's window at each disclosure.
+pub(crate) struct ProviderDelivery<'w, 'a, C, A> {
+    pub window: &'w mut crate::cancellation::ExecutionWindow<'a, C>,
+    pub authorize: A,
+    pub reader: crate::SelectionReader,
+}
+
+impl<C, A, F> ProviderDelivery<'_, '_, C, A>
+where
+    C: Future<Output = ()>,
+    A: Fn() -> F,
+    F: Future<Output = Result<Option<crate::AuxiliaryKind>>>,
+{
+    pub async fn revalidate(&mut self) -> Result<Option<crate::AuxiliaryKind>> {
+        let kind = self.window.run((self.authorize)()).await?;
+        self.reader.revalidate()?;
+        Ok(kind)
+    }
+}
+
+impl<C, A, F> HookAdmission for &mut ProviderDelivery<'_, '_, C, A>
+where
+    C: Future<Output = ()> + Send,
+    A: Fn() -> F + Send,
+    F: Future<Output = Result<Option<crate::AuxiliaryKind>>> + Send,
+{
+    async fn deliver(
+        &mut self,
+        extension: &dyn Extension,
+        mut ctx: HookContext<'_>,
+        event: &crate::HookEvent,
+    ) -> Result<crate::HookFlow<crate::HookEvent>> {
+        let kind = self.revalidate().await?;
+        if matches!(event, crate::HookEvent::Prompt { .. }) {
+            ctx.auxiliary_kind = kind;
+        }
+        self.window
+            .run(async { extension.on_hook(ctx, event.clone()).await })
+            .await
+    }
 }
 
 impl HookAdmission for () {
