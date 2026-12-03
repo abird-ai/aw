@@ -15,8 +15,9 @@ ACK authority. See the [live TODO](../plans/live-programmable-harness-2026-11-28
 for the regression and results. The native history consumer now uses
 `JobsHistoryRead` and `JobsGet` through the same scoped Read port. Agent-root
 history backs up by whole records to fit its cursor; exact Turns never return a
-cursor they cannot resume. Next: the latest-result path still builds a JSON row
-and ignores a supplied history cursor.
+cursor they cannot resume. The latest result is read directly from the authorized
+Turn and rejects history cursors. Next candidate: check whether Agent history
+silently accepts finite-stream offsets or Base64 encoding on the wire.
 
 ## Auxiliary Prompt admission and cancellation — 2026-12-03
 

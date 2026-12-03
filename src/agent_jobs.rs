@@ -990,16 +990,10 @@ impl Router {
     }
 
     fn disclosure_fingerprint(
-        &self,
         viewer: &PrincipalId,
         binding: &AgentBindingInfo,
-    ) -> Result<[u8; 32]> {
-        let access = self.store.authorize_agent_access(
-            viewer,
-            &binding.session_id,
-            &binding.branch_id,
-            aw_store::SessionParticipationAction::View,
-        )?;
+        access_generation: [u8; 32],
+    ) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"aw-agent-history-disclosure-v2\0");
         for part in [
@@ -1010,8 +1004,8 @@ impl Router {
             hash.update((part.len() as u64).to_be_bytes());
             hash.update(part);
         }
-        hash.update(access.access_generation);
-        Ok(hash.finalize().into())
+        hash.update(access_generation);
+        hash.finalize().into()
     }
 
     fn encode_cursor(
@@ -1098,15 +1092,15 @@ impl Router {
     fn turn_records<'a>(
         target: &Target,
         view: &'a SessionView,
-    ) -> Result<Vec<&'a aw_agent_core::Turn>> {
+    ) -> Result<&'a [aw_agent_core::Turn]> {
         match target {
-            Target::Agent { .. } => Ok(view.history.turns.iter().collect()),
+            Target::Agent { .. } => Ok(&view.history.turns),
             Target::Turn { turn, .. } => view
                 .history
                 .turns
                 .iter()
                 .find(|record| record.id == *turn)
-                .map(|record| vec![record])
+                .map(std::slice::from_ref)
                 .ok_or(Error::Denied(
                     "active/uncommitted Turn history is not readable; use jobs_get",
                 )),
@@ -1193,12 +1187,11 @@ impl Router {
 
     fn history_records(
         &self,
-        target: &Target,
+        binding: &AgentBindingInfo,
         caller: &PrincipalId,
         request: &AgentJobRead,
-        view: &SessionView,
+        turns: &[aw_agent_core::Turn],
     ) -> Result<Vec<Value>> {
-        let turns = Self::turn_records(target, view)?;
         let selected_view = request.view.as_deref();
         if matches!(selected_view, Some("tool_outputs" | "trace")) {
             return Err(Error::Denied(
@@ -1209,32 +1202,6 @@ impl Router {
             return Err(Error::Denied("Agent history has no stdout/stderr view"));
         }
 
-        if selected_view.is_none()
-            && request
-                .filter
-                .as_ref()
-                .is_none_or(|filter| filter == "default")
-        {
-            let answer = turns.last().map(|turn| turn.answer.as_str()).unwrap_or("");
-            return Ok(vec![json!({
-                "kind": "result",
-                "turn": turns.last().map(|turn| turn.id),
-                "content": answer,
-            })]);
-        }
-
-        if selected_view == Some("result") {
-            let answer = turns.last().map(|turn| turn.answer.as_str()).unwrap_or("");
-            return Ok(vec![json!({
-                "kind": "result",
-                "turn": turns.last().map(|turn| turn.id),
-                "content": answer,
-            })]);
-        }
-
-        let binding = match target {
-            Target::Agent { binding, .. } | Target::Turn { binding, .. } => binding,
-        };
         let turn_ids = turns.iter().map(|turn| turn.id).collect::<Vec<_>>();
         let provenance = self.store.agent_turn_provenance(
             caller,
@@ -1355,50 +1322,52 @@ impl Router {
                 "Agent history wait/cursor is valid only for root historical paging",
             ));
         }
-        let view = match target {
-            Target::Agent { binding, .. } | Target::Turn { binding, .. } => {
-                self.view(&ctx.actor, binding)?
-            }
+        let (canonical, binding) = match target {
+            Target::Agent { canonical, binding }
+            | Target::Turn {
+                canonical, binding, ..
+            } => (canonical, binding),
         };
+        let view = self.view(&ctx.actor, binding)?;
         if view.history.needs_reconciliation {
             return Err(Error::Denied(
                 "unreconciled Agent history is not disclosed; inspect the original owner",
             ));
         }
-        let canonical = match target {
-            Target::Agent { canonical, .. } | Target::Turn { canonical, .. } => canonical,
+        let access = self.store.authorize_agent_access(
+            &ctx.actor,
+            &binding.session_id,
+            &binding.branch_id,
+            aw_store::SessionParticipationAction::View,
+        )?;
+        let turns = Self::turn_records(target, &view)?;
+        let latest = match (request.view.as_deref(), request.filter.as_ref()) {
+            (None | Some("result"), None) => true,
+            (None, Some(filter)) => filter == "default",
+            (Some(_), Some(_)) => {
+                return Err(Error::Denied(
+                    "jobs_read view and filter are mutually exclusive",
+                ))
+            }
+            _ => false,
         };
-        let selection = Self::normalized_selection(request)?;
-        let binding = match target {
-            Target::Agent { binding, .. } | Target::Turn { binding, .. } => binding,
-        };
-        let disclosure = self.disclosure_fingerprint(&ctx.actor, binding)?;
-        let records = self.history_records(target, &ctx.actor, request, &view)?;
-
-        // Natural/latest result is one value, not a history page.
-        if request
-            .view
-            .as_deref()
-            .is_none_or(|value| value == "result")
-            && request
-                .filter
-                .as_ref()
-                .is_none_or(|filter| filter == "default")
-        {
-            let content = records
-                .first()
-                .and_then(|value| value.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            return self.bounded_text(ctx, content);
+        if latest {
+            if request.cursor.is_some() {
+                return Err(Error::Denied("latest Agent result has no history cursor"));
+            }
+            return self.bounded_text(ctx, turns.last().map_or("", |turn| turn.answer.as_str()));
         }
 
+        let selection = Self::normalized_selection(request)?;
+        let disclosure =
+            Self::disclosure_fingerprint(&ctx.actor, binding, access.access_generation);
         let start = request
             .cursor
             .as_deref()
             .map(|cursor| self.decode_cursor(cursor, canonical, &selection, disclosure))
             .transpose()?
             .unwrap_or(0);
+        let records = self.history_records(binding, &ctx.actor, request, turns)?;
         if start > records.len() {
             return Err(Error::Denied(
                 "Agent history cursor is past retained projection",
@@ -4068,23 +4037,17 @@ mod tests {
             Err(Error::Limit(_))
         ));
 
-        assert!(
-            router
-                .read(
-                    &ctx,
-                    AgentJobRead {
-                        reference: ".".into(),
-                        view: Some("messages".into()),
-                        filter: None,
-                        cursor: Some(cursor),
-                        limit: 1,
-                        wait_ms: 0,
-                    },
-                )
-                .await
-                .is_err(),
-            "history cursor is bound to its exact view/filter selection"
-        );
+        for view in [Some("messages"), Some("result"), None] {
+            let changed = AgentJobRead {
+                view: view.map(str::to_owned),
+                filter: None,
+                ..page(1, Some(cursor.clone()))
+            };
+            assert!(
+                matches!(router.read(&ctx, changed).await, Err(Error::Denied(_))),
+                "history cursor must not resume as {view:?}"
+            );
+        }
 
         assert!(
             router
