@@ -1805,6 +1805,16 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
         "assistant"
     );
 
+    // Byte addressing and Base64 describe retained streams, not history rows.
+    for args in [
+        json!({"ref":summary_turn, "view":"tool_calls", "offset":1}),
+        json!({"ref":summary_agent, "encoding":"base64"}),
+    ] {
+        target
+            .expect_denied("jobs_read", args, "require finite Job output")
+            .await;
+    }
+
     // Captured second registration is not a current grant. First sibling's
     // completed factual receipt must survive the second leaf's refusal.
     agent

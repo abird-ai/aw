@@ -16,8 +16,8 @@ for the regression and results. The native history consumer now uses
 `JobsHistoryRead` and `JobsGet` through the same scoped Read port. Agent-root
 history backs up by whole records to fit its cursor; exact Turns never return a
 cursor they cannot resume. The latest result is read directly from the authorized
-Turn and rejects history cursors. Next candidate: check whether Agent history
-silently accepts finite-stream offsets or Base64 encoding on the wire.
+Turn and rejects history cursors. Wire Agent/Turn reads reject byte offsets and
+Base64 rather than silently returning history text. Finite stream reads are unchanged.
 
 ## Auxiliary Prompt admission and cancellation — 2026-12-03
 

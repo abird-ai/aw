@@ -274,10 +274,13 @@ impl JobsTool {
     }
 
     fn encoding(arguments: &Value) -> Result<JobReadEncoding> {
-        match arguments.get("encoding").and_then(Value::as_str) {
-            None | Some("text") => Ok(JobReadEncoding::Text),
-            Some("base64") => Ok(JobReadEncoding::Base64),
-            Some(_) => Err(Error::Denied("encoding must be text or base64")),
+        match &arguments["encoding"] {
+            Value::Null => Ok(JobReadEncoding::Text),
+            value => match value.as_str() {
+                Some("text") => Ok(JobReadEncoding::Text),
+                Some("base64") => Ok(JobReadEncoding::Base64),
+                _ => Err(Error::Denied("encoding must be text or base64")),
+            },
         }
     }
 
@@ -332,7 +335,7 @@ impl JobsTool {
             },
             JobsKind::Read => ToolSpec {
                 name: "jobs_read".into(),
-                description: "Read the natural result or one kind-supported view. Agent refs additionally support messages/tool_calls/tool_outputs/trace and bounded history filters; Process/Graph retained streams use raw offsets. Reading never ACKs.".into(),
+                description: "Read the natural result or one kind-supported view. Agent refs additionally support messages/tool_calls/tool_outputs/trace and bounded history filters. Only finite Job output accepts byte offsets or Base64. Reading never ACKs.".into(),
                 parameters: json!({"type":"object","properties":{
                     "ref":ref_schema,
                     "view":{"type":["string","null"],"enum":["result","stdout","stderr","messages","tool_calls","tool_outputs","trace",null]},
@@ -691,7 +694,7 @@ impl Tool for JobsTool {
                 }
                 JobsKind::Read => {
                     let reference = Self::reference(arguments, true)?;
-                    let position = Self::read_position(arguments);
+                    let encoding = Self::encoding(arguments)?;
                     let view = Self::view(arguments)?;
                     let filter = Self::filter(arguments)?;
                     let cursor = arguments.get("cursor").and_then(Value::as_str);
@@ -724,9 +727,10 @@ impl Tool for JobsTool {
                             )
                             .await?
                         {
-                            if matches!(position, OutputPosition::Tail(_)) {
+                            if !arguments["offset"].is_null() || encoding == JobReadEncoding::Base64
+                            {
                                 return Err(Error::Denied(
-                                    "Agent history uses cursors, not negative offsets",
+                                    "byte offsets and Base64 require finite Job output",
                                 ));
                             }
                             return Ok(output);
@@ -749,7 +753,6 @@ impl Tool for JobsTool {
                         Some("stderr") => Some(OutputStream::Stderr),
                         Some(_) => return Err(Error::Denied("invalid Job view")),
                     };
-                    let encoding = Self::encoding(arguments)?;
                     return self
                         .runtime
                         .read_finite_with_host(
@@ -758,7 +761,7 @@ impl Tool for JobsTool {
                             FiniteJobRead {
                                 reference,
                                 view,
-                                position,
+                                position: Self::read_position(arguments),
                                 limit: Some(limit),
                                 encoding,
                                 wait_ms,
