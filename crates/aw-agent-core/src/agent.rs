@@ -373,7 +373,7 @@ struct ProviderProjection {
     context_projection: Option<ContextProjection>,
 }
 
-/// Original disclosure boundary for one Prompt projection or admitted provider round.
+/// Current access for one Prompt projection or one admitted round and its Tools.
 struct TurnAccess<'a> {
     agent: &'a Agent,
     identity: &'a InvocationIdentity,
@@ -1544,21 +1544,6 @@ impl Agent {
             .as_ref()
             .ok_or(Error::Denied("EventInput binding requires a journal"))?
             .clear_event_input(delivery_id)
-    }
-
-    async fn validate_singleton_context(
-        &self,
-        reader: &mut crate::accounts::SelectionReader,
-        identity: &InvocationIdentity,
-        segment: Option<&crate::AuthoritySegment>,
-    ) -> Result<()> {
-        reader.revalidate()?;
-        if let Some(journal) = &self.journal {
-            journal
-                .validate_context_for_segment(identity, segment)
-                .await?;
-        }
-        reader.revalidate()
     }
 
     /// A pending argument revision remains bound to the exact tool source,
@@ -3133,15 +3118,7 @@ impl Agent {
                             }
                             // Both the source lease and exact current registry
                             // grants are checked after all intents were flushed.
-                            selection_reader.revalidate()?;
-                            if let Some(j) = &self.journal {
-                                j.validate_context_for_segment(
-                                    &identity,
-                                    journaled_authority_segment.as_ref(),
-                                )
-                                .await?;
-                            }
-                            selection_reader.revalidate()?;
+                            access.check(&mut selection_reader).await?;
                             for (call, _, spec, _) in wave {
                                 if let Some((original, source, effect)) = revisions.get(&call.id) {
                                     self.revalidate_tool_revision(
@@ -3193,7 +3170,7 @@ impl Agent {
                         }
 
                         let jobs = FuturesUnordered::new();
-                        for (ordinal, (call, tool, _, _)) in wave.iter().enumerate() {
+                        for (ordinal, (call, tool, spec, _)) in wave.iter().enumerate() {
                             let result_ceiling = self
                                 .tools
                                 .result_ceiling_of(&call.name)
@@ -3202,19 +3179,17 @@ impl Agent {
                                 per_tool_result_budget(fair_tool_output_bytes, result_ceiling)?;
                             let token = CancellationToken::new();
                             let guard = CancelOnDrop(token.clone());
-                            let call = call.clone();
-                            let tool = tool.clone();
-                            let journal = self.journal.clone();
+                            let access = &access;
                             let registry = &self.tools;
                             let policy = &self.tool_policy;
-                            let identity = identity.clone();
-                            let selection = active_selection.clone();
+                            let identity = access.identity;
+                            let selection = &active_selection;
                             let scope = invocation_context.scope.clone();
                             let execution_owner = self.execution_binding.clone();
                             let execution_scope = self.execution_scope.clone();
-                            let revision = revisions.get(&call.id).cloned();
-                            let revision_policy = self.revision_policy.clone();
-                            let authority_segment = journaled_authority_segment.clone();
+                            let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
+                                original, revised: call, spec, source, effect,
+                            });
                             jobs.push(async move {
                                 // Each callback owns its lifetime, not the whole wave.
                                 let _guard = guard;
@@ -3222,45 +3197,8 @@ impl Agent {
                                 // No async task may rely just on the gate above:
                                 // each tool rechecks actor, site and source at
                                 // its actual dispatch, after journal flush.
-                                tool_reader.revalidate()?;
-                                if let Some(j) = &journal {
-                                    j.validate_context_for_segment(
-                                        &identity,
-                                        authority_segment.as_ref(),
-                                    )
-                                    .await?;
-                                }
-                                tool_reader.revalidate()?;
-                                if !registry.allows_bound(
-                                    &identity.actor,
-                                    policy,
-                                    &call.name,
-                                    step_gate,
-                                ) {
-                                    return Err(Error::Denied(
-                                        "read tool no longer granted at dispatch",
-                                    ));
-                                }
-                                if let Some((original, source, effect)) = revision.as_ref() {
-                                    if registry.source_of(&call.name) != Some(source)
-                                        || registry.effect_of(&call.name) != Some(effect)
-                                    {
-                                        return Err(Error::Denied("revised tool source changed"));
-                                    }
-                                    revision_policy
-                                        .as_ref()
-                                        .ok_or(Error::Denied("revision approval revoked"))?
-                                        .authorize(
-                                            original,
-                                            &call,
-                                            &registry
-                                                .get(&call.name)
-                                                .ok_or(Error::Denied("revised tool disappeared"))?
-                                                .1,
-                                            source,
-                                            &identity,
-                                        )?;
-                                }
+                                access.check(&mut tool_reader).await?;
+                                access.check_tool(&call.name, revision)?;
                                 let output = tokio::time::timeout(
                                     policy.timeout,
                                     tool.execute(
@@ -3519,35 +3457,14 @@ impl Agent {
                     let guard = CancelOnDrop(token.clone());
                     let tool_deadline = deadline.min(Instant::now() + self.tool_policy.timeout);
                     let mut result_budget = result_budget;
+                    let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
+                        original, revised: &call, spec: &spec, source, effect,
+                    });
                     let entry = async {
-                            // The intent and observer may both have yielded or
-                            // revoked access. Recheck before entering tool code.
-                            self.validate_singleton_context(
-                                &mut selection_reader, &identity, journaled_authority_segment.as_ref(),
-                            ).await?;
-                            if let Some((original, source, effect)) = revisions.get(&call.id) {
-                                self.revalidate_tool_revision(
-                                    RevisionEvidence {
-                                        original,
-                                        revised: &call,
-                                        spec: &spec,
-                                        source,
-                                        effect,
-                                    },
-                                    &identity,
-                                    step_gate,
-                                )?;
-                            }
-                            let authorized = self.tools.allows_bound(
-                                &identity.actor,
-                                &self.tool_policy,
-                                &call.name,
-                                step_gate,
-                            );
-                            if !authorized {
-                                return Err(Error::Denied("tool no longer granted to this caller"));
-                            }
-                            portable_trace.push(portable_step(machine.start_effect(authorized))?);
+                            // An acknowledged intent is not a grant to enter Tool code.
+                            access.check(&mut selection_reader).await?;
+                            access.check_tool(&call.name, revision)?;
+                            portable_trace.push(portable_step(machine.start_effect(true))?);
                             Ok::<ToolContext, Error>(ToolContext {
                                     actor: identity.actor.clone(),
                                     turn_id: id,
@@ -3576,8 +3493,8 @@ impl Agent {
                         match controlled(entry, cancel.as_mut(), tool_deadline).await {
                             Ok(context) => {
                                 let mut read = NativeReadPort::new(
-                                    self, scope, &call, context.clone(), &mut selection_reader,
-                                    journaled_authority_segment.as_ref(), &mut machine,
+                                    &access, scope, &call, context.clone(), &mut selection_reader,
+                                    &mut machine,
                                     &mut portable_trace, &mut turn.tool_records, &sender, &mut on_event,
                                     tool_deadline, result_budget,
                                 )?;
@@ -3629,9 +3546,6 @@ impl Agent {
                                     record: turn.tool_records[index].clone(),
                                 },
                             );
-                            let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
-                                original, revised: &call, spec: &spec, source, effect,
-                            });
                             let public = controlled(
                                 access.project_result(&mut selection_reader, &specs, &call, output, revision, result_budget),
                                 cancel.as_mut(), deadline,

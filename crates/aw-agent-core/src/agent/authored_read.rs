@@ -17,13 +17,12 @@ enum Pending<'a> {
 /// retained beyond the callback. All children share the parent's deadline,
 /// remaining Turn call capacity and result budget.
 pub struct NativeReadPort<'a> {
-    agent: &'a Agent,
+    access: &'a TurnAccess<'a>,
     scope: &'a AuthoredReadScope,
     parent_call: &'a ToolCall,
     parent: ToolContext,
     parent_binding: ToolBindingSnapshot,
     reader: &'a mut SelectionReader,
-    segment: Option<&'a AuthoritySegment>,
     machine: &'a mut TurnMachine,
     trace: &'a mut Vec<PortableEvent>,
     records: &'a mut Vec<ToolRecord>,
@@ -43,12 +42,11 @@ impl<'a> NativeReadPort<'a> {
     // inputs or a second execution environment.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        agent: &'a Agent,
+        access: &'a TurnAccess<'a>,
         scope: &'a AuthoredReadScope,
         parent_call: &'a ToolCall,
         parent: ToolContext,
         reader: &'a mut SelectionReader,
-        segment: Option<&'a AuthoritySegment>,
         machine: &'a mut TurnMachine,
         trace: &'a mut Vec<PortableEvent>,
         records: &'a mut Vec<ToolRecord>,
@@ -57,18 +55,18 @@ impl<'a> NativeReadPort<'a> {
         deadline: Instant,
         budget: usize,
     ) -> Result<Self> {
-        let parent_binding = agent
+        let parent_binding = access
+            .agent
             .binding_authority
             .permitted_binding(&parent.actor, &parent_call.name)?;
         parent.authorize_peer_tool(&parent_binding)?;
         Ok(Self {
-            agent,
+            access,
             scope,
             parent_call,
             parent,
             parent_binding,
             reader,
-            segment,
             machine,
             trace,
             records,
@@ -94,7 +92,8 @@ impl<'a> NativeReadPort<'a> {
     }
 
     fn journal(&self) -> Result<&'a dyn TurnJournal> {
-        self.agent
+        self.access
+            .agent
             .journal
             .as_deref()
             .ok_or(Error::Denied("authored Read requires original journal"))
@@ -106,14 +105,15 @@ impl<'a> NativeReadPort<'a> {
             return Err(Error::Timeout);
         }
         self.scope.validate_for(
-            &self.agent.binding_authority,
-            &self.agent.tools,
+            &self.access.agent.binding_authority,
+            &self.access.agent.tools,
             &self.parent_call.name,
         )
     }
 
     fn capture(&self, name: &str) -> Result<ToolBindingSnapshot> {
         let binding = self
+            .access
             .agent
             .binding_authority
             .permitted_binding(&self.parent.actor, name)?;
@@ -123,12 +123,11 @@ impl<'a> NativeReadPort<'a> {
 
     async fn revalidate(&mut self, child: &ToolBindingSnapshot) -> Result<()> {
         self.check_live()?;
-        self.agent
-            .validate_singleton_context(self.reader, &self.parent.identity, self.segment)
-            .await?;
+        self.access.check(self.reader).await?;
         self.check_live()?;
         for binding in [&self.parent_binding, child] {
-            self.agent
+            self.access
+                .agent
                 .binding_authority
                 .revalidate(&self.parent.actor, binding)?;
             self.parent.authorize_peer_tool(binding)?;
@@ -248,6 +247,7 @@ impl<'a> NativeReadPort<'a> {
     ) -> Result<&ToolRecord> {
         let name = binding.name.as_str();
         let (tool, spec) = self
+            .access
             .agent
             .tools
             .get(name)
@@ -273,6 +273,7 @@ impl<'a> NativeReadPort<'a> {
         let argument_bytes = call.validated_argument_bytes()?;
         tool.validate(&call.arguments)?;
         let ceiling = self
+            .access
             .agent
             .tools
             .result_ceiling_of(name)

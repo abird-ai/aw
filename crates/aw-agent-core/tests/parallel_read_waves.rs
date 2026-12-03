@@ -26,6 +26,7 @@ struct Proof {
     writes: AtomicUsize,
     finished: AtomicUsize,
     denied: AtomicBool,
+    harness_revoked: AtomicBool,
     model_parallel: AtomicBool,
     provider_calls: AtomicUsize,
     spec_calls: AtomicUsize,
@@ -298,6 +299,9 @@ impl TurnJournal for Journal {
         harness: Option<&'a HarnessExecutionPin>,
     ) -> JournalFuture<'a, ()> {
         Box::pin(async move {
+            if harness.is_some() && self.proof.harness_revoked.load(Ordering::SeqCst) {
+                return Err(Error::Denied("fixture harness access revoked"));
+            }
             let expected = self.harness.as_ref().map(|pin| pin.lock().unwrap().clone());
             if harness != expected.as_ref() {
                 return Err(Error::Denied(
@@ -922,6 +926,44 @@ async fn native_loop_strategy_changes_original_read_waves_without_changing_grant
     );
     verify_context(&requests, &["r0", "r1"]);
 
+    // ToolStarted acknowledges intent, not authority to enter native code.
+    enabled.store(false, Ordering::SeqCst);
+    for parallel in [false, true] {
+        proof.model_parallel.store(parallel, Ordering::SeqCst);
+        proof.effects.store(0, Ordering::SeqCst);
+        proof.log.lock().unwrap().clear();
+        let last_intent = if parallel { "r1" } else { "r0" };
+        let turn = agent
+            .prompt("revoke after intent", pending(), |event| {
+                if matches!(event, AgentEvent::ToolStarted { record, .. } if record.call.name == last_intent) {
+                    proof.harness_revoked.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(proof.effects.load(Ordering::SeqCst), 0);
+        assert!(turn
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("harness access revoked"));
+        assert_eq!(turn.tool_records.len(), if parallel { 2 } else { 1 });
+        assert!(turn
+            .tool_records
+            .iter()
+            .all(|r| r.status == ToolStatus::Interrupted && r.output.is_none()));
+        assert_eq!(
+            proof
+                .entries()
+                .iter()
+                .filter(|s| s.ends_with(":Interrupted"))
+                .count(),
+            turn.tool_records.len()
+        );
+        proof.harness_revoked.store(false, Ordering::SeqCst);
+    }
+
     agent
         .revoke_registered_source_tool(&actor, "r0", &ToolSource::trusted_host())
         .unwrap();
@@ -929,7 +971,6 @@ async fn native_loop_strategy_changes_original_read_waves_without_changing_grant
     assert!(authority.permitted_binding(&actor, "r1").is_ok());
     proof.log.lock().unwrap().clear();
     proof.effects.store(0, Ordering::SeqCst);
-    enabled.store(false, Ordering::SeqCst);
     let turn = prompt(&mut agent).await.unwrap();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(proof.effects.load(Ordering::SeqCst), 0);
