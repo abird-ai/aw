@@ -1,4 +1,4 @@
-use super::{Agent, RevisionEvidence, TurnAccess};
+use super::{Agent, AgentExecutionBinding, RevisionEvidence, TurnAccess};
 use crate::{
     publication::{Publisher, Version},
     tool::CapturedToolGrant,
@@ -11,14 +11,79 @@ use tokio::time::Instant;
 /// A process-local State owner bound to one installation, journal and Tool
 /// grant. Replacing any of them requires explicit enrollment.
 pub struct NativeStateWriter<T> {
-    owner: Arc<Publisher<T>>,
+    owner: NativeStateOwner<T>,
     grant: CapturedToolGrant,
     journal: Weak<dyn TurnJournal>,
     scope: InvocationScope,
     installation: Option<Weak<crate::HarnessExecutionPin>>,
 }
 
+/// Process-local State allocated by the host for one bound Agent and journal.
+pub struct NativeAgentState<T> {
+    owner: Publisher<T>,
+    binding: AgentExecutionBinding,
+    journal: Weak<dyn TurnJournal>,
+}
+
+impl<T> NativeAgentState<T> {
+    /// Trusted owner inspection, including after an interrupted Tool receipt.
+    pub fn current(&self) -> Result<Arc<Version<T>>> {
+        self.owner.current()
+    }
+}
+
+/// Exact registered owner retained by an enrolled Write. An Agent allocation
+/// cannot be converted into an unscoped shared publisher.
+pub enum NativeStateOwner<T> {
+    Shared(Arc<Publisher<T>>),
+    Agent(Arc<NativeAgentState<T>>),
+}
+
+impl<T> From<Arc<Publisher<T>>> for NativeStateOwner<T> {
+    fn from(owner: Arc<Publisher<T>>) -> Self {
+        Self::Shared(owner)
+    }
+}
+
+impl<T> NativeStateOwner<T> {
+    fn publisher(&self) -> &Publisher<T> {
+        match self {
+            Self::Shared(owner) => owner,
+            Self::Agent(state) => &state.owner,
+        }
+    }
+}
+
 impl Agent {
+    /// Allocate a fresh value explicitly, not on prepare, enrollment or reload.
+    /// Register this owner under an Agent-scoped State contract; keep it to
+    /// preserve the value across compatible, explicitly re-enrolled bindings.
+    pub fn allocate_state<T: Send + Sync>(&self, initial: T) -> Result<NativeAgentState<T>> {
+        let (journal, scope) = self.state_journal()?;
+        let binding = self
+            .execution_binding()
+            .filter(|b| b.matches_scope(&scope))
+            .ok_or(Error::Denied(
+                "Agent State requires its bound execution identity",
+            ))?;
+        Ok(NativeAgentState {
+            owner: crate::publication::channel(initial).0,
+            binding: binding.clone(),
+            journal: Arc::downgrade(journal),
+        })
+    }
+
+    fn state_journal(&self) -> Result<(&Arc<dyn TurnJournal>, InvocationScope)> {
+        let journal = self
+            .journal
+            .as_ref()
+            .ok_or(Error::Denied("State requires a scoped journal"))?;
+        let scope = journal
+            .invocation_scope()?
+            .ok_or(Error::Denied("State requires a scoped journal"))?;
+        Ok((journal, scope))
+    }
+
     /// Enroll a fixed-host State owner. Adopted harnesses must resolve declared
     /// dependencies from their prepared installation, not inject a writer here.
     pub fn bind_state_writer<T>(
@@ -28,7 +93,7 @@ impl Agent {
         owner: Arc<Publisher<T>>,
     ) -> Result<NativeStateWriter<T>> {
         self.require_unfrozen_harness()?;
-        self.capture_state_writer(actor, tool, owner)
+        self.capture_state_writer(actor, tool, owner.into())
     }
 
     /// Trusted installer boundary. The caller must resolve the publisher from a
@@ -38,7 +103,7 @@ impl Agent {
         &self,
         actor: &PrincipalId,
         tool: &str,
-        owner: Arc<Publisher<T>>,
+        owner: impl Into<NativeStateOwner<T>>,
         digest: &str,
         custody: &Arc<dyn Send + Sync>,
     ) -> Result<NativeStateWriter<T>> {
@@ -55,22 +120,26 @@ impl Agent {
                 "State writer differs from the installed base or Toolset",
             ));
         }
-        self.capture_state_writer(actor, tool, owner)
+        self.capture_state_writer(actor, tool, owner.into())
     }
 
     fn capture_state_writer<T>(
         &self,
         actor: &PrincipalId,
         tool: &str,
-        owner: Arc<Publisher<T>>,
+        owner: NativeStateOwner<T>,
     ) -> Result<NativeStateWriter<T>> {
-        let journal = self
-            .journal
-            .as_ref()
-            .ok_or(Error::Denied("State writer requires a scoped journal"))?;
-        let scope = journal
-            .invocation_scope()?
-            .ok_or(Error::Denied("State writer requires a scoped journal"))?;
+        let (journal, scope) = self.state_journal()?;
+        if let NativeStateOwner::Agent(state) = &owner {
+            if self.execution_binding() != Some(&state.binding)
+                || !std::ptr::addr_eq(state.journal.as_ptr(), Arc::as_ptr(journal))
+                || !state.binding.matches_scope(&scope)
+            {
+                return Err(Error::Denied(
+                    "State belongs to a different Agent or journal",
+                ));
+            }
+        }
         let grant = CapturedToolGrant::capture(&self.binding_authority, actor, tool)?;
         grant.require_registration(&self.tools)?;
         let binding = grant.binding();
@@ -154,7 +223,7 @@ impl NativeToolWrite<'_> {
     /// Read after checking the original grant; keep State values immutable.
     pub async fn snapshot<T>(&mut self, writer: &NativeStateWriter<T>) -> Result<Arc<Version<T>>> {
         self.with_state(writer, |call| {
-            let snapshot = writer.owner.current()?;
+            let snapshot = writer.owner.publisher().current()?;
             call.check_live()?;
             Ok(snapshot)
         })
@@ -172,6 +241,7 @@ impl NativeToolWrite<'_> {
         self.with_state(writer, |call| {
             writer
                 .owner
+                .publisher()
                 .update_from(base, |_| {
                     call.check_live()?;
                     Ok((next, ()))

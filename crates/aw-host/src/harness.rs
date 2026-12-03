@@ -8,7 +8,7 @@
 use aw_agent_core::{
     ContextProgram, ContextProgramKey, Error, EventHandlerKey, EventKey, EventPayload, Extension,
     ExtensionRegistrySnapshot, HookKey, LoopStrategy, LoopStrategyKey, NativeStateKey,
-    ProviderSelection, Result, StateContract, ToolSelection, View, ViewHandle,
+    NativeStateOwner, ProviderSelection, Result, StateContract, ToolSelection, View, ViewHandle,
 };
 use aw_control::ComponentRole;
 pub use aw_control::{
@@ -24,7 +24,14 @@ struct NativeSelections {
     strategies: BTreeMap<ComponentRef, Arc<LoopStrategy>>,
     toolsets: BTreeMap<ComponentRef, Arc<ToolSelection>>,
     routes: BTreeMap<ComponentRef, ProviderSelection>,
-    shared_states: BTreeMap<ComponentRef, Arc<dyn std::any::Any + Send + Sync>>,
+    writable_states: BTreeMap<ComponentRef, StateOwner>,
+}
+
+type ErasedState = Arc<dyn std::any::Any + Send + Sync>;
+
+enum StateOwner {
+    Agent(ErasedState),
+    Shared(ErasedState),
 }
 
 type NativeHandle = Arc<dyn Send + Sync>;
@@ -597,7 +604,7 @@ impl SnapshotResolver<'_> {
     /// Resolve the original application's typed State owner without reading or
     /// writing its value. Exact declaration equality does not prove allocation
     /// isolation, safe concurrent writers, current authority or migration safety.
-    /// Named shared publishers can be enrolled through [`PreparedHarness::bind_state_writer`].
+    /// See [`PreparedHarness::bind_state_writer`] for writable owner types.
     pub fn state<T: Send + Sync + 'static>(
         &mut self,
         reference: &ComponentRef,
@@ -626,15 +633,15 @@ impl SnapshotResolver<'_> {
             Ok((index, self.snapshot.state(key)?))
         })();
         let owner = self.record(result, |value| value.clone())?;
-        if matches!(
-            expected_contract.scope,
-            aw_agent_core::StateScope::SharedService(_)
-        ) {
-            self.selections
-                .shared_states
-                .entry(reference.clone())
-                .or_insert_with(|| owner.clone());
-        }
+        let scoped = match expected_contract.scope {
+            aw_agent_core::StateScope::Agent => StateOwner::Agent,
+            aw_agent_core::StateScope::SharedService(_) => StateOwner::Shared,
+            _ => return Ok(owner),
+        };
+        self.selections
+            .writable_states
+            .entry(reference.clone())
+            .or_insert_with(|| scoped(owner.clone()));
         Ok(owner)
     }
 
@@ -781,10 +788,10 @@ impl<T> PreparedHarness<T> {
         self.route.as_ref()
     }
 
-    /// Enroll one selected Write Tool against a direct, checked, shared-service
-    /// State dependency. The registered owner must itself be a `Publisher<V>`.
-    /// No allocation of per-Agent, Run or revision state is implied. A new
-    /// binding generation requires explicit enrollment against that preparation.
+    /// Enroll one selected Write Tool against a direct, checked State dependency.
+    /// Agent State requires the original `NativeAgentState<V>`; a named shared
+    /// service requires a `Publisher<V>`. Enrollment never allocates a value.
+    /// Re-enroll explicitly after a binding change.
     pub fn bind_state_writer<V: Send + Sync + 'static>(
         &self,
         agent: &aw_agent_core::Agent,
@@ -813,16 +820,18 @@ impl<T> PreparedHarness<T> {
         let owner = self
             .installed
             .selections
-            .shared_states
+            .writable_states
             .get(state)
             .ok_or(Error::Denied(
-                "State writer requires checked shared-service State",
-            ))?
-            .clone()
-            .downcast::<aw_agent_core::publication::Publisher<V>>()
-            .map_err(|_| {
-                Error::Conflict("registered State owner is not the requested publisher type")
-            })?;
+                "State writer requires checked Agent or shared-service State",
+            ))?;
+        let owner = match owner {
+            StateOwner::Agent(owner) => owner.clone().downcast().map(NativeStateOwner::Agent),
+            StateOwner::Shared(owner) => owner.clone().downcast().map(NativeStateOwner::Shared),
+        }
+        .map_err(|_| {
+            Error::Conflict("registered State owner differs from requested type or scope")
+        })?;
         agent.bind_installed_state_writer(actor, tool, owner, self.digest(), &self.custody())
     }
 

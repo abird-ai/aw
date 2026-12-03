@@ -53,7 +53,9 @@ pub use accounts::{
     PrincipalId, ProviderAccounts, ProviderSelection, SelectionReader,
 };
 pub use agent::{Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions};
-pub use agent::{NativeReadPort, NativeStateWriter, NativeToolWrite};
+pub use agent::{
+    NativeAgentState, NativeReadPort, NativeStateOwner, NativeStateWriter, NativeToolWrite,
+};
 pub use auxiliary::{
     AuxiliaryExecutor, AuxiliaryInput, AuxiliaryJournal, AuxiliaryKind, AuxiliaryPrompt,
     AuxiliaryResult, MAX_AUXILIARY_OUTPUT,

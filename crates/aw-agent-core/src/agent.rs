@@ -13,7 +13,7 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 mod authored_read;
 mod native_write;
 pub use authored_read::NativeReadPort;
-pub use native_write::{NativeStateWriter, NativeToolWrite};
+pub use native_write::{NativeAgentState, NativeStateOwner, NativeStateWriter, NativeToolWrite};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -67,6 +67,10 @@ impl AgentExecutionBinding {
             session_id,
             branch_id,
         })
+    }
+
+    fn matches_scope(&self, scope: &crate::InvocationScope) -> bool {
+        self.session_id == scope.session_id && self.branch_id == scope.branch_id
     }
 
     pub fn canonical_ref(&self) -> &str {
@@ -1093,7 +1097,7 @@ impl Agent {
     /// Repeating the exact binding is idempotent; retargeting is forbidden.
     pub fn bind_execution_owner(&mut self, binding: AgentExecutionBinding) -> Result<()> {
         if let Some(scope) = self.journal_scope()? {
-            if scope.session_id != binding.session_id || scope.branch_id != binding.branch_id {
+            if !binding.matches_scope(&scope) {
                 return Err(Error::Conflict(
                     "Agent execution binding does not match its journal Session/branch",
                 ));
@@ -1677,9 +1681,10 @@ impl Agent {
             ));
         }
         if let Some(binding) = &self.execution_binding {
-            if next_scope.as_ref().is_none_or(|scope| {
-                scope.session_id != binding.session_id || scope.branch_id != binding.branch_id
-            }) {
+            if next_scope
+                .as_ref()
+                .is_none_or(|scope| !binding.matches_scope(scope))
+            {
                 return Err(Error::Conflict(
                     "history replacement cannot retarget a bound Agent identity",
                 ));

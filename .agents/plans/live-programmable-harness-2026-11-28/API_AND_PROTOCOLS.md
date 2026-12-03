@@ -1606,16 +1606,21 @@ let writer = prepared.bind_state_writer::<Value>(&agent, &actor, "accept_decisio
 ```
 
 The selected Toolset must include the Tool and directly depend on `state_ref`.
-Its checked State registration must name a `SharedService` and resolve to the
-original `Publisher<Value>`. Both the fixed base and Toolset must still belong
-to this installation; matching portable metadata alone is insufficient. The
-Tool uses the same `snapshot`/`replace` callback as above. Replacing the binding
-invalidates the writer even if only instructions changed; enroll explicitly
-against the successor. A fixed-host writer does not carry into adoption.
+Register the concrete owner for the intended scope:
 
-This shares a process-local value intentionally. It does not allocate isolated
-Agent/Run/revision instances, migrate or persist values, or change activation’s
-drain rule. There is no new wire operation or grant.
+- `StateScope::SharedService(name)`: register the original `Arc<Publisher<Value>>`
+  to share one process-local value intentionally.
+- `StateScope::Agent`: after attaching the journal and binding the execution owner,
+  register `Arc::new(agent.allocate_state(initial)?)` for that Agent. Each explicit
+  allocation starts at generation zero. Keep the owner for inspection and compatible
+  re-enrollment; a different Agent binding or journal cannot enroll it. After a
+  reload, inspect the original effects rather than initializing a replacement as recovery.
+
+Both the fixed base and Toolset must still belong to this installation; matching
+metadata alone is insufficient. Replacing the binding invalidates the writer
+even if only instructions changed. Enroll explicitly against the successor.
+Neither preparation nor enrollment initializes, copies or migrates a value.
+There is no durable State, Run/revision allocation, new grant or change to the drain rule.
 
 ### Implemented durable candidate metadata
 

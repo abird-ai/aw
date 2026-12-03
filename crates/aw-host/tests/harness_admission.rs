@@ -2107,7 +2107,7 @@ impl Tool for IncrementTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: INCREMENT.into(),
-            description: "Increment the shared counter".into(),
+            description: "Increment the selected counter".into(),
             parameters: serde_json::json!({"type":"object", "additionalProperties":false}),
             effect: ToolEffect::Write,
         }
@@ -2184,23 +2184,27 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         id: "counter".into(),
         ..graph.toolset.clone()
     };
+    let local_ref = ComponentRef {
+        id: "local-counter".into(),
+        ..state_ref.clone()
+    };
     graph
         .components
         .iter_mut()
         .find(|b| b.component == graph.toolset)
         .unwrap()
         .dependencies
-        .push(state_ref.clone());
+        .extend([state_ref.clone(), local_ref.clone()]);
     let unselected = ComponentRef {
         id: "other-counter".into(),
         ..state_ref.clone()
     };
-    graph
-        .components
-        .extend([&state_ref, &unselected].map(|state| ComponentBinding {
+    graph.components.extend(
+        [&state_ref, &local_ref, &unselected].map(|state| ComponentBinding {
             component: state.clone(),
             dependencies: vec![],
-        }));
+        }),
+    );
     let contract = StateContract {
         owner: state_ref.owner.clone(),
         namespace: "counters".into(),
@@ -2215,9 +2219,15 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         .provider_accounts()
         .select(&caller, "fixture", "model")
         .unwrap();
-    let freeze = |publisher: Arc<publication::Publisher<u64>>| {
+    let local_contract = StateContract {
+        key: "local-total".into(),
+        scope: StateScope::Agent,
+        ..contract.clone()
+    };
+    let local = Arc::new(agent.allocate_state(0_u64).unwrap());
+    let freeze = |publisher: Arc<publication::Publisher<u64>>, private| {
         let registry = ExtensionRegistry::new();
-        let (context, strategy, state, other) = registry
+        let (context, strategy, state, other, local_key) = registry
             .register(&state_ref.owner, None, |r| {
                 let (context, strategy) = register_original_programs(
                     r,
@@ -2229,7 +2239,14 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
                 };
                 let state = register(&state_ref, publisher)?;
                 let other = register(&unselected, Arc::new(publication::channel(0).0))?;
-                Ok((context, strategy, state, other))
+                let local_key = r.state(
+                    &local_ref.id,
+                    &local_ref.revision,
+                    1,
+                    local_contract.clone(),
+                    private,
+                )?;
+                Ok((context, strategy, state, other, local_key))
             })
             .unwrap();
         FrozenComponents::from_resolved(
@@ -2242,13 +2259,14 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
                 r.route(&graph.route, &route)?;
                 r.state(&state_ref, &state, &contract)?;
                 r.state(&unselected, &other, &contract)?;
+                r.state(&local_ref, &local_key, &local_contract)?;
                 Ok(())
             },
         )
         .unwrap()
     };
     let publisher = Arc::new(publication::channel(40).0);
-    let installed = freeze(publisher.clone());
+    let installed = freeze(publisher.clone(), local.clone());
     let prepared = installed.prepare(graph.clone()).unwrap().prepared.unwrap();
     let receipt = harnesses
         .prepare(&context, "counter", graph.clone())
@@ -2263,34 +2281,40 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         )
         .unwrap();
 
+    let enroll = |prepared: &aw_host::PreparedHarness<()>, agent: &Agent, state: &ComponentRef| {
+        let writer = prepared.bind_state_writer(agent, &caller, INCREMENT, state)?;
+        *tool.0.lock().unwrap() = Some(Arc::new(writer));
+        aw_agent_core::Result::Ok(())
+    };
     // Registering a service in the graph does not select it for this Toolset.
-    assert!(prepared
-        .bind_state_writer::<u64>(&agent, &caller, INCREMENT, &unselected)
-        .is_err());
+    assert!(enroll(&prepared, &agent, &unselected).is_err());
     // Same declaration, Tool grant and Route; the other publisher is not installed.
-    let other = freeze(Arc::new(publication::channel(40).0))
+    let other = freeze(Arc::new(publication::channel(40).0), local.clone())
         .prepare(graph.clone())
         .unwrap()
         .prepared
         .unwrap();
     assert_eq!(other.digest(), prepared.digest());
     assert!(matches!(
-        other.bind_state_writer::<u64>(&agent, &caller, INCREMENT, &state_ref),
+        enroll(&other, &agent, &state_ref),
         Err(aw_agent_core::Error::Denied(_))
     ));
-    *tool.0.lock().unwrap() = Some(Arc::new(
-        prepared
-            .bind_state_writer::<u64>(&agent, &caller, INCREMENT, &state_ref)
-            .unwrap(),
-    ));
+    enroll(&prepared, &agent, &state_ref).unwrap();
     let first = increment(&mut agent).await;
     assert_eq!(first.answer, "published 1", "{:?}", first.error);
     let before = publisher.current().unwrap();
     assert_eq!((before.generation, before.value), (1, 41));
 
-    graph.instructions = vec!["Keep counting.".into()];
-    let next = installed.prepare(graph.clone()).unwrap().prepared.unwrap();
-    let next_receipt = harnesses.prepare(&context, "counter-next", graph).unwrap();
+    let mut next_graph = graph.clone();
+    next_graph.instructions = vec!["Keep counting.".into()];
+    let next = installed
+        .prepare(next_graph.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
+    let next_receipt = harnesses
+        .prepare(&context, "counter-next", next_graph)
+        .unwrap();
     harnesses
         .activate_installed(
             &context,
@@ -2313,10 +2337,7 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         .await
         .unwrap();
 
-    *tool.0.lock().unwrap() = Some(Arc::new(
-        next.bind_state_writer::<u64>(&agent, &caller, INCREMENT, &state_ref)
-            .unwrap(),
-    ));
+    enroll(&next, &agent, &state_ref).unwrap();
     let fresh = increment(&mut agent).await;
     assert_eq!(fresh.answer, "published 2", "{:?}", fresh.error);
     let after = publisher.current().unwrap();
@@ -2344,4 +2365,70 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
             ToolStatus::Succeeded
         ]
     );
+
+    // A fresh Agent can reuse the Tool registration, Route and graph, not the
+    // first Agent's private value. Enrollment is explicit in each installation.
+    enroll(&next, &agent, &local_ref).unwrap();
+    assert_eq!(increment(&mut agent).await.answer, "published 1");
+    let second = harness_session();
+    let second_service = Service::from_store(second.store.clone());
+    let facet = second_service.harnesses();
+    let second_ctx =
+        CallContext::from_trusted_host(&second.caller, &second.canonical, &second.project).unwrap();
+    let receipt = facet
+        .prepare(&second_ctx, "counter", graph.clone())
+        .unwrap();
+    let load = || {
+        let mut peer = agent.fresh_execution_identity().unwrap();
+        attach_journal(
+            &mut peer,
+            &second.store,
+            &second.caller,
+            &second.canonical,
+            &second.session.id,
+            &second.branch.id,
+        );
+        peer
+    };
+    let bind = |peer: &mut Agent, installed: &aw_host::PreparedHarness<()>| {
+        facet
+            .bind_native(
+                &second_ctx,
+                &second.canonical,
+                receipt.revision.as_str(),
+                installed,
+                peer,
+            )
+            .unwrap();
+    };
+    let mut peer = load();
+    bind(&mut peer, &prepared);
+    assert!(matches!(
+        enroll(&prepared, &peer, &local_ref),
+        Err(aw_agent_core::Error::Denied(_))
+    ));
+    drop(peer);
+
+    let mut peer = load();
+    let peer_state = Arc::new(peer.allocate_state(100_u64).unwrap());
+    let peer_prepared = freeze(publisher.clone(), peer_state.clone())
+        .prepare(graph.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
+    assert_eq!(peer_prepared.digest(), prepared.digest());
+    bind(&mut peer, &peer_prepared);
+    enroll(&peer_prepared, &peer, &local_ref).unwrap();
+    assert_eq!(increment(&mut peer).await.answer, "published 1");
+    assert_eq!(peer_state.current().unwrap().value, 101);
+    assert_eq!(local.current().unwrap().value, 1);
+    assert_eq!(publisher.current().unwrap().value, 42);
+
+    drop(peer);
+    let mut reopened = load();
+    bind(&mut reopened, &peer_prepared);
+    assert!(matches!(
+        enroll(&peer_prepared, &reopened, &local_ref),
+        Err(aw_agent_core::Error::Denied(_))
+    ));
 }
