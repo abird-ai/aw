@@ -286,9 +286,75 @@ impl Harnesses<'_> {
             aw_store::HarnessActivationStart::Prepared(activation) => activation,
         };
         require_native_agent(context, request.agent_ref.as_str(), agent)?;
-        let expected = activation.expected_pin();
-        let candidate = self.get(context, request.revision.as_str())?;
-        if candidate.digest != activation.next_pin().digest
+        let installation = self.prepare_replacement(
+            context,
+            activation.expected_pin(),
+            activation.next_pin(),
+            prepared,
+            agent,
+        )?;
+        match activation.commit()? {
+            aw_store::HarnessActivationCommit::Applied(receipt) => {
+                installation.install();
+                Ok(receipt)
+            }
+            aw_store::HarnessActivationCommit::Replayed(receipt) => {
+                drop(installation);
+                Ok(receipt)
+            }
+        }
+    }
+
+    /// Install an already-published immediate successor over the same native components.
+    /// The caller owns the idle original Agent. Replay does not call this method;
+    /// preparation and install both check the exact current binding and Queue custody.
+    /// A later publication still fences the next claim and Turn admission.
+    pub fn restore_installed(
+        &self,
+        context: &CallContext<'_>,
+        selected: &aw_store::HarnessBinding,
+        agent: &mut aw_agent_core::Agent,
+    ) -> Result<()> {
+        require_native_agent(context, &selected.agent_ref, agent)?;
+        let expected =
+            agent
+                .harness_execution_pin()
+                .cloned()
+                .ok_or(aw_agent_core::Error::Conflict(
+                    "restoring installed components requires an adopted Agent",
+                ))?;
+        let check = || {
+            self.store.host_harness_check_install(
+                context.caller,
+                context.current_agent_ref,
+                selected,
+            )
+        };
+        check()?;
+        let next = aw_agent_core::HarnessExecutionPin {
+            revision: selected.revision.clone(),
+            digest: selected.digest.clone(),
+            binding_revision: selected.binding_revision,
+        };
+        if expected == next {
+            return Ok(());
+        }
+        let installation = self.prepare_replacement(context, &expected, &next, None, agent)?;
+        check()?;
+        installation.install();
+        Ok(())
+    }
+
+    fn prepare_replacement<'a>(
+        &self,
+        context: &CallContext<'_>,
+        expected: &aw_agent_core::HarnessExecutionPin,
+        next: &aw_agent_core::HarnessExecutionPin,
+        prepared: Option<NativePreparation<'_>>,
+        agent: &'a mut aw_agent_core::Agent,
+    ) -> Result<aw_agent_core::FrozenHarnessInstallation<'a>> {
+        let candidate = self.get(context, &next.revision)?;
+        if candidate.digest != next.digest
             || prepared.as_ref().is_some_and(|native| {
                 candidate.digest != native.digest || &candidate.definition != native.definition
             })
@@ -356,7 +422,7 @@ impl Harnesses<'_> {
                 ..
             }) => agent.prepare_frozen_harness_replacement_with_hooks(
                 expected,
-                activation.next_pin().clone(),
+                next.clone(),
                 instructions,
                 limits,
                 hooks.to_vec(),
@@ -364,7 +430,7 @@ impl Harnesses<'_> {
             )?,
             _ => agent.prepare_frozen_harness_replacement(
                 expected,
-                activation.next_pin().clone(),
+                next.clone(),
                 instructions,
                 limits,
             )?,
@@ -402,16 +468,7 @@ impl Harnesses<'_> {
         {
             installation = installation.with_route((*route).clone(), custody.clone())?;
         }
-        match activation.commit()? {
-            aw_store::HarnessActivationCommit::Applied(receipt) => {
-                installation.install();
-                Ok(receipt)
-            }
-            aw_store::HarnessActivationCommit::Replayed(receipt) => {
-                drop(installation);
-                Ok(receipt)
-            }
-        }
+        Ok(installation)
     }
 
     pub fn binding(

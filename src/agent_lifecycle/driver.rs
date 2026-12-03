@@ -7,6 +7,7 @@ const DRIVER_COMMAND_CAPACITY: usize = 16;
 enum DriverCommand {
     Wake,
     Activate(Box<Activation>),
+    Install(Box<aw_store::HarnessBinding>, mpsc::SyncSender<Result<()>>),
 }
 
 struct Activation {
@@ -37,23 +38,6 @@ impl DriverHarnessActivator {
             aw_store::HarnessActivationStart::Replay(receipt) => Ok(Some(receipt)),
             aw_store::HarnessActivationStart::Prepared(_) => Ok(None),
         }
-    }
-
-    fn require_idle(&self) -> Result<()> {
-        if self.wake.stopping.load(Ordering::Acquire) || self.wake.control.is_closing() {
-            return Err(Error::Conflict("bound Agent driver is stopping or closing"));
-        }
-        if self
-            .wake
-            .control
-            .active_cancel
-            .lock()
-            .map_err(|_| Error::Storage("live Agent cancellation state poisoned"))?
-            .is_some()
-        {
-            return Err(Error::Conflict("native activation requires an idle Agent"));
-        }
-        Ok(())
     }
 
     fn resolve(
@@ -126,22 +110,18 @@ impl aw_host::HarnessActivator for DriverHarnessActivator {
         if let Some(receipt) = self.replay(operation_key, request)? {
             return Ok(receipt);
         }
-        self.require_idle()?;
+        self.wake.require_idle()?;
         // Resolve only authorized immutable metadata, outside the Queue claim
         // fence. The callback receives no Agent, Store or invocation authority.
         let preparation = self.resolve(request)?;
         let (receiver, sent) = {
-            let _admission = self
-                .wake
-                .admission
-                .lock()
-                .map_err(|_| Error::Storage("bound Agent admission lock poisoned"))?;
+            let _admission = self.wake.lock_admission()?;
             // Recheck under the Queue claim fence before availability: a
             // concurrent commit remains replayable even if the driver stops.
             if let Some(receipt) = self.replay(operation_key, request)? {
                 return Ok(receipt);
             }
-            self.require_idle()?;
+            self.wake.require_idle()?;
             // A self-MCP call during a Turn fails before enqueue instead of
             // waiting for its own caller to finish.
             let (reply, receiver) = mpsc::sync_channel(1);
@@ -157,18 +137,25 @@ impl aw_host::HarnessActivator for DriverHarnessActivator {
             (receiver, sent)
         };
         // Rejected native custody is released only after the admission fence.
-        match sent {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                return Err(Error::Conflict("bound Agent command queue is full"));
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(Error::Conflict("bound Agent driver is unavailable"));
-            }
+        command_reply(
+            receiver,
+            sent,
+            "native activation reply was lost; recover the original operation key",
+        )
+    }
+}
+
+fn command_reply<T>(
+    receiver: mpsc::Receiver<Result<T>>,
+    sent: std::result::Result<(), TrySendError<DriverCommand>>,
+    lost: &'static str,
+) -> Result<T> {
+    match sent {
+        Ok(()) => receiver.recv().map_err(|_| Error::Conflict(lost))?,
+        Err(TrySendError::Full(_)) => Err(Error::Conflict("bound Agent command queue is full")),
+        Err(TrySendError::Disconnected(_)) => {
+            Err(Error::Conflict("bound Agent driver is unavailable"))
         }
-        receiver.recv().map_err(|_| {
-            Error::Conflict("native activation reply was lost; recover the original operation key")
-        })?
     }
 }
 
@@ -180,6 +167,28 @@ struct DriverWake {
 }
 
 impl DriverWake {
+    fn lock_admission(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.admission
+            .lock()
+            .map_err(|_| Error::Storage("bound Agent admission lock poisoned"))
+    }
+
+    fn require_idle(&self) -> Result<()> {
+        if self.stopping.load(Ordering::Acquire) || self.control.is_closing() {
+            return Err(Error::Conflict("bound Agent driver is stopping or closing"));
+        }
+        if self
+            .control
+            .active_cancel
+            .lock()
+            .map_err(|_| Error::Storage("live Agent cancellation state poisoned"))?
+            .is_some()
+        {
+            return Err(Error::Conflict("native activation requires an idle Agent"));
+        }
+        Ok(())
+    }
+
     fn signal(&self) -> Result<()> {
         match self.sender.try_send(DriverCommand::Wake) {
             Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
@@ -197,10 +206,7 @@ impl DriverWake {
     fn stop(&self) -> Result<()> {
         // A successful return excludes any later Queue claim. A claim already
         // inside this guard completes before stop is acknowledged.
-        let admission = self
-            .admission
-            .lock()
-            .map_err(|_| Error::Storage("bound Agent admission lock poisoned"));
+        let admission = self.lock_admission();
         self.request_stop();
         admission.map(|_| ())
     }
@@ -215,10 +221,7 @@ impl agent_jobs::LiveAgentWake for DriverWake {
     }
 
     fn close(&self) -> Result<()> {
-        let _admission = self
-            .admission
-            .lock()
-            .map_err(|_| Error::Storage("bound Agent admission lock poisoned"))?;
+        let _admission = self.lock_admission()?;
         if self.stopping.load(Ordering::Acquire) {
             return Err(Error::Conflict("bound Agent driver is stopping"));
         }
@@ -410,6 +413,30 @@ impl BoundAgentDriver {
         self.harness_activator.clone()
     }
 
+    /// Install a published, compatible successor on the idle driver before its next Queue claim.
+    /// Does not publish a binding, wake a parked Prompt, or resolve new native components.
+    pub fn restore_installed(&self, selected: aw_store::HarnessBinding) -> Result<()> {
+        if self.harness_activator.is_none() {
+            return Err(Error::Denied(
+                "native installation requires an adopted Agent",
+            ));
+        }
+        if selected.agent_ref != self.canonical_ref {
+            return Err(Error::Denied(
+                "native installation requires this original driver Agent",
+            ));
+        }
+        let (reply, receiver) = mpsc::sync_channel(1);
+        let sent = {
+            let _admission = self.wake.lock_admission()?;
+            self.wake.require_idle()?;
+            self.wake
+                .sender
+                .try_send(DriverCommand::Install(Box::new(selected), reply))
+        };
+        command_reply(receiver, sent, "native installation reply was lost")
+    }
+
     /// Stop new claims and wait for the admitted Turn and owner withdrawal.
     /// This blocks; async hosts should use a blocking lane while continuing to
     /// drive any attached transport tasks.
@@ -483,6 +510,14 @@ pub(super) fn activate(
     Ok(Some(driver.detach()))
 }
 
+fn harness_context(close: &RootAgentClose) -> Result<aw_host::CallContext<'_>> {
+    let (project, _) = close
+        .canonical_ref
+        .rsplit_once("/a:")
+        .ok_or(Error::Storage("native driver lost its canonical Project"))?;
+    aw_host::CallContext::from_trusted_host(&close.actor, &close.canonical_ref, project)
+}
+
 fn drive(
     mut agent: Agent,
     selection: ProviderSelection,
@@ -499,10 +534,18 @@ fn drive(
         fn drop(&mut self) {
             self.wake.stopping.store(true, Ordering::Release);
             for command in self.receiver.try_iter() {
-                if let DriverCommand::Activate(activation) = command {
-                    let _ = activation.reply.send(Err(Error::Conflict(
-                        "bound Agent driver stopped before activation",
-                    )));
+                match command {
+                    DriverCommand::Activate(activation) => {
+                        let _ = activation.reply.send(Err(Error::Conflict(
+                            "bound Agent driver stopped before activation",
+                        )));
+                    }
+                    DriverCommand::Install(_, reply) => {
+                        let _ = reply.send(Err(Error::Conflict(
+                            "bound Agent driver stopped before installation",
+                        )));
+                    }
+                    DriverCommand::Wake => {}
                 }
             }
         }
@@ -532,12 +575,8 @@ fn drive(
             // these vectors stay empty on ordinary Queue/Turn work.
             let mut retired_harnesses = Vec::new();
             let mut processed_preparations = Vec::new();
-            let mut turn_selection = selection.clone();
-            let claimed = {
-                let _admission = wake
-                    .admission
-                    .lock()
-                    .map_err(|_| Error::Storage("bound Agent admission lock poisoned"))?;
+            let (turn_selection, token, guard) = {
+                let _admission = wake.lock_admission()?;
                 if wake.stopping.load(Ordering::Acquire) {
                     return Ok(());
                 }
@@ -555,7 +594,14 @@ fn drive(
                     let Some(next) = command.take().or_else(|| receiver.try_recv().ok()) else {
                         break;
                     };
-                    if let DriverCommand::Activate(activation) = next {
+                    if let DriverCommand::Install(selected, reply) = next {
+                        let result = harness_context(&close).and_then(|context| {
+                            aw_host::Service::from_store(close.store.clone())
+                                .harnesses()
+                                .restore_installed(&context, &selected, &mut agent)
+                        });
+                        let _ = reply.send(result);
+                    } else if let DriverCommand::Activate(activation) = next {
                         let Activation {
                             operation_key,
                             request,
@@ -566,18 +612,7 @@ fn drive(
                         processed_preparations.push(preparation);
                         let prepared = processed_preparations.last().and_then(Option::as_ref);
                         let activated = (|| {
-                            let project = close
-                                .canonical_ref
-                                .rsplit_once("/a:")
-                                .map(|(project, _)| project)
-                                .ok_or(Error::Storage(
-                                    "native driver lost its canonical Project",
-                                ))?;
-                            let context = aw_host::CallContext::from_trusted_host(
-                                &close.actor,
-                                &close.canonical_ref,
-                                project,
-                            )?;
+                            let context = harness_context(&close)?;
                             let service = aw_host::Service::from_store(close.store.clone());
                             match prepared {
                                 Some(prepared) => service.harnesses().activate_prepared(
@@ -601,26 +636,23 @@ fn drive(
                 if wake.stopping.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                agent.frozen_provider_selection().and_then(|installed| {
-                    if let Some(installed) = installed {
-                        turn_selection = installed;
-                    }
-                    close.owner.admit_next_queued(&agent)
-                })
+                let Ok(installed) = agent.frozen_provider_selection() else {
+                    break;
+                };
+                // Never retry an uncertain claim. Publish busy under the same
+                // fence as the claim: a parked Turn must not wait on this worker.
+                if !matches!(close.owner.admit_next_queued(&agent), Ok(Some(_))) {
+                    break;
+                }
+                let token = CancellationToken::new();
+                let guard = wake.control.begin_turn(token.clone())?;
+                (installed, token, guard)
             };
             drop(retired_harnesses);
             drop(processed_preparations);
-            match claimed {
-                Ok(Some(_)) => {}
-                // Errors retain original claim/Turn uncertainty. Never infer
-                // that an unacknowledged effect is safe to execute again.
-                Ok(None) | Err(_) => break,
-            }
-            let token = CancellationToken::new();
-            let guard = wake.control.begin_turn(token.clone())?;
             let ran = runtime.block_on(close.owner.run_once_selected_with_cancel(
                 &mut agent,
-                &turn_selection,
+                turn_selection.as_ref().unwrap_or(&selection),
                 token,
                 |_| Ok(()),
             ));

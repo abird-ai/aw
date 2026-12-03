@@ -947,6 +947,16 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         1
     );
 
+    let parked = service
+        .harnesses()
+        .binding(&context, &canonical)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        driver.restore_installed(parked),
+        Err(Error::Conflict(_))
+    ));
+
     let forged = Continuation {
         id: deferred_token.id.checked_add(1).unwrap(),
         ..deferred_token
@@ -1318,7 +1328,35 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                 .iter()
                 .any(|message| message.content.contains("Original driver instructions."))
     }));
+    // Independent publication changes metadata, not the original driver's handles.
+    definition.instructions = vec!["Published driver instructions.".into()];
+    let published = service
+        .harnesses()
+        .prepare(&context, "driver-published-candidate", definition)
+        .unwrap();
+    let request = ActivateHarnessRequest {
+        revision: published.revision.clone(),
+        expected_binding: 8.into(),
+        ..activation_request.clone()
+    };
+    let aw_store::HarnessActivationStart::Prepared(change) = store
+        .host_harness_activate_prepare(&actor, &canonical, "driver-published", &request)
+        .unwrap()
+    else {
+        panic!("expected fresh publication")
+    };
+    change.commit().unwrap();
+    let selected = service
+        .harnesses()
+        .binding(&context, &canonical)
+        .unwrap()
+        .unwrap();
     let fourth = send(&client, &canonical, "root-four", "fourth").await;
+    assert_eq!(
+        owner.queue_fact(&fourth.request_id).unwrap().state,
+        QueueState::Pending
+    );
+    driver.restore_installed(selected).unwrap();
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
         .await
         .unwrap();
@@ -1326,8 +1364,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .host_harness_for_turn(&actor, &canonical, &format!("{canonical}/t:4"))
         .unwrap()
         .expect("the next original Turn admits the selected native R2");
-    assert_eq!(fourth_pin.revision, next_harness.revision.as_str());
-    assert_eq!(fourth_pin.binding_revision, 8);
+    assert_eq!(fourth_pin.revision, published.revision.as_str());
+    assert_eq!(fourth_pin.binding_revision, 9);
     assert_eq!(
         *models.lock().unwrap(),
         ["model", "model", "model", "model-next"]
@@ -1340,7 +1378,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         assert_eq!(prompts[3][0].content, "Resolved native hook v2.");
         assert!(prompts[3]
             .iter()
-            .any(|message| message.content.contains("Updated driver instructions.")));
+            .any(|message| message.content.contains("Published driver instructions.")));
     }
     assert_eq!(
         *hook_order.lock().unwrap(),
@@ -1453,7 +1491,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         activated
     );
     let mut stopped_request = activation_request.clone();
-    stopped_request.expected_binding = DecimalU64::new(8);
+    stopped_request.expected_binding = DecimalU64::new(9);
     stopped_request.revision = original_harness.revision.clone();
     assert!(activator
         .activate("driver-native-stopped", &stopped_request)
@@ -1464,7 +1502,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             .unwrap()
             .unwrap()
             .binding_revision,
-        8
+        9
     );
     assert_eq!(resolver_calls.load(Ordering::SeqCst), 10);
     assert!(service

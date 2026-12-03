@@ -707,7 +707,56 @@ fn require_workflow_quiescence_in(
     Ok(())
 }
 
+fn native_binding_scope(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    target_ref: &str,
+) -> Result<harness::Scope> {
+    if origin_ref != target_ref {
+        harness::authorize_origin(connection, caller, origin_ref, false)?;
+    }
+    let scope = harness::authorize_origin(connection, caller, target_ref, false)?;
+    agent_owner::authorize_permission(
+        connection,
+        caller,
+        agent_owner::AgentKey::new(&scope.session, &scope.branch),
+        AgentPermission::Manage,
+    )?;
+    workspace_writer::require_workspace_writer_for_session(connection, &scope.session)?;
+    Ok(scope)
+}
+
 impl SessionStore {
+    /// Recheck an explicit local catch-up, not a publication or key replay.
+    pub fn host_harness_check_install(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        selected: &HarnessBinding,
+    ) -> Result<()> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let scope = native_binding_scope(&tx, caller, origin_ref, &selected.agent_ref)?;
+        let agent = agent_owner::AgentKey::new(&scope.session, &scope.branch);
+        if agent_owner::lifecycle(&tx, agent)?.0 != "open" {
+            return Err(Error::Conflict(
+                "harness installation requires an open Agent",
+            ));
+        }
+        if !current_pin_in(&tx, caller, &scope)?.is_some_and(|pin| {
+            pin.revision == selected.revision
+                && pin.digest == selected.digest
+                && pin.binding_revision == selected.binding_revision
+        }) {
+            return Err(Error::Conflict(
+                "selected harness changed before installation",
+            ));
+        }
+        actor_queue::require_structural_quiescence_in(&tx, &scope.session, &scope.branch)?;
+        db(tx.commit())
+    }
+
     /// Stage a keyed selection for the next eligible Turn. An ordinary Turn
     /// admitted on this Process can finish on its pin; the Store publishes the
     /// binding, not native handles. Replay never changes the current selection.
@@ -765,11 +814,8 @@ impl SessionStore {
         initial.validate()?;
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        harness::authorize_origin(&transaction, caller, origin_ref, false)?;
-        let scope = harness::authorize_origin(&transaction, caller, target_ref, false)?;
+        let scope = native_binding_scope(&transaction, caller, origin_ref, target_ref)?;
         let agent = agent_owner::AgentKey::new(&scope.session, &scope.branch);
-        agent_owner::authorize_permission(&transaction, caller, agent, AgentPermission::Manage)?;
-        workspace_writer::require_workspace_writer_for_session(&transaction, &scope.session)?;
         let stored_digest = harness::candidate_digest_in(&transaction, caller, &scope, revision)?;
         if digest != stored_digest {
             return Err(Error::Conflict(

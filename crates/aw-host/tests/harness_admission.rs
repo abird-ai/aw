@@ -350,6 +350,10 @@ fn audit_hook_reference() -> ComponentRef {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "independent native registrations and lifetime probes"
+)]
 fn frozen_components(
     definition: &HarnessDefinition,
     toolset: Arc<ToolSelection>,
@@ -511,6 +515,10 @@ fn definition() -> HarnessDefinition {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "restore the exact original fixture owners"
+)]
 fn load_agent(
     store: &SessionStore,
     caller: &PrincipalId,
@@ -855,16 +863,17 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         vec!["context-v1", "host", "context", "audit"]
     );
     order.lock().unwrap().clear();
-    let prompts = provider.prompts.lock().unwrap();
-    assert_eq!(prompts[0][0].content, ORIGINAL_PREFIX);
-    assert_eq!(prompts[0][0].role, Role::System);
-    assert!(prompts[0][2].content.contains("Be concise."));
-    assert!(prompts[0][2]
-        .content
-        .contains("Preserve exact source identity."));
-    assert!(!prompts[0][2].content.contains("legacy instructions"));
-    assert_eq!(prompts[0].last().unwrap().content, "first exact turn");
-    drop(prompts);
+    {
+        let prompts = provider.prompts.lock().unwrap();
+        assert_eq!(prompts[0][0].content, ORIGINAL_PREFIX);
+        assert_eq!(prompts[0][0].role, Role::System);
+        assert!(prompts[0][2].content.contains("Be concise."));
+        assert!(prompts[0][2]
+            .content
+            .contains("Preserve exact source identity."));
+        assert!(!prompts[0][2].content.contains("legacy instructions"));
+        assert_eq!(prompts[0].last().unwrap().content, "first exact turn");
+    }
     assert_eq!(
         service
             .harnesses()
@@ -1383,8 +1392,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             &changed_prepared,
             &mut agent,
         )
-        .err()
-        .expect("original lifecycle must reject unsupported scheduling");
+        .expect_err("original lifecycle must reject unsupported scheduling");
     assert!(refused
         .to_string()
         .contains("parallel strategy unavailable"));
@@ -1985,6 +1993,35 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(fixed_calls.load(Ordering::Relaxed), 5);
     assert_eq!(restored_hook_calls.load(Ordering::Relaxed), 1);
 
+    let live = service
+        .harnesses()
+        .binding(&context, &canonical)
+        .unwrap()
+        .unwrap();
+    let stale = service
+        .harnesses()
+        .restore_installed(&context, &restored, &mut missing);
+    assert!(matches!(stale, Err(aw_agent_core::Error::Conflict(_))));
+    assert_eq!(missing.harness_execution_pin().unwrap().binding_revision, 5);
+    service
+        .harnesses()
+        .restore_installed(&context, &live, &mut missing)
+        .unwrap();
+    let sixth = missing
+        .prompt("next on original Agent", std::future::pending(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(sixth.id, 6);
+    assert!(provider.prompts.lock().unwrap()[5]
+        .iter()
+        .any(|message| message.content.contains("Different instructions.")));
+    assert_eq!(
+        service
+            .harnesses()
+            .for_turn(&context, &format!("{canonical}/t:6"))
+            .unwrap(),
+        Some(live)
+    );
     let restored_selection = missing.frozen_provider_selection().unwrap().unwrap();
     assert_eq!(restored_selection.identity(), &original_identity);
     missing
@@ -1997,8 +2034,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .prompt("revoked original owner", std::future::pending(), |_| Ok(()))
         .await
         .is_err());
-    assert_eq!(restored_hook_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(provider.prompts.lock().unwrap().len(), 5);
+    assert_eq!(restored_hook_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(provider.prompts.lock().unwrap().len(), 6);
     assert_eq!(tool_calls.spec.load(Ordering::Relaxed), 1);
     assert_eq!(tool_calls.validate.load(Ordering::Relaxed), 0);
     assert_eq!(tool_calls.execute.load(Ordering::Relaxed), 0);
