@@ -249,6 +249,22 @@ only the original definitive receipt, including proven non-dispatch. An unknown
 provider outcome cannot release the hold. If a settlement acknowledgement is
 lost, redeliver the same receipt to the issuer; do not repeat the model call.
 
+**One onward hop (A → B → C).** Both A → B federation records must allow
+re-delegation. From the original funded B Input, `Funding::onward` proposes
+one C placement and a separate, revision-pinned grant. B must export and C
+must accept that exact scope. B’s Input must have dispatched under its original
+authority segment; its writer and participant rights must still be current.
+A live or successfully attached parent Run can qualify. A cancelled Run cannot,
+even if its inbox Input is marked `Settled`.
+C needs its own Session/Agent Submit and disclosure rights. Neither a use-only
+lease nor a matching provider account lets B pass on A’s budget.
+
+A’s issuer must check that the grant narrows the original terms, then reserve
+against **both** its shared remainder and the grant’s sublimit in one operation.
+Both issuer methods default to refusal. C settles at A on its own Run/ordinal,
+not on B’s attempt. C cannot pass this grant on. This direct-host API adds no
+peer transport, CLI default, or monetary backend.
+
 ## 12. Effective authority
 
 An operation is permitted only by the intersection of all relevant ceilings:

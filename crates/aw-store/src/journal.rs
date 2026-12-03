@@ -251,6 +251,37 @@ fn participant_segment_input_in(
         text,
         &original,
     )?;
+    require_input_segment(segment, &input)?;
+    Ok(input)
+}
+
+pub(crate) fn require_onward_segment_in(
+    c: &Connection,
+    run: &str,
+    input: &crate::ActorInputAdmission,
+) -> Result<()> {
+    // A Settled inbox fact is also legal for a cancelled or failed Run.
+    let eligible = db(c.query_row("SELECT EXISTS(SELECT 1 FROM runs r JOIN branches b ON b.id=r.branch_id
+        WHERE r.id=?1 AND ((r.status='running' AND b.active_run=r.id AND r.attach_status='pending')
+                        OR (r.status='completed' AND r.attach_status='attached'))
+          AND NOT EXISTS(SELECT 1 FROM hazards h WHERE h.run_id=r.id AND h.state='needs_inspection')
+          AND NOT EXISTS(SELECT 1 FROM invocation_receipts i WHERE i.run_id=r.id AND i.state='unknown'))",
+        [run], |r| r.get::<_,bool>(0)))?;
+    if !eligible {
+        return Err(Error::Denied(
+            "parent Run cannot authorize fresh onward spend",
+        ));
+    }
+    let segment = latest_segment_in(c, run)?.ok_or(Error::Denied(
+        "parent Input has no journaled authority segment",
+    ))?;
+    require_input_segment(&segment, input)
+}
+
+fn require_input_segment(
+    segment: &AuthoritySegment,
+    input: &crate::ActorInputAdmission,
+) -> Result<()> {
     let admitted = input.participant.as_ref().ok_or(Error::Denied(
         "original participant dispatch evidence missing",
     ))?;
@@ -262,7 +293,7 @@ fn participant_segment_input_in(
             "participant segment differs from original dispatch",
         ));
     }
-    Ok(input)
+    Ok(())
 }
 
 /// Source and issuer checks run outside this snapshot. Both the reservation

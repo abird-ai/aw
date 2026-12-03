@@ -2,7 +2,9 @@ use aw_agent_core::{
     AccountDescriptor, CompletionFuture, DeltaSink, Error, InvocationIdentity, Message, Provider,
     ProviderAccounts, ProviderSelection, Result,
 };
-use aw_store::sponsored_fork::{Attempt, BudgetIssuer, BudgetName, ChargeEvidence, Offer};
+use aw_store::sponsored_fork::{
+    Attempt, BudgetIssuer, BudgetName, ChargeEvidence, Offer, OnwardTerms,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,14 +15,29 @@ pub(super) enum Exercise {
     LostReply,
     BeforeDispatch,
     Withdraw,
+    Onward(Hop),
 }
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum Hop {
+    Run,
+    ExportDenied,
+    AcceptanceDenied,
+    BroaderTerms,
+    ParentRevoked,
+    GrantRevoked,
+    ParentCancelled,
+    ParentCompleted,
+    Withdraw,
+}
+pub(super) const PARENT_TERMS: &[u8] = b"period=June;max_credits=20;until=Friday;onward=one";
+pub(super) const TERMINAL_TERMS: &[u8] = b"period=June;max_credits=1;until=Thursday;onward=none";
 
 pub(super) fn provider(
     identity: &InvocationIdentity,
-    issuer: Arc<LastSlot>,
+    issuer: Arc<TestBudget>,
     exercise: Exercise,
 ) -> (ProviderAccounts, ProviderSelection) {
-    struct NoNetwork(Arc<LastSlot>, Exercise);
+    struct NoNetwork(Arc<TestBudget>, Exercise);
     impl Provider for NoNetwork {
         fn stream<'a>(
             &'a self,
@@ -40,7 +57,10 @@ pub(super) fn provider(
                     Exercise::BeforeDispatch => {
                         return Err(Error::BeforeDispatch("adapter refused"))
                     }
-                    Exercise::Reply => sink("funded review")?,
+                    Exercise::Reply | Exercise::Onward(Hop::Run | Hop::ParentCompleted) => {
+                        sink("funded review")?
+                    }
+                    Exercise::Onward(_) => panic!("refused onward provider call"),
                 }
                 Ok(aw_agent_core::CompletionMeta {
                     finish_reason: "stop".into(),
@@ -73,13 +93,14 @@ pub(super) fn provider(
     (accounts, selected)
 }
 
-// Test adapter: a fixed charge per response, one remaining slot. Not a product ledger.
-pub(super) struct LastSlot {
+// Fixed test tariff: one unit per response. No product billing backend.
+pub(super) struct TestBudget {
     name: (String, String, String),
     terms: (u64, [u8; 32]),
+    pub(super) remaining_at_start: usize,
     pub(super) after_reserve: Option<Box<dyn Fn() + Send + Sync>>,
     pub(super) expired: AtomicBool,
-    attempts: Mutex<std::collections::HashMap<(String, String, u32), Reservation>>,
+    book: Mutex<Book>,
     pub(super) called: AtomicBool,
 }
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -88,15 +109,21 @@ pub(super) enum Slot {
     Charged,
     Released,
 }
+#[derive(Default)]
+struct Book {
+    onward: Option<[u8; 32]>,
+    attempts: std::collections::HashMap<(String, String, u32), Reservation>,
+}
 struct Reservation {
     invocation_id: String,
     digest: [u8; 32],
     slot: Slot,
 }
 
-impl LastSlot {
+impl TestBudget {
     pub(super) fn state(&self) -> Option<Slot> {
-        let attempts = self.attempts.lock().unwrap();
+        let book = self.book.lock().unwrap();
+        let attempts = &book.attempts;
         assert!(
             attempts.len() <= 1,
             "these cases expect at most one original reservation"
@@ -112,23 +139,39 @@ impl LastSlot {
                 offer.budget_id.into(),
             ),
             terms: (offer.terms_revision, offer.terms_sha256),
+            remaining_at_start: 1,
             after_reserve: None,
             expired: AtomicBool::new(false),
-            attempts: Mutex::default(),
+            book: Mutex::default(),
             called: AtomicBool::new(false),
         }
     }
-}
-impl BudgetIssuer for LastSlot {
-    fn name(&self) -> BudgetName<'_> {
-        BudgetName {
-            authority_store_id: &self.name.0,
-            domain_id: &self.name.1,
-            budget_id: &self.name.2,
-        }
+    pub(super) fn set_terminal(&self, scope: Option<[u8; 32]>) {
+        self.book.lock().unwrap().onward = scope;
     }
-    fn reserve(&self, offer: &Offer<'_>, a: &Attempt<'_>) -> Result<()> {
-        let mut attempts = self.attempts.lock().unwrap();
+    fn check_grant(&self, terms: &OnwardTerms<'_>, book: &Book) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        // Fixed tariff: one unit per response. Only this same-period, smaller, earlier terminal grant exists.
+        if self.expired.load(Ordering::Acquire)
+            || book.onward != Some(terms.commitment()?)
+            || terms.parent.terms_sha256 != <[u8; 32]>::from(Sha256::digest(PARENT_TERMS))
+            || terms.grant.terms_sha256 != <[u8; 32]>::from(Sha256::digest(TERMINAL_TERMS))
+        {
+            return Err(Error::Denied("issuer has no matching terminal grant"));
+        }
+        Ok(())
+    }
+    fn hold(
+        &self,
+        offer: &Offer<'_>,
+        a: &Attempt<'_>,
+        terminal: Option<&OnwardTerms<'_>>,
+    ) -> Result<()> {
+        let mut book = self.book.lock().unwrap();
+        if let Some(terms) = terminal {
+            self.check_grant(terms, &book)?;
+        }
+        let attempts = &mut book.attempts;
         if self.expired.load(Ordering::Acquire)
             || self.terms != (offer.terms_revision, offer.terms_sha256)
         {
@@ -138,7 +181,11 @@ impl BudgetIssuer for LastSlot {
         if attempts.contains_key(&key) {
             return Err(Error::Conflict("attempt already reserved"));
         }
-        if attempts.values().any(|a| a.slot != Slot::Released) {
+        let used = attempts.values().filter(|held| held.slot != Slot::Released);
+        if terminal.is_some() && used.clone().any(|held| held.digest == *a.offer_sha256) {
+            return Err(Error::Limit("terminal grant exhausted"));
+        }
+        if used.count() >= self.remaining_at_start {
             return Err(Error::Limit("issuer shared budget exhausted"));
         }
         attempts.insert(
@@ -149,15 +196,35 @@ impl BudgetIssuer for LastSlot {
                 slot: Slot::Held,
             },
         );
-        drop(attempts);
+        drop(book);
         if let Some(f) = &self.after_reserve {
             f();
         }
         Ok(())
     }
+}
+impl BudgetIssuer for TestBudget {
+    fn name(&self) -> BudgetName<'_> {
+        BudgetName {
+            authority_store_id: &self.name.0,
+            domain_id: &self.name.1,
+            budget_id: &self.name.2,
+        }
+    }
+    fn reserve(&self, offer: &Offer<'_>, a: &Attempt<'_>) -> Result<()> {
+        self.hold(offer, a, None)
+    }
+    fn authorize_onward(&self, terms: &OnwardTerms<'_>) -> Result<()> {
+        self.check_grant(terms, &self.book.lock().unwrap())
+    }
+    fn reserve_onward(&self, terms: &OnwardTerms<'_>, a: &Attempt<'_>) -> Result<()> {
+        assert_eq!(terms.commitment()?, *a.offer_sha256);
+        self.hold(&terms.parent, a, Some(terms))
+    }
     fn settle(&self, a: &Attempt<'_>, evidence: ChargeEvidence<'_>) -> Result<()> {
-        let mut attempts = self.attempts.lock().unwrap();
-        let held = attempts
+        let mut book = self.book.lock().unwrap();
+        let held = book
+            .attempts
             .get_mut(&(a.destination_store.into(), a.run.into(), a.ordinal))
             .expect("original hold");
         assert_eq!(
@@ -253,7 +320,7 @@ impl Recipient {
         selection: &ProviderSelection,
         store: &aw_store::SessionStore,
         funding: Arc<aw_store::sponsored_fork::Funding>,
-    ) -> aw_agent_core::Turn {
+    ) -> Result<aw_agent_core::Turn> {
         use aw_agent_core::{runtime::Delivery, Agent, AgentOptions};
         use aw_agent_kernel::message::{ActorMessage, ContentType, Kind, TurnTarget};
         use aw_store::InputAdmissionState as State;
@@ -320,8 +387,7 @@ impl Recipient {
                 },
                 |_| Ok(()),
             )
-            .await
-            .unwrap()
-            .unwrap()
+            .await?
+            .ok_or(Error::Conflict("expected a claimed Input"))
     }
 }

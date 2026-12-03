@@ -942,6 +942,8 @@ mod temp;
 
 #[path = "resources/fork_issuer.rs"]
 mod fork_issuer;
+#[path = "resources/onward.rs"]
+mod onward;
 
 #[tokio::test]
 async fn sponsored_fork_requires_both_domains_to_approve_one_exact_offer() {
@@ -962,6 +964,36 @@ async fn sponsored_fork_proven_no_dispatch_releases_same_hold() {
 #[tokio::test]
 async fn sponsored_fork_withdrawal_during_reserve_cannot_start_or_release() {
     sponsored_peer_case(fork_issuer::Exercise::Withdraw).await
+}
+#[tokio::test]
+async fn sponsored_fork_onward_spends_only_at_original_issuer() {
+    for hop in [fork_issuer::Hop::Run, fork_issuer::Hop::ParentCompleted] {
+        sponsored_peer_case(fork_issuer::Exercise::Onward(hop)).await;
+    }
+}
+#[tokio::test]
+async fn sponsored_fork_onward_requires_both_parent_grants_to_permit_redelegation() {
+    for hop in [
+        fork_issuer::Hop::ExportDenied,
+        fork_issuer::Hop::AcceptanceDenied,
+    ] {
+        sponsored_peer_case(fork_issuer::Exercise::Onward(hop)).await;
+    }
+}
+#[tokio::test]
+async fn sponsored_fork_onward_refuses_wider_terms_and_revoked_parent_submit() {
+    for hop in [
+        fork_issuer::Hop::BroaderTerms,
+        fork_issuer::Hop::ParentRevoked,
+        fork_issuer::Hop::GrantRevoked,
+        fork_issuer::Hop::ParentCancelled,
+    ] {
+        sponsored_peer_case(fork_issuer::Exercise::Onward(hop)).await;
+    }
+}
+#[tokio::test]
+async fn sponsored_fork_onward_upstream_withdrawal_during_reservation_retains_hold() {
+    sponsored_peer_case(fork_issuer::Exercise::Onward(fork_issuer::Hop::Withdraw)).await
 }
 async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
     use aw_agent_core::{AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity};
@@ -1041,12 +1073,21 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
         model: "review-model".into(),
         grant_revision: 1,
     };
+    let hop = match exercise {
+        fork_issuer::Exercise::Onward(hop) => Some(hop),
+        _ => None,
+    };
     let offer = Offer {
         source,
         destination,
         budget_id: "partner-review",
         terms_revision: 7,
-        terms_sha256: Sha256::digest(b"period=June;max_credits=20;onward=none").into(),
+        terms_sha256: Sha256::digest(if hop.is_some() {
+            fork_issuer::PARENT_TERMS
+        } else {
+            b"period=June;max_credits=20;onward=none"
+        })
+        .into(),
         identity: &identity,
     };
     let scope = offer.federation_scope().unwrap();
@@ -1060,7 +1101,7 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
             scope.clone(),
             json!([Side::Source.action()]),
             false,
-            false,
+            hop.is_some_and(|h| h != fork_issuer::Hop::ExportDenied),
         )
         .unwrap();
     let outbound = a.issue_federation_lease(&alice, &export.id, 60).unwrap();
@@ -1078,7 +1119,7 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
                 scope,
                 json!([Side::Destination.action()]),
                 false,
-                false,
+                hop.is_some_and(|h| h != fork_issuer::Hop::AcceptanceDenied),
             )
             .unwrap();
         b.issue_federation_lease(&bob, &f.id, 60).unwrap()
@@ -1136,9 +1177,13 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
         };
         let child_id = &child.session.id;
         let branch = &child.branch;
-        let make_input = |child_id: &String, branch: &aw_store::BranchInfo| {
-            let backing = grant(&b, &bob, child_id, &branch.id);
-            let access = b
+        let input_for = |store: &SessionStore,
+                         owner: &PrincipalId,
+                         workspace: &str,
+                         child_id: &str,
+                         branch: &aw_store::BranchInfo| {
+            let backing = grant(store, owner, child_id, &branch.id);
+            let access = store
                 .authorize_participant_model_context(
                     &identity.actor,
                     child_id,
@@ -1149,12 +1194,12 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
                 .unwrap();
             ActorInputAdmission {
                 request_id: "review-input".into(),
-                session_id: child_id.clone(),
+                session_id: child_id.into(),
                 branch_id: branch.id.clone(),
                 branch_head: branch.head.clone(),
                 branch_revision: branch.revision,
-                writer_epoch: b
-                    .workspace_writer(&bob, None, &ws_b.id)
+                writer_epoch: store
+                    .workspace_writer(owner, None, workspace)
                     .unwrap()
                     .writer_epoch,
                 turn_id: 1,
@@ -1179,6 +1224,8 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
                 }),
             }
         };
+        let make_input =
+            |id: &str, branch: &aw_store::BranchInfo| input_for(&b, &bob, &ws_b.id, id, branch);
         let mut input = make_input(child_id, branch);
         let recipient = fork_issuer::Recipient::new(&bob, child_id, input.writer_epoch);
         input.sender = recipient.label();
@@ -1271,11 +1318,20 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
             JournalEntry, ModelInvocationAdmission, TurnJournal, TurnStart, Usage,
         };
         use std::sync::{atomic::Ordering, Arc};
-        let mut issuer = fork_issuer::LastSlot::new(&offer);
+        let mut issuer = fork_issuer::TestBudget::new(&offer);
+        if hop.is_some() {
+            issuer.remaining_at_start = 2;
+        }
         if exercise == fork_issuer::Exercise::Withdraw {
             let (b, bob, lease) = (b.clone(), bob.clone(), acceptance.id.clone());
             issuer.after_reserve = Some(Box::new(move || {
                 b.revoke_federation_lease(&bob, &lease).unwrap();
+            }));
+        }
+        if hop == Some(fork_issuer::Hop::Withdraw) {
+            let (a, alice, lease) = (a.clone(), alice.clone(), outbound.id.clone());
+            issuer.after_reserve = Some(Box::new(move || {
+                a.revoke_federation_lease(&alice, &lease).unwrap();
             }));
         }
         let issuer = Arc::new(issuer);
@@ -1304,7 +1360,10 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
                 | fork_issuer::Exercise::LostReply
                 | fork_issuer::Exercise::BeforeDispatch
         ) {
-            let turn = recipient.drive(&bob, &input, &selection, &b, funding).await;
+            let turn = recipient
+                .drive(&bob, &input, &selection, &b, funding)
+                .await
+                .unwrap();
             assert!(issuer.called.load(Ordering::Acquire));
             assert_eq!(turn.invocations.len(), 1);
             assert_eq!(turn.invocations[0].identity, identity);
@@ -1356,7 +1415,10 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
         assert!(funding.advance(State::Accepted).is_err());
 
         let (_, bare) = b.activate(&bob, child_id, &branch.id).unwrap();
-        let journal = bare.clone().with_sponsored_funding(funding).unwrap();
+        let journal = bare
+            .clone()
+            .with_sponsored_funding(funding.clone())
+            .unwrap();
         journal
             .begin(TurnStart {
                 turn_id: 1,
@@ -1403,6 +1465,55 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
             identity: identity.clone(),
             tool_declarations: None,
         };
+        if let Some(hop) = hop {
+            if matches!(
+                hop,
+                fork_issuer::Hop::ParentCancelled | fork_issuer::Hop::ParentCompleted
+            ) {
+                let outcome = if hop == fork_issuer::Hop::ParentCancelled {
+                    aw_agent_core::Outcome::Cancelled
+                } else {
+                    aw_agent_core::Outcome::Completed
+                };
+                journal
+                    .finish(aw_agent_core::Turn {
+                        id: 1,
+                        prompt: "review task".into(),
+                        answer: String::new(),
+                        model: identity.model.clone(),
+                        profile: identity.account_id.clone(),
+                        outcome,
+                        meta: None,
+                        error: None,
+                        actor: Some(identity.actor.clone()),
+                        tool_records: vec![],
+                        invocations: vec![],
+                        context_messages: vec![],
+                        needs_reconciliation: false,
+                    })
+                    .await
+                    .unwrap();
+                b.actor_input_transition(&bob, &input, State::Dispatching, State::Settled)
+                    .unwrap();
+            }
+            let middle = onward::Middle {
+                store: &b,
+                owner: &bob,
+                placement: destination,
+                workspace_name: &ws_b.name,
+                input: &input,
+                funding: &funding,
+            };
+            middle
+                .check_onward(hop, &issuer, &selection, input_for)
+                .await;
+            if matches!(hop, fork_issuer::Hop::Run | fork_issuer::Hop::GrantRevoked) {
+                // Neither sublimit exhaustion nor its revocation disables the parent grant.
+                journal.append(1, model(1)).await.unwrap();
+                journal.append(1, start(1)).await.unwrap();
+            }
+            return;
+        }
         journal.append(1, model(1)).await.unwrap();
         assert!(matches!(
             bare.append(1, start(1)).await,
@@ -1534,7 +1645,7 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
         ));
         assert!(matches!(
             aw_store::sponsored_fork::settle(
-                &fork_issuer::LastSlot::new(&other),
+                &fork_issuer::TestBudget::new(&other),
                 &b,
                 &bob,
                 child_id,

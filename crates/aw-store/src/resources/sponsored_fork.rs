@@ -1,6 +1,6 @@
 //! Direct-host sponsorship for a peer child's first participant Input. A
 //! federation decision is not spending authority. Only the configured
-//! [`BudgetIssuer`] can reserve funds; no transport, Session grant or onward right.
+//! [`BudgetIssuer`] can reserve funds. Payment grants neither Session access nor re-delegation.
 //!
 //! Each Domain admin configures its own federation with
 //! [`Offer::federation_scope`], the corresponding [`Side::action`], and
@@ -30,6 +30,23 @@
 //! Each model start needs a fresh reservation against its journaled admission.
 //! After the original result is recorded, call [`settle`] for that ordinal.
 //! Settlement is separate so an issuer outage cannot discard a paid reply.
+//!
+//! For one terminal B → C hop, start with the original A → B [`Funding`]:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use aw_store::sponsored_fork::{Funding, OnwardGrant, Placement};
+//!
+//! fn terminal_scope(parent: &Arc<Funding>, target: Placement<'_>, grant: OnwardGrant<'_>)
+//!     -> aw_agent_core::Result<serde_json::Value>
+//! {
+//!     parent.onward(target, grant)?.federation_scope()
+//! }
+//! ```
+//! B and C each lease that exact scope. Both A → B federations must permit
+//! re-delegation, and A's issuer must validate the distinct, narrower grant.
+//! Bind [`OnwardOffer::funding`] and use [`Funding::prepare_input`] on C.
+//! Subsequent claims, starts and settlement use the same journal as a direct fork.
 
 use super::{
     active_local_hosted_workspace_exact_in, remote_session_ref_row, validated_federation_lease_in,
@@ -43,7 +60,10 @@ use sha2::{digest::Output, Digest, Sha256};
 
 mod issuer;
 pub(crate) use issuer::{model_in, original_run_in, sponsored_dispatch_in, ReservedStart};
-pub use issuer::{settle, Attempt, BudgetIssuer, BudgetName, ChargeEvidence, Funding};
+pub use issuer::{
+    settle, Attempt, BudgetIssuer, BudgetName, ChargeEvidence, Funding, OnwardGrant, OnwardOffer,
+    OnwardTerms,
+};
 
 /// Exact hosted Workspace, not a selector. The hosting node need not be
 /// the Domain authority or the model's inference executor.
@@ -90,6 +110,16 @@ pub struct InputBinding {
     pub remote_ref_id: String,
     pub export_lease: String,
     pub acceptance_lease: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onward: Option<OnwardBinding>,
+}
+
+/// Commits to the exact original Input and lease locators without forwarding them to C.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnwardBinding {
+    pub parent_input_sha256: [u8; 32],
+    pub grant_id: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -196,7 +226,7 @@ impl Offer<'_> {
         lease_id: &str,
         authenticated_peer: &str,
         scope: &Value,
-    ) -> Result<()> {
+    ) -> Result<super::DomainFederationInfo> {
         let (local, peer, direction) = match side {
             Side::Source => (self.source, self.destination, "outbound"),
             Side::Destination => (self.destination, self.source, "inbound"),
@@ -232,7 +262,7 @@ impl Offer<'_> {
                 "sponsored fork does not match actual Workspace placement",
             ));
         }
-        Ok(())
+        Ok(grant)
     }
 
     /// Record one proposal on the actual peer child's original Prepared Input.
@@ -245,7 +275,7 @@ impl Offer<'_> {
         owner: &aw_agent_core::PrincipalId,
         input: ActorInputAdmission,
     ) -> Result<ActorInputFact> {
-        let funding = self.source_proposal(source, destination, &input)?;
+        let funding = self.source_proposal(source, destination, &input, false)?;
         destination
             .0
             .actor_input_prepare_in(owner, input, None, Some(&funding))
@@ -256,6 +286,40 @@ impl Offer<'_> {
         source: ChildSource<'a>,
         destination: (&SessionStore, &'a str),
         input: &ActorInputAdmission,
+        require_redelegation: bool,
+    ) -> Result<SourceProposal<'a>> {
+        let route = Route {
+            digest: self.digest()?,
+            issuer: self.source,
+            onward: None,
+            require_redelegation,
+        };
+        let branch = source.parent_branch_id;
+        self.propose_from_parent(source, destination, input, route, |tx, parent| {
+            let root: bool = db(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN branches b ON b.session_id=s.id
+                   WHERE s.id=?1 AND s.workspace_id=?2 AND b.id=?3
+                   AND NOT EXISTS(SELECT 1 FROM remote_session_origins WHERE session_id=s.id)
+                   AND NOT EXISTS(SELECT 1 FROM subagent_sessions WHERE child_session_id=s.id))",
+                params![parent, self.source.workspace_id, branch],
+                |r| r.get(0),
+            ))?;
+            if !root {
+                return Err(Error::Denied(
+                    "sponsorship requires the original root branch; no onward grant",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn propose_from_parent<'a>(
+        &'a self,
+        source: ChildSource<'a>,
+        destination: (&SessionStore, &'a str),
+        input: &ActorInputAdmission,
+        route: Route<'a>,
+        check_parent: impl FnOnce(&Connection, &str) -> Result<()>,
     ) -> Result<SourceProposal<'a>> {
         if input.turn_id != 1
             || input
@@ -267,20 +331,22 @@ impl Offer<'_> {
                 "sponsorship requires the original participant's first child Input",
             ));
         }
-        let digest = self.digest()?;
-        let scope = scope(&digest);
+        let scope = scope(&route.digest);
         let source_store = source.store.store_id()?;
         let destination_store = destination.0.store_id()?;
         let child = {
             let mut c = source.store.connection()?;
             let tx = db(c.transaction())?;
-            self.check_scope_in(
+            let export = self.check_scope_in(
                 Side::Source,
                 &tx,
                 source.export_lease,
                 self.destination.node_id,
                 &scope,
             )?;
+            if route.require_redelegation && !export.allow_redelegation {
+                return Err(Error::Denied("source federation forbids re-delegation"));
+            }
             let child = remote_session_ref_row(&tx, source.remote_ref_id)?;
             if child.id != source.remote_ref_id
                 || child.state != "active"
@@ -298,19 +364,7 @@ impl Offer<'_> {
             let parent = child.source_session_id.as_deref().ok_or(Error::Denied(
                 "sponsored fork requires an exact parent Session",
             ))?;
-            let root: bool = db(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN branches b ON b.session_id=s.id
-                   WHERE s.id=?1 AND s.workspace_id=?2 AND b.id=?3
-                   AND NOT EXISTS(SELECT 1 FROM remote_session_origins WHERE session_id=s.id)
-                   AND NOT EXISTS(SELECT 1 FROM subagent_sessions WHERE child_session_id=s.id))",
-                params![parent, self.source.workspace_id, source.parent_branch_id],
-                |r| r.get(0),
-            ))?;
-            if !root {
-                return Err(Error::Denied(
-                    "sponsorship requires the original root branch; no onward grant",
-                ));
-            }
+            check_parent(&tx, parent)?;
             let submit = crate::SessionParticipationAction::Submit;
             crate::session_participation::authorize_in(&tx, &self.identity.actor, parent, submit)?;
             crate::agent_owner::authorize_access(
@@ -325,7 +379,7 @@ impl Offer<'_> {
 
         Ok(SourceProposal {
             offer: *self,
-            digest,
+            route,
             child,
             source_store,
             parent_branch: source.parent_branch_id,
@@ -335,11 +389,18 @@ impl Offer<'_> {
     }
 }
 
+struct Route<'a> {
+    digest: Output<Sha256>,
+    issuer: Placement<'a>,
+    onward: Option<OnwardBinding>,
+    require_redelegation: bool,
+}
+
 // Checked source snapshot, borrowed only inside the recipient's Input writer.
 // Not a portable capability.
 pub(crate) struct SourceProposal<'a> {
     offer: Offer<'a>,
-    digest: Output<Sha256>,
+    route: Route<'a>,
     child: super::RemoteSessionRef,
     source_store: String,
     parent_branch: &'a str,
@@ -354,13 +415,18 @@ impl SourceProposal<'_> {
         input: &ActorInputAdmission,
     ) -> Result<InputBinding> {
         let source = self.offer.source;
-        self.offer.check_scope_in(
+        let acceptance = self.offer.check_scope_in(
             Side::Destination,
             tx,
             self.acceptance_lease,
             source.node_id,
-            &scope(&self.digest),
+            &scope(&self.route.digest),
         )?;
+        if self.route.require_redelegation && !acceptance.allow_redelegation {
+            return Err(Error::Denied(
+                "destination federation forbids re-delegation",
+            ));
+        }
         let matched: bool = db(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM remote_session_origins o JOIN sessions s ON s.id=o.session_id
              JOIN branches b ON b.session_id=s.id AND b.name='main'
@@ -378,11 +444,12 @@ impl SourceProposal<'_> {
             ));
         }
         Ok(InputBinding {
-            issuer_store: source.authority_store_id.into(),
-            issuer_domain: source.domain_id.into(),
+            issuer_store: self.route.issuer.authority_store_id.into(),
+            issuer_domain: self.route.issuer.domain_id.into(),
             budget_id: self.offer.budget_id.into(),
             terms_revision: self.offer.terms_revision,
-            offer_sha256: self.digest.into(),
+            offer_sha256: self.route.digest.into(),
+            onward: self.route.onward.clone(),
             source_store: self.source_store.clone(),
             remote_ref_id: self.child.id.clone(),
             export_lease: self.export_lease.into(),

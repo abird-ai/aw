@@ -810,10 +810,18 @@ impl SessionStore {
         request_id: &str,
     ) -> Result<ActorInputFact> {
         let c = self.connection()?;
-        if !principal_is_session_owner(&c, session, actor)? {
+        Self::actor_input_fact_in(&c, actor, session, request_id)
+    }
+    pub(crate) fn actor_input_fact_in(
+        c: &rusqlite::Connection,
+        actor: &PrincipalId,
+        session: &str,
+        request_id: &str,
+    ) -> Result<ActorInputFact> {
+        if !principal_is_session_owner(c, session, actor)? {
             return Err(Error::Denied("Actor queue facts belong to Session owner"));
         }
-        current(&events(&c, session)?, request_id)
+        current(&events(c, session)?, request_id)
             .ok_or(Error::Denied("Actor Input admission not found"))
     }
     /// Human-reviewed disposition of a prepared, accepted, dispatched or
@@ -901,7 +909,7 @@ mod tests {
     #[test]
     fn sponsorship_locators_stay_out_of_security_metadata() {
         let (store, admission) = store();
-        let fact = ActorInputFact {
+        let mut fact = ActorInputFact {
             admission,
             state: InputAdmissionState::Prepared,
             note: None,
@@ -915,9 +923,11 @@ mod tests {
                 offer_sha256: [1; 32],
                 export_lease: "export".into(),
                 acceptance_lease: "accept".into(),
+                onward: None,
             })),
         };
         let mut legacy = serde_json::to_value(&fact).unwrap();
+        assert!(legacy["issuer_funding_v1"].get("onward").is_none());
         legacy["sponsorship"] = legacy
             .as_object_mut()
             .unwrap()
@@ -927,6 +937,10 @@ mod tests {
             serde_json::from_value::<ActorInputFact>(legacy).unwrap(),
             fact
         );
+        fact.sponsorship.as_mut().unwrap().onward = Some(crate::sponsored_fork::OnwardBinding {
+            parent_input_sha256: [2; 32],
+            grant_id: "private-terminal-grant".into(),
+        });
         let c = store.connection().unwrap();
         append(&c, &owner(), &fact).unwrap();
         let metadata: String = c.query_row(

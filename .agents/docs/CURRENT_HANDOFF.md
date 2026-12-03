@@ -71,7 +71,10 @@ owner can inspect or reject this Prepared proposal. An explicitly configured
 native `BudgetIssuer` enables acceptance/claim and reserves once per original
 model attempt before provider dispatch. Separate settlement reads the durable
 receipt even after revocation. Unknown outcomes remain held. AW ships no
-monetary backend, default CLI sponsor, or onward grant.
+monetary backend or default CLI sponsor. A native host can authorize one
+terminal B → C hop: both original A → B grants must permit re-delegation,
+B and C must lease the narrowed route, and A's issuer must validate and
+reserve against the separate grant and original balance. No C → D right.
 
 ## Routing classifier — original disclosure and settlement
 

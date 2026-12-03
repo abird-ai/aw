@@ -10,6 +10,10 @@ use aw_agent_core::{
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::Arc;
 
+mod onward;
+use onward::Lineage;
+pub use onward::{OnwardGrant, OnwardOffer, OnwardTerms};
+
 /// Stable budget name, independent of the current offer revision or executor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BudgetName<'a> {
@@ -53,6 +57,19 @@ pub trait BudgetIssuer: Send + Sync {
     /// bound, and reserve from the shared remainder. Only a *fresh*, durable
     /// reservation returns success. A duplicate/uncertain call must refuse.
     fn reserve(&self, offer: &Offer<'_>, attempt: &Attempt<'_>) -> Result<()>;
+    /// Verify a distinct live issuer grant for this exact terminal route/parent.
+    /// Check that the parent permits onward use and the grant narrows it:
+    /// same budget unit/period, no broader cap, expiry, actor or execution rights.
+    /// An opaque terms hash or a federation flag alone cannot prove containment.
+    /// This read is repeated after reservation: check authority, not unused balance.
+    fn authorize_onward(&self, _terms: &OnwardTerms<'_>) -> Result<()> {
+        Err(Error::Denied("issuer does not authorize onward funding"))
+    }
+    /// Atomically revalidate both sets of terms and reserve against the same
+    /// shared remainder AND the grant's sublimit. Never fall back to `reserve`.
+    fn reserve_onward(&self, _terms: &OnwardTerms<'_>, _attempt: &Attempt<'_>) -> Result<()> {
+        Err(Error::Denied("issuer does not reserve onward funding"))
+    }
     /// Idempotently close the original reservation, even after expiry or
     /// revocation. Missing evidence for the issuer's unit stays outstanding.
     fn settle(&self, attempt: &Attempt<'_>, receipt: ChargeEvidence<'_>) -> Result<()>;
@@ -72,6 +89,7 @@ pub struct Funding {
     input: ActorInputAdmission,
     selection: ProviderSelection,
     issuer: Arc<dyn BudgetIssuer>,
+    lineage: Option<Lineage>,
 }
 
 struct Endpoint {
@@ -129,6 +147,7 @@ impl Offer<'_> {
             input,
             selection,
             issuer,
+            lineage: None,
         });
         funding.check()?;
         Ok(funding)
@@ -136,9 +155,13 @@ impl Offer<'_> {
 }
 impl Funding {
     fn check(&self) -> Result<()> {
+        let origin = self
+            .lineage
+            .as_ref()
+            .map_or(&self.source, |l| &l.parent.source);
         let original = BudgetName {
-            authority_store_id: &self.source.authority,
-            domain_id: &self.source.domain,
+            authority_store_id: &origin.authority,
+            domain_id: &origin.domain,
             budget_id: &self.budget_id,
         };
         if self.issuer.name() != original {
@@ -157,15 +180,34 @@ impl Funding {
         }
     }
     fn proposal<'a>(&'a self, offer: &'a Offer<'a>) -> Result<super::SourceProposal<'a>> {
-        offer.source_proposal(
-            ChildSource {
-                store: &self.source.store,
-                export_lease: &self.source.lease,
-                remote_ref_id: &self.remote_ref,
-                parent_branch_id: &self.parent_branch,
-            },
-            (&self.destination.store, &self.destination.lease),
-            &self.input,
+        if let Some(lineage) = &self.lineage {
+            lineage.proposal(self, offer)
+        } else {
+            offer.source_proposal(self.child_source(), self.recipient(), &self.input, false)
+        }
+    }
+    fn child_source(&self) -> ChildSource<'_> {
+        ChildSource {
+            store: &self.source.store,
+            export_lease: &self.source.lease,
+            remote_ref_id: &self.remote_ref,
+            parent_branch_id: &self.parent_branch,
+        }
+    }
+    fn recipient(&self) -> (&SessionStore, &str) {
+        (&self.destination.store, &self.destination.lease)
+    }
+
+    /// Record this proposal on the exact destination Input. Does not accept it or reserve.
+    pub fn prepare_input(&self) -> Result<ActorInputFact> {
+        self.check()?;
+        let offer = self.offer();
+        let proposal = self.proposal(&offer)?;
+        self.destination.store.actor_input_prepare_in(
+            &self.owner,
+            self.input.clone(),
+            None,
+            Some(&proposal),
         )
     }
 
@@ -235,7 +277,12 @@ impl Funding {
             invocation_id: &model.invocation_id,
             offer_sha256: &binding.offer_sha256,
         };
-        self.issuer.reserve(&offer, &attempt)?;
+        if let Some(lineage) = &self.lineage {
+            self.issuer
+                .reserve_onward(&lineage.terms(&offer), &attempt)?;
+        } else {
+            self.issuer.reserve(&offer, &attempt)?;
+        }
         self.check()?;
         let live = self.proposal(&offer)?;
         journal.start_reserved(
