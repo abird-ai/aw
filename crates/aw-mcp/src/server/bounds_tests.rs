@@ -75,26 +75,39 @@ fn bounded_codec_and_projection_preserve_original_facts() {
         Some(serde_json::to_value(error).unwrap())
     );
 
-    // Valid control text may exceed the MCP result ceiling after JSON escaping.
-    // A limit error preserves the retained result; it must not truncate its facts.
-    let observation = JobLookup {
-        execution_ref: TurnRef::new("/d:local/i:alice/p:repo/a:root/t:1").unwrap(),
-        observation: Some(TurnObservation {
-            status: TurnStatus::Completed,
-            attachment: TurnAttachment::Conflict,
-            provider_dispatch_unknown: false,
-            result: Some(TurnResult {
-                answer: "\n".repeat(aw_control::MAX_ANSWER_BYTES),
-                answer_truncated: false,
-                needs_reconciliation: true,
+    let project_answer = |answer: &str| {
+        let observation = JobLookup {
+            execution_ref: TurnRef::new("/d:local/i:alice/p:repo/a:root/t:1").unwrap(),
+            observation: Some(TurnObservation {
+                status: TurnStatus::Completed,
+                attachment: TurnAttachment::Conflict,
+                provider_dispatch_unknown: false,
+                result: Some(TurnResult {
+                    answer: answer.into(),
+                    answer_truncated: false,
+                    needs_reconciliation: true,
+                }),
             }),
-        }),
+        };
+        let response = Response::success(internal_id(), ResultValue::JobsGet(observation));
+        response.validate().unwrap();
+        let CallToolResponse::Complete(projected) = project_response(Method::JobsGet, response)
+        else {
+            panic!("expected a complete MCP result")
+        };
+        projected
     };
-    let response = Response::success(internal_id(), ResultValue::JobsGet(observation));
-    response.validate().unwrap();
-    let CallToolResponse::Complete(projected) = project_response(Method::JobsGet, response) else {
-        panic!("an oversized complete result remains a tool error")
-    };
+    // Escaped payload bytes count toward the whole result, not block metadata.
+    let answer = "\n".repeat(20 * 1024);
+    let fitted = project_answer(&answer);
+    assert_eq!(fitted.is_error, Some(false));
+    assert_eq!(
+        fitted.structured_content.unwrap()["observation"]["result"]["answer"],
+        answer
+    );
+
+    // Beyond the result ceiling, retain the original fact instead of truncating it.
+    let projected = project_answer(&"\n".repeat(aw_control::MAX_ANSWER_BYTES));
     assert_eq!(projected.is_error, Some(true));
     let error: ControlError =
         serde_json::from_value(projected.structured_content.clone().unwrap()).unwrap();

@@ -11,7 +11,7 @@ use aw_host::{
     service::{AgentExecutionOwner, InputRuntime},
     Control,
 };
-use aw_tools::budget::SerializedResultBytes;
+use aw_tools::budget::{json_len, SerializedResultBytes};
 use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -86,9 +86,8 @@ where
             .filter(|method| description.capabilities.supports(*method))
             .map(tool_definition)
             .collect::<Result<Vec<_>>>()?;
-        if serde_json::to_vec(&tools)
+        if json_len(&tools)
             .map_err(|_| Error::Protocol("MCP tool definitions cannot be encoded"))?
-            .len()
             > MAX_TOOL_RESULT_BYTES
         {
             return Err(Error::Limit("MCP tool definitions exceed their byte limit"));
@@ -336,7 +335,7 @@ fn decode_arguments(
     }
     let call = Call::decode_params(method, &raw).map_err(|_| invalid())?;
     let request = Request::new(internal_id(), call, operation_key).map_err(|_| invalid())?;
-    if serde_json::to_vec(&request).map_err(|_| invalid())?.len() > aw_control::MAX_REQUEST_BYTES {
+    if json_len(&request).map_err(|_| invalid())? > aw_control::MAX_REQUEST_BYTES {
         return Err(control_error(
             ErrorCode::LimitExceeded,
             "AW control request exceeds its byte limit.",

@@ -8,10 +8,13 @@ Copy-ready next-agent prompt:
 
 ## Shared Control — 2026-12-03
 
-V1 exact-Turn parity passed in the existing `host_control` integration. MCP
+V1 exact-Turn parity (`6fc77fa`) passed in the existing `host_control` integration. MCP
 cancelled the running Turn; attached Rust recovered the original receipt after
 close. All three surfaces read the journaled cancellation, independent of
-provider uncertainty. No production API or runtime change. HP-1–3 remain open.
+provider uncertainty. MCP also returns the full structured answer when escaped
+text fits its result budget; JSON escaping is not block metadata. The protocol
+and server share the exact compact JSON byte counter in `aw-tools`.
+HP-1–3 remain open.
 
 ## Retained Job pages — 2026-12-03
 

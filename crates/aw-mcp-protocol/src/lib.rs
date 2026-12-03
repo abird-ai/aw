@@ -7,7 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-use aw_tools::{budget::SerializedResultBytes, receipt_policy::ReceiptProfile, OperationId};
+use aw_tools::{
+    budget::{json_len, SerializedResultBytes},
+    receipt_policy::ReceiptProfile,
+    OperationId,
+};
 use rmcp::model::{
     CallToolResult, ContentBlock, MetaObject, ProgressNotificationParam, ProgressToken,
 };
@@ -304,45 +308,50 @@ where
 }
 
 pub fn serialized_result_len(result: &CallToolResult) -> Result<usize> {
-    serde_json::to_vec(result)
-        .map(|bytes| bytes.len())
-        .map_err(|_| Error::Protocol("invalid MCP tool result"))
+    json_len(result).map_err(|_| Error::Protocol("invalid MCP tool result"))
 }
 
 fn validate_result_meta(meta: Option<&MetaObject>) -> Result<()> {
     let Some(meta) = meta else {
         return Ok(());
     };
-    let bytes = serde_json::to_vec(meta)
-        .map_err(|_| Error::Protocol("invalid MCP result metadata"))?
-        .len();
+    let bytes = json_len(meta).map_err(|_| Error::Protocol("invalid MCP result metadata"))?;
     if bytes > MAX_MCP_RESULT_META_BYTES {
         return Err(Error::Limit("MCP result metadata exceeds 16 KiB"));
     }
     Ok(())
 }
 
-fn content_block_payload_len(block: &ContentBlock) -> Result<usize> {
-    let primary =
-        match block {
-            ContentBlock::Text(text) => text.text.len(),
-            ContentBlock::Image(image) => image.data.len().saturating_add(image.mime_type.len()),
-            ContentBlock::Audio(audio) => audio.data.len().saturating_add(audio.mime_type.len()),
-            ContentBlock::Resource(resource) => serde_json::to_vec(resource)
-                .map(|bytes| bytes.len())
-                .map_err(|_| Error::Protocol("invalid embedded MCP resource result"))?,
-            ContentBlock::ResourceLink(resource) => serde_json::to_vec(resource)
-                .map(|bytes| bytes.len())
-                .map_err(|_| Error::Protocol("invalid MCP resource-link result"))?,
-            _ => return Err(Error::Protocol("unsupported MCP tool result content block")),
-        };
-    let encoded = serde_json::to_vec(block)
-        .map_err(|_| Error::Protocol("invalid MCP tool result content block"))?
-        .len();
-    if encoded > primary.saturating_add(MAX_MCP_BLOCK_METADATA_BYTES) {
+fn validate_content_block(block: &ContentBlock) -> Result<()> {
+    let invalid = |_| Error::Protocol("invalid MCP tool result content block");
+    // Exclude the encoded payload, not its raw length. The surrounding JSON
+    // (including the string quotes) stays in the metadata-overhead budget.
+    let string_bytes = |s: &str| json_len(s).map(|n| n - 2).map_err(invalid);
+    let primary = match block {
+        ContentBlock::Text(text) if text.meta.is_none() && text.annotations.is_none() => {
+            return Ok(())
+        }
+        ContentBlock::Image(image) if image.meta.is_none() && image.annotations.is_none() => {
+            return Ok(())
+        }
+        ContentBlock::Audio(audio) if audio.meta.is_none() && audio.annotations.is_none() => {
+            return Ok(())
+        }
+        ContentBlock::Text(text) => string_bytes(&text.text)?,
+        ContentBlock::Image(image) => {
+            string_bytes(&image.data)?.saturating_add(string_bytes(&image.mime_type)?)
+        }
+        ContentBlock::Audio(audio) => {
+            string_bytes(&audio.data)?.saturating_add(string_bytes(&audio.mime_type)?)
+        }
+        ContentBlock::Resource(resource) => json_len(resource).map_err(invalid)?,
+        ContentBlock::ResourceLink(link) => json_len(link).map_err(invalid)?,
+        _ => return Err(Error::Protocol("unsupported MCP tool result content block")),
+    };
+    if json_len(block).map_err(invalid)? > primary.saturating_add(MAX_MCP_BLOCK_METADATA_BYTES) {
         return Err(Error::Limit("MCP content-block metadata exceeds 16 KiB"));
     }
-    Ok(primary)
+    Ok(())
 }
 
 pub fn validate_complete_result(result: &CallToolResult) -> Result<()> {
@@ -351,10 +360,11 @@ pub fn validate_complete_result(result: &CallToolResult) -> Result<()> {
     }
     validate_result_meta(result.meta.as_ref())?;
     for block in &result.content {
-        let _ = content_block_payload_len(block)?;
+        validate_content_block(block)?;
     }
     if let Some(value) = &result.structured_content {
-        serde_json::to_vec(value).map_err(|_| Error::Protocol("invalid structured MCP result"))?;
+        serde_json::to_writer(std::io::sink(), value)
+            .map_err(|_| Error::Protocol("invalid structured MCP result"))?;
     }
     Ok(())
 }
@@ -619,8 +629,10 @@ mod tests {
         let mut meta = MetaObject::new();
         meta.0.insert("keep".into(), json!("yes"));
 
+        let mut text = rmcp::model::TextContent::new("雪\n".repeat(MAX_MCP_BLOCK_METADATA_BYTES))
+            .with_meta(meta.clone());
         let mut original =
-            CallToolResult::success(vec![ContentBlock::text("雪".repeat(2048)), image.clone()]);
+            CallToolResult::success(vec![ContentBlock::Text(text.clone()), image.clone()]);
         original.structured_content = Some(structured.clone());
         original.meta = Some(meta.clone());
 
@@ -643,6 +655,15 @@ mod tests {
             .unwrap()
             .text
             .ends_with(FIT_TRUNCATION_SUFFIX));
+
+        text.meta.as_mut().unwrap().0.insert(
+            "large".into(),
+            json!("x".repeat(MAX_MCP_BLOCK_METADATA_BYTES)),
+        );
+        assert!(matches!(
+            validate_content_block(&ContentBlock::Text(text)),
+            Err(Error::Limit(_))
+        ));
     }
 
     #[test]
