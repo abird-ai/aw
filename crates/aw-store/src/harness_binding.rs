@@ -382,22 +382,29 @@ pub(crate) fn validate_constraint_in(
     prepared: Option<&HarnessExecutionPin>,
 ) -> Result<Option<HarnessBinding>> {
     let binding = authorize_constraint_in(connection, caller, session, branch, constraint)?;
-    match constraint {
-        HarnessConstraint::Legacy | HarnessConstraint::Unbound if prepared.is_none() => Ok(binding),
-        HarnessConstraint::Legacy | HarnessConstraint::Unbound => {
-            Err(Error::Conflict("operation has no exact harness selection"))
-        }
-        HarnessConstraint::Exact(expected) => {
-            let prepared = prepared.ok_or(Error::Denied(
-                "selected harness requires its exact native preparation",
-            ))?;
-            prepared.validate()?;
-            if prepared != expected {
-                return Err(Error::Conflict(
-                    "prepared harness differs from operation constraint",
-                ));
+    constraint.require_prepared(prepared)?;
+    Ok(binding)
+}
+
+impl HarnessConstraint {
+    pub(crate) fn require_prepared(&self, prepared: Option<&HarnessExecutionPin>) -> Result<()> {
+        match self {
+            Self::Legacy | Self::Unbound if prepared.is_none() => Ok(()),
+            Self::Legacy | Self::Unbound => {
+                Err(Error::Conflict("operation has no exact harness selection"))
             }
-            Ok(binding)
+            Self::Exact(expected) => {
+                let prepared = prepared.ok_or(Error::Denied(
+                    "selected harness requires its exact native preparation",
+                ))?;
+                prepared.validate()?;
+                if prepared != expected {
+                    return Err(Error::Conflict(
+                        "prepared harness differs from operation constraint",
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 }

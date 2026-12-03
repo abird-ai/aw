@@ -2938,21 +2938,14 @@ impl Service {
                     "queue receiver branch/Turn/mailbox is not ready",
                 ));
             }
-            match &self.source_execution {
-                Some(source) => self.store.actor_queue_claim_next_with_source(
-                    source,
-                    &self.site,
-                    &label(self.actor),
-                ),
-                None => self.store.actor_queue_claim_next(
-                    &self.owner,
-                    &self.session,
-                    &self.branch,
-                    &self.site,
-                    &label(self.actor),
-                    self.epoch.get(),
-                ),
-            }
+            self.store.actor_queue_claim_next_for_agent(
+                agent,
+                &scope,
+                &self.site,
+                &label(self.actor),
+                self.epoch.get(),
+                self.source_execution.as_ref(),
+            )
         })();
         let claimed = match result {
             Ok(Some(claim)) => claim,

@@ -1534,6 +1534,7 @@ impl SessionStore {
             recipient_actor,
             writer_epoch,
             None,
+            None,
         )
     }
 
@@ -1543,11 +1544,6 @@ impl SessionStore {
         site: &str,
         recipient_actor: &str,
     ) -> Result<Option<ClaimedQueueInput>> {
-        if site != source.execution_site() {
-            return Err(Error::Denied(
-                "native source queue site differs from the approved route",
-            ));
-        }
         self.actor_queue_claim_next_in(
             source.actor(),
             source.agent().session_id(),
@@ -1556,6 +1552,48 @@ impl SessionStore {
             recipient_actor,
             source.writer_epoch(),
             Some(source),
+            None,
+        )
+    }
+
+    /// Claim for the original Agent and its owner-verified journal scope.
+    /// Portable harness metadata alone cannot stand in for a ready receiver.
+    pub fn actor_queue_claim_next_for_agent(
+        &self,
+        agent: &aw_agent_core::Agent,
+        scope: &aw_agent_core::InvocationScope,
+        site: &str,
+        recipient_actor: &str,
+        writer_epoch: u64,
+        source: Option<&crate::SandboxExecution>,
+    ) -> Result<Option<ClaimedQueueInput>> {
+        let prepared = agent.harness_execution_pin();
+        if prepared.is_some()
+            && !agent.execution_binding().is_some_and(|binding| {
+                binding.session_id() == scope.session_id && binding.branch_id() == scope.branch_id
+            })
+        {
+            return Err(Error::Denied(
+                "native harness belongs to a different queue receiver",
+            ));
+        }
+        if source.is_some_and(|s| {
+            agent.execution_binding() != Some(s.agent())
+                || !s.matches_tools(&agent.tool_binding_authority())
+        }) {
+            return Err(Error::Denied(
+                "native source queue requires its original Agent and registry",
+            ));
+        }
+        self.actor_queue_claim_next_in(
+            agent.actor(),
+            &scope.session_id,
+            &scope.branch_id,
+            site,
+            recipient_actor,
+            writer_epoch,
+            source,
+            prepared,
         )
     }
 
@@ -1569,7 +1607,13 @@ impl SessionStore {
         recipient_actor: &str,
         writer_epoch: u64,
         source: Option<&crate::SandboxExecution>,
+        prepared: Option<&aw_agent_core::HarnessExecutionPin>,
     ) -> Result<Option<ClaimedQueueInput>> {
+        if source.is_some_and(|s| site != s.execution_site()) {
+            return Err(Error::Denied(
+                "native source queue site differs from the approved route",
+            ));
+        }
         if !token(site, 128) || !token(recipient_actor, 128) {
             return Err(Error::Denied("invalid bound queue recipient"));
         }
@@ -1651,6 +1695,9 @@ impl SessionStore {
                 "queued Input belonged to a different writer epoch; inspect before reauthorization",
             ));
         }
+        // A claim is non-replayable. Fence the receiver before opening the payload.
+        crate::harness_binding::current_constraint_in(&tx, owner, session, branch)?
+            .require_prepared(prepared)?;
         let bytes = vault.get(&selected.payload_ref)?;
         if hash_payload(bytes.as_slice()) != selected.payload_sha256 {
             return Err(Error::Denied("queued private payload digest mismatch"));

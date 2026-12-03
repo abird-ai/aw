@@ -14,7 +14,9 @@ close. All three surfaces read the journaled cancellation, independent of
 provider uncertainty. MCP also returns the full structured answer when escaped
 text fits its result budget; JSON escaping is not block metadata. The protocol
 and server share the exact compact JSON byte counter in `aw-tools`.
-HP-1–3 remain open.
+A journal-only reload cannot claim queued input intended for an installed native
+harness. The Store checks the binding before opening the payload; the prepared
+receiver can still claim the same input. V2 and HP-1–3 remain open.
 
 ## Retained Job pages — 2026-12-03
 

@@ -284,39 +284,43 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         prompts: prompts.clone(),
         models: models.clone(),
     });
-    let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
-        .extension(NativePromptHook {
-            name: "host",
-            prefix: "",
-            order: hook_order.clone(),
-            defer: None,
-        })
-        .account(
-            AccountDescriptor::personal(
-                "fixture",
+    let load_agent = || {
+        let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
+            .extension(NativePromptHook {
+                name: "host",
+                prefix: "",
+                order: hook_order.clone(),
+                defer: None,
+            })
+            .account(
+                AccountDescriptor::personal(
+                    "fixture",
+                    actor.clone(),
+                    "local",
+                    ["model".into(), "model-next".into()],
+                ),
                 actor.clone(),
                 "local",
-                ["model".into(), "model-next".into()],
-            ),
-            actor.clone(),
-            "local",
-        )
-        .build()
-        .unwrap();
-    let (view, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
-    agent
-        .load_history(view.history, Some(Arc::new(journal)))
-        .unwrap();
-    agent
-        .bind_execution_owner(
-            AgentExecutionBinding::from_trusted_host(
-                canonical.clone(),
-                session.id.clone(),
-                branch.id.clone(),
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .build()
+            .unwrap();
+        let (view, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
+        agent
+            .load_history(view.history, Some(Arc::new(journal)))
+            .unwrap();
+        agent
+            .bind_execution_owner(
+                AgentExecutionBinding::from_trusted_host(
+                    canonical.clone(),
+                    session.id.clone(),
+                    branch.id.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        agent
+    };
+    let mut agent = load_agent();
     let selection = agent
         .provider_accounts()
         .select(&actor, "fixture", "model")
@@ -684,6 +688,25 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         )
         .unwrap();
     assert_eq!(original.state, QueueState::Pending);
+    // Reloading the journal alone must not consume work for the selected harness.
+    let reloaded = load_agent();
+    let receiver =
+        actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &reloaded)
+            .unwrap();
+    let claim = receiver.admit_next_queued(&reloaded);
+    assert!(
+        matches!(
+            claim,
+            Err(Error::Denied(
+                "selected harness requires its exact native preparation"
+            ))
+        ),
+        "{claim:?}"
+    );
+    assert_eq!(
+        owner.queue_fact(&original.request_id).unwrap().state,
+        QueueState::Pending
+    );
 
     let driver = lifecycle
         .start_driver_with_harness_resolver(agent, selection.clone(), resolver)
