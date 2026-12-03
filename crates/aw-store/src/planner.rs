@@ -1529,6 +1529,7 @@ mod tests {
         let provider = Arc::new(NativePlannerProvider {
             invocations: invocations.clone(),
         });
+        let revoke = Arc::new(AtomicU8::new(0));
         let make_agent = |reference: &str, history, journal: crate::SessionHandle| {
             let mut agent = Agent::builder(
                 provider.clone(),
@@ -1547,7 +1548,7 @@ mod tests {
             .extension(NativePlannerHook {
                 name: "host",
                 order: order.clone(),
-                revoke: None,
+                revoke: Some((store.clone(), owner.clone(), revoke.clone())),
             })
             .build()
             .unwrap();
@@ -1559,7 +1560,6 @@ mod tests {
                 .unwrap();
             agent
         };
-        let revoke = Arc::new(AtomicU8::new(0));
         let mut native_agent = make_agent(&reference, view.history, handle.clone());
         native_agent
             .prepare_frozen_harness_with_hooks(
@@ -1569,7 +1569,7 @@ mod tests {
                 vec![Arc::new(NativePlannerHook {
                     name: "r1",
                     order: order.clone(),
-                    revoke: Some((store.clone(), owner.clone(), revoke.clone())),
+                    revoke: None,
                 })],
                 Arc::new(()),
             )
@@ -1722,18 +1722,21 @@ mod tests {
             max_depth: 1,
             deadline_seconds: 60,
         };
-        let operation = store
-            .planner_admit(
-                &owner,
-                &session.id,
-                &branch.id,
-                start.turn_id,
-                limits,
-                Some(&worker.revision_id),
-                &input,
-                &start.identity,
-            )
-            .unwrap();
+        let admit = |input: &PlannerInput| {
+            store
+                .planner_admit(
+                    &owner,
+                    &session.id,
+                    &branch.id,
+                    start.turn_id,
+                    limits,
+                    Some(&worker.revision_id),
+                    input,
+                    &start.identity,
+                )
+                .unwrap()
+        };
+        let operation = admit(&input);
         let journal = store.planner_journal(owner.clone(), &operation.id).unwrap();
         for executor in [&current_executor, &other_executor] {
             assert!(executor
@@ -1850,14 +1853,12 @@ mod tests {
         set_membership("active");
         revoke.store(0, Ordering::SeqCst);
         assert_eq!(
-            *order.lock().unwrap(),
-            vec![
+            std::mem::take(&mut *order.lock().unwrap()),
+            [
+                ("host", DecisionPhase::Before), // Revoked before paid intent.
                 ("host", DecisionPhase::Before),
                 ("r1", DecisionPhase::Before),
-                ("host", DecisionPhase::Before),
-                ("r1", DecisionPhase::Before),
-                ("host", DecisionPhase::After),
-                ("r1", DecisionPhase::After),
+                ("host", DecisionPhase::After), // Revoked after paid reply.
             ]
         );
         {
@@ -1898,7 +1899,7 @@ mod tests {
             1,
             "settled planner never rebills"
         );
-        assert_eq!(order.lock().unwrap().len(), 6);
+        assert!(order.lock().unwrap().is_empty());
         assert!(store
             .commit_events_after(&owner, 0, 512)
             .unwrap()
@@ -1923,18 +1924,7 @@ mod tests {
             .is_empty());
         let mut fixed_input = input.clone();
         fixed_input.evidence.task = "independent fixed planner".into();
-        let fixed_operation = store
-            .planner_admit(
-                &owner,
-                &session.id,
-                &branch.id,
-                start.turn_id,
-                limits,
-                Some(&worker.revision_id),
-                &fixed_input,
-                &start.identity,
-            )
-            .unwrap();
+        let fixed_operation = admit(&fixed_input);
         let fixed_journal = store
             .planner_journal(owner.clone(), &fixed_operation.id)
             .unwrap();
@@ -1950,9 +1940,8 @@ mod tests {
             .unwrap();
         assert_eq!(fixed.outcome, Outcome::Completed);
         assert_eq!(invocations.lock().unwrap().len(), 2);
-        assert_eq!(
-            order.lock().unwrap().len(),
-            6,
+        assert!(
+            order.lock().unwrap().is_empty(),
             "fixed execution does not inherit selected Hooks"
         );
         let fixed_admission = store
@@ -1969,18 +1958,39 @@ mod tests {
                 "fixture does not dispatch planned children",
             )
             .unwrap();
-        let uncaptured = store
-            .planner_admit(
+        // A fresh native operation can publish the task after access is restored.
+        let ready = admit(&input);
+        let ready_journal = store.planner_journal(owner.clone(), &ready.id).unwrap();
+        let result = original_executor
+            .execute(&selected, &input, &ready_journal, std::future::pending())
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Completed);
+        let tasks = store.planner_tasks(&owner, &ready.id).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            (tasks[0].task_id.as_str(), tasks[0].state.as_str()),
+            ("inspect", "pending")
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            [
+                ("host", DecisionPhase::Before),
+                ("r1", DecisionPhase::Before),
+                ("host", DecisionPhase::After),
+                ("r1", DecisionPhase::After)
+            ]
+        );
+        store
+            .planner_cancel(
                 &owner,
-                &session.id,
-                &branch.id,
-                start.turn_id,
-                limits,
-                Some(&worker.revision_id),
-                &input,
-                &start.identity,
+                &ready.id,
+                "fixture does not dispatch planned children",
             )
             .unwrap();
+        drop(ready_journal);
+
+        let uncaptured = admit(&input);
         store
             .planner_settle_unstarted(&owner, &uncaptured.id, false, "fixture never dispatched")
             .unwrap();
@@ -2022,7 +2032,7 @@ mod tests {
                 .delegation_root(&owner, &operation.root_id)
                 .unwrap()
                 .model_attempts_started,
-            2,
+            3,
         );
         store
             .fail_delegation_child_allocation(&owner, &allocation.id, "fixture complete")
@@ -2073,7 +2083,7 @@ mod tests {
             .is_none());
         assert_eq!(
             invocations.lock().unwrap().len(),
-            2,
+            3,
             "inspection and restart never replay planner work"
         );
     }

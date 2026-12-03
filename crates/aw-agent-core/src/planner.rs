@@ -125,6 +125,7 @@ pub struct PlannerExecutor {
     extensions: Vec<Arc<dyn Extension>>,
     hook_timeout: Duration,
     harness: Option<crate::harness::HarnessExecutionCapture>,
+    owner_cancel: Option<crate::CancellationToken>,
 }
 
 impl PlannerExecutor {
@@ -137,6 +138,7 @@ impl PlannerExecutor {
             extensions,
             hook_timeout,
             harness: None,
+            owner_cancel: None,
         })
     }
 
@@ -152,6 +154,14 @@ impl PlannerExecutor {
         Ok(executor)
     }
 
+    pub(crate) fn with_owner(mut self, scope: Option<&crate::ExecutionOwnershipScope>) -> Self {
+        self.owner_cancel = scope.map(crate::ExecutionOwnershipScope::cancellation);
+        self
+    }
+
+    /// Before hooks precede paid intent. Each Step checks the journal, provider
+    /// and caller/owner cancellation before disclosing task or proposal. If the
+    /// caller stops during finish, inspect the receipt rather than replaying.
     pub async fn execute<C>(
         &self,
         selected: &ProviderSelection,
@@ -163,40 +173,44 @@ impl PlannerExecutor {
         C: Future<Output = ()> + Send,
     {
         let messages = input.messages()?;
-        let mut selection_reader = selected.reader()?;
+        let mut reader = selected.reader()?;
         let mut sink_reader = selected.reader()?;
-        selection_reader.revalidate()?;
+        reader.revalidate()?;
         let context = HookContext::new(0, selected.identity());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(input.timeout_seconds);
+        let timer = tokio::time::sleep(Duration::from_secs(input.timeout_seconds));
         let harness = self.harness.as_ref().map(|harness| &harness.scope);
-        tokio::pin!(cancel);
-        let prepare = async {
-            journal
-                .authorize_with_harness(input, selected.identity(), harness)
-                .await?;
-            crate::hooks::dispatch_extension(
+        let owner = self
+            .owner_cancel
+            .as_ref()
+            .map(crate::CancellationToken::cancelled);
+        tokio::pin!(cancel, owner, timer);
+        let signals =
+            crate::cancellation::cancelled_with(cancel.as_mut(), owner.as_mut().as_pin_mut());
+        tokio::pin!(signals);
+        let mut window = crate::cancellation::ExecutionWindow {
+            cancel: signals,
+            timer: Some(timer),
+        };
+        let mut delivery = crate::hooks::ProviderDelivery {
+            window: &mut window,
+            reader,
+            authorize: || async {
+                journal
+                    .authorize_with_harness(input, selected.identity(), harness)
+                    .await?;
+                Ok(None)
+            },
+        };
+        delivery
+            .decision_step(
                 &self.extensions,
                 context,
-                crate::extension::HookEvent::Step {
-                    kind: crate::extension::DecisionKind::Planner,
-                    phase: crate::extension::DecisionPhase::Before,
-                    evidence: input.evidence.task.clone(),
-                },
                 self.hook_timeout,
-                None,
+                crate::DecisionKind::Planner,
+                crate::DecisionPhase::Before,
+                || Ok(input.evidence.task.clone()),
             )
             .await?;
-            selection_reader.revalidate()?;
-            journal
-                .authorize_with_harness(input, selected.identity(), harness)
-                .await?;
-            Ok::<(), Error>(())
-        };
-        tokio::select! { biased;
-            _=&mut cancel=>return Err(Error::Cancelled),
-            _=tokio::time::sleep_until(deadline)=>return Err(Error::Timeout),
-            result=prepare=>result?,
-        }
 
         let invocation = journal
             .begin_with_harness(input, selected.identity(), harness)
@@ -223,33 +237,40 @@ impl PlannerExecutor {
                 text.push_str(fragment);
                 Ok(())
             };
-            tokio::select! { biased;
-                _=&mut cancel=>Err(Error::Cancelled),
-                _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
-                reply=async {
-                    selection_reader.revalidate()?;
-                    journal.authorize_with_harness(input, selected.identity(), harness).await?;
-                    selection_reader.revalidate()?;
-                    match &invocation.purpose {
-                        InvocationPurpose::Planner {
-                            input_sha256,
-                            strategy_revision_id,
-                            ..
-                        } if input_sha256 == &input.digest()?
-                            && strategy_revision_id == &input.strategy_revision_id
-                            && &invocation.identity == selected.identity()
-                            && invocation.ordinal > 0 => {}
-                        _ => return Err(Error::Protocol("journal supplied a mismatched planner invocation")),
+            async {
+                delivery.revalidate().await?;
+                match &invocation.purpose {
+                    InvocationPurpose::Planner {
+                        input_sha256,
+                        strategy_revision_id,
+                        ..
+                    } if input_sha256 == &input.digest()?
+                        && strategy_revision_id == &input.strategy_revision_id
+                        && &invocation.identity == selected.identity()
+                        && invocation.ordinal > 0 => {}
+                    _ => {
+                        return Err(Error::Protocol(
+                            "journal supplied a mismatched planner invocation",
+                        ))
                     }
-                    selected.provider().invoke(
-                        &invocation,
-                        &messages,
-                        &selected.identity().model,
-                        &[],
-                        &mut sink,
-                    ).await
-                }=>reply,
+                }
+                delivery
+                    .window
+                    .run(async {
+                        selected
+                            .provider()
+                            .invoke(
+                                &invocation,
+                                &messages,
+                                &selected.identity().model,
+                                &[],
+                                &mut sink,
+                            )
+                            .await
+                    })
+                    .await
             }
+            .await
         };
 
         let rejected_meta = provider_result
@@ -301,40 +322,23 @@ impl PlannerExecutor {
         };
 
         if result.outcome == Outcome::Completed {
-            let proposal = result
-                .proposal
-                .as_ref()
-                .ok_or(Error::Protocol("completed planner result has no proposal"))?;
-            let validate = async {
-                selection_reader.revalidate()?;
-                journal
-                    .authorize_with_harness(input, selected.identity(), harness)
-                    .await?;
-                crate::hooks::dispatch_extension(
+            let gate = delivery
+                .decision_step(
                     &self.extensions,
                     context,
-                    crate::extension::HookEvent::Step {
-                        kind: crate::extension::DecisionKind::Planner,
-                        phase: crate::extension::DecisionPhase::After,
-                        evidence: serde_json::to_string(proposal)
-                            .map_err(|_| Error::Protocol("invalid planner proposal projection"))?,
-                    },
                     self.hook_timeout,
-                    None,
+                    crate::DecisionKind::Planner,
+                    crate::DecisionPhase::After,
+                    || {
+                        let proposal = result
+                            .proposal
+                            .as_ref()
+                            .ok_or(Error::Protocol("completed planner result has no proposal"))?;
+                        serde_json::to_string(proposal)
+                            .map_err(|_| Error::Protocol("invalid planner proposal projection"))
+                    },
                 )
-                .await?;
-                selection_reader.revalidate()?;
-                journal
-                    .authorize_with_harness(input, selected.identity(), harness)
-                    .await?;
-                selection_reader.revalidate()?;
-                Ok::<(), Error>(())
-            };
-            let gate = tokio::select! { biased;
-                _=&mut cancel=>Err(Error::Cancelled),
-                _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
-                result=validate=>result,
-            };
+                .await;
             if let Err(error) = gate {
                 result.proposal = None;
                 result.outcome = if matches!(error, Error::Cancelled) {
@@ -347,6 +351,10 @@ impl PlannerExecutor {
         }
 
         journal.finish(&result).await?;
+        if result.outcome == Outcome::Completed {
+            // The plan remains factual if the caller leaves during settlement.
+            delivery.window.check().await?;
+        }
         Ok(result)
     }
 }
@@ -378,6 +386,7 @@ mod tests {
     struct Journal {
         begun: Mutex<bool>,
         finished: Mutex<Option<Outcome>>,
+        cancel_in_finish: Option<crate::CancellationToken>,
         input_digest: String,
         revision: String,
         identity: InvocationIdentity,
@@ -401,7 +410,7 @@ mod tests {
             _identity: &'a InvocationIdentity,
         ) -> JournalFuture<'a, InvocationContext> {
             Box::pin(async move {
-                *self.begun.lock().unwrap() = true;
+                assert!(!std::mem::replace(&mut *self.begun.lock().unwrap(), true));
                 Ok(InvocationContext {
                     purpose: InvocationPurpose::Planner {
                         operation_id: "planop_1".into(),
@@ -417,7 +426,16 @@ mod tests {
         }
         fn finish<'a>(&'a self, result: &'a PlannerResult) -> JournalFuture<'a, ()> {
             Box::pin(async move {
-                *self.finished.lock().unwrap() = Some(result.outcome);
+                if let Some(token) = &self.cancel_in_finish {
+                    token.cancel();
+                    tokio::task::yield_now().await;
+                }
+                assert!(self
+                    .finished
+                    .lock()
+                    .unwrap()
+                    .replace(result.outcome)
+                    .is_none());
                 Ok(())
             })
         }
@@ -435,17 +453,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn planner_returns_only_validated_strict_plan() {
+    const VALID: &str = r#"{"tasks":[{"id":"inspect","role":"worker.analysis","task":"Inspect code","depends_on":[]},{"id":"impl","role":"worker.impl","task":"Implement","depends_on":["inspect"]}]}"#;
+
+    fn setup(output: &'static str) -> (ProviderSelection, PlannerInput, Journal) {
         let actor = PrincipalId::new("local:planner-test").unwrap();
         let accounts = ProviderAccounts::new("local").unwrap();
-        let provider = Arc::new(FixedProvider(
-            r#"{"tasks":[{"id":"inspect","role":"worker.analysis","task":"Inspect code","depends_on":[]},{"id":"impl","role":"worker.impl","task":"Implement","depends_on":["inspect"]}]}"#,
-        ));
         accounts
             .register(
                 AccountDescriptor::personal("planner", actor.clone(), "local", ["p".into()]),
-                provider,
+                Arc::new(FixedProvider(output)),
             )
             .unwrap();
         let selection = accounts.select(&actor, "planner", "p").unwrap();
@@ -453,10 +469,17 @@ mod tests {
         let journal = Journal {
             begun: Mutex::new(false),
             finished: Mutex::new(None),
+            cancel_in_finish: None,
             input_digest: input.digest().unwrap(),
             revision: input.strategy_revision_id.clone(),
             identity: selection.identity().clone(),
         };
+        (selection, input, journal)
+    }
+
+    #[tokio::test]
+    async fn planner_returns_only_validated_strict_plan() {
+        let (selection, input, journal) = setup(VALID);
         let scope = HarnessExecutionScope::new(
             crate::AgentExecutionBinding::from_trusted_host(
                 "/d:test/p:project/a:planner",
@@ -497,27 +520,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn planner_rejects_unknown_role_without_tools_or_history() {
-        let actor = PrincipalId::new("local:planner-test-bad").unwrap();
-        let accounts = ProviderAccounts::new("local").unwrap();
-        let provider = Arc::new(FixedProvider(
-            r#"{"tasks":[{"id":"x","role":"root","task":"Do everything","depends_on":[] }]}"#,
-        ));
-        accounts
-            .register(
-                AccountDescriptor::personal("planner", actor.clone(), "local", ["p".into()]),
-                provider,
-            )
-            .unwrap();
-        let selection = accounts.select(&actor, "planner", "p").unwrap();
-        let input = input();
-        let journal = Journal {
-            begun: Mutex::new(false),
-            finished: Mutex::new(None),
-            input_digest: input.digest().unwrap(),
-            revision: input.strategy_revision_id.clone(),
-            identity: selection.identity().clone(),
+    async fn stopped_planner_withholds_the_next_step() {
+        use crate::{
+            Agent, AgentOptions, CancellationToken, DecisionPhase, ExecutionOwnershipScope,
+            HookEvent,
         };
+
+        struct Stop(&'static str, DecisionPhase, CancellationToken);
+        impl Extension for Stop {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn on_hook<'a>(
+                &'a self,
+                _: HookContext<'a>,
+                event: HookEvent,
+            ) -> crate::HookFuture<'a> {
+                Box::pin(async move {
+                    if matches!(event, HookEvent::Step { phase, .. } if phase == self.1) {
+                        assert_eq!(self.0, "first", "stopped Planner delivered to next hook");
+                        self.2.cancel();
+                    }
+                    Ok(crate::HookFlow::Next(Some(event)))
+                })
+            }
+        }
+        for phase in [DecisionPhase::Before, DecisionPhase::After] {
+            for stop_owner in [false, true] {
+                let (selection, input, journal) = setup(VALID);
+                let caller = CancellationToken::new();
+                let owner = CancellationToken::new();
+                let stop = if stop_owner { &owner } else { &caller };
+                let mut agent = Agent::builder_from_selection(
+                    selection.clone(),
+                    AgentOptions::new("planner", "p"),
+                )
+                .extension(Stop("first", phase, stop.clone()))
+                .extension(Stop("next", phase, stop.clone()))
+                .build()
+                .unwrap();
+                agent
+                    .bind_execution_scope(
+                        ExecutionOwnershipScope::from_trusted_host("/planner", owner).unwrap(),
+                    )
+                    .unwrap();
+                let executor = agent.planner_executor().unwrap();
+                agent.clear_execution_scope();
+                let result = executor
+                    .execute(&selection, &input, &journal, caller.cancelled())
+                    .await;
+                if phase == DecisionPhase::Before {
+                    assert!(matches!(result, Err(Error::Cancelled)));
+                    assert!(!*journal.begun.lock().unwrap());
+                    assert_eq!(*journal.finished.lock().unwrap(), None);
+                } else {
+                    let result = result.unwrap();
+                    assert_eq!(result.outcome, Outcome::Cancelled);
+                    assert!(result.proposal.is_none());
+                    assert!(result.meta.is_some());
+                    assert_eq!(*journal.finished.lock().unwrap(), Some(Outcome::Cancelled));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn planner_cancelled_during_finish_keeps_the_planned_receipt() {
+        let (selection, input, mut journal) = setup(VALID);
+        let cancel = crate::CancellationToken::new();
+        journal.cancel_in_finish = Some(cancel.clone());
+        let result = PlannerExecutor::new(Vec::new(), Duration::from_secs(1))
+            .unwrap()
+            .execute(&selection, &input, &journal, cancel.cancelled())
+            .await;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(*journal.finished.lock().unwrap(), Some(Outcome::Completed));
+    }
+
+    #[tokio::test]
+    async fn planner_rejects_unknown_role_without_tools_or_history() {
+        let (selection, input, journal) = setup(
+            r#"{"tasks":[{"id":"x","role":"root","task":"Do everything","depends_on":[] }]}"#,
+        );
         let result = PlannerExecutor::new(Vec::new(), Duration::from_secs(1))
             .unwrap()
             .execute(&selection, &input, &journal, std::future::pending())

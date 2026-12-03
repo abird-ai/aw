@@ -385,26 +385,16 @@ impl SummaryExecutor {
         } else {
             None
         };
-        let prepared = async {
-            if !self.extensions.is_empty() {
-                delivery.revalidate().await?;
-                crate::hooks::dispatch_checked(
-                    &self.extensions,
-                    context,
-                    crate::extension::HookEvent::Step {
-                        kind: crate::extension::DecisionKind::Summary,
-                        phase: crate::extension::DecisionPhase::Before,
-                        evidence: input.focus.clone(),
-                    },
-                    self.hook_timeout,
-                    &mut delivery,
-                )
-                .await?;
-            }
-            delivery.revalidate().await?;
-            delivery.window.check().await
-        }
-        .await;
+        let prepared = delivery
+            .decision_step(
+                &self.extensions,
+                context,
+                self.hook_timeout,
+                crate::DecisionKind::Summary,
+                crate::DecisionPhase::Before,
+                || Ok(input.focus.clone()),
+            )
+            .await;
         if let Err(error) = prepared {
             if managed_invocation.is_some() {
                 // Intent may exist without a provider call. Preserve that fact
@@ -532,26 +522,16 @@ impl SummaryExecutor {
             }
         };
         if result.outcome == Outcome::Completed {
-            let gate = async {
-                if !self.extensions.is_empty() {
-                    delivery.revalidate().await?;
-                    crate::hooks::dispatch_checked(
-                        &self.extensions,
-                        context,
-                        crate::extension::HookEvent::Step {
-                            kind: crate::extension::DecisionKind::Summary,
-                            phase: crate::extension::DecisionPhase::After,
-                            evidence: result.text.clone(),
-                        },
-                        self.hook_timeout,
-                        &mut delivery,
-                    )
-                    .await?;
-                }
-                delivery.revalidate().await?;
-                delivery.window.check().await
-            }
-            .await;
+            let gate = delivery
+                .decision_step(
+                    &self.extensions,
+                    context,
+                    self.hook_timeout,
+                    crate::DecisionKind::Summary,
+                    crate::DecisionPhase::After,
+                    || Ok(result.text.clone()),
+                )
+                .await;
             if let Err(error) = gate {
                 result.text.clear();
                 result.outcome = if matches!(error, Error::Cancelled) {

@@ -197,23 +197,16 @@ impl RoutingExecutor {
                 Ok(None)
             },
         };
-        if !self.extensions.is_empty() {
-            delivery.revalidate().await?;
-            crate::hooks::dispatch_checked(
+        delivery
+            .decision_step(
                 &self.extensions,
                 context,
-                crate::extension::HookEvent::Step {
-                    kind: crate::extension::DecisionKind::Routing,
-                    phase: crate::extension::DecisionPhase::Before,
-                    evidence: input.evidence.prompt.clone(),
-                },
                 self.hook_timeout,
-                &mut delivery,
+                crate::DecisionKind::Routing,
+                crate::DecisionPhase::Before,
+                || Ok(input.evidence.prompt.clone()),
             )
             .await?;
-        }
-        delivery.revalidate().await?;
-        delivery.window.check().await?;
 
         let invocation = journal
             .begin_with_harness(input, selected.identity(), harness)
@@ -329,32 +322,23 @@ impl RoutingExecutor {
         };
 
         if result.outcome == Outcome::Completed {
-            let gate = async {
-                if !self.extensions.is_empty() {
-                    delivery.revalidate().await?;
-                    let proposal = result
-                        .proposal
-                        .as_ref()
-                        .ok_or(Error::Protocol("completed routing result has no proposal"))?;
-                    crate::hooks::dispatch_checked(
-                        &self.extensions,
-                        context,
-                        crate::extension::HookEvent::Step {
-                            kind: crate::extension::DecisionKind::Routing,
-                            phase: crate::extension::DecisionPhase::After,
-                            evidence: serde_json::to_string(proposal).map_err(|_| {
-                                Error::Protocol("invalid routing proposal projection")
-                            })?,
-                        },
-                        self.hook_timeout,
-                        &mut delivery,
-                    )
-                    .await?;
-                }
-                delivery.revalidate().await?;
-                delivery.window.check().await
-            }
-            .await;
+            let gate = delivery
+                .decision_step(
+                    &self.extensions,
+                    context,
+                    self.hook_timeout,
+                    crate::DecisionKind::Routing,
+                    crate::DecisionPhase::After,
+                    || {
+                        let proposal = result
+                            .proposal
+                            .as_ref()
+                            .ok_or(Error::Protocol("completed routing result has no proposal"))?;
+                        serde_json::to_string(proposal)
+                            .map_err(|_| Error::Protocol("invalid routing proposal projection"))
+                    },
+                )
+                .await;
             if let Err(error) = gate {
                 result.proposal = None;
                 result.outcome = if matches!(error, Error::Cancelled) {

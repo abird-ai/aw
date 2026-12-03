@@ -438,6 +438,35 @@ where
         self.reader.revalidate()?;
         Ok(kind)
     }
+
+    /// Project evidence only for a configured chain. Even without hooks, the
+    /// next intent or result release requires current authority and a live window.
+    pub async fn decision_step(
+        &mut self,
+        extensions: &[Arc<dyn Extension>],
+        ctx: HookContext<'_>,
+        timeout: Duration,
+        kind: crate::DecisionKind,
+        phase: crate::DecisionPhase,
+        evidence: impl FnOnce() -> Result<String>,
+    ) -> Result<()>
+    where
+        C: Send,
+        A: Send,
+        F: Send,
+    {
+        if !extensions.is_empty() {
+            self.revalidate().await?;
+            let event = HookEvent::Step {
+                kind,
+                phase,
+                evidence: evidence()?,
+            };
+            dispatch_checked(extensions, ctx, event, timeout, &mut *self).await?;
+        }
+        self.revalidate().await?;
+        self.window.check().await
+    }
 }
 
 impl<C, A, F> HookAdmission for &mut ProviderDelivery<'_, '_, C, A>
@@ -489,7 +518,7 @@ pub(crate) async fn dispatch_checked<'a>(
 
 /// Unified async extension dispatch. The return type is always only the
 /// typed next value; no side-band permission or new execution verb exists.
-#[cfg(any(feature = "planner", feature = "reviewer", test))]
+#[cfg(any(feature = "reviewer", test))]
 pub(crate) async fn dispatch_extension(
     extensions: &[Arc<dyn Extension>],
     ctx: HookContext<'_>,
