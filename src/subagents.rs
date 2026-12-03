@@ -221,11 +221,10 @@ struct Inner {
 }
 
 struct BudgetJournal {
-    inner: Arc<dyn TurnJournal>,
+    inner: aw_store::SessionHandle,
     store: SessionStore,
     actor: aw_agent_core::PrincipalId,
     root_id: String,
-    child_session_id: String,
 }
 impl TurnJournal for BudgetJournal {
     fn validate_harness<'a>(
@@ -270,8 +269,28 @@ impl TurnJournal for BudgetJournal {
     ) -> JournalFuture<'a, ()> {
         self.inner.validate_context_as(identity)
     }
+    fn validate_context_for_segment<'a>(
+        &'a self,
+        identity: &'a InvocationIdentity,
+        segment: Option<&'a aw_agent_core::AuthoritySegment>,
+    ) -> JournalFuture<'a, ()> {
+        self.inner.validate_context_for_segment(identity, segment)
+    }
     fn additional_context(&self) -> JournalFuture<'_, Vec<aw_agent_core::ContextBlock>> {
         self.inner.additional_context()
+    }
+    fn additional_context_as<'a>(
+        &'a self,
+        identity: &'a InvocationIdentity,
+    ) -> JournalFuture<'a, Vec<aw_agent_core::ContextBlock>> {
+        self.inner.additional_context_as(identity)
+    }
+    fn additional_context_for_segment<'a>(
+        &'a self,
+        identity: &'a InvocationIdentity,
+        segment: Option<&'a aw_agent_core::AuthoritySegment>,
+    ) -> JournalFuture<'a, Vec<aw_agent_core::ContextBlock>> {
+        self.inner.additional_context_for_segment(identity, segment)
     }
     fn prepare_context_for_segment<'a>(
         &'a self,
@@ -304,14 +323,14 @@ impl TurnJournal for BudgetJournal {
                 self.store.reserve_delegation_model_attempt(
                     &self.actor,
                     &self.root_id,
-                    &self.child_session_id,
+                    self.inner.session_id(),
                     turn_id,
                     *ordinal,
                     identity,
                 )?;
                 if let Err(error) = self.store.consume_delegation_continuation_for_turn(
                     &self.actor,
-                    &self.child_session_id,
+                    self.inner.session_id(),
                     turn_id,
                 ) {
                     let detail = format!(
@@ -321,7 +340,7 @@ impl TurnJournal for BudgetJournal {
                     let _ = self.store.mark_delegation_model_attempt_unknown(
                         &self.actor,
                         &self.root_id,
-                        &self.child_session_id,
+                        self.inner.session_id(),
                         turn_id,
                         *ordinal,
                         &bounded,
@@ -338,7 +357,7 @@ impl TurnJournal for BudgetJournal {
                     let _ = self.store.mark_delegation_model_attempt_unknown(
                         &self.actor,
                         &self.root_id,
-                        &self.child_session_id,
+                        self.inner.session_id(),
                         turn_id,
                         *ordinal,
                         &bounded,
@@ -350,7 +369,7 @@ impl TurnJournal for BudgetJournal {
                 self.store.finish_delegation_model_attempt(
                     &self.actor,
                     &self.root_id,
-                    &self.child_session_id,
+                    self.inner.session_id(),
                     turn_id,
                     record,
                 )?;
@@ -2869,11 +2888,10 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                     .store
                     .activate(&resource_owner, &child.id, &child_branch.id)?;
             let journal: Arc<dyn TurnJournal> = Arc::new(BudgetJournal {
-                inner: Arc::new(handle),
+                inner: handle,
                 store: inner.store.clone(),
                 actor: resource_owner.clone(),
                 root_id: root.id.clone(),
-                child_session_id: child.id.clone(),
             });
             agent.load_history(view.history, Some(journal))?;
             let execution =
@@ -6643,22 +6661,25 @@ mod tests {
         ));
         aw_platform::ensure_private_dir(&state_dir).unwrap();
         let actor = PrincipalId::new("local:stable-agent").unwrap();
+        let participant = PrincipalId::new("local:child-participant").unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(EchoProvider {
             calls: calls.clone(),
         });
         let accounts = ProviderAccounts::new("local").unwrap();
-        accounts
-            .register(
-                AccountDescriptor::personal(
-                    "fixture-account",
-                    actor.clone(),
-                    "local",
-                    ["fixture-model".into()],
-                ),
-                provider,
-            )
-            .unwrap();
+        for (id, owner) in [("fixture-account", &actor), ("participant", &participant)] {
+            accounts
+                .register(
+                    AccountDescriptor::personal(
+                        id,
+                        owner.clone(),
+                        "local",
+                        ["fixture-model".into()],
+                    ),
+                    provider.clone(),
+                )
+                .unwrap();
+        }
         let selection = accounts
             .select(&actor, "fixture-account", "fixture-model")
             .unwrap();
@@ -6821,21 +6842,48 @@ mod tests {
         // The budget wrapper preserves the original child's harness authority
         // gate before any context projection or model attempt reservation.
         let child_journal = BudgetJournal {
-            inner: Arc::new(
-                store
-                    .activate(&actor, &child_session, &child_binding.branch_id)
-                    .unwrap()
-                    .1,
-            ),
+            inner: store
+                .activate(&actor, &child_session, &child_binding.branch_id)
+                .unwrap()
+                .1,
             store: store.clone(),
             actor: actor.clone(),
             root_id: relations[0].delegation_root_id.clone().unwrap(),
-            child_session_id: child_session.clone(),
         };
         child_journal
             .validate_harness(&identity, "child continuation", None)
             .await
             .unwrap();
+        // Session Submit alone must not release child context without its admitted segment.
+        let selected = service
+            .inner
+            .accounts
+            .select(&participant, "participant", "fixture-model")
+            .unwrap();
+        store
+            .set_session_participation(
+                &actor,
+                &child_session,
+                &participant,
+                aw_store::SessionParticipationPermissions {
+                    view: true,
+                    submit: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            child_journal
+                .validate_context_for_segment(selected.identity(), None)
+                .await,
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            child_journal
+                .additional_context_for_segment(selected.identity(), None)
+                .await,
+            Err(Error::Denied(_))
+        ));
         let prepared_context = child_journal
             .prepare_context_for_segment(&identity, None)
             .await

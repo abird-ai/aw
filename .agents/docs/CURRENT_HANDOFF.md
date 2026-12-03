@@ -51,6 +51,22 @@ identity are not that receipt. Retain the refusal rather than attach under the
 wrong principal, fabricate evidence or grant child access implicitly. The
 participant-success assertion stays intact; the two host files remain local.
 
+## Participant child prerequisites
+
+`cc229e3`: the durable owner can drive an accepted participant Input with a stop
+token, not a provider override. An already-stopped driver leaves the receipt
+Accepted; the next live drive uses the admitted payer once. Actor-owner suite: 49 passed.
+The child budget journal now holds the original SQLite handle directly, uses
+its Session ID for accounting and forwards the caller's identity and segment.
+Before the fix its context check passed without an admitted segment; now it
+refuses. Stable-child and whole-graph tests and the all-features CLI check passed.
+
+The transient delegate still fails the Envelope check. Its constructor creates
+and starts a fresh child in one call; there is no owner approval step for that
+child's Session Submit and Agent ACL. Before wiring a paid participant child,
+settle how its owner explicitly grants access to that exact child. Do not infer
+it from parent Submit, or change the positive router assertion to a refusal.
+
 ## Routing classifier — original disclosure and settlement
 
 On `a5fc7ca`, the second classifier Step saw evidence after immediate caller
