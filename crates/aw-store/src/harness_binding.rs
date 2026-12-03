@@ -123,6 +123,52 @@ pub struct PreparedHarnessActivation {
 }
 
 impl PreparedHarnessActivation {
+    pub fn agent_ref(&self) -> &str {
+        self.request.agent_ref.as_str()
+    }
+
+    /// Reauthorize a queued preflight before native installation. A replay is
+    /// factual; a fresh publication must still belong to the original epochs.
+    pub fn resume(
+        self,
+        store: &SessionStore,
+        caller: &PrincipalId,
+        origin_ref: &str,
+    ) -> Result<HarnessActivationStart> {
+        if !store.shares_owner(&self.store)
+            || caller != &self.caller
+            || origin_ref != self.origin_ref
+        {
+            return Err(Error::Denied(
+                "native activation belongs to another host context",
+            ));
+        }
+        let start = store.host_harness_activate_prepare(
+            caller,
+            origin_ref,
+            &self.operation_key,
+            &self.request,
+        )?;
+        if let HarnessActivationStart::Prepared(fresh) = &start {
+            self.require_current(&fresh.fence, &fresh.expected, &fresh.next)?;
+        }
+        Ok(start)
+    }
+
+    fn require_current(
+        &self,
+        fence: &ActivationFence,
+        expected: &HarnessExecutionPin,
+        next: &HarnessExecutionPin,
+    ) -> Result<()> {
+        if fence != &self.fence || expected != &self.expected || next != &self.next {
+            return Err(Error::Conflict(
+                "native activation preparation became stale",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn expected_pin(&self) -> &HarnessExecutionPin {
         &self.expected
     }
@@ -164,11 +210,7 @@ impl PreparedHarnessActivation {
                 &self.caller,
                 &self.request,
             )?;
-            if fence != self.fence || expected != self.expected || next != self.next {
-                return Err(Error::Conflict(
-                    "native activation preparation became stale",
-                ));
-            }
+            self.require_current(&fence, &expected, &next)?;
             if let Some(pair) = overlap.filter(|_| !overlap_checked) {
                 // Work entered after idle preflight. Read immutable payloads off-lock,
                 // then recheck the original replay, authority and custody before CAS.
@@ -2186,9 +2228,14 @@ pub(crate) mod tests {
         store.backup(&snapshot).unwrap();
         let stage = || prepare("select-again", &same_candidate);
         let before_restore = stage();
+        let queued = stage();
         let recover = stage();
         store.restore_backup(&snapshot).unwrap();
         assert!(matches!(before_restore.commit(), Err(Error::Conflict(_))));
+        assert!(matches!(
+            queued.resume(&store, &owner, &reference),
+            Err(Error::Conflict(_))
+        ));
         let before_failback = stage();
         store.connection().unwrap().execute(
             "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+2 WHERE workspace_id=?1",

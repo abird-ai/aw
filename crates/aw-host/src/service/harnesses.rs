@@ -275,16 +275,45 @@ impl Harnesses<'_> {
         prepared: Option<NativePreparation<'_>>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_control::HarnessActivationReceipt> {
-        let activation = match self.store.host_harness_activate_prepare(
+        let start = self.store.host_harness_activate_prepare(
             context.caller,
             context.current_agent_ref,
             operation_key,
             request,
-        )? {
+        )?;
+        self.install_activation(context, start, prepared, agent)
+    }
+
+    /// Finish an activation staged before native resolution or Queue handoff.
+    /// Recheck the original Store, caller and epochs before touching the Agent.
+    pub fn resume_activation(
+        &self,
+        context: &CallContext<'_>,
+        activation: aw_store::PreparedHarnessActivation,
+        prepared: Option<&NativeHarnessPreparation>,
+        agent: &mut aw_agent_core::Agent,
+    ) -> Result<aw_control::HarnessActivationReceipt> {
+        let start = activation.resume(self.store, context.caller, context.current_agent_ref)?;
+        self.install_activation(
+            context,
+            start,
+            prepared.map(NativeHarnessPreparation::as_native),
+            agent,
+        )
+    }
+
+    fn install_activation(
+        &self,
+        context: &CallContext<'_>,
+        start: aw_store::HarnessActivationStart,
+        prepared: Option<NativePreparation<'_>>,
+        agent: &mut aw_agent_core::Agent,
+    ) -> Result<aw_control::HarnessActivationReceipt> {
+        let activation = match start {
             aw_store::HarnessActivationStart::Replay(receipt) => return Ok(receipt),
             aw_store::HarnessActivationStart::Prepared(activation) => activation,
         };
-        require_native_agent(context, request.agent_ref.as_str(), agent)?;
+        require_native_agent(context, activation.agent_ref(), agent)?;
         let installation = self.prepare_replacement(
             context,
             activation.expected_pin(),

@@ -16,8 +16,7 @@ struct HarnessCommand {
 
 enum HarnessOperation {
     Activate {
-        operation_key: String,
-        request: aw_control::ActivateHarnessRequest,
+        activation: aw_store::PreparedHarnessActivation,
         reply: mpsc::SyncSender<Result<aw_control::HarnessActivationReceipt>>,
     },
     Install(aw_store::HarnessBinding, mpsc::SyncSender<Result<()>>),
@@ -30,49 +29,22 @@ struct DriverHarnessActivator {
 }
 
 impl DriverHarnessActivator {
-    fn replay(
-        &self,
-        operation_key: &str,
-        request: &aw_control::ActivateHarnessRequest,
-    ) -> Result<Option<aw_control::HarnessActivationReceipt>> {
-        match self.close.store.host_harness_activate_prepare(
-            &self.close.actor,
-            &self.close.canonical_ref,
-            operation_key,
-            request,
-        )? {
-            aw_store::HarnessActivationStart::Replay(receipt) => Ok(Some(receipt)),
-            aw_store::HarnessActivationStart::Prepared(_) => Ok(None),
-        }
-    }
-
     fn resolve(
         &self,
-        request: &aw_control::ActivateHarnessRequest,
+        activation: &aw_store::PreparedHarnessActivation,
     ) -> Result<Option<aw_host::NativeHarnessPreparation>> {
         let Some(resolver) = &self.resolver else {
             return Ok(None);
         };
-        let binding = self
-            .close
-            .store
-            .host_harness_binding(
-                &self.close.actor,
-                &self.close.canonical_ref,
-                request.agent_ref.as_str(),
-            )?
-            .ok_or(Error::Conflict(
-                "native activation requires an adopted harness",
-            ))?;
         let previous = self.close.store.host_harness_get(
             &self.close.actor,
             &self.close.canonical_ref,
-            &binding.revision,
+            &activation.expected_pin().revision,
         )?;
         let candidate = self.close.store.host_harness_get(
             &self.close.actor,
             &self.close.canonical_ref,
-            request.revision.as_str(),
+            &activation.next_pin().revision,
         )?;
         let before = &previous.definition;
         let after = &candidate.definition;
@@ -113,20 +85,30 @@ impl aw_host::HarnessActivator for DriverHarnessActivator {
             ));
         }
         // Recover original publication even after this driver has withdrawn.
-        if let Some(receipt) = self.replay(operation_key, request)? {
-            return Ok(receipt);
-        }
+        let activation = match self.close.store.host_harness_activate_prepare(
+            &self.close.actor,
+            &self.close.canonical_ref,
+            operation_key,
+            request,
+        )? {
+            aw_store::HarnessActivationStart::Replay(receipt) => return Ok(receipt),
+            aw_store::HarnessActivationStart::Prepared(activation) => activation,
+        };
         self.wake.require_idle()?;
         // Resolve only authorized immutable metadata, outside the Queue claim
         // fence. The callback receives no Agent, Store or invocation authority.
-        let preparation = self.resolve(request)?;
+        let preparation = self.resolve(&activation)?;
         let (receiver, sent) = {
             let _admission = self.wake.lock_admission()?;
-            // Recheck under the Queue claim fence before availability: a
-            // concurrent commit remains replayable even if the driver stops.
-            if let Some(receipt) = self.replay(operation_key, request)? {
-                return Ok(receipt);
-            }
+            // Replay precedes availability, including a full or stopped driver.
+            let activation = match activation.resume(
+                &self.close.store,
+                &self.close.actor,
+                &self.close.canonical_ref,
+            )? {
+                aw_store::HarnessActivationStart::Replay(receipt) => return Ok(receipt),
+                aw_store::HarnessActivationStart::Prepared(activation) => activation,
+            };
             self.wake.require_idle()?;
             // A self-MCP call during a Turn fails before enqueue instead of
             // waiting for its own caller to finish.
@@ -135,11 +117,7 @@ impl aw_host::HarnessActivator for DriverHarnessActivator {
                 self.wake
                     .sender
                     .try_send(DriverCommand::Harness(Box::new(HarnessCommand {
-                        operation: HarnessOperation::Activate {
-                            operation_key: operation_key.to_owned(),
-                            request: request.clone(),
-                            reply,
-                        },
+                        operation: HarnessOperation::Activate { activation, reply },
                         preparation,
                     })));
             (receiver, sent)
@@ -633,25 +611,10 @@ fn drive(
                                 )
                             }));
                         }
-                        HarnessOperation::Activate {
-                            operation_key,
-                            request,
-                            reply,
-                        } => {
-                            let _ = reply.send(context.and_then(|context| match prepared {
-                                Some(prepared) => harnesses.activate_prepared(
-                                    &context,
-                                    &operation_key,
-                                    &request,
-                                    prepared,
-                                    &mut agent,
-                                ),
-                                None => harnesses.activate_installed(
-                                    &context,
-                                    &operation_key,
-                                    &request,
-                                    &mut agent,
-                                ),
+                        HarnessOperation::Activate { activation, reply } => {
+                            let _ = reply.send(context.and_then(|context| {
+                                harnesses
+                                    .resume_activation(&context, activation, prepared, &mut agent)
                             }));
                         }
                     }
