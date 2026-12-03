@@ -13,8 +13,10 @@ in `aw-tools`: return the complete page when it fits, otherwise report the raw
 continuation and credit only the represented bytes. No change to retention or
 ACK authority. See the [live TODO](../plans/live-programmable-harness-2026-11-28/TODO.md#shared-retained-job-page-rendering)
 for the regression and results. The native history consumer now uses
-`JobsHistoryRead` and `JobsGet` through the same scoped Read port. Next candidate:
-check Agent-root history packing when one more row fits but its cursor does not.
+`JobsHistoryRead` and `JobsGet` through the same scoped Read port. Agent-root
+history backs up by whole records to fit its cursor; exact Turns never return a
+cursor they cannot resume. Next: the latest-result path still builds a JSON row
+and ignores a supplied history cursor.
 
 ## Auxiliary Prompt admission and cancellation — 2026-12-03
 

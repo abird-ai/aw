@@ -1021,7 +1021,7 @@ impl Router {
         disclosure: [u8; 32],
         index: usize,
     ) -> Result<String> {
-        let payload = serde_json::to_vec(&json!({
+        let mut payload = serde_json::to_vec(&json!({
             "v": 1u8,
             "r": canonical,
             "s": selection,
@@ -1029,13 +1029,8 @@ impl Router {
             "i": index,
         }))
         .map_err(|_| Error::Protocol("cannot encode Agent history cursor"))?;
-        let mut bytes = payload.clone();
-        bytes.extend_from_slice(&self.cursor_mac(&payload));
-        let encoded = URL_SAFE_NO_PAD.encode(bytes);
-        if encoded.len() > MAX_CURSOR_BYTES {
-            return Err(Error::Limit("Agent history cursor exceeds bound"));
-        }
-        Ok(encoded)
+        payload.extend_from_slice(&self.cursor_mac(&payload));
+        Ok(URL_SAFE_NO_PAD.encode(payload))
     }
 
     fn decode_cursor(
@@ -1413,37 +1408,51 @@ impl Router {
         let budget = ctx
             .result_budget_bytes
             .min(aw_agent_core::tool::MAX_TOOL_RESULT_BYTES);
-        let mut lines = Vec::new();
-        let mut index = start;
-        while index < records.len() && lines.len() < record_limit {
-            let line = serde_json::to_string(&records[index])
+        let mut content = String::new();
+        let mut end = start;
+        for record in records[start..].iter().take(record_limit) {
+            let line = serde_json::to_string(record)
                 .map_err(|_| Error::Protocol("cannot encode Agent history record"))?;
-            let candidate_len =
-                lines.iter().map(String::len).sum::<usize>() + lines.len() + line.len();
-            if candidate_len > budget {
+            if content.len() + usize::from(!content.is_empty()) + line.len() > budget {
                 break;
             }
-            lines.push(line);
-            index += 1;
+            if content.is_empty() {
+                content = line;
+            } else {
+                content.push('\n');
+                content.push_str(&line);
+            }
+            end += 1;
         }
-        if lines.is_empty() && index < records.len() {
+        if end == records.len() {
+            return Ok(ToolOutput::text(content));
+        }
+        if end == start {
             return Err(Error::Limit(
                 "one Agent history record cannot fit Tool result budget",
             ));
         }
-        if index < records.len() {
-            let cursor = self.encode_cursor(canonical, &selection, disclosure, index)?;
-            let marker = format!("more cursor={cursor}");
-            let candidate_len =
-                lines.iter().map(String::len).sum::<usize>() + lines.len() + marker.len();
-            if candidate_len > budget {
-                return Err(Error::Limit(
-                    "Agent history continuation cannot fit Tool result budget",
-                ));
-            }
-            lines.push(marker);
+        if matches!(target, Target::Turn { .. }) {
+            return Err(Error::Limit("exact Turn history does not fit one page"));
         }
-        Ok(ToolOutput::text(lines.join("\n")))
+
+        // Compact JSON escapes embedded newlines: each LF starts one whole record.
+        const MORE: &str = "\nmore cursor=";
+        loop {
+            let cursor = self.encode_cursor(canonical, &selection, disclosure, end)?;
+            if cursor.len() <= MAX_CURSOR_BYTES
+                && content.len() + MORE.len() + cursor.len() <= budget
+            {
+                content.push_str(MORE);
+                content.push_str(&cursor);
+                return Ok(ToolOutput::text(content));
+            }
+            let last = content.rfind('\n').ok_or(Error::Limit(
+                "Agent history continuation cannot fit Tool result budget",
+            ))?;
+            content.truncate(last);
+            end -= 1;
+        }
     }
 
     fn children_owner<'a>(
@@ -4001,26 +4010,19 @@ mod tests {
         );
 
         ctx.result_budget_bytes = aw_agent_core::tool::MAX_TOOL_RESULT_BYTES;
-        let filter = json!({"messages":true});
-        let first_page = router
-            .read(
-                &ctx,
-                AgentJobRead {
-                    reference: ".".into(),
-                    view: None,
-                    filter: Some(filter.clone()),
-                    cursor: None,
-                    limit: 1,
-                    wait_ms: 0,
-                },
-            )
-            .await
-            .unwrap()
-            .unwrap();
+        let page = |limit, cursor| AgentJobRead {
+            reference: ".".into(),
+            view: None,
+            filter: Some(json!({"messages":true})),
+            cursor,
+            limit,
+            wait_ms: 0,
+        };
+        let first_page = router.read(&ctx, page(1, None)).await.unwrap().unwrap();
         let mut lines = first_page.content.lines();
-        let first_record = lines.next().expect("one history record");
-        assert!(first_record.contains(r#""kind":"message""#));
-        let first_record: Value = serde_json::from_str(first_record).unwrap();
+        let first_line = lines.next().expect("one history record");
+        let first_record: Value = serde_json::from_str(first_line).unwrap();
+        assert_eq!(first_record["kind"], "message");
         assert_eq!(
             first_record["provenance"]["original_agent"],
             Router::canonical(&binding)
@@ -4038,25 +4040,33 @@ mod tests {
             .to_owned();
 
         let next_page = router
-            .read(
-                &ctx,
-                AgentJobRead {
-                    reference: ".".into(),
-                    view: None,
-                    filter: Some(filter.clone()),
-                    cursor: Some(cursor.clone()),
-                    limit: 1,
-                    wait_ms: 0,
-                },
-            )
+            .read(&ctx, page(1, Some(cursor.clone())))
             .await
             .unwrap()
             .unwrap();
-        assert!(next_page
-            .content
-            .lines()
-            .next()
-            .is_some_and(|line| { line.contains(r#""kind":"message""#) }));
+        let second = next_page.content.lines().next().unwrap();
+        assert!(second.contains(r#""role":"assistant""#));
+
+        // One byte short of two rows plus the marker: return the resumable first row.
+        ctx.result_budget_bytes = first_page.content.len() + second.len();
+        assert_eq!(
+            router.read(&ctx, page(2, None)).await.unwrap().unwrap(),
+            first_page
+        );
+
+        // Exact Turns do not accept cursors. Return all records at exact fit, or a limit.
+        let turn_page = |limit| AgentJobRead {
+            reference: format!("{}/t:1", Router::canonical(&binding)),
+            ..page(limit, None)
+        };
+        let expected = format!("{first_line}\n{second}");
+        ctx.result_budget_bytes = expected.len();
+        let whole = router.read(&ctx, turn_page(2)).await.unwrap().unwrap();
+        assert_eq!(whole.content, expected);
+        assert!(matches!(
+            router.read(&ctx, turn_page(1)).await,
+            Err(Error::Limit(_))
+        ));
 
         assert!(
             router

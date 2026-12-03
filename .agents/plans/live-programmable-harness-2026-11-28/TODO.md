@@ -79,8 +79,10 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 
 ### Native Jobs history reads
 
-- [x] `JobsHistoryRead` requests messages or redacted Tool calls through the existing typed Read port. The wire adapter borrows validated fields until the router needs ownership. No new grants, registration or journal format.
+- [x] `80a1bae` — `JobsHistoryRead` requests messages or redacted Tool calls through the existing typed Read port. The wire adapter borrows validated fields until the router needs ownership. No new grants, registration or journal format.
 - Locked/offline: `aw-cli --test jobs_list` (15) and `aw-tools-adapter --lib` (359) passed. The SQLite consumer checks persisted sibling arguments, grant revocation and a two-page Agent message read. Strict all-features Clippy for the affected libraries and Jobs integration passed.
+
+- [x] Agent-root history keeps the longest whole-record prefix that fits with its cursor; exact Turns return all selected rows or a limit, never an unusable cursor. The existing SQLite test reproduced the one-byte-short failure on `80a1bae`. Locked/offline: CLI library `agent_jobs::tests::` (7), `--test jobs_list` (15) and strict affected Clippy passed.
 
 ### `414e127` — routing classifier disclosure and settlement
 
