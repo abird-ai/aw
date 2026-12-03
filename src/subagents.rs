@@ -315,67 +315,77 @@ impl TurnJournal for BudgetJournal {
         self.inner.begin(start)
     }
     fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
-        Box::pin(async move {
-            if let JournalEntry::InvocationStarted {
-                ordinal, identity, ..
-            } = &entry
-            {
+        match entry {
+            JournalEntry::InvocationStarted {
+                ordinal,
+                identity,
+                tool_declarations,
+            } => Box::pin(async move {
+                let session = self.inner.session_id();
                 self.store.reserve_delegation_model_attempt(
                     &self.actor,
                     &self.root_id,
-                    self.inner.session_id(),
+                    session,
                     turn_id,
-                    *ordinal,
-                    identity,
+                    ordinal,
+                    &identity,
                 )?;
-                if let Err(error) = self.store.consume_delegation_continuation_for_turn(
-                    &self.actor,
-                    self.inner.session_id(),
-                    turn_id,
-                ) {
-                    let detail = format!(
-                        "continuation conversion failed after model-attempt reservation: {error}"
-                    );
-                    let bounded = detail.chars().take(2048).collect::<String>();
+                let mark_unknown = |stage: &str, error: &Error| {
+                    let bounded = format!("{stage}: {error}")
+                        .chars()
+                        .take(2048)
+                        .collect::<String>();
                     let _ = self.store.mark_delegation_model_attempt_unknown(
                         &self.actor,
                         &self.root_id,
-                        self.inner.session_id(),
+                        session,
                         turn_id,
-                        *ordinal,
+                        ordinal,
                         &bounded,
                     );
-                    return Err(error);
-                }
-            }
-            if let Err(error) = self.inner.append(turn_id, entry.clone()).await {
-                if let JournalEntry::InvocationStarted { ordinal, .. } = &entry {
-                    let detail = format!(
-                        "ordinary invocation intent failed after budget reservation: {error}"
-                    );
-                    let bounded = detail.chars().take(2048).collect::<String>();
-                    let _ = self.store.mark_delegation_model_attempt_unknown(
-                        &self.actor,
-                        &self.root_id,
-                        self.inner.session_id(),
+                };
+                self.store
+                    .consume_delegation_continuation_for_turn(&self.actor, session, turn_id)
+                    .inspect_err(|error| {
+                        mark_unknown(
+                            "continuation conversion failed after model-attempt reservation",
+                            error,
+                        );
+                    })?;
+                let intent = JournalEntry::InvocationStarted {
+                    ordinal,
+                    identity,
+                    tool_declarations,
+                };
+                self.inner
+                    .append(turn_id, intent)
+                    .await
+                    .inspect_err(|error| {
+                        mark_unknown(
+                            "ordinary invocation intent failed after budget reservation",
+                            error,
+                        );
+                    })
+            }),
+            JournalEntry::InvocationFinished { record } => Box::pin(async move {
+                self.inner
+                    .append(
                         turn_id,
-                        *ordinal,
-                        &bounded,
-                    );
-                }
-                return Err(error);
-            }
-            if let JournalEntry::InvocationFinished { record } = &entry {
+                        JournalEntry::InvocationFinished {
+                            record: record.clone(),
+                        },
+                    )
+                    .await?;
                 self.store.finish_delegation_model_attempt(
                     &self.actor,
                     &self.root_id,
                     self.inner.session_id(),
                     turn_id,
-                    record,
-                )?;
-            }
-            Ok(())
-        })
+                    &record,
+                )
+            }),
+            entry => self.inner.append(turn_id, entry),
+        }
     }
     fn finish<'a>(&'a self, turn: aw_agent_core::Turn) -> JournalFuture<'a, ()> {
         self.inner.finish(turn)

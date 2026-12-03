@@ -59,7 +59,9 @@ Accepted; the next live drive uses the admitted payer once. Actor-owner suite: 4
 The child budget journal now holds the original SQLite handle directly, uses
 its Session ID for accounting and forwards the caller's identity and segment.
 Before the fix its context check passed without an admitted segment; now it
-refuses. Stable-child and whole-graph tests and the all-features CLI check passed.
+refuses (`c2a2103`). Assistant/Tool journal writes now move the original entry
+without a wrapper future or payload clone. Stable-child, whole-graph and
+recursive-budget tests and the all-features CLI check passed.
 
 The transient delegate still fails the Envelope check. Its constructor creates
 and starts a fresh child in one call; there is no owner approval step for that
