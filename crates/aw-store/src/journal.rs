@@ -1141,7 +1141,7 @@ impl SessionHandle {
                 true,
             )?;
         }
-        context::authorize_model_context_with_source(
+        let mut pending = context::authorize_model_context_with_source(
             &tx,
             &self.session,
             &b,
@@ -1207,8 +1207,6 @@ impl SessionHandle {
                 "session tree limit reached; export and start another session",
             ));
         }
-        let mut pending =
-            context::apply::pending_context(&tx, &start.identity.actor, &self.session, &b)?;
         if let Some(expected) = capture {
             let current = context::apply::pending_capture(
                 &tx,
@@ -2413,6 +2411,7 @@ impl TurnJournal for SessionHandle {
                     source.as_ref(),
                     context::ModelContextScope::Pending,
                 )
+                .map(drop)
             })
             .await
             .map_err(|_| Error::Storage("context destination gate worker failed"))?
@@ -2495,17 +2494,17 @@ impl TurnJournal for SessionHandle {
     ) -> JournalFuture<'a, Vec<aw_agent_core::ContextBlock>> {
         let this = self.clone();
         let identity = identity.clone();
-        let actor = identity.actor.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let source = crate::sandbox_owner::execution::read(
                     this.source_execution.as_ref(),
                     &this.store,
                 )?;
-                let c = this.store.connection()?;
-                let b = branch_in(&c, &this.session, &this.branch()?.id)?;
-                context::authorize_model_context_with_source(
-                    &c,
+                let mut c = this.store.connection()?;
+                let tx = db(c.transaction())?;
+                let b = branch_in(&tx, &this.session, &this.branch()?.id)?;
+                let blocks = context::authorize_model_context_with_source(
+                    &tx,
                     &this.session,
                     &b,
                     &identity,
@@ -2513,7 +2512,8 @@ impl TurnJournal for SessionHandle {
                     source.as_ref(),
                     context::ModelContextScope::Pending,
                 )?;
-                context::apply::pending_context(&c, &actor, &this.session, &b)
+                db(tx.commit())?;
+                Ok(blocks)
             })
             .await
             .map_err(|_| Error::Storage("identity-aware attachment worker failed"))?
@@ -2563,7 +2563,7 @@ impl TurnJournal for SessionHandle {
                     &identity,
                     segment.as_ref(),
                 )?;
-                context::authorize_model_context_with_source(
+                let blocks = context::authorize_model_context_with_source(
                     &tx,
                     &this.session,
                     &b,
@@ -2572,8 +2572,6 @@ impl TurnJournal for SessionHandle {
                     source.as_ref(),
                     context::ModelContextScope::Pending,
                 )?;
-                let blocks =
-                    context::apply::pending_context(&tx, &identity.actor, &this.session, &b)?;
                 let capture = context::apply::pending_capture(
                     &tx,
                     &identity.actor,

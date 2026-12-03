@@ -1390,6 +1390,7 @@ pub(crate) fn authorize_model_context_for_participation(
         None,
         ModelContextScope::Pending,
     )
+    .map(drop)
 }
 
 #[derive(Clone, Copy)]
@@ -1398,8 +1399,8 @@ pub(crate) enum ModelContextScope {
     Admitted,
 }
 
-/// Retain the same disclosure, context and participation checks; only the
-/// exact source execution owner can replace the ambient layout refusal.
+/// Return the pending blocks covered by this authorization. Admitted work
+/// uses its original prompt, never newly pending attachments.
 pub(crate) fn authorize_model_context_with_source(
     c: &Connection,
     session: &str,
@@ -1408,7 +1409,7 @@ pub(crate) fn authorize_model_context_with_source(
     action: crate::SessionParticipationAction,
     source: Option<&crate::sandbox_owner::execution::SandboxExecutionGuard<'_>>,
     scope: ModelContextScope,
-) -> Result<()> {
+) -> Result<Vec<ContextBlock>> {
     match authorize(c, session, &identity.actor, true) {
         Ok(()) => {}
         Err(Error::Denied(_)) => {
@@ -1451,7 +1452,7 @@ fn authorize_model_context_after_append_authorized(
     identity: &aw_agent_core::InvocationIdentity,
     source: Option<&crate::sandbox_owner::execution::SandboxExecutionGuard<'_>>,
     scope: ModelContextScope,
-) -> Result<()> {
+) -> Result<Vec<ContextBlock>> {
     match source {
         Some(source) => source.require_in(c, &identity.actor, session, &branch.id, false)?,
         None => crate::sandbox_owner::require_execution_in(c, session)?,
@@ -1470,11 +1471,13 @@ fn authorize_model_context_after_append_authorized(
             sha256: digest(&n)?,
         });
     }
-    match scope {
+    let pending = match scope {
         ModelContextScope::Pending => {
-            for block in apply::pending_context(c, &identity.actor, session, branch)? {
+            let pending = apply::pending_context(c, &identity.actor, session, branch)?;
+            for block in &pending {
                 refs.extend(artifact_refs(c, &block.artifact_id)?);
             }
+            pending
         }
         ModelContextScope::Admitted => {
             // Only the original active prompt owns this exact selected closure.
@@ -1490,14 +1493,16 @@ fn authorize_model_context_after_append_authorized(
                     "admitted context requires its active original prompt",
                 ));
             }
+            Vec::new()
         }
-    }
+    };
     if refs.len() > MAX_DEPENDENCIES * 2 {
         return Err(Error::Limit("model source closure exceeded"));
     }
     check_sources(c, &identity.actor, &refs)?;
     source_use(c, &identity.actor, &refs, Some(&identity.account_id))?;
-    ensure_reviewed_sources(c, &refs)
+    ensure_reviewed_sources(c, &refs)?;
+    Ok(pending)
 }
 pub(crate) fn ensure_reviewed_sources(c: &Connection, refs: &[EvidenceRef]) -> Result<()> {
     for s in refs {
