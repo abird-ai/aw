@@ -238,8 +238,7 @@ async fn control_result(
 async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_work() {
     use aw_control::{
         ActivateHarnessRequest, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
-        HarnessActivationBoundary, HarnessDefinition, HarnessLimits, ObservationOutcome,
-        ObservationValue,
+        HarnessActivationBoundary, ObservationOutcome, ObservationValue,
     };
     let actor = PrincipalId::new("internal:fixture:root-driver").unwrap();
     let directory = crate::test_support::temp_dir("root-driver");
@@ -331,44 +330,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap();
     let service = aw_host::Service::from_store(store.clone());
     let context = aw_host::CallContext::from_trusted_host(&actor, &canonical, &project).unwrap();
-    let components = [
-        ComponentRole::Context,
-        ComponentRole::Strategy,
-        ComponentRole::Route,
-        ComponentRole::Toolset,
-    ]
-    .map(|role| ComponentRef {
-        role,
-        owner: "fixture.driver".into(),
-        id: "original".into(),
-        revision: "native-v1".into(),
-        contract_version: 1,
-    });
-    let mut definition = HarnessDefinition {
-        definition_schema: 2,
-        hooks: Some(vec![]),
-        name: "native root driver".into(),
-        instructions: vec!["Original driver instructions.".into()],
-        context: components[0].clone(),
-        strategy: components[1].clone(),
-        route: components[2].clone(),
-        toolset: components[3].clone(),
-        limits: HarnessLimits {
-            max_model_rounds: 32,
-            max_tool_calls: 128,
-            max_children: 64,
-            max_depth: 8,
-            max_output_bytes: 32 * 1024,
-        },
-        settings: Default::default(),
-        components: components
-            .into_iter()
-            .map(|component| ComponentBinding {
-                component,
-                dependencies: vec![],
-            })
-            .collect(),
-    };
+    let mut definition = crate::actor_owner::fixture_harness_definition();
     let context_ref = definition.context.clone();
     let next_context_ref = ComponentRef {
         id: "alternative".into(),
@@ -1406,6 +1368,24 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         "historical replay stays observational during a Turn"
     );
     let pending = send(&client, &canonical, "root-five", "fifth").await;
+    // While the fourth Input owns its provider call, publish (don't install)
+    // the next selection. The old generation cannot span a second replacement.
+    let mut successor = ActivateHarnessRequest {
+        expected_binding: 9.into(),
+        ..activation_request.clone()
+    };
+    let aw_store::HarnessActivationStart::Prepared(change) = store
+        .host_harness_activate_prepare(&actor, &canonical, "driver-busy-publish", &successor)
+        .unwrap()
+    else {
+        panic!("expected fresh publication")
+    };
+    change.commit().unwrap();
+    successor.expected_binding = 10.into();
+    assert!(matches!(
+        store.host_harness_activate_prepare(&actor, &canonical, "driver-busy-again", &successor),
+        Err(Error::Conflict(_))
+    ));
     let active_ref = format!("{canonical}/t:4");
     let active: ObservationOutcome = serde_json::from_value(
         control_result(
@@ -1491,7 +1471,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         activated
     );
     let mut stopped_request = activation_request.clone();
-    stopped_request.expected_binding = DecimalU64::new(9);
+    stopped_request.expected_binding = DecimalU64::new(10);
     stopped_request.revision = original_harness.revision.clone();
     assert!(activator
         .activate("driver-native-stopped", &stopped_request)
@@ -1502,7 +1482,13 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             .unwrap()
             .unwrap()
             .binding_revision,
-        9
+        10
+    );
+    assert_eq!(
+        store
+            .host_harness_for_turn(&actor, &canonical, &format!("{canonical}/t:4"))
+            .unwrap(),
+        Some(fourth_pin)
     );
     assert_eq!(resolver_calls.load(Ordering::SeqCst), 10);
     assert!(service

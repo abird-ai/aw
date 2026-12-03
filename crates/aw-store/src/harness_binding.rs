@@ -25,6 +25,77 @@ impl HarnessBinding {
     }
 }
 
+// At most one dispatch per Session. Missing after drop or restart.
+pub(crate) struct LiveInput {
+    pub request: String,
+    pub segment: aw_agent_core::AuthoritySegment,
+}
+pub(crate) type LiveInputs = std::collections::BTreeMap<String, LiveInput>;
+
+/// Retain only while driving the original verified Input. Drop withdraws the
+/// live witness; it neither settles nor replays the durable dispatch.
+#[must_use]
+pub struct HarnessInputDispatch {
+    store: SessionStore,
+    session: String,
+}
+
+impl Drop for HarnessInputDispatch {
+    fn drop(&mut self) {
+        if let Ok(mut live) = self.store.inner.harness_inputs.lock() {
+            live.remove(&self.session);
+        }
+    }
+}
+
+impl SessionStore {
+    fn live_harness_inputs(&self) -> Result<std::sync::MutexGuard<'_, LiveInputs>> {
+        self.inner
+            .harness_inputs
+            .lock()
+            .map_err(|_| Error::Storage("live harness Input lock poisoned"))
+    }
+
+    /// Scoped counterpart to the original local owner's Accepted → Dispatching
+    /// transition. A second runner cannot issue a witness from an old receipt.
+    pub fn dispatch_harness_input(
+        &self,
+        owner: &PrincipalId,
+        input: &crate::ActorInputAdmission,
+        segment: aw_agent_core::AuthoritySegment,
+    ) -> Result<HarnessInputDispatch> {
+        use crate::InputAdmissionState::{Accepted, Dispatching};
+        segment.validate()?;
+        if !input.request_id.starts_with("qi_")
+            || input.participant.is_some()
+            || segment.evidence.is_some()
+            || segment.ordinal != 1
+            || segment.boundary != aw_agent_core::AuthorityBoundaryKind::Input
+            || segment.boundary_id != format!("input:{}:{}", input.message_id, input.message_id)
+        {
+            return Err(Error::Conflict(
+                "harness dispatch requires its original queued Input segment",
+            ));
+        }
+        let mut live = self.live_harness_inputs()?;
+        if live.contains_key(&input.session_id) {
+            return Err(Error::Conflict("harness Input already dispatching"));
+        }
+        self.actor_input_transition(owner, input, Accepted, Dispatching)?;
+        live.insert(
+            input.session_id.clone(),
+            LiveInput {
+                request: input.request_id.clone(),
+                segment,
+            },
+        );
+        Ok(HarnessInputDispatch {
+            store: self.clone(),
+            session: input.session_id.clone(),
+        })
+    }
+}
+
 /// Original publication is recovered before any native preparation.
 pub enum HarnessActivationStart {
     Replay(aw_control::HarnessActivationReceipt),
@@ -59,6 +130,8 @@ impl PreparedHarnessActivation {
     }
 
     pub fn commit(self) -> Result<HarnessActivationCommit> {
+        // The dispatch cannot withdraw between its check and the binding CAS.
+        let live = self.store.live_harness_inputs()?;
         let mut connection = self.store.connection()?;
         let transaction = db(connection
             .conn
@@ -77,6 +150,7 @@ impl PreparedHarnessActivation {
         let (scope, expected, next) = activation_state_in(
             &transaction,
             connection.process.as_ref(),
+            &live,
             &self.caller,
             &self.request,
         )?;
@@ -116,6 +190,7 @@ impl PreparedHarnessActivation {
 fn activation_state_in(
     connection: &Connection,
     process: Option<&crate::coordination::ProcessIdentity>,
+    live: &LiveInputs,
     caller: &PrincipalId,
     request: &aw_control::ActivateHarnessRequest,
 ) -> Result<(harness::Scope, HarnessExecutionPin, HarnessExecutionPin)> {
@@ -147,9 +222,14 @@ fn activation_state_in(
         binding_revision: expected.binding_revision + 1,
     };
     next.validate()?;
-    let running =
-        overlapping_operation_in(connection, agent, process, writer.writer_epoch, &expected)?;
-    actor_queue::require_settled_queue_in(connection, &scope.session)?;
+    let running = overlapping_operation_in(
+        connection,
+        agent,
+        process,
+        writer.writer_epoch,
+        &expected,
+        live.get(&scope.session),
+    )?;
     require_activation_quiescence_in(
         connection,
         &scope.session,
@@ -168,9 +248,11 @@ fn overlapping_operation_in(
     process: Option<&crate::coordination::ProcessIdentity>,
     writer_epoch: u64,
     replacing: &HarnessExecutionPin,
+    live: Option<&LiveInput>,
 ) -> Result<Option<String>> {
     let branch = crate::branch_in(connection, agent.session, agent.branch)?;
     let Some(run) = branch.active_run else {
+        actor_queue::require_queue_boundary_in(connection, agent.session, None)?;
         return Ok(None);
     };
     let process = process.ok_or(Error::Conflict(
@@ -206,6 +288,11 @@ fn overlapping_operation_in(
     .ok_or(Error::Conflict(
         "active Turn cannot span this harness activation",
     ))?;
+    actor_queue::require_queue_boundary_in(
+        connection,
+        agent.session,
+        live.map(|input| (run.as_str(), process, input)),
+    )?;
     Ok(Some(operation))
 }
 
@@ -767,6 +854,7 @@ impl SessionStore {
         operation_key: &str,
         request: &aw_control::ActivateHarnessRequest,
     ) -> Result<HarnessActivationStart> {
+        let live = self.live_harness_inputs()?;
         let mut connection = self.connection()?;
         let transaction = db(connection.conn.transaction())?;
         let operation = host_operation::HostHarnessActivationOperation::prepare(
@@ -780,8 +868,13 @@ impl SessionStore {
             db(transaction.commit())?;
             return Ok(HarnessActivationStart::Replay(receipt));
         }
-        let (_, expected, next) =
-            activation_state_in(&transaction, connection.process.as_ref(), caller, request)?;
+        let (_, expected, next) = activation_state_in(
+            &transaction,
+            connection.process.as_ref(),
+            &live,
+            caller,
+            request,
+        )?;
         db(transaction.commit())?;
         Ok(HarnessActivationStart::Prepared(
             PreparedHarnessActivation {

@@ -181,7 +181,8 @@ pub use event_subscription::{
 pub use extension_secret::{SecretSettingScope, SecretSettingState, SecretSettingView};
 use fs2::FileExt;
 pub use harness_binding::{
-    HarnessActivationCommit, HarnessActivationStart, HarnessBinding, PreparedHarnessActivation,
+    HarnessActivationCommit, HarnessActivationStart, HarnessBinding, HarnessInputDispatch,
+    PreparedHarnessActivation,
 };
 pub use history_owner::turn_order::TurnTimelineStatus;
 pub use history_owner::{AgentHistoryForkAccess, CommittedTurnFact, TurnFactProvenance};
@@ -421,6 +422,7 @@ pub(crate) struct Inner {
     _lock: Option<File>,
     pub state_dir: Option<PathBuf>,
     process: Mutex<Option<coordination::ProcessIdentity>>,
+    harness_inputs: Mutex<harness_binding::LiveInputs>,
     /// AW-P6-10N: retain the original owner-private OS vault barrier for the
     /// FULL original maintenance lease lifetime (not merely SQL admission).
     /// Guarded with the existing SessionStore Arc so clones cannot silently
@@ -1202,6 +1204,7 @@ impl SessionStore {
                 _lock: Some(lock),
                 state_dir: Some(directory),
                 process: Mutex::new(Some(process)),
+                harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
                 mode: StoreMode::OwnerLock,
                 heartbeat_stop: None,
@@ -1271,6 +1274,7 @@ impl SessionStore {
                 _lock: Some(lock),
                 state_dir: Some(directory),
                 process: Mutex::new(Some(process)),
+                harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
                 mode: StoreMode::TrustedLocalDirect,
                 heartbeat_stop: Some(heartbeat_stop),
@@ -1307,6 +1311,7 @@ impl SessionStore {
                 _lock: None,
                 state_dir: None,
                 process: Mutex::new(None),
+                harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
                 mode: StoreMode::InMemory,
                 heartbeat_stop: None,
@@ -1333,6 +1338,7 @@ impl SessionStore {
                 _lock: None,
                 state_dir: Some(directory.to_owned()),
                 process: Mutex::new(Some(process)),
+                harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
                 mode: StoreMode::TrustedLocalDirect,
                 heartbeat_stop: None,

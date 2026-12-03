@@ -17,7 +17,7 @@ use getrandom::fill;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 const ACTION: &str = "actor.queue";
@@ -566,7 +566,21 @@ fn idle_turn(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u6
     Ok(current.next_turn)
 }
 
-fn require_settled_effects(c: &rusqlite::Connection, session: &str) -> Result<()> {
+/// Latest immutable fact per request without copying old receipts.
+fn current_facts<'a, T>(
+    facts: &'a [T],
+    id: impl Fn(&'a T) -> &'a str + 'a,
+) -> impl Iterator<Item = &'a T> {
+    let mut seen = BTreeSet::new();
+    facts.iter().rev().filter(move |fact| seen.insert(id(fact)))
+}
+
+/// A single unsettled Input may own the current Run. Hazards and Controls
+/// remain unconditional fences, including when publishing a successor.
+fn unsettled_input_in(
+    c: &rusqlite::Connection,
+    session: &str,
+) -> Result<Option<crate::ActorInputFact>> {
     let hazardous: Option<i64> = db(c.query_row(
         "SELECT 1 FROM hazards WHERE session_id=?1 AND state IN ('running','needs_inspection') LIMIT 1",
         params![session], |r| r.get(0),
@@ -576,30 +590,32 @@ fn require_settled_effects(c: &rusqlite::Connection, session: &str) -> Result<()
             "queue receiver has unresolved effect hazards",
         ));
     }
-    let mut previous = BTreeMap::new();
-    for fact in actor_admission::events(c, session)? {
-        previous.insert(fact.admission.request_id.clone(), fact.state);
-    }
-    if previous.values().any(|state| state.needs_inspection()) {
-        return Err(Error::Conflict(
-            "unsettled Actor Input forbids queue delivery",
-        ));
-    }
-    let mut controls = BTreeMap::new();
-    for fact in actor_control::events(c, session)? {
-        controls.insert(fact.admission.request_id.clone(), fact.state);
-    }
-    if controls.values().any(|state| state.needs_inspection()) {
+    if current_facts(&actor_control::events(c, session)?, |f| {
+        &f.admission.request_id
+    })
+    .any(|f| f.state.needs_inspection())
+    {
         return Err(Error::Conflict(
             "uncertain Actor Control forbids queue delivery",
         ));
     }
-    Ok(())
+    let inputs = actor_admission::events(c, session)?;
+    let mut unresolved =
+        current_facts(&inputs, |f| &f.admission.request_id).filter(|f| f.state.needs_inspection());
+    let input = unresolved.next();
+    if unresolved.next().is_some() {
+        return Err(Error::Conflict("multiple unsettled Actor Inputs"));
+    }
+    Ok(input.cloned())
 }
 
 fn safe_to_claim(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u64> {
     let turn = idle_turn(c, session, branch)?;
-    require_settled_effects(c, session)?;
+    if unsettled_input_in(c, session)?.is_some() {
+        return Err(Error::Conflict(
+            "unsettled Actor Input forbids queue delivery",
+        ));
+    }
     Ok(turn)
 }
 
@@ -613,17 +629,70 @@ pub(crate) fn require_structural_quiescence_in(
     branch: &str,
 ) -> Result<()> {
     idle_turn(c, session, branch)?;
-    require_settled_queue_in(c, session)
+    require_queue_boundary_in(c, session, None)
 }
 
-pub(crate) fn require_settled_queue_in(c: &rusqlite::Connection, session: &str) -> Result<()> {
-    require_settled_effects(c, session)?;
-    if latest(&events(c, session)?)
-        .values()
-        .any(|fact| matches!(fact.state, QueueState::Claimed | QueueState::Accepted))
-    {
-        return Err(Error::Conflict(
+pub(crate) fn require_queue_boundary_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    overlapping: Option<(
+        &str,
+        &crate::coordination::ProcessIdentity,
+        &crate::harness_binding::LiveInput,
+    )>,
+) -> Result<()> {
+    let input = unsettled_input_in(c, session)?;
+    let queue = events(c, session)?;
+    let mut unresolved = current_facts(&queue, |f| &f.request.request_id)
+        .filter(|fact| matches!(fact.state, QueueState::Claimed | QueueState::Accepted));
+    match (unresolved.next(), input, overlapping) {
+        (None, None, _) => Ok(()),
+        (Some(queue), Some(fact), Some((run, process, live)))
+            if unresolved.next().is_none()
+                && queue.state == QueueState::Accepted
+                && queue.request.recipient_site == "local"
+                && fact.state == actor_admission::InputAdmissionState::Dispatching
+                && live.request == fact.admission.request_id
+                && fact.admission.participant.is_none()
+                && fact.sponsorship.is_none()
+                && queued_input_request_id(session, &queue.request.request_id)
+                    == fact.admission.request_id =>
+        {
+            require_input_claim(
+                queue,
+                &fact.admission,
+                &process.process_id,
+                process.store_generation,
+            )?;
+            require_provider_input_in(c, run, &fact.admission, &live.segment)
+        }
+        _ => Err(Error::Conflict(
             "Actor queue still has unresolved execution custody",
+        )),
+    }
+}
+
+// A Dispatching fact alone can be a parked Prompt. Match the live provider
+// attempt's journaled authority segment to the exact original Queue message.
+fn require_provider_input_in(
+    c: &rusqlite::Connection,
+    run: &str,
+    input: &crate::ActorInputAdmission,
+    expected: &aw_agent_core::AuthoritySegment,
+) -> Result<()> {
+    let eligible: bool = db(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs r
+         WHERE r.id=?1 AND r.session_id=?2 AND r.branch_id=?3 AND r.turn_id=?4
+           AND r.produced_from_head=?5 AND r.produced_from_revision=?6 AND r.produced_from_writer_epoch=?7
+           AND EXISTS(SELECT 1 FROM invocation_receipts WHERE run_id=r.id AND state='started')
+           AND NOT EXISTS(SELECT 1 FROM invocation_receipts WHERE run_id=r.id AND state='unknown'))",
+        params![run, input.session_id, input.branch_id, input.turn_id, input.branch_head,
+            input.branch_revision, input.writer_epoch],
+        |row| row.get(0),
+    ))?;
+    if !eligible || crate::journal::latest_segment_in(c, run)?.as_ref() != Some(expected) {
+        return Err(Error::Conflict(
+            "queued Input differs from the active provider Run",
         ));
     }
     Ok(())

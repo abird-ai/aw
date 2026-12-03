@@ -3637,6 +3637,11 @@ impl Service {
             change: self.change.clone(),
             finished: false,
         };
+        let track_harness = agent.harness_execution_pin().is_some()
+            && admission.request_id.starts_with("qi_")
+            && admission.participant.is_none()
+            && self.source_execution.is_none();
+        let dispatch = std::sync::OnceLock::new();
         let proof = |message: &ActorMessage, turn: u64| -> Result<()> {
             if message.kind != Kind::Input
                 || message.to != self.actor
@@ -3663,11 +3668,27 @@ impl Service {
                     "Actor Input has no exact SQLite acceptance receipt",
                 ));
             }
-            self.transition_input(
-                &admission,
-                InputAdmissionState::Accepted,
-                InputAdmissionState::Dispatching,
-            )?;
+            if track_harness {
+                use aw_agent_core::control::AgentStepGate;
+                let segment = self
+                    .controller
+                    .authority_segment(turn)?
+                    .ok_or(Error::Conflict(
+                        "verified Actor Input missing its authority segment",
+                    ))?;
+                dispatch
+                    .set(
+                        self.store
+                            .dispatch_harness_input(&self.owner, &admission, segment)?,
+                    )
+                    .map_err(|_| Error::Conflict("Actor Input dispatched twice"))?;
+            } else {
+                self.transition_input(
+                    &admission,
+                    InputAdmissionState::Accepted,
+                    InputAdmissionState::Dispatching,
+                )?;
+            }
             Ok(())
         };
         let result = match (effective_selected, parent_cancel) {
@@ -3698,6 +3719,7 @@ impl Service {
                     .await
             }
         };
+        drop(dispatch);
         let turn = match result {
             Ok(Some(turn)) if turn.id == admission.turn_id => turn,
             Ok(_) => {
@@ -3738,6 +3760,51 @@ impl Service {
         self.store.actor_queue_finalize(&self.owner, &admission)?;
         guard.done()?;
         Ok(Some(turn))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_harness_definition() -> aw_control::HarnessDefinition {
+    use aw_control::{
+        ComponentBinding, ComponentRef, ComponentRole, HarnessDefinition, HarnessLimits,
+    };
+    let components = [
+        ComponentRole::Context,
+        ComponentRole::Strategy,
+        ComponentRole::Route,
+        ComponentRole::Toolset,
+    ]
+    .map(|role| ComponentRef {
+        role,
+        owner: "fixture.driver".into(),
+        id: "original".into(),
+        revision: "native-v1".into(),
+        contract_version: 1,
+    });
+    HarnessDefinition {
+        definition_schema: 2,
+        hooks: Some(vec![]),
+        name: "native root driver".into(),
+        instructions: vec!["Original driver instructions.".into()],
+        context: components[0].clone(),
+        strategy: components[1].clone(),
+        route: components[2].clone(),
+        toolset: components[3].clone(),
+        limits: HarnessLimits {
+            max_model_rounds: 32,
+            max_tool_calls: 128,
+            max_children: 64,
+            max_depth: 8,
+            max_output_bytes: 32 * 1024,
+        },
+        settings: Default::default(),
+        components: components
+            .into_iter()
+            .map(|component| ComponentBinding {
+                component,
+                dependencies: vec![],
+            })
+            .collect(),
     }
 }
 
@@ -4411,6 +4478,11 @@ mod tests {
             (selected_provider, None),
         )
     }
+    type FixturePrograms = (
+        Option<Arc<dyn Provider>>,
+        Option<Arc<dyn aw_agent_core::ContextProgram>>,
+    );
+
     fn setup_bound_with_components(
         wait: Option<Arc<tokio::sync::Notify>>,
         store: SessionStore,
@@ -4418,12 +4490,8 @@ mod tests {
         branch: aw_store::BranchInfo,
         runtime_generation: u64,
         grants: Vec<aw_agent_kernel::envelope::ExactGrant>,
-        programs: (
-            Option<Arc<dyn Provider>>,
-            Option<Arc<dyn aw_agent_core::ContextProgram>>,
-        ),
+        (selected_provider, context_program): FixturePrograms,
     ) -> Fixture {
-        let (selected_provider, context_program) = programs;
         let principal = PrincipalId::new("local").unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let provider = selected_provider.unwrap_or_else(|| {
@@ -6549,13 +6617,57 @@ mod tests {
         let temp = PrivateTemp::new();
         let entered = Arc::new(tokio::sync::Notify::new());
         let mut f = setup_with_store(Some(entered.clone()), SessionStore::open(&temp.0).unwrap());
+        let owner = f.agent.actor().clone();
+        let target = f
+            .agent
+            .execution_binding()
+            .unwrap()
+            .canonical_ref()
+            .to_owned();
+        let mut definition = fixture_harness_definition();
+        definition.limits.max_model_rounds = 8;
+        let limits = definition.limits.try_into().unwrap();
+        let instructions = definition.instructions.join("\n\n");
+        let revision = f
+            .store
+            .host_harness_prepare(&owner, &target, "initial", definition)
+            .unwrap();
+        let binding = f
+            .store
+            .host_harness_bind_native(
+                &owner,
+                &target,
+                &target,
+                revision.revision.as_str(),
+                &revision.digest,
+            )
+            .unwrap();
+        f.agent
+            .prepare_frozen_harness(
+                aw_agent_core::HarnessExecutionPin {
+                    revision: binding.revision,
+                    digest: binding.digest,
+                    binding_revision: binding.binding_revision,
+                },
+                instructions,
+                limits,
+                (),
+            )
+            .unwrap()
+            .install();
+        let request = aw_control::ActivateHarnessRequest {
+            agent_ref: aw_control::AgentRef::new(target.clone()).unwrap(),
+            revision: revision.revision,
+            expected_binding: 1.into(),
+            boundary: aw_control::HarnessActivationBoundary::NextTurn,
+        };
         for (id, seq) in [("uncertain_a", 1), ("safe_pending_b", 2)] {
             let mut m = input(&f.owner, seq, 1, id);
             m.turn = TurnTarget::Auto;
             f.owner.enqueue(&f.agent, id, m).unwrap();
         }
         f.owner.admit_next_queued(&f.agent).unwrap().unwrap();
-        {
+        let change = {
             let running = f.owner.run_once(&mut f.agent, |_| Ok(()));
             tokio::pin!(running);
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -6564,8 +6676,22 @@ mod tests {
                     result = &mut running => panic!("paid provider unexpectedly finished: {result:?}"),
                 }
             }).await.unwrap();
-            // Dropping a paid/in-flight provider is not proof of settlement.
-        }
+            let aw_store::HarnessActivationStart::Prepared(change) = f
+                .store
+                .host_harness_activate_prepare(&owner, &target, "while-running", &request)
+                .unwrap()
+            else {
+                panic!("expected fresh publication")
+            };
+            change
+            // The future drops here. Its durable receipt still says started.
+        };
+        assert!(matches!(change.commit(), Err(Error::Conflict(_))));
+        assert!(f
+            .store
+            .host_operation_get(&owner, &target, "while-running")
+            .unwrap()
+            .is_none());
         assert_eq!(f.calls.load(Ordering::SeqCst), 1);
         assert!(f.owner.admit_next_queued(&f.agent).is_err());
         assert_eq!(

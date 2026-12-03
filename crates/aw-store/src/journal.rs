@@ -203,7 +203,7 @@ fn segment_action_in(
 
 /// Exact journal segment at the current effect boundary; the original
 /// run_events index bounds this lookup to the active Run.
-fn latest_segment_in(c: &Connection, run: &str) -> Result<Option<AuthoritySegment>> {
+pub(crate) fn latest_segment_in(c: &Connection, run: &str) -> Result<Option<AuthoritySegment>> {
     let encoded: Option<String> = db(c
         .query_row(
             "SELECT payload FROM run_events WHERE run_id=?1 AND kind='authority_segment_started'
