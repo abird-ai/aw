@@ -697,10 +697,28 @@ mod tests {
     };
     use aw_tools_adapter::{LocalToolOptions, ToolMode};
     use rusqlite::{params, Connection};
-    use std::{path::PathBuf, process::Command, sync::Arc, time::Duration};
+    use std::{
+        os::unix::fs::DirBuilderExt, path::PathBuf, process::Command, sync::Arc, time::Duration,
+    };
     use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
     struct Temp(PathBuf);
+    impl Temp {
+        fn new(prefix: &str) -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            Self(path)
+        }
+    }
+
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -872,14 +890,7 @@ mod tests {
 
     #[tokio::test]
     async fn source_process_handoff_uses_original_spawn_and_tool_authority() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let temp = Temp(
-            std::env::temp_dir().join(format!("aw-source-process-{}-{nonce}", std::process::id())),
-        );
-        std::fs::create_dir(&temp.0).unwrap();
+        let temp = Temp::new("aw-source-process");
         let source_root = temp.0.join("sources");
         std::fs::create_dir(&source_root).unwrap();
         let code = source_root.join("code");
@@ -2156,7 +2167,6 @@ mod tests {
             native_filesystem::{reopen_source_artifacts, CapabilitySet, GrantSpec, PreparedGrant},
             operation_router::OperationRouter,
         };
-        use std::os::unix::fs::DirBuilderExt;
 
         // Observe the original claim while an existing filesystem
         // mutation lock prevents the worker from completing.
@@ -2183,13 +2193,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let temp = Temp(
-            std::env::temp_dir().join(format!("aw-source-native-{}-{nonce}", std::process::id())),
-        );
+        let temp = Temp::new("aw-source-native");
         let base = temp.0.join("source");
         std::fs::create_dir_all(base.join("code")).unwrap();
         let base = base.canonicalize().unwrap();
