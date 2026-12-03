@@ -627,10 +627,30 @@ any retry or compensating action.
 
 ### 9.6 Who pays for a fork
 
-A normal run uses the caller’s configured, authorized account. Sharing a fork
-adds one owner-facing setting: **participant pays**, **sponsor pays**, or
-**let the participant choose**. These are presets over allowed funding sources,
-not separate execution modes. Self-pay requires the participant’s consent;
+**Library contract.** An embedder defines the offer type, eligibility rules and
+how to choose. A native harness can use a fixed selection, a user choice or a
+versioned agent-authored program. None of those is an authority issuer. The
+original owner validates the proposed *whole offer* for this child before an
+effect. A newly authored policy revision may propose different terms for future
+work; it cannot change the payer or budget of an admitted attempt. Likewise,
+an agent-created inference model is usable only once its configured provider
+can serve it and current grants allow it. AW does not prescribe a model catalog.
+
+| Compose in Rust | Keep at the owner |
+|---|---|
+| Match source/child Domain IDs and apply host predicates to complete offers. Model and executor are identities, not a fixed list of variants. | Resolve actual Workspace bindings, principal/group membership, provider selection and grant revisions. |
+| `aw_policy::intersect_limit` narrows comparable bounds (e.g. depth, same-unit caps, expiry on the same clock). It does not allocate funds. | Check current time and revocation; reserve and settle the specified budget once for the attempt. |
+| `aw_policy::offer::select` accepts an iterator of caller-defined keyed values, including borrowed ones. It returns a unique eligible choice, not permission to dispatch. | Recheck the choice and record intent on the original child Input/Turn; release no credentials to the chooser. |
+
+The pure helpers need no allocator, trait objects, policy DSL or I/O. An
+embedder with an indexed offer registry can use an exact lookup instead of a
+scan. Neither approach changes the authority checks. Durable child funding and
+budget reservation remain implementation work, not features of the selector.
+
+**Proposed AW host preset.** A normal run uses the caller’s configured, authorized
+account. Sharing a fork offers **participant pays**, **sponsor pays**, or
+**let the participant choose**. These are UI choices, not core types or separate
+execution modes. Self-pay requires the participant’s consent;
 sponsorship names a funding source its payer has authorized. With one agreed
 source, no prompt. With several, honor an explicit choice or a previously agreed
 default; otherwise return “funding choice required” before any paid work. An
@@ -659,7 +679,8 @@ unavailable choice is an error, never permission to charge a different account.
 
 #### Domain boundaries and budgets
 
-Start with **Delegate within this Domain only**. “Within” compares the owning
+The proposed AW host default is **Delegate within this Domain only**. This is
+not a restriction in the Rust selection API. “Within” compares the owning
 Domains of the source and child Workspaces, not the caller’s memberships, the
 executor’s location or the Domain selected in a UI. A subdomain is a distinct
 Domain. An in-domain match still requires child execution rights. Neither
@@ -674,7 +695,8 @@ not just the payer: a fork cannot copy its balance or spill into another budget.
 A destination can instead offer its own budget or allow self-pay; receiving
 work does not mean agreeing to pay for it.
 
-Use one rule shape for exceptions; ordinary users need no policy language:
+The host preset exposes these fields for exceptions; they are not a required
+Rust rule schema:
 
 | Question | Rule |
 |---|---|
@@ -700,10 +722,9 @@ rule revisions to the original attempt. Recheck membership, expiry and grants
 for fresh spend. Reserve against the shared remainder and any narrower caps
 once per attempt before dispatch; concurrent siblings cannot each claim the
 last unit. Enforce a hard monetary limit only when the cost can be bounded and
-reserved. Settle at
-the issuing budget against the original reservation even after expiry; an
-uncertain outcome retains its reservation for reconciliation, never a second
-charge. Existing delegation attempt limits are not currency budgets.
+reserved. Settle at the issuing budget against the original reservation even
+after expiry. Retain uncertain reservations for reconciliation; do not charge
+twice. Existing delegation attempt limits are not currency budgets.
 
 ## 10. ZeroGravity integration contract
 

@@ -1,8 +1,27 @@
 //! Host-neutral policy composition. Never issues tool, identity or payer grants.
 //! Hosts authenticate scopes and recheck actual ToolPolicy/Envelope authority.
+//! Use [`offer::select`] with your own offer types and [`intersect_limit`] for
+//! comparable ceilings; neither requires the built-in route policy.
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+pub mod offer;
+
+/// Intersect upper bounds on the same quantity (e.g. attempts, or expiry on
+/// the same clock). `None` adds no ceiling; it does not grant authority.
+///
+/// ```
+/// use aw_policy::intersect_limit;
+/// assert_eq!(intersect_limit(Some(4), None), Some(4));
+/// assert_eq!(intersect_limit(Some(4), Some(0)), Some(0));
+/// ```
+pub fn intersect_limit<T: Ord>(left: Option<T>, right: Option<T>) -> Option<T> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
 
 /// Host-normalized source identity used only for policy matching. This does not
 /// register a source or imply a ToolPolicy grant.
@@ -472,11 +491,7 @@ impl EffectivePolicy {
         if self.strategy != next.strategy || !routes.contains(self.strategy) {
             return Err(PolicyError::RequiredRouteUnavailable);
         }
-        let max_model_rounds = match (self.max_model_rounds, next.max_model_rounds) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let max_model_rounds = intersect_limit(self.max_model_rounds, next.max_model_rounds);
         Ok(Self {
             strategy: self.strategy,
             routes,
@@ -518,9 +533,7 @@ pub fn resolve<'a>(
             return Err(PolicyError::InvalidLimit);
         }
         routes = routes.intersect(layer.routes);
-        if let Some(limit) = layer.max_model_rounds {
-            max_model_rounds = Some(max_model_rounds.map_or(limit, |ceiling| ceiling.min(limit)));
-        }
+        max_model_rounds = intersect_limit(max_model_rounds, layer.max_model_rounds);
         if let Some(strategy) = layer.prefer {
             preferred = strategy;
             if layer.require_preferred {

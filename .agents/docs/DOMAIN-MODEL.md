@@ -225,7 +225,9 @@ Federation is directional. A↦B and B↦A may have different privileges.
 No transitive re-sharing is implied. Re-delegation requires an explicit capability and provenance.
 
 For paid forks, [Domain boundaries and budgets](../plans/live-programmable-harness-2026-11-28/DESIGN.md#domain-boundaries-and-budgets)
-defines the same-Domain default, external exceptions and which Domain pays.
+describes the AW host’s same-Domain default and external sponsorship rules.
+Embedded harnesses can supply other policies; none can waive the participating
+Domains’ actual grants.
 
 ## 12. Effective authority
 
