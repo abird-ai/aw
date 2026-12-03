@@ -516,20 +516,6 @@ pub(crate) async fn dispatch_checked<'a>(
         .map(|(next, _)| next)
 }
 
-/// Unified async extension dispatch. The return type is always only the
-/// typed next value; no side-band permission or new execution verb exists.
-#[cfg(any(feature = "reviewer", test))]
-pub(crate) async fn dispatch_extension(
-    extensions: &[Arc<dyn Extension>],
-    ctx: HookContext<'_>,
-    event: HookEvent,
-    timeout: Duration,
-    port: Option<&dyn HookContinuationPort>,
-) -> Result<HookEvent> {
-    dispatch_report(extensions, ctx, event, timeout, port, None, ())
-        .await
-        .map(|(next, _)| next)
-}
 /// Original Agent Prompt/Tool callbacks supply the owner and declaration context.
 /// Each native callback supplies its exact inspection or Prompt mutation scope.
 pub(crate) async fn dispatch_extension_with_tools<'a>(
@@ -654,7 +640,7 @@ mod tests {
         };
         let generic = probe(scope.clone(), true, false, false);
         let chain: Vec<Arc<dyn Extension>> = vec![generic.clone()];
-        dispatch_extension(&chain, ctx, event(), timeout, None)
+        dispatch_checked(&chain, ctx, event(), timeout, ())
             .await
             .unwrap();
         assert_eq!(generic.calls.load(Ordering::SeqCst), 1);
@@ -811,7 +797,7 @@ mod tests {
         let timeout = Duration::from_secs(1);
         let generic = probe(scope.clone(), true, false);
         let chain: Vec<Arc<dyn Extension>> = vec![generic.clone()];
-        dispatch_extension(&chain, ctx, event(), timeout, None)
+        dispatch_checked(&chain, ctx, event(), timeout, ())
             .await
             .unwrap();
         assert_eq!(generic.calls.load(Ordering::SeqCst), 1);

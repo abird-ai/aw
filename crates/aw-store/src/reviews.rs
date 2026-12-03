@@ -1498,6 +1498,7 @@ mod tests {
             entered: entered.clone(),
             release: release.clone(),
         });
+        let revoke = Arc::new(AtomicU8::new(0));
         let make_agent = |reference: &str, history, journal: crate::SessionHandle| {
             let mut agent = Agent::builder(
                 provider.clone(),
@@ -1516,7 +1517,7 @@ mod tests {
             .extension(NativeReviewHook {
                 name: "host",
                 order: order.clone(),
-                revoke: None,
+                revoke: Some((store.clone(), owner.clone(), revoke.clone())),
             })
             .build()
             .unwrap();
@@ -1528,7 +1529,6 @@ mod tests {
                 .unwrap();
             agent
         };
-        let revoke = Arc::new(AtomicU8::new(0));
         let mut native_agent = make_agent(&reference, view.history, handle.clone());
         native_agent
             .prepare_frozen_harness_with_hooks(
@@ -1538,7 +1538,7 @@ mod tests {
                 vec![Arc::new(NativeReviewHook {
                     name: "r1",
                     order: order.clone(),
-                    revoke: Some((store.clone(), owner.clone(), revoke.clone())),
+                    revoke: None,
                 })],
                 Arc::new(()),
             )
@@ -1727,24 +1727,28 @@ mod tests {
         set_membership("active");
         revoke.store(0, Ordering::SeqCst);
         assert_eq!(
-            *order.lock().unwrap(),
-            vec![
+            std::mem::take(&mut *order.lock().unwrap()),
+            [
+                ("host", DecisionPhase::Before), // Access withdrawn before paid intent.
                 ("host", DecisionPhase::Before),
                 ("r1", DecisionPhase::Before),
-                ("host", DecisionPhase::Before),
-                ("r1", DecisionPhase::Before),
-                ("host", DecisionPhase::After),
-                ("r1", DecisionPhase::After),
+                ("host", DecisionPhase::After), // Access withdrawn after reply.
             ]
         );
-        assert_eq!(
-            store
-                .review_status(&owner, &operation.id)
-                .unwrap()
-                .operation
-                .state,
-            "failed"
-        );
+        let withheld_status = store.review_status(&owner, &operation.id).unwrap();
+        assert_eq!(withheld_status.operation.state, "failed");
+        assert!(withheld_status.operation.verdict.is_none());
+        assert!(withheld_status.approval.is_none());
+        assert!(withheld_status.release.is_none());
+        assert!(store
+            .review_release(
+                &owner,
+                &operation.id,
+                &session.id,
+                &branch.id,
+                &start.identity
+            )
+            .is_err());
         let admitted = store
             .review_harness_admission(&owner, &operation.id)
             .unwrap()
@@ -1782,7 +1786,7 @@ mod tests {
             1,
             "settled review never rebills"
         );
-        assert_eq!(order.lock().unwrap().len(), 6);
+        assert!(order.lock().unwrap().is_empty());
         let paid = store.delegation_root(&owner, &operation.root_id).unwrap();
         assert_eq!(
             (paid.model_attempts_started, paid.model_attempts_finished),
@@ -1819,9 +1823,8 @@ mod tests {
             fixed.verdict.as_ref().unwrap().decision,
             ReviewDecision::NeedsHuman
         );
-        assert_eq!(
-            order.lock().unwrap().len(),
-            6,
+        assert!(
+            order.lock().unwrap().is_empty(),
             "explicit fixed reviewer has no selected Hooks"
         );
         let fixed_admission = store

@@ -49,11 +49,17 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - On `2402078`, SQLite delivered focus to the selected hook after source revocation; synchronous caller cancellation also reached the next callback. The regressions now stop both deliveries. With revocation after the paid reply, SQLite retained 7 input / 5 output tokens and no artifact. Cancellation during successful settlement withholds delivery without changing the completed receipt.
 - Locked/offline: `aw-agent-core --all-features --lib --test auxiliary --test context_flow --test hardening` (150 + 8 + 23 + 14 passed, 1 ignored); `aw-store --all-features` native Summary/reopen (1), `--test context_flow summary` (3); `aw-store-jsonl --test compaction` (5). Strict core all-target Clippy with no default features and with all features; all-features CLI check and scoped format/diff passed. Planner and Reviewer delivery remain separate.
 
-### Planner hook delivery and settlement
+### `e8d97cf` — Planner hook delivery and settlement
 
 - [x] Planner checks its original journal and selected provider at each Before/After callback through the same Step dispatcher as Summary and routing. Caller and bound Agent-owner cancellation stop further delivery; paid begin and finish are not raced. An empty hook chain does not clone task text or serialize a proposal.
 - On `0066a81`, the second SQLite hook received both the task and the paid proposal after the first revoked membership. After the fix: Before revocation starts no attempt; After revocation settles 7 input / 5 output tokens with no tasks. Once access is restored, a fresh native operation delivers both phases in order and records one pending task. Reopen does not replay. Core also covers cancellation between hooks and during finish.
 - Locked/offline: core all-features `--lib --test auxiliary --test context_flow --test hardening` (152 + 8 + 23 + 14 passed, 1 ignored); Store native planner/reopen (1), `--test store planner_` (2), routing (10), native Summary (1); JSONL compaction (5), CLI self-pay router (1). Strict core all-target Clippy (minimal, planner-only, all features), warning-free core docs, all-features CLI check and scoped rustfmt/diff passed. Reviewer hook delivery remains open; no new model-facing planner route.
+
+### Reviewer hook delivery and settlement
+
+- [x] Guardian Before/After hooks use the shared decision Step checks: original review journal, selected provider, caller and captured Agent-owner cancellation, one deadline. Empty chains do not clone joined evidence or serialize a verdict. Entered journal begin/finish are not interrupted; cancellation during finish withholds the return value, not the receipt.
+- On `e8d97cf` the second hook received joined evidence and the paid verdict after the host withdrew membership. SQLite now starts no attempt on Before withdrawal; After withdrawal records one failed attempt and 7 input / 5 output tokens, with no verdict, approval request or release. The separate authorized `needs_human` case still requires an explicit owner decision. No replay on reopen.
+- Locked/offline: core all-features `--lib` (154 passed, 1 ignored); reviewer-only `--lib reviewer::tests::` (4 passed); Store `--lib reviews::tests::` (2) and single-owner guardian-ask regression (1); pipeline `--lib guardian_review_` (2); CLI `--bin aw subagents::tests::` (17). Strict core all-target Clippy (minimal, reviewer-only, all features), reviewer SDK docs, all-features CLI check and scoped rustfmt/diff passed. No new guardian route or release authority.
 
 ### `414e127` — routing classifier disclosure and settlement
 

@@ -521,7 +521,7 @@ impl Agent {
     }
     #[cfg(feature = "reviewer")]
     pub fn review_executor(&self) -> Result<crate::ReviewExecutor> {
-        match &self.frozen_harness {
+        let executor = match &self.frozen_harness {
             Some(harness) => crate::ReviewExecutor::from_harness(
                 harness,
                 self.execution_binding.as_ref().ok_or(Error::Denied(
@@ -530,7 +530,8 @@ impl Agent {
                 self.options.hook_timeout,
             ),
             None => crate::ReviewExecutor::new(self.extensions.clone(), self.options.hook_timeout),
-        }
+        }?;
+        Ok(executor.with_owner(self.execution_scope.as_ref()))
     }
     pub fn turns(&self) -> &[Turn] {
         self.conversation.turns()

@@ -237,12 +237,12 @@ mod tests {
         assert!(hook.wants_stage(HookStage::Prompt));
         assert!(!hook.wants_stage(HookStage::Step));
         let original = prompt();
-        let next = crate::hooks::dispatch_extension(
+        let next = crate::hooks::dispatch_checked(
             &[hook],
             context(&identity()),
             original.clone(),
             Duration::from_secs(1),
-            None,
+            (),
         )
         .await
         .unwrap();
@@ -313,12 +313,12 @@ mod tests {
         let chain = vec![hook(scope.clone())];
         crate::extension::validate_tool_scopes(&chain, &authority, &registry).unwrap();
         let original = prompt();
-        let next = crate::hooks::dispatch_extension(
+        let next = crate::hooks::dispatch_checked(
             &chain,
             ctx,
             original.clone(),
             Duration::from_secs(1),
-            None,
+            (),
         )
         .await
         .unwrap();
@@ -428,12 +428,12 @@ mod tests {
                 },
             ));
             assert!(matches!(
-                crate::hooks::dispatch_extension(
+                crate::hooks::dispatch_checked(
                     &[hook],
                     context(&identity()),
                     prompt(),
                     Duration::from_secs(1),
-                    None,
+                    (),
                 )
                 .await,
                 Err(Error::Limit(_))
@@ -451,12 +451,12 @@ mod tests {
         }
         let hook: Arc<dyn Extension> = Arc::new(InstructionHook::new("pending", Pending));
         assert!(matches!(
-            crate::hooks::dispatch_extension(
+            crate::hooks::dispatch_checked(
                 &[hook],
                 context(&identity()),
                 prompt(),
                 Duration::from_millis(1),
-                None,
+                (),
             )
             .await,
             Err(Error::Timeout)

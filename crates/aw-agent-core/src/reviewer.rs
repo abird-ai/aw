@@ -128,6 +128,7 @@ pub struct ReviewExecutor {
     extensions: Vec<Arc<dyn Extension>>,
     hook_timeout: Duration,
     harness: Option<crate::harness::HarnessExecutionCapture>,
+    owner_cancel: Option<crate::CancellationToken>,
 }
 
 impl ReviewExecutor {
@@ -140,6 +141,7 @@ impl ReviewExecutor {
             extensions,
             hook_timeout,
             harness: None,
+            owner_cancel: None,
         })
     }
 
@@ -155,6 +157,13 @@ impl ReviewExecutor {
         Ok(executor)
     }
 
+    pub(crate) fn with_owner(mut self, scope: Option<&crate::ExecutionOwnershipScope>) -> Self {
+        self.owner_cancel = scope.map(crate::ExecutionOwnershipScope::cancellation);
+        self
+    }
+
+    /// Check current review authority before each hook sees joined evidence or a verdict.
+    /// Begin and finish are not raced with cancellation; inspect settled work rather than replay it.
     pub async fn execute<C>(
         &self,
         selected: &ProviderSelection,
@@ -166,41 +175,44 @@ impl ReviewExecutor {
         C: Future<Output = ()> + Send,
     {
         let messages = input.messages()?;
-        let mut selection_reader = selected.reader()?;
+        let mut reader = selected.reader()?;
         let mut sink_reader = selected.reader()?;
-        selection_reader.revalidate()?;
+        reader.revalidate()?;
         let context = HookContext::new(0, selected.identity());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(input.timeout_seconds);
+        let timer = tokio::time::sleep(Duration::from_secs(input.timeout_seconds));
         let harness = self.harness.as_ref().map(|harness| &harness.scope);
-        tokio::pin!(cancel);
-
-        let prepare = async {
-            journal
-                .authorize_with_harness(input, selected.identity(), harness)
-                .await?;
-            crate::hooks::dispatch_extension(
+        let owner = self
+            .owner_cancel
+            .as_ref()
+            .map(crate::CancellationToken::cancelled);
+        tokio::pin!(cancel, owner, timer);
+        let signals =
+            crate::cancellation::cancelled_with(cancel.as_mut(), owner.as_mut().as_pin_mut());
+        tokio::pin!(signals);
+        let mut window = crate::cancellation::ExecutionWindow {
+            cancel: signals,
+            timer: Some(timer),
+        };
+        let mut delivery = crate::hooks::ProviderDelivery {
+            window: &mut window,
+            reader,
+            authorize: || async {
+                journal
+                    .authorize_with_harness(input, selected.identity(), harness)
+                    .await?;
+                Ok(None)
+            },
+        };
+        delivery
+            .decision_step(
                 &self.extensions,
                 context,
-                crate::extension::HookEvent::Step {
-                    kind: crate::extension::DecisionKind::Guardian,
-                    phase: crate::extension::DecisionPhase::Before,
-                    evidence: input.evidence.evidence.clone(),
-                },
                 self.hook_timeout,
-                None,
+                crate::DecisionKind::Guardian,
+                crate::DecisionPhase::Before,
+                || Ok(input.evidence.evidence.clone()),
             )
             .await?;
-            selection_reader.revalidate()?;
-            journal
-                .authorize_with_harness(input, selected.identity(), harness)
-                .await?;
-            Ok::<(), Error>(())
-        };
-        tokio::select! { biased;
-            _=&mut cancel=>return Err(Error::Cancelled),
-            _=tokio::time::sleep_until(deadline)=>return Err(Error::Timeout),
-            result=prepare=>result?,
-        }
 
         let invocation = journal
             .begin_with_harness(input, selected.identity(), harness)
@@ -227,38 +239,40 @@ impl ReviewExecutor {
                 text.push_str(fragment);
                 Ok(())
             };
-            tokio::select! { biased;
-                _=&mut cancel=>Err(Error::Cancelled),
-                _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
-                reply=async {
-                    selection_reader.revalidate()?;
-                    journal.authorize_with_harness(input, selected.identity(), harness).await?;
-                    selection_reader.revalidate()?;
-                    match &invocation.purpose {
-                        InvocationPurpose::Guardian {
-                            input_sha256,
-                            strategy_revision_id,
-                            ..
-                        } if input_sha256 == &input.digest()?
-                            && strategy_revision_id == &input.strategy_revision_id
-                            && &invocation.identity == selected.identity()
-                            && invocation.ordinal > 0 => {}
-                        _ => return Err(Error::Protocol(
+            async {
+                delivery.revalidate().await?;
+                match &invocation.purpose {
+                    InvocationPurpose::Guardian {
+                        input_sha256,
+                        strategy_revision_id,
+                        ..
+                    } if input_sha256 == &input.digest()?
+                        && strategy_revision_id == &input.strategy_revision_id
+                        && &invocation.identity == selected.identity()
+                        && invocation.ordinal > 0 => {}
+                    _ => {
+                        return Err(Error::Protocol(
                             "journal supplied a mismatched guardian invocation",
-                        )),
+                        ))
                     }
-                    selected
-                        .provider()
-                        .invoke(
-                            &invocation,
-                            &messages,
-                            &selected.identity().model,
-                            &[],
-                            &mut sink,
-                        )
-                        .await
-                }=>reply,
+                }
+                delivery
+                    .window
+                    .run(async {
+                        selected
+                            .provider()
+                            .invoke(
+                                &invocation,
+                                &messages,
+                                &selected.identity().model,
+                                &[],
+                                &mut sink,
+                            )
+                            .await
+                    })
+                    .await
             }
+            .await
         };
 
         let rejected_meta = provider_result
@@ -310,40 +324,23 @@ impl ReviewExecutor {
         };
 
         if result.outcome == Outcome::Completed {
-            let verdict = result
-                .verdict
-                .as_ref()
-                .ok_or(Error::Protocol("completed guardian result has no verdict"))?;
-            let validate = async {
-                selection_reader.revalidate()?;
-                journal
-                    .authorize_with_harness(input, selected.identity(), harness)
-                    .await?;
-                crate::hooks::dispatch_extension(
+            let gate = delivery
+                .decision_step(
                     &self.extensions,
                     context,
-                    crate::extension::HookEvent::Step {
-                        kind: crate::extension::DecisionKind::Guardian,
-                        phase: crate::extension::DecisionPhase::After,
-                        evidence: serde_json::to_string(verdict)
-                            .map_err(|_| Error::Protocol("invalid guardian verdict projection"))?,
-                    },
                     self.hook_timeout,
-                    None,
+                    crate::DecisionKind::Guardian,
+                    crate::DecisionPhase::After,
+                    || {
+                        let verdict = result
+                            .verdict
+                            .as_ref()
+                            .ok_or(Error::Protocol("completed guardian result has no verdict"))?;
+                        serde_json::to_string(verdict)
+                            .map_err(|_| Error::Protocol("invalid guardian verdict projection"))
+                    },
                 )
-                .await?;
-                selection_reader.revalidate()?;
-                journal
-                    .authorize_with_harness(input, selected.identity(), harness)
-                    .await?;
-                selection_reader.revalidate()?;
-                Ok::<(), Error>(())
-            };
-            let gate = tokio::select! { biased;
-                _=&mut cancel=>Err(Error::Cancelled),
-                _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
-                result=validate=>result,
-            };
+                .await;
             if let Err(error) = gate {
                 result.verdict = None;
                 result.outcome = if matches!(error, Error::Cancelled) {
@@ -356,6 +353,10 @@ impl ReviewExecutor {
         }
 
         journal.finish(&result).await?;
+        if result.outcome == Outcome::Completed {
+            // Cancellation during settlement withholds delivery, not the recorded verdict.
+            delivery.window.check().await?;
+        }
         Ok(result)
     }
 }
@@ -387,7 +388,8 @@ mod tests {
 
     struct Journal {
         begun: Mutex<bool>,
-        finished: Mutex<Option<Outcome>>,
+        finished: Mutex<Option<ReviewResult>>,
+        cancel_in_finish: Option<crate::CancellationToken>,
         input_digest: String,
         revision: String,
         identity: InvocationIdentity,
@@ -413,7 +415,7 @@ mod tests {
             _identity: &'a InvocationIdentity,
         ) -> JournalFuture<'a, InvocationContext> {
             Box::pin(async move {
-                *self.begun.lock().unwrap() = true;
+                assert!(!std::mem::replace(&mut *self.begun.lock().unwrap(), true));
                 Ok(InvocationContext {
                     purpose: InvocationPurpose::Guardian {
                         operation_id: "review_1".into(),
@@ -430,7 +432,16 @@ mod tests {
 
         fn finish<'a>(&'a self, result: &'a ReviewResult) -> JournalFuture<'a, ()> {
             Box::pin(async move {
-                *self.finished.lock().unwrap() = Some(result.outcome);
+                if let Some(token) = &self.cancel_in_finish {
+                    token.cancel();
+                    tokio::task::yield_now().await;
+                }
+                assert!(self
+                    .finished
+                    .lock()
+                    .unwrap()
+                    .replace(result.clone())
+                    .is_none());
                 Ok(())
             })
         }
@@ -451,7 +462,7 @@ mod tests {
         }
     }
 
-    async fn run(raw: &'static str) -> ReviewResult {
+    fn setup(raw: &'static str) -> (ProviderSelection, ReviewInput, Journal) {
         let actor = PrincipalId::new("local:guardian-test").unwrap();
         let accounts = ProviderAccounts::new("local").unwrap();
         accounts
@@ -465,10 +476,16 @@ mod tests {
         let journal = Journal {
             begun: Mutex::new(false),
             finished: Mutex::new(None),
+            cancel_in_finish: None,
             input_digest: input.digest().unwrap(),
             revision: input.strategy_revision_id.clone(),
             identity: selection.identity().clone(),
         };
+        (selection, input, journal)
+    }
+
+    async fn run(raw: &'static str) -> ReviewResult {
+        let (selection, input, journal) = setup(raw);
         let scope = HarnessExecutionScope::new(
             crate::AgentExecutionBinding::from_trusted_host(
                 "/d:test/p:project/a:guardian",
@@ -495,7 +512,7 @@ mod tests {
             Err(Error::Denied(_))
         ));
         assert!(!*journal.begun.lock().unwrap());
-        assert_eq!(*journal.finished.lock().unwrap(), None);
+        assert!(journal.finished.lock().unwrap().is_none());
 
         let result = ReviewExecutor::new(Vec::new(), Duration::from_secs(1))
             .unwrap()
@@ -503,7 +520,10 @@ mod tests {
             .await
             .unwrap();
         assert!(*journal.begun.lock().unwrap());
-        assert_eq!(*journal.finished.lock().unwrap(), Some(result.outcome));
+        assert_eq!(
+            journal.finished.lock().unwrap().as_ref().unwrap().outcome,
+            result.outcome
+        );
         result
     }
 
@@ -515,6 +535,141 @@ mod tests {
         .await;
         assert_eq!(result.outcome, Outcome::Completed);
         assert_eq!(result.verdict.unwrap().decision, ReviewDecision::Pass);
+    }
+
+    const NEEDS_HUMAN: &str = r#"{"decision":"needs_human","reason_code":"human_gate","summary":"Owner review required."}"#;
+
+    #[tokio::test]
+    async fn guardian_delivers_only_while_caller_and_captured_owner_are_live() {
+        use crate::{
+            Agent, AgentOptions, CancellationToken, DecisionPhase, ExecutionOwnershipScope,
+            HookEvent,
+        };
+        use DecisionPhase::{After, Before};
+        struct Probe {
+            name: &'static str,
+            order: Arc<Mutex<Vec<(&'static str, DecisionPhase)>>>,
+            stop: Option<(DecisionPhase, CancellationToken)>,
+        }
+        impl Extension for Probe {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn on_hook<'a>(
+                &'a self,
+                _: HookContext<'a>,
+                event: HookEvent,
+            ) -> crate::HookFuture<'a> {
+                Box::pin(async move {
+                    if let HookEvent::Step {
+                        kind: crate::DecisionKind::Guardian,
+                        phase,
+                        ..
+                    } = &event
+                    {
+                        self.order.lock().unwrap().push((self.name, *phase));
+                        if let Some((at, token)) = &self.stop {
+                            if phase == at {
+                                token.cancel();
+                            }
+                        }
+                    }
+                    Ok(crate::HookFlow::Next(Some(event)))
+                })
+            }
+        }
+        for stop in [
+            None,
+            Some((Before, false)),
+            Some((Before, true)),
+            Some((After, false)),
+            Some((After, true)),
+        ] {
+            let (selected, input, journal) = setup(NEEDS_HUMAN);
+            let owner = CancellationToken::new();
+            let caller = CancellationToken::new();
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let stop_at = stop.map(|(phase, by_owner)| {
+                let token = if by_owner { &owner } else { &caller };
+                (phase, token.clone())
+            });
+            let mut agent =
+                Agent::builder_from_selection(selected.clone(), AgentOptions::new("guardian", "g"))
+                    .extension(Probe {
+                        name: "first",
+                        order: order.clone(),
+                        stop: stop_at,
+                    })
+                    .extension(Probe {
+                        name: "next",
+                        order: order.clone(),
+                        stop: None,
+                    })
+                    .build()
+                    .unwrap();
+            agent
+                .bind_execution_scope(
+                    ExecutionOwnershipScope::from_trusted_host("/review", owner).unwrap(),
+                )
+                .unwrap();
+            let executor = agent.review_executor().unwrap();
+            agent.clear_execution_scope();
+            let result = executor
+                .execute(&selected, &input, &journal, caller.cancelled())
+                .await;
+            let phases = [
+                ("first", Before),
+                ("next", Before),
+                ("first", After),
+                ("next", After),
+            ];
+            let settled = journal.finished.lock().unwrap();
+            match stop {
+                Some((Before, _)) => {
+                    assert_eq!(*order.lock().unwrap(), phases[..1]);
+                    assert!(matches!(result, Err(Error::Cancelled)));
+                    assert!(!*journal.begun.lock().unwrap());
+                    assert!(settled.is_none());
+                }
+                Some((After, _)) => {
+                    assert_eq!(*order.lock().unwrap(), phases[..3]);
+                    let result = result.unwrap();
+                    assert_eq!(result.outcome, Outcome::Cancelled);
+                    assert!(result.verdict.is_none());
+                    let receipt = settled.as_ref().unwrap();
+                    assert_eq!(receipt.outcome, Outcome::Cancelled);
+                    assert!(receipt.verdict.is_none());
+                    assert!(receipt.meta.is_some());
+                }
+                None => {
+                    assert_eq!(*order.lock().unwrap(), phases);
+                    assert_eq!(
+                        result.unwrap().verdict.unwrap().decision,
+                        ReviewDecision::NeedsHuman
+                    );
+                    assert_eq!(settled.as_ref().unwrap().outcome, Outcome::Completed);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_during_guardian_settlement_does_not_discard_the_verdict() {
+        let (selected, input, mut journal) = setup(NEEDS_HUMAN);
+        let token = crate::CancellationToken::new();
+        journal.cancel_in_finish = Some(token.clone());
+        let result = ReviewExecutor::new(Vec::new(), Duration::from_secs(1))
+            .unwrap()
+            .execute(&selected, &input, &journal, token.cancelled())
+            .await;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        let finished = journal.finished.lock().unwrap();
+        let receipt = finished.as_ref().unwrap();
+        assert_eq!(receipt.outcome, Outcome::Completed);
+        assert_eq!(
+            receipt.verdict.as_ref().unwrap().decision,
+            ReviewDecision::NeedsHuman
+        );
     }
 
     #[tokio::test]
