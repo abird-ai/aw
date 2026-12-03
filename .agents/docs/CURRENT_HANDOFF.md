@@ -67,12 +67,15 @@ check and scoped format/diff passed. Separate from the unsigned child patch.
 Routing checkpoint: `414e127`. A prepared native Tool now checks both original
 cancellation sources before validation and immediately before dispatch, borrowing
 the sealed arguments. The cancellation regression, whole-graph delegate and four
-policy tests passed (`9e32e82`). Empty-slot and disabled-policy passthrough also
+policy tests passed (`9e32e82`). Empty-slot and disabled-policy passthrough (`41735a3`) also
 stop at native entry; active routes retain their own replay checks. The policy
 router borrows JSON until a prepared executor must retain it. Scripted Read,
 Graph and Bash workflows completed in 2, 2 and 5 provider rounds; no live
-performance claim. Next: reuse the canonical request hash for fresh admission.
-Participant Input authority, HP-1–3 and a matched vLLM endpoint/model remain open.
+performance claim. The router also reuses one canonical request digest across
+lookup, fresh admission and remote intent without changing stored fingerprints.
+Whole-graph delegate, remote projection, four policy tests and full CLI check passed.
+Next: exact participant child Input authority; no implied grant. HP-1–3 and a
+matched vLLM endpoint/model remain open.
 
 ## Signed authored Read checkpoints — 2026-12-03
 

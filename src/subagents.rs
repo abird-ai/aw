@@ -821,23 +821,12 @@ impl PolicyOperationRouter {
         hash.finalize().into()
     }
 
-    fn request_digest(operation: OperationId, arguments: &Value) -> [u8; 32] {
+    fn request_digest(operation: OperationId, arguments: &Value) -> sha2::digest::Output<Sha256> {
         let mut hash = Sha256::new();
         hash.update(b"aw-policy-operation-semantic-request-v1\0");
         hash.update(operation.semantic_name().as_bytes());
         hash.update(Self::canonical_json_hash(arguments));
-        hash.finalize().into()
-    }
-
-    fn request_sha256(operation: OperationId, arguments: &Value) -> String {
-        let digest = Self::request_digest(operation, arguments);
-        let mut encoded = String::with_capacity(64);
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for byte in digest {
-            encoded.push(HEX[(byte >> 4) as usize] as char);
-            encoded.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-        encoded
+        hash.finalize()
     }
 
     fn remote_wire_ref(canonical: &str) -> Result<String> {
@@ -1120,8 +1109,8 @@ impl PolicyOperationRouter {
                 &invocation,
                 &ctx.call_id,
             )? {
-                if existing.intent.original_request_sha256
-                    != Self::request_digest(operation, arguments)
+                if existing.intent.original_request_sha256[..]
+                    != Self::request_digest(operation, arguments)[..]
                 {
                     return Err(Error::Conflict(
                         "remote Start replay identity was reused with a changed original request",
@@ -1147,13 +1136,15 @@ impl PolicyOperationRouter {
         // An accepted ToolCall is located before contextual refs or new-policy
         // preflight are evaluated. The original source/operation/arguments
         // fingerprint is stable even when `^` or a relative target has moved.
+        let request_digest = Self::request_digest(operation, arguments);
+        let request_sha256 = format!("{request_digest:x}");
         let prior_admission = self.store.policy_admission_replay(
             &ctx.actor,
             &scope.session_id,
             &scope.branch_id,
             ctx.turn_id,
             &ctx.call_id,
-            &Self::request_sha256(operation, arguments),
+            &request_sha256,
         )?;
         if let Some(prior) = prior_admission.as_ref() {
             match prior.state {
@@ -1262,7 +1253,7 @@ impl PolicyOperationRouter {
             turn_id: ctx.turn_id,
             call_id: ctx.call_id.clone(),
             canonical_target: target.clone(),
-            request_sha256: Self::request_sha256(operation, arguments),
+            request_sha256,
             subject: PolicyAdmissionSubject::from_participation(&subject),
             policy_revision_sha256: policy_sha.clone(),
             authority_sha256: authority_sha.clone(),
@@ -1377,7 +1368,7 @@ impl PolicyOperationRouter {
                                 operation: operation.semantic_name(),
                                 canonical_ref: &target,
                                 arguments_sha256: remote_arguments_sha256(&wire_arguments),
-                                original_request_sha256: Self::request_digest(operation, arguments),
+                                original_request_sha256: request_digest.into(),
                                 session_action: Self::remote_session_action(operation)?,
                             },
                         )? {
@@ -1461,7 +1452,7 @@ impl PolicyOperationRouter {
                         operation: operation.semantic_name().into(),
                         canonical_ref: target.clone(),
                         arguments_sha256: remote_arguments_sha256(wire_arguments),
-                        original_request_sha256: Self::request_digest(operation, arguments),
+                        original_request_sha256: request_digest.into(),
                         session_action: Self::remote_session_action(operation)?,
                         target: lease.target,
                     },
