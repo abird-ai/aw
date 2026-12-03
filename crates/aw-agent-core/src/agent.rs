@@ -3017,10 +3017,9 @@ impl Agent {
                             } else {
                                 PortableEffect::Unknown
                             }
-                        })
-                        .collect::<Vec<_>>();
-                    let read_size = aw_agent_kernel::turn::read_wave_len(
-                        &effects,
+                        });
+                    let read_size = aw_agent_kernel::turn::read_wave_len_iter(
+                        effects,
                         self.tool_policy.max_parallel_reads,
                     );
                     // Only an explicitly granted trusted Bash and the user's

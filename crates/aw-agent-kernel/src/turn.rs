@@ -31,11 +31,20 @@ pub enum WaveKind {
 /// Less than two reads is a sequential tool, preserving existing single-step
 /// trace and journal behavior in both hosted and embedded Agents.
 pub fn read_wave_len(effects: &[super::capability::Effect], limit: usize) -> usize {
-    let cap = limit.clamp(1, MAX_READ_WAVE);
+    read_wave_len_iter(effects.iter().copied(), limit)
+}
+
+/// Classify only the next wave's bounded prefix. A serial policy polls nothing.
+pub fn read_wave_len_iter(
+    effects: impl Iterator<Item = super::capability::Effect>,
+    limit: usize,
+) -> usize {
+    if limit < 2 {
+        return 0;
+    }
     let n = effects
-        .iter()
-        .take(cap)
-        .take_while(|effect| **effect == super::capability::Effect::Read)
+        .take(limit.min(MAX_READ_WAVE))
+        .take_while(|effect| *effect == super::capability::Effect::Read)
         .count();
     if n >= 2 {
         n
@@ -941,7 +950,10 @@ mod tests {
             0
         );
         assert_eq!(read_wave_len(&[Effect::Read; 8], 100), 8);
-        assert_eq!(read_wave_len(&[Effect::Read; 3], 1), 0);
+        let mut pending = [Effect::Read; 3].into_iter();
+        assert_eq!(read_wave_len_iter(pending.by_ref(), 1), 0);
+        assert_eq!(read_wave_len_iter(pending.by_ref(), 2), 2);
+        assert_eq!(pending.len(), 1);
     }
     #[test]
     fn no_parallel_read_may_run_before_every_durable_intent_or_before_ordered_receipts() {
