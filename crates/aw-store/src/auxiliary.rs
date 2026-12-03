@@ -604,19 +604,22 @@ pub(super) const PENDING_ON_BRANCH: &str =
               json_extract(s.payload_json,'$.operation_id'))";
 
 /// Only a tool-free native call admitted on the revision being replaced can overlap.
+/// True when publication would overlap an admitted operation on the replaced pin.
 pub(crate) fn require_change_boundary_in(
     c: &Connection,
     session: &str,
     branch: &str,
     replacing: Option<&HarnessExecutionPin>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut pending = db(c.prepare(PENDING_ON_BRANCH))?;
     let mut rows = db(pending.query(params![session, branch]))?;
+    let mut overlaps = false;
     while let Some(row) = db(rows.next())? {
         if let Some(pin) = replacing {
             let operation: String = db(row.get(0))?;
             let (_, started) = started_in(c, &operation)?;
             if started.and_then(|s| s.native_harness).as_ref() == Some(pin) {
+                overlaps = true;
                 continue;
             }
         }
@@ -624,7 +627,7 @@ pub(crate) fn require_change_boundary_in(
             "harness change requires original auxiliary custody to settle",
         ));
     }
-    Ok(())
+    Ok(overlaps)
 }
 
 /// Authoritative original Process recovery appends a terminal fact; it never replays a model.

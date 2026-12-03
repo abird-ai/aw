@@ -1,6 +1,6 @@
 use super::*;
 use crate::harness_binding::{
-    tests::{completed, create, definition, turn_start, PrivateTemp},
+    tests::{assert_state_overlap_refused, completed, create, definition, turn_start, PrivateTemp},
     HarnessActivationStart,
 };
 use aw_agent_core::{
@@ -772,6 +772,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             result = &mut side => panic!("side never reached the provider: {result:?}"),
             _ = provider.entered.notified() => {}
         }
+        assert_state_overlap_refused(&store, &owner, &activation);
         let HarnessActivationStart::Prepared(change) = store
             .host_harness_activate_prepare(&owner, &reference, "auxiliary-overlap", &activation)
             .unwrap()

@@ -118,6 +118,7 @@ pub struct PreparedHarnessActivation {
     request: aw_control::ActivateHarnessRequest,
     expected: HarnessExecutionPin,
     next: HarnessExecutionPin,
+    overlap_checked: bool,
 }
 
 impl PreparedHarnessActivation {
@@ -130,61 +131,86 @@ impl PreparedHarnessActivation {
     }
 
     pub fn commit(self) -> Result<HarnessActivationCommit> {
-        // The dispatch cannot withdraw between its check and the binding CAS.
-        let live = self.store.live_harness_inputs()?;
-        let mut connection = self.store.connection()?;
-        let transaction = db(connection
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let operation = host_operation::HostHarnessActivationOperation::prepare(
-            &transaction,
-            &self.caller,
-            &self.origin_ref,
-            &self.operation_key,
-            &self.request,
-        )?;
-        if let Some(receipt) = operation.replay_in(&transaction)? {
+        let mut overlap_checked = self.overlap_checked;
+        loop {
+            // The dispatch cannot withdraw between its check and the binding CAS.
+            let live = self.store.live_harness_inputs()?;
+            let mut connection = self.store.connection()?;
+            let transaction = db(connection
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let operation = host_operation::HostHarnessActivationOperation::prepare(
+                &transaction,
+                &self.caller,
+                &self.origin_ref,
+                &self.operation_key,
+                &self.request,
+            )?;
+            if let Some(receipt) = operation.replay_in(&transaction)? {
+                db(transaction.commit())?;
+                return Ok(HarnessActivationCommit::Replayed(receipt));
+            }
+            let ActivationState {
+                scope,
+                expected,
+                next,
+                overlap,
+            } = activation_state_in(
+                &transaction,
+                connection.process.as_ref(),
+                &live,
+                &self.caller,
+                &self.request,
+            )?;
+            if expected != self.expected || next != self.next {
+                return Err(Error::Conflict(
+                    "native activation preparation became stale",
+                ));
+            }
+            if let Some(pair) = overlap.filter(|_| !overlap_checked) {
+                // Work entered after idle preflight. Read immutable payloads off-lock,
+                // then recheck the original replay, authority and custody before CAS.
+                drop(transaction);
+                drop(connection);
+                drop(live);
+                harness::require_stateless_overlap(&self.store, pair)?;
+                overlap_checked = true;
+                continue;
+            }
+            let changed = db(transaction.execute(
+                "UPDATE agent_state_current
+                 SET desired_harness_revision=?1,harness_binding_rev=?2
+                 WHERE session_id=?3 AND branch_id=?4
+                   AND desired_harness_revision=?5 AND harness_binding_rev=?6",
+                params![
+                    next.revision,
+                    next.binding_revision,
+                    scope.session,
+                    scope.branch,
+                    expected.revision,
+                    expected.binding_revision
+                ],
+            ))?;
+            if changed != 1 {
+                return Err(Error::Conflict("harness binding changed concurrently"));
+            }
+            agent_owner::changed(
+                &transaction,
+                agent_owner::AgentKey::new(&scope.session, &scope.branch),
+            )?;
+            let receipt = operation.record_in(&transaction, &next)?;
             db(transaction.commit())?;
-            return Ok(HarnessActivationCommit::Replayed(receipt));
+            self.store.signal_event_wake();
+            return Ok(HarnessActivationCommit::Applied(receipt));
         }
-        let (scope, expected, next) = activation_state_in(
-            &transaction,
-            connection.process.as_ref(),
-            &live,
-            &self.caller,
-            &self.request,
-        )?;
-        if expected != self.expected || next != self.next {
-            return Err(Error::Conflict(
-                "native activation preparation became stale",
-            ));
-        }
-        let changed = db(transaction.execute(
-            "UPDATE agent_state_current
-             SET desired_harness_revision=?1,harness_binding_rev=?2
-             WHERE session_id=?3 AND branch_id=?4
-               AND desired_harness_revision=?5 AND harness_binding_rev=?6",
-            params![
-                next.revision,
-                next.binding_revision,
-                scope.session,
-                scope.branch,
-                expected.revision,
-                expected.binding_revision
-            ],
-        ))?;
-        if changed != 1 {
-            return Err(Error::Conflict("harness binding changed concurrently"));
-        }
-        agent_owner::changed(
-            &transaction,
-            agent_owner::AgentKey::new(&scope.session, &scope.branch),
-        )?;
-        let receipt = operation.record_in(&transaction, &next)?;
-        db(transaction.commit())?;
-        self.store.signal_event_wake();
-        Ok(HarnessActivationCommit::Applied(receipt))
     }
+}
+
+struct ActivationState {
+    scope: harness::Scope,
+    expected: HarnessExecutionPin,
+    next: HarnessExecutionPin,
+    overlap: Option<[harness::Candidate; 2]>,
 }
 
 fn activation_state_in(
@@ -193,7 +219,7 @@ fn activation_state_in(
     live: &LiveInputs,
     caller: &PrincipalId,
     request: &aw_control::ActivateHarnessRequest,
-) -> Result<(harness::Scope, HarnessExecutionPin, HarnessExecutionPin)> {
+) -> Result<ActivationState> {
     let scope = harness::authorize_origin(connection, caller, request.agent_ref.as_str(), false)?;
     let agent = agent_owner::AgentKey::new(&scope.session, &scope.branch);
     agent_owner::authorize_permission(connection, caller, agent, AgentPermission::Manage)?;
@@ -202,26 +228,23 @@ fn activation_state_in(
     if agent_owner::lifecycle(connection, agent)?.0 != "open" {
         return Err(Error::Denied("harness activation requires an open Agent"));
     }
-    let expected = current_pin_in(connection, caller, &scope)?.ok_or(Error::Conflict(
-        "native activation requires an already adopted harness",
-    ))?;
+    let Some((revision, generation)) =
+        selected_revision_in(connection, &scope.session, &scope.branch)?
+    else {
+        return Err(Error::Conflict(
+            "native activation requires an already adopted harness",
+        ));
+    };
+    let before = harness::candidate_in(connection, caller, &scope, &revision)?;
+    let expected = before.execution_pin(generation)?;
     if expected.binding_revision != request.expected_binding.get() {
         return Err(Error::Conflict("harness expected binding changed"));
     }
     if expected.binding_revision >= i64::MAX as u64 {
         return Err(Error::Limit("harness binding revision exhausted"));
     }
-    let next = HarnessExecutionPin {
-        revision: request.revision.as_str().to_owned(),
-        digest: harness::candidate_digest_in(
-            connection,
-            caller,
-            &scope,
-            request.revision.as_str(),
-        )?,
-        binding_revision: expected.binding_revision + 1,
-    };
-    next.validate()?;
+    let after = harness::candidate_in(connection, caller, &scope, request.revision.as_str())?;
+    let next = after.execution_pin(generation + 1)?;
     let running = overlapping_operation_in(
         connection,
         agent,
@@ -230,14 +253,19 @@ fn activation_state_in(
         &expected,
         live.get(&scope.session),
     )?;
-    require_activation_quiescence_in(
+    let overlaps = require_activation_quiescence_in(
         connection,
         &scope.session,
         &scope.branch,
         &expected,
         running.as_deref(),
     )?;
-    Ok((scope, expected, next))
+    Ok(ActivationState {
+        scope,
+        expected,
+        next,
+        overlap: overlaps.then_some([before, after]),
+    })
 }
 
 // Only the replaced generation's first ordinary attempt can cross publication.
@@ -302,13 +330,15 @@ fn require_tool_free_boundary_in(
     session: &str,
     branch: &str,
     replacing: Option<&HarnessExecutionPin>,
-) -> Result<()> {
-    crate::auxiliary::require_change_boundary_in(connection, session, branch, replacing)?;
-    crate::context::operations::require_change_boundary_in(
+) -> Result<bool> {
+    let auxiliary =
+        crate::auxiliary::require_change_boundary_in(connection, session, branch, replacing)?;
+    let summary = crate::context::operations::require_change_boundary_in(
         connection,
         agent_owner::AgentKey::new(session, branch),
         replacing,
-    )
+    )?;
+    Ok(auxiliary || summary)
 }
 
 fn require_activation_quiescence_in(
@@ -317,8 +347,8 @@ fn require_activation_quiescence_in(
     branch: &str,
     replacing: &HarnessExecutionPin,
     running: Option<&str>,
-) -> Result<()> {
-    require_tool_free_boundary_in(connection, session, branch, Some(replacing))?;
+) -> Result<bool> {
+    let overlaps = require_tool_free_boundary_in(connection, session, branch, Some(replacing))?;
     // Original outstanding work owns its own selection. Historical budgets and
     // retained settled worktrees do not imply a running native implementation.
     let outstanding: bool = db(connection.query_row(
@@ -380,7 +410,7 @@ fn require_activation_quiescence_in(
             "harness activation requires original workflow and retry custody to settle",
         ));
     }
-    Ok(())
+    Ok(overlaps || running.is_some())
 }
 
 fn selected_revision_in(
@@ -845,8 +875,8 @@ impl SessionStore {
     }
 
     /// Stage a keyed selection for the next eligible Turn. An ordinary Turn
-    /// admitted on this Process can finish on its pin; the Store publishes the
-    /// binding, not native handles. Replay never changes the current selection.
+    /// admitted on this Process can finish on its pin. Declared State on either
+    /// side requires admitted work to drain. Replay never changes the selection.
     pub fn host_harness_activate_prepare(
         &self,
         caller: &PrincipalId,
@@ -868,7 +898,12 @@ impl SessionStore {
             db(transaction.commit())?;
             return Ok(HarnessActivationStart::Replay(receipt));
         }
-        let (_, expected, next) = activation_state_in(
+        let ActivationState {
+            expected,
+            next,
+            overlap,
+            ..
+        } = activation_state_in(
             &transaction,
             connection.process.as_ref(),
             &live,
@@ -876,6 +911,12 @@ impl SessionStore {
             request,
         )?;
         db(transaction.commit())?;
+        drop(connection);
+        drop(live);
+        let overlap_checked = overlap.is_some();
+        if let Some(pair) = overlap {
+            harness::require_stateless_overlap(self, pair)?;
+        }
         Ok(HarnessActivationStart::Prepared(
             PreparedHarnessActivation {
                 store: self.clone(),
@@ -885,6 +926,7 @@ impl SessionStore {
                 request: request.clone(),
                 expected,
                 next,
+                overlap_checked,
             },
         ))
     }
@@ -1829,6 +1871,113 @@ pub(crate) mod tests {
         assert!(connection
             .execute("DELETE FROM run_harness WHERE run_id=?1", [&run])
             .is_err());
+    }
+
+    fn stateful_definition() -> HarnessDefinition {
+        let mut graph = definition();
+        let state = ComponentRef {
+            role: ComponentRole::State,
+            ..graph.context.clone()
+        };
+        graph.components[0].dependencies.push(state.clone());
+        graph.components.push(ComponentBinding {
+            component: state,
+            dependencies: vec![],
+        });
+        graph
+    }
+
+    pub(crate) fn assert_state_overlap_refused(
+        store: &SessionStore,
+        owner: &PrincipalId,
+        request: &aw_control::ActivateHarnessRequest,
+    ) {
+        let target = request.agent_ref.as_str();
+        let candidate = store
+            .host_harness_prepare(owner, target, "stateful", stateful_definition())
+            .unwrap();
+        let request = aw_control::ActivateHarnessRequest {
+            revision: candidate.revision,
+            ..request.clone()
+        };
+        assert!(matches!(
+            store.host_harness_activate_prepare(owner, target, "state-overlap", &request),
+            Err(Error::Conflict(
+                "declared State requires admitted harness work to settle"
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn declared_state_requires_admitted_writers_to_drain() {
+        let temp = PrivateTemp::new();
+        let owner = PrincipalId::new("internal:fixture:state-owner").unwrap();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let (session, branch, reference) = create(&store, &owner, &temp.0);
+        let plain = store
+            .host_harness_prepare(&owner, &reference, "plain", definition())
+            .unwrap();
+        let stateful = store
+            .host_harness_prepare(&owner, &reference, "stateful", stateful_definition())
+            .unwrap();
+        let binding = store
+            .host_harness_bind_native(
+                &owner,
+                &reference,
+                &reference,
+                plain.revision.as_str(),
+                &plain.digest,
+            )
+            .unwrap();
+        let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        let mut installed = pin(&binding);
+        for (key, next) in [
+            ("enter-state", &stateful),
+            ("same-state", &stateful),
+            ("leave-state", &plain),
+        ] {
+            let request = aw_control::ActivateHarnessRequest {
+                agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+                revision: next.revision.clone(),
+                expected_binding: installed.binding_revision.into(),
+                boundary: aw_control::HarnessActivationBoundary::NextTurn,
+            };
+            let prepare = || store.host_harness_activate_prepare(&owner, &reference, key, &request);
+            let HarnessActivationStart::Prepared(change) = prepare().unwrap() else {
+                panic!("unexpected replay")
+            };
+            let mut start = turn_start(&owner);
+            start.turn_id = installed.binding_revision;
+            journal
+                .begin_with_harness(start.clone(), installed.clone())
+                .await
+                .unwrap();
+            assert!(matches!(
+                change.commit(),
+                Err(Error::Conflict(
+                    "declared State requires admitted harness work to settle"
+                ))
+            ));
+            assert!(matches!(
+                prepare(),
+                Err(Error::Conflict(
+                    "declared State requires admitted harness work to settle"
+                ))
+            ));
+            assert!(store
+                .host_operation_get(&owner, &reference, key)
+                .unwrap()
+                .is_none());
+            journal.finish(completed(&start)).await.unwrap();
+            let HarnessActivationStart::Prepared(change) = prepare().unwrap() else {
+                panic!("unexpected replay")
+            };
+            installed = change.next_pin().clone();
+            assert!(matches!(
+                change.commit().unwrap(),
+                HarnessActivationCommit::Applied(_)
+            ));
+        }
     }
 
     #[tokio::test]

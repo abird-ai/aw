@@ -76,7 +76,7 @@ pub(crate) fn authorize_agent(
     authorize_origin(connection, caller, &reference, false)
 }
 
-struct Candidate {
+pub(super) struct Candidate {
     revision: String,
     session: String,
     branch: String,
@@ -86,7 +86,42 @@ struct Candidate {
     bytes: usize,
 }
 
-fn candidate_in(
+impl Candidate {
+    pub(super) fn execution_pin(
+        &self,
+        binding_revision: u64,
+    ) -> Result<aw_agent_core::HarnessExecutionPin> {
+        let pin = aw_agent_core::HarnessExecutionPin {
+            revision: self.revision.clone(),
+            digest: self.digest.clone(),
+            binding_revision,
+        };
+        pin.validate()?;
+        Ok(pin)
+    }
+}
+
+/// The portable graph has no contract for concurrent State writers yet.
+/// Check the authorized immutable payloads, not a host-supplied assertion.
+pub(super) fn require_stateless_overlap(
+    store: &SessionStore,
+    [before, after]: [Candidate; 2],
+) -> Result<()> {
+    let declares_state = |candidate| -> Result<bool> {
+        Ok(read_definition(store, candidate)?
+            .components
+            .iter()
+            .any(|binding| binding.component.role == aw_control::ComponentRole::State))
+    };
+    if declares_state(&before)? || (before.revision != after.revision && declares_state(&after)?) {
+        return Err(Error::Conflict(
+            "declared State requires admitted harness work to settle",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn candidate_in(
     connection: &Connection,
     caller: &PrincipalId,
     scope: &Scope,

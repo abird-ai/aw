@@ -1,6 +1,6 @@
 use super::*;
 use crate::harness_binding::{
-    tests::{completed, create, definition, turn_start, PrivateTemp},
+    tests::{assert_state_overlap_refused, completed, create, definition, turn_start, PrivateTemp},
     HarnessActivationStart,
 };
 use aw_agent_core::{
@@ -551,6 +551,7 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
                 .active_run
                 .is_none()
         );
+        assert_state_overlap_refused(&store, &owner, &activation);
         let change = prepare("summary-overlap", &activation);
         let installation = native_agent
             .prepare_frozen_harness_replacement_with_hooks(

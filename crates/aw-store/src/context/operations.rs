@@ -384,19 +384,22 @@ pub(crate) const STARTED_ON_TARGET: &str =
     "SELECT o.id,p.id FROM context_plans p JOIN context_operations o ON o.plan_id=p.id
      WHERE p.target_session=?1 AND json_extract(p.body,'$.target.branch_id')=?2 AND o.state='started'";
 
+/// True when publication would overlap an admitted operation on the replaced pin.
 pub(crate) fn require_change_boundary_in(
     c: &Connection,
     target: AgentKey<'_>,
     replacing: Option<&HarnessExecutionPin>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut pending = db(c.prepare_cached(STARTED_ON_TARGET))?;
     let mut rows = db(pending.query(params![target.session, target.branch]))?;
+    let mut overlaps = false;
     while let Some(row) = db(rows.next())? {
         if let Some(pin) = replacing {
             let operation: String = db(row.get(0))?;
             let plan: String = db(row.get(1))?;
             let fact = admission_fact_in(c, &operation, &plan, target)?;
             if fact.and_then(|f| f.native_harness).as_ref() == Some(pin) {
+                overlaps = true;
                 continue;
             }
         }
@@ -404,7 +407,7 @@ pub(crate) fn require_change_boundary_in(
             "harness change requires original summary custody to settle",
         ));
     }
-    Ok(())
+    Ok(overlaps)
 }
 
 impl ContextJournal {
