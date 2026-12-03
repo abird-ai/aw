@@ -1533,7 +1533,7 @@ mod tests {
             }
             // Later model rounds retain the original admitted owner constraint.
             handle
-                .validate_harness(&identity, prompt, pin)
+                .validate_admitted_harness(turn_id, &identity, prompt, pin)
                 .await
                 .unwrap();
             handle

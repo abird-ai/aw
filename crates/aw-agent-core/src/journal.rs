@@ -861,6 +861,18 @@ pub trait TurnJournal: Send + Sync {
         })
     }
 
+    /// Recheck the selection of this already-admitted Turn, not a future default.
+    /// Journals without a separate admission lookup keep their existing check.
+    fn validate_admitted_harness<'a>(
+        &'a self,
+        _turn_id: u64,
+        identity: &'a InvocationIdentity,
+        prompt: &'a str,
+        harness: Option<&'a crate::HarnessExecutionPin>,
+    ) -> JournalFuture<'a, ()> {
+        self.validate_harness(identity, prompt, harness)
+    }
+
     /// Commit the exact selection with the original Turn admission. There is no
     /// fallback to legacy begin when the journal cannot retain this evidence.
     fn begin_with_harness<'a>(

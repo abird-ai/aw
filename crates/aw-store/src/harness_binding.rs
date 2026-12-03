@@ -1429,14 +1429,18 @@ pub(crate) mod tests {
                 HarnessConstraint::Exact(future_pin.clone()),
             );
         }
-        handle
-            .validate_harness(&start.identity, &start.prompt, Some(&pin))
-            .await
-            .unwrap();
-        assert!(handle
-            .validate_harness(&start.identity, &start.prompt, Some(&future_pin),)
-            .await
-            .is_err());
+        assert!(matches!(
+            handle
+                .validate_harness(&start.identity, "fresh prompt", Some(&pin))
+                .await,
+            Err(Error::Conflict(_))
+        ));
+        let admitted = |turn, pin| {
+            handle.validate_admitted_harness(turn, &start.identity, &start.prompt, Some(pin))
+        };
+        admitted(start.turn_id, &pin).await.unwrap();
+        assert!(admitted(start.turn_id + 1, &pin).await.is_err());
+        assert!(admitted(start.turn_id, &future_pin).await.is_err());
         let mut failed = completed(&start);
         failed.outcome = Outcome::Failed;
         failed.answer.clear();

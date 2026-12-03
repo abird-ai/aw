@@ -377,6 +377,7 @@ struct TurnPromptAccess<'a> {
     journal: Option<&'a dyn TurnJournal>,
     identity: &'a InvocationIdentity,
     input: &'a str,
+    admitted_turn: Option<u64>,
     pin: Option<&'a HarnessExecutionPin>,
     segment: Option<&'a AuthoritySegment>,
     capture: Option<PendingContextCapture>,
@@ -387,9 +388,13 @@ impl TurnPromptAccess<'_> {
     async fn check(&mut self) -> Result<()> {
         if let Some(journal) = self.journal {
             self.reader.revalidate()?;
-            journal
-                .validate_harness(self.identity, self.input, self.pin)
-                .await?;
+            match self.admitted_turn {
+                Some(id) => {
+                    journal.validate_admitted_harness(id, self.identity, self.input, self.pin)
+                }
+                None => journal.validate_harness(self.identity, self.input, self.pin),
+            }
+            .await?;
             journal
                 .validate_context_for_segment(self.identity, self.segment)
                 .await?;
@@ -1760,6 +1765,7 @@ impl Agent {
             journal: self.journal.as_deref(),
             identity,
             input,
+            admitted_turn: current_turn.map(|_| turn_id),
             pin: self.harness_execution_pin(),
             segment: authority_segment.as_ref(),
             capture: None,
@@ -2299,7 +2305,7 @@ impl Agent {
                             async {
                                 selection_reader.revalidate()?;
                                 if let Some(j) = &self.journal {
-                                    j.validate_harness(&identity, &prompt, harness_pin.as_ref())
+                                    j.validate_admitted_harness(id, &identity, &prompt, harness_pin.as_ref())
                                         .await?;
                                     j.validate_context_for_segment(
                                         &identity,

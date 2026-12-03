@@ -837,29 +837,10 @@ impl SessionHandle {
         routing: Option<&str>,
     ) -> Result<crate::harness_binding::HarnessConstraint> {
         if let Some(run) = branch.active_run.as_deref() {
-            match authorize_append_or_shared_run(connection, &identity.actor, run, &self.session) {
-                Ok(()) => {}
-                Err(Error::Denied(_)) => {
-                    // A current Controller may inspect the admitted selection;
-                    // the original segment gate still authorizes its execution.
-                    crate::session_participation::execution_access_in(
-                        connection,
-                        &identity.actor,
-                        crate::agent_owner::AgentKey::new(&self.session, &branch.id),
-                        crate::SessionParticipationAction::Control,
-                    )?;
-                }
-                Err(error) => return Err(error),
-            }
-            let owned: bool = db(connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running')",
-                params![run, self.session, branch.id],
-                |row| row.get(0),
-            ))?;
-            if !owned {
-                return Err(Error::Storage("active Turn does not belong to its Agent"));
-            }
-            return crate::harness_binding::constraint_from_run_in(connection, run);
+            authorize_append_or_shared_run(connection, &identity.actor, run, &self.session)?;
+            return Err(Error::Conflict(
+                "a fresh Prompt cannot borrow an active Turn",
+            ));
         }
         let selected = if let Some(retry) = retry {
             let constraint = crate::harness_binding::retry_constraint_in(
@@ -2281,12 +2262,10 @@ impl TurnJournal for SessionHandle {
                     &constraint,
                     harness.as_ref(),
                 )?;
-                if branch.active_run.is_none()
-                    && matches!(
-                        constraint,
-                        crate::harness_binding::HarnessConstraint::Exact(_)
-                    )
-                {
+                if matches!(
+                    constraint,
+                    crate::harness_binding::HarnessConstraint::Exact(_)
+                ) {
                     crate::harness_binding::require_open_admission_in(
                         &transaction,
                         &this.session,
@@ -2297,6 +2276,66 @@ impl TurnJournal for SessionHandle {
             })
             .await
             .map_err(|_| Error::Storage("harness context gate worker failed"))?
+        })
+    }
+
+    fn validate_admitted_harness<'a>(
+        &'a self,
+        turn_id: u64,
+        identity: &'a aw_agent_core::InvocationIdentity,
+        _prompt: &'a str,
+        harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
+    ) -> JournalFuture<'a, ()> {
+        let this = self.clone();
+        let actor = identity.actor.clone();
+        let harness = harness.cloned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let cursor = this.branch()?;
+                let run = cursor
+                    .active_run
+                    .as_deref()
+                    .ok_or(Error::Conflict("no admitted Turn"))?;
+                let mut connection = this.store.connection()?;
+                let tx = db(connection.transaction())?;
+                match authorize_append_or_shared_run(&tx, &actor, run, &this.session) {
+                    Ok(()) => {}
+                    Err(Error::Denied(_)) => {
+                        // Control can inspect the pin; the segment still authorizes execution.
+                        crate::session_participation::execution_access_in(
+                            &tx,
+                            &actor,
+                            crate::agent_owner::AgentKey::new(&this.session, &cursor.id),
+                            crate::SessionParticipationAction::Control,
+                        )?;
+                    }
+                    Err(error) => return Err(error),
+                }
+                let epoch: u64 = db(tx
+                    .query_row(
+                        "SELECT r.produced_from_writer_epoch FROM runs r
+                     JOIN branches b ON b.id=r.branch_id AND b.active_run=r.id
+                     WHERE r.id=?1 AND r.session_id=?2 AND r.branch_id=?3
+                       AND r.turn_id=?4 AND r.status='running'",
+                        params![run, this.session, cursor.id, turn_id],
+                        |row| row.get(0),
+                    )
+                    .optional())?
+                .ok_or(Error::Conflict("no matching active journal run"))?;
+                workspace_writer::verify_writer_epoch_for_session(&tx, &this.session, epoch)?;
+                let constraint = crate::harness_binding::constraint_from_run_in(&tx, run)?;
+                crate::harness_binding::validate_constraint_in(
+                    &tx,
+                    &actor,
+                    &this.session,
+                    &cursor.id,
+                    &constraint,
+                    harness.as_ref(),
+                )?;
+                db(tx.commit())
+            })
+            .await
+            .map_err(|_| Error::Storage("admitted harness check worker failed"))?
         })
     }
 

@@ -235,6 +235,16 @@ impl TurnJournal for BudgetJournal {
     ) -> JournalFuture<'a, ()> {
         self.inner.validate_harness(identity, prompt, harness)
     }
+    fn validate_admitted_harness<'a>(
+        &'a self,
+        turn_id: u64,
+        identity: &'a InvocationIdentity,
+        prompt: &'a str,
+        harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
+    ) -> JournalFuture<'a, ()> {
+        self.inner
+            .validate_admitted_harness(turn_id, identity, prompt, harness)
+    }
     fn begin_with_harness<'a>(
         &'a self,
         start: TurnStart,
