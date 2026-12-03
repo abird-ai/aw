@@ -518,6 +518,7 @@ pub(crate) async fn dispatch_checked<'a>(
 
 /// Original Agent Prompt/Tool callbacks supply the owner and declaration context.
 /// Each native callback supplies its exact inspection or Prompt mutation scope.
+#[cfg(test)]
 pub(crate) fn dispatch_extension_with_tools<'a>(
     extensions: &'a [Arc<dyn Extension>],
     ctx: HookContext<'a>,

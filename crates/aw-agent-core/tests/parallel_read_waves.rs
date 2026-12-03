@@ -1687,12 +1687,14 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
         Redact,
         Oversize,
         Revoke,
+        RevokeProposal,
     }
     struct CompanionPolicy {
         scope: ToolSelection,
         visibility: ToolVisibilityScope,
         hide_companion: Arc<AtomicBool>,
         projection: Arc<Mutex<Projection>>,
+        accounts: ProviderAccounts,
         visibility_probes: Arc<AtomicUsize>,
         proof: Arc<Proof>,
     }
@@ -1759,6 +1761,9 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
                         assert!(tools.callable().is_empty());
                         assert!(tools.visible().is_empty());
                         self.proof.denied.store(false, Ordering::SeqCst);
+                        if matches!(*self.projection.lock().unwrap(), Projection::RevokeProposal) {
+                            self.accounts.revoke(ctx.profile)?;
+                        }
                     }
                     HookEvent::ToolResult {
                         call,
@@ -1769,6 +1774,7 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
                         assert_eq!(*receipt, ToolOutput::text(format!("out:{}", call.name)));
                         let projection = *self.projection.lock().unwrap();
                         match projection {
+                            Projection::RevokeProposal => panic!("revoked proposal executed"),
                             Projection::Redact => {
                                 visible.content = format!("redacted:{}", call.name);
                             }
@@ -1847,11 +1853,15 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
                 visibility: authority.authorize_tool_visibility(&["companion"]).unwrap(),
                 hide_companion: hide_companion.clone(),
                 projection: projection.clone(),
+                accounts: agent.provider_accounts(),
                 visibility_probes: probes.clone(),
                 proof: proof.clone(),
             }))
             .unwrap();
 
+        agent
+            .register_host_extension(Arc::new(AfterTrace(proof.clone())))
+            .unwrap();
         let before = probes.load(Ordering::SeqCst);
         let denied = prompt(&mut agent).await.unwrap();
         proof.assert_declarations(&denied);
@@ -1936,6 +1946,7 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
             assert_eq!(results, ["redacted:a", "redacted:b"]);
         }
         authority.revalidate(&actor, &companion).unwrap();
+        assert!(proof.entries().iter().any(|entry| entry == "hook:a"));
 
         for mode in [Projection::Oversize, Projection::Revoke] {
             *projection.lock().unwrap() = mode;
@@ -1959,10 +1970,16 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
                 "no post-result model call"
             );
             assert_eq!(probes.load(Ordering::SeqCst) - before, 1);
+            if matches!(mode, Projection::Revoke) {
+                assert!(
+                    !proof.entries().iter().any(|entry| entry == "hook:a"),
+                    "next Hook received a revoked receipt"
+                );
+            }
             let expected = match mode {
                 Projection::Oversize => "tool hook projection exceeded per-call context budget",
-                Projection::Revoke => "revoked before result publication",
-                Projection::Redact => unreachable!(),
+                Projection::Revoke => "tool grant revoked before disclosure",
+                Projection::Redact | Projection::RevokeProposal => unreachable!(),
             };
             assert!(
                 refused.error.as_deref().unwrap().contains(expected),
@@ -1970,6 +1987,21 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
                 refused.error
             );
         }
+        proof.denied.store(false, Ordering::SeqCst);
+        proof.log.lock().unwrap().clear();
+        *projection.lock().unwrap() = Projection::RevokeProposal;
+        let refused = prompt(&mut agent).await.unwrap();
+        assert_eq!(refused.outcome, Outcome::Failed);
+        assert_eq!(
+            refused.invocations.len(),
+            1,
+            "original paid attempt retained"
+        );
+        let log = proof.entries();
+        assert!(log.iter().any(|entry| entry == "hook:call:a"));
+        assert!(!log
+            .iter()
+            .any(|entry| entry.starts_with("next-call:") || entry.starts_with("intent:")));
         assert_eq!(proof.spec_calls.load(Ordering::SeqCst), 4);
     }
 }
@@ -1981,8 +2013,10 @@ impl Extension for AfterTrace {
     }
     fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
         Box::pin(async move {
-            if let HookEvent::ToolResult { call, .. } = &event {
-                self.0.emit(format!("hook:{}", call.name));
+            match &event {
+                HookEvent::ToolCall { call, .. } => self.0.emit(format!("next-call:{}", call.name)),
+                HookEvent::ToolResult { call, .. } => self.0.emit(format!("hook:{}", call.name)),
+                _ => {}
             }
             Ok(HookFlow::Next(Some(event)))
         })

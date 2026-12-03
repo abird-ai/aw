@@ -354,6 +354,7 @@ impl AgentBuilder {
 }
 /// Source-pinned immutable revision evidence: the caller cannot alter any
 /// original Assistant proposal, declared effect or host-approved destination.
+#[derive(Clone, Copy)]
 struct RevisionEvidence<'a> {
     original: &'a ToolCall,
     revised: &'a ToolCall,
@@ -372,27 +373,27 @@ struct ProviderProjection {
     context_projection: Option<ContextProjection>,
 }
 
-/// Recheck the original projection, not a later Hook's transformed messages.
-struct TurnPromptAccess<'a> {
-    journal: Option<&'a dyn TurnJournal>,
+/// Original disclosure boundary for one Prompt projection or admitted provider round.
+struct TurnAccess<'a> {
+    agent: &'a Agent,
     identity: &'a InvocationIdentity,
     input: &'a str,
-    admitted_turn: Option<u64>,
-    pin: Option<&'a HarnessExecutionPin>,
+    turn_id: u64,
+    admitted: bool,
+    gate: Option<&'a dyn crate::control::AgentStepGate>,
     segment: Option<&'a AuthoritySegment>,
     capture: Option<PendingContextCapture>,
-    reader: SelectionReader,
 }
 
-impl TurnPromptAccess<'_> {
-    async fn check(&mut self) -> Result<()> {
-        if let Some(journal) = self.journal {
-            self.reader.revalidate()?;
-            match self.admitted_turn {
-                Some(id) => {
-                    journal.validate_admitted_harness(id, self.identity, self.input, self.pin)
-                }
-                None => journal.validate_harness(self.identity, self.input, self.pin),
+impl TurnAccess<'_> {
+    async fn check(&self, reader: &mut SelectionReader) -> Result<()> {
+        if let Some(journal) = &self.agent.journal {
+            reader.revalidate()?;
+            let pin = self.agent.harness_execution_pin();
+            if self.admitted {
+                journal.validate_admitted_harness(self.turn_id, self.identity, self.input, pin)
+            } else {
+                journal.validate_harness(self.identity, self.input, pin)
             }
             .await?;
             journal
@@ -410,18 +411,109 @@ impl TurnPromptAccess<'_> {
                 }
             }
         }
-        self.reader.revalidate()
+        reader.revalidate()
+    }
+
+    fn check_tool(&self, name: &str, revision: Option<RevisionEvidence<'_>>) -> Result<()> {
+        if let Some(revision) = revision {
+            self.agent
+                .revalidate_tool_revision(revision, self.identity, self.gate)?;
+        }
+        if !self.agent.tools.allows_bound(
+            &self.identity.actor,
+            &self.agent.tool_policy,
+            name,
+            self.gate,
+        ) {
+            return Err(Error::Denied("tool grant revoked before disclosure"));
+        }
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        reader: &mut SelectionReader,
+        declarations: crate::tool::NativeToolDeclarations<'_>,
+        event: HookEvent,
+        revision: Option<RevisionEvidence<'_>>,
+    ) -> Result<HookEvent> {
+        crate::hooks::dispatch_checked_with_tools(
+            self.agent.turn_extensions(),
+            HookContext::new(self.turn_id, self.identity),
+            event,
+            self.agent.options.hook_timeout,
+            self.gate.and_then(|gate| gate.hook_continuation_port()),
+            crate::tool::NativeToolInspectionHost {
+                registry: &self.agent.tools,
+                authority: &self.agent.binding_authority,
+                actor: &self.identity.actor,
+                policy: &self.agent.tool_policy,
+                declarations,
+                gate: self.gate,
+            },
+            TurnHookDelivery {
+                access: self,
+                reader,
+                revision,
+            },
+        )
+        .await
+    }
+
+    /// Receipts are already settled. Only their model-visible projection can change.
+    async fn project_result(
+        &self,
+        reader: &mut SelectionReader,
+        specs: &[ToolSpec],
+        call: &ToolCall,
+        output: ToolOutput,
+        revision: Option<RevisionEvidence<'_>>,
+        budget: usize,
+    ) -> Result<ToolOutput> {
+        let public = if self.agent.turn_extensions().is_empty() {
+            output
+        } else {
+            self.dispatch(
+                reader,
+                crate::tool::NativeToolDeclarations::Invocation(specs),
+                HookEvent::ToolResult {
+                    call: call.clone(),
+                    receipt: output.clone(),
+                    visible: output,
+                },
+                revision,
+            )
+            .await?
+            .visible_result()?
+        };
+        if public.content.len() > budget {
+            return Err(Error::Limit(
+                "tool hook projection exceeded per-call context budget",
+            ));
+        }
+        self.check(reader).await?;
+        self.check_tool(&call.name, revision)?;
+        Ok(public)
     }
 }
 
-impl crate::hooks::HookAdmission for &mut TurnPromptAccess<'_> {
+struct TurnHookDelivery<'a> {
+    access: &'a TurnAccess<'a>,
+    reader: &'a mut SelectionReader,
+    revision: Option<RevisionEvidence<'a>>,
+}
+
+impl crate::hooks::HookAdmission for TurnHookDelivery<'_> {
     async fn deliver(
         &mut self,
         extension: &dyn Extension,
         ctx: HookContext<'_>,
         event: &HookEvent,
     ) -> Result<HookFlow<HookEvent>> {
-        self.check().await?;
+        self.access.check(self.reader).await?;
+        if let HookEvent::ToolCall { call, .. } | HookEvent::ToolResult { call, .. } = event {
+            self.access.check_tool(&call.name, self.revision)?;
+        }
         extension.on_hook(ctx, event.clone()).await
     }
 }
@@ -1371,7 +1463,6 @@ impl Agent {
         }
         let identity = selected.identity();
         let mut delivery = crate::hooks::ProviderDelivery {
-            reader: selected.reader()?,
             window,
             authorize: || async {
                 if let Some(journal) = &self.journal {
@@ -1379,6 +1470,7 @@ impl Agent {
                 }
                 Ok(None)
             },
+            reader: selected.reader()?,
         };
         delivery.reader.revalidate()?;
         delivery.revalidate().await?;
@@ -1757,17 +1849,18 @@ impl Agent {
             Some(gate) => gate.authority_segment(turn_id)?,
             None => None,
         };
-        let mut access = TurnPromptAccess {
-            journal: self.journal.as_deref(),
+        let mut reader = selected.reader()?;
+        let mut access = TurnAccess {
+            agent: self,
             identity,
             input,
-            admitted_turn: current_turn.map(|_| turn_id),
-            pin: self.harness_execution_pin(),
+            turn_id,
+            admitted: current_turn.is_some(),
+            gate: step_gate,
             segment: authority_segment.as_ref(),
             capture: None,
-            reader: selected.reader()?,
         };
-        access.check().await?;
+        access.check(&mut reader).await?;
 
         if let Some(toolset) = self.turn_toolset() {
             self.validate_toolset(toolset)?;
@@ -1808,7 +1901,7 @@ impl Agent {
                 if bytes > limits::MAX_CONTEXT_BYTES {
                     return Err(Error::Limit("pending context exceeds byte limit"));
                 }
-                access.check().await?;
+                access.check(&mut reader).await?;
                 let projection = crate::context_program::project(
                     program.as_ref(),
                     ContextInput::new(input, identity, &prepared_context.blocks),
@@ -1858,32 +1951,22 @@ impl Agent {
         }
         self.conversation
             .check_retained_budget(input, self.options.max_output_bytes)?;
-        let context = HookContext::new(turn_id, identity);
         let visibility = crate::tool::NativeToolVisibilityState::default();
-        messages = crate::hooks::dispatch_checked_with_tools(
-            self.turn_extensions(),
-            context,
-            crate::extension::HookEvent::Prompt {
-                input: input.to_owned(),
-                messages,
-            },
-            self.options.hook_timeout,
-            step_gate.and_then(|gate| gate.hook_continuation_port()),
-            crate::tool::NativeToolInspectionHost {
-                registry: &self.tools,
-                authority: &self.binding_authority,
-                actor: &identity.actor,
-                policy: &self.tool_policy,
-                declarations: crate::tool::NativeToolDeclarations::Prompt {
+        messages = access
+            .dispatch(
+                &mut reader,
+                crate::tool::NativeToolDeclarations::Prompt {
                     selected: self.turn_toolset(),
                     visibility: Some(&visibility),
                 },
-                gate: step_gate,
-            },
-            &mut access,
-        )
-        .await?
-        .prompt()?;
+                HookEvent::Prompt {
+                    input: input.to_owned(),
+                    messages,
+                },
+                None,
+            )
+            .await?
+            .prompt()?;
         validate_messages(&messages)?;
 
         if let Some(toolset) = self.turn_toolset() {
@@ -1909,7 +1992,7 @@ impl Agent {
                 "selected provider does not support configured tool protocol",
             ));
         }
-        access.reader.revalidate()?;
+        reader.revalidate()?;
         if let Some(journal) = &self.journal {
             journal
                 .validate_context_for_segment(identity, authority_segment.as_ref())
@@ -2214,6 +2297,16 @@ impl Agent {
                     ordinal: 0,
                     identity: identity.clone(),
                 };
+                let access = TurnAccess {
+                    agent: self,
+                    identity: &identity,
+                    input: &prompt,
+                    turn_id: id,
+                    admitted: true,
+                    gate: step_gate,
+                    segment: journaled_authority_segment.as_ref(),
+                    capture: None,
+                };
                 let mut round_text = String::new();
                 let mut extra_used = 0u8;
                 let reply = loop {
@@ -2299,17 +2392,7 @@ impl Agent {
                         };
                         controlled(
                             async {
-                                selection_reader.revalidate()?;
-                                if let Some(j) = &self.journal {
-                                    j.validate_admitted_harness(id, &identity, &prompt, harness_pin.as_ref())
-                                        .await?;
-                                    j.validate_context_for_segment(
-                                        &identity,
-                                        journaled_authority_segment.as_ref(),
-                                    )
-                                    .await?;
-                                }
-                                selection_reader.revalidate()?;
+                                access.check(&mut selection_reader).await?;
                                 active_selection
                                     .provider()
                                     .invoke(
@@ -2500,23 +2583,11 @@ impl Agent {
                         continue;
                     }
                     let approval = controlled(
-                        crate::hooks::dispatch_extension_with_tools(
-                            self.turn_extensions(),
-                            hook_context!(),
-                            crate::extension::HookEvent::ToolCall {
-                                call: call.clone(),
-                                spec: spec.clone(),
-                            },
-                            self.options.hook_timeout,
-                            step_gate.and_then(|gate| gate.hook_continuation_port()),
-                            crate::tool::NativeToolInspectionHost {
-                                registry: &self.tools,
-                                authority: &self.binding_authority,
-                                actor: &identity.actor,
-                                policy: &self.tool_policy,
-                                declarations: crate::tool::NativeToolDeclarations::Invocation(&specs),
-                                gate: step_gate,
-                            },
+                        access.dispatch(
+                            &mut selection_reader,
+                            crate::tool::NativeToolDeclarations::Invocation(&specs),
+                            HookEvent::ToolCall { call: call.clone(), spec: spec.clone() },
+                            None,
                         ),
                         cancel.as_mut(),
                         deadline,
@@ -3344,9 +3415,8 @@ impl Agent {
                         // post-tool hooks and model-visible outputs be exposed.
                         // Revocation by a hook or connection invalidation blocks
                         // publication, but never deletes truthful past receipts.
-                        for (ordinal, output) in outputs.iter().enumerate() {
+                        for (ordinal, output) in outputs.into_iter().enumerate() {
                             let output = output
-                                .as_ref()
                                 .ok_or(Error::Protocol("missing completed read wave result"))?;
                             let (call, _, spec, _) = &wave[ordinal];
                             let result_ceiling = self
@@ -3355,18 +3425,11 @@ impl Agent {
                                 .ok_or(Error::Denied("tool result ceiling missing before publication"))?;
                             let result_budget =
                                 per_tool_result_budget(fair_tool_output_bytes, result_ceiling)?;
-                            if let Some((original, source, effect)) = revisions.get(&call.id) {
-                                self.revalidate_tool_revision(
-                                    RevisionEvidence {
-                                        original,
-                                        revised: call,
-                                        spec,
-                                        source,
-                                        effect,
-                                    },
-                                    &identity,
-                                    step_gate,
-                                )?;
+                            let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
+                                original, revised: call, spec, source, effect,
+                            });
+                            if let Some(revision) = revision {
+                                self.revalidate_tool_revision(revision, &identity, step_gate)?;
                             }
                             let index = wave_start + ordinal;
                             let _ = notify(
@@ -3378,52 +3441,9 @@ impl Agent {
                                 },
                             );
                             let public = controlled(
-                                crate::hooks::dispatch_extension_with_tools(
-                                    self.turn_extensions(),
-                                    hook_context!(),
-                                    crate::extension::HookEvent::ToolResult {
-                                        call: call.clone(),
-                                        receipt: output.clone(),
-                                        visible: output.clone(),
-                                    },
-                                    self.options.hook_timeout,
-                                    step_gate.and_then(|gate| gate.hook_continuation_port()),
-                                    crate::tool::NativeToolInspectionHost {
-                                        registry: &self.tools,
-                                        authority: &self.binding_authority,
-                                        actor: &identity.actor,
-                                        policy: &self.tool_policy,
-                                        declarations: crate::tool::NativeToolDeclarations::Invocation(
-                                            &specs,
-                                        ),
-                                        gate: step_gate,
-                                    },
-                                ),
-                                cancel.as_mut(),
-                                deadline,
-                            )
-                            .await?
-                            .visible_result()?;
-                            // Hook output is a MODEL-VISIBLE projection, not a
-                            // new result quota. An extension cannot inflate a
-                            // bounded, already-receipted result past the
-                            // original per-call fair context share.
-                            if public.content.len() > result_budget {
-                                return Err(Error::Limit(
-                                    "tool hook projection exceeded per-call context budget",
-                                ));
-                            }
-                            selection_reader.revalidate()?;
-                            if !self.tools.allows_bound(
-                                &identity.actor,
-                                &self.tool_policy,
-                                &call.name,
-                                step_gate,
-                            ) {
-                                return Err(Error::Denied(
-                                    "read tool revoked before result publication",
-                                ));
-                            }
+                                access.project_result(&mut selection_reader, &specs, call, output, revision, result_budget),
+                                cancel.as_mut(), deadline,
+                            ).await?;
                             let message = tool_result_message(
                                 id * 1024 + turn.context_messages.len() as u64,
                                 call,
@@ -3600,66 +3620,13 @@ impl Agent {
                                     record: turn.tool_records[index].clone(),
                                 },
                             );
+                            let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
+                                original, revised: &call, spec: &spec, source, effect,
+                            });
                             let public = controlled(
-                                crate::hooks::dispatch_extension_with_tools(
-                                    self.turn_extensions(),
-                                    hook_context!(),
-                                    crate::extension::HookEvent::ToolResult {
-                                        call: call.clone(),
-                                        receipt: output.clone(),
-                                        visible: output.clone(),
-                                    },
-                                    self.options.hook_timeout,
-                                    step_gate.and_then(|gate| gate.hook_continuation_port()),
-                                    crate::tool::NativeToolInspectionHost {
-                                        registry: &self.tools,
-                                        authority: &self.binding_authority,
-                                        actor: &identity.actor,
-                                        policy: &self.tool_policy,
-                                        declarations: crate::tool::NativeToolDeclarations::Invocation(
-                                            &specs,
-                                        ),
-                                        gate: step_gate,
-                                    },
-                                ),
-                                cancel.as_mut(),
-                                deadline,
-                            )
-                            .await?
-                            .visible_result()?;
-                            // Hook output is a MODEL-VISIBLE projection, not a
-                            // new result quota. An extension cannot inflate a
-                            // bounded, already-receipted result past the
-                            // original per-call fair context share.
-                            if public.content.len() > result_budget {
-                                return Err(Error::Limit(
-                                    "tool hook projection exceeded per-call context budget",
-                                ));
-                            }
-                            selection_reader.revalidate()?;
-                            if let Some((original, source, effect)) = revisions.get(&call.id) {
-                                self.revalidate_tool_revision(
-                                    RevisionEvidence {
-                                        original,
-                                        revised: &call,
-                                        spec: &spec,
-                                        source,
-                                        effect,
-                                    },
-                                    &identity,
-                                    step_gate,
-                                )?;
-                            }
-                            if !self.tools.allows_bound(
-                                &identity.actor,
-                                &self.tool_policy,
-                                &call.name,
-                                step_gate,
-                            ) {
-                                return Err(Error::Denied(
-                                    "tool grant revoked before result publication",
-                                ));
-                            }
+                                access.project_result(&mut selection_reader, &specs, &call, output, revision, result_budget),
+                                cancel.as_mut(), deadline,
+                            ).await?;
                             let message = tool_result_message(
                                 id * 1024 + turn.context_messages.len() as u64,
                                 &call,
