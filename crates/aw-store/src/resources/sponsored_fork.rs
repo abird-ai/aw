@@ -1,6 +1,6 @@
-//! Directional federation preflight for a source-sponsored fork. Checks two
-//! owners' existing leases; does not grant Session access, reserve a budget,
-//! delegate funding onward, or transport an offer to a peer.
+//! Directional federation checks and child Input preparation for a sponsored
+//! fork. Neither grants Session access, reserves a budget, delegates funding
+//! onward, or transports an offer to a peer.
 //!
 //! Each Domain admin configures its own federation with
 //! [`Offer::federation_scope`], the corresponding [`Side::action`], and
@@ -20,14 +20,18 @@
 //! ```
 //! A successful read is not a reusable authorization. Paid admission must still
 //! check the live child, provider selection, spending terms and issuer reservation.
+//! [`Offer::prepare_input`] records the proposal on a resolved peer child.
+//! Ordinary Input acceptance refuses it; rejection and inspection remain available.
 
-use super::{active_local_hosted_workspace_exact_in, validated_federation_lease_in};
-use crate::{db, label, SessionStore};
+use super::{
+    active_local_hosted_workspace_exact_in, remote_session_ref_row, validated_federation_lease_in,
+};
+use crate::{db, label, ActorInputAdmission, ActorInputFact, SessionStore};
 use aw_agent_core::{Error, InvocationIdentity, Result};
-use rusqlite::params;
-use serde::Serialize;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::{digest::Output, Digest, Sha256};
 
 /// Exact hosted Workspace, not a selector. The hosting node need not be
 /// the Domain authority or the model's inference executor.
@@ -52,6 +56,30 @@ pub struct Offer<'a> {
     pub identity: &'a InvocationIdentity,
 }
 
+/// Source owner's exact resolved peer child and the parent branch that created it.
+pub struct ChildSource<'a> {
+    pub store: &'a SessionStore,
+    pub export_lease: &'a str,
+    pub remote_ref_id: &'a str,
+    pub parent_branch_id: &'a str,
+}
+
+/// Original Actor Input evidence. The offer digest covers both placements,
+/// the issuer's terms digest and the complete participant/provider identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputBinding {
+    pub issuer_store: String,
+    pub issuer_domain: String,
+    pub budget_id: String,
+    pub terms_revision: u64,
+    pub offer_sha256: [u8; 32],
+    pub source_store: String,
+    pub remote_ref_id: String,
+    pub export_lease: String,
+    pub acceptance_lease: String,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Side {
     Source,
@@ -72,6 +100,10 @@ impl Offer<'_> {
     /// Exact scope for `SessionStore::create_domain_federation`. Put only the
     /// commitment in the grant document, not the participant's account details.
     pub fn federation_scope(&self) -> Result<Value> {
+        Ok(scope(&self.digest()?))
+    }
+
+    fn digest(&self) -> Result<Output<Sha256>> {
         label(self.budget_id, 128)?;
         if self.terms_revision == 0
             || self.terms_sha256 == [0; 32]
@@ -85,7 +117,7 @@ impl Offer<'_> {
         hash.update(b"aw:sponsored-fork:use:v1\0");
         serde_json::to_writer(&mut hash, self)
             .map_err(|_| Error::Storage("cannot encode sponsored fork terms"))?;
-        Ok(json!({"sponsored_fork_v1": format!("{:x}", hash.finalize())}))
+        Ok(hash.finalize())
     }
 
     /// Check one owner's side using the host-authenticated peer, not a node ID
@@ -139,6 +171,20 @@ impl Offer<'_> {
         authenticated_peer: &str,
         scope: &Value,
     ) -> Result<()> {
+        let mut c = store.connection()?;
+        let tx = db(c.transaction())?;
+        self.check_scope_in(side, &tx, lease_id, authenticated_peer, scope)?;
+        db(tx.commit())
+    }
+
+    fn check_scope_in(
+        &self,
+        side: Side,
+        c: &Connection,
+        lease_id: &str,
+        authenticated_peer: &str,
+        scope: &Value,
+    ) -> Result<()> {
         let (local, peer, direction) = match side {
             Side::Source => (self.source, self.destination, "outbound"),
             Side::Destination => (self.destination, self.source, "inbound"),
@@ -148,10 +194,8 @@ impl Offer<'_> {
                 "sponsored fork peer differs from authenticated route",
             ));
         }
-        let mut c = store.connection()?;
-        let tx = db(c.transaction())?;
         let (lease, grant) =
-            validated_federation_lease_in(&tx, lease_id, authenticated_peer, side.action())?;
+            validated_federation_lease_in(c, lease_id, authenticated_peer, side.action())?;
         if grant.direction != direction
             || grant.local_domain_id != local.domain_id
             || grant.remote_domain_id != peer.domain_id
@@ -162,10 +206,10 @@ impl Offer<'_> {
                 "federation does not cover this direction and sponsored offer",
             ));
         }
-        let ws = active_local_hosted_workspace_exact_in(&tx, local.workspace_id)?.ok_or(
+        let ws = active_local_hosted_workspace_exact_in(c, local.workspace_id)?.ok_or(
             Error::Denied("fork Workspace is not active and locally hosted"),
         )?;
-        let placed: bool = db(tx.query_row(
+        let placed: bool = db(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM domains d, machines m
              WHERE d.domain_id=?1 AND d.authority_store_id=?2 AND m.machine_id=?3
                AND m.kind='local' AND m.status='active' AND m.node_id=?4 AND m.key_fingerprint IS NOT NULL)",
@@ -176,6 +220,156 @@ impl Offer<'_> {
                 "sponsored fork does not match actual Workspace placement",
             ));
         }
-        db(tx.commit())
+        Ok(())
     }
+
+    /// Record one proposal on the actual peer child's original Prepared Input.
+    /// The destination validates its lease, peer origin and existing participant
+    /// rights in the Input writer transaction. No queue claim or paid dispatch.
+    pub fn prepare_input(
+        &self,
+        source: ChildSource<'_>,
+        destination: (&SessionStore, &str),
+        owner: &aw_agent_core::PrincipalId,
+        input: ActorInputAdmission,
+    ) -> Result<ActorInputFact> {
+        if input.turn_id != 1
+            || input
+                .participant
+                .as_ref()
+                .is_none_or(|p| &p.identity != self.identity)
+        {
+            return Err(Error::Denied(
+                "sponsorship requires the original participant's first child Input",
+            ));
+        }
+        let digest = self.digest()?;
+        let scope = scope(&digest);
+        let source_store = source.store.store_id()?;
+        let destination_store = destination.0.store_id()?;
+        let child = {
+            let mut c = source.store.connection()?;
+            let tx = db(c.transaction())?;
+            self.check_scope_in(
+                Side::Source,
+                &tx,
+                source.export_lease,
+                self.destination.node_id,
+                &scope,
+            )?;
+            let child = remote_session_ref_row(&tx, source.remote_ref_id)?;
+            if child.id != source.remote_ref_id
+                || child.state != "active"
+                || child.source_workspace_id != self.source.workspace_id
+                || child.peer_node_id != self.destination.node_id
+                || child.remote_store_id.as_deref() != Some(&destination_store)
+                || child.remote_workspace_id.as_deref() != Some(self.destination.workspace_id)
+                || child.remote_session_id.as_deref() != Some(&input.session_id)
+                || child.remote_branch_id.as_deref() != Some(&input.branch_id)
+            {
+                return Err(Error::Denied(
+                    "sponsored Input does not match the resolved peer child",
+                ));
+            }
+            let parent = child.source_session_id.as_deref().ok_or(Error::Denied(
+                "sponsored fork requires an exact parent Session",
+            ))?;
+            let root: bool = db(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN branches b ON b.session_id=s.id
+                   WHERE s.id=?1 AND s.workspace_id=?2 AND b.id=?3
+                   AND NOT EXISTS(SELECT 1 FROM remote_session_origins WHERE session_id=s.id)
+                   AND NOT EXISTS(SELECT 1 FROM subagent_sessions WHERE child_session_id=s.id))",
+                params![parent, self.source.workspace_id, source.parent_branch_id],
+                |r| r.get(0),
+            ))?;
+            if !root {
+                return Err(Error::Denied(
+                    "sponsorship requires the original root branch; no onward grant",
+                ));
+            }
+            let submit = crate::SessionParticipationAction::Submit;
+            crate::session_participation::authorize_in(&tx, &self.identity.actor, parent, submit)?;
+            crate::agent_owner::authorize_access(
+                &tx,
+                &self.identity.actor,
+                crate::agent_owner::AgentKey::new(parent, source.parent_branch_id),
+                submit,
+            )?;
+            db(tx.commit())?;
+            child
+        };
+
+        let funding = SourceProposal {
+            offer: *self,
+            digest,
+            child,
+            source_store,
+            parent_branch: source.parent_branch_id,
+            export_lease: source.export_lease,
+            acceptance_lease: destination.1,
+        };
+        destination
+            .0
+            .actor_input_prepare_in(owner, input, None, Some(&funding))
+    }
+}
+
+// Checked source snapshot, borrowed only inside the recipient's Input writer.
+// Not a portable capability.
+pub(crate) struct SourceProposal<'a> {
+    offer: Offer<'a>,
+    digest: Output<Sha256>,
+    child: super::RemoteSessionRef,
+    source_store: String,
+    parent_branch: &'a str,
+    export_lease: &'a str,
+    acceptance_lease: &'a str,
+}
+
+impl SourceProposal<'_> {
+    pub(crate) fn bind_in(
+        &self,
+        tx: &Connection,
+        input: &ActorInputAdmission,
+    ) -> Result<InputBinding> {
+        let source = self.offer.source;
+        self.offer.check_scope_in(
+            Side::Destination,
+            tx,
+            self.acceptance_lease,
+            source.node_id,
+            &scope(&self.digest),
+        )?;
+        let matched: bool = db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_session_origins o JOIN sessions s ON s.id=o.session_id
+             JOIN branches b ON b.session_id=s.id AND b.name='main'
+             WHERE o.session_id=?1 AND b.id=?2 AND s.workspace_id=?3 AND o.workspace_id=s.workspace_id
+               AND o.source_store_id=?4 AND o.source_domain_id=?5 AND o.source_workspace_id=?6
+               AND o.source_node_id=?7 AND o.source_session_id=?8 AND o.source_branch_id=?9
+               AND o.source_operation_id=?10 AND o.request_sha256=?11)",
+            params![input.session_id, input.branch_id, self.offer.destination.workspace_id, self.source_store,
+                source.domain_id, source.workspace_id, source.node_id, self.child.source_session_id, self.parent_branch,
+                self.child.operation_id, self.child.request_sha256], |r| r.get(0),
+        ))?;
+        if !matched {
+            return Err(Error::Denied(
+                "sponsored Input differs from the destination's peer origin",
+            ));
+        }
+        Ok(InputBinding {
+            issuer_store: source.authority_store_id.into(),
+            issuer_domain: source.domain_id.into(),
+            budget_id: self.offer.budget_id.into(),
+            terms_revision: self.offer.terms_revision,
+            offer_sha256: self.digest.into(),
+            source_store: self.source_store.clone(),
+            remote_ref_id: self.child.id.clone(),
+            export_lease: self.export_lease.into(),
+            acceptance_lease: self.acceptance_lease.into(),
+        })
+    }
+}
+
+fn scope(digest: &Output<Sha256>) -> Value {
+    json!({"sponsored_fork_v1": format!("{digest:x}")})
 }

@@ -233,6 +233,12 @@ and inbound `fork.sponsor.accept`. Both must cover the same Workspace placements
 source budget ID, issuer terms revision and digest, and invocation identity.
 The check creates no child, onward right or budget reservation.
 
+For an existing peer child, `Offer::prepare_input` matches the source's resolved
+Session reference against the destination's creation record. The destination
+owner records the offer on the first participant Input; the writer, child
+Submit and context checks still apply. `Prepared` is inspectable, not permission
+to deliver or charge. Ordinary Inputs retain their existing encoding.
+
 ## 12. Effective authority
 
 An operation is permitted only by the intersection of all relevant ceilings:

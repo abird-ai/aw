@@ -952,8 +952,36 @@ fn sponsored_fork_requires_both_domains_to_approve_one_exact_offer() {
     trust_fixture_peer(&a, 32, "partner");
     trust_fixture_peer(&b, 31, "research");
     let ws_a = a.local_workspace(&alice, None).unwrap();
-    let ws_b = b.local_workspace(&bob, None).unwrap();
     let (issuer_a, issuer_b) = (a.store_id().unwrap(), b.store_id().unwrap());
+    let (parent, parent_branch) = a.create(&alice, "research", binding()).unwrap();
+    let intent = format!("{:x}", Sha256::digest(b"create peer child"));
+    let reference = a
+        .begin_remote_session_ref(
+            &alice,
+            "fork-child",
+            &intent,
+            &ws_a.id,
+            Some(&parent.id),
+            &node_b,
+        )
+        .unwrap();
+    let child = b
+        .create_peer_session_idempotent(
+            &bob,
+            &issuer_a,
+            &ws_a.domain_id,
+            &ws_a.id,
+            &ws_a.name,
+            &node_a,
+            Some(&parent.id),
+            Some(&parent_branch.id),
+            &reference.operation_id,
+            &intent,
+            "review",
+            binding(),
+        )
+        .unwrap();
+    let ws_b = &child.workspace;
     let source = Placement {
         authority_store_id: &issuer_a,
         domain_id: &ws_a.domain_id,
@@ -1040,6 +1068,180 @@ fn sponsored_fork_requires_both_domains_to_approve_one_exact_offer() {
     assert!(offer
         .check_side(Side::Destination, &b, &acceptance.id, &node_b)
         .is_err());
+
+    {
+        use aw_agent_core::{AuthoritySegmentEvidence, Error};
+        use aw_store::{
+            sponsored_fork::ChildSource, ActorInputAdmission, InputAdmissionState as State,
+            ParticipantInputAdmission, SessionParticipationAction::Submit,
+            SessionParticipationPermissions,
+        };
+        let permissions = SessionParticipationPermissions {
+            view: true,
+            submit: true,
+            ..Default::default()
+        };
+        let grant = |store: &SessionStore, owner: &PrincipalId, session: &str, branch: &str| {
+            let backing = store
+                .set_session_participation(owner, session, &identity.actor, permissions)
+                .unwrap();
+            let rev = store.agent_public_revision(owner, session, branch).unwrap();
+            store
+                .set_agent_collaboration_access(
+                    owner,
+                    session,
+                    branch,
+                    &identity.actor,
+                    permissions,
+                    rev,
+                )
+                .unwrap();
+            backing
+        };
+        let child_id = &child.session.id;
+        let branch = &child.branch;
+        let backing = grant(&b, &bob, child_id, &branch.id);
+        let access = b
+            .authorize_participant_model_context(
+                &identity.actor,
+                child_id,
+                &branch.id,
+                &identity,
+                Submit,
+            )
+            .unwrap();
+        let input =
+            ActorInputAdmission {
+                request_id: "review-input".into(),
+                session_id: child_id.clone(),
+                branch_id: branch.id.clone(),
+                branch_head: branch.head.clone(),
+                branch_revision: branch.revision,
+                writer_epoch: b
+                    .workspace_writer(&bob, None, &ws_b.id)
+                    .unwrap()
+                    .writer_epoch,
+                turn_id: 1,
+                sender: "source-parent".into(),
+                target: "peer-child".into(),
+                message_id: 1,
+                priority: 0,
+                payload_sha256: format!("{:x}", Sha256::digest(b"review task")),
+                participant: Some(ParticipantInputAdmission {
+                    actor: identity.actor.clone(),
+                    identity: identity.clone(),
+                    membership_epoch: backing.membership_epoch,
+                    audience_epoch: backing.audience_epoch,
+                    access_generation: Some(access),
+                    causal_root: "input:review".into(),
+                    payer_ref: AuthoritySegmentEvidence::payer_ref(&identity).unwrap(),
+                    provider_model_ceiling_ref:
+                        AuthoritySegmentEvidence::provider_model_ceiling_ref(&identity).unwrap(),
+                    tool_envelope_ref: "none".into(),
+                    disclosure_projection_ref: "review".into(),
+                    context_fingerprint: [32; 32],
+                }),
+            };
+        let prepare = |ref_id: &str, input| {
+            offer.prepare_input(
+                ChildSource {
+                    store: &a,
+                    export_lease: &outbound.id,
+                    remote_ref_id: ref_id,
+                    parent_branch_id: &parent_branch.id,
+                },
+                destination_lease,
+                &bob,
+                input,
+            )
+        };
+        assert!(
+            prepare(&reference.id, input.clone()).is_err(),
+            "pending source ref"
+        );
+        a.resolve_remote_session_ref(
+            &alice,
+            &reference.id,
+            &issuer_b,
+            &ws_b.id,
+            child_id,
+            &branch.id,
+        )
+        .unwrap();
+        assert!(
+            prepare(&reference.id, input.clone()).is_err(),
+            "source participant lacks parent Submit"
+        );
+        grant(&a, &alice, &parent.id, &parent_branch.id);
+
+        // A source ref naming the right child is insufficient without the matching destination origin.
+        let wrong = a
+            .begin_remote_session_ref(
+                &alice,
+                "other-fork",
+                &intent,
+                &ws_a.id,
+                Some(&parent.id),
+                &node_b,
+            )
+            .unwrap();
+        a.resolve_remote_session_ref(&alice, &wrong.id, &issuer_b, &ws_b.id, child_id, &branch.id)
+            .unwrap();
+        assert!(matches!(
+            prepare(&wrong.id, input.clone()),
+            Err(Error::Denied(
+                "sponsored Input differs from the destination's peer origin"
+            ))
+        ));
+        assert!(b
+            .actor_input_fact(&bob, child_id, &input.request_id)
+            .is_err());
+        let mut stale = input.clone();
+        stale.participant.as_mut().unwrap().access_generation = Some([11; 32]);
+        assert!(
+            prepare(&reference.id, stale).is_err(),
+            "both leases still require the child's exact Submit grant"
+        );
+        let prepared = prepare(&reference.id, input.clone()).unwrap();
+        assert_eq!(prepared.state, State::Prepared);
+        assert_eq!(prepared.admission, input);
+        let terms = prepared.sponsorship.as_deref().unwrap();
+        assert_eq!(terms.budget_id, offer.budget_id);
+        assert_eq!(terms.export_lease, outbound.id);
+        assert_eq!(terms.acceptance_lease, acceptance.id);
+        assert_eq!(terms.remote_ref_id, reference.id);
+        assert_eq!(
+            b.actor_input_fact(&bob, child_id, &input.request_id)
+                .unwrap(),
+            prepared
+        );
+        assert!(
+            b.actor_input_prepare(&bob, input.clone()).is_err(),
+            "no replay without funding"
+        );
+        assert!(matches!(
+            b.actor_input_transition(&bob, &input, State::Prepared, State::Accepted),
+            Err(Error::Denied(
+                "sponsored child Input requires issuer-backed admission"
+            ))
+        ));
+        b.revoke_session_participation(&bob, child_id, &identity.actor)
+            .unwrap();
+        let inspected = b
+            .actor_input_inspect(
+                &bob,
+                child_id,
+                &input.request_id,
+                input.writer_epoch,
+                "not funded",
+            )
+            .unwrap();
+        assert_eq!(inspected.sponsorship, prepared.sponsorship);
+        assert!(
+            prepare(&reference.id, input).is_err(),
+            "inspection cannot replay the request"
+        );
+    }
 
     let stale_identity = InvocationIdentity {
         grant_revision: identity.grant_revision + 1,

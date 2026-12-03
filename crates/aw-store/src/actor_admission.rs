@@ -3,8 +3,8 @@
 //! claims an acknowledged input was a provider/tool/OS effect receipt.
 //! This is a host-only fact API; authentication is the existing SessionStore.
 use crate::{
-    agent_owner, audit, branch_in, db, principal_is_session_owner, session_in, workspace_writer,
-    SessionStore,
+    agent_owner, audit_with_security_metadata, branch_in, db, principal_is_session_owner,
+    session_in, workspace_writer, SessionStore,
 };
 use aw_agent_core::{AuthoritySegmentEvidence, Error, InvocationIdentity, PrincipalId, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -166,22 +166,12 @@ impl ActorInputAdmission {
 pub struct ActorInputFact {
     pub admission: ActorInputAdmission,
     pub state: InputAdmissionState,
+    /// Exact peer funding proposal, never a reservation or execution grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsorship: Option<Box<crate::sponsored_fork::InputBinding>>,
     /// Deliberately not the tool-result state. Only factual Run journal
     /// completion can cause Settled; Unknown requires explicit inspection.
     pub note: Option<String>,
-}
-impl ActorInputFact {
-    fn new(
-        admission: ActorInputAdmission,
-        state: InputAdmissionState,
-        note: Option<String>,
-    ) -> Self {
-        Self {
-            admission,
-            state,
-            note,
-        }
-    }
 }
 
 pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<ActorInputFact>> {
@@ -404,7 +394,7 @@ pub(crate) fn inspect_recovered_in(
     }
     match old.state {
         InputAdmissionState::Dispatching | InputAdmissionState::Unknown => {
-            inspect_fact_in(c, actor, old.admission, note)?;
+            inspect_fact_in(c, actor, old, note)?;
             Ok((InputAdmissionState::Inspected, true))
         }
         InputAdmissionState::Inspected | InputAdmissionState::Settled => Ok((old.state, false)),
@@ -417,26 +407,32 @@ pub(crate) fn inspect_recovered_in(
 fn inspect_fact_in(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
-    admission: ActorInputAdmission,
+    old: ActorInputFact,
     note: &str,
 ) -> Result<ActorInputFact> {
-    let result = ActorInputFact::new(
-        admission,
-        InputAdmissionState::Inspected,
-        Some(note.to_owned()),
-    );
+    let result = ActorInputFact {
+        state: InputAdmissionState::Inspected,
+        note: Some(note.to_owned()),
+        ..old
+    };
     append(c, actor, &result)?;
     Ok(result)
 }
 
 fn append(c: &rusqlite::Connection, actor: &PrincipalId, fact: &ActorInputFact) -> Result<()> {
-    audit(
+    // Budget and lease locators belong to the original owner's Input, not the security feed.
+    let summary = fact
+        .sponsorship
+        .as_ref()
+        .map(|_| serde_json::json!({"state":fact.state}));
+    audit_with_security_metadata(
         c,
         &fact.admission.session_id,
         actor,
         ACTION,
         serde_json::to_value(fact)
             .map_err(|_| Error::Storage("cannot serialize Actor Input fact"))?,
+        summary,
     )
 }
 impl SessionStore {
@@ -479,7 +475,7 @@ impl SessionStore {
         actor: &PrincipalId,
         admission: ActorInputAdmission,
     ) -> Result<ActorInputFact> {
-        self.actor_input_prepare_in(actor, admission, None)
+        self.actor_input_prepare_in(actor, admission, None, None)
     }
 
     pub fn actor_input_prepare_with_source(
@@ -487,14 +483,15 @@ impl SessionStore {
         source: &crate::SandboxExecution,
         admission: ActorInputAdmission,
     ) -> Result<ActorInputFact> {
-        self.actor_input_prepare_in(source.actor(), admission, Some(source))
+        self.actor_input_prepare_in(source.actor(), admission, Some(source), None)
     }
 
-    fn actor_input_prepare_in(
+    pub(crate) fn actor_input_prepare_in(
         &self,
         actor: &PrincipalId,
         admission: ActorInputAdmission,
         source: Option<&crate::SandboxExecution>,
+        funding: Option<&crate::sponsored_fork::SourceProposal<'_>>,
     ) -> Result<ActorInputFact> {
         admission.validate()?;
         if source.is_some_and(|source| {
@@ -633,7 +630,15 @@ impl SessionStore {
         if count >= MAX_ADMISSIONS_PER_SESSION {
             return Err(Error::Limit("Actor Input audit capacity reached"));
         }
-        let fact = ActorInputFact::new(admission, InputAdmissionState::Prepared, None);
+        let sponsorship = funding
+            .map(|p| p.bind_in(&tx, &admission).map(Box::new))
+            .transpose()?;
+        let fact = ActorInputFact {
+            admission,
+            state: InputAdmissionState::Prepared,
+            sponsorship,
+            note: None,
+        };
         append(&tx, actor, &fact)?;
         db(tx.commit())?;
         Ok(fact)
@@ -739,6 +744,11 @@ impl SessionStore {
                 "Actor Input changed or CAS already advanced",
             ));
         }
+        if admits && old.sponsorship.is_some() {
+            return Err(Error::Denied(
+                "sponsored child Input requires issuer-backed admission",
+            ));
+        }
         if next == InputAdmissionState::Settled {
             let result: Option<(String, Option<String>)> = db(tx
                 .query_row(
@@ -760,7 +770,11 @@ impl SessionStore {
                 ));
             }
         }
-        let fact = ActorInputFact::new(admission.clone(), next, None);
+        let fact = ActorInputFact {
+            state: next,
+            note: None,
+            ..old
+        };
         append(&tx, actor, &fact)?;
         if next == InputAdmissionState::Accepted {
             // Prepared is only private proposal custody. Accepted is the first
@@ -819,7 +833,7 @@ impl SessionStore {
         // The note does not remove the original immutable fact or make the
         // same request_id eligible for retry; a new explicit user request is
         // a *new* operation with its own id and current branch revision.
-        let result = inspect_fact_in(&tx, actor, old.admission, note)?;
+        let result = inspect_fact_in(&tx, actor, old, note)?;
         db(tx.commit())?;
         Ok(result)
     }
@@ -871,6 +885,38 @@ mod tests {
         (store, admission)
     }
     #[test]
+    fn sponsorship_locators_stay_out_of_security_metadata() {
+        let (store, admission) = store();
+        let fact = ActorInputFact {
+            admission,
+            state: InputAdmissionState::Prepared,
+            note: None,
+            sponsorship: Some(Box::new(crate::sponsored_fork::InputBinding {
+                issuer_store: "issuer".into(),
+                issuer_domain: "domain".into(),
+                source_store: "host".into(),
+                remote_ref_id: "child-ref".into(),
+                budget_id: "private".into(),
+                terms_revision: 1,
+                offer_sha256: [1; 32],
+                export_lease: "export".into(),
+                acceptance_lease: "accept".into(),
+            })),
+        };
+        let c = store.connection().unwrap();
+        append(&c, &owner(), &fact).unwrap();
+        let metadata: String = c.query_row(
+            "SELECT metadata_json FROM security_audit_events WHERE resource_id=?1 AND action=?2",
+            params![fact.admission.session_id, ACTION], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(
+            crate::decode::<serde_json::Value>(&metadata).unwrap(),
+            serde_json::json!({"state":"prepared"})
+        );
+        assert_eq!(events(&c, &fact.admission.session_id).unwrap(), [fact]);
+    }
+
+    #[test]
     fn sqlite_prepare_accept_dispatch_is_cas_and_never_a_receipt() {
         let (store, request) = store();
         let principal = owner();
@@ -878,6 +924,10 @@ mod tests {
             .actor_input_prepare(&principal, request.clone())
             .unwrap();
         assert_eq!(prepared.state, InputAdmissionState::Prepared);
+        assert!(serde_json::to_value(&prepared)
+            .unwrap()
+            .get("sponsorship")
+            .is_none());
         assert!(prepared.state.needs_inspection());
         assert!(store
             .actor_input_prepare(&principal, request.clone())

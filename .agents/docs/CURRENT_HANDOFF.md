@@ -64,9 +64,12 @@ only View + Submit on the exact child at start. Its owner-bound Agent has no
 default payer. Each new attempt requires the original child Input, a current
 access generation and the matching model ordinal. The delegation root counts
 attempts, not currency. For a proposed peer fork, `aw_store::sponsored_fork`
-now checks the source export and destination acceptance against one exact offer.
-This is read-only federation preflight: no sponsored child dispatch, named
-budget reservation/settlement or onward grant yet.
+checks the source export and destination acceptance against one exact offer.
+`Offer::prepare_input` binds it to the resolved peer child's first participant
+Input, using the destination writer and existing Submit/disclosure checks. The
+owner can inspect or reject this Prepared proposal. It cannot enter the inbox
+or charge either side: issuer reservation/settlement and paid dispatch are
+still open. No onward grant.
 
 ## Routing classifier — original disclosure and settlement
 
