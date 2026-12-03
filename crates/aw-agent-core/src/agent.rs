@@ -372,6 +372,55 @@ struct ProviderProjection {
     context_projection: Option<ContextProjection>,
 }
 
+/// Recheck the original projection, not a later Hook's transformed messages.
+struct TurnPromptAccess<'a> {
+    journal: Option<&'a dyn TurnJournal>,
+    identity: &'a InvocationIdentity,
+    input: &'a str,
+    pin: Option<&'a HarnessExecutionPin>,
+    segment: Option<&'a AuthoritySegment>,
+    capture: Option<PendingContextCapture>,
+    reader: SelectionReader,
+}
+
+impl TurnPromptAccess<'_> {
+    async fn check(&mut self) -> Result<()> {
+        if let Some(journal) = self.journal {
+            self.reader.revalidate()?;
+            journal
+                .validate_harness(self.identity, self.input, self.pin)
+                .await?;
+            journal
+                .validate_context_for_segment(self.identity, self.segment)
+                .await?;
+            if let Some(expected) = self.capture {
+                // Authorizing today's pending set alone misses a withdrawn attachment.
+                let current = journal
+                    .prepare_context_for_segment(self.identity, self.segment)
+                    .await?;
+                if current.capture != Some(expected) {
+                    return Err(Error::Conflict(
+                        "pending context changed; prepare again before submitting",
+                    ));
+                }
+            }
+        }
+        self.reader.revalidate()
+    }
+}
+
+impl crate::hooks::HookAdmission for &mut TurnPromptAccess<'_> {
+    async fn deliver(
+        &mut self,
+        extension: &dyn Extension,
+        ctx: HookContext<'_>,
+        event: &HookEvent,
+    ) -> Result<HookFlow<HookEvent>> {
+        self.check().await?;
+        extension.on_hook(ctx, event.clone()).await
+    }
+}
+
 pub struct Agent {
     conversation: Conversation,
     provider: Arc<dyn Provider>,
@@ -1702,21 +1751,21 @@ impl Agent {
                 "interrupted tool effects require explicit host inspection/acknowledgement",
             ));
         }
-        let mut reader = selected.reader()?;
-        reader.revalidate()?;
         let identity = selected.identity();
         let authority_segment = match step_gate {
             Some(gate) => gate.authority_segment(turn_id)?,
             None => None,
         };
-        if let Some(journal) = &self.journal {
-            journal
-                .validate_harness(identity, input, self.harness_execution_pin())
-                .await?;
-            journal
-                .validate_context_for_segment(identity, authority_segment.as_ref())
-                .await?;
-        }
+        let mut access = TurnPromptAccess {
+            journal: self.journal.as_deref(),
+            identity,
+            input,
+            pin: self.harness_execution_pin(),
+            segment: authority_segment.as_ref(),
+            capture: None,
+            reader: selected.reader()?,
+        };
+        access.check().await?;
 
         if let Some(toolset) = self.turn_toolset() {
             self.validate_toolset(toolset)?;
@@ -1729,6 +1778,7 @@ impl Agent {
             }
             _ => PreparedContextBlocks::default(),
         };
+        access.capture = prepared_context.capture;
 
         let mut messages = match current_turn {
             Some(_) => self.conversation.public_messages()?,
@@ -1756,6 +1806,7 @@ impl Agent {
                 if bytes > limits::MAX_CONTEXT_BYTES {
                     return Err(Error::Limit("pending context exceeds byte limit"));
                 }
+                access.check().await?;
                 let projection = crate::context_program::project(
                     program.as_ref(),
                     ContextInput::new(input, identity, &prepared_context.blocks),
@@ -1807,7 +1858,7 @@ impl Agent {
             .check_retained_budget(input, self.options.max_output_bytes)?;
         let context = HookContext::new(turn_id, identity);
         let visibility = crate::tool::NativeToolVisibilityState::default();
-        messages = crate::hooks::dispatch_extension_with_tools(
+        messages = crate::hooks::dispatch_checked_with_tools(
             self.turn_extensions(),
             context,
             crate::extension::HookEvent::Prompt {
@@ -1827,6 +1878,7 @@ impl Agent {
                 },
                 gate: step_gate,
             },
+            &mut access,
         )
         .await?
         .prompt()?;
@@ -1855,7 +1907,7 @@ impl Agent {
                 "selected provider does not support configured tool protocol",
             ));
         }
-        reader.revalidate()?;
+        access.reader.revalidate()?;
         if let Some(journal) = &self.journal {
             journal
                 .validate_context_for_segment(identity, authority_segment.as_ref())

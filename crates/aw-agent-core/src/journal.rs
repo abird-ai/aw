@@ -952,7 +952,8 @@ pub trait TurnJournal: Send + Sync {
     }
 
     /// Read the original ordered pending blocks and their admission capture
-    /// under the same owner gate. Legacy journals supply no capture.
+    /// under the same owner gate. A captured read may repeat before a callback;
+    /// preparation does not consume attachments. Legacy journals supply no capture.
     fn prepare_context_for_segment<'a>(
         &'a self,
         identity: &'a InvocationIdentity,

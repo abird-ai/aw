@@ -518,22 +518,42 @@ pub(crate) async fn dispatch_checked<'a>(
 
 /// Original Agent Prompt/Tool callbacks supply the owner and declaration context.
 /// Each native callback supplies its exact inspection or Prompt mutation scope.
-pub(crate) async fn dispatch_extension_with_tools<'a>(
+pub(crate) fn dispatch_extension_with_tools<'a>(
+    extensions: &'a [Arc<dyn Extension>],
+    ctx: HookContext<'a>,
+    event: HookEvent,
+    timeout: Duration,
+    port: Option<&'a dyn HookContinuationPort>,
+    tools: crate::tool::NativeToolInspectionHost<'a>,
+) -> impl Future<Output = Result<HookEvent>> + 'a {
+    dispatch_checked_with_tools(extensions, ctx, event, timeout, port, tools, ())
+}
+
+pub(crate) async fn dispatch_checked_with_tools<'a>(
     extensions: &'a [Arc<dyn Extension>],
     ctx: HookContext<'a>,
     event: HookEvent,
     timeout: Duration,
     port: Option<&dyn HookContinuationPort>,
     tools: crate::tool::NativeToolInspectionHost<'a>,
+    admission: impl HookAdmission,
 ) -> Result<HookEvent> {
     if !tools.matches_event(&event) {
         return Err(Error::Denied(
             "native Tool declarations do not match hook event",
         ));
     }
-    dispatch_report(extensions, ctx, event, timeout, port, Some(tools), ())
-        .await
-        .map(|(next, _)| next)
+    dispatch_report(
+        extensions,
+        ctx,
+        event,
+        timeout,
+        port,
+        Some(tools),
+        admission,
+    )
+    .await
+    .map(|(next, _)| next)
 }
 /// Event-only read projection. Hooks are best-effort observers here; no
 /// callback can withhold settled receipts or affect provider/tool admission.

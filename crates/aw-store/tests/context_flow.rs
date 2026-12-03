@@ -524,6 +524,7 @@ async fn fork_and_new_session_are_atomic_with_the_import() {
 }
 #[derive(Default)]
 struct PendingContextPrompt {
+    observe_only: bool,
     calls: AtomicUsize,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -532,7 +533,11 @@ struct PendingContextPrompt {
 
 impl Extension for PendingContextPrompt {
     fn name(&self) -> &str {
-        "pending-context-prompt"
+        if self.observe_only {
+            "later-prompt"
+        } else {
+            "pending-context-prompt"
+        }
     }
 
     fn wants_stage(&self, stage: HookStage) -> bool {
@@ -542,7 +547,7 @@ impl Extension for PendingContextPrompt {
     fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
         Box::pin(async move {
             if let HookEvent::Prompt { messages, .. } = &event {
-                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 && !self.observe_only {
                     *self.captured.lock().unwrap() = messages.clone();
                     self.entered.notify_one();
                     self.release.notified().await;
@@ -613,6 +618,11 @@ async fn next_prompt_attachment_is_consumed_once_and_not_repeated() {
         let (mut next, calls, seen) = agent("alice");
         let gate = Arc::new(PendingContextPrompt::default());
         next.register_host_extension(gate.clone()).unwrap();
+        let later = Arc::new(PendingContextPrompt {
+            observe_only: true,
+            ..Default::default()
+        });
+        next.register_host_extension(later.clone()).unwrap();
         load(&store, &mut next, &t.id, &tb.id);
         let initial_view = store.read_branch_view(a.actor(), &t.id, &tb.id).unwrap();
         let initial_tree = serde_json::to_value(store.tree(a.actor(), &t.id).unwrap()).unwrap();
@@ -699,7 +709,12 @@ async fn next_prompt_attachment_is_consumed_once_and_not_repeated() {
             ));
         }
 
-        // The original admission transaction neither creates a Run nor consumes
+        assert_eq!(
+            later.calls.load(Ordering::SeqCst),
+            0,
+            "stale pending set reached a later Hook"
+        );
+        // The rejected projection neither creates a Run nor consumes
         // the newly current set when its earlier projection no longer matches.
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(seen.lock().unwrap().is_empty());
@@ -734,6 +749,7 @@ async fn next_prompt_attachment_is_consumed_once_and_not_repeated() {
         next.prompt("second", pending::<()>(), |_| Ok(()))
             .await
             .unwrap();
+        assert_eq!(later.calls.load(Ordering::SeqCst), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(store.usage(a.actor(), &t.id).unwrap().model_calls, 2);
         let all = seen.lock().unwrap();

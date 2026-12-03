@@ -467,6 +467,13 @@ async fn fixed_prompt_source_revocation_stops_disclosure_before_intent() {
         Err(Error::Denied("source context revoked"))
     ));
     assert!(!journal.began.load(Ordering::SeqCst));
+
+    allowed.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        agent.prompt("ordinary Turn", pending(), |_| Ok(())).await,
+        Err(Error::Denied("source context revoked"))
+    ));
+    assert!(agent.turns().is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 

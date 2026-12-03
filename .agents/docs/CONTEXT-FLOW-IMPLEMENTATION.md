@@ -10,6 +10,8 @@ Legacy `checkpoint` still takes user-supplied text and cuts earlier active conte
 
 A one-prompt attachment is pending until a real prompt admission consumes it transactionally. It is not automatically pasted into every future provider context. The answer and later descendants still inherit source restrictions. Retry of a failed attempted prompt does not silently recreate a consumed one-shot attachment; inspect and deliberately attach again when appropriate.
 
+Before disclosing context to a ContextProgram or an interested Turn Prompt Hook, the Agent rechecks the journal and provider grant. A captured pending set must still match, including after an earlier Hook waits. A mismatch rejects the projection; it does not consume attachments or retry the Turn.
+
 ## 2. Preparation and sources
 
 `PrepareContext` selects an exact `TargetHead` and up to 16 sources. A source is a session/branch plus optional immutable head and selection:
