@@ -31,6 +31,9 @@ use std::{
 #[cfg(feature = "async")]
 use tokio::sync::watch;
 
+mod output_page;
+pub use output_page::JobReadEncoding;
+
 pub const DEFAULT_MAX_RETAINED_JOBS: usize = 256;
 pub const DEFAULT_MAX_EXPOSED_JOBS: usize = DEFAULT_MAX_RETAINED_JOBS;
 pub const DEFAULT_MAX_HIDDEN_JOBS: usize = DEFAULT_MAX_RETAINED_JOBS;

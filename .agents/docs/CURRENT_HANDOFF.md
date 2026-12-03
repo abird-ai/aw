@@ -6,6 +6,15 @@ Canonical comprehensive handoff (after AGENTS.md and plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-12-03.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-03.md).
 
+## Retained Job pages — 2026-12-03
+
+Finite native and model-facing reads now share the legacy Job tool’s page semantics
+in `aw-tools`: return the complete page when it fits, otherwise report the raw
+continuation and credit only the represented bytes. No change to retention or
+ACK authority. See the [live TODO](../plans/live-programmable-harness-2026-11-28/TODO.md#shared-retained-job-page-rendering)
+for the regression and results. The authored history consumer still encodes its
+`jobs_read` request by hand; typed Get already uses the original Read port.
+
 ## Auxiliary Prompt admission and cancellation — 2026-12-03
 
 Signed on L5/main: `9742228` exposes the SQLite-confirmed side/title kind only to

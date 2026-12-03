@@ -273,10 +273,10 @@ impl JobsTool {
         parse_event_rules(events)
     }
 
-    fn encoding(arguments: &Value) -> Result<&str> {
+    fn encoding(arguments: &Value) -> Result<JobReadEncoding> {
         match arguments.get("encoding").and_then(Value::as_str) {
-            None | Some("text") => Ok("text"),
-            Some("base64") => Ok("base64"),
+            None | Some("text") => Ok(JobReadEncoding::Text),
+            Some("base64") => Ok(JobReadEncoding::Base64),
             Some(_) => Err(Error::Denied("encoding must be text or base64")),
         }
     }
@@ -752,10 +752,7 @@ impl Tool for JobsTool {
                         Some("stderr") => Some(OutputStream::Stderr),
                         Some(_) => return Err(Error::Denied("invalid Job view")),
                     };
-                    let encoding = match Self::encoding(arguments)? {
-                        "base64" => JobReadEncoding::Base64,
-                        _ => JobReadEncoding::Text,
-                    };
+                    let encoding = Self::encoding(arguments)?;
                     return self
                         .runtime
                         .read_finite_with_host(
@@ -1037,7 +1034,7 @@ impl Tool for JobsTool {
 
 #[cfg(test)]
 mod delivery_tests {
-    use crate::finite_job_read::render_output_page;
+    use crate::finite_job_read::JobReadEncoding;
     use aw_tools::{budget::SerializedResultBytes, filesystem::job_manager::OutputPage};
 
     fn serialized(bytes: usize) -> SerializedResultBytes {
@@ -1055,18 +1052,20 @@ mod delivery_tests {
             total_bytes: 700,
             retained_bytes: 700,
         };
-        let (lossy, used) = render_output_page(&page, 0, "text", serialized(512)).unwrap();
+        let (lossy, used) = page.render(JobReadEncoding::Text, serialized(512)).unwrap();
         assert!(used > 0 && used < page.bytes.len());
         assert!(lossy.len() <= 512);
         assert!(lossy.contains(&format!("more offset={used}")));
         assert!(!lossy.contains("more offset=700"));
-        let (b64, raw) = render_output_page(&page, 0, "base64", serialized(512)).unwrap();
+        let (b64, raw) = page
+            .render(JobReadEncoding::Base64, serialized(512))
+            .unwrap();
         assert!(raw > used && raw < page.bytes.len());
         assert!(b64.len() <= 512);
         assert!(b64.contains(&format!("more offset={raw}")));
         assert_eq!(page.bytes.len(), 700);
         assert_eq!(page.retained_bytes, 700);
-        assert!(render_output_page(&page, 0, "base64", serialized(1)).is_err());
+        assert!(page.render(JobReadEncoding::Base64, serialized(1)).is_err());
     }
 
     #[test]
@@ -1080,10 +1079,10 @@ mod delivery_tests {
             total_bytes: 100,
             retained_bytes: 0,
         };
-        let (rendered, used) = render_output_page(&page, 0, "text", serialized(512)).unwrap();
+        let (rendered, used) = page.render(JobReadEncoding::Text, serialized(512)).unwrap();
         assert_eq!(used, 0);
         assert_eq!(rendered, "truncated retained=0 total=100");
-        assert!(render_output_page(&page, 0, "text", serialized(1)).is_err());
+        assert!(page.render(JobReadEncoding::Text, serialized(1)).is_err());
     }
 
     #[test]

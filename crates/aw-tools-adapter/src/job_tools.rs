@@ -7,15 +7,15 @@ use crate::{
 };
 use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
 use aw_tools::{
+    budget::SerializedResultBytes,
     filesystem::{
         batch::{self},
         job::Lifecycle,
-        job_manager::{FiniteJobKind, OutputStream, MAX_JOB_LIST_PAGE},
+        job_manager::{FiniteJobKind, JobReadEncoding, OutputStream, MAX_JOB_LIST_PAGE},
         status::Primary,
     },
     job_event::EventRuleSet,
 };
-use base64::Engine as _;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -820,182 +820,6 @@ impl JobControl {
         Ok(selected.join("\n"))
     }
 
-    fn decimal_u64_len(mut value: u64) -> usize {
-        let mut digits = 1;
-        while value >= 10 {
-            value /= 10;
-            digits += 1;
-        }
-        digits
-    }
-
-    /// Largest raw-byte prefix whose UTF-8-lossy projection plus continuation
-    /// metadata fits `budget`. Only stable lossy token boundaries are
-    /// considered: a trailing partial UTF-8 sequence is never used as a size
-    /// oracle because completing it can make the rendered string *smaller*.
-    fn text_prefix_that_fits(
-        page: &aw_tools::filesystem::job_manager::OutputPage,
-        offset: u64,
-        budget: usize,
-    ) -> Result<usize> {
-        let rendered_len = |kept: usize, content_len: usize, ends_newline: bool| {
-            let next = offset
-                .checked_add(kept as u64)
-                .ok_or(Error::Limit("Job output continuation offset overflow"))?;
-            let has_more = next < page.retained_bytes;
-            let metadata_count = usize::from(has_more) + usize::from(page.truncated);
-            let mut total = content_len;
-            if metadata_count != 0 {
-                if content_len != 0 && !ends_newline {
-                    total = total.saturating_add(1);
-                }
-                if has_more {
-                    total = total
-                        .saturating_add("more offset=".len())
-                        .saturating_add(Self::decimal_u64_len(next));
-                }
-                if page.truncated {
-                    total = total
-                        .saturating_add("truncated retained=".len())
-                        .saturating_add(Self::decimal_u64_len(page.retained_bytes))
-                        .saturating_add(" total=".len())
-                        .saturating_add(Self::decimal_u64_len(page.total_bytes));
-                }
-                if metadata_count > 1 {
-                    total = total.saturating_add(metadata_count - 1);
-                }
-            }
-            Ok::<_, Error>(total)
-        };
-
-        let mut best = None;
-        if rendered_len(0, 0, false)? <= budget {
-            best = Some(0);
-        }
-        let bytes = page.bytes.as_slice();
-        let mut raw = 0usize;
-        let mut projected = 0usize;
-        while raw < bytes.len() {
-            let remaining = &bytes[raw..];
-            let error = match std::str::from_utf8(remaining) {
-                Ok(valid) => {
-                    for ch in valid.chars() {
-                        raw += ch.len_utf8();
-                        projected += ch.len_utf8();
-                        if rendered_len(raw, projected, ch == '\n')? <= budget {
-                            best = Some(raw);
-                        }
-                    }
-                    break;
-                }
-                Err(error) => error,
-            };
-            let valid_len = error.valid_up_to();
-            if valid_len != 0 {
-                let valid =
-                    std::str::from_utf8(&remaining[..valid_len]).expect("validated UTF-8 prefix");
-                for ch in valid.chars() {
-                    raw += ch.len_utf8();
-                    projected += ch.len_utf8();
-                    if rendered_len(raw, projected, ch == '\n')? <= budget {
-                        best = Some(raw);
-                    }
-                }
-            }
-            let invalid = error.error_len().unwrap_or(bytes.len() - raw);
-            raw = raw
-                .checked_add(invalid)
-                .ok_or(Error::Limit("Job output prefix overflow"))?;
-            projected = projected.saturating_add('\u{fffd}'.len_utf8());
-            if rendered_len(raw, projected, false)? <= budget {
-                best = Some(raw);
-            }
-        }
-        Ok(best.unwrap_or(0))
-    }
-
-    fn render_output_page(
-        page: &aw_tools::filesystem::job_manager::OutputPage,
-        offset: u64,
-        encoding: &str,
-        budget: usize,
-    ) -> Result<String> {
-        let render = |bytes: &[u8]| -> Result<String> {
-            let next = offset
-                .checked_add(bytes.len() as u64)
-                .ok_or(Error::Limit("Job output continuation offset overflow"))?;
-            let has_more = next < page.retained_bytes;
-            let mut content = if encoding == "base64" {
-                base64::engine::general_purpose::STANDARD.encode(bytes)
-            } else {
-                String::from_utf8_lossy(bytes).into_owned()
-            };
-            let mut metadata = Vec::new();
-            if has_more {
-                metadata.push(format!("more offset={next}"));
-            }
-            if page.truncated {
-                metadata.push(format!(
-                    "truncated retained={} total={}",
-                    page.retained_bytes, page.total_bytes
-                ));
-            }
-            if !metadata.is_empty() {
-                if !content.is_empty() && !content.ends_with('\n') {
-                    content.push('\n');
-                }
-                content.push_str(&metadata.join("\n"));
-            }
-            Ok(content)
-        };
-
-        if page.bytes.is_empty() {
-            let rendered = render(&[])?;
-            return (rendered.len() <= budget)
-                .then_some(rendered)
-                .ok_or(Error::Limit(
-                    "Job output metadata exceeds configured result ceiling",
-                ));
-        }
-        // The final raw page can be smaller than an intermediate rendering
-        // because `more offset=N` disappears at EOF. Always test it first.
-        let full = render(&page.bytes)?;
-        if full.len() <= budget {
-            return Ok(full);
-        }
-
-        let kept = if encoding == "text" {
-            Self::text_prefix_that_fits(page, offset, budget)?
-        } else {
-            // Base64 output size is monotonic while continuation metadata is
-            // present, so binary search remains exact after the full-page test.
-            let mut low = 0usize;
-            let mut high = page.bytes.len().saturating_sub(1);
-            let mut best = 0usize;
-            while low <= high {
-                let mid = low + (high - low) / 2;
-                let rendered = render(&page.bytes[..mid])?;
-                if rendered.len() <= budget {
-                    best = mid;
-                    low = mid.saturating_add(1);
-                } else if mid == 0 {
-                    break;
-                } else {
-                    high = mid - 1;
-                }
-            }
-            best
-        };
-        if kept == 0 {
-            return Err(Error::Limit(
-                "one Job output byte cannot fit configured result ceiling",
-            ));
-        }
-        let rendered = render(&page.bytes[..kept])?;
-        debug_assert!(rendered.len() <= budget);
-        Ok(rendered)
-    }
-
     fn validate_object(arguments: &Value, allowed: &[&str]) -> Result<()> {
         let object = arguments
             .as_object()
@@ -1260,11 +1084,13 @@ impl Tool for JobControl {
                         .manager()
                         .output_page(id, node, stream, offset, limit)
                         .map_err(|_| Error::Denied("requested Job output is unavailable"))?;
-                    let encoding = arguments
-                        .get("encoding")
-                        .and_then(Value::as_str)
-                        .unwrap_or("text");
-                    let content = Self::render_output_page(&page, offset, encoding, direct_budget)?;
+                    let encoding = match arguments.get("encoding").and_then(Value::as_str) {
+                        Some("base64") => JobReadEncoding::Base64,
+                        _ => JobReadEncoding::Text,
+                    };
+                    let budget = SerializedResultBytes::new(direct_budget)
+                        .expect("validated ToolContext result budget is non-zero");
+                    let (content, _) = page.render(encoding, budget).map_err(Error::Limit)?;
                     let output = ToolOutput::text(content);
                     output.validate()?;
                     Ok(output)
@@ -1368,6 +1194,7 @@ mod tests {
     };
     use aw_tools::filesystem::job_manager::Limits;
     use aw_tools::jobs_list::{AgentTreeItem, AgentTreePage};
+    use base64::Engine as _;
     use std::{fs, path::PathBuf};
 
     #[test]
@@ -1426,13 +1253,19 @@ mod tests {
             total_bytes: 100,
             retained_bytes: 100,
         };
-        let rendered = JobControl::render_output_page(&page, 0, "base64", 80).unwrap();
+        let (rendered, credit) = page
+            .render(
+                JobReadEncoding::Base64,
+                SerializedResultBytes::new(80).unwrap(),
+            )
+            .unwrap();
         assert!(rendered.len() <= 80);
         let mut lines = rendered.lines();
         let encoded = lines.next().unwrap();
         let raw = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .unwrap();
+        assert_eq!(credit, raw.len());
         assert!(!raw.is_empty() && raw.len() < 100);
         assert_eq!(
             lines.next(),
@@ -5608,6 +5441,22 @@ mod tests {
         host.manager()
             .acknowledge_delivered_output(&id, 1, OutputStream::Result, owner, next_contiguous)
             .unwrap();
+
+        // All 384 tail bytes fit exactly as Base64; EOF needs no continuation.
+        let tail = read
+            .execute(
+                ctx,
+                &json!({"ref":reference,"view":"result","offset":-384,"limit":384,"encoding":"base64"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&tail.content)
+                .expect("complete tail, no continuation marker")
+                .len(),
+            384
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -10399,42 +10248,6 @@ mod tests {
         ack.validate(&json!({"ref":"j:1"})).unwrap();
         ack.validate(&json!({"ref":"j:1","offset":0})).unwrap();
         assert!(ack.validate(&json!({"ref":"j:1","offset":-1})).is_err());
-    }
-
-    #[test]
-    fn base64_output_fitter_checks_complete_page_before_continuation_overhead() {
-        let page = aw_tools::filesystem::job_manager::OutputPage {
-            offset: 0,
-            bytes: b"x".to_vec(),
-            next_offset: None,
-            writer_finished: true,
-            truncated: false,
-            total_bytes: 1,
-            retained_bytes: 1,
-        };
-        assert_eq!(
-            JobControl::render_output_page(&page, 0, "base64", 4).unwrap(),
-            "eA=="
-        );
-    }
-
-    #[test]
-    fn text_output_fitter_does_not_miss_complete_utf8_page_at_budget_boundary() {
-        let mut bytes = vec![b'a'; 510];
-        bytes.extend_from_slice("é".as_bytes());
-        let page = aw_tools::filesystem::job_manager::OutputPage {
-            offset: 0,
-            bytes,
-            next_offset: None,
-            writer_finished: true,
-            truncated: false,
-            total_bytes: 512,
-            retained_bytes: 512,
-        };
-        let rendered = JobControl::render_output_page(&page, 0, "text", 512).unwrap();
-        assert_eq!(rendered.len(), 512, "{rendered:?}");
-        assert!(!rendered.contains("more offset="), "{rendered:?}");
-        assert!(rendered.ends_with('é'));
     }
 
     #[test]

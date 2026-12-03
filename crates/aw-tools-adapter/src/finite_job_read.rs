@@ -6,24 +6,9 @@ use aw_tools::{
     budget::SerializedResultBytes,
     filesystem::job_manager::{FiniteJobKind, OutputPage, Snapshot},
 };
-use base64::Engine as _;
 use std::{sync::Arc, time::Duration};
 
-pub use aw_tools::filesystem::job_manager::{OutputPosition, OutputStream};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JobReadEncoding {
-    Text,
-    Base64,
-}
-impl JobReadEncoding {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Base64 => "base64",
-        }
-    }
-}
+pub use aw_tools::filesystem::job_manager::{JobReadEncoding, OutputPosition, OutputStream};
 
 /// One retained finite result or stream. Raw page and serialized result
 /// budgets remain independent; the original ToolContext supplies the latter.
@@ -116,7 +101,6 @@ impl JobRuntime {
             Some(OutputStream::Stdout) => Some("stdout"),
             Some(OutputStream::Stderr) => Some("stderr"),
         };
-        let encoding = encoding.as_str();
         let mut delivered = None;
         let content = if kind == FiniteJobKind::Graph && node.is_none() {
             let OutputPosition::Absolute(offset) = position else {
@@ -148,7 +132,7 @@ impl JobRuntime {
                 .manager()
                 .output_page_for_owner_at(&id, coordinate, stream, owner, position, limit)
                 .map_err(|_| Error::Denied("Job output view is unavailable"))?;
-            let (rendered, credited) = render_output_page(&page, page.offset, encoding, budget)?;
+            let (rendered, credited) = page.render(encoding, budget).map_err(Error::Limit)?;
             delivered = Some((coordinate, stream, owner, page.offset, credited));
             rendered
         };
@@ -164,76 +148,6 @@ impl JobRuntime {
         }
         Ok(output)
     }
-}
-
-pub(crate) fn render_output_page(
-    page: &OutputPage,
-    offset: u64,
-    encoding: &str,
-    budget: SerializedResultBytes,
-) -> Result<(String, usize)> {
-    let budget = budget.get();
-    let render = |bytes: &[u8]| -> Result<String> {
-        let next = offset
-            .checked_add(bytes.len() as u64)
-            .ok_or(Error::Limit("Job output continuation offset overflow"))?;
-        let has_more = next < page.retained_bytes;
-        let mut content = if encoding == "base64" {
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        } else {
-            String::from_utf8_lossy(bytes).into_owned()
-        };
-        let mut metadata = Vec::new();
-        if has_more {
-            metadata.push(format!("more offset={next}"));
-        }
-        if page.truncated {
-            metadata.push(format!(
-                "truncated retained={} total={}",
-                page.retained_bytes, page.total_bytes
-            ));
-        }
-        if !metadata.is_empty() {
-            if !content.is_empty() && !content.ends_with('\n') {
-                content.push('\n');
-            }
-            content.push_str(&metadata.join("\n"));
-        }
-        Ok(content)
-    };
-
-    if page.bytes.is_empty() {
-        let rendered = render(&[])?;
-        return (rendered.len() <= budget)
-            .then_some((rendered, 0))
-            .ok_or(Error::Limit(
-                "Job output metadata exceeds configured result ceiling",
-            ));
-    }
-    let mut low = 0usize;
-    let mut high = page.bytes.len();
-    let mut best = None;
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        let rendered = render(&page.bytes[..mid])?;
-        if rendered.len() <= budget {
-            best = Some((mid, rendered));
-            low = mid.saturating_add(1);
-        } else if mid == 0 {
-            break;
-        } else {
-            high = mid - 1;
-        }
-    }
-    let (kept, rendered) = best.ok_or(Error::Limit(
-        "Job output metadata exceeds configured result ceiling",
-    ))?;
-    if kept == 0 {
-        return Err(Error::Limit(
-            "one Job output byte cannot fit configured result ceiling",
-        ));
-    }
-    Ok((rendered, kept))
 }
 
 pub(crate) fn stream_for(
@@ -274,7 +188,7 @@ fn graph_result_page(
     id: &str,
     offset: u64,
     limit: usize,
-    encoding: &str,
+    encoding: JobReadEncoding,
     budget: SerializedResultBytes,
 ) -> Result<String> {
     let (_, spool_limit) = manager
@@ -304,7 +218,7 @@ fn graph_result_page(
         .ok_or(Error::Denied("jobs_read offset is past Graph result"))?;
     let end = start.saturating_add(limit).min(bytes.len());
     let page = OutputPage {
-        offset: 0,
+        offset,
         bytes: bytes[start..end].to_vec(),
         next_offset: (end < bytes.len()).then_some(end as u64),
         writer_finished: true,
@@ -312,7 +226,7 @@ fn graph_result_page(
         total_bytes: bytes.len() as u64,
         retained_bytes: bytes.len() as u64,
     };
-    Ok(render_output_page(&page, offset, encoding, budget)?.0)
+    Ok(page.render(encoding, budget).map_err(Error::Limit)?.0)
 }
 
 /// Finite Job waits are settle-or-deadline, never revision-triggered.

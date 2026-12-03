@@ -67,10 +67,15 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - On `10d6f52` the default executor returned a policy guardian’s answer after the participant lost Session View while the provider was in flight. SQLite now retains 7 input / 5 output tokens, no answer digest or decision. After reopen and regrant the original claim remains `GuardianUnknown`; resubmission does not call the provider. Core also reproduced the previous late-cancellation delivery.
 - Locked/offline: core all-features `--lib --test auxiliary` (154 + 9 passed, 1 ignored); Store `--lib auxiliary::tests::` (2), original auxiliary journal and single-owner guardian-ask integrations (1 each); CLI `--lib policy_runtime::tests::` (4) and `--bin aw subagents::tests::` (17, installed `AW_BASH`/`AW_GIT`). Strict minimal/all-features core all-target and all-features Store library Clippy, core API docs, all-features CLI check and scoped format/diff passed.
 
-### Store test lint
+### `f9870d3` — Store test lint
 
 - [x] `cargo clippy --locked --offline -p aw-store --all-features --tests -- -D warnings` reproduced nine test-only failures on `044269d`; now passes without suppressions. The singleton assertions still compare complete rows, and the context test still checks ordered artifact IDs and projected text.
 - Five affected SQLite tests passed by exact name: host operation authority, direct-child visibility, atomic context subset disposal, paid result across writer epochs, and native authored Read (11 scenarios). Scoped rustfmt and diff checks passed.
+
+### Shared retained Job page rendering
+
+- [x] `job_output`, finite `jobs_read` and native reads use `aw_tools::filesystem::job_manager::OutputPage::render`. EOF can fit without a continuation; partial text stops at a lossy UTF-8 boundary. Only the finite delivery owner records the returned raw prefix.
+- On `f9870d3`, reading the final 384 bytes as Base64 under a 512-byte budget incorrectly returned a shorter page and continuation. Locked/offline: shared renderer (2) and adapter library (359) tests passed, including the real read/ACK regression. Strict all-features library Clippy passed for both crates.
 
 ### `414e127` — routing classifier disclosure and settlement
 
