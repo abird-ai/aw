@@ -508,6 +508,7 @@ mod tests {
         // Reopen a populated predecessor under the normal exclusive migration path.
         {
             let connection = store.connection().unwrap();
+            crate::remove_post_v66_fixture_objects(&connection);
             connection.execute_batch(
                 "DROP TABLE routing_harness_constraints;
                  DROP TABLE pipeline_harness_constraints;

@@ -5366,6 +5366,19 @@ fn migrate_context(c: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Remove the v67–70 indexes and projection table from a migration fixture.
+#[cfg(test)]
+fn remove_post_v66_fixture_objects(c: &Connection) {
+    c.execute_batch(
+        "DROP TABLE context_prompt_projections;
+         DROP INDEX commit_log_auxiliary_target;
+         DROP INDEX commit_log_auxiliary_operation;
+         DROP INDEX context_plans_by_target;
+         DROP INDEX context_operations_by_plan_state;",
+    )
+    .unwrap();
+}
+
 #[cfg(test)]
 mod session_view_regressions {
     use super::*;
@@ -5787,14 +5800,9 @@ mod session_view_regressions {
             [actor.as_str()],
         )
         .unwrap();
-        // v67 changes only indexes; restore the exact prior layout/epochs.
+        remove_post_v66_fixture_objects(&c);
         c.execute_batch(
-            "DROP TABLE context_prompt_projections;
-             DROP INDEX commit_log_auxiliary_target;
-             DROP INDEX commit_log_auxiliary_operation;
-             DROP INDEX context_plans_by_target;
-             DROP INDEX context_operations_by_plan_state;
-             PRAGMA user_version=66;
+            "PRAGMA user_version=66;
              UPDATE store_meta SET value='66' WHERE key='schema_epoch';
              UPDATE schema_meta SET schema_epoch=66,activation_epoch=66 WHERE singleton=1;
              UPDATE migration_lease SET current_epoch=66 WHERE singleton=1;",

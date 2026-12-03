@@ -1869,6 +1869,7 @@ mod tests {
         {
             let c = store.connection().unwrap();
             // Reconstruct the actual predecessor shape, preserving its exact rows only.
+            crate::remove_post_v66_fixture_objects(&c);
             c.execute_batch(
                 "DROP TABLE routing_harness_constraints;
                  DROP TABLE pipeline_harness_constraints;

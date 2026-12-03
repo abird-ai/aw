@@ -942,6 +942,7 @@ pub(crate) mod tests {
         // Upgrade a populated candidate owner, without fabricating old Turn identity.
         {
             let connection = store.connection().unwrap();
+            crate::remove_post_v66_fixture_objects(&connection);
             connection.execute_batch(
                 "DROP TABLE routing_harness_constraints;
                  DROP TABLE pipeline_harness_constraints;

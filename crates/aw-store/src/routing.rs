@@ -2741,13 +2741,9 @@ mod tests {
             let c = store.connection().unwrap();
             // Reconstruct schema65 with existing native run and routing receipt,
             // removing later indexes and projection storage before migration.
+            crate::remove_post_v66_fixture_objects(&c);
             c.execute_batch(
                 "DROP TABLE routing_harness_constraints;
-                 DROP INDEX context_plans_by_target;
-                 DROP INDEX context_operations_by_plan_state;
-                 DROP INDEX commit_log_auxiliary_target;
-                 DROP INDEX commit_log_auxiliary_operation;
-                 DROP TABLE context_prompt_projections;
                  UPDATE store_meta SET value='65' WHERE key='schema_epoch';
                  UPDATE schema_meta SET schema_epoch=65,activation_epoch=65,migration_phase='ready' WHERE singleton=1;
                  UPDATE migration_lease SET holder_client_id=NULL,current_epoch=65,target_epoch=NULL,lease_expires_at=NULL WHERE singleton=1;
