@@ -5,6 +5,7 @@
 //! Invocation still uses each handle's original owner and current authorization.
 //! No registration, Store mutation, process startup or model call occurs here.
 
+use crate::ResolvedDefinition;
 use aw_agent_core::{
     ContextProgram, ContextProgramKey, Error, EventHandlerKey, EventKey, EventPayload, Extension,
     ExtensionRegistrySnapshot, HookKey, LoopStrategy, LoopStrategyKey, NativeStateKey,
@@ -665,12 +666,6 @@ impl SnapshotResolver<'_> {
     }
 }
 
-#[derive(Debug)]
-struct ResolvedDefinition {
-    definition: NormalizedHarness,
-    digest: String,
-}
-
 /// Metadata availability in this frozen installation, not execution permission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HarnessReadiness {
@@ -726,14 +721,15 @@ pub struct HarnessResolution<T> {
 /// Removing/replacing underlying registrations remains subject to their owner;
 /// this wrapper introduces no new retirement or activation authority.
 pub struct PreparedHarness<T> {
-    definition: Arc<ResolvedDefinition>,
     installed: Arc<Frozen<T>>,
     independent_hooks: bool,
-    ordered_hooks: Option<Vec<Arc<dyn Extension>>>,
-    context_program: Option<Arc<dyn ContextProgram>>,
-    loop_strategy: Option<Arc<LoopStrategy>>,
-    toolset: Option<Arc<ToolSelection>>,
-    route: Option<ProviderSelection>,
+    pub(crate) definition: Arc<ResolvedDefinition>,
+    // None keeps legacy Hooks; an empty ordered segment explicitly selects none.
+    pub(crate) ordered_hooks: Option<Arc<[Arc<dyn Extension>]>>,
+    pub(crate) context_program: Option<Arc<dyn ContextProgram>>,
+    pub(crate) loop_strategy: Option<Arc<LoopStrategy>>,
+    pub(crate) toolset: Option<Arc<ToolSelection>>,
+    pub(crate) route: Option<ProviderSelection>,
 }
 
 impl<T> Clone for PreparedHarness<T> {
@@ -758,34 +754,6 @@ impl<T> PreparedHarness<T> {
 
     pub fn digest(&self) -> &str {
         &self.definition.digest
-    }
-
-    /// `None` preserves legacy adoption; an empty slice is an explicit managed
-    /// segment. The handles follow definition order and retain native identity.
-    #[cfg(feature = "service")]
-    pub(crate) fn ordered_hooks(&self) -> Option<&[Arc<dyn Extension>]> {
-        self.ordered_hooks.as_deref()
-    }
-
-    /// Legacy attested bundles leave the Agent's fixed Context program in place.
-    #[cfg(feature = "service")]
-    pub(crate) fn context_program(&self) -> Option<&Arc<dyn ContextProgram>> {
-        self.context_program.as_ref()
-    }
-
-    #[cfg(feature = "service")]
-    pub(crate) fn loop_strategy(&self) -> Option<&Arc<LoopStrategy>> {
-        self.loop_strategy.as_ref()
-    }
-
-    #[cfg(feature = "service")]
-    pub(crate) fn toolset(&self) -> Option<&Arc<ToolSelection>> {
-        self.toolset.as_ref()
-    }
-
-    #[cfg(feature = "service")]
-    pub(crate) fn route(&self) -> Option<&ProviderSelection> {
-        self.route.as_ref()
     }
 
     /// Enroll one selected Write Tool against a direct, checked State dependency.

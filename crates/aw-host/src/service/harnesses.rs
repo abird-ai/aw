@@ -2,6 +2,7 @@
 //! Metadata persistence and trusted native installation retain their original owners.
 
 use super::{CallContext, Service};
+use crate::ResolvedDefinition;
 use aw_agent_core::Result;
 use aw_control::{HarnessDefinition, HarnessDiff, HarnessPrepareReceipt, HarnessRevision};
 use aw_store::SessionStore;
@@ -14,8 +15,7 @@ use std::sync::Arc;
 /// its original authority, dependency or retirement contracts.
 #[derive(Clone)]
 pub struct NativeHarnessPreparation {
-    definition: Arc<HarnessDefinition>,
-    digest: Arc<str>,
+    definition: Arc<ResolvedDefinition>,
     hooks: Option<Arc<[Arc<dyn aw_agent_core::Extension>]>>,
     context_program: Option<Arc<dyn aw_agent_core::ContextProgram>>,
     loop_strategy: Option<Arc<aw_agent_core::LoopStrategy>>,
@@ -30,14 +30,13 @@ impl<T: Send + Sync + 'static> From<crate::harness::PreparedHarness<T>>
 {
     fn from(prepared: crate::harness::PreparedHarness<T>) -> Self {
         Self {
-            definition: Arc::new(prepared.definition().clone()),
-            digest: Arc::from(prepared.digest()),
-            hooks: prepared.ordered_hooks().map(Arc::from),
-            context_program: prepared.context_program().cloned(),
-            loop_strategy: prepared.loop_strategy().cloned(),
-            toolset: prepared.toolset().cloned(),
-            route: prepared.route().cloned(),
             custody: prepared.custody(),
+            definition: prepared.definition,
+            hooks: prepared.ordered_hooks,
+            context_program: prepared.context_program,
+            loop_strategy: prepared.loop_strategy,
+            toolset: prepared.toolset,
+            route: prepared.route,
         }
     }
 }
@@ -77,8 +76,8 @@ struct NativePreparation<'a> {
 impl NativeHarnessPreparation {
     fn as_native(&self) -> NativePreparation<'_> {
         NativePreparation {
-            definition: &self.definition,
-            digest: &self.digest,
+            definition: self.definition.definition.as_definition(),
+            digest: &self.definition.digest,
             hooks: self.hooks.as_deref(),
             context_program: self.context_program.as_ref(),
             loop_strategy: self.loop_strategy.as_ref(),
@@ -163,20 +162,24 @@ impl Harnesses<'_> {
             pin.clone(),
             instructions,
             limits,
-            prepared.ordered_hooks().unwrap_or_default().to_vec(),
+            prepared
+                .ordered_hooks
+                .as_deref()
+                .unwrap_or_default()
+                .to_vec(),
             prepared.custody(),
         )?;
-        if let Some(program) = prepared.context_program() {
+        if let Some(program) = prepared.context_program.as_ref() {
             installation =
                 installation.with_context_program(program.clone(), prepared.custody())?;
         }
-        if let Some(strategy) = prepared.loop_strategy() {
+        if let Some(strategy) = prepared.loop_strategy.as_ref() {
             installation = installation.with_loop_strategy(strategy.clone(), prepared.custody())?;
         }
-        if let Some(toolset) = prepared.toolset() {
+        if let Some(toolset) = prepared.toolset.as_ref() {
             installation = installation.with_toolset(toolset.clone(), prepared.custody())?;
         }
-        if let Some(route) = prepared.route() {
+        if let Some(route) = prepared.route.as_ref() {
             installation = installation.with_route(route.clone(), prepared.custody())?;
         }
         let binding = self.store.host_harness_bind_native(
@@ -220,11 +223,11 @@ impl Harnesses<'_> {
             Some(NativePreparation {
                 definition: prepared.definition(),
                 digest: prepared.digest(),
-                hooks: prepared.ordered_hooks(),
-                context_program: prepared.context_program(),
-                loop_strategy: prepared.loop_strategy(),
-                toolset: prepared.toolset(),
-                route: prepared.route(),
+                hooks: prepared.ordered_hooks.as_deref(),
+                context_program: prepared.context_program.as_ref(),
+                loop_strategy: prepared.loop_strategy.as_ref(),
+                toolset: prepared.toolset.as_ref(),
+                route: prepared.route.as_ref(),
                 custody: prepared.custody(),
             }),
             agent,
@@ -378,7 +381,7 @@ impl Harnesses<'_> {
         };
         if expected == next {
             // Idempotent installation never swaps handles, even with fresh preparation.
-            if prepared.is_some_and(|native| native.digest.as_ref() != next.digest) {
+            if prepared.is_some_and(|native| native.definition.digest != next.digest) {
                 return Err(aw_agent_core::Error::Conflict(
                     "native preparation differs from the installed binding",
                 ));

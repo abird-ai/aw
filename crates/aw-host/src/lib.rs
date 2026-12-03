@@ -28,6 +28,14 @@ pub use aw_policy::{
     SourceKind,
 };
 
+// One normalized graph and digest for local resolution and driver handoff.
+#[cfg(any(feature = "harness", feature = "service"))]
+#[derive(Debug)]
+struct ResolvedDefinition {
+    definition: aw_control::NormalizedHarness,
+    digest: String,
+}
+
 #[cfg(feature = "harness")]
 pub mod harness;
 #[cfg(feature = "harness")]
