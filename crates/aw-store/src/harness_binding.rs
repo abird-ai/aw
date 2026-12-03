@@ -118,6 +118,7 @@ pub struct PreparedHarnessActivation {
     request: aw_control::ActivateHarnessRequest,
     expected: HarnessExecutionPin,
     next: HarnessExecutionPin,
+    fence: ActivationFence,
     overlap_checked: bool,
 }
 
@@ -154,6 +155,7 @@ impl PreparedHarnessActivation {
                 scope,
                 expected,
                 next,
+                fence,
                 overlap,
             } = activation_state_in(
                 &transaction,
@@ -162,7 +164,7 @@ impl PreparedHarnessActivation {
                 &self.caller,
                 &self.request,
             )?;
-            if expected != self.expected || next != self.next {
+            if fence != self.fence || expected != self.expected || next != self.next {
                 return Err(Error::Conflict(
                     "native activation preparation became stale",
                 ));
@@ -206,10 +208,18 @@ impl PreparedHarnessActivation {
     }
 }
 
+// Both values come from owners already checked in the publication transaction.
+#[derive(PartialEq, Eq)]
+struct ActivationFence {
+    store_generation: Option<u64>,
+    writer_epoch: u64,
+}
+
 struct ActivationState {
     scope: harness::Scope,
     expected: HarnessExecutionPin,
     next: HarnessExecutionPin,
+    fence: ActivationFence,
     overlap: Option<[harness::Candidate; 2]>,
 }
 
@@ -264,6 +274,10 @@ fn activation_state_in(
         scope,
         expected,
         next,
+        fence: ActivationFence {
+            store_generation: process.map(|p| p.store_generation),
+            writer_epoch: writer.writer_epoch,
+        },
         overlap: overlaps.then_some([before, after]),
     })
 }
@@ -901,6 +915,7 @@ impl SessionStore {
         let ActivationState {
             expected,
             next,
+            fence,
             overlap,
             ..
         } = activation_state_in(
@@ -926,6 +941,7 @@ impl SessionStore {
                 request: request.clone(),
                 expected,
                 next,
+                fence,
                 overlap_checked,
             },
         ))
@@ -2164,12 +2180,28 @@ pub(crate) mod tests {
             expected_binding: 3.into(),
             ..rollback
         };
-        let HarnessActivationCommit::Applied(selected_again) =
-            prepare("select-again", &same_candidate).commit().unwrap()
-        else {
+        // The same binding survives restore and writer failback, but an
+        // uncommitted native preparation cannot publish under either new epoch.
+        let snapshot = temp.0.join("before-activation.sqlite3");
+        store.backup(&snapshot).unwrap();
+        let stage = || prepare("select-again", &same_candidate);
+        let before_restore = stage();
+        let recover = stage();
+        store.restore_backup(&snapshot).unwrap();
+        assert!(matches!(before_restore.commit(), Err(Error::Conflict(_))));
+        let before_failback = stage();
+        store.connection().unwrap().execute(
+            "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+2 WHERE workspace_id=?1",
+            [&session.workspace_id],
+        ).unwrap();
+        assert!(matches!(before_failback.commit(), Err(Error::Conflict(_))));
+        let HarnessActivationCommit::Applied(selected_again) = stage().commit().unwrap() else {
             panic!("a new semantic key records an explicit selection event");
         };
         assert_eq!(selected_again.binding.binding_revision.get(), 4);
+        assert!(
+            matches!(recover.commit().unwrap(), HarnessActivationCommit::Replayed(r) if r == selected_again)
+        );
         let connection = store.connection().unwrap();
         let run: String = connection
             .query_row(
