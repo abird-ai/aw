@@ -60,7 +60,9 @@ impl PreparedHarnessActivation {
 
     pub fn commit(self) -> Result<HarnessActivationCommit> {
         let mut connection = self.store.connection()?;
-        let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let transaction = db(connection
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
         let operation = host_operation::HostHarnessActivationOperation::prepare(
             &transaction,
             &self.caller,
@@ -72,8 +74,12 @@ impl PreparedHarnessActivation {
             db(transaction.commit())?;
             return Ok(HarnessActivationCommit::Replayed(receipt));
         }
-        let (scope, expected, next) =
-            activation_state_in(&transaction, &self.caller, &self.request)?;
+        let (scope, expected, next) = activation_state_in(
+            &transaction,
+            connection.process.as_ref(),
+            &self.caller,
+            &self.request,
+        )?;
         if expected != self.expected || next != self.next {
             return Err(Error::Conflict(
                 "native activation preparation became stale",
@@ -109,13 +115,15 @@ impl PreparedHarnessActivation {
 
 fn activation_state_in(
     connection: &Connection,
+    process: Option<&crate::coordination::ProcessIdentity>,
     caller: &PrincipalId,
     request: &aw_control::ActivateHarnessRequest,
 ) -> Result<(harness::Scope, HarnessExecutionPin, HarnessExecutionPin)> {
     let scope = harness::authorize_origin(connection, caller, request.agent_ref.as_str(), false)?;
     let agent = agent_owner::AgentKey::new(&scope.session, &scope.branch);
     agent_owner::authorize_permission(connection, caller, agent, AgentPermission::Manage)?;
-    workspace_writer::require_workspace_writer_for_session(connection, &scope.session)?;
+    let writer =
+        workspace_writer::require_workspace_writer_for_session(connection, &scope.session)?;
     if agent_owner::lifecycle(connection, agent)?.0 != "open" {
         return Err(Error::Denied("harness activation requires an open Agent"));
     }
@@ -139,12 +147,69 @@ fn activation_state_in(
         binding_revision: expected.binding_revision + 1,
     };
     next.validate()?;
-    actor_queue::require_structural_quiescence_in(connection, &scope.session, &scope.branch)?;
-    require_activation_quiescence_in(connection, &scope.session, &scope.branch, &expected)?;
+    let running =
+        overlapping_operation_in(connection, agent, process, writer.writer_epoch, &expected)?;
+    actor_queue::require_settled_queue_in(connection, &scope.session)?;
+    require_activation_quiescence_in(
+        connection,
+        &scope.session,
+        &scope.branch,
+        &expected,
+        running.as_deref(),
+    )?;
     Ok((scope, expected, next))
 }
 
-// Only tool-free calls with an exact admission may cross one replacement.
+// Only the replaced generation's first ordinary attempt can cross publication.
+// Its Run pin remains immutable; no subsequent attempt inherits the exemption.
+fn overlapping_operation_in(
+    connection: &Connection,
+    agent: agent_owner::AgentKey<'_>,
+    process: Option<&crate::coordination::ProcessIdentity>,
+    writer_epoch: u64,
+    replacing: &HarnessExecutionPin,
+) -> Result<Option<String>> {
+    let branch = crate::branch_in(connection, agent.session, agent.branch)?;
+    let Some(run) = branch.active_run else {
+        return Ok(None);
+    };
+    let process = process.ok_or(Error::Conflict(
+        "active Turn requires its original Store Process",
+    ))?;
+    crate::coordination::validate_process(connection, process)?;
+    let operation = db(connection
+        .query_row(
+            "SELECT o.id FROM runs r JOIN run_harness h ON h.run_id=r.id
+         JOIN llm_operations o ON o.id=r.operation_id
+         JOIN llm_attempts a ON a.run_id=r.id AND a.operation_id=o.id
+         WHERE r.id=?1 AND r.session_id=?2 AND r.branch_id=?3 AND r.prompt_node=?4
+           AND r.status='running' AND r.attach_status='pending' AND r.attempt_no=1
+           AND r.owner_process_id=?5 AND r.owner_store_generation=?6
+           AND r.produced_from_writer_epoch=?7 AND r.event_input_delivery_id IS NULL
+           AND h.revision=?8 AND h.binding_revision=?9
+           AND o.state='running' AND o.kind='interactive' AND o.routing_operation_id IS NULL
+           AND a.dispatch_state IN ('admitted','provider_started','provider_settled')",
+            params![
+                run,
+                agent.session,
+                agent.branch,
+                branch.head,
+                process.process_id,
+                process.store_generation,
+                writer_epoch,
+                replacing.revision,
+                replacing.binding_revision
+            ],
+            |row| row.get(0),
+        )
+        .optional())?
+    .ok_or(Error::Conflict(
+        "active Turn cannot span this harness activation",
+    ))?;
+    Ok(Some(operation))
+}
+
+// Summary and side/title calls keep their own admission boundaries.
 fn require_tool_free_boundary_in(
     connection: &Connection,
     session: &str,
@@ -164,6 +229,7 @@ fn require_activation_quiescence_in(
     session: &str,
     branch: &str,
     replacing: &HarnessExecutionPin,
+    running: Option<&str>,
 ) -> Result<()> {
     require_tool_free_boundary_in(connection, session, branch, Some(replacing))?;
     // Original outstanding work owns its own selection. Historical budgets and
@@ -218,8 +284,9 @@ fn require_activation_quiescence_in(
            WHERE o.session_id=?1 AND (o.origin_branch_id=?2
              OR EXISTS(SELECT 1 FROM runs r WHERE r.operation_id=o.id AND r.session_id=?1 AND r.branch_id=?2)
              OR EXISTS(SELECT 1 FROM branches b WHERE b.session_id=?1 AND b.id=?2 AND b.head=o.origin_head))
-             AND o.state IN ('running','needs_attention','retry_scheduled'))",
-        params![session, branch], |row| row.get(0),
+             AND o.state IN ('running','needs_attention','retry_scheduled')
+             AND o.id IS NOT ?3)",
+        params![session, branch, running], |row| row.get(0),
     ))?;
     if outstanding {
         return Err(Error::Conflict(
@@ -291,9 +358,11 @@ pub(crate) fn current_constraint_in(
     let Some(selected) = selected_revision_in(connection, session, branch)? else {
         return Ok(HarnessConstraint::Unbound);
     };
-    let reference =
-        agent_owner::canonical_ref(connection, agent_owner::AgentKey::new(session, branch))?;
-    let scope = harness::authorize_origin(connection, caller, &reference, false)?;
+    let scope = harness::authorize_agent(
+        connection,
+        caller,
+        agent_owner::AgentKey::new(session, branch),
+    )?;
     resolve_pin_in(connection, caller, &scope, selected).map(HarnessConstraint::Exact)
 }
 
@@ -639,8 +708,9 @@ fn require_workflow_quiescence_in(
 }
 
 impl SessionStore {
-    /// Stage a keyed native selection at the next eligible Turn boundary.
-    /// Replay recovers the original result and never changes current selection.
+    /// Stage a keyed selection for the next eligible Turn. An ordinary Turn
+    /// admitted on this Process can finish on its pin; the Store publishes the
+    /// binding, not native handles. Replay never changes the current selection.
     pub fn host_harness_activate_prepare(
         &self,
         caller: &PrincipalId,
@@ -649,7 +719,7 @@ impl SessionStore {
         request: &aw_control::ActivateHarnessRequest,
     ) -> Result<HarnessActivationStart> {
         let mut connection = self.connection()?;
-        let transaction = db(connection.transaction())?;
+        let transaction = db(connection.conn.transaction())?;
         let operation = host_operation::HostHarnessActivationOperation::prepare(
             &transaction,
             caller,
@@ -661,7 +731,8 @@ impl SessionStore {
             db(transaction.commit())?;
             return Ok(HarnessActivationStart::Replay(receipt));
         }
-        let (_, expected, next) = activation_state_in(&transaction, caller, request)?;
+        let (_, expected, next) =
+            activation_state_in(&transaction, connection.process.as_ref(), caller, request)?;
         db(transaction.commit())?;
         Ok(HarnessActivationStart::Prepared(
             PreparedHarnessActivation {
@@ -1415,20 +1486,19 @@ pub(crate) mod tests {
             .begin_with_harness(start.clone(), pin.clone())
             .await
             .unwrap();
-        // Fixture-only mutation models a future activation. No public activation
-        // capability is introduced by the constraint implementation.
-        {
-            let connection = store.connection().unwrap();
-            connection.execute(
-                "UPDATE agent_state_current SET desired_harness_revision=?1,harness_binding_rev=2
-                 WHERE session_id=?2 AND branch_id=?3",
-                params![future_pin.revision,session.id,branch.id],
-            ).unwrap();
-            assert_eq!(
-                current_constraint_in(&connection, &owner, &session.id, &branch.id).unwrap(),
-                HarnessConstraint::Exact(future_pin.clone()),
-            );
-        }
+        let request = aw_control::ActivateHarnessRequest {
+            agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+            revision: future.revision.clone(),
+            expected_binding: 1.into(),
+            boundary: aw_control::HarnessActivationBoundary::NextTurn,
+        };
+        let HarnessActivationStart::Prepared(activation) = store
+            .host_harness_activate_prepare(&owner, &reference, "next-turn", &request)
+            .unwrap()
+        else {
+            panic!("expected fresh activation")
+        };
+        activation.commit().unwrap();
         assert!(matches!(
             handle
                 .validate_harness(&start.identity, "fresh prompt", Some(&pin))
@@ -1658,21 +1728,14 @@ pub(crate) mod tests {
             HarnessActivationStart::Prepared(capability) => capability,
             HarnessActivationStart::Replay(_) => panic!("expected a fresh activation preflight"),
         };
-        let busy = prepare("active-turn", &request);
+        let first = prepare("selection-r2", &request);
         let (_, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
         let start = turn_start(&owner);
         handle
             .begin_with_harness(start.clone(), pin(&original_binding))
             .await
             .unwrap();
-        assert!(busy.commit().is_err());
-        assert!(store
-            .host_harness_activate_prepare(&owner, &reference, "busy", &request)
-            .is_err());
-        handle.finish(completed(&start)).await.unwrap();
-
         let revoked = prepare("selection-r2", &request);
-        let first = prepare("selection-r2", &request);
         let concurrent = prepare("selection-r2", &request);
         let competing = prepare("competing-selection", &request);
         assert_eq!(first.expected_pin(), &pin(&original_binding));
@@ -1704,11 +1767,43 @@ pub(crate) mod tests {
             .unwrap()
             .is_none());
 
+        let invoke = |ordinal| aw_agent_core::JournalEntry::InvocationStarted {
+            ordinal,
+            identity: start.identity.clone(),
+            tool_declarations: None,
+        };
+        handle.append(start.turn_id, invoke(1)).await.unwrap();
         let HarnessActivationCommit::Applied(receipt) = first.commit().unwrap() else {
             panic!("first publication must apply");
         };
         assert_eq!(receipt.binding.binding_revision.get(), 2);
         assert_eq!(receipt.binding.revision, candidate.revision);
+        set_membership("revoked");
+        let record = aw_agent_core::InvocationRecord {
+            ordinal: 1,
+            identity: start.identity.clone(),
+            tool_declarations: None,
+            outcome: "response_received".into(),
+            meta: Some(aw_agent_core::CompletionMeta::default()),
+            usage_verified: false,
+        };
+        handle
+            .append(
+                start.turn_id,
+                aw_agent_core::JournalEntry::InvocationFinished {
+                    record: record.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                handle.append(start.turn_id, invoke(2)).await,
+                Err(Error::Denied(_))
+            ),
+            "a retained Run pin is not current candidate authority"
+        );
+        set_membership("active");
         let HarnessActivationCommit::Replayed(replayed) = concurrent.commit().unwrap() else {
             panic!("same-key concurrent commit must recover the original publication");
         };
@@ -1724,6 +1819,15 @@ pub(crate) mod tests {
             expected_binding: 2.into(),
             ..request.clone()
         };
+        assert!(matches!(
+            store.host_harness_activate_prepare(&owner, &reference, "rollback", &rollback),
+            Err(Error::Conflict(
+                "active Turn cannot span this harness activation"
+            ))
+        ));
+        let mut turn = completed(&start);
+        turn.invocations.push(record);
+        handle.finish(turn).await.unwrap();
         let HarnessActivationCommit::Applied(rolled_back) =
             prepare("rollback", &rollback).commit().unwrap()
         else {

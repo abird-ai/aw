@@ -1556,10 +1556,11 @@ impl SessionHandle {
         // blocked here: already attempted paid/external work must remain
         // journalable for explicit inspection, never discarded/replayed.
         if starts {
-            let admitted_epoch: u64 = db(tx.query_row(
-                "SELECT produced_from_writer_epoch FROM runs WHERE id=?1",
+            let (admitted_epoch, revision): (u64, Option<String>) = db(tx.query_row(
+                "SELECT r.produced_from_writer_epoch,h.revision
+                 FROM runs r LEFT JOIN run_harness h ON h.run_id=r.id WHERE r.id=?1",
                 [&run],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             ))?;
             workspace_writer::verify_writer_epoch_for_session(&tx, &self.session, admitted_epoch)?;
             let prior_segment = latest_segment_in(&tx, &run)?;
@@ -1567,6 +1568,19 @@ impl SessionHandle {
                 JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
                 _ => prior_segment.as_ref(),
             };
+            // Starting another effect needs current access to the originally
+            // admitted candidate, not today's selection. Never gate settlement on it.
+            if let Some(revision) = revision {
+                let caller = segment
+                    .and_then(|s| s.evidence.as_ref())
+                    .map_or(&actor, |e| &e.actor);
+                let scope = crate::harness::authorize_agent(
+                    &tx,
+                    caller,
+                    crate::agent_owner::AgentKey::new(&self.session, &branch.id),
+                )?;
+                crate::harness::candidate_digest_in(&tx, caller, &scope, &revision)?;
+            }
             if let Some(segment) = segment.filter(|segment| segment.evidence.is_some()) {
                 let evidence = segment
                     .evidence

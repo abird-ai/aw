@@ -1551,15 +1551,12 @@ mod tests {
             .begin_with_harness(start.clone(), pin.clone())
             .await
             .unwrap();
-        assert!(matches!(
-            store.host_harness_activate_prepare(
-                &owner,
-                &reference,
-                "review-parent-active",
-                &activation,
-            ),
-            Err(Error::Conflict(_))
-        ));
+        let crate::HarnessActivationStart::Prepared(before_review) = store
+            .host_harness_activate_prepare(&owner, &reference, "review-parent-active", &activation)
+            .unwrap()
+        else {
+            panic!("expected fresh activation")
+        };
         // Prepare a future native chain without changing the original Store parent.
         native_agent
             .prepare_frozen_harness_replacement_with_hooks(
@@ -1965,6 +1962,7 @@ mod tests {
                 (root.model_attempts_started, root.model_attempts_finished),
                 (3, 2)
             );
+            assert!(matches!(before_review.commit(), Err(Error::Conflict(_))));
             assert!(
                 matches!(
                     store.host_harness_activate_prepare(

@@ -1870,10 +1870,40 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         &branch.id,
         "restored-native-context-attach",
     );
+    // Publish after journal admission but before the original provider call.
+    let successor = ActivateHarnessRequest {
+        expected_binding: restored.binding_revision.into(),
+        ..activation
+    };
     let fifth = missing
-        .prompt("fifth exact turn", std::future::pending(), |_| Ok(()))
+        .prompt("fifth exact turn", std::future::pending(), |event| {
+            if matches!(event, aw_agent_core::AgentEvent::Started { .. }) {
+                let aw_store::HarnessActivationStart::Prepared(change) = store
+                    .host_harness_activate_prepare(
+                        &caller,
+                        &canonical,
+                        "live-successor",
+                        &successor,
+                    )?
+                else {
+                    panic!("expected fresh activation")
+                };
+                change.commit()?;
+            }
+            Ok(())
+        })
         .await
         .unwrap();
+    assert_eq!(fifth.answer, "original loop result");
+    assert_eq!(
+        service
+            .harnesses()
+            .binding(&context, &canonical)
+            .unwrap()
+            .unwrap()
+            .binding_revision,
+        6
+    );
     assert_eq!(fifth.id, 5);
     assert_eq!(fifth.invocations.len(), 1);
     assert_eq!(fifth.invocations[0].identity, original_identity);

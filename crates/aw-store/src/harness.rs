@@ -67,6 +67,15 @@ pub(crate) fn authorize_origin(
     })
 }
 
+pub(crate) fn authorize_agent(
+    connection: &Connection,
+    caller: &PrincipalId,
+    agent: agent_owner::AgentKey<'_>,
+) -> Result<Scope> {
+    let reference = agent_owner::canonical_ref(connection, agent)?;
+    authorize_origin(connection, caller, &reference, false)
+}
+
 struct Candidate {
     revision: String,
     session: String,

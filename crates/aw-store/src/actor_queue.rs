@@ -557,12 +557,16 @@ fn max_sequence(
 fn same_recipient(fact: &ActorQueueFact, branch: &str, site: &str) -> bool {
     fact.request.branch_id == branch && fact.request.recipient_site == site
 }
-fn safe_to_claim(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u64> {
+fn idle_turn(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u64> {
     let current = session_in(c, session)?;
     let current_branch = branch_in(c, session, branch)?;
     if current_branch.active_run.is_some() || current.next_turn == 0 {
         return Err(Error::Conflict("queue receiver has an active Turn"));
     }
+    Ok(current.next_turn)
+}
+
+fn require_settled_effects(c: &rusqlite::Connection, session: &str) -> Result<()> {
     let hazardous: Option<i64> = db(c.query_row(
         "SELECT 1 FROM hazards WHERE session_id=?1 AND state IN ('running','needs_inspection') LIMIT 1",
         params![session], |r| r.get(0),
@@ -590,7 +594,13 @@ fn safe_to_claim(c: &rusqlite::Connection, session: &str, branch: &str) -> Resul
             "uncertain Actor Control forbids queue delivery",
         ));
     }
-    Ok(current.next_turn)
+    Ok(())
+}
+
+fn safe_to_claim(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u64> {
+    let turn = idle_turn(c, session, branch)?;
+    require_settled_effects(c, session)?;
+    Ok(turn)
 }
 
 /// Cold structural mutation shares the original Actor Input/Control
@@ -602,7 +612,12 @@ pub(crate) fn require_structural_quiescence_in(
     session: &str,
     branch: &str,
 ) -> Result<()> {
-    safe_to_claim(c, session, branch)?;
+    idle_turn(c, session, branch)?;
+    require_settled_queue_in(c, session)
+}
+
+pub(crate) fn require_settled_queue_in(c: &rusqlite::Connection, session: &str) -> Result<()> {
+    require_settled_effects(c, session)?;
     if latest(&events(c, session)?)
         .values()
         .any(|fact| matches!(fact.state, QueueState::Claimed | QueueState::Accepted))

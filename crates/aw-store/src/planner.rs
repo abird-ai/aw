@@ -1582,30 +1582,25 @@ mod tests {
             .begin_with_harness(start.clone(), pin.clone())
             .await
             .unwrap();
-        assert!(matches!(
-            store.host_harness_activate_prepare(
+        let crate::HarnessActivationStart::Prepared(activation) = store
+            .host_harness_activate_prepare(
                 &owner,
                 &reference,
-                "parent-must-settle",
+                "parent-keeps-original",
                 &aw_control::ActivateHarnessRequest {
                     agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
                     revision: future.revision.clone(),
                     expected_binding: aw_control::DecimalU64::new(1),
                     boundary: aw_control::HarnessActivationBoundary::NextTurn,
                 },
-            ),
-            Err(Error::Conflict(_))
-        ));
+            )
+            .unwrap()
+        else {
+            panic!("expected fresh activation")
+        };
+        activation.commit().unwrap();
         {
             let connection = store.connection().unwrap();
-            // Fixture-only future activation must not replace the source Turn.
-            connection
-                .execute(
-                    "UPDATE agent_state_current SET desired_harness_revision=?1,harness_binding_rev=2
-                     WHERE session_id=?2 AND branch_id=?3",
-                    params![future.revision.as_str(), session.id, branch.id],
-                )
-                .unwrap();
             assert_eq!(
                 current_constraint_in(&connection, &owner, &session.id, &branch.id).unwrap(),
                 HarnessConstraint::Exact(future_pin.clone())
