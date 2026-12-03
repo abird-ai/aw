@@ -929,6 +929,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
     assert_eq!(registry.hooks().list().unwrap().len(), 3);
     let mut registered_hooks = registry.hooks();
+    let parallel_strategy = Arc::downgrade(&registry.strategies().get(&next_strategy).unwrap());
     assert!(Arc::ptr_eq(
         &registry.snapshot().unwrap().hook(&next_hook).unwrap(),
         &registry.hooks().get(&next_hook).unwrap(),
@@ -1114,21 +1115,40 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     }
     changed_graph.hooks = Some(vec![audit_hook_reference(), new_hook.clone()]);
     let changed_snapshot = registry.snapshot().unwrap();
-    let changed_installed = FrozenComponents::from_resolved(
-        changed_graph.components.clone(),
-        &changed_snapshot,
-        |resolver| {
+    let resolve = |graph: &HarnessDefinition, strategy| {
+        FrozenComponents::from_resolved(graph.components.clone(), &changed_snapshot, |resolver| {
             drop(resolver.context(&new_context, &next_context)?);
-            drop(resolver.loop_strategy(&new_strategy, &next_strategy)?);
+            drop(resolver.loop_strategy(&graph.strategy, strategy)?);
             drop(resolver.toolset(&new_toolset, &empty_tools)?);
             drop(resolver.route(&new_route, &next_route)?);
             drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
-            drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
-            drop(resolver.hook(&new_hook, &next_hook)?);
+            if !graph.hooks.as_ref().unwrap().is_empty() {
+                drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
+                drop(resolver.hook(&new_hook, &next_hook)?);
+            }
             Ok(())
-        },
-    )
-    .unwrap();
+        })
+        .unwrap()
+    };
+    let changed_installed = resolve(&changed_graph, &next_strategy);
+    // Keep the R2 Context while switching back to serial scheduling and no managed Hooks.
+    let mut empty_definition = changed_graph.clone();
+    empty_definition.hooks = Some(vec![]);
+    empty_definition
+        .components
+        .retain(|binding| binding.component.role != ComponentRole::Hook);
+    empty_definition.strategy = old_strategy.clone();
+    empty_definition
+        .components
+        .iter_mut()
+        .find(|binding| binding.component == new_strategy)
+        .unwrap()
+        .component = old_strategy.clone();
+    let empty_prepared = resolve(&empty_definition, &prepared.components().strategy_key)
+        .prepare(empty_definition.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
     let changed_prepared = changed_installed
         .prepare(changed_graph.clone())
         .unwrap()
@@ -1529,16 +1549,6 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     );
 
     // Explicitly clearing the selected suffix still runs the fixed host guard.
-    let mut empty_definition = changed_prepared.definition().clone();
-    empty_definition.hooks = Some(vec![]);
-    empty_definition
-        .components
-        .retain(|binding| binding.component.role != ComponentRole::Hook);
-    let empty_prepared = changed_installed
-        .prepare(empty_definition.clone())
-        .unwrap()
-        .prepared
-        .unwrap();
     let empty_candidate = service
         .harnesses()
         .prepare(&context, "no-selected-hooks", empty_definition)
@@ -1559,8 +1569,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         )
         .unwrap();
     assert_eq!(emptied.binding.binding_revision.get(), 4);
-    assert_eq!(agent.tool_parallelism(), PARALLEL_STRATEGY);
-    // Only the idle R2 executor still owns its selected Hook, not the live R2 Context.
+    assert_eq!(agent.tool_parallelism(), SERIAL_STRATEGY);
+    // Superseded selections stay alive for the captured executor, not the live Context.
     drop(changed_prepared);
     drop(changed_installed);
     assert!(matches!(
@@ -1570,6 +1580,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     drop(idle_r2);
     registered_hooks.remove(&next_hook, None).unwrap();
     drop(registered_hooks);
+    assert!(
+        parallel_strategy.upgrade().is_none(),
+        "unchanged Context still pins replaced Strategy"
+    );
     let fourth = agent
         .prompt("fourth host-only turn", std::future::pending(), |_| Ok(()))
         .await

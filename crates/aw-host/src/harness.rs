@@ -127,10 +127,11 @@ impl<T> FrozenComponents<T> {
 
     /// Resolve against one coherent snapshot, retaining exact handles rather than the root.
     ///
-    /// The returned `T` owns fixed host dependencies. Do not put replaceable Hooks in
-    /// `T` unless the base really needs them. Installed ordered Hooks and captured
-    /// executions retain their own handles. Hooks named as dependencies stay fixed;
-    /// a declared but unselected Hook conservatively pins the entire bundle.
+    /// `T` owns fixed host dependencies. Keep replaceable selections out of `T`
+    /// unless the base needs them. Installed Hooks, selected roots and captured
+    /// executions retain their own handles. Referenced dependencies and multiple
+    /// installed alternatives for one root role stay fixed. A declared but
+    /// unselected Hook conservatively pins the entire bundle.
     /// Unlike [`Self::from_snapshot`], this does not keep the registry snapshot alive.
     pub fn from_resolved(
         bindings: Vec<ComponentBinding>,
@@ -292,6 +293,24 @@ impl<T> FrozenComponents<T> {
     }
 }
 
+/// A checked installation retains each selected handle in its original Agent slot.
+/// When a root has alternatives, the slot alone cannot keep every declaration alive.
+fn needs_fixed_handle(bindings: &[ComponentBinding], index: usize) -> bool {
+    let component = &bindings[index].component;
+    let root = match component.role {
+        ComponentRole::Context
+        | ComponentRole::Strategy
+        | ComponentRole::Toolset
+        | ComponentRole::Route => true,
+        ComponentRole::Hook => false,
+        _ => return true,
+    };
+    bindings.iter().enumerate().any(|(other, binding)| {
+        binding.dependencies.contains(component)
+            || (root && other != index && binding.component.role == component.role)
+    })
+}
+
 fn invalid_definition(error: aw_control::ValidationError) -> Error {
     Error::Config(error.to_string())
 }
@@ -355,14 +374,7 @@ impl SnapshotResolver<'_> {
         match result {
             Ok((index, value)) => {
                 if let Some(fixed) = self.fixed.as_mut() {
-                    let component = &self.bindings[index].component;
-                    if !self.resolved[index]
-                        && (component.role != ComponentRole::Hook
-                            || self
-                                .bindings
-                                .iter()
-                                .any(|b| b.dependencies.contains(component)))
-                    {
+                    if !self.resolved[index] && needs_fixed_handle(self.bindings, index) {
                         fixed.push(retain(&value));
                     }
                 }
@@ -757,7 +769,7 @@ impl<T> PreparedHarness<T> {
         self.route.as_ref()
     }
 
-    /// Installed Hook chains retain their own members; never split an opaque dependency.
+    /// Installed selections retain their own handles; never split an opaque dependency.
     #[cfg(feature = "service")]
     pub(crate) fn custody(&self) -> Arc<dyn Send + Sync>
     where
