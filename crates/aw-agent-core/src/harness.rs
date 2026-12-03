@@ -40,12 +40,18 @@ impl HarnessExecutionPin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HarnessExecutionScope {
     binding: AgentExecutionBinding,
-    pin: HarnessExecutionPin,
+    pin: Arc<HarnessExecutionPin>,
 }
 
 impl HarnessExecutionScope {
-    pub(crate) fn new(binding: AgentExecutionBinding, pin: HarnessExecutionPin) -> Self {
-        Self { binding, pin }
+    pub(crate) fn new(
+        binding: AgentExecutionBinding,
+        pin: impl Into<Arc<HarnessExecutionPin>>,
+    ) -> Self {
+        Self {
+            binding,
+            pin: pin.into(),
+        }
     }
 
     pub fn binding(&self) -> &AgentExecutionBinding {
@@ -74,7 +80,7 @@ impl HarnessExecutionCapture {
     pub fn new(harness: &FrozenHarness, binding: &AgentExecutionBinding) -> Self {
         Self {
             scope: HarnessExecutionScope::new(binding.clone(), harness.pin.clone()),
-            _custody: harness._custody.clone(),
+            _custody: harness.custody.clone(),
             _hook_custody: harness._hook_custody.clone(),
             _context: harness.context.clone(),
             _loop_strategy: harness.loop_strategy.clone(),
@@ -100,11 +106,11 @@ pub(crate) struct HarnessLoopStrategy {
 #[derive(Clone)]
 pub(crate) struct HarnessToolset {
     pub selection: Arc<ToolSelection>,
-    _custody: Arc<dyn Send + Sync>,
+    pub custody: Arc<dyn Send + Sync>,
 }
 
 pub(crate) struct FrozenHarness {
-    pub pin: HarnessExecutionPin,
+    pub pin: Arc<HarnessExecutionPin>,
     pub selection: ProviderSelection,
     pub limits: Budget,
     // The original Turn dispatcher sees fixed host hooks followed by the
@@ -115,8 +121,8 @@ pub(crate) struct FrozenHarness {
     pub loop_strategy: Option<HarnessLoopStrategy>,
     pub toolset: Option<HarnessToolset>,
     pub _route_custody: Option<Arc<dyn Send + Sync>>,
-    // Lifetime custody only. Invocation stays on the original typed owners.
-    pub _custody: Arc<dyn Send + Sync>,
+    // Exact fixed installation; invocation stays on the original typed owners.
+    pub custody: Arc<dyn Send + Sync>,
     // May share the fixed base or retain independent Hook dependencies.
     pub _hook_custody: Arc<dyn Send + Sync>,
 }
@@ -207,10 +213,7 @@ impl FrozenHarnessInstallation<'_> {
         custody: Arc<dyn Send + Sync>,
     ) -> Result<Self> {
         self.agent.validate_toolset(&selection)?;
-        self.harness.toolset = Some(HarnessToolset {
-            selection,
-            _custody: custody,
-        });
+        self.harness.toolset = Some(HarnessToolset { selection, custody });
         Ok(self)
     }
 

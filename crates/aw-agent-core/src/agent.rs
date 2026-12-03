@@ -712,7 +712,9 @@ impl Agent {
     }
 
     pub fn harness_execution_pin(&self) -> Option<&crate::HarnessExecutionPin> {
-        self.frozen_harness.as_ref().map(|harness| &harness.pin)
+        self.frozen_harness
+            .as_ref()
+            .map(|harness| harness.pin.as_ref())
     }
 
     /// Retain managed selections and native custody across installation.
@@ -799,7 +801,7 @@ impl Agent {
         Ok(crate::FrozenHarnessInstallation {
             agent: self,
             harness: crate::harness::FrozenHarness {
-                pin,
+                pin: Arc::new(pin),
                 selection,
                 limits,
                 effective_extensions,
@@ -807,7 +809,7 @@ impl Agent {
                 loop_strategy: None,
                 toolset: None,
                 _route_custody: None,
-                _custody: custody.clone(),
+                custody: custody.clone(),
                 _hook_custody: custody,
             },
             system_prompt,
@@ -833,7 +835,7 @@ impl Agent {
         let current = self.frozen_harness.as_ref().ok_or(Error::Conflict(
             "native harness replacement requires an installed harness",
         ))?;
-        if &current.pin != expected {
+        if current.pin.as_ref() != expected {
             return Err(Error::Conflict(
                 "installed native harness differs from expected binding",
             ));
@@ -849,7 +851,7 @@ impl Agent {
         }
         current.selection.revalidate()?;
         let harness = crate::harness::FrozenHarness {
-            pin: next,
+            pin: Arc::new(next),
             selection: current.selection.clone(),
             limits,
             effective_extensions: current.effective_extensions.clone(),
@@ -857,7 +859,7 @@ impl Agent {
             loop_strategy: current.loop_strategy.clone(),
             toolset: current.toolset.clone(),
             _route_custody: current._route_custody.clone(),
-            _custody: current._custody.clone(),
+            custody: current.custody.clone(),
             _hook_custody: current._hook_custody.clone(),
         };
         Ok(crate::FrozenHarnessInstallation {
@@ -2047,7 +2049,6 @@ impl Agent {
         );
         tokio::pin!(cancel);
         let id = self.conversation.next_turn_id();
-        let harness_pin = self.harness_execution_pin().cloned();
         macro_rules! hook_context {
             () => {
                 HookContext::new(id, &identity)
@@ -2112,7 +2113,7 @@ impl Agent {
             };
             let admission = journal.begin_with_context_projection(
                 start,
-                harness_pin.clone(),
+                self.harness_execution_pin().cloned(),
                 context_capture,
                 context_projection,
             );
@@ -3519,7 +3520,8 @@ impl Agent {
                     } else {
                         controlled(async {
                             let context = entry(&mut selection_reader).await?;
-                            if context.effect == ToolEffect::Write && self.frozen_harness.is_none()
+                            if context.effect == ToolEffect::Write
+                                && self.frozen_harness.as_ref().is_none_or(|h| h.toolset.is_some())
                                 && self.journal.is_some() && context.source.is_trusted_host()
                                 && self.tools.claim_route_of(&call.name).is_none()
                             {

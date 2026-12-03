@@ -1574,7 +1574,7 @@ the registered owner's actual Arc, including preexisting Weak handles. Nested
 application aliases, logical users and checkpoints remain the original owner's
 responsibility; handle withdrawal does not prove physical state retirement.
 
-### Fixed-host native State values
+### Native State writes
 
 After attaching its journal, a host may bind one registered Write Tool to an
 application-owned `Arc<Publisher<T>>` with `Agent::bind_state_writer`. The host
@@ -1599,9 +1599,23 @@ The original Tool intent precedes the callback. If the owner disappears after a
 swap but before the receipt, the journal reports an interrupted Write requiring
 inspection; it neither rebuilds the value nor repeats the swap. State-only Tools
 must refuse ordinary `execute` rather than falling back to an unfenced mutation.
-No wire format, durable State or credential is implied. Adopted harnesses cannot
-use this fixed-host port: they still need an exact prepared State dependency,
-and activation retains its existing drain rule.
+For an adopted harness, enroll through the checked preparation instead:
+
+```rust
+let writer = prepared.bind_state_writer::<Value>(&agent, &actor, "accept_decision", &state_ref)?;
+```
+
+The selected Toolset must include the Tool and directly depend on `state_ref`.
+Its checked State registration must name a `SharedService` and resolve to the
+original `Publisher<Value>`. Both the fixed base and Toolset must still belong
+to this installation; matching portable metadata alone is insufficient. The
+Tool uses the same `snapshot`/`replace` callback as above. Replacing the binding
+invalidates the writer even if only instructions changed; enroll explicitly
+against the successor. A fixed-host writer does not carry into adoption.
+
+This shares a process-local value intentionally. It does not allocate isolated
+Agent/Run/revision instances, migrate or persist values, or change activation’s
+drain rule. There is no new wire operation or grant.
 
 ### Implemented durable candidate metadata
 

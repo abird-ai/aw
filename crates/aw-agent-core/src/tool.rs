@@ -701,7 +701,7 @@ pub trait Tool: Send + Sync {
     ) -> ToolFuture<'a> {
         self.execute(ctx, arguments)
     }
-    /// Journaled fixed-host Write, without a claim route or authored children.
+    /// Journaled native Write, without a claim route or authored children.
     /// Other dispatch paths retain their original callback. A State-only Tool
     /// should refuse direct `execute` rather than mutate without this port.
     fn execute_write<'a>(
@@ -1322,6 +1322,10 @@ impl std::fmt::Debug for ToolSelection {
 }
 
 impl ToolSelection {
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
     /// Cached schemas in canonical name order; no Tool method is invoked.
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.entries

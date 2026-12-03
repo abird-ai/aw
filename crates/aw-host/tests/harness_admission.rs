@@ -2,14 +2,15 @@
 
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
-    AccountDescriptor, Agent, AgentOptions, CompletionMeta, ContextFuture, ContextInput,
-    ContextPrefix, ContextProgram, ContextProgramKey, ContextProjection, Extension,
-    ExtensionRegistry, HookContext, HookEvent, HookFlow, HookFuture, HookKey, HookStage,
-    InstructionFuture, InstructionHook, InstructionInput, InstructionProgram,
-    InstructionProjection, LoopStrategy, LoopStrategyKey, Message, PrincipalId, ProviderAccounts,
-    ProviderSelection, Role, Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput,
-    ToolParallelism, ToolPolicyLifecycle, ToolSelection, ToolSpec, ToolVisibilityScope, View,
-    ViewFailure, ViewHandle,
+    publication, AccountDescriptor, Agent, AgentOptions, CompletionMeta, ContextFuture,
+    ContextInput, ContextPrefix, ContextProgram, ContextProgramKey, ContextProjection, Extension,
+    ExtensionRegistration, ExtensionRegistry, HookContext, HookEvent, HookFlow, HookFuture,
+    HookKey, HookStage, InstructionFuture, InstructionHook, InstructionInput, InstructionProgram,
+    InstructionProjection, LoopStrategy, LoopStrategyKey, Message, ModelFuture, ModelReply,
+    NativeStateWriter, NativeToolWrite, Outcome, PrincipalId, ProviderAccounts, ProviderSelection,
+    Role, StateContract, StateScope, Tool, ToolCall, ToolContext, ToolEffect, ToolFuture,
+    ToolOutput, ToolParallelism, ToolPolicyLifecycle, ToolSelection, ToolSpec, ToolStatus,
+    ToolVisibilityScope, Turn, View, ViewFailure, ViewHandle,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
@@ -23,7 +24,7 @@ use aw_store::{
 use aw_store_api::SessionBackend as _;
 use std::{
     collections::BTreeMap,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::DirBuilderExt,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -350,6 +351,31 @@ fn audit_hook_reference() -> ComponentRef {
     }
 }
 
+fn register_original_programs(
+    registration: &mut ExtensionRegistration<'_>,
+    tool_scope: Arc<ToolSelection>,
+    order: Arc<Mutex<Vec<&'static str>>>,
+) -> aw_agent_core::Result<(ContextProgramKey<NativeContextProgram>, LoopStrategyKey)> {
+    let context = registration.context(
+        "original",
+        "native-v1",
+        1,
+        NativeContextProgram {
+            name: "context-v1",
+            prefix_bytes: 15,
+            tool_scope,
+            order,
+        },
+    )?;
+    let strategy = registration.loop_strategy(
+        "original",
+        "native-v1",
+        1,
+        LoopStrategy::new(SERIAL_STRATEGY)?,
+    )?;
+    Ok((context, strategy))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "independent native registrations and lifetime probes"
@@ -369,23 +395,8 @@ fn frozen_components(
     let registry = ExtensionRegistry::new();
     let (context, strategy, view, hook, audit) = registry
         .register("fixture.native", Some(0), |registration| {
-            let context = registration.context(
-                "original",
-                "native-v1",
-                1,
-                NativeContextProgram {
-                    name: "context-v1",
-                    prefix_bytes: 15,
-                    tool_scope: context_tools,
-                    order: order.clone(),
-                },
-            )?;
-            let strategy = registration.loop_strategy(
-                "original",
-                "native-v1",
-                1,
-                LoopStrategy::new(SERIAL_STRATEGY)?,
-            )?;
+            let (context, strategy) =
+                register_original_programs(registration, context_tools, order.clone())?;
             let view = registration.view(
                 "context",
                 1,
@@ -451,7 +462,7 @@ fn frozen_components(
     (installed, registry)
 }
 
-fn definition() -> HarnessDefinition {
+fn base_definition() -> HarnessDefinition {
     let refs = [
         ComponentRole::Context,
         ComponentRole::Strategy,
@@ -465,35 +476,9 @@ fn definition() -> HarnessDefinition {
         revision: "native-v1".into(),
         contract_version: 1,
     });
-    let view = context_view_reference();
-    let hook = context_hook_reference();
-    let mut components = refs
-        .iter()
-        .map(|component| ComponentBinding {
-            component: component.clone(),
-            dependencies: if component.role == ComponentRole::Context {
-                vec![view.clone()]
-            } else {
-                vec![]
-            },
-        })
-        .collect::<Vec<_>>();
-    components.push(ComponentBinding {
-        component: view,
-        dependencies: vec![],
-    });
-    components.push(ComponentBinding {
-        component: hook.clone(),
-        dependencies: vec![],
-    });
-    let audit = audit_hook_reference();
-    components.push(ComponentBinding {
-        component: audit.clone(),
-        dependencies: vec![],
-    });
     HarnessDefinition {
         definition_schema: 2,
-        hooks: Some(vec![hook, audit]),
+        hooks: Some(vec![]),
         name: "native precise assistant".into(),
         instructions: vec![
             "Be concise.".into(),
@@ -511,8 +496,35 @@ fn definition() -> HarnessDefinition {
             max_output_bytes: 128,
         },
         settings: BTreeMap::new(),
-        components,
+        components: refs
+            .map(|component| ComponentBinding {
+                component,
+                dependencies: vec![],
+            })
+            .into(),
     }
+}
+
+fn definition() -> HarnessDefinition {
+    let mut graph = base_definition();
+    let view = context_view_reference();
+    let hook = context_hook_reference();
+    let audit = audit_hook_reference();
+    graph.hooks = Some(vec![hook.clone(), audit.clone()]);
+    graph
+        .components
+        .iter_mut()
+        .find(|b| b.component == graph.context)
+        .unwrap()
+        .dependencies
+        .push(view.clone());
+    graph
+        .components
+        .extend([view, hook, audit].map(|component| ComponentBinding {
+            component,
+            dependencies: vec![],
+        }));
+    graph
 }
 
 #[expect(
@@ -549,6 +561,18 @@ fn load_agent(
         builder = builder.shared_extension(hook);
     }
     let mut agent = builder.build().unwrap();
+    attach_journal(&mut agent, store, caller, canonical, session, branch);
+    agent
+}
+
+fn attach_journal(
+    agent: &mut Agent,
+    store: &SessionStore,
+    caller: &PrincipalId,
+    canonical: &str,
+    session: &str,
+    branch: &str,
+) {
     let (view, journal) = store.activate(caller, session, branch).unwrap();
     agent
         .load_history(view.history, Some(Arc::new(journal)))
@@ -556,7 +580,6 @@ fn load_agent(
     agent
         .bind_execution_owner(store.agent_execution_binding(caller, canonical).unwrap())
         .unwrap();
-    agent
 }
 
 fn attach_native_context(
@@ -610,14 +633,25 @@ fn attach_native_context(
     artifact.id
 }
 
-#[tokio::test]
-async fn frozen_native_activation_drives_original_turns_and_recovers_exact_provenance() {
+struct HarnessSession {
+    temp: Temp,
+    store: SessionStore,
+    caller: PrincipalId,
+    session: aw_store::SessionInfo,
+    branch: aw_store::BranchInfo,
+    project: String,
+    canonical: String,
+}
+
+fn harness_session() -> HarnessSession {
     let temp = Temp(std::env::temp_dir().join(format!(
         "aw-native-harness-{}-{}", std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
     )));
-    std::fs::create_dir(&temp.0).unwrap();
-    std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&temp.0)
+        .unwrap();
     let store = SessionStore::open(&temp.0).unwrap();
     let caller = PrincipalId::new("local").unwrap();
     let (session, branch) = store
@@ -642,6 +676,28 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         address.domain_handle, address.identity_handle, address.project_handle
     );
     let canonical = format!("{project}/a:{}", address.agent_handle);
+    HarnessSession {
+        temp,
+        store,
+        caller,
+        session,
+        branch,
+        project,
+        canonical,
+    }
+}
+
+#[tokio::test]
+async fn frozen_native_activation_drives_original_turns_and_recovers_exact_provenance() {
+    let HarnessSession {
+        temp,
+        store,
+        caller,
+        session,
+        branch,
+        project,
+        canonical,
+    } = harness_session();
     let context = CallContext::from_trusted_host(&caller, &canonical, &project).unwrap();
     let service = Service::from_store(store.clone());
     let provider = Arc::new(RecordingProvider::default());
@@ -1998,4 +2054,294 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     drop(missing);
     assert_eq!(retired.load(Ordering::Relaxed), 2);
     assert_eq!(view_retired.load(Ordering::Relaxed), 2);
+}
+
+const INCREMENT: &str = "increment";
+
+struct CounterProvider;
+impl Provider for CounterProvider {
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
+    fn stream<'a>(
+        &'a self,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a mut DeltaSink<'_>,
+    ) -> CompletionFuture<'a> {
+        Box::pin(async { Err(aw_agent_core::Error::Protocol("expected Tool invocation")) })
+    }
+
+    fn stream_tools<'a>(
+        &'a self,
+        messages: &'a [Message],
+        _: &'a str,
+        specs: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            let last = messages.last().unwrap();
+            let mut reply = ModelReply::default();
+            if last.role == Role::User {
+                assert!(matches!(specs, [tool] if tool.name == INCREMENT));
+                reply.tool_calls.push(ToolCall {
+                    id: format!("increment-{}", last.id),
+                    name: INCREMENT.into(),
+                    arguments: serde_json::json!({}),
+                });
+                reply.meta.finish_reason = "tool_calls".into();
+            } else {
+                assert_eq!(last.role, Role::Tool);
+                sink(&last.content)?;
+                reply.meta.finish_reason = "stop".into();
+            }
+            Ok(reply)
+        })
+    }
+}
+
+#[derive(Default)]
+struct IncrementTool(Mutex<Option<Arc<NativeStateWriter<u64>>>>);
+impl Tool for IncrementTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: INCREMENT.into(),
+            description: "Increment the shared counter".into(),
+            parameters: serde_json::json!({"type":"object", "additionalProperties":false}),
+            effect: ToolEffect::Write,
+        }
+    }
+
+    fn validate(&self, args: &serde_json::Value) -> aw_agent_core::Result<()> {
+        if args == &serde_json::json!({}) {
+            Ok(())
+        } else {
+            Err(aw_agent_core::Error::Denied("expected empty arguments"))
+        }
+    }
+
+    fn execute<'a>(&'a self, _: ToolContext, _: &'a serde_json::Value) -> ToolFuture<'a> {
+        Box::pin(async { Err(aw_agent_core::Error::Denied("requires journaled Write")) })
+    }
+
+    fn execute_write<'a>(
+        &'a self,
+        mut call: NativeToolWrite<'a>,
+        _: &'a serde_json::Value,
+    ) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let writer = self.0.lock().unwrap().clone().unwrap();
+            let base = call.snapshot(&writer).await?;
+            let generation = call.replace(&writer, &base, base.value + 1).await?;
+            Ok(ToolOutput::text(format!("published {generation}")))
+        })
+    }
+}
+
+async fn increment(agent: &mut Agent) -> Turn {
+    agent
+        .prompt("increment", std::future::pending(), |_| Ok(()))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generation() {
+    let HarnessSession {
+        temp: _temp,
+        store,
+        caller,
+        session,
+        branch,
+        project,
+        canonical,
+    } = harness_session();
+    let context = CallContext::from_trusted_host(&caller, &canonical, &project).unwrap();
+    let service = Service::from_store(store.clone());
+    let harnesses = service.harnesses();
+    let mut agent = Agent::builder(
+        Arc::new(CounterProvider),
+        AgentOptions::new("fixture", "model"),
+    )
+    .build()
+    .unwrap();
+    let tool = Arc::new(IncrementTool::default());
+    agent.register_host_tool(tool.clone()).unwrap();
+    attach_journal(
+        &mut agent,
+        &store,
+        &caller,
+        &canonical,
+        &session.id,
+        &branch.id,
+    );
+
+    let mut graph = base_definition();
+    graph.limits.max_tool_calls = 1;
+    let state_ref = ComponentRef {
+        role: ComponentRole::State,
+        id: "counter".into(),
+        ..graph.toolset.clone()
+    };
+    graph
+        .components
+        .iter_mut()
+        .find(|b| b.component == graph.toolset)
+        .unwrap()
+        .dependencies
+        .push(state_ref.clone());
+    let unselected = ComponentRef {
+        id: "other-counter".into(),
+        ..state_ref.clone()
+    };
+    graph
+        .components
+        .extend([&state_ref, &unselected].map(|state| ComponentBinding {
+            component: state.clone(),
+            dependencies: vec![],
+        }));
+    let contract = StateContract {
+        owner: state_ref.owner.clone(),
+        namespace: "counters".into(),
+        key: "total".into(),
+        scope: StateScope::SharedService("metrics".into()),
+        schema_version: 1,
+        semantic_contract: "count-v1".into(),
+    };
+    let authority = agent.tool_binding_authority();
+    let selected = Arc::new(authority.select_tools(&[INCREMENT]).unwrap());
+    let route = agent
+        .provider_accounts()
+        .select(&caller, "fixture", "model")
+        .unwrap();
+    let freeze = |publisher: Arc<publication::Publisher<u64>>| {
+        let registry = ExtensionRegistry::new();
+        let (context, strategy, state, other) = registry
+            .register(&state_ref.owner, None, |r| {
+                let (context, strategy) = register_original_programs(
+                    r,
+                    Arc::new(authority.select_tools(&[])?),
+                    Default::default(),
+                )?;
+                let mut register = |state: &ComponentRef, owner| {
+                    r.state(&state.id, &state.revision, 1, contract.clone(), owner)
+                };
+                let state = register(&state_ref, publisher)?;
+                let other = register(&unselected, Arc::new(publication::channel(0).0))?;
+                Ok((context, strategy, state, other))
+            })
+            .unwrap();
+        FrozenComponents::from_resolved(
+            graph.components.clone(),
+            &registry.snapshot().unwrap(),
+            |r| {
+                r.context(&graph.context, &context)?;
+                r.loop_strategy(&graph.strategy, &strategy)?;
+                r.toolset(&graph.toolset, &selected)?;
+                r.route(&graph.route, &route)?;
+                r.state(&state_ref, &state, &contract)?;
+                r.state(&unselected, &other, &contract)?;
+                Ok(())
+            },
+        )
+        .unwrap()
+    };
+    let publisher = Arc::new(publication::channel(40).0);
+    let installed = freeze(publisher.clone());
+    let prepared = installed.prepare(graph.clone()).unwrap().prepared.unwrap();
+    let receipt = harnesses
+        .prepare(&context, "counter", graph.clone())
+        .unwrap();
+    let binding = harnesses
+        .bind_native(
+            &context,
+            &canonical,
+            receipt.revision.as_str(),
+            &prepared,
+            &mut agent,
+        )
+        .unwrap();
+
+    // Registering a service in the graph does not select it for this Toolset.
+    assert!(prepared
+        .bind_state_writer::<u64>(&agent, &caller, INCREMENT, &unselected)
+        .is_err());
+    // Same declaration, Tool grant and Route; the other publisher is not installed.
+    let other = freeze(Arc::new(publication::channel(40).0))
+        .prepare(graph.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
+    assert_eq!(other.digest(), prepared.digest());
+    assert!(matches!(
+        other.bind_state_writer::<u64>(&agent, &caller, INCREMENT, &state_ref),
+        Err(aw_agent_core::Error::Denied(_))
+    ));
+    *tool.0.lock().unwrap() = Some(Arc::new(
+        prepared
+            .bind_state_writer::<u64>(&agent, &caller, INCREMENT, &state_ref)
+            .unwrap(),
+    ));
+    let first = increment(&mut agent).await;
+    assert_eq!(first.answer, "published 1", "{:?}", first.error);
+    let before = publisher.current().unwrap();
+    assert_eq!((before.generation, before.value), (1, 41));
+
+    graph.instructions = vec!["Keep counting.".into()];
+    let next = installed.prepare(graph.clone()).unwrap().prepared.unwrap();
+    let next_receipt = harnesses.prepare(&context, "counter-next", graph).unwrap();
+    harnesses
+        .activate_installed(
+            &context,
+            "activate-counter-next",
+            &ActivateHarnessRequest {
+                agent_ref: AgentRef::new(&canonical).unwrap(),
+                revision: next_receipt.revision,
+                expected_binding: binding.binding_revision.into(),
+                boundary: HarnessActivationBoundary::NextTurn,
+            },
+            &mut agent,
+        )
+        .unwrap();
+    let stale = increment(&mut agent).await;
+    assert_eq!(stale.outcome, Outcome::Failed);
+    assert!(stale.needs_reconciliation);
+    assert!(Arc::ptr_eq(&before, &publisher.current().unwrap()));
+    agent
+        .acknowledge_reconciliation("Inspected the shared counter; publication unchanged.")
+        .await
+        .unwrap();
+
+    *tool.0.lock().unwrap() = Some(Arc::new(
+        next.bind_state_writer::<u64>(&agent, &caller, INCREMENT, &state_ref)
+            .unwrap(),
+    ));
+    let fresh = increment(&mut agent).await;
+    assert_eq!(fresh.answer, "published 2", "{:?}", fresh.error);
+    let after = publisher.current().unwrap();
+    assert_eq!((after.generation, after.value), (2, 42));
+    let history = store
+        .read_agent_branch_view(&caller, &session.id, &branch.id)
+        .unwrap()
+        .history;
+    let statuses: Vec<_> = history
+        .turns
+        .iter()
+        .map(|turn| {
+            let [record] = turn.tool_records.as_slice() else {
+                panic!("expected one journaled Write")
+            };
+            assert_eq!(record.call.name, INCREMENT);
+            record.status.clone()
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ToolStatus::Succeeded,
+            ToolStatus::Interrupted,
+            ToolStatus::Succeeded
+        ]
+    );
 }

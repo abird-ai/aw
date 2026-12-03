@@ -8,13 +8,14 @@ use crate::{
 use std::sync::{Arc, Weak};
 use tokio::time::Instant;
 
-/// A host-selected, process-local State owner and its exact writer. No new
-/// Tool grant; replacing the journal or regranting the Tool requires rebinding.
+/// A process-local State owner bound to one installation, journal and Tool
+/// grant. Replacing any of them requires explicit enrollment.
 pub struct NativeStateWriter<T> {
     owner: Arc<Publisher<T>>,
     grant: CapturedToolGrant,
     journal: Weak<dyn TurnJournal>,
     scope: InvocationScope,
+    installation: Option<Weak<crate::HarnessExecutionPin>>,
 }
 
 impl Agent {
@@ -27,6 +28,42 @@ impl Agent {
         owner: Arc<Publisher<T>>,
     ) -> Result<NativeStateWriter<T>> {
         self.require_unfrozen_harness()?;
+        self.capture_state_writer(actor, tool, owner)
+    }
+
+    /// Trusted installer boundary. The caller must resolve the publisher from a
+    /// declared State dependency. Only the installer of this exact fixed base
+    /// and Toolset can attest it; a digest or Tool grant by itself cannot.
+    pub fn bind_installed_state_writer<T>(
+        &self,
+        actor: &PrincipalId,
+        tool: &str,
+        owner: Arc<Publisher<T>>,
+        digest: &str,
+        custody: &Arc<dyn Send + Sync>,
+    ) -> Result<NativeStateWriter<T>> {
+        let installed = self.frozen_harness.as_ref().ok_or(Error::Denied(
+            "prepared State writer requires an installed harness",
+        ))?;
+        if installed.pin.digest != digest
+            || !Arc::ptr_eq(&installed.custody, custody)
+            || !installed.toolset.as_ref().is_some_and(|slot| {
+                Arc::ptr_eq(&slot.custody, custody) && slot.selection.contains(tool)
+            })
+        {
+            return Err(Error::Denied(
+                "State writer differs from the installed base or Toolset",
+            ));
+        }
+        self.capture_state_writer(actor, tool, owner)
+    }
+
+    fn capture_state_writer<T>(
+        &self,
+        actor: &PrincipalId,
+        tool: &str,
+        owner: Arc<Publisher<T>>,
+    ) -> Result<NativeStateWriter<T>> {
         let journal = self
             .journal
             .as_ref()
@@ -50,6 +87,7 @@ impl Agent {
             grant,
             journal: Arc::downgrade(journal),
             scope,
+            installation: self.frozen_harness.as_ref().map(|h| Arc::downgrade(&h.pin)),
         })
     }
 }
@@ -88,28 +126,29 @@ impl NativeToolWrite<'_> {
         operation: impl FnOnce(&Self) -> Result<R>,
     ) -> Result<R> {
         let ctx = &self.context;
+        let agent = self.access.agent;
         let binding = writer.grant.binding();
-        if binding.name != self.name
+        if writer.installation.as_ref().map(Weak::as_ptr)
+            != agent.frozen_harness.as_ref().map(|h| Arc::as_ptr(&h.pin))
+            || binding.name != self.name
             || ctx.scope.as_ref() != Some(&writer.scope)
-            || !self.access.agent.journal.as_ref().is_some_and(|journal| {
+            || !agent.journal.as_ref().is_some_and(|journal| {
                 std::ptr::addr_eq(Arc::as_ptr(journal), writer.journal.as_ptr())
             })
         {
             return Err(Error::Denied(
-                "State writer differs from the admitted Tool or journal",
+                "State writer differs from the admitted binding, Tool or journal",
             ));
         }
-        writer
-            .grant
-            .require_registration(&self.access.agent.tools)?;
+        writer.grant.require_registration(&agent.tools)?;
         self.check_live()?;
         self.access.check(self.reader).await?;
         self.access.check_revision(self.revision)?;
-        writer.grant.with_revalidated_binding(
-            &self.access.agent.binding_authority,
-            &ctx.actor,
-            || ctx.with_peer_tool_commit(binding, || operation(self)),
-        )
+        writer
+            .grant
+            .with_revalidated_binding(&agent.binding_authority, &ctx.actor, || {
+                ctx.with_peer_tool_commit(binding, || operation(self))
+            })
     }
 
     /// Read after checking the original grant; keep State values immutable.

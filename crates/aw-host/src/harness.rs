@@ -24,6 +24,7 @@ struct NativeSelections {
     strategies: BTreeMap<ComponentRef, Arc<LoopStrategy>>,
     toolsets: BTreeMap<ComponentRef, Arc<ToolSelection>>,
     routes: BTreeMap<ComponentRef, ProviderSelection>,
+    shared_states: BTreeMap<ComponentRef, Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 type NativeHandle = Arc<dyn Send + Sync>;
@@ -596,6 +597,7 @@ impl SnapshotResolver<'_> {
     /// Resolve the original application's typed State owner without reading or
     /// writing its value. Exact declaration equality does not prove allocation
     /// isolation, safe concurrent writers, current authority or migration safety.
+    /// Named shared publishers can be enrolled through [`PreparedHarness::bind_state_writer`].
     pub fn state<T: Send + Sync + 'static>(
         &mut self,
         reference: &ComponentRef,
@@ -623,7 +625,17 @@ impl SnapshotResolver<'_> {
             }
             Ok((index, self.snapshot.state(key)?))
         })();
-        self.record(result, |value| value.clone())
+        let owner = self.record(result, |value| value.clone())?;
+        if matches!(
+            expected_contract.scope,
+            aw_agent_core::StateScope::SharedService(_)
+        ) {
+            self.selections
+                .shared_states
+                .entry(reference.clone())
+                .or_insert_with(|| owner.clone());
+        }
+        Ok(owner)
     }
 
     pub fn view<V: View>(
@@ -769,8 +781,52 @@ impl<T> PreparedHarness<T> {
         self.route.as_ref()
     }
 
+    /// Enroll one selected Write Tool against a direct, checked, shared-service
+    /// State dependency. The registered owner must itself be a `Publisher<V>`.
+    /// No allocation of per-Agent, Run or revision state is implied. A new
+    /// binding generation requires explicit enrollment against that preparation.
+    pub fn bind_state_writer<V: Send + Sync + 'static>(
+        &self,
+        agent: &aw_agent_core::Agent,
+        actor: &aw_agent_core::PrincipalId,
+        tool: &str,
+        state: &ComponentRef,
+    ) -> Result<aw_agent_core::NativeStateWriter<V>>
+    where
+        T: Send + Sync + 'static,
+    {
+        let definition = self.definition();
+        let declared = definition
+            .components
+            .binary_search_by(|b| b.component.cmp(&definition.toolset))
+            .is_ok_and(|i| {
+                definition.components[i]
+                    .dependencies
+                    .binary_search(state)
+                    .is_ok()
+            });
+        if !declared {
+            return Err(Error::Denied(
+                "selected Toolset has no direct dependency on this State",
+            ));
+        }
+        let owner = self
+            .installed
+            .selections
+            .shared_states
+            .get(state)
+            .ok_or(Error::Denied(
+                "State writer requires checked shared-service State",
+            ))?
+            .clone()
+            .downcast::<aw_agent_core::publication::Publisher<V>>()
+            .map_err(|_| {
+                Error::Conflict("registered State owner is not the requested publisher type")
+            })?;
+        agent.bind_installed_state_writer(actor, tool, owner, self.digest(), &self.custody())
+    }
+
     /// Installed selections retain their own handles; never split an opaque dependency.
-    #[cfg(feature = "service")]
     pub(crate) fn custody(&self) -> Arc<dyn Send + Sync>
     where
         T: Send + Sync + 'static,
