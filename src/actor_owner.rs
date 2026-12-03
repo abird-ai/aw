@@ -3524,8 +3524,8 @@ impl Service {
         self.run_once_inner(agent, None, None, on_event).await
     }
 
-    /// Cooperative host stop of the original owner Input, preserving
-    /// its journal/queue settlement instead of dropping the Actor future.
+    /// Cooperatively stop the admitted Input without changing its provider
+    /// selection or dropping its journal/queue settlement.
     pub async fn run_once_with_cancel<F>(
         &self,
         agent: &mut Agent,
@@ -3574,15 +3574,22 @@ impl Service {
                     "Actor owner needs inspection or is already running",
                 ));
             }
-            let Some(admission) = state.input.clone() else {
+            let Some(admission) = &state.input else {
                 return Ok(None);
             };
+            if parent_cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return Err(Error::Cancelled);
+            }
+            let admission = admission.clone();
             state.busy = true;
             admission
         };
         let participant_selected = (|| -> Result<Option<aw_agent_core::ProviderSelection>> {
             if let Some(participant) = &admission.participant {
-                if selected.is_some() || parent_cancel.is_some() {
+                if selected.is_some() {
                     return Err(Error::Denied(
                         "participant Input provider is fixed by its durable admission",
                     ));
@@ -5636,9 +5643,27 @@ mod tests {
             .disclosure_projection_ref
             .starts_with("full-session:"));
 
+        let stopped = aw_agent_core::CancellationToken::new();
+        stopped.cancel();
+        assert!(matches!(
+            f.owner
+                .run_once_with_cancel(&mut f.agent, stopped, |_| Ok(()))
+                .await,
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(
+            f.owner.fact(&accepted.admission.request_id).unwrap(),
+            accepted
+        );
+        assert_eq!(bob_calls.load(Ordering::SeqCst), 0);
+
         let bob_turn = f
             .owner
-            .run_once(&mut f.agent, |_| Ok(()))
+            .run_once_with_cancel(
+                &mut f.agent,
+                aw_agent_core::CancellationToken::new(),
+                |_| Ok(()),
+            )
             .await
             .unwrap()
             .unwrap();
