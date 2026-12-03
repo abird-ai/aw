@@ -1,7 +1,8 @@
 use super::*;
+use crate::{agent_owner::AgentKey, harness_binding::HarnessConstraint};
 use aw_agent_core::{
-    HarnessExecutionScope, InvocationContext, InvocationIdentity, InvocationPurpose,
-    InvocationScope, JournalFuture, SummaryInput, SummaryJournal, SummaryResult,
+    HarnessExecutionPin, HarnessExecutionScope, InvocationContext, InvocationIdentity,
+    InvocationPurpose, InvocationScope, JournalFuture, SummaryInput, SummaryJournal, SummaryResult,
 };
 use std::sync::{Arc, Mutex};
 
@@ -279,71 +280,59 @@ pub(crate) fn operation_in(c: &Connection, id: &str) -> Result<SummaryOperation>
         error: row.7,
     })
 }
-fn harness_admission_in(
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionFact {
+    schema: u32,
+    sync_scope: String,
+    operation_id: String,
+    plan_id: String,
+    session_id: String,
+    branch_id: String,
+    turn_id: u64,
+    ordinal: u32,
+    agent_ref: Option<String>,
+    // Explicit null is fixed-host; a missing selection is not an admission.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    native_harness: Option<HarnessExecutionPin>,
+}
+
+// Validate original evidence independently of permission to read the plan or its output.
+fn admission_fact_in(
     c: &Connection,
-    actor: &PrincipalId,
-    operation: &SummaryOperation,
-    plan: &ContextPlan,
-) -> Result<Option<SummaryHarnessAdmission>> {
-    let (store, payload) = {
-        let mut query = db(c.prepare_cached(
-            "SELECT store_id,payload_json FROM commit_log
-             WHERE entity_type='context_operation' AND entity_id=?1
-               AND kind='context.generation_started' LIMIT 2",
-        ))?;
-        let mut rows = db(query.query([&operation.id]))?;
-        let Some(row) = db(rows.next())? else {
-            return Ok(None);
-        };
-        let store: String = db(row.get(0))?;
-        let payload: String = db(row.get(1))?;
-        if db(rows.next())?.is_some() {
-            return Err(Error::Storage("duplicate summary native admission fact"));
-        }
-        (store, payload)
+    operation: &str,
+    plan: &str,
+    target: AgentKey<'_>,
+) -> Result<Option<AdmissionFact>> {
+    let mut query = db(c.prepare_cached(
+        "SELECT f.store_id,f.payload_json,o.turn_id FROM commit_log f
+         LEFT JOIN context_operations o ON o.id=f.entity_id AND o.plan_id=?2
+           AND o.actor=f.actor AND o.identity_json IS NOT NULL
+         WHERE f.entity_type='context_operation' AND f.entity_id=?1
+           AND f.kind='context.generation_started' LIMIT 2",
+    ))?;
+    let mut rows = db(query.query(params![operation, plan]))?;
+    let Some(row) = db(rows.next())? else {
+        return Ok(None);
     };
+    let store: String = db(row.get(0))?;
+    let payload: String = db(row.get(1))?;
+    let turn: Option<u64> = db(row.get(2))?;
+    if db(rows.next())?.is_some() {
+        return Err(Error::Storage("duplicate summary native admission fact"));
+    }
     if store != crate::store_scope::StoreId::load(c)?.as_str() {
         return Err(Error::Conflict(
             "summary admission belongs to another Store",
         ));
     }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct AdmissionFact {
-        schema: u32,
-        sync_scope: String,
-        operation_id: String,
-        plan_id: String,
-        session_id: String,
-        branch_id: String,
-        turn_id: u64,
-        ordinal: u32,
-        agent_ref: Option<String>,
-        native_harness: Option<aw_agent_core::HarnessExecutionPin>,
-    }
-    let payload: serde_json::Value = decode(&payload)?;
-    if payload.get("native_harness").is_none() {
-        return Err(Error::Storage(
-            "summary admission lacks execution selection",
-        ));
-    }
-    let fact: AdmissionFact = serde_json::from_value(payload)
-        .map_err(|_| Error::Storage("invalid summary native admission fact"))?;
-    let turn: Option<u64> = db(c
-        .query_row(
-            "SELECT turn_id FROM context_operations
-         WHERE id=?1 AND plan_id=?2 AND identity_json IS NOT NULL",
-            params![operation.id, operation.plan_id],
-            |row| row.get(0),
-        )
-        .optional())?;
+    let fact: AdmissionFact = decode(&payload)?;
     if fact.schema != 1
         || fact.sync_scope != "local"
-        || fact.operation_id != operation.id
-        || fact.plan_id != operation.plan_id
-        || fact.plan_id != plan.id
-        || fact.session_id != plan.target.session_id
-        || fact.branch_id != plan.target.branch_id
+        || fact.operation_id != operation
+        || fact.plan_id != plan
+        || fact.session_id != target.session
+        || fact.branch_id != target.branch
         || Some(fact.turn_id) != turn
         || fact.turn_id == 0
         || fact.ordinal != 1
@@ -352,32 +341,70 @@ fn harness_admission_in(
             "summary admission differs from original operation",
         ));
     }
-    let harness = match fact.native_harness {
-        Some(pin) => {
-            let constraint = crate::harness_binding::HarnessConstraint::Exact(pin);
-            let binding = crate::harness_binding::authorize_constraint_in(
-                c,
-                actor,
-                &plan.target.session_id,
-                &plan.target.branch_id,
-                &constraint,
-            )?
-            .ok_or(Error::Storage(
-                "summary native admission has no exact binding",
-            ))?;
-            if fact.agent_ref.as_deref() != Some(binding.agent_ref.as_str()) {
-                return Err(Error::Storage("summary admission Agent identity changed"));
-            }
-            Some(binding)
+    match (&fact.native_harness, &fact.agent_ref) {
+        (Some(pin), Some(reference))
+            if *reference == crate::agent_owner::canonical_ref(c, target)? =>
+        {
+            pin.validate()?
         }
-        None if fact.agent_ref.is_none() => None,
-        None => return Err(Error::Storage("fixed summary admission has a native Agent")),
+        (None, None) => {}
+        _ => return Err(Error::Storage("summary admission Agent identity changed")),
+    }
+    Ok(Some(fact))
+}
+
+fn harness_admission_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    operation: &SummaryOperation,
+    plan: &ContextPlan,
+) -> Result<Option<SummaryHarnessAdmission>> {
+    let target = AgentKey::new(&plan.target.session_id, &plan.target.branch_id);
+    let Some(fact) = admission_fact_in(c, &operation.id, &plan.id, target)? else {
+        return Ok(None);
     };
+    let constraint = fact
+        .native_harness
+        .map_or(HarnessConstraint::Unbound, HarnessConstraint::Exact);
+    let harness = crate::harness_binding::authorize_constraint_in(
+        c,
+        actor,
+        target.session,
+        target.branch,
+        &constraint,
+    )?;
     Ok(Some(SummaryHarnessAdmission {
         turn_id: fact.turn_id,
         ordinal: fact.ordinal,
         harness,
     }))
+}
+
+pub(crate) const STARTED_ON_TARGET: &str =
+    "SELECT o.id,p.id FROM context_plans p JOIN context_operations o ON o.plan_id=p.id
+     WHERE p.target_session=?1 AND json_extract(p.body,'$.target.branch_id')=?2 AND o.state='started'";
+
+pub(crate) fn require_change_boundary_in(
+    c: &Connection,
+    target: AgentKey<'_>,
+    replacing: Option<&HarnessExecutionPin>,
+) -> Result<()> {
+    let mut pending = db(c.prepare_cached(STARTED_ON_TARGET))?;
+    let mut rows = db(pending.query(params![target.session, target.branch]))?;
+    while let Some(row) = db(rows.next())? {
+        if let Some(pin) = replacing {
+            let operation: String = db(row.get(0))?;
+            let plan: String = db(row.get(1))?;
+            let fact = admission_fact_in(c, &operation, &plan, target)?;
+            if fact.and_then(|f| f.native_harness).as_ref() == Some(pin) {
+                continue;
+            }
+        }
+        return Err(Error::Conflict(
+            "harness change requires original summary custody to settle",
+        ));
+    }
+    Ok(())
 }
 
 impl ContextJournal {
@@ -387,6 +414,7 @@ impl ContextJournal {
         input: &SummaryInput,
         identity: &InvocationIdentity,
         harness: Option<&HarnessExecutionScope>,
+        active: Option<&str>,
     ) -> Result<ContextPlan> {
         if !same_user(c, &identity.actor, &self.actor)? || input.plan_id != self.plan_id {
             return Err(Error::Denied("summary caller/plan mismatch"));
@@ -395,18 +423,39 @@ impl ContextJournal {
         require_summary_dispatch(c, &p)?;
         source_use(c, &self.actor, &p.dependencies, Some(&identity.account_id))?;
         ensure_reviewed_sources(c, &p.dependencies)?;
-        if json(&p.input()?)? != json(input)? {
+        if p.input()? != *input {
             return Err(Error::Denied(
                 "exact authorized evidence cannot be replaced by the host request",
             ));
         }
+        let target = AgentKey::new(&p.target.session_id, &p.target.branch_id);
+        let admitted = if let Some(operation) = active {
+            let prior = operation_in(c, operation)?;
+            if prior.state != "started"
+                || prior.identity.as_ref() != Some(identity)
+                || prior.plan_id != self.plan_id
+                || prior.request_id != self.request_id
+            {
+                return Err(Error::Conflict("summary admission is no longer active"));
+            }
+            let fact = admission_fact_in(c, operation, &p.id, target)?
+                .ok_or(Error::Storage("summary lost its admission fact"))?;
+            if fact.native_harness.is_some() != harness.is_some() {
+                return Err(Error::Conflict(
+                    "summary execution differs from original admission",
+                ));
+            }
+            fact.native_harness
+        } else {
+            None
+        };
         if let Some(harness) = harness {
             crate::harness_binding::require_native_scope_in(
                 c,
                 &self.actor,
-                crate::agent_owner::AgentKey::new(&p.target.session_id, &p.target.branch_id),
+                target,
                 harness,
-                None,
+                admitted.as_ref(),
             )?;
         }
         Ok(p)
@@ -417,7 +466,6 @@ impl ContextJournal {
         identity: &InvocationIdentity,
         harness: Option<&HarnessExecutionScope>,
     ) -> Result<()> {
-        // Keep the original active-before-connection lock order used by begin.
         let active = self
             .active
             .lock()
@@ -425,31 +473,7 @@ impl ContextJournal {
             .clone();
         let mut c = self.store.connection()?;
         let tx = db(c.transaction())?;
-        let plan = self.authorized_in(&tx, input, identity, harness)?;
-        if let (Some(harness), Some(operation)) = (harness, active.as_deref()) {
-            let prior = operation_in(&tx, operation)?;
-            if prior.state != "started"
-                || prior.identity.as_ref() != Some(identity)
-                || prior.plan_id != self.plan_id
-                || prior.request_id != self.request_id
-            {
-                return Err(Error::Conflict(
-                    "native summary admission is no longer active",
-                ));
-            }
-            let binding = harness_admission_in(&tx, &self.actor, &prior, &plan)?
-                .and_then(|admission| admission.harness)
-                .ok_or(Error::Storage("native summary lost its admission fact"))?;
-            if binding.agent_ref != harness.binding().canonical_ref()
-                || binding.revision != harness.pin().revision
-                || binding.digest != harness.pin().digest
-                || binding.binding_revision != harness.pin().binding_revision
-            {
-                return Err(Error::Conflict(
-                    "native summary differs from its original admission",
-                ));
-            }
-        }
+        self.authorized_in(&tx, input, identity, harness, active.as_deref())?;
         db(tx.commit())?;
         Ok(())
     }
@@ -469,7 +493,7 @@ impl ContextJournal {
         let process = self.store.process_identity()?;
         let mut c = self.store.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let p = self.authorized_in(&tx, input, identity, harness)?;
+        let p = self.authorized_in(&tx, input, identity, harness, None)?;
         if operation_for_request(&tx, &self.actor, &self.request_id)?.is_some() {
             return Err(Error::Conflict(
                 "summary request already recorded; query status, never automatically regenerate",

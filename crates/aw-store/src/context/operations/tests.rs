@@ -324,22 +324,21 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
     let original_executor = native_agent.summary_executor().unwrap();
     let selected = native_agent.frozen_provider_selection().unwrap().unwrap();
     assert_eq!(selected.identity(), &start.identity);
-    native_agent
-        .prepare_frozen_harness_replacement_with_hooks(
-            &pin,
-            future_pin,
-            original_definition.instructions.join("\n\n"),
-            original_definition.limits.try_into().unwrap(),
-            vec![Arc::new(NativeSummaryHook {
-                name: "r2",
-                order: order.clone(),
-                control: None,
-            })],
-            Arc::new(()),
-        )
-        .unwrap()
-        .install();
-    let future_executor = native_agent.summary_executor().unwrap();
+    let rollback = aw_control::ActivateHarnessRequest {
+        agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
+        revision: candidate.revision.clone(),
+        expected_binding: aw_control::DecimalU64::new(2),
+        boundary: aw_control::HarnessActivationBoundary::NextTurn,
+    };
+    let prepare = |key: &str, request: &aw_control::ActivateHarnessRequest| {
+        let HarnessActivationStart::Prepared(change) = store
+            .host_harness_activate_prepare(&owner, &reference, key, request)
+            .unwrap()
+        else {
+            panic!("new activation unexpectedly replayed")
+        };
+        change
+    };
     let (other_session, other_branch, other_ref) = create(&store, &owner, &temp.0);
     let other_binding = store
         .host_harness_bind_native(
@@ -383,12 +382,10 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
     let journal = store
         .summary_journal(&owner, &plan.id, "cancel-before")
         .unwrap();
-    for executor in [&future_executor, &other_executor] {
-        assert!(executor
-            .execute(&selected, &input, &journal, std::future::pending())
-            .await
-            .is_err());
-    }
+    assert!(other_executor
+        .execute(&selected, &input, &journal, std::future::pending())
+        .await
+        .is_err());
     let mut substituted = input.clone();
     substituted.evidence_json = "{}".into();
     assert!(original_executor
@@ -428,15 +425,7 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
                 .active_run
                 .is_none()
         );
-        assert!(matches!(
-            store.host_harness_activate_prepare(
-                &owner,
-                &reference,
-                "summary-before-busy",
-                &activation
-            ),
-            Err(Error::Conflict(_))
-        ));
+        drop(prepare("summary-before", &activation));
         cancel.notify_one();
         assert!(matches!(run.await, Err(Error::Cancelled)));
     }
@@ -562,13 +551,25 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
                 .active_run
                 .is_none()
         );
+        let change = prepare("summary-overlap", &activation);
+        let installation = native_agent
+            .prepare_frozen_harness_replacement_with_hooks(
+                &pin,
+                future_pin,
+                original_definition.instructions.join("\n\n"),
+                original_definition.limits.try_into().unwrap(),
+                vec![Arc::new(NativeSummaryHook {
+                    name: "r2",
+                    order: order.clone(),
+                    control: None,
+                })],
+                Arc::new(()),
+            )
+            .unwrap();
+        change.commit().unwrap();
+        installation.install();
         assert!(matches!(
-            store.host_harness_activate_prepare(
-                &owner,
-                &reference,
-                "summary-provider-busy",
-                &activation
-            ),
+            store.host_harness_activate_prepare(&owner, &reference, "summary-older-pin", &rollback),
             Err(Error::Conflict(_))
         ));
         provider.release.notify_one();
@@ -613,13 +614,7 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
     );
     assert_eq!(store.tree(&owner, &session.id).unwrap().len(), nodes);
 
-    let activation = store
-        .host_harness_activate_prepare(&owner, &reference, "summary-settled", &activation)
-        .unwrap();
-    let HarnessActivationStart::Prepared(activation) = activation else {
-        panic!("new activation unexpectedly replayed");
-    };
-    activation.commit().unwrap();
+    let future_executor = native_agent.summary_executor().unwrap();
     assert_eq!(
         store
             .summary_harness_admission(&owner, &ready_operation.id)
@@ -652,15 +647,24 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
         .summary_journal(&owner, &fixed_plan.id, "fixed")
         .unwrap();
     let fixed_executor = SummaryExecutor::new(Vec::new(), Duration::from_secs(1)).unwrap();
-    let fixed = fixed_executor
-        .execute(
+    let change = prepare("summary-before-fixed", &rollback);
+    provider.gate.store(1, Ordering::SeqCst);
+    let fixed = {
+        let run = fixed_executor.execute(
             &selected,
             &fixed_input,
             &fixed_journal,
             std::future::pending(),
-        )
-        .await
-        .unwrap();
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("fixed provider gate unexpectedly completed: {result:?}"),
+            _ = provider.entered.notified() => {}
+        }
+        assert!(matches!(change.commit(), Err(Error::Conflict(_))));
+        provider.release.notify_one();
+        run.await.unwrap()
+    };
     assert_eq!(fixed.outcome, Outcome::Completed);
     let fixed_operation = store.context_operation(&owner, "fixed").unwrap();
     let fixed_admission = store
@@ -777,12 +781,6 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
     assert_eq!(store.tree(&owner, &session.id).unwrap().len(), nodes);
     // Abandon an entered R2 provider with no completion receipt. Only original
     // process recovery may release its admission; usage remains unknown.
-    let rollback = aw_control::ActivateHarnessRequest {
-        agent_ref: aw_control::AgentRef::new(reference.clone()).unwrap(),
-        revision: candidate.revision.clone(),
-        expected_binding: aw_control::DecimalU64::new(2),
-        boundary: aw_control::HarnessActivationBoundary::NextTurn,
-    };
     let abandoned_journal = store
         .summary_journal(&owner, &fixed_plan.id, "interrupted-native")
         .unwrap();
@@ -817,15 +815,7 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
             receipt.harness.as_ref().unwrap().revision,
             future.revision.as_str()
         );
-        assert!(matches!(
-            store.host_harness_activate_prepare(
-                &owner,
-                &reference,
-                "summary-abandoned-still-owned",
-                &rollback,
-            ),
-            Err(Error::Conflict(_))
-        ));
+        prepare("summary-rollback", &rollback).commit().unwrap();
         (operation, receipt)
     };
     assert_eq!(
@@ -836,6 +826,14 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
         "started",
         "dropping a future cannot invent settlement or known usage",
     );
+    let next = aw_control::ActivateHarnessRequest {
+        expected_binding: aw_control::DecimalU64::new(3),
+        ..activation
+    };
+    assert!(matches!(
+        store.host_harness_activate_prepare(&owner, &reference, "summary-abandoned", &next),
+        Err(Error::Conflict(_))
+    ));
     assert_eq!(invocations.lock().unwrap().len(), 4);
     assert_eq!(take_order(), [("host", Before), ("r2", Before)]);
     drop((
@@ -911,7 +909,7 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
                     &owner,
                     &reference,
                     "summary-owner-recovered",
-                    &rollback,
+                    &next,
                 )
                 .unwrap(),
             HarnessActivationStart::Prepared(_)

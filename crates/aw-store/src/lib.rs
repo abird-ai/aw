@@ -5807,19 +5807,24 @@ mod session_view_regressions {
                 .unwrap(),
             LATEST_SCHEMA_VERSION
         );
-        let query = "SELECT EXISTS(
-            SELECT 1 FROM context_plans p
-            JOIN context_operations o ON o.plan_id=p.id
-            WHERE p.target_session=?1 AND json_extract(p.body,'$.target.branch_id')=?2
-              AND o.state='started')";
-        assert!(c
-            .query_row(query, params![session.id, branch.id], |row| row
-                .get::<_, bool>(0))
-            .unwrap());
-        assert!(!c
-            .query_row(query, params![session.id, "another-branch"], |row| row
-                .get::<_, bool>(0))
-            .unwrap());
+        let pin = aw_agent_core::HarnessExecutionPin {
+            revision: "original".into(),
+            digest: "a".repeat(64),
+            binding_revision: 1,
+        };
+        let activate = |branch| {
+            context::operations::require_change_boundary_in(
+                &c,
+                agent_owner::AgentKey::new(&session.id, branch),
+                Some(&pin),
+            )
+        };
+        assert!(
+            matches!(activate(&branch.id), Err(Error::Conflict(_))),
+            "legacy intent has no native pin"
+        );
+        activate("another-branch").unwrap();
+        let query = context::operations::STARTED_ON_TARGET;
         let details: Vec<String> = c
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
             .unwrap()
