@@ -143,6 +143,26 @@ fn result(response: &Response) -> &ResultValue {
     }
 }
 
+#[cfg(feature = "mcp-server")]
+async fn mcp_call(
+    client: &rmcp::Peer<rmcp::RoleClient>,
+    name: &'static str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let serde_json::Value::Object(arguments) = arguments else {
+        panic!("expected MCP tool arguments")
+    };
+    let response = client
+        .call_tool_once(rmcp::model::CallToolRequestParams::new(name).with_arguments(arguments))
+        .await
+        .unwrap();
+    let rmcp::model::CallToolResponse::Complete(result) = response else {
+        panic!("expected completed {name}")
+    };
+    assert_eq!(result.is_error, Some(false), "{name}: {result:?}");
+    result.structured_content.unwrap()
+}
+
 fn harness_definition() -> aw_control::HarnessDefinition {
     use aw_control::{
         ComponentBinding, ComponentRef, ComponentRole, HarnessDefinition, HarnessLimits,
@@ -846,6 +866,36 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert_eq!(owner.queue_list().unwrap().len(), 1);
     assert!(owner.controls().unwrap().is_empty());
 
+    let cancel = CancelTurnRequest {
+        execution_ref: turn_ref.clone(),
+        expected_revision: None,
+    };
+    #[cfg(feature = "mcp-server")]
+    let (client, serving, mcp_cancel) = {
+        use rmcp::{ClientLifecycleMode, ClientServiceExt};
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (reader, writer) = tokio::io::split(server_io);
+        let server = aw_mcp::server::ControlServer::new(control.clone()).unwrap();
+        let serving = tokio::spawn(server.serve(reader, writer));
+        let client = rmcp::model::ClientConfig::new(
+            Default::default(),
+            rmcp::model::Implementation::new("aw-input-fixture", "1"),
+        )
+        .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
+        .serve_with_lifecycle(
+            client_io,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .unwrap();
+        let mut args = serde_json::to_value(&cancel).unwrap();
+        args["operation_key"] = "durable-cancel".into();
+        let receipt: aw_control::CancelReceipt =
+            serde_json::from_value(mcp_call(client.peer(), "aw_jobs_cancel", args).await).unwrap();
+        (client, serving, receipt)
+    };
     let second = [
         request(
             "transport-2",
@@ -860,10 +910,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         ),
         request(
             "cancel",
-            Call::JobsCancel(CancelTurnRequest {
-                execution_ref: turn_ref.clone(),
-                expected_revision: None,
-            }),
+            Call::JobsCancel(cancel.clone()),
             Some("durable-cancel"),
         ),
     ];
@@ -881,6 +928,8 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     let ResultValue::JobsCancel(cancelled) = result(&replies[2]) else {
         panic!()
     };
+    #[cfg(feature = "mcp-server")]
+    assert_eq!(cancelled, &mcp_cancel);
     assert_eq!(cancelled.state, ControlState::Applied);
     assert_eq!(cancelled.turn_id.get(), 1);
     let turn = tokio::time::timeout(Duration::from_secs(3), running)
@@ -1070,46 +1119,14 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     };
     #[cfg(feature = "mcp-server")]
     let deleted: aw_control::InputMutationReceipt = {
-        use rmcp::{ClientLifecycleMode, ClientServiceExt};
-        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-        let (reader, writer) = tokio::io::split(server_io);
-        let server = aw_mcp::server::ControlServer::new(control.clone()).unwrap();
-        let serving = tokio::spawn(server.serve(reader, writer));
-        let client = rmcp::model::ClientConfig::new(
-            Default::default(),
-            rmcp::model::Implementation::new("aw-input-fixture", "1"),
-        )
-        .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
-        .serve_with_lifecycle(
-            client_io,
-            ClientLifecycleMode::Discover {
-                preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
-            },
-        )
-        .await
-        .unwrap();
-        assert!(client
-            .list_all_tools()
-            .await
-            .unwrap()
-            .iter()
-            .any(|tool| tool.name == "aw_inputs_read"));
         let mut args = serde_json::to_value(&delete_request).unwrap();
         args["operation_key"] = serde_json::json!("input-delete-key");
-        let response = client
-            .call_tool_once(
-                rmcp::model::CallToolRequestParams::new("aw_inputs_delete")
-                    .with_arguments(args.as_object().unwrap().clone()),
-            )
-            .await
-            .unwrap();
-        let rmcp::model::CallToolResponse::Complete(response) = response else {
-            panic!()
-        };
-        assert_eq!(response.is_error, Some(false), "{response:?}");
-        let receipt = serde_json::from_value(response.structured_content.unwrap()).unwrap();
+        let receipt =
+            serde_json::from_value(mcp_call(client.peer(), "aw_inputs_delete", args).await)
+                .unwrap();
         // The same connection prepares and inspects private harness metadata.
         let tools = client.list_all_tools().await.unwrap();
+        assert!(tools.iter().any(|tool| tool.name == "aw_inputs_read"));
         assert!(tools.iter().any(|tool| tool.name == "aw_harnesses_prepare"));
         assert!(!tools
             .iter()
@@ -1118,25 +1135,15 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         variant
             .instructions
             .push("Review the proposed change.".into());
-        let response = client
-            .call_tool_once(
-                rmcp::model::CallToolRequestParams::new("aw_harnesses_prepare").with_arguments(
-                    serde_json::json!({
-                        "definition": variant, "operation_key": "harness-mcp-variant"
-                    })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                ),
+        let variant_receipt: aw_control::HarnessPrepareReceipt = serde_json::from_value(
+            mcp_call(
+                client.peer(),
+                "aw_harnesses_prepare",
+                serde_json::json!({"definition": variant, "operation_key": "harness-mcp-variant"}),
             )
-            .await
-            .unwrap();
-        let rmcp::model::CallToolResponse::Complete(response) = response else {
-            panic!()
-        };
-        assert_eq!(response.is_error, Some(false), "{response:?}");
-        let variant_receipt: aw_control::HarnessPrepareReceipt =
-            serde_json::from_value(response.structured_content.unwrap()).unwrap();
+            .await,
+        )
+        .unwrap();
         for (name, params) in [
             (
                 "aw_harnesses_binding",
@@ -1155,18 +1162,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
                 serde_json::json!({"before": candidate_receipt.revision, "after": variant_receipt.revision}),
             ),
         ] {
-            let response = client
-                .call_tool_once(
-                    rmcp::model::CallToolRequestParams::new(name)
-                        .with_arguments(params.as_object().unwrap().clone()),
-                )
-                .await
-                .unwrap();
-            let rmcp::model::CallToolResponse::Complete(response) = response else {
-                panic!()
-            };
-            assert_eq!(response.is_error, Some(false), "{response:?}");
-            let value = response.structured_content.unwrap();
+            let value = mcp_call(client.peer(), name, params).await;
             match name {
                 "aw_harnesses_binding" => {
                     let binding: aw_control::HarnessBindingLookup =
@@ -1198,8 +1194,6 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
                 }
             }
         }
-        client.cancel().await.unwrap();
-        serving.await.unwrap().unwrap();
         receipt
     };
     #[cfg(not(feature = "mcp-server"))]
@@ -1397,6 +1391,21 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     let ResultValue::JobsGet(cancelled_turn) = result(&turn_replies[0]) else {
         panic!()
     };
+    #[cfg(feature = "mcp-server")]
+    {
+        let lookup: aw_control::JobLookup = serde_json::from_value(
+            mcp_call(
+                client.peer(),
+                "aw_jobs_get",
+                serde_json::json!({"execution_ref": turn_ref}),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(lookup, *cancelled_turn);
+        client.cancel().await.unwrap();
+        serving.await.unwrap().unwrap();
+    }
     assert_eq!(cancelled_turn.execution_ref, turn_ref);
     let cancelled_turn = cancelled_turn.observation.as_ref().unwrap();
     assert_eq!(cancelled_turn.status, TurnStatus::Cancelled);
@@ -1609,6 +1618,19 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         let mut client = aw_client::StdioClient::attach_to(reader, writer, &agent_ref)
             .await
             .unwrap();
+        // No live route: replay returns the original Control receipt.
+        // Only the journaled Turn establishes the outcome.
+        assert_eq!(
+            client
+                .cancel(OperationKey::new("durable-cancel").unwrap(), cancel)
+                .await
+                .unwrap(),
+            *cancelled
+        );
+        assert_eq!(
+            client.job(&turn_ref).await.unwrap().observation.as_ref(),
+            Some(cancelled_turn)
+        );
         let observed = client
             .observations_read(observation_read.clone())
             .await

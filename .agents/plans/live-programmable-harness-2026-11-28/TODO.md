@@ -91,7 +91,7 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] `6d67464` — Agent history pages select borrowed rows before JSON rendering. Original Store provenance checks, redactions and cursor indices are unchanged. All-features CLI router (7), Jobs (15, including named exclusion) and strict library/Jobs Clippy passed.
 - [x] `73f8a58` — Core restore validation borrows history for SQLite, JSONL and portable readers. Agent load moves owned history after the same validation. Core lib (154 passed, 1 ignored), context/hardening (37), JSONL (12), portable format (5), SQLite context/import (32 + 1), CLI bounded history (1) and strict affected-library Clippy passed. `d83c44d` fixed the legacy v2 fixture, not the importer.
 - [x] `10b84e3` — Paged Jobs history collects view and provenance from the same verified Store nodes. Local/sealed, 128 journaled Turns, 21-read medians (in-memory SQLite, test profile): separate view + attribution 25.4 + 18.7 / 25.0 + 18.2 ms; combined 26.7 / 25.5 ms. Existing Store history (38), CLI router (7), Jobs (15) and strict affected Clippy passed.
-- [x] Long valid filters can resume: history reuses the finite Jobs index codec under its own HMAC scope. On `10b84e3` four 128-byte names exceeded the cursor cap; the same read now resumes with a 48-character token. Locked/offline router (7), Jobs (15), adapter lib (359) and strict affected Clippy passed.
+- [x] `28d336f` — Long valid filters can resume: history reuses the finite Jobs index codec under its own HMAC scope. On `10b84e3` four 128-byte names exceeded the cursor cap; the same read now resumes with a 48-character token. Locked/offline router (7), Jobs (15), adapter lib (359) and strict affected Clippy passed.
 
 ### `414e127` — routing classifier disclosure and settlement
 
@@ -686,7 +686,7 @@ do not establish complete SDK/MCP parity or live revision activation.
 The foundation reuses V1/V2/V7 plus the existing native composition scenario in V3.
 V4–V6 qualify later implementations when present; no separate evidence framework.
 
-- [ ] **V1 Shared operations:** embedded/attached/MCP reach the same Agent/Job, receipt and cancellation semantics.
+- [x] **V1 Shared operations (exact Turn):** `cargo test --locked --offline -p aw-cli --all-features --test host_control` passed. MCP cancelled a running Turn; stdio and the attached SDK replayed the same receipt, including after route withdrawal. Native, stdio, attached and MCP observed the same cancelled Turn with provider uncertainty; one Control was recorded. Strict fixture Clippy passed. This does not qualify finite Jobs or the full HP-3 create/activate path.
 - [ ] **V2 Live revision lifecycle:** R1/R2, stale CAS, exact custody, revocation and restart/unavailable dependency.
 - [ ] **V3 Composition and state:** public native component, provenance, bounded work, shared budget and isolated state.
 - [ ] **V4 Extensions:** scoped nested calls, bounded framing, forbidden re-entry, poison/reload and unknown effects.

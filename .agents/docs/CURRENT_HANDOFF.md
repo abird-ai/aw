@@ -6,6 +6,13 @@ Canonical comprehensive handoff (after AGENTS.md and plan index):
 Copy-ready next-agent prompt:
 [AW-LIVE-HARNESS-NEXT-AGENT-2026-12-03.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-03.md).
 
+## Shared Control — 2026-12-03
+
+V1 exact-Turn parity passed in the existing `host_control` integration. MCP
+cancelled the running Turn; attached Rust recovered the original receipt after
+close. All three surfaces read the journaled cancellation, independent of
+provider uncertainty. No production API or runtime change. HP-1–3 remain open.
+
 ## Retained Job pages — 2026-12-03
 
 Finite native and model-facing reads now share the legacy Job tool’s page semantics
