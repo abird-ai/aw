@@ -21,6 +21,22 @@ With `aw-host` features `service,harness`, the installation itself implements
 An absent pin returns `Unavailable`, not another revision. Activation still
 rechecks the authorized candidate and binding before installation.
 
+## Select a new Agent’s first revision
+
+On a persistent host with a compatible creator, `agents.create` accepts the exact revision from `harnesses.prepare`. For example, with a connected `aw_client::control::StdioClient`:
+
+```rust
+let child = client.create(key, aw_control::CreateAgentRequest {
+    harness_revision: Some(revision),
+    task: Some("Review this change".into()),
+    ..Default::default()
+}).await?;
+```
+
+MCP `aw_agents_create` uses the same `harness_revision` parameter and original operation key. A task-less create does not drive a Turn. With no explicit revision, the concrete creator uses its configured default (or its legacy fixed configuration), never the current Agent’s active revision. The CLI’s source-free worker accepts its four `aw.cli / created-agent / fixed-v1` slots, the configured provider and Tool ceiling, and the original 64-child/depth-8 envelope. Metadata preparation does not make a different native installation available.
+
+A creator that does not support exact initial selection refuses before publication. Read `operations.get` if the key had already been used. Publication, worker readiness and Turn admission are distinct. If an opted-in worker cannot install the exact candidate, inspect `operations.get` with the same key: the child and an unclaimed initial Input may already exist. Never create another child to compensate for a lost response. A Turn’s `for_turn` result, not the desired revision alone, identifies the admitted selection.
+
 ## Pin the Provider behind a native Route
 
 Register the local adapter on its existing `ProviderAccounts` pool:
