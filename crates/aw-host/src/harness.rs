@@ -667,7 +667,8 @@ impl SnapshotResolver<'_> {
         Ok(selected)
     }
 
-    /// Bind a trusted Route reference to an authorized original-account selection.
+    /// Bind a trusted Route to its authorized account selection. Direct Provider
+    /// dependencies pin the registered adapter, not the model behind an alias.
     /// Resolution invokes no provider and publishes no model permission.
     pub fn route(
         &mut self,
@@ -676,7 +677,23 @@ impl SnapshotResolver<'_> {
     ) -> Result<ProviderSelection> {
         let result = (|| {
             let index = self.declared(reference, ComponentRole::Route)?;
-            selection.revalidate()?;
+            let adapter = selection.authorized_component()?;
+            for provider in self.bindings[index]
+                .dependencies
+                .iter()
+                .filter(|r| r.role == ComponentRole::Provider)
+            {
+                let adapter = adapter.as_ref().ok_or(Error::Conflict(
+                    "Route dependency requires a versioned Provider registration",
+                ))?;
+                Self::validate_contract(
+                    provider,
+                    &adapter.owner,
+                    &adapter.id,
+                    adapter.version.contract_version(),
+                    adapter.version.implementation_revision(),
+                )?;
+            }
             if self
                 .selections
                 .routes

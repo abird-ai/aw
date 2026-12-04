@@ -545,8 +545,13 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         "local",
         ["model".into(), "model-next".into()],
     );
+    let adapter = aw_agent_core::ProviderComponent {
+        owner: "example.native".into(),
+        id: "local-adapter".into(),
+        version: ComponentVersion::new("adapter-v1", 1).unwrap(),
+    };
     accounts
-        .register(account.clone(), provider.clone())
+        .register_versioned(account.clone(), provider.clone(), adapter.clone())
         .unwrap();
     let route = accounts.select(&actor, "fixture", "model").unwrap();
     let next_route = accounts.select(&actor, "fixture", "model-next").unwrap();
@@ -555,6 +560,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     let strategy_ref = component(ComponentRole::Strategy, "strategy", "strategy-v1");
     let toolset_ref = component(ComponentRole::Toolset, "toolset", "toolset-v1");
     let route_ref = component(ComponentRole::Route, "route", "route-v1");
+    let provider_ref = component(ComponentRole::Provider, "local-adapter", "adapter-v1");
     let event_ref = component(ComponentRole::Event, "accepted", "event-v1");
     let handler_ref = component(ComponentRole::EventHandler, "indexer", "indexer-v1");
     let view_ref = component(ComponentRole::View, "project-summary", "projection-v1");
@@ -567,6 +573,10 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     graph.definition_schema = 2;
     graph.hooks = Some(vec![format_ref.clone(), hook_ref.clone()]);
     graph.components.extend([
+        ComponentBinding {
+            component: provider_ref.clone(),
+            dependencies: vec![],
+        },
         ComponentBinding {
             component: event_ref.clone(),
             dependencies: vec![],
@@ -595,6 +605,13 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         .unwrap()
         .dependencies
         .push(state_ref.clone());
+    graph
+        .components
+        .iter_mut()
+        .find(|binding| binding.component == route_ref)
+        .unwrap()
+        .dependencies
+        .push(provider_ref.clone());
     let resolve = |resolver: &mut SnapshotResolver<'_>| {
         let components = SnapshotComponents {
             context: resolver.context(&context_ref, &context_key)?,
@@ -778,6 +795,13 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     )
     .is_err());
 
+    // A real selection for this model cannot satisfy a relabeled adapter pin.
+    let mut relabeled = graph.clone();
+    relabeled
+        .repin_component(&provider_ref, "adapter-v2")
+        .unwrap();
+    assert!(FrozenComponents::from_resolved(relabeled.components, &snapshot, resolve).is_err());
+
     // Route declarations use current original-pool selections, not matching
     // identity strings from another account pool or an ungranted model name.
     assert!(FrozenComponents::from_snapshot(
@@ -810,7 +834,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     .is_err());
     let foreign_accounts = ProviderAccounts::new("local").unwrap();
     foreign_accounts
-        .register(account.clone(), provider.clone())
+        .register_versioned(account.clone(), provider.clone(), adapter)
         .unwrap();
     let foreign_route = foreign_accounts.select(&actor, "fixture", "model").unwrap();
     assert_eq!(foreign_route.identity(), route.identity());

@@ -50,7 +50,7 @@ pub mod view;
 
 pub use accounts::{
     AccountDescriptor, AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity,
-    PrincipalId, ProviderAccounts, ProviderSelection, SelectionReader,
+    PrincipalId, ProviderAccounts, ProviderComponent, ProviderSelection, SelectionReader,
 };
 pub use agent::{Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions};
 pub use agent::{

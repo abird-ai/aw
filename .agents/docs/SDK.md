@@ -1,5 +1,23 @@
 # Rust SDK
 
+## Pin the Provider behind a native Route
+
+Register the local adapter on its existing `ProviderAccounts` pool:
+
+```rust
+accounts.register_versioned(account, provider, ProviderComponent {
+    owner: "example.native".into(),
+    id: "local-adapter".into(),
+    version: ComponentVersion::new("adapter-v1", 1)?,
+})?;
+```
+
+Declare `Provider / example.native / local-adapter / adapter-v1 / 1` as a
+**direct dependency of the Route**. Pass the usual authorized `ProviderSelection`
+from `accounts.select` to `resolver.route`. A pin identifies the adapter, not an
+account grant or the model behind an alias. Preparation makes no provider call.
+Routes without a Provider dependency still accept unversioned registrations.
+
 ## Pin a Tool in a native Toolset
 
 Register the implementation on the original `AgentBuilder`:

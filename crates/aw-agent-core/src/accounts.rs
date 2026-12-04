@@ -3,7 +3,7 @@
 //!
 //! The authenticated host selects the principal. A submitted prompt, model tool
 //! call, or browser JSON must never be allowed to choose an arbitrary principal.
-use crate::{publication, Error, Provider, Result};
+use crate::{publication, registry, ComponentVersion, Error, Provider, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -195,10 +195,19 @@ pub struct InvocationIdentity {
     pub model: String,
     pub grant_revision: u64,
 }
+/// Host-issued identity of a native adapter, not an account, model or inference revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderComponent {
+    pub owner: String,
+    pub id: String,
+    pub version: ComponentVersion,
+}
+
 #[derive(Clone)]
 struct Entry {
     descriptor: AccountDescriptor,
     provider: Arc<dyn Provider>,
+    component: Option<Arc<ProviderComponent>>,
     revision: u64,
 }
 #[derive(Clone, Default)]
@@ -233,6 +242,28 @@ impl ProviderAccounts {
         descriptor: AccountDescriptor,
         provider: Arc<dyn Provider>,
     ) -> Result<()> {
+        self.register_local(descriptor, provider, None)
+    }
+
+    /// Register a local adapter with an exact implementation pin. The pin changes
+    /// neither the account descriptor nor the authorization required for selection.
+    pub fn register_versioned(
+        &self,
+        descriptor: AccountDescriptor,
+        provider: Arc<dyn Provider>,
+        component: ProviderComponent,
+    ) -> Result<()> {
+        registry::validate_token(&component.owner, 128)?;
+        registry::validate_token(&component.id, 128)?;
+        self.register_local(descriptor, provider, Some(Arc::new(component)))
+    }
+
+    fn register_local(
+        &self,
+        descriptor: AccountDescriptor,
+        provider: Arc<dyn Provider>,
+        component: Option<Arc<ProviderComponent>>,
+    ) -> Result<()> {
         descriptor.validate()?;
         if descriptor.inference_executor != self.executor || provider.delegated_binding().is_some()
         {
@@ -254,6 +285,7 @@ impl ProviderAccounts {
                     Arc::new(Entry {
                         descriptor,
                         provider,
+                        component,
                         revision,
                     }),
                 );
@@ -308,6 +340,7 @@ impl ProviderAccounts {
                     Arc::new(Entry {
                         descriptor,
                         provider,
+                        component: None,
                         revision,
                     }),
                 );
@@ -470,6 +503,11 @@ impl ProviderSelection {
     pub fn revalidate(&self) -> Result<()> {
         self.reader()?.revalidate()
     }
+    /// Inspect the selected adapter's optional pin under the current account grant.
+    /// Reads one registry snapshot; never calls the provider or resolves a model.
+    pub fn authorized_component(&self) -> Result<Option<Arc<ProviderComponent>>> {
+        self.reader()?.inspect(|entry| entry.component.clone())
+    }
     pub fn supports_tools(&self) -> bool {
         self.provider.supports_tools()
     }
@@ -516,10 +554,13 @@ fn validate_entry<'a>(
     Ok(entry)
 }
 impl SelectionReader {
-    pub fn revalidate(&mut self) -> Result<()> {
+    fn inspect<R>(&mut self, read: impl FnOnce(&Entry) -> R) -> Result<R> {
         self.reader
-            .inspect(|state| validate_selection(state, &self.identity).map(|_| ()))
+            .inspect(|state| validate_selection(state, &self.identity).map(read))
             .map_err(registry_error)?
+    }
+    pub fn revalidate(&mut self) -> Result<()> {
+        self.inspect(|_| ())
     }
     fn descriptor(&mut self) -> Result<AccountDescriptor> {
         let current = self.reader.snapshot().map_err(registry_error)?;
@@ -897,6 +938,7 @@ mod publication_tests {
                                             Entry {
                                                 descriptor,
                                                 provider,
+                                                component: None,
                                                 revision,
                                             },
                                         );
@@ -963,6 +1005,7 @@ mod publication_tests {
                 Entry {
                     descriptor,
                     provider,
+                    component: None,
                     revision,
                 },
             );

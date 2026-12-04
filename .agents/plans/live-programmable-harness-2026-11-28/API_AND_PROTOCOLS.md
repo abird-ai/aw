@@ -2613,7 +2613,12 @@ foreign pools, actor/payer/custody/version/executor/grant changes refuse.
 declared Route, revalidates current permission and retains the original selection.
 Repeated lookup must identify the same original registration and exact model.
 Wrong role, missing lookup and conflicting selections poison construction even
-when caught. Namespace/id/contract/revision mapping remains trusted host attestation.
+when caught. The Route reference mapping remains trusted host attestation.
+For each direct `Provider` dependency, checked resolution requires the local
+adapter's owner, ID and version from `ProviderAccounts::register_versioned`.
+The grant and adapter pin are read from the same registration snapshot. Ordinary
+or delegated registrations cannot satisfy that dependency. No inference revision,
+credential, wire identity or new execution permission is implied.
 
 `FrozenHarnessInstallation::with_route` validates the model-only change and
 existing AgentOptions before binding CAS. Dropped/rejected preparation is inert;
