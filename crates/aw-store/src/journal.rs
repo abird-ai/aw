@@ -500,17 +500,11 @@ impl SessionHandle {
         self
     }
 
-    fn harness_connection(
-        &self,
-        pin: Option<&HarnessExecutionPin>,
-    ) -> Result<StoreConnectionGuard<'_>> {
+    // Admission and context projection belong to the loaded history. Factual
+    // settlement and historical inspection keep their original recovery paths.
+    fn execution_connection(&self) -> Result<StoreConnectionGuard<'_>> {
         let connection = self.store.connection()?;
-        if pin.is_some() {
-            harness_binding::require_incarnation(
-                connection.process.as_ref(),
-                self.owner_incarnation(),
-            )?;
-        }
+        coordination::require_journal_owner(connection.process.as_ref(), self.owner_incarnation())?;
         Ok(connection)
     }
 
@@ -1045,7 +1039,7 @@ impl SessionHandle {
             .cursor
             .lock()
             .map_err(|_| Error::Storage("branch cursor unavailable"))?;
-        let mut c = self.harness_connection(harness.as_ref())?;
+        let mut c = self.execution_connection()?;
         let process = &c.process;
         let tx = db(c
             .conn
@@ -2272,8 +2266,7 @@ impl SessionHandle {
                     &this.store,
                 )?;
                 let expected = this.branch()?;
-                let mut c =
-                    this.harness_connection(admitted.as_ref().and_then(|(_, pin)| pin.as_ref()))?;
+                let mut c = this.execution_connection()?;
                 let tx = db(c.transaction())?;
                 if let Some((turn, pin)) = admitted {
                     this.validate_admitted_harness_in(
@@ -2387,7 +2380,7 @@ impl TurnJournal for SessionHandle {
                     .clone();
                 #[cfg(not(feature = "routing"))]
                 let routing: Option<Arc<PendingOperation>> = None;
-                let mut connection = this.harness_connection(harness.as_ref())?;
+                let mut connection = this.execution_connection()?;
                 let transaction = db(connection.transaction())?;
                 let branch = branch_in(&transaction, &this.session, &cursor.id)?;
                 let constraint = this.harness_constraint_in(
@@ -2437,7 +2430,7 @@ impl TurnJournal for SessionHandle {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let cursor = this.branch()?;
-                let mut connection = this.harness_connection(harness.as_ref())?;
+                let mut connection = this.execution_connection()?;
                 let tx = db(connection.transaction())?;
                 this.validate_admitted_harness_in(&tx, &cursor, turn_id, &actor, harness.as_ref())?;
                 db(tx.commit())
@@ -2514,7 +2507,7 @@ impl TurnJournal for SessionHandle {
                     this.source_execution.as_ref(),
                     &this.store,
                 )?;
-                let c = this.store.connection()?;
+                let c = this.execution_connection()?;
                 let expected = this.branch()?;
                 let b = branch_in(&c, &this.session, &expected.id)?;
                 if b.head != expected.head || b.revision != expected.revision {
@@ -2544,7 +2537,7 @@ impl TurnJournal for SessionHandle {
                     this.source_execution.as_ref(),
                     &this.store,
                 )?;
-                let c = this.store.connection()?;
+                let c = this.execution_connection()?;
                 if identity.actor != this.actor {
                     crate::session_participation::authorize_in(
                         &c,
@@ -2591,7 +2584,7 @@ impl TurnJournal for SessionHandle {
                     this.source_execution.as_ref(),
                     &this.store,
                 )?;
-                let c = this.store.connection()?;
+                let c = this.execution_connection()?;
                 let b = branch_in(&c, &this.session, &this.branch()?.id)?;
                 if let Some(source) = source.as_ref() {
                     source.require_in(&c, &this.actor, &this.session, &b.id, false)?;
@@ -2615,7 +2608,7 @@ impl TurnJournal for SessionHandle {
                     this.source_execution.as_ref(),
                     &this.store,
                 )?;
-                let mut c = this.store.connection()?;
+                let mut c = this.execution_connection()?;
                 let tx = db(c.transaction())?;
                 let b = branch_in(&tx, &this.session, &this.branch()?.id)?;
                 let blocks = context::authorize_model_context_with_source(
@@ -2662,7 +2655,7 @@ impl TurnJournal for SessionHandle {
                     &this.store,
                 )?;
                 let expected = this.branch()?;
-                let mut c = this.store.connection()?;
+                let mut c = this.execution_connection()?;
                 let tx = db(c.transaction())?;
                 let b = branch_in(&tx, &this.session, &expected.id)?;
                 if b.head != expected.head || b.revision != expected.revision {
@@ -2709,7 +2702,7 @@ impl TurnJournal for SessionHandle {
         let this = self.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let c = this.store.connection()?;
+                let c = this.execution_connection()?;
                 let b = branch_in(&c, &this.session, &this.branch()?.id)?;
                 Ok(!context::dependencies(&c, &b.head)?.is_empty()
                     || !context::apply::pending_context(&c, &this.actor, &this.session, &b)?

@@ -481,7 +481,7 @@ fn verify_receiver(close: &RootAgentClose, agent: &Agent) -> Result<()> {
     }) {
         return Err(Error::Denied("bound driver requires its original Agent"));
     }
-    if agent.harness_execution_pin().is_some() {
+    if agent.harness_execution_pin().is_some() || agent.journal_owner_incarnation().is_some() {
         close.store.require_native_journal(agent)?;
     }
     close

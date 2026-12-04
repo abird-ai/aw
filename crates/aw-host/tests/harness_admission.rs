@@ -2478,7 +2478,7 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         matches!(
             claim,
             Err(aw_agent_core::Error::Conflict(
-                "native harness journal belongs to another Store incarnation"
+                "journal belongs to another Store incarnation"
             ))
         ),
         "{claim:?}"
@@ -2487,7 +2487,15 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         peer.prompt("increment", std::future::pending(), |_| Ok(()))
             .await,
         Err(aw_agent_core::Error::Conflict(
-            "native harness journal belongs to another Store incarnation"
+            "journal belongs to another Store incarnation"
+        ))
+    ));
+    let selected = peer.frozen_provider_selection().unwrap().unwrap();
+    let projection = peer.auxiliary_messages(&selected, "side question").await;
+    assert!(matches!(
+        projection,
+        Err(aw_agent_core::Error::Conflict(
+            "journal belongs to another Store incarnation"
         ))
     ));
     let (view, journal) = second

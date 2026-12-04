@@ -66,6 +66,20 @@ pub(crate) struct ProcessIdentity {
     pub heartbeat_ttl_micros: Option<i64>,
 }
 
+/// Restore replaces the live Process even if the branch head is unchanged.
+/// In-memory journals have no Process on either side.
+pub(crate) fn require_journal_owner(
+    process: Option<&ProcessIdentity>,
+    journal: Option<&str>,
+) -> Result<()> {
+    if process.map(|p| p.process_id.as_str()) != journal {
+        return Err(Error::Conflict(
+            "journal belongs to another Store incarnation",
+        ));
+    }
+    Ok(())
+}
+
 fn duration_micros(ttl: Duration) -> Result<i64> {
     let micros = ttl.as_micros();
     if micros < MIN_LEASE_MICROS as u128 || micros > MAX_LEASE_MICROS as u128 {

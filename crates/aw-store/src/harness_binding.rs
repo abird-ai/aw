@@ -656,20 +656,6 @@ pub(crate) fn validate_constraint_in(
     Ok(binding)
 }
 
-/// A restore replaces the Process even when the Store handle and pin survive.
-/// Both identities are absent only for an in-memory journal and Store.
-pub(crate) fn require_incarnation(
-    process: Option<&crate::coordination::ProcessIdentity>,
-    journal: Option<&str>,
-) -> Result<()> {
-    if process.map(|p| p.process_id.as_str()) != journal {
-        return Err(Error::Conflict(
-            "native harness journal belongs to another Store incarnation",
-        ));
-    }
-    Ok(())
-}
-
 impl HarnessConstraint {
     pub(crate) fn require_prepared(&self, prepared: Option<&HarnessExecutionPin>) -> Result<()> {
         match self {
@@ -1095,7 +1081,7 @@ impl SessionStore {
 
     /// Preflight an actual native receiver, not just its portable selection.
     pub fn require_native_journal(&self, agent: &aw_agent_core::Agent) -> Result<()> {
-        require_incarnation(
+        crate::coordination::require_journal_owner(
             self.process_identity()?.as_ref(),
             agent.journal_owner_incarnation(),
         )

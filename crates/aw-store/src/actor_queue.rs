@@ -1677,7 +1677,7 @@ impl SessionStore {
             recipient_actor,
             writer_epoch,
             source,
-            prepared.map(|pin| (pin, agent.journal_owner_incarnation())),
+            Some(agent),
         )
     }
 
@@ -1691,7 +1691,7 @@ impl SessionStore {
         recipient_actor: &str,
         writer_epoch: u64,
         source: Option<&crate::SandboxExecution>,
-        prepared: Option<(&aw_agent_core::HarnessExecutionPin, Option<&str>)>,
+        receiver: Option<&aw_agent_core::Agent>,
     ) -> Result<Option<ClaimedQueueInput>> {
         if source.is_some_and(|s| site != s.execution_site()) {
             return Err(Error::Denied(
@@ -1701,6 +1701,8 @@ impl SessionStore {
         if !token(site, 128) || !token(recipient_actor, 128) {
             return Err(Error::Denied("invalid bound queue recipient"));
         }
+        let prepared = receiver.and_then(aw_agent_core::Agent::harness_execution_pin);
+        let incarnation = receiver.and_then(aw_agent_core::Agent::journal_owner_incarnation);
         let vault = self.local_secret_store()?;
         let guard = crate::sandbox_owner::execution::read(source, self)?;
         let mut conn = self.connection()?;
@@ -1708,8 +1710,8 @@ impl SessionStore {
             .process
             .as_ref()
             .ok_or(Error::Denied("durable queue requires a real owner process"))?;
-        if let Some((_, incarnation)) = prepared {
-            crate::harness_binding::require_incarnation(Some(process), incarnation)?;
+        if prepared.is_some() || incarnation.is_some() {
+            crate::coordination::require_journal_owner(Some(process), incarnation)?;
         }
         let tx = db(conn
             .conn
@@ -1787,7 +1789,7 @@ impl SessionStore {
         }
         // A claim is non-replayable. Fence the receiver before opening the payload.
         crate::harness_binding::current_constraint_in(&tx, owner, session, branch)?
-            .require_prepared(prepared.map(|(pin, _)| pin))?;
+            .require_prepared(prepared)?;
         let bytes = vault.get(&selected.payload_ref)?;
         if hash_payload(bytes.as_slice()) != selected.payload_sha256 {
             return Err(Error::Denied("queued private payload digest mismatch"));

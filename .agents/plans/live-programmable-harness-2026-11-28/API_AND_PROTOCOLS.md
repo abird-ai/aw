@@ -1634,8 +1634,10 @@ whose durable graph declares any State. The graph proves neither the prior value
 nor its recovery, even for a named shared service. The binding remains inspectable;
 the Queue cannot claim its Input. An in-place SQLite restore also retires the
 old native receiver: Queue claim and Turn admission compare the journal’s original
-Store Process with the live one, even when the pin and branch head match. A fresh
-journal cannot be loaded into the old frozen Agent to renew it. Restore stateless
+Store Process with the live one, even when the pin and branch head match. The same
+check guards loaded context, including fixed side/title Prompt projection before
+an auxiliary intent. Factual settlement still goes through its original owner. A
+fresh journal cannot be loaded into the old frozen Agent to renew it. Restore stateless
 bindings on a fresh receiver. Durable State and Run/revision allocation remain open.
 
 ### Implemented durable candidate metadata
