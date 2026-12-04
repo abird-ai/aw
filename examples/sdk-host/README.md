@@ -1,9 +1,33 @@
 # SDK host consumer
 
-An independent Rust executable embeds aw-agent-core with the example extension library and its own `Provider` implementation. It does not depend on aw-cli, Axum, rustyline or the HTTP provider crate.
+The [lightweight executable](src/main.rs) embeds `aw-agent-core` with the example extension and a [local echo provider](src/fixture.rs). No CLI, SQLite, server or HTTP provider dependency.
 
 ```sh
 cargo run --locked -p aw-sdk-example
 ```
 
-The output identifies itself as an SDK fixture, not an LLM. The source belongs to the real Cargo workspace; compilation/execution must be verified on the build host. [Source](src/main.rs) · [SDK guide](../../.agents/docs/SDK.md).
+## Change the next Turn’s Route
+
+The [native example](src/native_harness.rs) uses the same fixture and public `aw-host`, `aw-control`, `aw-store`, `aw-store-api` and `aw-agent-core` APIs. Its Cargo target belongs to `aw-host` so only this run needs the `service,harness` features and SQLite. On a host with private Store support:
+
+```sh
+dir=$(mktemp -d)
+cargo run --locked -p aw-host --features service,harness --example native_harness -- "$dir"
+```
+
+- Start one Agent with an empty Toolset, a pass-through Context program and the original loop Strategy. Resolve two exact Routes against one local account authorized for the fixture models `echo` and `review`.
+- Bind the default candidate, prompt, then activate the custom Route with the observed binding revision and prompt again. Both calls stay in process; no API key, listener or live endpoint.
+- The fixture reports the model it actually received. After activation, `for_turn` reads both admissions from the original journal: `Turn 1 binding: 1; Turn 2 binding: 2`.
+
+Use a fresh private directory each time. The example leaves its disposable Store there for inspection; remove it when finished. This is direct native activation, not attached Control or MCP.
+
+To embed the same example outside this workspace, copy `src/native_harness.rs` as `src/main.rs` alongside `src/fixture.rs` (also copy `src/timing.rs` to run its opt-in test). Use path dependencies on the five AW crates above from the same checkout (`aw-host`: `service,harness`; `aw-control`: `wire`), plus Tokio with `macros,rt`. Run with `cargo run -- "$dir"` and a new private directory. [SDK guide](../../.agents/docs/SDK.md).
+
+### Local timing comparison (optional)
+
+```sh
+AW_TIMING_DIR=$(mktemp -d) cargo test --locked -p aw-host --features service,harness \
+  --example native_harness -- timing::admission_and_observation --ignored --exact --nocapture
+```
+
+The [probe](src/timing.rs) alternates two Agents: unbound and bound to the default graph. They share a Store and provider, with separate session journals, matching limits and identical prompts. It prints medians (µs) from prompt entry to `Started` **after journal admission, before inference** (15 Turns per window), and for an authorized `for_turn` read of Turn 1 (31 warm reads at histories of 16 and 48 Turns). The unbound read returns `None`; the bound read verifies the exact original pin. Setup, activation and provider completion aren't timed. Repeat in fresh directories; no timing threshold.
