@@ -4041,6 +4041,8 @@ implementation, not assumptions about the currently installed MCP SDK.
 
 ## 10. Process Extension successor protocol
 
+The dependency-light [`aw_control::process_extension`](../../../crates/aw-control/src/process_extension.rs) defines the ABI-3 manifest, host and child request frames, correlated success/error replies, and bounded scoped ports. The separate `aw-extensions` host executes **ABI 2 only**. Omit `--extension-abi` or select `2` for the existing host; an unsupported explicit version refuses before checking or launching the executable. A valid ABI-3 frame is not a dispatch, registry publication or port grant. HP-6 still owns the full-duplex dispatcher, schema compilation against the exact installed contribution, callback scope expiry, and live process recovery.
+
 Current aw-extensions ABI is 2. Do not silently extend its strict response or
 manifest grammar and call that compatible. Target a separately selected
 successor ABI (proposed 3); keep an ABI-2 adapter for existing tools/hooks/prompts.
@@ -4061,9 +4063,9 @@ and child request-ID namespaces.
   "id": "h:41",
   "method": "invoke",
   "params": {
-    "definition": "extension:repo-tools/action:review@3",
+    "definition": {"owner":"repo-tools","role":"action","id":"review","revision":"3","contract_version":1},
     "invocation": "opaque-host-scope-7",
-    "budget": { "remaining_ms": 12000, "nested_calls": 256 },
+    "budget": { "remaining_ms": 12000, "nested_calls": 256, "depth": 0 },
     "input": { "change_ref": "artifact:change-9" }
   }
 }

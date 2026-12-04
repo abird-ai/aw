@@ -7,7 +7,6 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    io::{self, Write},
 };
 
 /// Latest authoring schema; schema 1 remains readable without an ordered Hook selection.
@@ -591,24 +590,7 @@ fn text(value: &str, max: usize) -> Result<(), ValidationError> {
 }
 
 fn encoded_bound(value: &impl Serialize) -> Result<(), ValidationError> {
-    struct Counter(usize);
-    impl Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > MAX_HARNESS_DEFINITION_BYTES - self.0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "harness encoding exceeds bound",
-                ));
-            }
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(Counter(0), value)
-        .map_err(|_| ValidationError("harness encoding exceeds its aggregate byte bound"))
+    crate::bounded_json::encoded_size(value, MAX_HARNESS_DEFINITION_BYTES).map(|_| ())
 }
 
 fn deserialize_settings<'de, D>(

@@ -67,6 +67,9 @@ pub enum Action {
 #[derive(Clone, Debug, clap::Args, Default)]
 #[group(skip)]
 pub struct Options {
+    /// Required wire ABI for the selected processes (default: 2). No probing or fallback.
+    #[arg(long = "extension-abi", value_name = "VERSION")]
+    pub abi: Option<u32>,
     /// Opt into one absolute external program: ID=/ABS/PROGRAM (no shell/PATH lookup).
     #[arg(long = "extension-process", value_name = "ID=/ABS/PROGRAM")]
     pub processes: Vec<String>,
@@ -111,7 +114,8 @@ fn approved_hook(value: &str) -> bool {
 }
 impl Options {
     pub fn is_empty(&self) -> bool {
-        self.processes.is_empty()
+        self.abi.is_none()
+            && self.processes.is_empty()
             && self.child_args.is_empty()
             && self.extension_tool_allow.is_empty()
             && self.hooks.is_empty()
@@ -120,6 +124,11 @@ impl Options {
     /// All host selections are checked before any child is spawned, provider
     /// call attempted, or durable Session opened.
     pub fn parsed(&self) -> Result<(Vec<Spec>, Selection, Selection)> {
+        if self.abi.is_some_and(|version| version != ABI) {
+            return Err(Error::Unavailable(
+                "selected Process Extension ABI is not implemented",
+            ));
+        }
         if self.processes.len() > MAX_SERVERS
             || self.extension_tool_allow.len() > 32
             || self.hooks.len() > MAX_SERVERS * MAX_HOOKS
@@ -786,6 +795,15 @@ mod tests {
     use super::*;
     #[test]
     fn option_grants_never_infer_execution() {
+        assert!(matches!(
+            Options {
+                abi: Some(3),
+                processes: vec!["x=/missing/never-probe".into()],
+                ..Default::default()
+            }
+            .parsed(),
+            Err(Error::Unavailable(_))
+        ));
         let opts = Options {
             extension_tool_allow: vec!["x:tool".into()],
             ..Options::default()
