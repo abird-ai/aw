@@ -348,6 +348,11 @@ impl NormalizedHarness {
     /// SHA-256 of canonical encoding with the definition schema's fixed domain.
     /// The digest describes metadata; it is not a revision reference or grant.
     pub fn digest(&self) -> Result<String, ValidationError> {
+        self.canonical_json_with_digest().map(|(_, digest)| digest)
+    }
+
+    /// Encode once when the caller needs both the canonical payload and its digest.
+    pub fn canonical_json_with_digest(&self) -> Result<(Vec<u8>, String), ValidationError> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         match self.0.definition_schema {
@@ -355,8 +360,9 @@ impl NormalizedHarness {
             2 => hash.update(b"aw.harness.definition.v2\0"),
             _ => return Err(ValidationError("unsupported harness definition schema")),
         }
-        hash.update(self.canonical_json()?);
-        Ok(format!("{:x}", hash.finalize()))
+        let bytes = self.canonical_json()?;
+        hash.update(&bytes);
+        Ok((bytes, format!("{:x}", hash.finalize())))
     }
 
     pub fn diff(&self, after: &Self) -> HarnessDiff {
@@ -733,9 +739,9 @@ mod tests {
             vec![definition.route.clone(), definition.toolset.clone()];
         definition.components[1].dependencies = vec![definition.context.clone()];
         let normalized = definition.clone().normalize().unwrap();
-        let canonical = normalized.canonical_json().unwrap();
+        let (canonical, digest) = normalized.canonical_json_with_digest().unwrap();
         assert_eq!(
-            normalized.digest().unwrap(),
+            digest,
             "be5a6cde60c2727621c7ad7cbc58493938c902e90ef92952ed7ddad1037f7352"
         );
         assert!(serde_json::from_slice::<serde_json::Value>(&canonical)

@@ -238,15 +238,10 @@ fn read_definition(store: &SessionStore, candidate: &Candidate) -> Result<Harnes
     let normalized = definition
         .normalize()
         .map_err(|_| Error::Storage("stored harness definition violates its contract"))?;
-    let canonical = normalized
-        .canonical_json()
+    let (canonical, digest) = normalized
+        .canonical_json_with_digest()
         .map_err(|_| Error::Storage("cannot encode stored harness definition"))?;
-    if canonical.as_slice() != bytes.as_slice()
-        || normalized
-            .digest()
-            .map_err(|_| Error::Storage("cannot digest harness definition"))?
-            != candidate.digest
-    {
+    if Zeroizing::new(canonical).as_slice() != bytes.as_slice() || digest != candidate.digest {
         return Err(Error::Storage(
             "harness definition differs from its immutable digest",
         ));
@@ -298,14 +293,10 @@ impl SessionStore {
         let normalized = definition
             .normalize()
             .map_err(|_| Error::Protocol("invalid harness definition"))?;
-        let digest = normalized
-            .digest()
-            .map_err(|_| Error::Protocol("invalid harness definition digest"))?;
-        let encoded = Zeroizing::new(
-            normalized
-                .canonical_json()
-                .map_err(|_| Error::Protocol("invalid harness definition encoding"))?,
-        );
+        let (encoded, digest) = normalized
+            .canonical_json_with_digest()
+            .map_err(|_| Error::Protocol("invalid harness definition encoding"))?;
+        let encoded = Zeroizing::new(encoded);
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let operation = host_operation::HostHarnessOperation::prepare(
