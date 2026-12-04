@@ -364,14 +364,15 @@ pub(crate) fn created(
     agent: AgentKey<'_>,
     parent: Option<AgentKey<'_>>,
 ) -> Result<()> {
-    created_with_fresh_sandbox(connection, agent, parent, None)
+    created_with_initial_state(connection, agent, parent, None, None)
 }
 
-pub(crate) fn created_with_fresh_sandbox(
+pub(crate) fn created_with_initial_state(
     connection: &Connection,
     agent: AgentKey<'_>,
     parent: Option<AgentKey<'_>>,
     fresh: Option<&crate::sandbox_owner::FreshSandbox>,
+    harness: Option<&crate::harness::Candidate>,
 ) -> Result<()> {
     validate(agent)?;
     let parent_ref = parent
@@ -408,8 +409,9 @@ pub(crate) fn created_with_fresh_sandbox(
         "INSERT INTO agent_state_current(
              domain_handle,identity_handle,project_handle,agent_handle,
              session_id,branch_id,owner_kind,owner_handle,title,rev,acl_rev,
-             lifecycle,admission,parent_agent_ref,created_at,updated_at
-         ) VALUES(?1,?2,?3,?4,?5,?6,'user',?7,?8,1,1,'open','open',?9,?10,?10)
+             lifecycle,admission,parent_agent_ref,created_at,updated_at,
+             desired_harness_revision,harness_binding_rev
+         ) VALUES(?1,?2,?3,?4,?5,?6,'user',?7,?8,1,1,'open','open',?9,?10,?10,?11,?11 IS NOT NULL)
          ON CONFLICT(session_id,branch_id) DO NOTHING",
         params![
             row.1,
@@ -421,7 +423,8 @@ pub(crate) fn created_with_fresh_sandbox(
             row.4,
             row.5,
             parent_ref,
-            row.6
+            row.6,
+            harness.map(crate::harness::Candidate::revision)
         ],
     ))?;
     if inserted == 1 {
@@ -446,6 +449,11 @@ pub(crate) fn created_with_fresh_sandbox(
 
     if fresh.is_some() {
         return Err(Error::Conflict("fresh Sandbox requires a new Agent"));
+    }
+    if harness.is_some() {
+        return Err(Error::Conflict(
+            "initial harness selection requires a new Agent",
+        ));
     }
     let existing: (String, String, String, String, String, Option<String>) =
         db(connection.query_row(

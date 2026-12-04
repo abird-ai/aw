@@ -2553,7 +2553,7 @@ pub(crate) fn create_agent_from_resolved_history_with_ids_in(
     access: AgentHistoryForkAccess,
     destination_owner: &PrincipalId,
     destination_workspace: &str,
-    ids: resources::SessionCandidateIds,
+    allocation: impl Into<resources::AgentAllocation>,
     fresh: Option<&crate::sandbox_owner::FreshSandbox>,
 ) -> Result<(crate::SessionInfo, crate::BranchInfo)> {
     authorize_fork_destination_in(
@@ -2571,7 +2571,7 @@ pub(crate) fn create_agent_from_resolved_history_with_ids_in(
             binding,
             destination_workspace,
             None,
-            ids,
+            allocation,
             fresh,
         )?;
     attach_resolved_history_to_destination_in(
@@ -2640,30 +2640,7 @@ pub(crate) fn create_agent_from_history_ref_in_project(
     access: AgentHistoryForkAccess,
     destination_owner: &PrincipalId,
     destination_workspace: &str,
-) -> Result<(crate::SessionInfo, crate::BranchInfo)> {
-    create_agent_from_history_ref_with_ids_in_project(
-        connection,
-        actor,
-        canonical_source,
-        title,
-        binding,
-        access,
-        destination_owner,
-        destination_workspace,
-        resources::mint_session_candidate_ids()?,
-    )
-}
-
-pub(crate) fn create_agent_from_history_ref_with_ids_in_project(
-    connection: &Connection,
-    actor: &PrincipalId,
-    canonical_source: &str,
-    title: &str,
-    binding: &SessionBinding,
-    access: AgentHistoryForkAccess,
-    destination_owner: &PrincipalId,
-    destination_workspace: &str,
-    ids: resources::SessionCandidateIds,
+    allocation: resources::AgentAllocation,
 ) -> Result<(crate::SessionInfo, crate::BranchInfo)> {
     crate::label(title, 160)?;
     crate::validate_binding(binding)?;
@@ -2677,7 +2654,7 @@ pub(crate) fn create_agent_from_history_ref_with_ids_in_project(
         access,
         destination_owner,
         destination_workspace,
-        ids,
+        allocation,
         None,
     )
 }

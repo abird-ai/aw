@@ -218,6 +218,516 @@ fn harness_definition() -> aw_control::HarnessDefinition {
     }
 }
 
+#[cfg(all(feature = "client", feature = "mcp-server"))]
+#[tokio::test]
+async fn created_agents_drive_their_first_selected_turn_through_shared_control() {
+    use aw::agent_lifecycle::{
+        fixed_creation_components, HostAgentActivation, HostAgentClose, HostAgentCreator,
+        RootAgentClose,
+    };
+    use aw_control::{
+        ActivateHarnessRequest, CreateAgentRequest, HarnessActivationBoundary,
+        PrepareHarnessRequest,
+    };
+    use rmcp::ServiceExt;
+    use serde_json::json;
+    struct Probe(
+        tokio::sync::mpsc::UnboundedSender<(String, String)>,
+        Arc<Notify>,
+    );
+    impl Provider for Probe {
+        fn supports_tools(&self) -> bool {
+            true
+        }
+        // The default stream_tools rejects any declarations. ToolMode::Off must
+        // remain off even for a provider that advertises Tool support.
+        fn stream<'a>(
+            &'a self,
+            msgs: &'a [Message],
+            _: &'a str,
+            sink: &'a mut DeltaSink<'_>,
+        ) -> CompletionFuture<'a> {
+            Box::pin(async move {
+                let prompt = msgs
+                    .iter()
+                    .find(|m| m.role == aw_agent_core::Role::System)
+                    .unwrap();
+                self.0
+                    .send((prompt.content.clone(), msgs.last().unwrap().content.clone()))
+                    .unwrap();
+                self.1.notified().await;
+                sink("custom result")?;
+                Ok(aw_agent_core::CompletionMeta {
+                    finish_reason: "stop".into(),
+                    usage: Default::default(),
+                })
+            })
+        }
+    }
+    let temp = Temp(std::env::temp_dir().join(format!(
+            "aw-create-driver-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+    aw_platform::ensure_private_dir(&temp.0).unwrap();
+    let store = SessionStore::open(&temp.0).unwrap();
+    let caller = PrincipalId::new("local").unwrap();
+    let stored = SessionBinding {
+        working_directory: temp.0.clone(),
+        tool_root: temp.0.clone(),
+        system_prompt: "unselected".into(),
+        profile_hint: "fixture".into(),
+        model_hint: "model".into(),
+        destination_fingerprint: "0".repeat(64),
+    };
+    let (s, b) = store.create(&caller, "origin", stored.clone()).unwrap();
+    let child_actor =
+        aw_store::stable_user_principal(&store.current_user(&caller).unwrap().user_id).unwrap();
+    let address = store.agent_binding(&caller, &s.id, &b.id).unwrap();
+    let project = format!(
+        "/d:{}/i:{}/p:{}",
+        address.domain_handle, address.identity_handle, address.project_handle
+    );
+    let root = AgentRef::new(format!("{project}/a:{}", address.agent_handle)).unwrap();
+    let (tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let options = AgentOptions::new("fixture", "model");
+    let release = Arc::new(Notify::new());
+    let seed = |actor: &PrincipalId| {
+        Agent::builder(
+            Arc::new(Probe(tx.clone(), release.clone())),
+            options.clone(),
+        )
+        .account(
+            aw_agent_core::AccountDescriptor::personal(
+                "fixture",
+                actor.clone(),
+                "local",
+                ["model".into()],
+            ),
+            actor.clone(),
+            "local",
+        )
+        .build()
+        .unwrap()
+    };
+    let mut agent = seed(&caller);
+    let child_selection = seed(&child_actor)
+        .provider_accounts()
+        .select(&child_actor, "fixture", "model")
+        .unwrap();
+    let selection = agent
+        .provider_accounts()
+        .select(&caller, "fixture", "model")
+        .unwrap();
+    let (view, journal) = store.activate(&caller, &s.id, &b.id).unwrap();
+    agent
+        .load_history(view.history, Some(Arc::new(journal)))
+        .unwrap();
+    agent
+        .bind_execution_owner(
+            store
+                .agent_execution_binding(&caller, root.as_str())
+                .unwrap(),
+        )
+        .unwrap();
+    let components = fixed_creation_components();
+    let base = aw_control::HarnessDefinition {
+        components: components.clone().into(),
+        context: components[0].component.clone(),
+        strategy: components[1].component.clone(),
+        route: components[2].component.clone(),
+        toolset: components[3].component.clone(),
+        definition_schema: 1,
+        name: "fixed".into(),
+        instructions: vec!["Default instructions".into()],
+        hooks: None,
+        settings: Default::default(),
+        limits: aw_control::HarnessLimits {
+            max_model_rounds: 1,
+            max_tool_calls: 0,
+            max_children: 64,
+            max_depth: 8,
+            max_output_bytes: 256,
+        },
+    };
+    let service = Service::from_store(store.clone());
+    let context = CallContext::from_trusted_host(&caller, root.as_str(), &project).unwrap();
+    let default = service
+        .harnesses()
+        .prepare(&context, "base", base.clone())
+        .unwrap();
+    let inventory = aw_host::FrozenComponents::new(
+        components.into(),
+        (selection.clone(), agent.tool_binding_authority()),
+    )
+    .unwrap();
+    let prepared = inventory.prepare(base.clone()).unwrap().prepared.unwrap();
+    service
+        .harnesses()
+        .bind_native(
+            &context,
+            root.as_str(),
+            default.revision.as_str(),
+            &prepared,
+            &mut agent,
+        )
+        .unwrap();
+    let owner =
+        actor_owner::Service::attach_for_agent(store.clone(), &s.id, &b.id, &agent).unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), caller.clone(), 8).unwrap());
+    router
+        .register_live_owner(root.as_str(), owner.clone(), agent.tool_binding_authority())
+        .unwrap();
+    let close = Arc::new(
+        RootAgentClose::new(
+            store.clone(),
+            caller.clone(),
+            root.as_str(),
+            owner,
+            None,
+            router.clone(),
+        )
+        .unwrap(),
+    );
+    let close = Arc::new(
+        HostAgentClose::new(store.clone(), caller.clone(), close, router.clone()).unwrap(),
+    );
+    let driver = close.start_driver(agent, selection).unwrap();
+    let activation = HostAgentActivation::new(
+        store.clone(),
+        child_actor.clone(),
+        child_selection,
+        options,
+        aw_tools_adapter::LocalToolOptions::new(temp.0.clone(), aw_tools_adapter::ToolMode::Off),
+        router.clone(),
+    )
+    .unwrap();
+    let creator = HostAgentCreator::new(
+        store.clone(),
+        caller.clone(),
+        root.as_str(),
+        stored,
+        "local",
+        activation,
+    )
+    .unwrap()
+    .with_default_harness(default.revision.clone());
+    let control = Arc::new(
+        Control::new(
+            service.clone(),
+            caller.clone(),
+            root.as_str().to_owned(),
+            project.clone(),
+            router.clone(),
+        )
+        .unwrap()
+        .with_creator(Arc::new(creator))
+        .unwrap()
+        .with_closer(close.clone())
+        .unwrap()
+        .with_harness_activator(driver.harness_activator().unwrap())
+        .unwrap(),
+    );
+
+    let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let port = control.clone();
+    let stdio = std::thread::spawn(move || {
+        headless::serve_stdio(&mut Driver(port), peer.try_clone().unwrap(), peer, false).unwrap()
+    });
+    let (r, w) = tokio::io::split(tokio::net::UnixStream::from_std(socket).unwrap());
+    let mut attached = aw_client::StdioClient::attach_to(r, w, &root)
+        .await
+        .unwrap();
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (r, w) = tokio::io::split(server_io);
+    let serving = tokio::spawn(
+        aw_mcp::server::ControlServer::new(control)
+            .unwrap()
+            .serve(r, w),
+    );
+    let mcp = rmcp::model::ClientConfig::new(
+        Default::default(),
+        rmcp::model::Implementation::new("aw-create", "1"),
+    )
+    .serve(client_io)
+    .await
+    .unwrap();
+    let key = |s: &str| OperationKey::new(s).unwrap();
+    let mut variant = base.clone();
+    variant.instructions = vec!["Custom instructions".into()];
+    let custom: aw_control::HarnessPrepareReceipt = serde_json::from_value(
+        mcp_call(
+            mcp.peer(),
+            "aw_harnesses_prepare",
+            json!({"operation_key":"variant","definition":variant}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        attached
+            .harnesses_get(&custom.revision)
+            .await
+            .unwrap()
+            .digest,
+        custom.digest
+    );
+    let activate = |target: AgentRef| ActivateHarnessRequest {
+        agent_ref: target,
+        revision: custom.revision.clone(),
+        expected_binding: 1.into(),
+        boundary: HarnessActivationBoundary::NextTurn,
+    };
+    attached
+        .harnesses_activate(key("root-variant"), activate(root.clone()))
+        .await
+        .unwrap();
+
+    // Default does not inherit the root's new revision. Only a fresh Send wakes
+    // this task-less child. The other child already has a committed initial task.
+    let first = attached
+        .create(key("new-default"), CreateAgentRequest::default())
+        .await
+        .unwrap();
+    assert!(router
+        .host_live_owner(first.agent_ref.as_str())
+        .unwrap()
+        .queue_list()
+        .unwrap()
+        .is_empty());
+    let args = json!({"operation_key":"new-custom","task":"park custom","harness_revision":custom.revision});
+    let second: aw_control::AgentView =
+        serde_json::from_value(mcp_call(mcp.peer(), "aw_agents_create", args).await).unwrap();
+    assert_ne!(first.agent_ref, second.agent_ref);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        ("Custom instructions".into(), "park custom".into())
+    );
+    let replay = CreateAgentRequest {
+        task: Some("park custom".into()),
+        harness_revision: Some(custom.revision.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        attached
+            .create(key("new-custom"), replay.clone())
+            .await
+            .unwrap()
+            .agent_ref,
+        second.agent_ref
+    );
+    assert!(attached
+        .create(
+            key("new-custom"),
+            CreateAgentRequest {
+                harness_revision: None,
+                ..replay
+            }
+        )
+        .await
+        .is_err());
+    // Both share the original physical-root execution fence. Settle the initial
+    // task before sending the other child its first Input.
+    for (child, revision) in [
+        (&second.agent_ref, &custom.revision),
+        (&first.agent_ref, &default.revision),
+    ] {
+        if child == &first.agent_ref {
+            attached
+                .send(
+                    key("drive-default"),
+                    SendTextRequest {
+                        agent_ref: child.clone(),
+                        text: "park default".into(),
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), entered.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ("Default instructions".into(), "park default".into())
+            );
+        }
+        let turn = TurnRef::new(format!("{}/t:1", child.as_str())).unwrap();
+        assert_eq!(
+            attached
+                .job(&turn)
+                .await
+                .unwrap()
+                .observation
+                .unwrap()
+                .status,
+            TurnStatus::Running
+        );
+        let pin = attached
+            .harnesses_for_turn(&turn)
+            .await
+            .unwrap()
+            .binding
+            .unwrap();
+        assert_eq!(&pin.revision, revision);
+        assert_eq!(pin.binding_revision.get(), 1);
+        if child == &second.agent_ref {
+            release.notify_one();
+        } else {
+            let cancelled = mcp_call(
+                mcp.peer(),
+                "aw_jobs_cancel",
+                json!({"operation_key":"cancel-default","execution_ref":turn}),
+            )
+            .await;
+            assert_eq!(cancelled["state"], "applied");
+        }
+        let child_owner = router.host_live_owner(child.as_str()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let queue = child_owner.queue_list().unwrap();
+                assert_eq!(queue.len(), 1);
+                if queue[0].state == QueueState::Settled {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let observed = attached.job(&turn).await.unwrap().observation.unwrap();
+        if child == &second.agent_ref {
+            assert_eq!(observed.status, TurnStatus::Completed);
+            assert_eq!(observed.result.unwrap().answer, "custom result");
+        } else {
+            assert_eq!(observed.status, TurnStatus::Cancelled);
+        }
+        // The advertised activation capability belongs to the root, not every live child.
+        assert!(attached
+            .harnesses_activate(key("no-child-activate"), activate(child.clone()))
+            .await
+            .is_err());
+        assert!(attached
+            .operation(&key("no-child-activate"))
+            .await
+            .unwrap()
+            .operation
+            .is_none());
+        close.close(child.as_str(), None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while router.has_live_owner(child.as_str()).unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert!(entered.try_recv().is_err());
+
+    let closed = attached
+        .create(key("new-default"), CreateAgentRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(closed.lifecycle, aw_control::AgentLifecycle::Closed);
+    assert!(!router.has_live_owner(first.agent_ref.as_str()).unwrap());
+
+    // A durable candidate is not proof of installed code. Neither publication
+    // nor a same-key retry may let an unbound worker take this task.
+    let missing = base.route.clone();
+    let mut absent = base;
+    absent.repin_component(&missing, "absent").unwrap();
+    let absent = attached
+        .harnesses_prepare(key("missing"), PrepareHarnessRequest { definition: absent })
+        .await
+        .unwrap();
+    let req = CreateAgentRequest {
+        task: Some("must not dispatch".into()),
+        harness_revision: Some(absent.revision.clone()),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        assert!(
+            matches!(attached.create(key("held"), req.clone()).await, Err(aw_client::Error::Control(e)) if e.code == ErrorCode::Unavailable)
+        );
+    }
+    let Some(OperationView::AgentsCreate(fact)) =
+        attached.operation(&key("held")).await.unwrap().operation
+    else {
+        panic!()
+    };
+    assert_eq!(fact.state, aw_control::AgentCreateState::Applied);
+    let held = fact.agent_ref.unwrap();
+    assert!(!router.has_live_owner(held.as_str()).unwrap());
+    let held_binding = store
+        .agent_execution_binding(&caller, held.as_str())
+        .unwrap();
+    let initial = store
+        .agent_created_initial_task(&caller, held.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .actor_queue_fact(&child_actor, held_binding.session_id(), &initial)
+            .unwrap()
+            .state,
+        QueueState::Pending
+    );
+    assert_eq!(
+        attached
+            .harnesses_binding(&held)
+            .await
+            .unwrap()
+            .binding
+            .unwrap()
+            .revision,
+        absent.revision
+    );
+    assert!(attached
+        .job(&TurnRef::new(format!("{}/t:1", held.as_str())).unwrap())
+        .await
+        .unwrap()
+        .observation
+        .is_none());
+    // A nonexistent/private revision cannot publish even the child or its initial
+    // binding. Task custody has its original rejection, never a task-less fallback.
+    let denied = CreateAgentRequest {
+        harness_revision: Some(aw_control::HarnessRevisionRef::new("not-a-candidate").unwrap()),
+        ..req
+    };
+    assert!(
+        matches!(attached.create(key("denied"), denied.clone()).await, Err(aw_client::Error::Control(e)) if e.code == ErrorCode::PermissionDenied)
+    );
+    let Some(OperationView::AgentsCreate(fact)) =
+        attached.operation(&key("denied")).await.unwrap().operation
+    else {
+        panic!()
+    };
+    assert_eq!(fact.state, aw_control::AgentCreateState::Rejected);
+    assert!(fact.agent_ref.is_none());
+    // Rejected custody is terminal. Neither an identical retry nor removing
+    // the task/revision can turn it into a new publication or provider call.
+    for retry in [denied, CreateAgentRequest::default()] {
+        assert!(attached.create(key("denied"), retry).await.is_err());
+        assert_eq!(
+            attached.operation(&key("denied")).await.unwrap().operation,
+            Some(OperationView::AgentsCreate(fact.clone()))
+        );
+    }
+    assert!(entered.try_recv().is_err());
+    mcp.cancel().await.unwrap();
+    serving.await.unwrap().unwrap();
+    drop(attached);
+    stdio.join().unwrap();
+    driver.shutdown().unwrap();
+}
+
 #[tokio::test]
 async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn() {
     let temp = Temp(std::env::temp_dir().join(format!(

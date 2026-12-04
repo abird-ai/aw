@@ -97,7 +97,9 @@ impl Agents<'_> {
         let snapshot = self
             .store
             .agent_create(context.caller, &creation, request)?;
-        activation.activate(&snapshot.canonical_ref)?;
+        if snapshot.lifecycle == AgentLifecycle::Open {
+            activation.activate(&snapshot.canonical_ref)?;
+        }
         Ok(snapshot)
     }
 
@@ -117,7 +119,10 @@ impl Agents<'_> {
     ) -> Result<AgentSnapshot> {
         let snapshot =
             self.publish_keyed(context, operation_key, request, config, activation.actor())?;
-        activation.activate(&snapshot.canonical_ref)?;
+        // A factual creation replay cannot reopen a closing or closed Agent.
+        if snapshot.lifecycle == AgentLifecycle::Open {
+            activation.activate(&snapshot.canonical_ref)?;
+        }
         Ok(snapshot)
     }
 

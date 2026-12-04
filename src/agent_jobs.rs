@@ -159,6 +159,14 @@ pub struct Router {
     revision_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerInstall {
+    Replace,
+    IfAbsent,
+    /// Driver startup decides whether the original creation task warrants a wake.
+    DriverIfAbsent,
+}
+
 #[derive(Clone)]
 enum Target {
     Agent {
@@ -374,8 +382,15 @@ impl Router {
         wake_authority: ToolBindingAuthority,
         jobs: Option<&Arc<JobRuntime>>,
     ) -> Result<()> {
-        self.install_live_owner(canonical, owner, wake, wake_authority, jobs, false)
-            .map(|_| ())
+        self.install_live_owner(
+            canonical,
+            owner,
+            wake,
+            wake_authority,
+            jobs,
+            OwnerInstall::Replace,
+        )
+        .map(|_| ())
     }
 
     /// Reconstructible host/runtime activation may race exact replay. Install
@@ -389,7 +404,14 @@ impl Router {
         wake: Option<Arc<dyn LiveAgentWake>>,
         wake_authority: ToolBindingAuthority,
     ) -> Result<bool> {
-        self.install_live_owner(canonical_agent_ref, owner, wake, wake_authority, None, true)
+        self.install_live_owner(
+            canonical_agent_ref,
+            owner,
+            wake,
+            wake_authority,
+            None,
+            OwnerInstall::IfAbsent,
+        )
     }
 
     fn service_binding(
@@ -433,8 +455,9 @@ impl Router {
         wake: Option<Arc<dyn LiveAgentWake>>,
         wake_authority: ToolBindingAuthority,
         jobs: Option<&Arc<JobRuntime>>,
-        if_absent: bool,
+        mode: OwnerInstall,
     ) -> Result<bool> {
+        let if_absent = mode != OwnerInstall::Replace;
         let binding = self.service_binding(canonical, &owner)?;
         if if_absent && self.has_live_owner(canonical)? {
             return Ok(false);
@@ -464,7 +487,9 @@ impl Router {
         let replaced = owners.insert(canonical.into(), live.clone());
         drop(owners);
         drop(replaced);
-        if let Err(error) = self.reconcile_owner_inputs(canonical, &live, true) {
+        if let Err(error) =
+            self.reconcile_owner_inputs(canonical, &live, mode != OwnerInstall::DriverIfAbsent)
+        {
             // Never remove a racing replacement, even with the very same Service.
             self.clear_registration(canonical, |live| {
                 live.is_some_and(|l| Arc::ptr_eq(&l.registration, &registration))

@@ -87,6 +87,10 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    pub(super) fn revision(&self) -> &str {
+        &self.revision
+    }
+
     /// Read the authorized immutable graph outside the Store lock. A pin alone
     /// cannot prove State continuity or compatibility between writers.
     pub(super) fn declares_state(&self, store: &SessionStore) -> Result<bool> {
@@ -132,13 +136,48 @@ pub(super) fn candidate_in(
     scope: &Scope,
     revision: &str,
 ) -> Result<Candidate> {
+    candidate_for_owner_project_in(
+        connection,
+        caller,
+        &scope.user,
+        scope.agent_ref.project_ref(),
+        revision,
+    )
+}
+
+/// The destination Agent does not exist yet. Use its already authorized Project
+/// and the caller's stable identity, with the same original-candidate View check.
+pub(super) fn creation_candidate_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    project: &crate::agent_host::ProjectRef,
+    revision: &HarnessRevisionRef,
+) -> Result<Candidate> {
+    let user = user_for_principal(connection, caller)?
+        .ok_or(Error::Denied("harness caller is unavailable"))?;
+    candidate_for_owner_project_in(
+        connection,
+        caller,
+        &user,
+        &project.canonical(),
+        revision.as_str(),
+    )
+}
+
+fn candidate_for_owner_project_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    user: &str,
+    project: &str,
+    revision: &str,
+) -> Result<Candidate> {
     HarnessRevisionRef::new(revision)
         .map_err(|_| Error::Protocol("invalid harness revision reference"))?;
     let candidate = db(connection
         .query_row(
             "SELECT revision,session_id,branch_id,digest,payload_ref_1,payload_ref_2,payload_bytes
          FROM harness_candidates WHERE revision=?1 AND owner_user_id=?2 AND project_ref=?3",
-            params![revision, scope.user, scope.agent_ref.project_ref()],
+            params![revision, user, project],
             |row| {
                 Ok(Candidate {
                     revision: row.get(0)?,
@@ -165,9 +204,7 @@ pub(super) fn candidate_in(
         connection,
         agent_owner::AgentKey::new(&candidate.session, &candidate.branch),
     )?;
-    if source_ref.rsplit_once("/a:").map(|(project, _)| project)
-        != Some(scope.agent_ref.project_ref())
-    {
+    if source_ref.rsplit_once("/a:").map(|(project, _)| project) != Some(project) {
         return Err(Error::Storage(
             "harness Project differs from its original scope",
         ));

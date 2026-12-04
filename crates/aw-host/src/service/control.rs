@@ -1084,6 +1084,7 @@ fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control:
 
 fn create_request(request: &aw_control::CreateAgentRequest) -> aw_store::AgentCreateRequest {
     aw_store::AgentCreateRequest {
+        harness_revision: request.harness_revision.clone(),
         from: request
             .from
             .as_ref()

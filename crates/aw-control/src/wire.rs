@@ -323,6 +323,9 @@ pub enum AgentSandboxSelection {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateAgentRequest {
+    /// Exact initial candidate; omission keeps the host's configured creation default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_revision: Option<HarnessRevisionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<AgentHistorySource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2550,6 +2553,7 @@ mod tests {
         }
 
         let creation = CreateAgentRequest {
+            harness_revision: Some(HarnessRevisionRef::new("chosen").unwrap()),
             from: Some(AgentHistorySource::Agent(
                 AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap(),
             )),

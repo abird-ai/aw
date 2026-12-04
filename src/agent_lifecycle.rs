@@ -4,7 +4,9 @@
 //! `SessionStore`, current-Turn cancellation remains in `actor_owner`, finite
 //! work remains in `JobRuntime`, and live routing remains in `agent_jobs`.
 
+mod creation_harness;
 mod driver;
+pub use creation_harness::fixed_creation_components;
 pub use driver::BoundAgentDriver;
 #[cfg(all(test, feature = "mcp-server"))]
 mod driver_tests;
@@ -12,7 +14,7 @@ mod driver_tests;
 use crate::{actor_owner, agent_jobs, Error, PrincipalId, Result};
 use aw_agent_core::{
     Agent, AgentExecutionBinding, AgentOptions, CancellationToken, InvocationScope,
-    ProviderSelection, ToolEffect,
+    ProviderSelection,
 };
 use aw_store::{
     AgentCreateRequest, AgentLifecycle, AgentSnapshot, QueueState, SessionBinding, SessionStore,
@@ -614,6 +616,12 @@ pub struct HostAgentActivation {
     source_host: Option<aw_host::source_git::GitNativeSourceHost>,
 }
 
+#[derive(Clone, Copy)]
+enum StartupWake {
+    Explicit,
+    Created,
+}
+
 impl HostAgentActivation {
     pub fn new(
         store: SessionStore,
@@ -623,13 +631,20 @@ impl HostAgentActivation {
         tools: aw_tools_adapter::LocalToolOptions,
         router: Arc<agent_jobs::Router>,
     ) -> Result<Self> {
-        if options.profile != selection.identity().account_id
+        if !store.shares_owner(router.event_store()) {
+            return Err(Error::Denied(
+                "creation Router belongs to another Store owner",
+            ));
+        }
+        if actor != selection.identity().actor
+            || options.profile != selection.identity().account_id
             || options.model != selection.identity().model
         {
             return Err(Error::Denied(
                 "host Agent options must match the trusted provider selection",
             ));
         }
+        let router = Arc::new(router.for_actor(actor.clone()));
         Ok(Self {
             store,
             actor,
@@ -680,32 +695,15 @@ impl HostAgentActivation {
         mut tools: aw_tools_adapter::LocalToolOptions,
     ) -> Result<aw_tools_adapter::ConfiguredLocalTools> {
         // The child's exact-actor facade must never retarget its parent's runtime.
+        let jobs_enabled = tools.agent_jobs.is_installed()?;
+        let events_enabled = tools.events.is_installed()?;
         tools.agent_jobs = Default::default();
-        tools.agent_jobs.replace(self.router.clone())?;
-        let event_slot = Arc::new(aw_tools_adapter::events::EventRouterSlot::default());
-        event_slot.replace(self.router.clone())?;
-        tools.events = event_slot;
-        tools.allow_wake = true;
-        if self.selection.supports_tools()
-            && !tools
-                .selected_tools
-                .iter()
-                .any(|name| name == "jobs_subscribe")
-            && (tools.mode == aw_tools_adapter::ToolMode::Off || !tools.selected_tools.is_empty())
-        {
-            tools.selected_tools.push("jobs_subscribe".into());
+        tools.events = Default::default();
+        if jobs_enabled {
+            tools.agent_jobs.replace(self.router.clone())?;
         }
-        if self.selection.supports_tools()
-            && (tools.mode == aw_tools_adapter::ToolMode::Off || !tools.selected_tools.is_empty())
-        {
-            for name in [
-                aw_tools_adapter::events::EVENTS_PUBLISH,
-                aw_tools_adapter::events::EVENTS_SUBSCRIBE,
-            ] {
-                if !tools.selected_tools.iter().any(|selected| selected == name) {
-                    tools.selected_tools.push(name.into());
-                }
-            }
+        if events_enabled {
+            tools.events.replace(self.router.clone())?;
         }
 
         aw_tools_adapter::configure_with_runtime(builder, self.actor.clone(), &tools)
@@ -714,7 +712,7 @@ impl HostAgentActivation {
     /// Returns Some only when this call installed the live runtime. Exact
     /// create replay returns None when the canonical Agent is already live.
     pub fn activate(&self, canonical_ref: &str) -> Result<Option<ActivatedHostAgent>> {
-        self.activate_in(canonical_ref, None)
+        self.activate_in(canonical_ref, None, StartupWake::Explicit)
     }
 
     /// Explicit Manage-authorized opening of an existing source-bearing
@@ -726,13 +724,18 @@ impl HostAgentActivation {
         manager: &PrincipalId,
         expected_rev: u64,
     ) -> Result<Option<ActivatedHostAgent>> {
-        self.activate_in(canonical_ref, Some((manager, expected_rev)))
+        self.activate_in(
+            canonical_ref,
+            Some((manager, expected_rev)),
+            StartupWake::Explicit,
+        )
     }
 
     fn activate_in(
         &self,
         canonical_ref: &str,
         source_open: Option<(&PrincipalId, u64)>,
+        wake: StartupWake,
     ) -> Result<Option<ActivatedHostAgent>> {
         let binding = self.binding_for(canonical_ref)?;
         if self.router.has_live_owner(canonical_ref)? {
@@ -766,6 +769,14 @@ impl HostAgentActivation {
             ));
         }
         let legacy = if native_source {
+            // This driver does not attest a selected native source composition.
+            // Refuse before any explicit admission opening, never fall back.
+            self.store.check_current_harness(
+                &self.actor,
+                &binding.session_id,
+                &binding.branch_id,
+                None,
+            )?;
             None
         } else {
             Some(
@@ -782,6 +793,7 @@ impl HostAgentActivation {
         let mut tools = self.tools.clone();
         tools.root = session.binding.tool_root.clone();
         let builder = Agent::builder_from_selection(self.selection.clone(), options);
+        let ceiling = builder.tool_policy_snapshot();
         #[cfg(feature = "workspace")]
         let (mut agent, job_runtime, source) = match &self.source_host {
             Some(host) => {
@@ -814,11 +826,7 @@ impl HostAgentActivation {
         agent.load_history(view.history, Some(Arc::new(journal)))?;
         agent.bind_execution_owner(execution)?;
         if !native_source {
-            agent.permit_host_capability(
-                self.actor.clone(),
-                "jobs_subscribe",
-                &ToolEffect::Control,
-            )?;
+            creation_harness::install(self, canonical_ref, &ceiling, &mut agent)?;
         }
 
         let owner = match source {
@@ -834,6 +842,16 @@ impl HostAgentActivation {
                 &agent,
             )?,
         };
+        let wake = match wake {
+            StartupWake::Explicit => true,
+            StartupWake::Created => match self
+                .store
+                .agent_created_initial_task(&self.actor, canonical_ref)?
+            {
+                None => false,
+                Some(id) => owner.queue_fact(&id)?.state == QueueState::Pending,
+            },
+        };
         let close = Arc::new(RootAgentClose::new(
             self.store.clone(),
             self.actor.clone(),
@@ -842,7 +860,7 @@ impl HostAgentActivation {
             job_runtime,
             self.router.clone(),
         )?);
-        driver::activate(agent, self.selection.clone(), close)
+        driver::activate(agent, self.selection.clone(), close, wake)
     }
 }
 
@@ -852,7 +870,8 @@ impl aw_host::service::AgentActivator for HostAgentActivation {
     }
 
     fn activate(&self, canonical_ref: &str) -> Result<()> {
-        HostAgentActivation::activate(self, canonical_ref).map(|_| ())
+        self.activate_in(canonical_ref, None, StartupWake::Created)
+            .map(|_| ())
     }
 }
 
@@ -865,6 +884,7 @@ pub struct HostAgentCreator {
     binding: SessionBinding,
     execution_site: String,
     activation: HostAgentActivation,
+    default_harness: Option<aw_control::HarnessRevisionRef>,
 }
 
 impl HostAgentCreator {
@@ -876,6 +896,11 @@ impl HostAgentCreator {
         execution_site: impl Into<String>,
         activation: HostAgentActivation,
     ) -> Result<Self> {
+        if !store.shares_owner(&activation.store) {
+            return Err(Error::Denied(
+                "creation and activation require the same Store owner",
+            ));
+        }
         let current_agent_ref = current_agent_ref.into();
         let current = store.agent_get(&caller, &current_agent_ref)?;
         current.sandbox_ref.as_ref().ok_or(Error::Storage(
@@ -904,7 +929,22 @@ impl HostAgentCreator {
             binding,
             execution_site,
             activation,
+            default_harness: None,
         })
+    }
+
+    /// Trusted creation default, not inheritance from the current Agent. Its exact
+    /// revision participates in the original create fingerprint just like an explicit pin.
+    pub fn with_default_harness(mut self, revision: aw_control::HarnessRevisionRef) -> Self {
+        self.default_harness = Some(revision);
+        self
+    }
+
+    fn initial_request(&self, mut request: AgentCreateRequest) -> AgentCreateRequest {
+        if request.harness_revision.is_none() {
+            request.harness_revision.clone_from(&self.default_harness);
+        }
+        request
     }
 
     pub fn create(&self, request_id: &str, request: AgentCreateRequest) -> Result<AgentSnapshot> {
@@ -916,7 +956,7 @@ impl HostAgentCreator {
         self.service.agents().create(
             &context,
             request_id,
-            request,
+            self.initial_request(request),
             aw_host::service::AgentCreateConfig {
                 binding: &self.binding,
                 execution_site: &self.execution_site,
@@ -938,7 +978,7 @@ impl HostAgentCreator {
         self.service.agents().create_keyed(
             &context,
             operation_key,
-            request,
+            self.initial_request(request),
             aw_host::service::AgentCreateConfig {
                 binding: &self.binding,
                 execution_site: &self.execution_site,
@@ -4050,7 +4090,6 @@ mod tests {
             .select(&child_owner, "fixture", "model")
             .unwrap();
         let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
-        let child_router = Arc::new(router.for_actor(child_owner.clone()));
         let activation = HostAgentActivation::new(
             store.clone(),
             child_owner.clone(),
@@ -4060,7 +4099,7 @@ mod tests {
                 state_dir.clone(),
                 aw_tools_adapter::ToolMode::Off,
             ),
-            child_router,
+            router.clone(),
         )
         .unwrap();
         let service = aw_host::Service::from_store(store.clone());
@@ -4550,6 +4589,7 @@ mod tests {
         let wire_create = aw_control::Request::new(
             aw_control::RequestId::new("keyed-create").unwrap(),
             aw_control::Call::AgentsCreate(aw_control::CreateAgentRequest {
+                harness_revision: None,
                 from: None,
                 project_ref: None,
                 title: Some("keyed task child".into()),

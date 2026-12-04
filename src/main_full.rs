@@ -4828,6 +4828,7 @@ fn parse_agent_create_request(params: &serde_json::Value) -> Result<aw_store::Ag
         }
     };
     Ok(aw_store::AgentCreateRequest {
+        harness_revision: None, // Legacy constructor has no harness selector.
         from: agent_create_optional_string(params, "from")?,
         project: agent_create_optional_string(params, "project")?,
         title: agent_create_optional_string(params, "title")?,
@@ -4849,14 +4850,13 @@ impl StdioAgentCreatePort {
             self.store.clone(),
             self.account_selector.as_deref(),
         )?;
-        let child_router = std::sync::Arc::new(self.router.for_actor(child_actor.clone()));
         let activation = aw::agent_lifecycle::HostAgentActivation::new(
             self.store.clone(),
             child_actor,
             configured.selection,
             configured.options,
             self.tools.clone(),
-            child_router,
+            self.router.clone(),
         )?;
         aw::agent_lifecycle::HostAgentCreator::new(
             self.store.clone(),

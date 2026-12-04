@@ -493,6 +493,7 @@ pub(super) fn activate(
     agent: Agent,
     selection: ProviderSelection,
     close: Arc<RootAgentClose>,
+    wake_on_start: bool,
 ) -> Result<Option<ActivatedHostAgent>> {
     verify_receiver(&close, &agent)?;
     let (wake, receiver) = channel();
@@ -502,13 +503,15 @@ pub(super) fn activate(
         Some(wake.clone()),
         agent.tool_binding_authority(),
         close.jobs.as_ref(),
-        true,
+        agent_jobs::OwnerInstall::DriverIfAbsent,
     )? {
         return Ok(None);
     }
     let driver =
         BoundAgentDriver::spawn_registered(agent, selection, close, wake.clone(), receiver, None)?;
-    agent_jobs::LiveAgentWake::wake(wake.as_ref())?;
+    if wake_on_start {
+        agent_jobs::LiveAgentWake::wake(wake.as_ref())?;
+    }
     Ok(Some(driver.detach()))
 }
 

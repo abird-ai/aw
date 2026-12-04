@@ -119,6 +119,9 @@ pub enum AgentSandboxSelection {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCreateRequest {
+    /// Desired selection only. Never evidence of installation or execution authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_revision: Option<aw_control::HarnessRevisionRef>,
     #[serde(default)]
     pub from: Option<String>,
     #[serde(default)]
@@ -301,7 +304,7 @@ fn agent_create_fingerprint(
         .task
         .as_deref()
         .map(|task| format!("{:x}", Sha256::digest(task.as_bytes())));
-    let semantic = serde_json::json!({
+    let mut semantic = serde_json::json!({
         "version":1,
         "current_agent":context.current_agent_ref,
         "from":canonical_source,
@@ -314,6 +317,10 @@ fn agent_create_fingerprint(
         "binding":context.binding,
         "execution_site":context.execution_site,
     });
+    // Keep the original fingerprint for unselected creation, including old receipts.
+    if let Some(revision) = &request.harness_revision {
+        semantic["harness_revision"] = revision.as_str().into();
+    }
     let encoded = serde_json::to_vec(&semantic)
         .map_err(|_| Error::Storage("cannot encode Agent create fingerprint"))?;
     let mut hash = Sha256::new();
@@ -1001,6 +1008,35 @@ impl SessionStore {
         self.agent_create_in(actor, context, request, None)
     }
 
+    /// Original Queue ID from this Agent's immutable publication, not a live wake grant.
+    pub fn agent_created_initial_task(
+        &self,
+        actor: &PrincipalId,
+        reference: &str,
+    ) -> Result<Option<String>> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let (session, branch) = key_for_ref_in(&tx, reference)?;
+        agent_owner::authorize_permission(
+            &tx,
+            actor,
+            agent_owner::AgentKey::new(&session, &branch),
+            AgentPermission::Manage,
+        )?;
+        let mut query = db(tx.prepare(
+            "SELECT json_extract(data_json,'$.initial_task') FROM audit
+             WHERE session_id=?1 AND action='agent.created' AND json_extract(data_json,'$.branch_id')=?2
+             AND json_extract(data_json,'$.ref')=?3 LIMIT 2",
+        ))?;
+        let mut rows = db(query.query(params![session, branch, reference]))?;
+        let first = db(rows.next())?.ok_or(Error::Storage("missing original Agent publication"))?;
+        let task = db(first.get(0))?;
+        if db(rows.next())?.is_some() {
+            return Err(Error::Storage("duplicate original Agent publication"));
+        }
+        Ok(task)
+    }
+
     /// Canonical keyed creation, sharing send/cancel's caller and origin scope.
     /// Publication and task preparation retain their original custody owners.
     pub fn host_agent_create(
@@ -1358,8 +1394,15 @@ impl SessionStore {
         };
 
         let mut connection = self.connection().map_err(&reject_precommit)?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))
-            .map_err(&reject_precommit)?;
+        let begin = db(connection.transaction_with_behavior(TransactionBehavior::Immediate));
+        // Task rejection/uncertainty re-enters the Store. Release the original
+        // connection before settling its preparation, including on begin failure.
+        if begin.is_err() {
+            let error = begin.expect_err("failed transaction");
+            drop(connection);
+            return Err(reject_precommit(error));
+        }
+        let tx = begin?;
         let publication = (|| -> Result<String> {
             if let Some(operation) = &host_operation {
                 operation.authorize_in(&tx)?;
@@ -1388,10 +1431,25 @@ impl SessionStore {
             }
 
             authorize_project_create(&tx, actor, &selected_project)?;
-            let candidate_ids = prepared_task
-                .as_ref()
-                .map(|(_, _, preparation, _)| preparation.candidate.agent_ids())
-                .transpose()?;
+            let allocation = resources::AgentAllocation {
+                ids: match &prepared_task {
+                    Some((_, _, preparation, _)) => preparation.candidate.agent_ids()?,
+                    None => resources::mint_session_candidate_ids()?,
+                },
+                harness: request
+                    .harness_revision
+                    .as_ref()
+                    .map(|revision| {
+                        crate::harness::creation_candidate_in(
+                            &tx,
+                            actor,
+                            &selected_project,
+                            revision,
+                        )
+                    })
+                    .transpose()?,
+            };
+            let owner = stable_user_principal(&selected_project.identity)?;
             let (session, branch) =
                 if let Some((canonical_source, source_is_agent, _)) = source.as_ref() {
                     let fork_access = match &request.access {
@@ -1408,53 +1466,28 @@ impl SessionStore {
                             ))
                         }
                     };
-                    let destination_owner = stable_user_principal(&selected_project.identity)?;
-                    if let Some(ids) = candidate_ids {
-                        history_owner::create_agent_from_history_ref_with_ids_in_project(
-                            &tx,
-                            actor,
-                            canonical_source,
-                            title,
-                            &context.binding,
-                            fork_access,
-                            &destination_owner,
-                            &selected_project.project,
-                            ids,
-                        )?
-                    } else {
-                        history_owner::create_agent_from_history_ref_in_project(
-                            &tx,
-                            actor,
-                            canonical_source,
-                            title,
-                            &context.binding,
-                            fork_access,
-                            &destination_owner,
-                            &selected_project.project,
-                        )?
-                    }
+                    history_owner::create_agent_from_history_ref_in_project(
+                        &tx,
+                        actor,
+                        canonical_source,
+                        title,
+                        &context.binding,
+                        fork_access,
+                        &owner,
+                        &selected_project.project,
+                        allocation,
+                    )?
                 } else {
-                    let owner = stable_user_principal(&selected_project.identity)?;
-                    if let Some(ids) = candidate_ids {
-                        resources::create_in_workspace_with_ids_tx(
-                            &tx,
-                            &owner,
-                            title,
-                            &context.binding,
-                            &selected_project.project,
-                            None,
-                            ids,
-                        )?
-                    } else {
-                        resources::create_in_workspace_tx(
-                            &tx,
-                            &owner,
-                            title,
-                            &context.binding,
-                            &selected_project.project,
-                            None,
-                        )?
-                    }
+                    resources::create_in_workspace_with_ids_and_sandbox_tx(
+                        &tx,
+                        &owner,
+                        title,
+                        &context.binding,
+                        &selected_project.project,
+                        None,
+                        allocation,
+                        None,
+                    )?
                 };
 
             let selected_sandbox = crate::sandbox_owner::select_initial_agent_sandbox(
@@ -1480,7 +1513,6 @@ impl SessionStore {
                         "published Agent identity differs from prepared candidate",
                     ));
                 }
-                let owner = stable_user_principal(&selected_project.identity)?;
                 preparation
                     .initial_task()?
                     .publish_in(&tx, &owner, &session.id, &branch.id)?;
@@ -1493,6 +1525,13 @@ impl SessionStore {
                 params![session.id, branch.id],
                 |row| row.get::<_, String>(0),
             ))?;
+            if request.harness_revision.is_some() {
+                // Authorize the constructed destination with its final ACL, before
+                // publication. No existing-Agent binding or readiness transition.
+                crate::harness::authorize_origin(&tx, actor, &canonical, true)?;
+                let target = agent_owner::AgentKey::new(&session.id, &branch.id);
+                agent_owner::authorize_permission(&tx, actor, target, AgentPermission::Manage)?;
+            }
             let public_creation = serde_json::json!({
                 "branch_id":branch.id,
                 "ref":canonical,
@@ -1538,10 +1577,12 @@ impl SessionStore {
             Ok(canonical) => canonical,
             Err(error) => {
                 drop(tx);
+                drop(connection);
                 return Err(reject_precommit(error));
             }
         };
         if let Err(error) = db(tx.commit()) {
+            drop(connection);
             if let Some((parent_session, parent_branch, preparation, _)) = &prepared_task {
                 return Err(mark_agent_create_preparation_unknown(
                     self,
@@ -2329,6 +2370,67 @@ mod tests {
         assert!(!after
             .iter()
             .any(|candidate| candidate.title == "must not publish"));
+    }
+
+    #[test]
+    fn initial_selection_is_part_of_the_fresh_or_forked_row() {
+        let temp = PrivateTemp::new();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let (session, _, origin) = crate::harness_binding::tests::create(&store, &actor, &temp.0);
+        let context = AgentCreateContext {
+            current_project_ref: store.agent_get(&actor, &origin).unwrap().project_ref,
+            current_agent_ref: Some(origin.clone()),
+            binding: session.binding,
+            auto_sandbox_ref: None,
+            request_id: None,
+            execution_site: "local".into(),
+        };
+        let candidate = store
+            .host_harness_prepare(
+                &actor,
+                &origin,
+                "prepare",
+                crate::harness_binding::tests::definition(),
+            )
+            .unwrap();
+        // Witness the INSERT itself, not merely the final projection. Creation
+        // is neither an existing-row adoption nor an extra binding event.
+        store.connection().unwrap().execute_batch(
+            "CREATE TRIGGER selected_at_birth BEFORE INSERT ON agent_state_current
+             WHEN NEW.desired_harness_revision IS NULL OR NEW.harness_binding_rev<>1
+             BEGIN SELECT RAISE(ABORT,'missing initial selection'); END;
+             CREATE TRIGGER no_bind_update BEFORE UPDATE OF desired_harness_revision,harness_binding_rev ON agent_state_current
+             BEGIN SELECT RAISE(ABORT,'unexpected binding write'); END;
+             CREATE TRIGGER no_adoption BEFORE INSERT ON audit WHEN NEW.action='harness.bound'
+             BEGIN SELECT RAISE(ABORT,'unexpected harness adoption'); END;",
+        ).unwrap();
+        for (key, from) in [("fresh", None), ("fork", Some(origin.clone()))] {
+            let request = AgentCreateRequest {
+                harness_revision: Some(candidate.revision.clone()),
+                from,
+                task: Some("pending".into()),
+                ..Default::default()
+            };
+            let create =
+                || store.host_agent_create(&actor, &origin, key, &context, request.clone());
+            let child = create().unwrap();
+            let pin = store
+                .host_harness_binding(&actor, &origin, &child.canonical_ref)
+                .unwrap()
+                .unwrap();
+            assert_eq!(pin.revision, candidate.revision.as_str());
+            assert_eq!(pin.binding_revision, 1);
+            let receipt = || {
+                store
+                    .host_operation_get(&actor, &origin, key)
+                    .unwrap()
+                    .unwrap()
+            };
+            let original = receipt();
+            assert_eq!(create().unwrap(), child);
+            assert_eq!(receipt(), original);
+        }
     }
 
     #[test]

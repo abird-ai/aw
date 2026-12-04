@@ -3022,6 +3022,19 @@ pub(crate) struct SessionCandidateIds {
     pub(crate) branch: String,
 }
 
+/// Row identity and optional authorized initial selection. Neither is an
+/// operation on an existing Agent.
+pub(crate) struct AgentAllocation {
+    pub(crate) ids: SessionCandidateIds,
+    pub(crate) harness: Option<crate::harness::Candidate>,
+}
+
+impl From<SessionCandidateIds> for AgentAllocation {
+    fn from(ids: SessionCandidateIds) -> Self {
+        Self { ids, harness: None }
+    }
+}
+
 pub(crate) fn mint_session_candidate_ids() -> Result<SessionCandidateIds> {
     Ok(SessionCandidateIds {
         session: id("s")?,
@@ -3038,7 +3051,7 @@ pub(crate) fn create_in_workspace_tx(
     workspace: &str,
     target: Option<SessionExecutionTarget>,
 ) -> Result<(SessionInfo, BranchInfo)> {
-    create_in_workspace_with_ids_tx(
+    create_in_workspace_with_ids_and_sandbox_tx(
         c,
         owner,
         title,
@@ -3046,19 +3059,8 @@ pub(crate) fn create_in_workspace_tx(
         workspace,
         target,
         mint_session_candidate_ids()?,
+        None,
     )
-}
-
-pub(crate) fn create_in_workspace_with_ids_tx(
-    c: &Connection,
-    owner: &PrincipalId,
-    title: &str,
-    b: &SessionBinding,
-    workspace: &str,
-    target: Option<SessionExecutionTarget>,
-    ids: SessionCandidateIds,
-) -> Result<(SessionInfo, BranchInfo)> {
-    create_in_workspace_with_ids_and_sandbox_tx(c, owner, title, b, workspace, target, ids, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3069,7 +3071,7 @@ pub(crate) fn create_in_workspace_with_ids_and_sandbox_tx(
     b: &SessionBinding,
     workspace: &str,
     target: Option<SessionExecutionTarget>,
-    ids: SessionCandidateIds,
+    allocation: impl Into<AgentAllocation>,
     fresh: Option<&crate::sandbox_owner::FreshSandbox>,
 ) -> Result<(SessionInfo, BranchInfo)> {
     let user = ensure_user_for_principal(c, owner)?;
@@ -3078,6 +3080,7 @@ pub(crate) fn create_in_workspace_with_ids_and_sandbox_tx(
         return Err(Error::Denied("workspace unavailable or not permitted"));
     };
     let _writer = crate::workspace_writer::require_workspace_writer(c, workspace)?;
+    let AgentAllocation { ids, harness } = allocation.into();
     let SessionCandidateIds {
         session,
         root,
@@ -3185,11 +3188,12 @@ pub(crate) fn create_in_workspace_with_ids_and_sandbox_tx(
         Some(owner),
         serde_json::json!({"session_id":session,"branch_id":branch,"head":root,"workspace_id":workspace,"target":target}),
     )?;
-    crate::agent_owner::created_with_fresh_sandbox(
+    crate::agent_owner::created_with_initial_state(
         c,
         crate::agent_owner::AgentKey::new(&session, &branch),
         None,
         fresh,
+        harness.as_ref(),
     )?;
     Ok((session_in(c, &session)?, branch_in(c, &session, &branch)?))
 }
