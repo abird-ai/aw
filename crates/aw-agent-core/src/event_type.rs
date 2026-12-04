@@ -6,7 +6,7 @@
 use crate::{
     extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     registry::{self, StagedRegistry},
-    Error, Result,
+    ComponentVersion, Error, Result, SchemaRegistration,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -46,7 +46,7 @@ pub struct EventKey<T> {
     event: String,
     schema_version: u32,
     registration_revision: u64,
-    registration: Arc<()>,
+    registration: Arc<SchemaRegistration>,
     value: PhantomData<fn() -> T>,
 }
 
@@ -88,6 +88,11 @@ impl<T> EventKey<T> {
         self.schema_version
     }
 
+    /// Stable native implementation, if supplied at registration.
+    pub fn component_version(&self) -> Option<&ComponentVersion> {
+        self.registration.component_version()
+    }
+
     pub const fn registration_revision(&self) -> u64 {
         self.registration_revision
     }
@@ -122,7 +127,7 @@ impl<T: EventPayload> EventKey<T> {
 struct EventTypeEntry {
     descriptor: EventTypeDescriptor,
     type_id: TypeId,
-    registration: Arc<()>,
+    registration: Arc<SchemaRegistration>,
 }
 
 #[derive(Clone, Default)]
@@ -195,8 +200,9 @@ pub(crate) fn register_in<T: EventPayload>(
     snapshot: &mut EventTypeSnapshot,
     extension: &str,
     id: &str,
-    schema_version: u32,
+    version: SchemaRegistration,
 ) -> Result<EventKey<T>> {
+    let schema_version = version.schema_version();
     if schema_version == 0 {
         return Err(Error::Config(
             "EventType schema version must be positive".into(),
@@ -227,7 +233,7 @@ pub(crate) fn register_in<T: EventPayload>(
         .revision
         .checked_add(1)
         .ok_or(Error::Limit("EventType registry revision exhausted"))?;
-    let registration = Arc::new(());
+    let registration = Arc::new(version);
     let descriptor = EventTypeDescriptor {
         extension: extension.clone(),
         id: id.clone(),
@@ -278,16 +284,16 @@ impl EventTypeRegistry {
         &self,
         extension: &str,
         id: &str,
-        schema_version: u32,
+        version: impl Into<SchemaRegistration>,
     ) -> Result<EventKey<T>> {
-        self.register_if(extension, id, schema_version, None)
+        self.register_if(extension, id, version, None)
     }
 
     pub fn register_if<T: EventPayload>(
         &self,
         extension: &str,
         id: &str,
-        schema_version: u32,
+        version: impl Into<SchemaRegistration>,
         expected_revision: Option<u64>,
     ) -> Result<EventKey<T>> {
         let stage = self.owner.stage(
@@ -299,7 +305,7 @@ impl EventTypeRegistry {
                     return Err(Error::Conflict("stale EventType registry revision"));
                 }
                 let mut next = current.clone();
-                let key = register_in(&mut next.event_types, extension, id, schema_version)?;
+                let key = register_in(&mut next.event_types, extension, id, version.into())?;
                 Ok((next, key))
             },
             |next| validate_snapshot(&next.event_types),

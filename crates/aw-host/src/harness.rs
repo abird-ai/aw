@@ -7,7 +7,7 @@
 
 use crate::ResolvedDefinition;
 use aw_agent_core::{
-    ContextProgram, ContextProgramKey, DriverKey, DriverNamespace, DriverVersion, Error,
+    ComponentVersion, ContextProgram, ContextProgramKey, DriverKey, DriverNamespace, Error,
     EventHandlerKey, EventKey, EventPayload, Extension, ExtensionRegistrySnapshot, HookKey,
     LoopStrategy, LoopStrategyKey, NativeStateKey, NativeStateOwner, ProviderSelection, Result,
     SandboxDriverHandle, SourceDriverHandle, StateContract, ToolSelection, VaultProviderHandle,
@@ -106,12 +106,11 @@ impl<T> FrozenComponents<T> {
     /// Toolsets and Routes additionally require exact selections from the original
     /// ToolRegistry and ProviderAccounts; reference mappings remain host attestation.
     ///
-    /// Hook, Context, Strategy, State and driver revisions must match the stable token recorded
-    /// with the native entry. State additionally requires an exact expected owner
-    /// contract; its value schema is independent of the component contract version.
-    /// Other implementation revisions and all dependency declarations remain host
-    /// assertions. Registration does not authenticate code, and publication
-    /// generations are never implementation revision tokens.
+    /// Registered revisions must match the native entry. Schema-only Events,
+    /// EventHandlers and Views cannot satisfy a pin. State also requires an exact
+    /// owner contract; its value schema is independent of the interface version.
+    /// Dependency declarations remain host assertions. Registration does not
+    /// authenticate code; publication generations are not implementation revisions.
     /// Checked lookups do not inspect arbitrary fields of the returned `T`.
     /// The callback constructs `T` without serde or Clone bounds and should only
     /// perform effect-free resolution. The library invokes no component, grants
@@ -333,11 +332,9 @@ fn invalid_definition(error: aw_control::ValidationError) -> Error {
 ///
 /// This transient facade owns no registry or execution authority. Each successful
 /// lookup covers one declared component; repeated lookup of the same exact
-/// component is allowed. Contract versions map to the original leaf's schema
-/// version for Event and View families. Hooks, Contexts, Strategies, States and drivers additionally
-/// check their recorded implementation revision; States compare the expected
-/// native owner contract independently of the component contract version. Other families retain
-/// explicitly host-attested implementation revisions. Toolsets map declared refs
+/// component is allowed. Event, EventHandler and View contracts use the leaf schema
+/// and require an implementation pin. State additionally checks the owner contract,
+/// independently of the component contract version. Toolsets map declared refs
 /// to cached selections from the original ToolRegistry; Routes retain original
 /// ProviderAccounts selections. Neither introduces a second registry.
 pub struct SnapshotResolver<'a> {
@@ -367,17 +364,37 @@ impl SnapshotResolver<'_> {
         reference: &ComponentRef,
         owner: &str,
         id: &str,
-        schema_version: u32,
+        contract_version: u32,
+        implementation_revision: &str,
     ) -> Result<()> {
         if reference.owner != owner
             || reference.id != id
-            || reference.contract_version != schema_version
+            || reference.contract_version != contract_version
+            || reference.revision != implementation_revision
         {
             return Err(Error::Conflict(
                 "snapshot registration differs from declared component contract",
             ));
         }
         Ok(())
+    }
+
+    fn validate_version(
+        reference: &ComponentRef,
+        owner: &str,
+        id: &str,
+        version: Option<&ComponentVersion>,
+    ) -> Result<()> {
+        let version = version.ok_or(Error::Conflict(
+            "native registration has no component version",
+        ))?;
+        Self::validate_contract(
+            reference,
+            owner,
+            id,
+            version.contract_version(),
+            version.implementation_revision(),
+        )
     }
 
     fn record<T>(
@@ -424,11 +441,11 @@ impl SnapshotResolver<'_> {
         let result = (|| {
             let index = self.declared(reference, ComponentRole::Event)?;
             let descriptor = self.snapshot.event_type(key)?;
-            Self::validate_contract(
+            Self::validate_version(
                 reference,
                 &descriptor.extension,
                 &descriptor.id,
-                descriptor.schema_version,
+                key.component_version(),
             )?;
             Ok((index, key.clone()))
         })();
@@ -443,7 +460,12 @@ impl SnapshotResolver<'_> {
         let result = (|| {
             let index = self.declared(reference, ComponentRole::EventHandler)?;
             let handler = self.snapshot.event_handler(key)?;
-            Self::validate_contract(reference, key.extension(), key.id(), key.schema_version())?;
+            Self::validate_version(
+                reference,
+                key.extension(),
+                key.id(),
+                key.component_version(),
+            )?;
             Ok((index, handler))
         })();
         self.record(result, |value| value.clone())
@@ -454,24 +476,17 @@ impl SnapshotResolver<'_> {
         reference: &ComponentRef,
         role: ComponentRole,
         key: &DriverKey,
-        version: Option<&DriverVersion>,
+        version: Option<&ComponentVersion>,
         resolve: impl FnOnce(&ExtensionRegistrySnapshot) -> Result<Arc<T>>,
     ) -> Result<Arc<T>> {
         let result = (|| {
             let index = self.declared(reference, role)?;
-            let version =
-                version.ok_or(Error::Conflict("native driver has no component version"))?;
             let owner = match &key.namespace {
                 // ':' cannot occur in an extension namespace.
                 DriverNamespace::Builtin => "aw:builtin",
                 DriverNamespace::Extension(owner) => owner,
             };
-            Self::validate_contract(reference, owner, &key.local_id, version.contract_version())?;
-            if reference.revision != version.implementation_revision() {
-                return Err(Error::Conflict(
-                    "native driver implementation revision differs from declared component",
-                ));
-            }
+            Self::validate_version(reference, owner, &key.local_id, version)?;
             Ok((index, resolve(self.snapshot)?))
         })();
         self.record(result, |driver| driver.clone())
@@ -538,12 +553,8 @@ impl SnapshotResolver<'_> {
                 &descriptor.extension,
                 &descriptor.id,
                 descriptor.schema_version,
+                &descriptor.implementation_revision,
             )?;
-            if reference.revision != descriptor.implementation_revision {
-                return Err(Error::Conflict(
-                    "snapshot hook implementation revision differs from declared component",
-                ));
-            }
             Ok((index, hook))
         })();
         let hook = self.record(result, |value| value.clone())?;
@@ -570,12 +581,8 @@ impl SnapshotResolver<'_> {
                 &descriptor.extension,
                 &descriptor.id,
                 descriptor.contract_version,
+                &descriptor.implementation_revision,
             )?;
-            if reference.revision != descriptor.implementation_revision {
-                return Err(Error::Conflict(
-                    "snapshot Context implementation revision differs from declared component",
-                ));
-            }
             Ok((index, program))
         })();
         let program = self.record(result, |value| value.clone())?;
@@ -601,12 +608,8 @@ impl SnapshotResolver<'_> {
                 &descriptor.extension,
                 &descriptor.id,
                 descriptor.contract_version,
+                &descriptor.implementation_revision,
             )?;
-            if reference.revision != descriptor.implementation_revision {
-                return Err(Error::Conflict(
-                    "snapshot loop Strategy revision differs from declared component",
-                ));
-            }
             Ok((index, strategy))
         })();
         let strategy = self.record(result, |value| value.clone())?;
@@ -698,12 +701,8 @@ impl SnapshotResolver<'_> {
                 &descriptor.extension,
                 &descriptor.id,
                 descriptor.contract_version,
+                &descriptor.implementation_revision,
             )?;
-            if reference.revision != descriptor.implementation_revision {
-                return Err(Error::Conflict(
-                    "snapshot State implementation revision differs from declared component",
-                ));
-            }
             if &descriptor.contract != expected_contract {
                 return Err(Error::Conflict(
                     "snapshot State owner contract differs from expected declaration",
@@ -737,7 +736,7 @@ impl SnapshotResolver<'_> {
                 .name
                 .rsplit_once('.')
                 .ok_or(Error::Storage("invalid published View registration name"))?;
-            Self::validate_contract(reference, owner, id, descriptor.schema_version)?;
+            Self::validate_version(reference, owner, id, handle.component_version())?;
             Ok((index, view))
         })();
         self.record(result, |value| value.clone())

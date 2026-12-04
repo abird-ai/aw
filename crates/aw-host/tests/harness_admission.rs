@@ -399,7 +399,7 @@ fn frozen_components(
                 register_original_programs(registration, context_tools, order.clone())?;
             let view = registration.view(
                 "context",
-                1,
+                aw_agent_core::ComponentVersion::new("native-v1", 1)?,
                 NativeContextView {
                     retired: view_retired,
                 },

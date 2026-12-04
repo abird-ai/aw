@@ -1536,13 +1536,13 @@ snapshot definitions and participates in the original conservative View removal
 fence. Native invocation still uses `&T` and its original typed handles, without
 per-call resolution or wire conversion.
 
-For Hooks, Contexts and States, resolution checks the implementation token recorded with
-the native registration. State also checks exact equality with the caller's
-expected `StateContract`; catching a mismatch still rejects construction. Event, EventHandler and View implementation tokens still use the
-trusted host's existing attestation boundary. Complete dependency declarations
-and arbitrary fields of `T` remain host assertions; the resolver does not inspect
-native implementations. Neither root generations nor leaf registration revisions
-become portable implementation identities.
+Event, EventHandler and View pins require the owner-issued `ComponentVersion`
+on the exact native registration, not just a matching schema or publication counter.
+A schema-only registration remains usable directly, but cannot satisfy checked
+preparation. Event payload schemas, handler descriptors and View codecs do not
+change. Hook, Context, Strategy, State and driver pins likewise check the registered
+implementation. State also checks the expected `StateContract`. Dependency
+declarations and arbitrary fields of `T` remain host assertions.
 Snapshot retention supplies no grants or runtime readiness; it does not install
 code over MCP or replace an Agent's actual component implementations.
 

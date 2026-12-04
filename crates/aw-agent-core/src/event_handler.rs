@@ -8,7 +8,7 @@ use crate::{
     extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
     registry::{self, StagedRegistry},
-    Error, Result,
+    ComponentVersion, Error, Result, SchemaRegistration,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,7 +38,7 @@ pub struct EventHandlerKey<H> {
     pattern: String,
     schema_version: u32,
     registration_revision: u64,
-    identity: Arc<()>,
+    identity: Arc<SchemaRegistration>,
     implementation: PhantomData<fn() -> H>,
 }
 
@@ -85,6 +85,11 @@ impl<H> EventHandlerKey<H> {
         self.schema_version
     }
 
+    /// Stable native implementation, if supplied at registration.
+    pub fn component_version(&self) -> Option<&ComponentVersion> {
+        self.identity.component_version()
+    }
+
     pub const fn registration_revision(&self) -> u64 {
         self.registration_revision
     }
@@ -104,7 +109,7 @@ impl<H> EventHandlerKey<H> {
 struct EventHandlerEntry {
     descriptor: EventHandlerDescriptor,
     type_id: TypeId,
-    identity: Arc<()>,
+    identity: Arc<SchemaRegistration>,
     implementation: Arc<dyn Any + Send + Sync>,
 }
 
@@ -170,12 +175,13 @@ pub(crate) fn register_in<H: Send + Sync + 'static>(
     extension: &str,
     id: &str,
     pattern: &str,
-    schema_version: u32,
+    version: SchemaRegistration,
     handler: H,
 ) -> Result<EventHandlerKey<H>> {
     registry::validate_extension_id(extension)?;
     registry::validate_local_id(id)?;
     validate_pattern(pattern)?;
+    let schema_version = version.schema_version();
     if schema_version == 0 {
         return Err(Error::Config(
             "EventHandler schema version must be positive".into(),
@@ -194,7 +200,7 @@ pub(crate) fn register_in<H: Send + Sync + 'static>(
         return Err(Error::Limit("too many registered EventHandlers"));
     }
     let revision = next_revision(snapshot)?;
-    let identity = Arc::new(());
+    let identity = Arc::new(version);
     let key = EventHandlerKey {
         extension,
         id,
@@ -282,10 +288,10 @@ impl EventHandlerRegistry {
         extension: &str,
         id: &str,
         pattern: &str,
-        schema_version: u32,
+        version: impl Into<SchemaRegistration>,
         handler: H,
     ) -> Result<EventHandlerKey<H>> {
-        self.register_if(extension, id, pattern, schema_version, handler, None)
+        self.register_if(extension, id, pattern, version, handler, None)
     }
 
     pub fn register_if<H: Send + Sync + 'static>(
@@ -293,7 +299,7 @@ impl EventHandlerRegistry {
         extension: &str,
         id: &str,
         pattern: &str,
-        schema_version: u32,
+        version: impl Into<SchemaRegistration>,
         handler: H,
         expected_revision: Option<u64>,
     ) -> Result<EventHandlerKey<H>> {
@@ -307,7 +313,7 @@ impl EventHandlerRegistry {
                     extension,
                     id,
                     pattern,
-                    schema_version,
+                    version.into(),
                     handler,
                 )?;
                 Ok((next, key))
@@ -473,7 +479,7 @@ pattern",
             "histate",
             "abandoned",
             "d:acme.>",
-            1,
+            1.into(),
             Indexer(9),
         )
         .unwrap();

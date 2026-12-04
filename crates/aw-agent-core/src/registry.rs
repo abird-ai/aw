@@ -54,18 +54,18 @@ impl NativeDefinition {
 
 /// Owner-issued implementation and contract identity, independent of publication revisions.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DriverVersion {
+pub struct ComponentVersion {
     implementation_revision: String,
     contract_version: u32,
 }
 
-impl DriverVersion {
+impl ComponentVersion {
     pub fn new(implementation_revision: impl Into<String>, contract_version: u32) -> Result<Self> {
         let implementation_revision = implementation_revision.into();
         validate_implementation_revision(&implementation_revision)?;
         if contract_version == 0 {
             return Err(Error::Config(
-                "driver contract version must be positive".into(),
+                "component contract version must be positive".into(),
             ));
         }
         Ok(Self {
@@ -80,6 +80,46 @@ impl DriverVersion {
 
     pub const fn contract_version(&self) -> u32 {
         self.contract_version
+    }
+}
+
+/// Driver registrations use the same exact component version.
+pub type DriverVersion = ComponentVersion;
+
+/// Events, handlers and Views use their schema as their component interface.
+/// A bare schema supports ordinary leaf operations; checked harness preparation
+/// requires a pinned implementation. Neither form changes the wire descriptor.
+#[derive(Clone, Debug)]
+pub enum SchemaRegistration {
+    SchemaOnly(u32),
+    Pinned(ComponentVersion),
+}
+
+impl From<u32> for SchemaRegistration {
+    fn from(schema: u32) -> Self {
+        Self::SchemaOnly(schema)
+    }
+}
+
+impl From<ComponentVersion> for SchemaRegistration {
+    fn from(version: ComponentVersion) -> Self {
+        Self::Pinned(version)
+    }
+}
+
+impl SchemaRegistration {
+    pub(crate) fn schema_version(&self) -> u32 {
+        match self {
+            Self::SchemaOnly(schema) => *schema,
+            Self::Pinned(version) => version.contract_version(),
+        }
+    }
+
+    pub(crate) fn component_version(&self) -> Option<&ComponentVersion> {
+        match self {
+            Self::SchemaOnly(_) => None,
+            Self::Pinned(version) => Some(version),
+        }
     }
 }
 

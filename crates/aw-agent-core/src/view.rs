@@ -5,7 +5,7 @@ use crate::{
     extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
     registry::{self, NativeDefinition, StagedRegistry},
-    Error, Result,
+    ComponentVersion, Error, Result, SchemaRegistration,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -64,7 +64,7 @@ pub struct ViewDescriptor {
 pub struct ViewHandle<V> {
     descriptor: ViewDescriptor,
     identity: Arc<()>,
-    registration: Arc<()>,
+    registration: Arc<SchemaRegistration>,
     view: PhantomData<fn() -> V>,
 }
 
@@ -80,6 +80,11 @@ impl<V> Clone for ViewHandle<V> {
 }
 
 impl<V> ViewHandle<V> {
+    /// Stable native implementation, if supplied at registration.
+    pub fn component_version(&self) -> Option<&ComponentVersion> {
+        self.registration.component_version()
+    }
+
     pub fn descriptor(&self) -> &ViewDescriptor {
         &self.descriptor
     }
@@ -91,7 +96,7 @@ type WireRead =
 #[derive(Clone)]
 pub(crate) struct Entry {
     descriptor: ViewDescriptor,
-    registration: Arc<()>,
+    registration: Arc<SchemaRegistration>,
     implementation: NativeDefinition,
     wire: Option<WireRead>,
 }
@@ -148,18 +153,18 @@ impl ViewRegistry {
         &self,
         extension: &str,
         id: &str,
-        schema_version: u32,
+        version: impl Into<SchemaRegistration>,
         view: V,
         expected_revision: Option<u64>,
     ) -> Result<ViewHandle<V>> {
-        self.register_in(extension, id, schema_version, view, None, expected_revision)
+        self.register_in(extension, id, version.into(), view, None, expected_revision)
     }
 
     pub fn register_wire<V: View>(
         &self,
         extension: &str,
         id: &str,
-        schema_version: u32,
+        version: impl Into<SchemaRegistration>,
         view: V,
         expected_revision: Option<u64>,
     ) -> Result<ViewHandle<V>>
@@ -170,7 +175,7 @@ impl ViewRegistry {
         self.register_in(
             extension,
             id,
-            schema_version,
+            version.into(),
             view,
             Some(wire_read::<V>),
             expected_revision,
@@ -181,7 +186,7 @@ impl ViewRegistry {
         &self,
         extension: &str,
         id: &str,
-        schema_version: u32,
+        version: SchemaRegistration,
         view: V,
         wire: Option<WireRead>,
         expected_revision: Option<u64>,
@@ -195,7 +200,7 @@ impl ViewRegistry {
                     &mut next.views,
                     extension,
                     id,
-                    schema_version,
+                    version,
                     view,
                     wire,
                     &self.identity,
@@ -277,26 +282,18 @@ pub(crate) fn register_native_in<V: View>(
     snapshot: &mut ViewSnapshot,
     extension: &str,
     id: &str,
-    schema_version: u32,
+    version: SchemaRegistration,
     view: V,
     identity: &Arc<()>,
 ) -> Result<ViewHandle<V>> {
-    insert_in(
-        snapshot,
-        extension,
-        id,
-        schema_version,
-        view,
-        None,
-        identity,
-    )
+    insert_in(snapshot, extension, id, version, view, None, identity)
 }
 
 pub(crate) fn register_wire_in<V: View>(
     snapshot: &mut ViewSnapshot,
     extension: &str,
     id: &str,
-    schema_version: u32,
+    version: SchemaRegistration,
     view: V,
     identity: &Arc<()>,
 ) -> Result<ViewHandle<V>>
@@ -308,7 +305,7 @@ where
         snapshot,
         extension,
         id,
-        schema_version,
+        version,
         view,
         Some(wire_read::<V>),
         identity,
@@ -319,13 +316,14 @@ fn insert_in<V: View>(
     snapshot: &mut ViewSnapshot,
     extension: &str,
     id: &str,
-    schema_version: u32,
+    version: SchemaRegistration,
     view: V,
     wire: Option<WireRead>,
     identity: &Arc<()>,
 ) -> Result<ViewHandle<V>> {
     registry::validate_extension_id(extension)?;
     registry::validate_local_id(id)?;
+    let schema_version = version.schema_version();
     if schema_version == 0 {
         return Err(Error::Config("View schema version must be positive".into()));
     }
@@ -343,7 +341,7 @@ fn insert_in<V: View>(
         registration_revision: revision,
         wire: wire.is_some(),
     };
-    let registration = Arc::new(());
+    let registration = Arc::new(version);
     snapshot.entries.insert(
         name,
         Entry {

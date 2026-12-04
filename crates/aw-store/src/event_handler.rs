@@ -1150,7 +1150,8 @@ mod tests {
         let registry = ExtensionRegistry::new();
         let (event, key, view, subject) = registry
             .register("fixture", Some(0), |registration| {
-                let event = registration.event_type::<Ready>("ready", 1)?;
+                let version = aw_agent_core::ComponentVersion::new("fixture-v2", 1)?;
+                let event = registration.event_type::<Ready>("ready", version.clone())?;
                 let subject = aw_tools::event_subject::EventSubject::from_resource_ref(
                     &agent_ref,
                     event.event(),
@@ -1159,10 +1160,10 @@ mod tests {
                 let key = registration.event_handler(
                     "indexer",
                     subject.as_str(),
-                    1,
+                    version.clone(),
                     Indexer::default(),
                 )?;
-                let view = registration.wire_view("indexed", 1, Indexed)?;
+                let view = registration.wire_view("indexed", version, Indexed)?;
                 Ok((event, key, view, subject))
             })
             .unwrap();

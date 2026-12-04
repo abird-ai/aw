@@ -1,5 +1,20 @@
 # Rust SDK
 
+## Pin a native Event, handler or View
+
+For checked harness preparation, pass a `ComponentVersion` in place of the
+schema number. For example, in `ExtensionRegistry::register`:
+
+```rust
+let key = registration.event_type::<Decision>("accepted", ComponentVersion::new("decision-v2", 1)?)?;
+```
+
+The graph must name that Event's extension, ID, revision `decision-v2` and
+contract version `1`. The Event payload still uses schema 1. The same rule
+applies to `event_handler`, `view` and `wire_view`. Bare schema numbers still
+work for ordinary registration and lookup, not for checked harness pins.
+Neither the pin nor a matching schema grants access to an Event or View.
+
 ## Native driver registration
 
 `aw_agent_core::ExtensionRegistry::register` can publish Source, Sandbox and Vault

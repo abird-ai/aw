@@ -22,9 +22,9 @@ use crate::{
     EventKey, EventPayload, EventTypeDescriptor, EventTypeRegistry, Extension, HookDescriptor,
     HookKey, HookRegistry, LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey,
     LoopStrategyRegistry, NativeStateKey, Result, SandboxDriverHandle, SandboxDriverRegistry,
-    SourceDriverHandle, SourceDriverRegistry, SourceDriverSchemas, StateContract, StateDescriptor,
-    StateRegistry, VaultProjection, VaultProviderHandle, VaultProviderRegistry, View, ViewHandle,
-    ViewRegistry,
+    SchemaRegistration, SourceDriverHandle, SourceDriverRegistry, SourceDriverSchemas,
+    StateContract, StateDescriptor, StateRegistry, VaultProjection, VaultProviderHandle,
+    VaultProviderRegistry, View, ViewHandle, ViewRegistry,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::{Arc, Weak};
@@ -209,13 +209,13 @@ impl ExtensionRegistration<'_> {
     pub fn event_type<T: EventPayload>(
         &mut self,
         id: &str,
-        schema_version: u32,
+        version: impl Into<SchemaRegistration>,
     ) -> Result<EventKey<T>> {
         let result = event_type::register_in(
             &mut self.snapshot.event_types,
             self.extension,
             id,
-            schema_version,
+            version.into(),
         );
         self.contribution(result)
     }
@@ -224,7 +224,7 @@ impl ExtensionRegistration<'_> {
         &mut self,
         id: &str,
         pattern: &str,
-        schema_version: u32,
+        version: impl Into<SchemaRegistration>,
         handler: H,
     ) -> Result<EventHandlerKey<H>> {
         let result = event_handler::register_in(
@@ -232,7 +232,7 @@ impl ExtensionRegistration<'_> {
             self.extension,
             id,
             pattern,
-            schema_version,
+            version.into(),
             handler,
         );
         self.contribution(result)
@@ -241,14 +241,14 @@ impl ExtensionRegistration<'_> {
     pub fn view<V: View>(
         &mut self,
         id: &str,
-        schema_version: u32,
+        version: impl Into<SchemaRegistration>,
         view: V,
     ) -> Result<ViewHandle<V>> {
         let result = view::register_native_in(
             &mut self.snapshot.views,
             self.extension,
             id,
-            schema_version,
+            version.into(),
             view,
             self.identity,
         );
@@ -258,7 +258,7 @@ impl ExtensionRegistration<'_> {
     pub fn wire_view<V: View>(
         &mut self,
         id: &str,
-        schema_version: u32,
+        version: impl Into<SchemaRegistration>,
         view: V,
     ) -> Result<ViewHandle<V>>
     where
@@ -269,7 +269,7 @@ impl ExtensionRegistration<'_> {
             &mut self.snapshot.views,
             self.extension,
             id,
-            schema_version,
+            version.into(),
             view,
             self.identity,
         );

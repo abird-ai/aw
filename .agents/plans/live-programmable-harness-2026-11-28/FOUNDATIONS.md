@@ -643,10 +643,11 @@ Baseline: signed `e046cf42890fdf5196d2818831d22541d321880d`.
   references, exact registration membership, owner/ID and component contract. Every
   declared binding in those six roles must resolve; caught resolution failures also
   reject construction.
-- Hooks, Contexts and States additionally match the implementation revision recorded with
-  their native registration. State also requires the expected native owner contract,
-  independent of the binding interface version. Other revisions and dependencies
-  retain their explicit trusted-host assertions. Root/leaf publication counters
+- Checked Event, EventHandler and View bindings require a registered implementation
+  revision as well as the schema. See [SDK](../../docs/SDK.md#pin-a-native-event-handler-or-view).
+  Hooks, Contexts, Strategies, States and drivers also match registered revisions.
+  State requires the expected owner contract independently of the interface version.
+  Component dependencies remain trusted-host assertions. Root/leaf publication counters
   are not portable code identities, and arbitrary concrete `T` is not introspected.
   Other families retain the original `FrozenComponents::new` attestation boundary.
 - The existing `Frozen<T>` retains the snapshot beside the concrete bundle;

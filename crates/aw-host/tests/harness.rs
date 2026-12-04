@@ -4,10 +4,10 @@ use aw_agent_core::tool::ToolBindingAuthority;
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
     publication::{self, Publisher, Version},
-    AccountDescriptor, ContextFuture, ContextInput, ContextProgram, ContextProjection, EventKey,
-    Extension, ExtensionRegistry, LoopStrategy, Message, PrincipalId, ProviderAccounts,
-    ProviderSelection, StateContract, StateScope, ToolParallelism, ToolSelection, View,
-    ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,
+    AccountDescriptor, ComponentVersion, ContextFuture, ContextInput, ContextProgram,
+    ContextProjection, EventKey, Extension, ExtensionRegistry, LoopStrategy, Message, PrincipalId,
+    ProviderAccounts, ProviderSelection, StateContract, StateScope, ToolParallelism, ToolSelection,
+    View, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,
 };
 use aw_control::{
     ComponentBinding, ComponentRef, ComponentRole, DecimalU64, HarnessDefinition, HarnessField,
@@ -446,8 +446,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     }
     registry.remove(&view, Some(registration_revision)).unwrap();
 
-    // One owned registry snapshot supplies exact typed definitions. Portable
-    // implementation revisions remain explicit host attestations, never epochs.
+    // One snapshot supplies typed registrations with owner-issued pins, not epochs.
     let root = ExtensionRegistry::new();
     let view_calls = Arc::new(AtomicUsize::new(0));
     let handler_calls = Arc::new(AtomicUsize::new(0));
@@ -480,7 +479,8 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                     max_parallel_shell: 1,
                 })?,
             )?;
-            let event = registration.event_type::<String>("accepted", 1)?;
+            let event = registration
+                .event_type::<String>("accepted", ComponentVersion::new("event-v1", 1)?)?;
             let subject = aw_tools::event_subject::EventSubject::from_resource_ref(
                 "/d:fixture/i:host/p:example/a:assistant",
                 event.event(),
@@ -489,14 +489,14 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
             let handler = registration.event_handler(
                 "indexer",
                 subject.as_str(),
-                1,
+                ComponentVersion::new("indexer-v1", 1)?,
                 NativeIndexer {
                     calls: handler_calls.clone(),
                 },
             )?;
             let view = registration.wire_view(
                 "project-summary",
-                1,
+                ComponentVersion::new("projection-v1", 1)?,
                 ProjectSummary {
                     calls: view_calls.clone(),
                 },
@@ -980,14 +980,24 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         },
     )
     .is_err());
-    let mut changed_revision = view_ref.clone();
-    changed_revision.revision = "projection-v2".into();
-    assert!(FrozenComponents::from_snapshot(
-        graph.components.clone(),
-        snapshot.clone(),
-        |resolver| resolver.view(&changed_revision, &snapshot_view),
-    )
-    .is_err());
+    // A well-formed graph cannot relabel the registered implementation.
+    for mut changed in [event_ref.clone(), handler_ref.clone(), view_ref.clone()] {
+        changed.revision = "v2".into();
+        assert!(FrozenComponents::from_snapshot(
+            vec![ComponentBinding {
+                component: changed.clone(),
+                dependencies: vec![],
+            }],
+            snapshot.clone(),
+            |resolver| match changed.role {
+                ComponentRole::Event => resolver.event_type(&changed, &event).map(drop),
+                ComponentRole::EventHandler => resolver.event_handler(&changed, &handler).map(drop),
+                ComponentRole::View => resolver.view(&changed, &snapshot_view).map(drop),
+                _ => unreachable!(),
+            },
+        )
+        .is_err());
+    }
 
     // Matching a qualified View string is insufficient: owner/local ID and
     // schema must match separately, including dotted extension namespaces.
@@ -1186,6 +1196,19 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         |resolver| resolver.view(&future_ref, &future),
     )
     .is_err());
+    // The current leaf can resolve a schema-only View, but not as a pinned component.
+    let current = root.snapshot().unwrap();
+    assert!(current.view(&future).is_ok());
+    assert!(FrozenComponents::from_resolved(
+        vec![ComponentBinding {
+            component: future_ref.clone(),
+            dependencies: vec![]
+        }],
+        &current,
+        |resolver| resolver.view(&future_ref, &future),
+    )
+    .is_err());
+    drop(current);
     assert_eq!(snapshot.revision(), 1);
     assert_eq!(root.revision().unwrap(), 3);
 
