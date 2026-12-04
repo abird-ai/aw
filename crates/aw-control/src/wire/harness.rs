@@ -76,6 +76,11 @@ impl ComponentRef {
         Ok(())
     }
 
+    /// Same logical component, independent of implementation revision and contract version.
+    pub fn same_component(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+
     fn identity(&self) -> (ComponentRole, &str, &str) {
         (self.role, &self.owner, &self.id)
     }
@@ -203,7 +208,7 @@ impl HarnessDefinition {
             .components
             .iter()
             .enumerate()
-            .filter(|(_, binding)| binding.component.identity() == expected.identity());
+            .filter(|(_, binding)| binding.component.same_component(expected));
         let Some((index, binding)) = declarations.next() else {
             return Err(ValidationError("component is not declared in this draft"));
         };
@@ -269,7 +274,8 @@ impl HarnessDefinition {
                 text(value, MAX_HARNESS_SETTING_BYTES)?;
             }
         }
-        validate_bindings(&self.components)?;
+        validate_inventory(&self.components)?;
+        require_single_pins(&self.components)?;
         for (root, role) in [
             (&self.context, ComponentRole::Context),
             (&self.strategy, ComponentRole::Strategy),
@@ -472,12 +478,22 @@ impl HarnessDiff {
     }
 }
 
-/// Shared by authoring values and trusted frozen native manifests. This is
-/// structural validation only; installed-code and authority checks belong to owners.
+/// Normalize one composition: each logical component must have a single exact pin.
 pub fn normalize_component_bindings(
+    bindings: Vec<ComponentBinding>,
+) -> Result<Vec<ComponentBinding>, ValidationError> {
+    let bindings = normalize_installed_bindings(bindings)?;
+    require_single_pins(&bindings)?;
+    Ok(bindings)
+}
+
+/// Normalize an installation inventory. Alternative revisions may coexist, but
+/// each exact pin has one declaration and all dependency edges must resolve exactly.
+/// This checks metadata, not installed code or authority.
+pub fn normalize_installed_bindings(
     mut bindings: Vec<ComponentBinding>,
 ) -> Result<Vec<ComponentBinding>, ValidationError> {
-    validate_bindings(&bindings)?;
+    validate_inventory(&bindings)?;
     encoded_bound(&bindings)?;
     sort_bindings(&mut bindings);
     Ok(bindings)
@@ -490,18 +506,28 @@ fn sort_bindings(bindings: &mut [ComponentBinding]) {
     }
 }
 
-fn validate_bindings(bindings: &[ComponentBinding]) -> Result<(), ValidationError> {
+fn require_single_pins(bindings: &[ComponentBinding]) -> Result<(), ValidationError> {
+    let mut identities = BTreeSet::new();
+    if bindings
+        .iter()
+        .any(|b| !identities.insert(b.component.identity()))
+    {
+        return Err(ValidationError(
+            "duplicate or conflicting logical component binding",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_inventory(bindings: &[ComponentBinding]) -> Result<(), ValidationError> {
     if bindings.len() > MAX_HARNESS_COMPONENTS {
         return Err(ValidationError("too many harness components"));
     }
-    let mut identities = BTreeSet::new();
     let mut exact = BTreeMap::new();
     for (index, binding) in bindings.iter().enumerate() {
         binding.component.validate()?;
-        if !identities.insert(binding.component.identity()) {
-            return Err(ValidationError(
-                "duplicate or conflicting logical component binding",
-            ));
+        if exact.insert(&binding.component, index).is_some() {
+            return Err(ValidationError("duplicate exact component binding"));
         }
         if binding.dependencies.len() > MAX_COMPONENT_DEPENDENCIES {
             return Err(ValidationError("too many component dependencies"));
@@ -512,18 +538,6 @@ fn validate_bindings(bindings: &[ComponentBinding]) -> Result<(), ValidationErro
             if !dependencies.insert(dependency) {
                 return Err(ValidationError("duplicate component dependency"));
             }
-        }
-        exact.insert(&binding.component, index);
-    }
-    for binding in bindings {
-        if binding
-            .dependencies
-            .iter()
-            .any(|dependency| !exact.contains_key(dependency))
-        {
-            return Err(ValidationError(
-                "component dependency is not exactly declared",
-            ));
         }
     }
     let mut states = vec![0; bindings.len()];
@@ -801,8 +815,13 @@ mod tests {
         let mut invalid = definition.clone();
         let mut conflicting = invalid.components[0].clone();
         conflicting.component.revision = "another-exact-pin".into();
-        invalid.components.push(conflicting);
+        invalid.components.push(conflicting.clone());
+        assert!(normalize_component_bindings(invalid.components.clone()).is_err());
+        let mut inventory = normalize_installed_bindings(invalid.components.clone()).unwrap();
         assert!(invalid.normalize().is_err());
+        conflicting.dependencies.clear();
+        inventory.push(conflicting); // same exact pin cannot claim a second manifest
+        assert!(normalize_installed_bindings(inventory).is_err());
         let mut invalid = definition.clone();
         invalid.components[0]
             .dependencies

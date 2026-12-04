@@ -1486,6 +1486,12 @@ borrows that graph and snapshot for the callback; it creates no registry or
 execution owner. The callback remains trusted Rust and should perform only
 resolution and native bundle construction.
 
+A checked installation (`from_snapshot` or `from_resolved`) may inventory several
+revisions of one logical component. The same graph bounds apply to the whole
+inventory; each exact pin has one manifest and each dependency names an exact
+entry. A candidate and the opaque `FrozenComponents::new` constructor still
+require a single pin per logical component. No canonical or wire format changes.
+
 | Typed resolver method | Result | Required registered role |
 |---|---|---|
 | `event_type(&component, &key)` | `EventKey<T>` | `Event` |

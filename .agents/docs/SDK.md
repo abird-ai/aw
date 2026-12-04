@@ -1,5 +1,15 @@
 # Rust SDK
 
+## Prepare two native revisions from one installation
+
+Include both exact bindings in the inventory passed to `FrozenComponents::from_resolved`
+(or `from_snapshot`). In its callback, resolve each revision against its own key.
+For example, call `resolver.loop_strategy(&serial_ref, &serial_key)?` and
+`resolver.loop_strategy(&parallel_ref, &parallel_key)?` for two revisions of the
+same Strategy. Use `installed.prepare(draft)?` for either candidate; each draft
+must declare just one pin for that logical Strategy. There is no default or
+latest-revision lookup. Preparation does not change a running Agent.
+
 ## Pin the Provider behind a native Route
 
 Register the local adapter on its existing `ProviderAccounts` pool:

@@ -13,11 +13,11 @@ use aw_agent_core::{
     SandboxDriverHandle, SourceDriverHandle, StateContract, ToolSelection, VaultProviderHandle,
     View, ViewHandle,
 };
-use aw_control::ComponentRole;
 pub use aw_control::{
     normalize_component_bindings, ComponentBinding, ComponentRef, HarnessDefinition,
     NormalizedHarness,
 };
+use aw_control::{normalize_installed_bindings, ComponentRole};
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Default)]
@@ -97,6 +97,8 @@ impl<T> FrozenComponents<T> {
 
     /// Resolve a native bundle against one owned coherent definition snapshot.
     ///
+    /// The inventory may contain multiple exact revisions of a component. A
+    /// candidate still declares at most one, and preparation never selects a latest.
     /// The graph is validated before the trusted host callback runs. Every
     /// declared Event, EventHandler, View, Hook, Context, Strategy, State and native driver must resolve
     /// through its exact typed key with matching role, namespace, local ID and
@@ -121,7 +123,7 @@ impl<T> FrozenComponents<T> {
         snapshot: ExtensionRegistrySnapshot,
         resolve: impl FnOnce(&mut SnapshotResolver<'_>) -> Result<T>,
     ) -> Result<Self> {
-        let bindings = normalize_component_bindings(bindings).map_err(invalid_definition)?;
+        let bindings = normalize_installed_bindings(bindings).map_err(invalid_definition)?;
         let (components, selections) = Self::resolve(&bindings, &snapshot, resolve, None)?;
         Ok(Self {
             inner: Arc::new(Frozen {
@@ -139,8 +141,9 @@ impl<T> FrozenComponents<T> {
     ///
     /// `T` owns fixed host dependencies. Keep replaceable selections out of `T`
     /// unless the base needs them. Installed Hooks, selected roots and captured
-    /// executions retain their own handles. Referenced dependencies and multiple
-    /// installed alternatives for one root role stay fixed. A declared but
+    /// executions retain their own handles. Referenced dependencies and distinct
+    /// logical roots of the same role stay fixed. Same-name revision alternatives
+    /// alone do not keep an unused selection alive. A declared but
     /// unselected Hook conservatively pins the entire bundle.
     /// Unlike [`Self::from_snapshot`], this does not keep the registry snapshot alive.
     pub fn from_resolved(
@@ -148,7 +151,7 @@ impl<T> FrozenComponents<T> {
         snapshot: &ExtensionRegistrySnapshot,
         resolve: impl FnOnce(&mut SnapshotResolver<'_>) -> Result<T>,
     ) -> Result<Self> {
-        let bindings = normalize_component_bindings(bindings).map_err(invalid_definition)?;
+        let bindings = normalize_installed_bindings(bindings).map_err(invalid_definition)?;
         let mut handles = Vec::new();
         let (components, selections) =
             Self::resolve(&bindings, snapshot, resolve, Some(&mut handles))?;
@@ -307,7 +310,7 @@ impl<T> FrozenComponents<T> {
 }
 
 /// A checked installation retains each selected handle in its original Agent slot.
-/// When a root has alternatives, the slot alone cannot keep every declaration alive.
+/// Distinct logical roots may coexist in a candidate; revisions of one root cannot.
 fn needs_fixed_handle(bindings: &[ComponentBinding], index: usize) -> bool {
     let component = &bindings[index].component;
     let root = match component.role {
@@ -318,9 +321,11 @@ fn needs_fixed_handle(bindings: &[ComponentBinding], index: usize) -> bool {
         ComponentRole::Hook => false,
         _ => return true,
     };
-    bindings.iter().enumerate().any(|(other, binding)| {
+    bindings.iter().any(|binding| {
         binding.dependencies.contains(component)
-            || (root && other != index && binding.component.role == component.role)
+            || (root
+                && binding.component.role == component.role
+                && !binding.component.same_component(component))
     })
 }
 

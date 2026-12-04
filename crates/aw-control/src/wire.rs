@@ -14,12 +14,12 @@ mod observation;
 mod schema;
 mod values;
 pub use harness::{
-    normalize_component_bindings, ComponentBinding, ComponentChange, ComponentRef, ComponentRole,
-    HarnessDefinition, HarnessDiff, HarnessField, HarnessLimits, HarnessSetting, NormalizedHarness,
-    HARNESS_DEFINITION_SCHEMA, MAX_COMPONENT_DEPENDENCIES, MAX_COMPONENT_ID_BYTES,
-    MAX_COMPONENT_REVISION_BYTES, MAX_HARNESS_COMPONENTS, MAX_HARNESS_DEFINITION_BYTES,
-    MAX_HARNESS_HOOKS, MAX_HARNESS_INSTRUCTIONS, MAX_HARNESS_INSTRUCTION_BYTES,
-    MAX_HARNESS_SETTINGS, MAX_HARNESS_SETTING_BYTES,
+    normalize_component_bindings, normalize_installed_bindings, ComponentBinding, ComponentChange,
+    ComponentRef, ComponentRole, HarnessDefinition, HarnessDiff, HarnessField, HarnessLimits,
+    HarnessSetting, NormalizedHarness, HARNESS_DEFINITION_SCHEMA, MAX_COMPONENT_DEPENDENCIES,
+    MAX_COMPONENT_ID_BYTES, MAX_COMPONENT_REVISION_BYTES, MAX_HARNESS_COMPONENTS,
+    MAX_HARNESS_DEFINITION_BYTES, MAX_HARNESS_HOOKS, MAX_HARNESS_INSTRUCTIONS,
+    MAX_HARNESS_INSTRUCTION_BYTES, MAX_HARNESS_SETTINGS, MAX_HARNESS_SETTING_BYTES,
 };
 pub use inputs::{
     AddInputsRequest, DeleteInputsRequest, EditInputRequest, InputAdd, InputEdit, InputIntent,

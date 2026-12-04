@@ -1145,22 +1145,25 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .clone();
     changed_graph.hooks.as_mut().unwrap().reverse();
     let changed_snapshot = registry.snapshot().unwrap();
-    let resolve = |graph: &HarnessDefinition, strategy| {
-        FrozenComponents::from_resolved(graph.components.clone(), &changed_snapshot, |resolver| {
-            drop(resolver.context(&new_context, &next_context)?);
-            drop(resolver.loop_strategy(&graph.strategy, strategy)?);
-            drop(resolver.toolset(&new_toolset, &empty_tools)?);
-            drop(resolver.route(&new_route, &next_route)?);
-            drop(resolver.view(&context_view_reference(), &prepared.components().view_key)?);
-            if !graph.hooks.as_ref().unwrap().is_empty() {
-                drop(resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?);
-                drop(resolver.hook(&new_hook, &next_hook)?);
-            }
+    // Both exact revisions of the same Strategy are available in one installation.
+    let mut inventory = changed_graph.components.clone();
+    inventory.push(ComponentBinding {
+        component: replacement.strategy.clone(),
+        dependencies: vec![],
+    });
+    let changed_installed =
+        FrozenComponents::from_resolved(inventory, &changed_snapshot, |resolver| {
+            resolver.context(&new_context, &next_context)?;
+            resolver.loop_strategy(&new_strategy, &next_strategy)?;
+            resolver.loop_strategy(&replacement.strategy, &prepared.components().strategy_key)?;
+            resolver.toolset(&new_toolset, &empty_tools)?;
+            resolver.route(&new_route, &next_route)?;
+            resolver.view(&context_view_reference(), &prepared.components().view_key)?;
+            resolver.hook(&audit_hook_reference(), &prepared.components().audit_key)?;
+            resolver.hook(&new_hook, &next_hook)?;
             Ok(())
         })
-        .unwrap()
-    };
-    let changed_installed = resolve(&changed_graph, &next_strategy);
+        .unwrap();
     // Keep the R2 Context while switching back to serial scheduling and no managed Hooks.
     let mut empty_definition = changed_graph.clone();
     empty_definition.hooks = Some(vec![]);
@@ -1170,7 +1173,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     empty_definition
         .repin_component(&new_strategy, &replacement.strategy.revision)
         .unwrap();
-    let empty_prepared = resolve(&empty_definition, &prepared.components().strategy_key)
+    let empty_prepared = changed_installed
         .prepare(empty_definition.clone())
         .unwrap()
         .prepared
