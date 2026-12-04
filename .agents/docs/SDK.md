@@ -10,6 +10,11 @@ same Strategy. Use `installed.prepare(draft)?` for either candidate; each draft
 must declare just one pin for that logical Strategy. There is no default or
 latest-revision lookup. Preparation does not change a running Agent.
 
+With `aw-host` features `service,harness`, the installation itself implements
+`HarnessResolver`: pass `Arc::new(installed)` to the driver's resolver slot.
+An absent pin returns `Unavailable`, not another revision. Activation still
+rechecks the authorized candidate and binding before installation.
+
 ## Pin the Provider behind a native Route
 
 Register the local adapter on its existing `ProviderAccounts` pool:

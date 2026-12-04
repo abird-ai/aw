@@ -240,6 +240,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         ActivateHarnessRequest, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
         HarnessActivationBoundary, ObservationOutcome, ObservationValue,
     };
+    use aw_host::HarnessResolver;
     let actor = PrincipalId::new("internal:fixture:root-driver").unwrap();
     let directory = crate::test_support::temp_dir("root-driver");
     aw_platform::ensure_private_dir(&directory).unwrap();
@@ -489,7 +490,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     };
     definition.hooks = Some(vec![next_hook_ref.clone()]);
     definition.components.last_mut().unwrap().component = next_hook_ref.clone();
-    let next_installed = Arc::new(Mutex::new(None::<aw_host::FrozenComponents<_>>));
+    let inventory = Arc::new(Mutex::new(installed));
     let next_harness = service
         .harnesses()
         .prepare(&context, "driver-native-next", definition.clone())
@@ -540,7 +541,9 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         )
         .unwrap();
     let mut missing_definition = definition.clone();
-    missing_definition.name = "missing native preparation".into();
+    missing_definition
+        .repin_component(&next_hook_ref, "not-installed")
+        .unwrap();
     let missing_harness = service
         .harnesses()
         .prepare(
@@ -560,7 +563,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     let resolver_entered = Arc::new(tokio::sync::Notify::new());
     let resolver_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let resolver = {
-        let next_installed = next_installed.clone();
+        let inventory = inventory.clone();
         let resolver_calls = resolver_calls.clone();
         let pause_resolver = pause_resolver.clone();
         let resolver_entered = resolver_entered.clone();
@@ -583,27 +586,11 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
                     return Err(Error::Conflict("fixture preparation gate timed out"));
                 }
             }
-            match candidate.definition.name.as_str() {
-                "missing native preparation" => {
-                    return Err(Error::Unavailable("fixture native preparation unavailable"));
-                }
-                "wrong native preparation" => return Ok(prepared.clone().into()),
-                _ => {}
+            if candidate.definition.name == "wrong native preparation" {
+                return Ok(prepared.clone().into());
             }
-            let resolved = if candidate.definition.hooks == Some(vec![hook_ref.clone()]) {
-                installed.prepare(candidate.definition.clone())?
-            } else {
-                next_installed
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .ok_or(Error::Unavailable("native R2 has not been prepared"))?
-                    .prepare(candidate.definition.clone())?
-            };
-            Ok(resolved
-                .prepared
-                .expect("fixture has the exact selected native Hook")
-                .into())
+            let installed = inventory.lock().unwrap().clone();
+            installed.resolve(candidate)
         })
     };
     let mut activation_request = ActivateHarnessRequest {
@@ -850,10 +837,16 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             )
         })
         .unwrap();
+    let mut bindings = definition.components.clone();
+    bindings.push(ComponentBinding {
+        component: hook_ref.clone(),
+        dependencies: vec![],
+    });
     let next_installation = aw_host::FrozenComponents::from_snapshot(
-        definition.components.clone(),
+        bindings,
         registry.snapshot().unwrap(),
         |resolver| {
+            resolver.hook(&hook_ref, &hook_key)?;
             Ok((
                 provider.clone(),
                 resolver.context(&context_ref, &context_key)?,
@@ -874,7 +867,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap()
         .prepared
         .unwrap();
-    *next_installed.lock().unwrap() = Some(next_installation);
+    *inventory.lock().unwrap() = next_installation;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(matches!(
         store.host_harness_activate_prepare(
@@ -1306,10 +1299,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     // Independent publication changes metadata, not the original driver's handles.
     definition.instructions = vec!["Published driver instructions.".into()];
     definition.context = next_context_ref;
-    let published_preparation = next_installed
+    let published_preparation = inventory
         .lock()
-        .unwrap()
-        .as_ref()
         .unwrap()
         .prepare(definition.clone())
         .unwrap()
@@ -1549,7 +1540,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .is_some());
     drop(control);
     drop(activator);
-    drop(next_installed);
+    drop(inventory);
     drop(registry);
     // Closing is an explicit lifecycle mutation. Its original future remains
     // entered through response loss; ordinary transport shutdown above did not

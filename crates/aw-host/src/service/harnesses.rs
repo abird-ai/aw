@@ -53,6 +53,28 @@ pub trait HarnessResolver: Send + Sync {
     fn resolve(&self, candidate: &HarnessRevision) -> Result<NativeHarnessPreparation>;
 }
 
+/// Use one frozen installation as the driver's resolver. Exact missing pins are
+/// unavailable; successful resolution neither activates the candidate nor grants access.
+#[cfg(feature = "harness")]
+impl<T: Send + Sync + 'static> HarnessResolver for crate::harness::FrozenComponents<T> {
+    fn resolve(&self, candidate: &HarnessRevision) -> Result<NativeHarnessPreparation> {
+        let resolved = self.prepare(candidate.definition.clone())?;
+        if resolved.summary.digest() != candidate.digest
+            || resolved.summary.definition() != &candidate.definition
+        {
+            return Err(aw_agent_core::Error::Conflict(
+                "native preparation differs from the candidate",
+            ));
+        }
+        resolved
+            .prepared
+            .map(Into::into)
+            .ok_or(aw_agent_core::Error::Unavailable(
+                "exact harness components are not installed",
+            ))
+    }
+}
+
 impl<F> HarnessResolver for F
 where
     F: Fn(&HarnessRevision) -> Result<NativeHarnessPreparation> + Send + Sync,
