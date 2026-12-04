@@ -413,23 +413,77 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         "local",
         activation,
     )
-    .unwrap()
-    .with_default_harness(default.revision.clone());
+    .unwrap();
+    let control = Control::new(
+        service.clone(),
+        caller.clone(),
+        root.as_str().to_owned(),
+        project.clone(),
+        router.clone(),
+    )
+    .unwrap();
+
+    // This pre-selection host would publish an unselected child and start its
+    // worker. A selected request must not enter it, even with a valid candidate.
+    struct DropsSelection(HostAgentCreator, std::sync::atomic::AtomicUsize);
+    impl aw_host::AgentCreator for DropsSelection {
+        fn caller(&self) -> &PrincipalId {
+            self.0.caller()
+        }
+        fn current_agent_ref(&self) -> &str {
+            self.0.current_agent_ref()
+        }
+        fn create(
+            &self,
+            key: &str,
+            mut req: aw_store::AgentCreateRequest,
+        ) -> Result<aw_store::AgentSnapshot> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            req.harness_revision = None;
+            self.0.create_keyed(key, req)
+        }
+    }
+    let legacy = Arc::new(DropsSelection(creator.clone(), Default::default()));
+    let legacy_control = control.clone().with_creator(legacy.clone()).unwrap();
+    let refuse = |key, req| {
+        let response =
+            legacy_control.dispatch(request("legacy", Call::AgentsCreate(req), Some(key)));
+        let Outcome::Error(error) = response.outcome else {
+            panic!("legacy creator accepted selection")
+        };
+        assert_eq!(
+            (error.code, error.effect_state),
+            (ErrorCode::Unsupported, EffectState::NotStarted)
+        );
+        assert_eq!(legacy.1.load(std::sync::atomic::Ordering::SeqCst), 0);
+    };
+    let rows = || service.agents().list(&context, None, None, 16).unwrap();
+    let original_rows = rows();
+    refuse(
+        "legacy-selected",
+        CreateAgentRequest {
+            harness_revision: Some(default.revision.clone()),
+            task: Some("never publish".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(rows(), original_rows);
+    assert!(service
+        .operations()
+        .get(&context, "legacy-selected")
+        .unwrap()
+        .is_none());
+
     let control = Arc::new(
-        Control::new(
-            service.clone(),
-            caller.clone(),
-            root.as_str().to_owned(),
-            project.clone(),
-            router.clone(),
-        )
-        .unwrap()
-        .with_creator(Arc::new(creator))
-        .unwrap()
-        .with_closer(close.clone())
-        .unwrap()
-        .with_harness_activator(driver.harness_activator().unwrap())
-        .unwrap(),
+        control
+            .with_creator(Arc::new(
+                creator.with_default_harness(default.revision.clone()),
+            ))
+            .unwrap()
+            .with_closer(close.clone())
+            .unwrap()
+            .with_harness_activator(driver.harness_activator().unwrap())
+            .unwrap(),
     );
 
     let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -515,6 +569,14 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         harness_revision: Some(custom.revision.clone()),
         ..Default::default()
     };
+    // An incapable host may refuse this attempt. The original keyed fact stays
+    // available through operations.get without running either creation route.
+    let fact = attached.operation(&key("new-custom")).await.unwrap();
+    assert!(
+        matches!(&fact.operation, Some(OperationView::AgentsCreate(r)) if r.agent_ref.as_ref() == Some(&second.agent_ref))
+    );
+    refuse("new-custom", replay.clone());
+    assert_eq!(attached.operation(&key("new-custom")).await.unwrap(), fact);
     assert_eq!(
         attached
             .create(key("new-custom"), replay.clone())

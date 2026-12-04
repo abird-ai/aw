@@ -4870,6 +4870,11 @@ impl StdioAgentCreatePort {
 }
 
 impl aw_host::AgentCreator for StdioAgentCreatePort {
+    fn supports_initial_harness(&self) -> bool {
+        // creator() constructs the fixed, source-free child activation route.
+        self.store.directory().is_some()
+    }
+
     fn caller(&self) -> &aw_agent_core::PrincipalId {
         &self.caller
     }

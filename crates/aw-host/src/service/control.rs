@@ -419,6 +419,13 @@ where
                     )
                 })?;
                 let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                if params.harness_revision.is_some() && !creator.supports_initial_harness() {
+                    return Err(control_error(
+                        ErrorCode::Unsupported,
+                        "This creator does not support initial harness selection. Use operations.get for prior receipts.",
+                        EffectState::NotStarted,
+                    ));
+                }
                 let snapshot = creator
                     .create(key.as_str(), create_request(params))
                     .map_err(|error| host_error(error, EffectState::Unknown))?;

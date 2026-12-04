@@ -731,6 +731,17 @@ impl HostAgentActivation {
         )
     }
 
+    fn uses_native_source(&self) -> bool {
+        #[cfg(feature = "workspace")]
+        {
+            self.source_host.is_some()
+        }
+        #[cfg(not(feature = "workspace"))]
+        {
+            false
+        }
+    }
+
     fn activate_in(
         &self,
         canonical_ref: &str,
@@ -753,16 +764,7 @@ impl HostAgentActivation {
         // gate before ambient tools are configured. The explicit native
         // route instead builds from read-only immutable Session metadata,
         // then activates its exact journal under the actual live policy.
-        let native_source = {
-            #[cfg(feature = "workspace")]
-            {
-                self.source_host.is_some()
-            }
-            #[cfg(not(feature = "workspace"))]
-            {
-                false
-            }
-        };
+        let native_source = self.uses_native_source();
         if !native_source && source_open.is_some() {
             return Err(Error::Denied(
                 "explicit source opening requires a native host",
@@ -865,6 +867,10 @@ impl HostAgentActivation {
 }
 
 impl aw_host::service::AgentActivator for HostAgentActivation {
+    fn supports_initial_harness(&self) -> bool {
+        self.store.directory().is_some() && !self.uses_native_source()
+    }
+
     fn actor(&self) -> &PrincipalId {
         &self.actor
     }
@@ -989,6 +995,10 @@ impl HostAgentCreator {
 }
 
 impl aw_host::AgentCreator for HostAgentCreator {
+    fn supports_initial_harness(&self) -> bool {
+        aw_host::service::AgentActivator::supports_initial_harness(&self.activation)
+    }
+
     fn caller(&self) -> &PrincipalId {
         &self.caller
     }
@@ -4143,6 +4153,41 @@ mod tests {
             binding: &binding,
             execution_site: "local",
         };
+        // Both combined entry points must refuse an old activation contract
+        // before task preparation. The Store must never see the selected request.
+        let legacy = UnavailableActivation(&activation);
+        let selected = AgentCreateRequest {
+            harness_revision: Some(aw_control::HarnessRevisionRef::new("selected").unwrap()),
+            ..request.clone()
+        };
+        for refused in [
+            service.agents().create(
+                &context,
+                "legacy-selected-id",
+                selected.clone(),
+                config,
+                &legacy,
+            ),
+            service.agents().create_keyed(
+                &context,
+                "legacy-selected-key",
+                selected,
+                config,
+                &legacy,
+            ),
+        ] {
+            assert!(matches!(refused, Err(Error::Unavailable(_))));
+        }
+        assert!(service
+            .operations()
+            .get(&context, "legacy-selected-key")
+            .unwrap()
+            .is_none());
+        assert!(service
+            .agents()
+            .list(&context, Some(&redirected_project), None, 8)
+            .unwrap()
+            .is_empty());
         assert!(matches!(
             service.agents().create(
                 &context,

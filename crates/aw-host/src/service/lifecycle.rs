@@ -33,6 +33,12 @@ pub trait AgentActivator {
     /// Exact runtime principal selected by trusted host configuration.
     fn actor(&self) -> &PrincipalId;
 
+    /// Opt in only if this route installs the exact initial selection before
+    /// work or fails closed. Not a readiness check for a particular revision.
+    fn supports_initial_harness(&self) -> bool {
+        false
+    }
+
     /// Activate an already-published canonical Agent through its original route.
     fn activate(&self, canonical_ref: &str) -> Result<()>;
 }
@@ -48,7 +54,25 @@ pub trait AgentCreator: Send + Sync {
 
     fn current_agent_ref(&self) -> &str;
 
+    /// Opt in to forwarding initial selection to a capable activation route.
+    /// Ordinary creation support alone makes no such promise.
+    fn supports_initial_harness(&self) -> bool {
+        false
+    }
+
     fn create(&self, operation_key: &str, request: AgentCreateRequest) -> Result<AgentSnapshot>;
+}
+
+fn require_activation_profile<A: AgentActivator + ?Sized>(
+    request: &AgentCreateRequest,
+    activation: &A,
+) -> Result<()> {
+    if request.harness_revision.is_some() && !activation.supports_initial_harness() {
+        return Err(Error::Unavailable(
+            "activation route does not support initial harness selection; inspect operations.get for prior keyed publication",
+        ));
+    }
+    Ok(())
 }
 
 /// The original host lifecycle owners for a bound current Agent and its routes.
@@ -92,6 +116,7 @@ impl Agents<'_> {
         config: AgentCreateConfig<'_>,
         activation: &A,
     ) -> Result<AgentSnapshot> {
+        require_activation_profile(&request, activation)?;
         let creation =
             self.create_context(context, Some(request_id), config, activation.actor())?;
         let snapshot = self
@@ -117,6 +142,7 @@ impl Agents<'_> {
         config: AgentCreateConfig<'_>,
         activation: &A,
     ) -> Result<AgentSnapshot> {
+        require_activation_profile(&request, activation)?;
         let snapshot =
             self.publish_keyed(context, operation_key, request, config, activation.actor())?;
         // A factual creation replay cannot reopen a closing or closed Agent.
