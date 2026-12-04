@@ -9,6 +9,21 @@ IDs and supplies the extension namespace. Use `root.source_drivers()` with
 existing consumers. A snapshot and a leaf reader resolve the same typed handle.
 Registration does not bind a source, authorize a process or grant a credential.
 
+For a checked harness dependency, supply the native implementation revision and
+interface version at registration. For example, inside `root.register("example", …)`:
+
+```rust
+let version = DriverVersion::new("git:v2", 1)?;
+let key = registration.source_driver(("checkout", version), schemas, implementation)?;
+```
+
+Declare `SourceDriver / example / checkout / git:v2 / 1` in the graph, then call
+`resolver.source_driver(&reference, &key)?` inside `FrozenComponents::from_resolved`.
+`sandbox_driver` and `vault_provider` work the same way. Builtin keys use owner
+`aw:builtin`; an extension named `builtin` remains distinct. Bare keys still work
+for direct use, but cannot satisfy checked preparation. Source artifact schemas,
+Vault projections and local registry revisions are not component versions.
+
 Root CAS covers the whole publication; leaf CAS uses that leaf's revision. An
 aborted handle cannot resolve a later retry. Drop retained snapshots and other
 facades before exclusive driver maintenance. The Store still checks live users,

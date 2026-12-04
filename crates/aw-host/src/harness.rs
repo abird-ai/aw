@@ -7,9 +7,11 @@
 
 use crate::ResolvedDefinition;
 use aw_agent_core::{
-    ContextProgram, ContextProgramKey, Error, EventHandlerKey, EventKey, EventPayload, Extension,
-    ExtensionRegistrySnapshot, HookKey, LoopStrategy, LoopStrategyKey, NativeStateKey,
-    NativeStateOwner, ProviderSelection, Result, StateContract, ToolSelection, View, ViewHandle,
+    ContextProgram, ContextProgramKey, DriverKey, DriverNamespace, DriverVersion, Error,
+    EventHandlerKey, EventKey, EventPayload, Extension, ExtensionRegistrySnapshot, HookKey,
+    LoopStrategy, LoopStrategyKey, NativeStateKey, NativeStateOwner, ProviderSelection, Result,
+    SandboxDriverHandle, SourceDriverHandle, StateContract, ToolSelection, VaultProviderHandle,
+    View, ViewHandle,
 };
 use aw_control::ComponentRole;
 pub use aw_control::{
@@ -96,7 +98,7 @@ impl<T> FrozenComponents<T> {
     /// Resolve a native bundle against one owned coherent definition snapshot.
     ///
     /// The graph is validated before the trusted host callback runs. Every
-    /// declared Event, EventHandler, View, Hook, Context, Strategy and State must resolve
+    /// declared Event, EventHandler, View, Hook, Context, Strategy, State and native driver must resolve
     /// through its exact typed key with matching role, namespace, local ID and
     /// contract version.
     /// Errors abort construction even when the callback catches them. Other
@@ -104,7 +106,7 @@ impl<T> FrozenComponents<T> {
     /// Toolsets and Routes additionally require exact selections from the original
     /// ToolRegistry and ProviderAccounts; reference mappings remain host attestation.
     ///
-    /// Hook, Context, Strategy and State revisions must match the stable token recorded
+    /// Hook, Context, Strategy, State and driver revisions must match the stable token recorded
     /// with the native entry. State additionally requires an exact expected owner
     /// contract; its value schema is independent of the component contract version.
     /// Other implementation revisions and all dependency declarations remain host
@@ -187,6 +189,9 @@ impl<T> FrozenComponents<T> {
                             | ComponentRole::Toolset
                             | ComponentRole::Route
                             | ComponentRole::State
+                            | ComponentRole::SourceDriver
+                            | ComponentRole::SandboxDriver
+                            | ComponentRole::VaultProvider
                     )
                 })
                 .collect(),
@@ -329,7 +334,7 @@ fn invalid_definition(error: aw_control::ValidationError) -> Error {
 /// This transient facade owns no registry or execution authority. Each successful
 /// lookup covers one declared component; repeated lookup of the same exact
 /// component is allowed. Contract versions map to the original leaf's schema
-/// version for Event and View families. Hooks, Contexts, Strategies and States additionally
+/// version for Event and View families. Hooks, Contexts, Strategies, States and drivers additionally
 /// check their recorded implementation revision; States compare the expected
 /// native owner contract independently of the component contract version. Other families retain
 /// explicitly host-attested implementation revisions. Toolsets map declared refs
@@ -442,6 +447,79 @@ impl SnapshotResolver<'_> {
             Ok((index, handler))
         })();
         self.record(result, |value| value.clone())
+    }
+
+    fn driver<T: Send + Sync + 'static>(
+        &mut self,
+        reference: &ComponentRef,
+        role: ComponentRole,
+        key: &DriverKey,
+        version: Option<&DriverVersion>,
+        resolve: impl FnOnce(&ExtensionRegistrySnapshot) -> Result<Arc<T>>,
+    ) -> Result<Arc<T>> {
+        let result = (|| {
+            let index = self.declared(reference, role)?;
+            let version =
+                version.ok_or(Error::Conflict("native driver has no component version"))?;
+            let owner = match &key.namespace {
+                // ':' cannot occur in an extension namespace.
+                DriverNamespace::Builtin => "aw:builtin",
+                DriverNamespace::Extension(owner) => owner,
+            };
+            Self::validate_contract(reference, owner, &key.local_id, version.contract_version())?;
+            if reference.revision != version.implementation_revision() {
+                return Err(Error::Conflict(
+                    "native driver implementation revision differs from declared component",
+                ));
+            }
+            Ok((index, resolve(self.snapshot)?))
+        })();
+        self.record(result, |driver| driver.clone())
+    }
+
+    /// Retain the exact Source implementation, not permission to use a bound source.
+    pub fn source_driver<T: Send + Sync + 'static>(
+        &mut self,
+        reference: &ComponentRef,
+        handle: &SourceDriverHandle<T>,
+    ) -> Result<Arc<T>> {
+        self.driver(
+            reference,
+            ComponentRole::SourceDriver,
+            handle.driver(),
+            handle.component_version(),
+            |snapshot| snapshot.source_driver(handle),
+        )
+    }
+
+    /// Retain the exact Sandbox implementation without realizing or launching anything.
+    pub fn sandbox_driver<T: Send + Sync + 'static>(
+        &mut self,
+        reference: &ComponentRef,
+        handle: &SandboxDriverHandle<T>,
+    ) -> Result<Arc<T>> {
+        self.driver(
+            reference,
+            ComponentRole::SandboxDriver,
+            &handle.descriptor().driver,
+            handle.component_version(),
+            |snapshot| snapshot.sandbox_driver(handle),
+        )
+    }
+
+    /// Retain the exact Vault implementation, never an entry, projection or credential.
+    pub fn vault_provider<T: Send + Sync + 'static>(
+        &mut self,
+        reference: &ComponentRef,
+        handle: &VaultProviderHandle<T>,
+    ) -> Result<Arc<T>> {
+        self.driver(
+            reference,
+            ComponentRole::VaultProvider,
+            &handle.descriptor().provider,
+            handle.component_version(),
+            |snapshot| snapshot.vault_provider(handle),
+        )
     }
 
     /// Resolve and retain the exact registered native hook without invoking it.

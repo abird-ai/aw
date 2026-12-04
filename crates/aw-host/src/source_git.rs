@@ -639,7 +639,7 @@ impl GitNativeSourceResolver {
         sandbox: &str,
         authorize: impl FnOnce(&SandboxToolRecovery) -> Result<(F, PathBuf)>,
     ) -> Result<SandboxEffectOutcome> {
-        let key = aw_agent_core::DriverKey::builtin("native-filesystem")?;
+        let key = NativeFilesystemDriver::key()?;
         Self::recover_in(
             store,
             manager,
@@ -654,7 +654,7 @@ impl GitNativeSourceResolver {
             },
             || {
                 let registry = SandboxDriverRegistry::new();
-                let native = registry.register(key.clone(), NativeFilesystemDriver)?;
+                let native = NativeFilesystemDriver.register(&registry)?;
                 registry.reader()?.get(&native)?;
                 store.source_driver_handle::<GitSourceDriver>(&aw_agent_core::DriverKey::builtin(
                     "git",

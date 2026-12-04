@@ -11,8 +11,8 @@ use tree::{PrivateIndexes, Snapshot};
 
 use crate::{valid_object_id, Error as GitError, Repository};
 use aw_agent_core::{
-    CheckpointPolicy, DriverArtifact, DriverKey, DriverNamespace, DriverSchemaPin, Error,
-    ExternalEvidence, PreparedSourceOperation, RecoveryDescriptor, RecoveryField,
+    CheckpointPolicy, DriverArtifact, DriverKey, DriverNamespace, DriverSchemaPin, DriverVersion,
+    Error, ExternalEvidence, PreparedSourceOperation, RecoveryDescriptor, RecoveryField,
     RecoveryFieldKind, RecoveryInspection, Result, RetainedSourceArtifact, SchemaSupport,
     SourceAccess, SourceAnchor, SourceBinding, SourceDriverCompatibility, SourceDriverHandle,
     SourceDriverRegistry, SourceDriverSchemas, SourceIdentityField, SourceIdentityFieldKind,
@@ -936,7 +936,8 @@ impl GitSourceDriver {
     }
 
     pub fn register(self, registry: &SourceDriverRegistry) -> Result<SourceDriverHandle<Self>> {
-        registry.register(key(), schemas(), self)
+        let version = DriverVersion::new("git-source-v1", 1)?;
+        registry.register((key(), version), schemas(), self)
     }
 
     fn repository(&self, path: &Path) -> Result<Repository> {

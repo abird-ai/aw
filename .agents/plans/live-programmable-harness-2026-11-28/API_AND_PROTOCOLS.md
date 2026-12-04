@@ -967,10 +967,10 @@ context, receipt semantics, registry ownership or transport envelope.
 
 ### Implemented atomic native extension registration
 
-`aw_agent_core::ExtensionRegistry` publishes EventTypes, EventHandlers, Hooks and
-Views as one typed definition snapshot. Its typed leaf facades are
-`event_types()`, `event_handlers()`, `hooks()` and `views()`. Their standalone constructors
-create a private root; there is no second copy of definition state.
+`aw_agent_core::ExtensionRegistry` publishes Events, EventHandlers, Views, Hooks,
+Context, LoopStrategy, State, SourceDriver, SandboxDriver and VaultProvider under
+one typed root. Standalone leaf constructors create private roots; there is no
+second copy of definition state.
 
 ```rust
 let registry = aw_agent_core::ExtensionRegistry::new();
@@ -1006,12 +1006,20 @@ even after live registry owners are dropped; it is not a readiness check.
 A snapshot or native handle is not authority
 to invoke effects, publish Events, read a resource or activate a durable handler.
 
-The root supports additive publication of those four families. Hook and View
-removal require owner/reader and native implementation quiescence;
-a shared root also requires its sibling facades and snapshots to release custody.
-SourceDriver, SandboxDriver, VaultProvider and other planned families are not
-implicitly included. No MCP request installs native code through this API, and
-atomic definition publication does not itself change an Agent's harness binding.
+Root publication is additive. Withdrawal stays with each leaf's original owner
+and requires its quiescence checks, including live implementations and root
+facades/snapshots where applicable. No MCP request installs native code;
+publication does not change an Agent's harness binding.
+
+Checked native preparation resolves declared SourceDriver, SandboxDriver and
+VaultProvider dependencies against their exact typed registrations. The owner
+supplies a stable implementation revision and interface version at insertion or
+replacement; neither derives from artifact schemas, projection modes or local CAS.
+Bare registrations remain usable directly, not as checked dependencies.
+`from_resolved` retains the exact implementation without pinning the whole snapshot.
+These are fixed native dependencies, not swappable Agent roots. Source compatibility,
+Sandbox execution and credential authority remain with their original owners.
+See [Rust SDK](../../docs/SDK.md#native-driver-registration).
 
 ### Implemented exact native Hook revisions
 

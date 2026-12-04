@@ -7,8 +7,8 @@ use crate::{
     VaultGrantStatus, VaultGrantTarget, VaultGrantView, VaultSetOutcome, VaultSetRequest,
 };
 use aw_agent_core::{
-    DriverKey, PrincipalId, SourceName, VaultEntryRef, VaultProjection, VaultProviderHandle,
-    VaultProviderRegistry, VaultProviderRegistryReader,
+    DriverKey, DriverVersion, PrincipalId, SourceName, VaultEntryRef, VaultProjection,
+    VaultProviderHandle, VaultProviderRegistry, VaultProviderRegistryReader,
 };
 use ring::hmac;
 use serde::Deserialize;
@@ -190,7 +190,12 @@ impl<S: SecretStore + 'static> SigningVaultProvider<S> {
     }
 
     pub fn register(self, registry: &VaultProviderRegistry) -> Result<VaultProviderHandle<Self>> {
-        registry.register(self.provider.clone(), SIGNING_PROJECTIONS.to_vec(), self)
+        let version = DriverVersion::new("signing-vault-v1", 1)?;
+        registry.register(
+            (self.provider.clone(), version),
+            SIGNING_PROJECTIONS.to_vec(),
+            self,
+        )
     }
 
     fn prepare_entry(
@@ -1068,6 +1073,9 @@ mod tests {
             .register(&registry)
             .unwrap();
         let reader = registry.reader().unwrap();
+        let version = old_handle.component_version().unwrap();
+        assert_eq!(version.contract_version(), 1);
+        assert_eq!(handle.component_version(), Some(version));
         assert!(reader.get(&old_handle).is_err());
         assert!(
             sign(&store, &reader, &handle, rev).is_err(),

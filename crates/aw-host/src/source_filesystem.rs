@@ -3,9 +3,9 @@
 use crate::{source_authority::SourceToolAuthority, AuthenticatedToolGrantEvidence};
 use aw_agent_core::{
     tool::{ToolBindingAuthority, WeakToolBindingAuthority},
-    AgentBuilder, AgentExecutionBinding, Error, Extension, HookContext, HookEvent, HookFuture,
-    NamedSourceAccess, Result, SandboxDriverHandle, SandboxDriverRegistry, SourceAccess,
-    SourceName, Tool, ToolContext, ToolEffect, ToolFuture,
+    AgentBuilder, AgentExecutionBinding, DriverKey, DriverVersion, Error, Extension, HookContext,
+    HookEvent, HookFuture, NamedSourceAccess, Result, SandboxDriverHandle, SandboxDriverRegistry,
+    SourceAccess, SourceName, Tool, ToolContext, ToolEffect, ToolFuture,
 };
 use aw_store::{
     EffectiveSourceBinding, SandboxEffectAuthority, SandboxEffectOrigin, SandboxEffectOutcome,
@@ -183,6 +183,15 @@ impl ApprovedSourceLayout {
 pub struct NativeFilesystemDriver;
 
 impl NativeFilesystemDriver {
+    pub(crate) fn key() -> Result<DriverKey> {
+        DriverKey::builtin("native-filesystem")
+    }
+
+    pub fn register(self, registry: &SandboxDriverRegistry) -> Result<SandboxDriverHandle<Self>> {
+        let version = DriverVersion::new("native-filesystem-v1", 1)?;
+        registry.register((Self::key()?, version), self)
+    }
+
     fn prepare(
         &self,
         plan: &SandboxEffectPlan,

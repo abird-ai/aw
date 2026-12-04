@@ -207,6 +207,87 @@ struct SnapshotComponents {
 }
 
 #[test]
+fn checked_vault_custody_survives_the_snapshot_but_not_the_installation() {
+    use aw_agent_core::{DriverKey, DriverVersion, VaultProjection};
+    let root = ExtensionRegistry::new();
+    let mut vaults = root.vault_providers();
+    let key = DriverKey::builtin("signer").unwrap();
+    let version = DriverVersion::new("signer-v2", 1).unwrap();
+    let register = |root: &ExtensionRegistry| {
+        root.vault_providers().register(
+            (key.clone(), version.clone()),
+            vec![VaultProjection::Broker],
+            (),
+        )
+    };
+    let handle = register(&root).unwrap();
+    let foreign = register(&ExtensionRegistry::new()).unwrap();
+    let unversioned = vaults
+        .register(
+            DriverKey::extension("builtin", "signer").unwrap(),
+            vec![VaultProjection::Broker],
+            (),
+        )
+        .unwrap();
+    let snapshot = root.snapshot().unwrap();
+    let pin = ComponentRef {
+        owner: "aw:builtin".into(),
+        ..component(ComponentRole::VaultProvider, "signer", "signer-v2")
+    };
+    let bind = |pin: &ComponentRef| {
+        vec![ComponentBinding {
+            component: pin.clone(),
+            dependencies: vec![],
+        }]
+    };
+    let extension = ComponentRef {
+        owner: "builtin".into(),
+        ..pin.clone()
+    };
+    for (wrong, h) in [
+        (
+            ComponentRef {
+                revision: "signer-v1".into(),
+                ..pin.clone()
+            },
+            &handle,
+        ),
+        (
+            ComponentRef {
+                contract_version: 2,
+                ..pin.clone()
+            },
+            &handle,
+        ),
+        (extension.clone(), &handle),
+        (extension, &unversioned),
+        (pin.clone(), &foreign),
+    ] {
+        assert!(
+            FrozenComponents::from_resolved(bind(&wrong), &snapshot, |r| r
+                .vault_provider(&wrong, h))
+            .is_err()
+        );
+    }
+    assert!(FrozenComponents::from_resolved(bind(&pin), &snapshot, |r| {
+        let _ = r.vault_provider(&pin, &foreign);
+        r.vault_provider(&pin, &handle)
+    })
+    .is_err());
+    let frozen = FrozenComponents::from_resolved(bind(&pin), &snapshot, |r| {
+        r.vault_provider(&pin, &handle)?;
+        Ok(())
+    })
+    .unwrap();
+    drop(snapshot);
+    drop(root);
+    vaults.remove(&unversioned, None).unwrap(); // the fixed bundle pins only the resolved entry
+    assert!(vaults.remove(&handle, None).is_err());
+    drop(frozen);
+    vaults.remove(&handle, None).unwrap();
+}
+
+#[test]
 fn public_frozen_composition_preserves_exact_native_custody_without_execution() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ViewRegistry::new();
@@ -1107,6 +1188,89 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
     .is_err());
     assert_eq!(snapshot.revision(), 1);
     assert_eq!(root.revision().unwrap(), 3);
+
+    // Drivers are fixed dependencies, not new selectable roots. A resolved
+    // bundle keeps the implementations even when the callback returns only ().
+    {
+        use aw_agent_core::{
+            DriverKey, DriverVersion, SchemaSupport, SourceDriverSchemas, VaultProjection,
+        };
+        let version = DriverVersion::new("native-v2", 3).unwrap();
+        let schema = SchemaSupport::new(1, 7).unwrap();
+        let source = root
+            .source_drivers()
+            .register(
+                (DriverKey::builtin("native").unwrap(), version.clone()),
+                SourceDriverSchemas {
+                    binding: schema,
+                    anchor: schema,
+                    recovery: schema,
+                },
+                "source",
+            )
+            .unwrap();
+        let (sandbox, vault) = root
+            .register("builtin", None, |r| {
+                Ok((
+                    r.sandbox_driver(("native", version.clone()), "sandbox")?,
+                    r.vault_provider(
+                        ("native", version.clone()),
+                        vec![VaultProjection::Broker],
+                        "vault",
+                    )?,
+                ))
+            })
+            .unwrap();
+        let pins = [
+            (ComponentRole::SourceDriver, "aw:builtin"),
+            (ComponentRole::SandboxDriver, "builtin"),
+            (ComponentRole::VaultProvider, "builtin"),
+        ]
+        .map(|(role, owner)| ComponentRef {
+            owner: owner.into(),
+            contract_version: 3,
+            ..component(role, "native", "native-v2")
+        });
+        let [source_ref, sandbox_ref, vault_ref] = &pins;
+        let mut with_drivers = graph.clone();
+        with_drivers
+            .components
+            .iter_mut()
+            .find(|b| b.component == with_drivers.toolset)
+            .unwrap()
+            .dependencies
+            .extend(pins.iter().cloned());
+        with_drivers
+            .components
+            .extend(pins.iter().cloned().map(|component| ComponentBinding {
+                component,
+                dependencies: vec![],
+            }));
+        let snapshot = root.snapshot().unwrap();
+        let bindings = &with_drivers.components;
+        assert!(FrozenComponents::from_resolved(bindings.clone(), &snapshot, resolve).is_err());
+        let frozen = FrozenComponents::from_resolved(bindings.clone(), &snapshot, |r| {
+            resolve(r)?;
+            assert!(Arc::ptr_eq(
+                &r.source_driver(source_ref, &source)?,
+                &root.source_drivers().reader()?.get(&source)?
+            ));
+            assert_eq!(*r.sandbox_driver(sandbox_ref, &sandbox)?, "sandbox");
+            assert_eq!(*r.vault_provider(vault_ref, &vault)?, "vault");
+            Ok(())
+        })
+        .unwrap();
+        assert!(frozen
+            .prepare(with_drivers.clone())
+            .unwrap()
+            .prepared
+            .is_some());
+        // Repinning a fixed dependency is also a change to its parent's manifest.
+        with_drivers
+            .repin_component(source_ref, "native-v3")
+            .unwrap();
+        assert!(frozen.prepare(with_drivers).is_err());
+    }
 
     let prepared = installed.prepare(graph.clone()).unwrap().prepared.unwrap();
     let mut hidden_state = graph.clone();

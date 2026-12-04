@@ -220,10 +220,7 @@ impl Selection {
             account,
         )?;
         let registry = SandboxDriverRegistry::new();
-        let native = registry.register(
-            DriverKey::builtin("native-filesystem")?,
-            NativeFilesystemDriver,
-        )?;
+        let native = NativeFilesystemDriver.register(&registry)?;
         let host = GitNativeSourceHost::new(approval, git, registry, native)?;
 
         // Fresh live authority cannot match a previous process's grant.
