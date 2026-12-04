@@ -4,9 +4,11 @@
 //! then CAS-publishes that already-built snapshot. The first consumer is
 //! EventTypeRegistry; later leaf registries reuse this exact owner.
 
-use crate::{publication, Error, Result};
+use crate::{publication, DriverKey, Error, Result};
 use std::{
     any::Any,
+    collections::BTreeMap,
+    marker::PhantomData,
     sync::{Arc, Mutex},
 };
 
@@ -47,6 +49,200 @@ impl NativeDefinition {
             return Err(Error::Conflict("native definition still has live users"));
         }
         Ok(())
+    }
+}
+
+/// Proof of one insertion, not just its assigned name/revision (which a retry can reuse).
+/// Handles do not pin the implementation or publisher.
+#[derive(Debug)]
+pub(crate) struct DriverHandle<D, T> {
+    pub(crate) descriptor: D,
+    registration: Arc<()>,
+    implementation: PhantomData<fn() -> T>,
+}
+
+impl<D: Clone, T> Clone for DriverHandle<D, T> {
+    fn clone(&self) -> Self {
+        Self {
+            descriptor: self.descriptor.clone(),
+            registration: self.registration.clone(),
+            implementation: PhantomData,
+        }
+    }
+}
+
+impl<D: PartialEq, T> PartialEq for DriverHandle<D, T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.registration, &other.registration) && self.descriptor == other.descriptor
+    }
+}
+
+impl<D: Eq, T> Eq for DriverHandle<D, T> {}
+
+#[derive(Clone)]
+struct DriverEntry<D> {
+    descriptor: D,
+    registration: Arc<()>,
+    implementation: NativeDefinition,
+}
+
+impl<D: Clone> DriverEntry<D> {
+    fn handle<T>(&self) -> DriverHandle<D, T> {
+        DriverHandle {
+            descriptor: self.descriptor.clone(),
+            registration: self.registration.clone(),
+            implementation: PhantomData,
+        }
+    }
+}
+
+/// Storage shared by the DriverKey-based native leaves, not their maintenance policy.
+#[derive(Clone)]
+pub(crate) struct DriverDefinitions<D> {
+    pub(crate) revision: u64,
+    // Unrelated root publications retain the same immutable leaf map.
+    entries: Arc<BTreeMap<DriverKey, DriverEntry<D>>>,
+}
+
+impl<D> Default for DriverDefinitions<D> {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            entries: Arc::default(),
+        }
+    }
+}
+
+impl<D: Clone + Eq> DriverDefinitions<D> {
+    pub(crate) fn require_revision(&self, expected: Option<u64>) -> Result<()> {
+        if expected.is_some_and(|revision| revision != self.revision) {
+            return Err(Error::Conflict("stale registry revision"));
+        }
+        Ok(())
+    }
+
+    fn next_revision(&self) -> Result<u64> {
+        self.revision
+            .checked_add(1)
+            .ok_or(Error::Limit("registry revision exhausted"))
+    }
+
+    fn check_count(count: usize) -> Result<()> {
+        if count > 1024 {
+            return Err(Error::Limit("too many registered driver definitions"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        Self::check_count(self.entries.len())
+    }
+
+    pub(crate) fn register<T: Send + Sync + 'static>(
+        &mut self,
+        key: DriverKey,
+        implementation: T,
+        describe: impl FnOnce(&DriverKey, u64) -> D,
+    ) -> Result<DriverHandle<D, T>> {
+        key.validate()?;
+        if self.entries.contains_key(&key) {
+            return Err(Error::Conflict("driver definition is already registered"));
+        }
+        Self::check_count(self.entries.len() + 1)?;
+        let revision = self.next_revision()?;
+        Ok(self.install(key, implementation, revision, describe))
+    }
+
+    fn install<T: Send + Sync + 'static>(
+        &mut self,
+        key: DriverKey,
+        implementation: T,
+        revision: u64,
+        describe: impl FnOnce(&DriverKey, u64) -> D,
+    ) -> DriverHandle<D, T> {
+        let entry = DriverEntry {
+            descriptor: describe(&key, revision),
+            registration: Arc::new(()),
+            implementation: NativeDefinition::new(implementation),
+        };
+        let handle = entry.handle();
+        Arc::make_mut(&mut self.entries).insert(key, entry);
+        self.revision = revision;
+        handle
+    }
+
+    pub(crate) fn handle<T: Send + Sync + 'static>(
+        &self,
+        key: &DriverKey,
+    ) -> Result<DriverHandle<D, T>> {
+        key.validate()?;
+        let entry = self
+            .entries
+            .get(key)
+            .ok_or(Error::Denied("driver registration unavailable"))?;
+        drop(entry.implementation.get::<T>()?);
+        Ok(entry.handle())
+    }
+
+    /// Caller owns the exclusive publisher. Validation may not retain an implementation user.
+    pub(crate) fn replace_validated<T: Send + Sync + 'static, U: Send + Sync + 'static>(
+        &mut self,
+        key: &DriverKey,
+        handle: &DriverHandle<D, T>,
+        implementation: U,
+        describe: impl FnOnce(&DriverKey, u64) -> D,
+        validate: impl FnOnce(&T, &U) -> Result<()>,
+    ) -> Result<DriverHandle<D, U>> {
+        let previous = self.exact(key, handle)?;
+        let revision = self.next_revision()?;
+        previous.require_idle()?;
+        {
+            let user = previous.get::<T>()?;
+            validate(&user, &implementation)?;
+        }
+        previous.require_idle()?;
+        Ok(self.install(key.clone(), implementation, revision, describe))
+    }
+
+    pub(crate) fn exact<T>(
+        &self,
+        key: &DriverKey,
+        handle: &DriverHandle<D, T>,
+    ) -> Result<&NativeDefinition> {
+        self.entries
+            .get(key)
+            .filter(|entry| {
+                entry.descriptor == handle.descriptor
+                    && Arc::ptr_eq(&entry.registration, &handle.registration)
+            })
+            .map(|entry| &entry.implementation)
+            .ok_or(Error::Denied("driver registration unavailable"))
+    }
+
+    pub(crate) fn descriptor(&self, key: &DriverKey) -> Option<&D> {
+        self.entries.get(key).map(|entry| &entry.descriptor)
+    }
+
+    pub(crate) fn list(&self) -> Vec<D> {
+        self.entries
+            .values()
+            .map(|entry| entry.descriptor.clone())
+            .collect()
+    }
+
+    /// Caller owns the exclusive publisher and any family-specific maintenance checks.
+    pub(crate) fn remove_idle<T: Send + Sync + 'static>(
+        &mut self,
+        key: &DriverKey,
+        handle: &DriverHandle<D, T>,
+    ) -> Result<u64> {
+        let implementation = self.exact(key, handle)?;
+        drop(implementation.get::<T>()?);
+        implementation.require_idle()?;
+        let revision = self.next_revision()?;
+        Arc::make_mut(&mut self.entries).remove(key);
+        self.revision = revision;
+        Ok(revision)
     }
 }
 

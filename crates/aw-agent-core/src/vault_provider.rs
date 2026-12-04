@@ -1,12 +1,13 @@
 //! Vault definitions, not credentials or grants. The original staged
 //! registry owns publication; typed native handles retain its exact identity.
 use crate::{
+    extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
-    registry::{NativeDefinition, StagedRegistry},
+    registry::{DriverDefinitions, DriverHandle, StagedRegistry},
     DriverKey, Error, Result,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
+use std::sync::{Arc, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,46 +49,63 @@ pub struct VaultProviderDescriptor {
     pub projections: Vec<VaultProjection>,
 }
 
-pub struct VaultProviderHandle<T> {
-    descriptor: VaultProviderDescriptor,
-    owner: Arc<()>,
-    implementation: PhantomData<fn() -> T>,
-}
+pub struct VaultProviderHandle<T>(DriverHandle<VaultProviderDescriptor, T>);
 
 impl<T> Clone for VaultProviderHandle<T> {
     fn clone(&self) -> Self {
-        Self {
-            descriptor: self.descriptor.clone(),
-            owner: self.owner.clone(),
-            implementation: PhantomData,
-        }
+        Self(self.0.clone())
     }
 }
 
 impl<T> VaultProviderHandle<T> {
     pub fn descriptor(&self) -> &VaultProviderDescriptor {
-        &self.descriptor
+        &self.0.descriptor
     }
 }
 
-#[derive(Clone)]
-struct Entry {
-    descriptor: VaultProviderDescriptor,
-    implementation: NativeDefinition,
+pub(crate) type VaultProviderSnapshot = DriverDefinitions<VaultProviderDescriptor>;
+
+pub(crate) fn register_in<T: Send + Sync + 'static>(
+    snapshot: &mut VaultProviderSnapshot,
+    provider: DriverKey,
+    mut projections: Vec<VaultProjection>,
+    implementation: T,
+) -> Result<VaultProviderHandle<T>> {
+    projections.sort_unstable();
+    projections.dedup();
+    if projections.is_empty() {
+        return Err(Error::Config(
+            "VaultProvider needs a projection kind".into(),
+        ));
+    }
+    snapshot
+        .register(provider, implementation, |provider, revision| {
+            VaultProviderDescriptor {
+                provider: provider.clone(),
+                projections,
+                registration_revision: revision,
+            }
+        })
+        .map(VaultProviderHandle)
 }
 
-type Snapshot = BTreeMap<DriverKey, Entry>;
+pub(crate) fn get_in<T: Send + Sync + 'static>(
+    snapshot: &VaultProviderSnapshot,
+    handle: &VaultProviderHandle<T>,
+) -> Result<Arc<T>> {
+    snapshot
+        .exact(&handle.descriptor().provider, &handle.0)?
+        .get()
+}
 
 #[derive(Clone)]
 pub struct VaultProviderRegistry {
-    owner: Arc<StagedRegistry<Snapshot>>,
-    identity: Arc<()>,
+    owner: Arc<StagedRegistry<DefinitionSnapshot>>,
 }
 
 pub struct VaultProviderRegistryReader {
-    reader: publication::Reader<Snapshot>,
-    identity: Arc<()>,
-    _owner: std::sync::Weak<StagedRegistry<Snapshot>>,
+    reader: publication::Reader<DefinitionSnapshot>,
+    _owner: Weak<StagedRegistry<DefinitionSnapshot>>,
 }
 
 impl Default for VaultProviderRegistry {
@@ -98,20 +116,20 @@ impl Default for VaultProviderRegistry {
 
 impl VaultProviderRegistry {
     pub fn new() -> Self {
-        Self {
-            owner: Arc::new(StagedRegistry::new(Snapshot::new())),
-            identity: Arc::new(()),
-        }
+        ExtensionRegistry::new().vault_providers()
+    }
+
+    pub(crate) fn from_owner(owner: Arc<StagedRegistry<DefinitionSnapshot>>) -> Self {
+        Self { owner }
     }
 
     pub fn revision(&self) -> Result<u64> {
-        Ok(self.owner.current()?.generation)
+        Ok(self.owner.current()?.value.vault_providers.revision)
     }
 
     pub fn reader(&self) -> Result<VaultProviderRegistryReader> {
         Ok(VaultProviderRegistryReader {
             reader: self.owner.reader_factory().reader()?,
-            identity: self.identity.clone(),
             _owner: Arc::downgrade(&self.owner),
         })
     }
@@ -128,52 +146,26 @@ impl VaultProviderRegistry {
     pub fn register_if<T: Send + Sync + 'static>(
         &self,
         provider: DriverKey,
-        mut projections: Vec<VaultProjection>,
+        projections: Vec<VaultProjection>,
         implementation: T,
         expected_revision: Option<u64>,
     ) -> Result<VaultProviderHandle<T>> {
-        provider.validate()?;
-        projections.sort_unstable();
-        projections.dedup();
-        if projections.is_empty() {
-            return Err(Error::Config(
-                "VaultProvider needs a projection kind".into(),
-            ));
-        }
         let stage = self.owner.stage(
-            expected_revision,
-            |current, revision| {
-                if current.contains_key(&provider) {
-                    return Err(Error::Conflict("VaultProvider is already registered"));
-                }
-                let descriptor = VaultProviderDescriptor {
-                    provider: provider.clone(),
-                    registration_revision: revision,
-                    projections,
-                };
+            None,
+            |current, _| {
+                current
+                    .vault_providers
+                    .require_revision(expected_revision)?;
                 let mut next = current.clone();
-                next.insert(
+                let handle = register_in(
+                    &mut next.vault_providers,
                     provider,
-                    Entry {
-                        descriptor: descriptor.clone(),
-                        implementation: NativeDefinition::new(implementation),
-                    },
-                );
-                Ok((
-                    next,
-                    VaultProviderHandle {
-                        descriptor,
-                        owner: self.identity.clone(),
-                        implementation: PhantomData,
-                    },
-                ))
+                    projections,
+                    implementation,
+                )?;
+                Ok((next, handle))
             },
-            |next| {
-                if next.len() > 1024 {
-                    return Err(Error::Limit("too many registered VaultProviders"));
-                }
-                Ok(())
-            },
+            |next| next.vault_providers.validate(),
         )?;
         self.owner.publish(stage).map(|(_, handle)| handle)
     }
@@ -186,49 +178,34 @@ impl VaultProviderRegistry {
         handle: &VaultProviderHandle<T>,
         expected_revision: Option<u64>,
     ) -> Result<u64> {
-        if Arc::get_mut(&mut self.owner).is_none() {
-            return Err(Error::Conflict(
-                "VaultProvider registry has live owners or readers",
-            ));
-        }
-        if !Arc::ptr_eq(&self.identity, &handle.owner) {
-            return Err(Error::Denied("VaultProvider belongs to another registry"));
-        }
-        let stage = self.owner.stage(
-            expected_revision,
+        let owner = Arc::get_mut(&mut self.owner).ok_or(Error::Conflict(
+            "VaultProvider registry has live owners or readers",
+        ))?;
+        let stage = owner.stage(
+            None,
             |current, _| {
-                let entry = current
-                    .get(&handle.descriptor.provider)
-                    .filter(|entry| entry.descriptor == handle.descriptor)
-                    .ok_or(Error::Denied("VaultProvider registration unavailable"))?;
-                drop(entry.implementation.get::<T>()?);
-                entry.implementation.require_idle()?;
+                current
+                    .vault_providers
+                    .require_revision(expected_revision)?;
                 let mut next = current.clone();
-                next.remove(&handle.descriptor.provider);
-                Ok((next, ()))
+                let revision = next
+                    .vault_providers
+                    .remove_idle(&handle.descriptor().provider, &handle.0)?;
+                Ok((next, revision))
             },
-            |_| Ok(()),
+            |next| next.vault_providers.validate(),
         )?;
-        self.owner.publish(stage).map(|(revision, ())| revision)
+        owner.withdraw(stage).map(|(_, revision)| revision)
     }
 }
 
 impl VaultProviderRegistryReader {
     pub fn revision(&self) -> Result<u64> {
-        Ok(self.reader.snapshot()?.generation)
+        Ok(self.reader.snapshot()?.value.vault_providers.revision)
     }
 
     pub fn get<T: Send + Sync + 'static>(&self, handle: &VaultProviderHandle<T>) -> Result<Arc<T>> {
-        if !Arc::ptr_eq(&self.identity, &handle.owner) {
-            return Err(Error::Denied("VaultProvider belongs to another registry"));
-        }
-        let snapshot = self.reader.snapshot()?;
-        let entry = snapshot
-            .value
-            .get(&handle.descriptor.provider)
-            .filter(|entry| entry.descriptor == handle.descriptor)
-            .ok_or(Error::Denied("VaultProvider registration unavailable"))?;
-        entry.implementation.get::<T>()
+        get_in(&self.reader.snapshot()?.value.vault_providers, handle)
     }
 
     pub fn require_projection(
@@ -240,8 +217,9 @@ impl VaultProviderRegistryReader {
         let snapshot = self.reader.snapshot()?;
         if snapshot
             .value
-            .get(&entry.provider)
-            .is_none_or(|definition| !definition.descriptor.projections.contains(&projection))
+            .vault_providers
+            .descriptor(&entry.provider)
+            .is_none_or(|descriptor| !descriptor.projections.contains(&projection))
         {
             return Err(Error::Denied("VaultProvider projection unavailable"));
         }
@@ -249,12 +227,6 @@ impl VaultProviderRegistryReader {
     }
 
     pub fn list(&self) -> Result<Vec<VaultProviderDescriptor>> {
-        Ok(self
-            .reader
-            .snapshot()?
-            .value
-            .values()
-            .map(|entry| entry.descriptor.clone())
-            .collect())
+        Ok(self.reader.snapshot()?.value.vault_providers.list())
     }
 }

@@ -1,5 +1,19 @@
 # Rust SDK
 
+## Native driver registration
+
+`aw_agent_core::ExtensionRegistry::register` can publish Source, Sandbox and Vault
+implementations together with Hooks, Events or Views. The builder takes local driver
+IDs and supplies the extension namespace. Use `root.source_drivers()` with
+`SessionStore::open_with_sources`; the Sandbox and Vault facades likewise feed their
+existing consumers. A snapshot and a leaf reader resolve the same typed handle.
+Registration does not bind a source, authorize a process or grant a credential.
+
+Root CAS covers the whole publication; leaf CAS uses that leaf's revision. An
+aborted handle cannot resolve a later retry. Drop retained snapshots and other
+facades before exclusive driver maintenance. The Store still checks live users,
+retained artifacts and recovery compatibility. See the [native Host consumer](../../crates/aw-host/src/source_process.rs).
+
 ## CLI subprocess integration
 
 SDK clients spawning aw now supply canonical long options only, including --provider-profile, --model-id, --provider-base-url, --state-memory-only, --tools-mode and RPC subcommand --agent-stdio. The standalone Rust and Python RPC examples were updated to use those exact aw arguments; their own example-client parameter naming is independent. All previous CLI long aliases have been dropped. The offline aw cli schema v2 is the supported machine-readable flag inventory, with NO old-name migration fields. No compatibility switch or argv rewrite helper is shipped.

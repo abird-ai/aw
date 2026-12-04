@@ -897,20 +897,26 @@ mod tests {
         std::fs::write(&code, b"initial").unwrap();
 
         let actor = PrincipalId::new("internal:fixture:source-process").unwrap();
-        let drivers = SourceDriverRegistry::new();
-        let driver_key = DriverKey::builtin("fixture-source").unwrap();
+        let extensions = aw_agent_core::ExtensionRegistry::new();
         let schema = SchemaSupport::new(1, 1).unwrap();
-        drivers
-            .register(
-                driver_key.clone(),
-                SourceDriverSchemas {
-                    binding: schema,
-                    anchor: schema,
-                    recovery: schema,
-                },
-                (),
-            )
+        let (source, handle) = extensions
+            .register("fixture", None, |r| {
+                Ok((
+                    r.source_driver(
+                        "fixture-source",
+                        SourceDriverSchemas {
+                            binding: schema,
+                            anchor: schema,
+                            recovery: schema,
+                        },
+                        (),
+                    )?,
+                    r.sandbox_driver("fixture-process", FixtureDriver { bash: bash() })?,
+                ))
+            })
             .unwrap();
+        let driver_key = source.driver().clone();
+        let drivers = extensions.source_drivers();
         let limit = SourceSetLimit::new(1).unwrap();
         let store = SessionStore::open_with_sources(&temp.0, drivers.clone(), limit).unwrap();
         let layout = SessionBinding {
@@ -1078,13 +1084,7 @@ mod tests {
             .unwrap()
         };
 
-        let sandbox_drivers = SandboxDriverRegistry::new();
-        let handle = sandbox_drivers
-            .register(
-                DriverKey::builtin("fixture-process").unwrap(),
-                FixtureDriver { bash: bash() },
-            )
-            .unwrap();
+        let sandbox_drivers = extensions.sandbox_drivers();
         let reader = sandbox_drivers.reader().unwrap();
         let policy_lock = Arc::new(RwLock::new(()));
         let prepare = |effect_id: &str, evidence: AuthenticatedToolGrantEvidence, missing: bool| {
@@ -1275,7 +1275,7 @@ mod tests {
         let vault_root = temp.0.join("vault-provider");
         std::fs::create_dir(&vault_root).unwrap();
         let vault_key = DriverKey::builtin("fixture-signing").unwrap();
-        let vault_registry = aw_agent_core::VaultProviderRegistry::new();
+        let vault_registry = extensions.vault_providers();
         let vault_handle = aw_store::SigningVaultProvider::new(
             vault_key.clone(),
             aw_store::LocalSecretStore::open(&vault_root).unwrap(),

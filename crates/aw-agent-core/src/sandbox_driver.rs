@@ -1,13 +1,12 @@
 //! Typed realization definitions. A registered driver is implementation,
 //! not a Sandbox grant, a launch authorization or a Process owner.
 use crate::{
+    extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
-    registry::{NativeDefinition, StagedRegistry},
-    DriverKey, Error, Result,
+    registry::{DriverDefinitions, DriverHandle, StagedRegistry},
+    DriverKey, Result,
 };
-use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
-
-const MAX_SANDBOX_DRIVERS: usize = 1024;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxDriverDescriptor {
@@ -17,47 +16,55 @@ pub struct SandboxDriverDescriptor {
 
 /// Native handle bound to the exact registration and its owning registry.
 /// Unrelated additions do not invalidate a live handle.
-pub struct SandboxDriverHandle<T> {
-    descriptor: SandboxDriverDescriptor,
-    owner: Arc<()>,
-    implementation: PhantomData<fn() -> T>,
-}
+pub struct SandboxDriverHandle<T>(DriverHandle<SandboxDriverDescriptor, T>);
 
 impl<T> Clone for SandboxDriverHandle<T> {
     fn clone(&self) -> Self {
-        Self {
-            descriptor: self.descriptor.clone(),
-            owner: self.owner.clone(),
-            implementation: PhantomData,
-        }
+        Self(self.0.clone())
     }
 }
 
 impl<T> SandboxDriverHandle<T> {
     pub fn descriptor(&self) -> &SandboxDriverDescriptor {
-        &self.descriptor
+        &self.0.descriptor
     }
 }
 
-#[derive(Clone)]
-struct Entry {
-    descriptor: SandboxDriverDescriptor,
-    implementation: NativeDefinition,
+pub(crate) type SandboxDriverSnapshot = DriverDefinitions<SandboxDriverDescriptor>;
+
+pub(crate) fn register_in<T: Send + Sync + 'static>(
+    snapshot: &mut SandboxDriverSnapshot,
+    driver: DriverKey,
+    implementation: T,
+) -> Result<SandboxDriverHandle<T>> {
+    snapshot
+        .register(driver, implementation, |driver, revision| {
+            SandboxDriverDescriptor {
+                driver: driver.clone(),
+                registration_revision: revision,
+            }
+        })
+        .map(SandboxDriverHandle)
 }
 
-type Snapshot = BTreeMap<DriverKey, Entry>;
+pub(crate) fn get_in<T: Send + Sync + 'static>(
+    snapshot: &SandboxDriverSnapshot,
+    handle: &SandboxDriverHandle<T>,
+) -> Result<Arc<T>> {
+    snapshot
+        .exact(&handle.descriptor().driver, &handle.0)?
+        .get()
+}
 
 /// One staged native definition leaf. Add-only until the execution owner
 /// can prove that no live or unresolved effect depends on a definition.
 #[derive(Clone)]
 pub struct SandboxDriverRegistry {
-    owner: Arc<StagedRegistry<Snapshot>>,
-    identity: Arc<()>,
+    owner: Arc<StagedRegistry<DefinitionSnapshot>>,
 }
 
 pub struct SandboxDriverRegistryReader {
-    reader: publication::Reader<Snapshot>,
-    identity: Arc<()>,
+    reader: publication::Reader<DefinitionSnapshot>,
 }
 
 impl Default for SandboxDriverRegistry {
@@ -68,20 +75,20 @@ impl Default for SandboxDriverRegistry {
 
 impl SandboxDriverRegistry {
     pub fn new() -> Self {
-        Self {
-            owner: Arc::new(StagedRegistry::new(Snapshot::new())),
-            identity: Arc::new(()),
-        }
+        ExtensionRegistry::new().sandbox_drivers()
+    }
+
+    pub(crate) fn from_owner(owner: Arc<StagedRegistry<DefinitionSnapshot>>) -> Self {
+        Self { owner }
     }
 
     pub fn revision(&self) -> Result<u64> {
-        Ok(self.owner.current()?.generation)
+        Ok(self.owner.current()?.value.sandbox_drivers.revision)
     }
 
     pub fn reader(&self) -> Result<SandboxDriverRegistryReader> {
         Ok(SandboxDriverRegistryReader {
             reader: self.owner.reader_factory().reader()?,
-            identity: self.identity.clone(),
         })
     }
 
@@ -99,40 +106,17 @@ impl SandboxDriverRegistry {
         implementation: T,
         expected_revision: Option<u64>,
     ) -> Result<SandboxDriverHandle<T>> {
-        driver.validate()?;
         let stage = self.owner.stage(
-            expected_revision,
-            |current, revision| {
-                if current.contains_key(&driver) {
-                    return Err(Error::Conflict("SandboxDriver is already registered"));
-                }
-                let descriptor = SandboxDriverDescriptor {
-                    driver: driver.clone(),
-                    registration_revision: revision,
-                };
+            None,
+            |current, _| {
+                current
+                    .sandbox_drivers
+                    .require_revision(expected_revision)?;
                 let mut next = current.clone();
-                next.insert(
-                    driver,
-                    Entry {
-                        descriptor: descriptor.clone(),
-                        implementation: NativeDefinition::new(implementation),
-                    },
-                );
-                Ok((
-                    next,
-                    SandboxDriverHandle {
-                        descriptor,
-                        owner: self.identity.clone(),
-                        implementation: PhantomData,
-                    },
-                ))
+                let handle = register_in(&mut next.sandbox_drivers, driver, implementation)?;
+                Ok((next, handle))
             },
-            |next| {
-                if next.len() > MAX_SANDBOX_DRIVERS {
-                    return Err(Error::Limit("too many registered SandboxDrivers"));
-                }
-                Ok(())
-            },
+            |next| next.sandbox_drivers.validate(),
         )?;
         self.owner.publish(stage).map(|(_, handle)| handle)
     }
@@ -144,33 +128,14 @@ impl SandboxDriverRegistry {
 
 impl SandboxDriverRegistryReader {
     pub fn revision(&self) -> Result<u64> {
-        Ok(self.reader.snapshot()?.generation)
+        Ok(self.reader.snapshot()?.value.sandbox_drivers.revision)
     }
 
     pub fn get<T: Send + Sync + 'static>(&self, handle: &SandboxDriverHandle<T>) -> Result<Arc<T>> {
-        if !Arc::ptr_eq(&self.identity, &handle.owner) {
-            return Err(Error::Denied(
-                "SandboxDriver handle belongs to another registry",
-            ));
-        }
-        let snapshot = self.reader.snapshot()?;
-        let entry = snapshot
-            .value
-            .get(&handle.descriptor.driver)
-            .ok_or(Error::Denied("SandboxDriver handle is stale"))?;
-        if entry.descriptor != handle.descriptor {
-            return Err(Error::Denied("SandboxDriver handle is stale"));
-        }
-        entry.implementation.get::<T>()
+        get_in(&self.reader.snapshot()?.value.sandbox_drivers, handle)
     }
 
     pub fn list(&self) -> Result<Vec<SandboxDriverDescriptor>> {
-        Ok(self
-            .reader
-            .snapshot()?
-            .value
-            .values()
-            .map(|entry| entry.descriptor.clone())
-            .collect())
+        Ok(self.reader.snapshot()?.value.sandbox_drivers.list())
     }
 }

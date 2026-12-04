@@ -1,8 +1,8 @@
 //! Atomic native definition composition over the original typed leaf owners.
 //!
-//! Registration publishes definitions, never grants or runtime activation. This
-//! root composes EventTypes, EventHandlers, Views, Hooks, Context, LoopStrategy and native State
-//! declarations; source, sandbox and vault maintenance retain their original owners.
+//! Registration publishes definitions, never grants or runtime activation.
+//! SourceDriver, SandboxDriver and VaultProvider share publication with Events,
+//! Views, Hooks, Context, LoopStrategy and State. Maintenance stays with each leaf.
 
 use crate::{
     context_registry::{self, ContextProgramSnapshot},
@@ -12,13 +12,18 @@ use crate::{
     loop_strategy_registry::{self, LoopStrategySnapshot},
     publication,
     registry::{self, StagedRegistry},
+    sandbox_driver::{self, SandboxDriverSnapshot},
+    source_driver::{self, SourceDriverSnapshot},
     state_registry::{self, StateDefinitionSnapshot},
+    vault_provider::{self, VaultProviderSnapshot},
     view::{self, ViewSnapshot},
-    ContextProgram, ContextProgramDescriptor, ContextProgramKey, ContextProgramRegistry, Error,
-    EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistry, EventKey, EventPayload,
+    ContextProgram, ContextProgramDescriptor, ContextProgramKey, ContextProgramRegistry, DriverKey,
+    Error, EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistry, EventKey, EventPayload,
     EventTypeDescriptor, EventTypeRegistry, Extension, HookDescriptor, HookKey, HookRegistry,
     LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry, NativeStateKey,
-    Result, StateContract, StateDescriptor, StateRegistry, View, ViewHandle, ViewRegistry,
+    Result, SandboxDriverHandle, SandboxDriverRegistry, SourceDriverHandle, SourceDriverRegistry,
+    SourceDriverSchemas, StateContract, StateDescriptor, StateRegistry, VaultProjection,
+    VaultProviderHandle, VaultProviderRegistry, View, ViewHandle, ViewRegistry,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::{Arc, Weak};
@@ -32,6 +37,9 @@ pub(crate) struct DefinitionSnapshot {
     pub(crate) contexts: ContextProgramSnapshot,
     pub(crate) strategies: LoopStrategySnapshot,
     pub(crate) states: StateDefinitionSnapshot,
+    pub(crate) source_drivers: SourceDriverSnapshot,
+    pub(crate) sandbox_drivers: SandboxDriverSnapshot,
+    pub(crate) vault_providers: VaultProviderSnapshot,
 }
 
 fn validate_snapshot(snapshot: &DefinitionSnapshot) -> Result<()> {
@@ -41,15 +49,18 @@ fn validate_snapshot(snapshot: &DefinitionSnapshot) -> Result<()> {
     hook_registry::validate_snapshot(&snapshot.hooks)?;
     context_registry::validate_snapshot(&snapshot.contexts)?;
     loop_strategy_registry::validate_snapshot(&snapshot.strategies)?;
-    state_registry::validate_snapshot(&snapshot.states)
+    state_registry::validate_snapshot(&snapshot.states)?;
+    snapshot.source_drivers.validate()?;
+    snapshot.sandbox_drivers.validate()?;
+    snapshot.vault_providers.validate()
 }
 
 /// One publication root for existing typed native definition registries.
 ///
 /// Root generations fence complete publication. Each leaf retains its own
 /// revision, and unrelated publication does not invalidate exact typed handles.
-/// Root transactions are additive; View/Hook/Context/LoopStrategy/State withdrawal retains its conservative
-/// exclusive-owner requirement, including all root facades and snapshots.
+/// Root transactions are additive. Leaves with exclusive withdrawal require
+/// all other root facades and owned snapshots to release custody first.
 #[derive(Clone)]
 pub struct ExtensionRegistry {
     owner: Arc<StagedRegistry<DefinitionSnapshot>>,
@@ -100,6 +111,18 @@ impl ExtensionRegistry {
 
     pub fn states(&self) -> StateRegistry {
         StateRegistry::from_owner(self.owner.clone())
+    }
+
+    pub fn source_drivers(&self) -> SourceDriverRegistry {
+        SourceDriverRegistry::from_owner(self.owner.clone())
+    }
+
+    pub fn sandbox_drivers(&self) -> SandboxDriverRegistry {
+        SandboxDriverRegistry::from_owner(self.owner.clone())
+    }
+
+    pub fn vault_providers(&self) -> VaultProviderRegistry {
+        VaultProviderRegistry::from_owner(self.owner.clone())
     }
 
     /// Stage one namespace's contributions, validate all leaves, then publish once.
@@ -243,6 +266,51 @@ impl ExtensionRegistration<'_> {
         self.contribution(result)
     }
 
+    pub fn source_driver<T: Send + Sync + 'static>(
+        &mut self,
+        id: &str,
+        schemas: SourceDriverSchemas,
+        implementation: T,
+    ) -> Result<SourceDriverHandle<T>> {
+        let result = DriverKey::extension(self.extension, id).and_then(|driver| {
+            source_driver::register_in(
+                &mut self.snapshot.source_drivers,
+                driver,
+                schemas,
+                implementation,
+            )
+        });
+        self.contribution(result)
+    }
+
+    pub fn sandbox_driver<T: Send + Sync + 'static>(
+        &mut self,
+        id: &str,
+        implementation: T,
+    ) -> Result<SandboxDriverHandle<T>> {
+        let result = DriverKey::extension(self.extension, id).and_then(|driver| {
+            sandbox_driver::register_in(&mut self.snapshot.sandbox_drivers, driver, implementation)
+        });
+        self.contribution(result)
+    }
+
+    pub fn vault_provider<T: Send + Sync + 'static>(
+        &mut self,
+        id: &str,
+        projections: Vec<VaultProjection>,
+        implementation: T,
+    ) -> Result<VaultProviderHandle<T>> {
+        let result = DriverKey::extension(self.extension, id).and_then(|provider| {
+            vault_provider::register_in(
+                &mut self.snapshot.vault_providers,
+                provider,
+                projections,
+                implementation,
+            )
+        });
+        self.contribution(result)
+    }
+
     /// Retain one exact original state-owner handle without accessing its values.
     pub fn state<T: Send + Sync + 'static>(
         &mut self,
@@ -328,8 +396,7 @@ impl ExtensionRegistration<'_> {
 pub struct ExtensionRegistrySnapshot {
     version: Arc<publication::Version<DefinitionSnapshot>>,
     identity: Arc<()>,
-    // An owned snapshot can resolve a View, Hook, Context, LoopStrategy or State later, so it participates
-    // in their conservative withdrawal fence just like a native leaf reader.
+    // A snapshot can resolve withdrawn definitions later, so it fences withdrawal.
     _owner: Weak<StagedRegistry<DefinitionSnapshot>>,
 }
 
@@ -358,6 +425,27 @@ impl ExtensionRegistrySnapshot {
 
     pub fn view<V: View>(&self, handle: &ViewHandle<V>) -> Result<Arc<V>> {
         view::get_in(&self.version.value.views, &self.identity, handle)
+    }
+
+    pub fn source_driver<T: Send + Sync + 'static>(
+        &self,
+        handle: &SourceDriverHandle<T>,
+    ) -> Result<Arc<T>> {
+        source_driver::get_in(&self.version.value.source_drivers, handle)
+    }
+
+    pub fn sandbox_driver<T: Send + Sync + 'static>(
+        &self,
+        handle: &SandboxDriverHandle<T>,
+    ) -> Result<Arc<T>> {
+        sandbox_driver::get_in(&self.version.value.sandbox_drivers, handle)
+    }
+
+    pub fn vault_provider<T: Send + Sync + 'static>(
+        &self,
+        handle: &VaultProviderHandle<T>,
+    ) -> Result<Arc<T>> {
+        vault_provider::get_in(&self.version.value.vault_providers, handle)
     }
 
     /// Resolve the original native State owner; this is not a value snapshot.
@@ -427,20 +515,43 @@ mod tests {
     #[derive(Debug)]
     struct Handler(u64);
 
+    fn drivers(
+        registration: &mut ExtensionRegistration<'_>,
+    ) -> Result<(SandboxDriverHandle<Handler>, VaultProviderHandle<Handler>)> {
+        Ok((
+            registration.sandbox_driver("native", Handler(7))?,
+            registration.vault_provider("native", vec![VaultProjection::Broker], Handler(9))?,
+        ))
+    }
+
     #[test]
     fn composition_publishes_typed_definitions_once_and_preserves_exact_custody() {
         let root = ExtensionRegistry::new();
-        let (event, handler, view) = root
+        let sandbox = root.sandbox_drivers().reader().unwrap();
+        let vault = root.vault_providers().reader().unwrap();
+        let (event, handler, view, (driver, provider)) = root
             .register("fixture", Some(0), |registration| {
                 Ok((
                     registration.event_type::<u64>("accepted", 1)?,
                     registration.event_handler("handler", "#fixture_accepted", 1, Handler(3))?,
                     registration.view("score", 1, Score(5))?,
+                    drivers(registration)?,
                 ))
             })
             .unwrap();
         let snapshot = root.snapshot().unwrap();
         assert_eq!(snapshot.revision(), 1);
+        let key = DriverKey::extension("fixture", "native").unwrap();
+        assert_eq!(driver.descriptor().driver, key);
+        assert_eq!(provider.descriptor().provider, key);
+        assert!(Arc::ptr_eq(
+            &snapshot.sandbox_driver(&driver).unwrap(),
+            &sandbox.get(&driver).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &snapshot.vault_provider(&provider).unwrap(),
+            &vault.get(&provider).unwrap()
+        ));
         assert_eq!(
             snapshot.event_type(&event).unwrap().event,
             "#fixture_accepted"
@@ -477,8 +588,9 @@ mod tests {
                     registration.event_type::<u64>("accepted", 1)?,
                     registration.event_handler("handler", "#retry_accepted", 1, Handler(4))?,
                     registration.view("score", 1, Score(6))?,
+                    drivers(registration)?,
                 ));
-                let _ = registration.view("invalid space", 1, Score(0));
+                let _ = registration.vault_provider("invalid", vec![], ());
                 Ok(())
             })
             .is_err());
@@ -486,16 +598,29 @@ mod tests {
         assert_eq!(root.event_types().revision().unwrap(), 1);
         assert_eq!(root.event_handlers().revision().unwrap(), 1);
         assert_eq!(root.views().revision().unwrap(), 2);
-        let (accepted_event, accepted_handler, accepted_view) = root
-            .register("retry", Some(2), |registration| {
+        assert_eq!(sandbox.revision().unwrap(), 1);
+        assert_eq!(vault.revision().unwrap(), 1);
+        let (accepted_event, accepted_handler, accepted_view, (driver_retry, provider_retry)) =
+            root.register("retry", Some(2), |registration| {
                 Ok((
                     registration.event_type::<u64>("accepted", 1)?,
                     registration.event_handler("handler", "#retry_accepted", 1, Handler(4))?,
                     registration.view("score", 1, Score(6))?,
+                    drivers(registration)?,
                 ))
             })
             .unwrap();
-        let (abandoned_event, abandoned_handler, abandoned_view) = abandoned.unwrap();
+        let (abandoned_event, abandoned_handler, abandoned_view, (bad_driver, bad_provider)) =
+            abandoned.unwrap();
+        assert_eq!(driver_retry.descriptor(), bad_driver.descriptor());
+        assert_eq!(provider_retry.descriptor(), bad_provider.descriptor());
+        assert!(root
+            .snapshot()
+            .unwrap()
+            .sandbox_driver(&bad_driver)
+            .is_err());
+        assert!(vault.get(&bad_provider).is_err());
+        assert!(snapshot.vault_provider(&provider_retry).is_err());
         assert_eq!(
             abandoned_event.registration_revision(),
             accepted_event.registration_revision()
@@ -589,6 +714,7 @@ mod tests {
         );
 
         let mut views = root.views();
+        drop(vault);
         drop(concurrent);
         drop(root);
         assert!(
@@ -597,5 +723,28 @@ mod tests {
         );
         drop(snapshot);
         views.remove(&view, None).unwrap();
+    }
+
+    #[test]
+    fn driver_facades_keep_leaf_cas_and_quiescent_vault_withdrawal() {
+        let root = ExtensionRegistry::new();
+        let mut vault = root.vault_providers();
+        let id = DriverKey::builtin("fixture").unwrap();
+        let driver = root
+            .sandbox_drivers()
+            .register_if(id.clone(), (), Some(0))
+            .unwrap();
+        let provider = vault
+            .register_if(id, vec![VaultProjection::Broker], (), Some(0))
+            .unwrap();
+        let snapshot = root.snapshot().unwrap();
+        assert_eq!(snapshot.revision(), 2);
+        snapshot.sandbox_driver(&driver).unwrap();
+        snapshot.vault_provider(&provider).unwrap();
+        drop(root);
+        assert!(vault.remove(&provider, Some(1)).is_err());
+        drop(snapshot);
+        assert!(vault.remove(&provider, Some(2)).is_err()); // root, not leaf, revision
+        assert_eq!(vault.remove(&provider, Some(1)).unwrap(), 2);
     }
 }

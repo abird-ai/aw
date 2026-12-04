@@ -2182,6 +2182,7 @@ Current implementation: manifest-preserving private manual context transfer (thi
       their own high-water and ancestor-fenced tree traversal.
 - [ ] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - Native SourceDriver, SandboxDriver and VaultProvider now publish with the other composed leaves through `ExtensionRegistry`. Original Store maintenance, schema compatibility, grants and Process custody are unchanged. The Host consumer uses the composed Source/Sandbox handles and signing-provider facade. Locked/offline: Core `--all-features --lib` 155 passed/1 ignored, Store driver maintenance and signing 3 passed, Host `source_process::tests::` 2 passed; strict Core/Store/Host Clippy (libs/tests) and minimal Core/Host check passed. Remaining families and dynamic dispatch stay open.
 - [ ] **Phase 7** — remove old Event/Session/Job compatibility code and duplicated
       semantics after proof, contract legacy cutover/provenance into normal owners, then
       sync final status/handoffs and run grouped cross-repo qualification. Normative document

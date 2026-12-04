@@ -5,16 +5,16 @@
 //! remain with their durable Store/host owners.
 
 use crate::{
+    extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
-    registry::{self, StagedRegistry},
+    registry::{self, DriverDefinitions, DriverHandle, StagedRegistry},
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 pub const DEFAULT_MAX_SOURCES_PER_SANDBOX: usize = 128;
 pub const HARD_MAX_SOURCES_PER_SANDBOX: usize = 1024;
-const MAX_SOURCE_DRIVERS: usize = 1024;
 const MAX_SOURCE_NAME_BYTES: usize = 64;
 const MAX_SOURCE_BINDING_IDENTITY_BYTES: usize = 2048;
 const MAX_PREPARE_ID_BYTES: usize = 128;
@@ -843,32 +843,17 @@ pub struct SourceDriverDescriptor {
 /// Live native definition identity, scoped to the exact owning registry.
 /// Durable DriverKey/schema compatibility remains independent of this handle.
 #[derive(Debug)]
-pub struct SourceDriverHandle<T> {
-    driver: DriverKey,
-    schemas: SourceDriverSchemas,
-    registration_revision: u64,
-    owner: Arc<()>,
-    implementation: std::marker::PhantomData<fn() -> T>,
-}
+pub struct SourceDriverHandle<T>(DriverHandle<SourceDriverDescriptor, T>);
 
 impl<T> Clone for SourceDriverHandle<T> {
     fn clone(&self) -> Self {
-        Self {
-            driver: self.driver.clone(),
-            schemas: self.schemas,
-            registration_revision: self.registration_revision,
-            owner: self.owner.clone(),
-            implementation: std::marker::PhantomData,
-        }
+        Self(self.0.clone())
     }
 }
 
 impl<T> PartialEq for SourceDriverHandle<T> {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.owner, &other.owner)
-            && self.driver == other.driver
-            && self.schemas == other.schemas
-            && self.registration_revision == other.registration_revision
+        self.0 == other.0
     }
 }
 
@@ -876,69 +861,63 @@ impl<T> Eq for SourceDriverHandle<T> {}
 
 impl<T> SourceDriverHandle<T> {
     pub fn driver(&self) -> &DriverKey {
-        &self.driver
+        &self.0.descriptor.driver
     }
 
     pub const fn schemas(&self) -> SourceDriverSchemas {
-        self.schemas
+        self.0.descriptor.schemas
     }
 
     pub const fn registration_revision(&self) -> u64 {
-        self.registration_revision
+        self.0.descriptor.registration_revision
     }
 
     pub fn descriptor(&self) -> SourceDriverDescriptor {
-        SourceDriverDescriptor {
-            driver: self.driver.clone(),
-            schemas: self.schemas,
-            registration_revision: self.registration_revision,
-        }
+        self.0.descriptor.clone()
     }
 }
 
-#[derive(Clone)]
-struct SourceDriverEntry {
-    descriptor: SourceDriverDescriptor,
-    implementation: registry::NativeDefinition,
-}
+pub(crate) type SourceDriverSnapshot = DriverDefinitions<SourceDriverDescriptor>;
 
-#[derive(Clone, Default)]
-struct SourceDriverSnapshot {
-    entries: BTreeMap<DriverKey, SourceDriverEntry>,
-}
-
-fn validate_snapshot(snapshot: &SourceDriverSnapshot) -> Result<()> {
-    if snapshot.entries.len() > MAX_SOURCE_DRIVERS {
-        return Err(Error::Limit("too many registered SourceDrivers"));
+fn describe(
+    schemas: SourceDriverSchemas,
+) -> impl FnOnce(&DriverKey, u64) -> SourceDriverDescriptor {
+    move |driver, registration_revision| SourceDriverDescriptor {
+        driver: driver.clone(),
+        schemas,
+        registration_revision,
     }
-    for (key, entry) in &snapshot.entries {
-        key.validate()?;
-        if entry.descriptor.driver != *key || entry.descriptor.registration_revision == 0 {
-            return Err(Error::Config(
-                "invalid SourceDriver registry snapshot".into(),
-            ));
-        }
-        validate_schemas(entry.descriptor.schemas)?;
-    }
-    Ok(())
 }
 
-fn validate_schemas(schemas: SourceDriverSchemas) -> Result<()> {
-    schemas.validate()
+pub(crate) fn register_in<T: Send + Sync + 'static>(
+    snapshot: &mut SourceDriverSnapshot,
+    driver: DriverKey,
+    schemas: SourceDriverSchemas,
+    implementation: T,
+) -> Result<SourceDriverHandle<T>> {
+    schemas.validate()?;
+    snapshot
+        .register(driver, implementation, describe(schemas))
+        .map(SourceDriverHandle)
+}
+
+pub(crate) fn get_in<T: Send + Sync + 'static>(
+    snapshot: &SourceDriverSnapshot,
+    handle: &SourceDriverHandle<T>,
+) -> Result<Arc<T>> {
+    snapshot.exact(handle.driver(), &handle.0)?.get()
 }
 
 #[derive(Clone)]
 pub struct SourceDriverRegistry {
-    owner: Arc<StagedRegistry<SourceDriverSnapshot>>,
-    identity: Arc<()>,
+    owner: Arc<StagedRegistry<DefinitionSnapshot>>,
 }
 
 pub struct SourceDriverRegistryReader {
-    reader: publication::Reader<SourceDriverSnapshot>,
-    identity: Arc<()>,
+    reader: publication::Reader<DefinitionSnapshot>,
     // Readers can mint implementation users. Weak ownership excludes
     // maintenance via Arc::get_mut without extending publisher lifetime.
-    _owner: std::sync::Weak<StagedRegistry<SourceDriverSnapshot>>,
+    _owner: std::sync::Weak<StagedRegistry<DefinitionSnapshot>>,
 }
 
 impl Default for SourceDriverRegistry {
@@ -949,20 +928,20 @@ impl Default for SourceDriverRegistry {
 
 impl SourceDriverRegistry {
     pub fn new() -> Self {
-        Self {
-            owner: Arc::new(StagedRegistry::new(SourceDriverSnapshot::default())),
-            identity: Arc::new(()),
-        }
+        ExtensionRegistry::new().source_drivers()
+    }
+
+    pub(crate) fn from_owner(owner: Arc<StagedRegistry<DefinitionSnapshot>>) -> Self {
+        Self { owner }
     }
 
     pub fn revision(&self) -> Result<u64> {
-        Ok(self.owner.current()?.generation)
+        Ok(self.owner.current()?.value.source_drivers.revision)
     }
 
     pub fn reader(&self) -> Result<SourceDriverRegistryReader> {
         Ok(SourceDriverRegistryReader {
             reader: self.owner.reader_factory().reader()?,
-            identity: self.identity.clone(),
             _owner: Arc::downgrade(&self.owner),
         })
     }
@@ -983,51 +962,24 @@ impl SourceDriverRegistry {
         implementation: T,
         expected_revision: Option<u64>,
     ) -> Result<SourceDriverHandle<T>> {
-        driver.validate()?;
-        validate_schemas(schemas)?;
-        let implementation = registry::NativeDefinition::new(implementation);
         let stage = self.owner.stage(
-            expected_revision,
-            |current, next_revision| {
-                if current.entries.contains_key(&driver) {
-                    return Err(Error::Conflict("SourceDriver is already registered"));
-                }
-                let descriptor = SourceDriverDescriptor {
-                    driver: driver.clone(),
-                    schemas,
-                    registration_revision: next_revision,
-                };
+            None,
+            |current, _| {
+                current.source_drivers.require_revision(expected_revision)?;
                 let mut next = current.clone();
-                next.entries.insert(
-                    driver.clone(),
-                    SourceDriverEntry {
-                        descriptor,
-                        implementation,
-                    },
-                );
-                Ok((
-                    next,
-                    SourceDriverHandle {
-                        driver,
-                        schemas,
-                        registration_revision: next_revision,
-                        owner: self.identity.clone(),
-                        implementation: std::marker::PhantomData,
-                    },
-                ))
+                let handle =
+                    register_in(&mut next.source_drivers, driver, schemas, implementation)?;
+                Ok((next, handle))
             },
-            validate_snapshot,
+            |next| next.source_drivers.validate(),
         )?;
         self.owner.publish(stage).map(|(_, handle)| handle)
     }
 
-    fn require_exclusive(&mut self) -> Result<()> {
-        if Arc::get_mut(&mut self.owner).is_none() {
-            return Err(Error::Conflict(
-                "SourceDriver registry has live owners or readers",
-            ));
-        }
-        Ok(())
+    fn exclusive_owner(&mut self) -> Result<&mut StagedRegistry<DefinitionSnapshot>> {
+        Arc::get_mut(&mut self.owner).ok_or(Error::Conflict(
+            "SourceDriver registry has live owners or readers",
+        ))
     }
 
     /// Quiescent definition maintenance. A registry installed in a Store
@@ -1038,19 +990,20 @@ impl SourceDriverRegistry {
         handle: &SourceDriverHandle<T>,
         expected_revision: Option<u64>,
     ) -> Result<u64> {
-        self.require_exclusive()?;
-        let stage = self.owner.stage(
-            expected_revision,
+        let owner = self.exclusive_owner()?;
+        let stage = owner.stage(
+            None,
             |current, _| {
-                let entry = self.require_current(current, handle)?;
-                entry.implementation.require_idle()?;
+                current.source_drivers.require_revision(expected_revision)?;
                 let mut next = current.clone();
-                next.entries.remove(&handle.driver);
-                Ok((next, ()))
+                let revision = next
+                    .source_drivers
+                    .remove_idle(handle.driver(), &handle.0)?;
+                Ok((next, revision))
             },
-            validate_snapshot,
+            |next| next.source_drivers.validate(),
         )?;
-        self.owner.publish(stage).map(|(revision, ())| revision)
+        owner.withdraw(stage).map(|(_, revision)| revision)
     }
 
     /// Atomic quiescent replacement, never remove/register piecemeal.
@@ -1082,82 +1035,35 @@ impl SourceDriverRegistry {
         expected_revision: Option<u64>,
         validate: impl FnOnce(&T, &U) -> Result<()>,
     ) -> Result<SourceDriverHandle<U>> {
-        validate_schemas(schemas)?;
-        self.require_exclusive()?;
-        let stage = self.owner.stage(
-            expected_revision,
-            |current, revision| {
-                let entry = self.require_current(current, handle)?;
-                entry.implementation.require_idle()?;
-                {
-                    let previous = entry.implementation.get::<T>()?;
-                    validate(&previous, &implementation)?;
-                }
-                entry.implementation.require_idle()?;
-                let driver = handle.driver.clone();
-                let descriptor = SourceDriverDescriptor {
-                    driver: driver.clone(),
-                    schemas,
-                    registration_revision: revision,
-                };
+        schemas.validate()?;
+        let owner = self.exclusive_owner()?;
+        let stage = owner.stage(
+            None,
+            |current, _| {
+                current.source_drivers.require_revision(expected_revision)?;
                 let mut next = current.clone();
-                next.entries.insert(
-                    driver.clone(),
-                    SourceDriverEntry {
-                        descriptor,
-                        implementation: registry::NativeDefinition::new(implementation),
-                    },
-                );
-                Ok((
-                    next,
-                    SourceDriverHandle {
-                        driver,
-                        schemas,
-                        registration_revision: revision,
-                        owner: self.identity.clone(),
-                        implementation: std::marker::PhantomData,
-                    },
-                ))
+                let handle = next.source_drivers.replace_validated(
+                    handle.driver(),
+                    &handle.0,
+                    implementation,
+                    describe(schemas),
+                    validate,
+                )?;
+                Ok((next, SourceDriverHandle(handle)))
             },
-            validate_snapshot,
+            |next| next.source_drivers.validate(),
         )?;
-        self.owner.publish(stage).map(|(_, handle)| handle)
-    }
-
-    fn require_current<'a, T: Send + Sync + 'static>(
-        &self,
-        current: &'a SourceDriverSnapshot,
-        handle: &SourceDriverHandle<T>,
-    ) -> Result<&'a SourceDriverEntry> {
-        if !Arc::ptr_eq(&self.identity, &handle.owner) {
-            return Err(Error::Denied(
-                "SourceDriver handle belongs to another registry",
-            ));
-        }
-        let entry = current
-            .entries
-            .get(&handle.driver)
-            .filter(|entry| entry.descriptor == handle.descriptor())
-            .ok_or(Error::Denied("SourceDriver handle is stale"))?;
-        // Check concrete type without retaining another implementation user.
-        drop(entry.implementation.get::<T>()?);
-        Ok(entry)
+        owner.withdraw(stage).map(|(_, handle)| handle)
     }
 
     pub fn list(&self) -> Result<Vec<SourceDriverDescriptor>> {
-        let current = self.owner.current()?;
-        Ok(current
-            .value
-            .entries
-            .values()
-            .map(|entry| entry.descriptor.clone())
-            .collect())
+        Ok(self.owner.current()?.value.source_drivers.list())
     }
 }
 
 impl SourceDriverRegistryReader {
     pub fn revision(&self) -> Result<u64> {
-        Ok(self.reader.snapshot()?.generation)
+        Ok(self.reader.snapshot()?.value.source_drivers.revision)
     }
 
     /// Resolve a currently installed native definition by its stable key and
@@ -1166,67 +1072,36 @@ impl SourceDriverRegistryReader {
         &self,
         driver: &DriverKey,
     ) -> Result<SourceDriverHandle<T>> {
-        driver.validate()?;
-        let snapshot = self.reader.snapshot()?;
-        let entry = snapshot
+        self.reader
+            .snapshot()?
             .value
-            .entries
-            .get(driver)
-            .ok_or(Error::Denied("required SourceDriver is unavailable"))?;
-        entry.implementation.get::<T>()?;
-        Ok(SourceDriverHandle {
-            driver: driver.clone(),
-            schemas: entry.descriptor.schemas,
-            registration_revision: entry.descriptor.registration_revision,
-            owner: self.identity.clone(),
-            implementation: std::marker::PhantomData,
-        })
+            .source_drivers
+            .handle(driver)
+            .map(SourceDriverHandle)
     }
 
     pub fn get<T: Send + Sync + 'static>(&self, handle: &SourceDriverHandle<T>) -> Result<Arc<T>> {
-        if !Arc::ptr_eq(&self.identity, &handle.owner) {
-            return Err(Error::Denied(
-                "SourceDriver handle belongs to another registry",
-            ));
-        }
-        let snapshot = self.reader.snapshot()?;
-        let entry = snapshot
-            .value
-            .entries
-            .get(&handle.driver)
-            .ok_or(Error::Denied("SourceDriver handle is stale"))?;
-        if entry.descriptor.registration_revision != handle.registration_revision
-            || entry.descriptor.schemas != handle.schemas
-        {
-            return Err(Error::Denied("SourceDriver handle is stale"));
-        }
-        entry.implementation.get::<T>()
+        get_in(&self.reader.snapshot()?.value.source_drivers, handle)
     }
 
     pub fn resolve(&self, pin: &DriverSchemaPin) -> Result<SourceDriverDescriptor> {
         pin.validate()?;
         let snapshot = self.reader.snapshot()?;
-        let entry = snapshot
+        let descriptor = snapshot
             .value
-            .entries
-            .get(&pin.driver)
+            .source_drivers
+            .descriptor(&pin.driver)
             .ok_or(Error::Denied("required SourceDriver is unavailable"))?;
-        if !entry.descriptor.schemas.supports(pin) {
+        if !descriptor.schemas.supports(pin) {
             return Err(Error::Denied(
                 "SourceDriver does not support the durable artifact schema",
             ));
         }
-        Ok(entry.descriptor.clone())
+        Ok(descriptor.clone())
     }
 
     pub fn list(&self) -> Result<Vec<SourceDriverDescriptor>> {
-        let snapshot = self.reader.snapshot()?;
-        Ok(snapshot
-            .value
-            .entries
-            .values()
-            .map(|entry| entry.descriptor.clone())
-            .collect())
+        Ok(self.reader.snapshot()?.value.source_drivers.list())
     }
 }
 
@@ -1267,9 +1142,14 @@ mod tests {
     #[test]
     fn source_driver_maintenance_preserves_live_users_and_exact_handles() {
         let driver = DriverKey::builtin("git").unwrap();
-        let mut registry = SourceDriverRegistry::new();
+        let root = ExtensionRegistry::new();
+        let mut registry = root.source_drivers();
         let first = registry
             .register(driver.clone(), v1_schemas(), GitV1("first"))
+            .unwrap();
+        let held = root.snapshot().unwrap();
+        root.event_types()
+            .register::<u64>("fixture", "ready", 1)
             .unwrap();
         let other = registry
             .register(
@@ -1279,6 +1159,24 @@ mod tests {
             )
             .unwrap();
         let rev = registry.revision().unwrap();
+        assert_eq!(rev, 2);
+        assert_eq!(root.revision().unwrap(), 3);
+        drop(root);
+        assert!(held.source_driver(&other).is_err());
+        assert_eq!(
+            held.source_driver(&first).unwrap().as_ref(),
+            &GitV1("first")
+        );
+        assert!(registry
+            .replace_validated(
+                &first,
+                v1_schemas(),
+                GitV2("new"),
+                Some(rev),
+                |_, _| panic!("a held snapshot must exclude the maintenance callback"),
+            )
+            .is_err());
+        drop(held);
         let clone = registry.clone();
         assert!(registry.remove(&first, Some(rev)).is_err());
         drop(clone);
@@ -1334,7 +1232,8 @@ mod tests {
     #[test]
     fn source_driver_leaf_separates_durable_schema_identity_from_live_registration() {
         let driver = DriverKey::builtin("git").unwrap();
-        let registry = SourceDriverRegistry::new();
+        let root = ExtensionRegistry::new();
+        let registry = root.source_drivers();
         let first = registry
             .register(driver.clone(), v1_schemas(), GitV1("first"))
             .unwrap();
@@ -1380,17 +1279,36 @@ mod tests {
             first.descriptor()
         );
 
-        let other = registry
-            .register(
-                DriverKey::extension("fixture", "object").unwrap(),
-                SourceDriverSchemas {
-                    binding: SchemaSupport::new(1, 2).unwrap(),
-                    anchor: SchemaSupport::new(1, 2).unwrap(),
-                    recovery: SchemaSupport::new(1, 2).unwrap(),
-                },
-                GitV2("other"),
-            )
+        let schemas = SourceDriverSchemas {
+            binding: SchemaSupport::new(1, 2).unwrap(),
+            anchor: SchemaSupport::new(1, 2).unwrap(),
+            recovery: SchemaSupport::new(1, 2).unwrap(),
+        };
+        let mut abandoned = None;
+        assert!(root
+            .register("fixture", Some(1), |stage| {
+                stage.event_type::<u64>("added", 1)?;
+                abandoned = Some(stage.source_driver("object", schemas, GitV2("aborted"))?);
+                let _ = stage.source_driver("invalid id", schemas, GitV2("invalid"));
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(root.event_types().revision().unwrap(), 0);
+        assert_eq!(reader.revision().unwrap(), 1);
+        let other = root
+            .register("fixture", Some(1), |stage| {
+                stage.source_driver("object", schemas, GitV2("other"))
+            })
             .unwrap();
+        let abandoned = abandoned.unwrap();
+        assert_eq!(
+            other.driver(),
+            &DriverKey::extension("fixture", "object").unwrap()
+        );
+        assert_eq!(abandoned.descriptor(), other.descriptor());
+        assert_ne!(abandoned, other);
+        assert!(reader.get(&abandoned).is_err());
+        assert!(root.snapshot().unwrap().source_driver(&abandoned).is_err());
         assert_eq!(reader.get(&other).unwrap().as_ref(), &GitV2("other"));
         assert_eq!(
             reader.resolve(&pin).unwrap().registration_revision,

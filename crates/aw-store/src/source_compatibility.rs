@@ -331,17 +331,22 @@ mod tests {
     #[test]
     fn exclusive_store_driver_maintenance_refuses_live_and_unknown_custody() {
         let temp = Temp(std::env::temp_dir().join(crate::id("aw-driver-maintenance").unwrap()));
-        let mut registry = SourceDriverRegistry::new();
-        let driver = DriverKey::builtin("fixture-driver").unwrap();
+        let root = aw_agent_core::ExtensionRegistry::new();
+        let mut registry = root.source_drivers();
         let schema = SchemaSupport::new(1, 1).unwrap();
         let schemas = SourceDriverSchemas {
             binding: schema,
             anchor: schema,
             recovery: schema,
         };
-        let handle = registry
-            .register(driver.clone(), schemas, "original")
+        let handle = root
+            .register("fixture", None, |r| {
+                r.source_driver("driver", schemas, "original")
+            })
             .unwrap();
+        let driver = handle.driver().clone();
+        let snapshot = root.snapshot().unwrap();
+        drop(root);
         let unused = registry
             .register(DriverKey::builtin("unused").unwrap(), schemas, ())
             .unwrap();
@@ -354,6 +359,18 @@ mod tests {
         );
         assert!(store.remove_source_driver(&handle, Some(rev)).is_err());
         drop(registry);
+        assert!(store.remove_source_driver(&handle, Some(rev)).is_err());
+        assert!(Arc::ptr_eq(
+            &snapshot.source_driver(&handle).unwrap(),
+            &store
+                .inner
+                .source_drivers
+                .reader()
+                .unwrap()
+                .get(&handle)
+                .unwrap()
+        ));
+        drop(snapshot);
         let clone = store.clone();
         assert!(store.remove_source_driver(&handle, Some(rev)).is_err());
         drop(clone);
