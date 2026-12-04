@@ -15,7 +15,7 @@ pub use sandboxes::{
     ListSandboxesRequest, SandboxLifecycle, SandboxPage, SandboxSummary, MAX_SANDBOX_LIST,
 };
 #[cfg(feature = "schema")]
-mod schema;
+pub(crate) mod schema;
 mod values;
 pub use harness::{
     normalize_component_bindings, normalize_installed_bindings, ComponentBinding, ComponentChange,

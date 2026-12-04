@@ -1,5 +1,11 @@
 # Rust SDK
 
+## Inspect a contract without starting a host
+
+With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control version and JSON Schemas for the parameters and success payload. **This is not discovery.** Check the bound host’s `system.describe` before sending a call. The existing `jobs.get` and `jobs.cancel` methods still refer to exact Turns. A valid v2 envelope for an unimplemented method receives `unsupported` / `not_started`; a malformed frame is not an executable request.
+
+The declared `jobs.read` profile accepts `job_contracts::payload::ReadNodeRequest`: a canonical Node ref, named stream, decimal-string absolute offset and byte limit. `request.params()?` borrows the original native Jobs arguments. The corresponding `StreamPage` describes retained bytes; decoding it does not authorize a read or earn ACK credit. Use `Method::result_schema()` for the serialized payload of an implemented method, not for an error or transport envelope.
+
 ## Prepare two native revisions from one installation
 
 Include both exact bindings in the inventory passed to `FrozenComponents::from_resolved`

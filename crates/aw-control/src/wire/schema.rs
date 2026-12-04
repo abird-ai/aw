@@ -8,7 +8,7 @@ use schemars::{generate::SchemaSettings, JsonSchema, Schema, SchemaGenerator};
 use serde_json::Value;
 use std::{borrow::Cow, marker::PhantomData};
 
-fn input_schema<T: JsonSchema>() -> Value {
+pub(crate) fn input_schema<T: JsonSchema>() -> Value {
     SchemaSettings::draft2020_12()
         .for_deserialize()
         .into_generator()
@@ -16,7 +16,7 @@ fn input_schema<T: JsonSchema>() -> Value {
         .to_value()
 }
 
-fn output_schema<T: JsonSchema>() -> Value {
+pub(crate) fn output_schema<T: JsonSchema>() -> Value {
     SchemaSettings::draft2020_12()
         .for_serialize()
         .into_generator()
