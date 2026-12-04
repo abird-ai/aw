@@ -198,6 +198,15 @@ was withdrawn, the executor withholds the text and retains reported usage. Check
 successful `finish`, the caller gets `Error::Cancelled` but the receipt is complete:
 inspect it rather than retrying. Title publication is separate.
 
+**Policy admission (native Rust).** `run_admission_guardian` is hook-free. To
+select Hooks independently, pass `(GuardianSelection { candidate, stages },
+&prepared)` to `run_admission_guardian_with_hooks`. `Steps` sees the input digest
+and bounded reply; `PromptAndSteps` additionally sees one host-supplied public
+User message and may prefix it with System text. Do not pass Agent history.
+The original policy claim reserves the exact candidate, stages and Manage
+generation. A retry cannot widen disclosure, replace the provider, or pay again.
+Neither mode installs the candidate on the parent or grants State/Tool access.
+
 ## Phase 11 — same API shape, tighter boundaries
 
 Current code preserves the same headless Agent/provider/tool/journal architecture and wire/schema versions. The [accepted history](../plans/accepted-history/TODO.md) adds sticky sink errors, post-intent account/source revalidation, summary invocation consistency checks and post-hook publication revalidation. A callback rejection now remains a failure even if a custom Provider incorrectly ignores it. Chat invocation records can report `stream_rejected`; do not interpret that as completion or verified billing. Summary failures expose no partial candidate.

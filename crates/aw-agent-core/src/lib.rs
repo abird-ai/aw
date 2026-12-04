@@ -57,8 +57,8 @@ pub use agent::{
     NativeAgentState, NativeReadPort, NativeStateOwner, NativeStateWriter, NativeToolWrite,
 };
 pub use auxiliary::{
-    AuxiliaryExecutor, AuxiliaryInput, AuxiliaryJournal, AuxiliaryKind, AuxiliaryPrompt,
-    AuxiliaryResult, MAX_AUXILIARY_OUTPUT,
+    AuxiliaryExecutor, AuxiliaryHookStages, AuxiliaryInput, AuxiliaryJournal, AuxiliaryKind,
+    AuxiliaryPrompt, AuxiliaryResult, MAX_AUXILIARY_OUTPUT,
 };
 pub use aw_agent_kernel::capability::{Effect as CapabilityEffect, SourceKind};
 pub use aw_agent_kernel::hook_contract::{HookFlow, Stage as HookStage};

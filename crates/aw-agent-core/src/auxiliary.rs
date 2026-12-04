@@ -100,6 +100,11 @@ pub struct AuxiliaryResult {
 }
 
 pub trait AuxiliaryJournal: Send + Sync {
+    /// Only an independent owner's explicit Prompt reservation may project its
+    /// prepared input. A side/title purpose or an Agent binding is not that grant.
+    fn admits_independent_prompt(&self) -> bool {
+        false
+    }
     fn authorize<'a>(
         &'a self,
         input: &'a AuxiliaryInput,
@@ -159,6 +164,13 @@ pub trait AuxiliaryJournal: Send + Sync {
         })
     }
     fn finish<'a>(&'a self, result: &'a AuxiliaryResult) -> JournalFuture<'a, ()>;
+}
+
+/// Which events an independent auxiliary owner admits to its native Hook chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuxiliaryHookStages {
+    Steps,
+    PromptAndSteps,
 }
 
 /// Default execution has no Hooks or inherited Agent context.
@@ -312,6 +324,59 @@ impl AuxiliaryExecutor {
         journal: &dyn AuxiliaryJournal,
         cancel: impl Future<Output = ()> + Send,
     ) -> Result<AuxiliaryResult> {
+        self.run_with_hooks(
+            selected,
+            source,
+            journal,
+            cancel,
+            &self.extensions,
+            self.selected_prompt_start,
+        )
+        .await
+    }
+
+    /// A trusted host borrows its exact admitted Hook slice. No Agent context,
+    /// fixed prefix, parent journal, or per-attempt handle copies. Prompt delivery
+    /// additionally requires the journal to confirm the started purpose.
+    pub async fn execute_with_trusted_hooks(
+        hooks: &[Arc<dyn Extension>],
+        stages: AuxiliaryHookStages,
+        selected: &ProviderSelection,
+        input: &AuxiliaryInput,
+        journal: &dyn AuxiliaryJournal,
+        cancel: impl Future<Output = ()> + Send,
+    ) -> Result<AuxiliaryResult> {
+        if stages == AuxiliaryHookStages::PromptAndSteps && !journal.admits_independent_prompt() {
+            return Err(Error::Denied(
+                "auxiliary journal has no independent Prompt reservation",
+            ));
+        }
+        crate::extension::validate_extensions(hooks)?;
+        let fixed = match stages {
+            AuxiliaryHookStages::Steps => hooks.len(),
+            AuxiliaryHookStages::PromptAndSteps => 0,
+        };
+        Self::default()
+            .run_with_hooks(
+                selected,
+                Input::Prepared(input),
+                journal,
+                cancel,
+                hooks,
+                fixed,
+            )
+            .await
+    }
+
+    async fn run_with_hooks(
+        &self,
+        selected: &ProviderSelection,
+        source: Input<'_>,
+        journal: &dyn AuxiliaryJournal,
+        cancel: impl Future<Output = ()> + Send,
+        hooks: &[Arc<dyn Extension>],
+        fixed: usize,
+    ) -> Result<AuxiliaryResult> {
         let (bytes, timeout) = match &source {
             Input::Prepared(input) => (input.max_output_bytes, input.timeout),
             Input::Prompt(_, request) => (request.max_output_bytes, request.timeout),
@@ -377,7 +442,17 @@ impl AuxiliaryExecutor {
             .await?;
         let mut delivery = crate::hooks::ProviderDelivery {
             window: &mut window,
-            authorize: || self.authorize(input, &invocation.identity, journal, Some(&invocation)),
+            authorize: || async {
+                let kind = self
+                    .authorize(input, &invocation.identity, journal, Some(&invocation))
+                    .await?;
+                if harness.is_none() && fixed < hooks.len() && kind.is_none() {
+                    return Err(Error::Denied(
+                        "independent Prompt requires an exact started auxiliary purpose",
+                    ));
+                }
+                Ok(kind)
+            },
             reader: selection_reader,
         };
         let mut text = String::new();
@@ -434,7 +509,7 @@ impl AuxiliaryExecutor {
                         ));
                     }
                 }
-                let prompt_hooks = &self.extensions[self.selected_prompt_start..];
+                let prompt_hooks = &hooks[fixed..];
                 let projected_messages = if prompt_hooks.is_empty() {
                     None
                 } else {
@@ -471,7 +546,7 @@ impl AuxiliaryExecutor {
                 };
                 delivery
                     .decision_step(
-                        &self.extensions,
+                        hooks,
                         context,
                         self.hook_timeout,
                         kind,
@@ -553,7 +628,7 @@ impl AuxiliaryExecutor {
                 input.validate()?;
                 delivery
                     .decision_step(
-                        &self.extensions,
+                        hooks,
                         context,
                         self.hook_timeout,
                         kind,

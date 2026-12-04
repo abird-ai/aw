@@ -9,8 +9,8 @@ use crate::{
     workspace_writer, Error, PrincipalId, Result, SessionStore,
 };
 use aw_agent_core::{
-    AuxiliaryInput, AuxiliaryJournal, AuxiliaryResult, InvocationContext, InvocationIdentity,
-    InvocationPurpose, JournalFuture, Outcome,
+    AuxiliaryHookStages, AuxiliaryInput, AuxiliaryJournal, AuxiliaryResult, InvocationContext,
+    InvocationIdentity, InvocationPurpose, JournalFuture, Outcome,
 };
 use aw_control::HarnessSummary;
 use aw_policy::{Decision, PolicyDecision, Strategy};
@@ -698,14 +698,27 @@ fn validate_decision(
     Ok(())
 }
 
+/// Trusted host selection, independent of the active Turn's harness.
+#[derive(Clone, Copy)]
+pub struct GuardianSelection<'a> {
+    pub candidate: &'a HarnessSummary,
+    pub stages: AuxiliaryHookStages,
+}
+
 /// Resolve current Manage and candidate access on the policy operation's Agent,
 /// not the parent Turn's harness binding. Pin the grant generation against regrant.
 fn authorized_steps(
     c: &rusqlite::Connection,
     request: &PolicyAdmissionRequest,
-    steps: Option<&HarnessSummary>,
+    steps: Option<GuardianSelection<'_>>,
 ) -> Result<Option<String>> {
-    let Some(steps) = steps else { return Ok(None) };
+    let Some(GuardianSelection {
+        candidate: steps,
+        stages,
+    }) = steps
+    else {
+        return Ok(None);
+    };
     let actor = &request.subject.actor;
     let target = crate::agent_owner::AgentKey::new(&request.session_id, &request.branch_id);
     let access =
@@ -719,7 +732,10 @@ fn authorized_steps(
         return Err(Error::Denied("guardian Step selection is not authorized"));
     }
     let mut hash = Sha256::new();
-    hash.update(b"aw-policy-guardian-steps-v1\0");
+    hash.update(match stages {
+        AuxiliaryHookStages::Steps => b"aw-policy-guardian-steps-v1\0".as_slice(),
+        AuxiliaryHookStages::PromptAndSteps => b"aw-policy-guardian-prompt-steps-v1\0".as_slice(),
+    });
     hash.update(access.access_generation);
     hash.update(steps.revision.as_str());
     hash.update([0]);
@@ -730,7 +746,7 @@ fn authorized_steps(
 fn check_steps(
     c: &rusqlite::Connection,
     fact: &PolicyAdmissionFact,
-    steps: Option<&HarnessSummary>,
+    steps: Option<GuardianSelection<'_>>,
 ) -> Result<()> {
     if fact.guardian_steps_sha256 != authorized_steps(c, &fact.request, steps)? {
         return Err(Error::Conflict(
@@ -752,6 +768,7 @@ pub struct PolicyGuardianJournal {
 #[derive(Clone)]
 struct SelectedSteps {
     pin: HarnessSummary,
+    stages: AuxiliaryHookStages,
     process: String,
     commitment: String,
 }
@@ -785,17 +802,27 @@ impl PreparedPolicyGuardian<'_> {
                 "selected guardian requires a tool-free side input",
             ));
         }
-        let executor = if self.hooks.is_empty() {
-            aw_agent_core::AuxiliaryExecutor::default()
-        } else {
-            aw_agent_core::AuxiliaryExecutor::new(
-                self.hooks.to_vec(),
-                std::time::Duration::from_secs(15),
-            )?
-        };
-        executor
-            .execute(selected, input, &self.journal, cancel)
-            .await
+        let stages = self
+            .journal
+            .steps
+            .as_ref()
+            .map_or(AuxiliaryHookStages::Steps, |s| s.stages);
+        if stages == AuxiliaryHookStages::PromptAndSteps
+            && !matches!(input.messages.as_slice(), [m] if m.role == aw_agent_core::Role::User && m.provider_context.is_none() && m.tool_calls.is_empty() && m.tool_call_id.is_none() && m.name.is_none())
+        {
+            return Err(Error::Denied(
+                "guardian Prompt requires one public operation message, not Agent history",
+            ));
+        }
+        aw_agent_core::AuxiliaryExecutor::execute_with_trusted_hooks(
+            self.hooks,
+            stages,
+            selected,
+            input,
+            &self.journal,
+            cancel,
+        )
+        .await
     }
 
     pub fn record_decision(
@@ -839,9 +866,9 @@ impl PolicyGuardianJournal {
 
     /// Trusted host attests the borrowed Step implementations are exactly the
     /// prepared candidate's ordered Hooks. The claim grants no Agent ports.
-    pub fn with_trusted_steps<'a>(
+    pub fn with_trusted_hooks<'a>(
         mut self,
-        pin: &HarnessSummary,
+        selection: GuardianSelection<'_>,
         claim: &PolicyAdmissionFact,
         hooks: &'a [std::sync::Arc<dyn aw_agent_core::Extension>],
     ) -> Result<PreparedPolicyGuardian<'a>> {
@@ -859,7 +886,8 @@ impl PolicyGuardianJournal {
             "guardian Steps require the live owner process",
         ))?;
         self.steps = Some(SelectedSteps {
-            pin: pin.clone(),
+            pin: selection.candidate.clone(),
+            stages: selection.stages,
             process: process.process_id,
             commitment,
         });
@@ -870,7 +898,7 @@ impl PolicyGuardianJournal {
     }
 
     // Called under the Store transaction, including factual settlement after revocation.
-    fn selection(&self, fact: &PolicyAdmissionFact) -> Result<Option<&HarnessSummary>> {
+    fn selection(&self, fact: &PolicyAdmissionFact) -> Result<Option<GuardianSelection<'_>>> {
         if self.steps.as_ref().map(|s| &s.commitment) != fact.guardian_steps_sha256.as_ref() {
             return Err(Error::Conflict(
                 "guardian journal differs from the reserved selection",
@@ -883,7 +911,10 @@ impl PolicyGuardianJournal {
             self.store.process_identity()?.as_ref(),
             Some(&steps.process),
         )?;
-        Ok(Some(&steps.pin))
+        Ok(Some(GuardianSelection {
+            candidate: &steps.pin,
+            stages: steps.stages,
+        }))
     }
 
     fn authorize_current(
@@ -945,6 +976,11 @@ impl PolicyGuardianJournal {
 }
 
 impl AuxiliaryJournal for PolicyGuardianJournal {
+    fn admits_independent_prompt(&self) -> bool {
+        self.steps
+            .as_ref()
+            .is_some_and(|s| s.stages == AuxiliaryHookStages::PromptAndSteps)
+    }
     fn authorize<'a>(
         &'a self,
         input: &'a AuxiliaryInput,
@@ -995,7 +1031,7 @@ impl AuxiliaryJournal for PolicyGuardianJournal {
                 return Err(Error::Denied("guardian cannot inherit an Agent harness"));
             }
             self.authorize_current(input, &invocation.identity, Some(invocation))?;
-            Ok(None)
+            Ok(self.admits_independent_prompt().then_some(input.kind))
         })
     }
 
@@ -1062,15 +1098,15 @@ impl SessionStore {
         &self,
         request: PolicyAdmissionRequest,
     ) -> Result<PolicyAdmissionFact> {
-        self.policy_admission_claim_with_steps(request, None)
+        self.policy_admission_claim_with_hooks(request, None)
     }
 
     /// A trusted policy host may reserve an independent candidate's Step Hooks.
     /// Replay observes the old fact; an open claim cannot switch selections.
-    pub fn policy_admission_claim_with_steps(
+    pub fn policy_admission_claim_with_hooks(
         &self,
         request: PolicyAdmissionRequest,
-        steps: Option<&HarnessSummary>,
+        steps: Option<GuardianSelection<'_>>,
     ) -> Result<PolicyAdmissionFact> {
         validate_request(&request)?;
         if request

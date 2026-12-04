@@ -279,6 +279,32 @@ pub async fn run_admission_guardian_with_steps<C>(
 where
     C: Future<Output = ()> + Send,
 {
+    run_admission_guardian_with_hooks(
+        admission,
+        steps.map(|(candidate, prepared)| {
+            (
+                aw_store::GuardianSelection {
+                    candidate,
+                    stages: aw_agent_core::AuxiliaryHookStages::Steps,
+                },
+                prepared,
+            )
+        }),
+        cancel,
+    )
+    .await
+}
+
+/// Independent native policy selection; Prompt disclosure is a distinct claim
+/// over one host-supplied operation message, never the parent Agent's context.
+pub async fn run_admission_guardian_with_hooks(
+    admission: AdmissionGuardianRequest<'_>,
+    hooks: Option<(
+        aw_store::GuardianSelection<'_>,
+        &aw_host::NativeHarnessPreparation,
+    )>,
+    cancel: impl Future<Output = ()> + Send,
+) -> Result<PolicyAdmissionFact> {
     let AdmissionGuardianRequest {
         store,
         actor,
@@ -306,7 +332,7 @@ where
             "guardian caller differs from original subject",
         ));
     }
-    let claimed = store.policy_admission_claim_with_steps(request, steps.map(|(pin, _)| pin))?;
+    let claimed = store.policy_admission_claim_with_hooks(request, hooks.map(|(pin, _)| pin))?;
     if terminal_or_waiting(claimed.state) {
         return Ok(claimed);
     }
@@ -347,8 +373,10 @@ where
         claimed.request.session_id.clone(),
         claimed.id.clone(),
     );
-    let guardian = match steps {
-        Some((pin, prepared)) => prepared.prepare_guardian_steps(journal, &claimed, pin)?,
+    let guardian = match hooks {
+        Some((selection, prepared)) => {
+            prepared.prepare_guardian_hooks(journal, &claimed, selection)?
+        }
         None => journal.fixed(),
     };
     let result = guardian.execute(selected, input, cancel).await?;
@@ -424,16 +452,19 @@ mod tests {
     }
 
     #[cfg(unix)]
+    type GuardianReply = Box<dyn FnOnce(&[aw_agent_core::Message]) -> &'static str + Send>;
+
+    #[cfg(unix)]
     struct GuardianProvider {
         calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        on_reply: std::sync::Mutex<Option<Box<dyn FnOnce() -> &'static str + Send>>>,
+        on_reply: std::sync::Mutex<Option<GuardianReply>>,
     }
 
     #[cfg(unix)]
     impl aw_agent_core::Provider for GuardianProvider {
         fn stream<'a>(
             &'a self,
-            _messages: &'a [aw_agent_core::Message],
+            messages: &'a [aw_agent_core::Message],
             _model: &'a str,
             sink: &'a mut aw_agent_core::DeltaSink<'_>,
         ) -> aw_agent_core::CompletionFuture<'a> {
@@ -442,7 +473,7 @@ mod tests {
                 let reply = self.on_reply.lock().unwrap().take();
                 sink(
                     reply.map_or(r#"{"decision":"allow","route":"local"}"#, |respond| {
-                        respond()
+                        respond(messages)
                     }),
                 )?;
                 Ok(aw_agent_core::CompletionMeta {
@@ -651,6 +682,23 @@ mod tests {
                 event: HookEvent,
             ) -> aw_agent_core::HookFuture<'a> {
                 Box::pin(async move {
+                    if let HookEvent::Prompt {
+                        input,
+                        mut messages,
+                    } = event
+                    {
+                        assert_eq!(ctx.auxiliary_kind, Some(aw_agent_core::AuxiliaryKind::Side));
+                        assert!(ctx.tools.is_none() && ctx.continuation.is_none());
+                        messages.insert(
+                            0,
+                            aw_agent_core::Message::text(
+                                2,
+                                aw_agent_core::Role::System,
+                                "Selected policy prefix",
+                            ),
+                        );
+                        return Ok(HookFlow::Next(Some(HookEvent::Prompt { input, messages })));
+                    }
                     let HookEvent::Step {
                         kind: aw_agent_core::DecisionKind::Side,
                         phase,
@@ -757,6 +805,20 @@ mod tests {
             run_admission_guardian(admission(request.clone()), pending()).await,
             Err(Error::Conflict(_))
         ));
+        let prompt_selection = aw_store::GuardianSelection {
+            candidate: &pin,
+            stages: aw_agent_core::AuxiliaryHookStages::PromptAndSteps,
+        };
+        let with_prompt = |req| {
+            run_admission_guardian_with_hooks(req, Some((prompt_selection, &prepared)), pending())
+        };
+        assert!(
+            matches!(
+                with_prompt(admission(request.clone())).await,
+                Err(Error::Conflict(_))
+            ),
+            "Step-only claim cannot disclose the Prompt"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(phases.lock().unwrap().is_empty());
         let first = run_admission_guardian_with_steps(
@@ -813,7 +875,7 @@ mod tests {
         // or redispatch even after reopening the original authority.
         *provider.on_reply.lock().unwrap() = Some(Box::new({
             let (store, actor, origin) = (store.clone(), actor.clone(), origin.clone());
-            move || {
+            move |_| {
                 store
                     .agent_admission(&actor, &origin, aw_store::AgentAdmission::Held, None)
                     .unwrap();
@@ -846,13 +908,57 @@ mod tests {
 
         // Completed inference with an unattachable decision remains paid and terminal for retry.
         other.call_id = "guardian-malformed".into();
-        *provider.on_reply.lock().unwrap() = Some(Box::new(|| "invalid json"));
+        *provider.on_reply.lock().unwrap() = Some(Box::new(|_| "invalid json"));
         assert!(matches!(run(other.clone()).await, Err(Error::Protocol(_))));
         let fact = store.policy_admission_claim(other.clone()).unwrap();
         assert_eq!(fact.state, PolicyAdmissionState::GuardianSettled);
         assert!(fact.guardian_result_sha256.is_some() && fact.decision_sha256.is_none());
-        assert!(matches!(run(other).await, Err(Error::Conflict(_))));
+        assert!(matches!(run(other.clone()).await, Err(Error::Conflict(_))));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        other.call_id = "guardian-prompt".into();
+        let public = AuxiliaryInput {
+            messages: vec![aw_agent_core::Message::text(
+                1,
+                aw_agent_core::Role::User,
+                "Review this operation",
+            )],
+            ..input.clone()
+        };
+        // A parent-shaped message list is not a public operation message.
+        let mut history = public.clone();
+        history.messages.insert(
+            0,
+            aw_agent_core::Message::text(0, aw_agent_core::Role::System, "parent-only"),
+        );
+        assert!(matches!(
+            with_prompt(AdmissionGuardianRequest {
+                input: &history,
+                ..admission(other.clone())
+            })
+            .await,
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        *provider.on_reply.lock().unwrap() = Some(Box::new(|messages| {
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].content, "Selected policy prefix");
+            assert_eq!(messages[1].content, "Review this operation");
+            r#"{"decision":"deny"}"#
+        }));
+        let projected = with_prompt(AdmissionGuardianRequest {
+            input: &public,
+            ..admission(other.clone())
+        })
+        .await
+        .unwrap();
+        assert_eq!(projected.state, PolicyAdmissionState::Denied);
+        assert_eq!(
+            projected.guardian_input_sha256.as_deref(),
+            Some(public.digest().unwrap().as_str())
+        );
+        assert_eq!(run(other).await.unwrap(), projected);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[cfg(unix)]
