@@ -4,7 +4,16 @@
 //! transport-neutral JSON value types, with no Store, runtime, or transport.
 #[cfg(feature = "wire")]
 mod bounded_json;
+#[cfg(feature = "wire")]
+pub mod context;
+#[cfg(feature = "wire")]
+pub mod environments;
+pub mod event_subject;
+#[cfg(feature = "wire")]
+pub mod events;
 pub mod execution_ref;
+#[cfg(feature = "wire")]
+pub mod extensions;
 #[cfg(feature = "wire")]
 pub mod process_extension;
 

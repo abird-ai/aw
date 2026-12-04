@@ -108,6 +108,23 @@ pub struct SandboxSummary {
     pub source_count: u16,
 }
 
+impl SandboxSummary {
+    pub(crate) fn validate_in(&self, project: &ProjectRef) -> Result<(), ValidationError> {
+        positive(self.rev)?;
+        if &self.project != project
+            || self.sandbox_ref.project_ref() != project.as_str()
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|r| r.project_ref() != project.as_str() || r == &self.sandbox_ref)
+            || self.source_count > MAX_SOURCE_COUNT
+        {
+            return Err(ValidationError("invalid Sandbox summary"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -144,15 +161,8 @@ impl SandboxPage {
         }
         let mut previous = None;
         for row in &self.items {
-            positive(row.rev)?;
-            if row.project != self.project
-                || row.sandbox_ref.project_ref() != self.project.as_str()
-                || row.parent.as_ref().is_some_and(|r| {
-                    r.project_ref() != self.project.as_str() || r == &row.sandbox_ref
-                })
-                || row.source_count > MAX_SOURCE_COUNT
-                || previous.is_some_and(|r| r >= &row.sandbox_ref)
-            {
+            row.validate_in(&self.project)?;
+            if previous.is_some_and(|r| r >= &row.sandbox_ref) {
                 return Err(ValidationError("invalid Sandbox list row or order"));
             }
             previous = Some(&row.sandbox_ref);
