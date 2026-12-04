@@ -76,6 +76,7 @@ pub struct Control<R: ?Sized> {
     creator: Option<Arc<dyn AgentCreator>>,
     harness_activator: Option<Arc<dyn HarnessActivator>>,
     closer: Option<Arc<dyn BoundAgentCloser>>,
+    sandbox_list: bool,
 }
 
 impl<R: ?Sized> Clone for Control<R> {
@@ -89,6 +90,7 @@ impl<R: ?Sized> Clone for Control<R> {
             creator: self.creator.clone(),
             harness_activator: self.harness_activator.clone(),
             closer: self.closer.clone(),
+            sandbox_list: self.sandbox_list,
         }
     }
 }
@@ -126,7 +128,15 @@ where
             creator: None,
             harness_activator: None,
             closer: None,
+            sandbox_list: false,
         })
+    }
+
+    /// Expose logical Sandbox listing through this Control's original Store.
+    /// Opt-in selects the route; each read still requires origin View and Project access.
+    pub fn with_sandbox_list(mut self) -> Self {
+        self.sandbox_list = true;
+        self
     }
 
     /// Enable creation using the host's original, bound creation capability.
@@ -328,6 +338,12 @@ where
                         .methods
                         .retain(|method| !needs_harness_store(method));
                 }
+                if self.sandbox_list {
+                    description
+                        .capabilities
+                        .methods
+                        .push(aw_control::Method::SandboxesList.as_str().to_owned());
+                }
                 if self.creator.is_some() {
                     description
                         .capabilities
@@ -347,6 +363,20 @@ where
                         .push(aw_control::Method::AgentsClose.as_str().to_owned());
                 }
                 Ok(ResultValue::SystemDescribe(description))
+            }
+            Call::SandboxesList(params) => {
+                if !self.sandbox_list {
+                    return Err(control_error(
+                        ErrorCode::Unsupported,
+                        "This host has not enabled Sandbox listing.",
+                        EffectState::NotStarted,
+                    ));
+                }
+                self.service
+                    .store
+                    .host_sandbox_list(context.caller(), &self.origin_agent_ref, params)
+                    .map(ResultValue::SandboxesList)
+                    .map_err(|error| host_error(error, EffectState::NotStarted))
             }
             Call::AgentsGet(params) => agents
                 .get(&context, params.agent_ref.as_str())

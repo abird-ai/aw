@@ -69,6 +69,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     for (method, mut arguments) in [
         (Method::InputsList, json!({"agent_ref": agent_ref})),
         (Method::HarnessesList, json!({"limit": 1})),
+        (Method::SandboxesList, json!({"limit": 1})),
         (
             Method::InputsRead,
             json!({

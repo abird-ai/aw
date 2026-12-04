@@ -6183,7 +6183,7 @@ impl Host {
                     tools: build_tools.clone(),
                     router: router.clone(),
                 });
-                let control = control.with_creator(creator.clone())?;
+                let control = control.with_sandbox_list().with_creator(creator.clone())?;
                 self.agent_create_owner = Some(creator);
                 self.agent_inputs_owner =
                     Some(Arc::new(aw::agent_lifecycle::HostAgentInputs::new(
@@ -9304,6 +9304,83 @@ mod phase54_cli_tests {
             "layout_digest",
         ] {
             assert!(!encoded.contains(protected));
+        }
+        // The optional v2 route needs no live Agent. Walk the same Store list,
+        // including its final empty page, without projecting source metadata.
+        {
+            use aw_control::{
+                Call, DescribeRequest, EffectState, ErrorCode, Method, Outcome, Request, RequestId,
+                ResultValue,
+            };
+            let control = aw_host::Control::new(
+                aw_host::Service::from_store(store.clone()),
+                actor.clone(),
+                reference.clone(),
+                project.clone(),
+                Arc::new(aw::agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap()),
+            )
+            .unwrap();
+            let list = |params| {
+                Request::new(
+                    RequestId::new("page").unwrap(),
+                    Call::SandboxesList(serde_json::from_value(params).unwrap()),
+                    None,
+                )
+                .unwrap()
+            };
+            let describe = |control: &aw_host::Control<aw::agent_jobs::Router>| {
+                let request = Request::new(
+                    RequestId::new("describe").unwrap(),
+                    Call::SystemDescribe(DescribeRequest {}),
+                    None,
+                )
+                .unwrap();
+                let Outcome::Result(ResultValue::SystemDescribe(d)) =
+                    control.dispatch(request).outcome
+                else {
+                    panic!("expected description")
+                };
+                d.capabilities.supports(Method::SandboxesList)
+            };
+            assert!(!describe(&control));
+            assert!(
+                matches!(control.dispatch(list(json!({}))).outcome, Outcome::Error(e) if e.code == ErrorCode::Unsupported && e.effect_state == EffectState::NotStarted)
+            );
+            let control = control.with_sandbox_list();
+            assert!(describe(&control));
+            let mut params = json!({"limit": 1});
+            for (i, expected) in store
+                .sandbox_list(&actor, &project, None, 64)
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                let Outcome::Result(ResultValue::SandboxesList(page)) =
+                    control.dispatch(list(params.clone())).outcome
+                else {
+                    panic!("expected Sandbox page")
+                };
+                assert_eq!(page.items.len(), 1);
+                let mut legacy = sandbox_snapshot_value(expected, false);
+                legacy["rev"] = json!(expected.rev.to_string());
+                assert_eq!(serde_json::to_value(&page.items[0]).unwrap(), legacy);
+                assert_eq!(page.items[0].source_count, i as u16); // root, then source-bearing Sandbox
+                params["cursor"] = json!(page.next_cursor.unwrap());
+            }
+            let Outcome::Result(ResultValue::SandboxesList(end)) =
+                control.dispatch(list(params)).outcome
+            else {
+                panic!("expected end page")
+            };
+            assert!(end.items.is_empty() && end.next_cursor.is_none());
+            for params in [
+                json!({"project":"/d:d/i:i/p:other"}),
+                json!({"cursor":"/d:d/i:i/p:other/s:0"}),
+            ] {
+                assert!(
+                    matches!(control.dispatch(list(params)).outcome, Outcome::Error(e) if e.code == ErrorCode::PermissionDenied && e.effect_state == EffectState::NotStarted)
+                );
+            }
         }
         // Real history-only checkpoints use the original history publication
         // and ACL owner; reads must not create or materialize anything.

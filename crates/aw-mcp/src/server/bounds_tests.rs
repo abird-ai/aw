@@ -10,6 +10,54 @@ use rmcp::{
 use tokio_util::{bytes::BytesMut, codec::Decoder};
 
 #[test]
+fn sandbox_pages_keep_exact_rows_and_cursor_or_refuse_the_complete_result() {
+    use aw_control::{ProjectRef, SandboxLifecycle, SandboxPage, SandboxRef, SandboxSummary};
+    let handle = "a".repeat(64);
+    let project = ProjectRef::new(format!("/d:{handle}/i:{handle}/p:{handle}")).unwrap();
+    let parent = SandboxRef::new(format!("{project}/s:{handle}")).unwrap();
+    for count in [120, usize::from(aw_control::MAX_SANDBOX_LIST)] {
+        let items: Vec<_> = (0..count)
+            .map(|n| SandboxSummary {
+                sandbox_ref: SandboxRef::new(format!("{project}/s:{n:064}")).unwrap(),
+                project: project.clone(),
+                rev: u64::MAX.into(),
+                lifecycle: SandboxLifecycle::Open,
+                parent: Some(parent.clone()),
+                source_count: 1,
+            })
+            .collect();
+        let page = SandboxPage {
+            project: project.clone(),
+            next_cursor: Some(items.last().unwrap().sandbox_ref.clone()),
+            items,
+        };
+        let expected = serde_json::to_value(&page).unwrap();
+        let response = Response::success(internal_id(), ResultValue::SandboxesList(page));
+        response.validate().unwrap();
+        let CallToolResponse::Complete(result) = project_response(Method::SandboxesList, response)
+        else {
+            panic!("expected complete MCP result")
+        };
+        assert!(aw_mcp_protocol::serialized_result_len(&result).unwrap() <= MAX_TOOL_RESULT_BYTES);
+        if count == 120 {
+            assert_eq!(result.structured_content, Some(expected));
+            assert!(result.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("omitted"));
+        } else {
+            let error: ControlError =
+                serde_json::from_value(result.structured_content.unwrap()).unwrap();
+            assert_eq!(
+                (error.code, error.effect_state),
+                (ErrorCode::LimitExceeded, EffectState::NotStarted)
+            );
+        }
+    }
+}
+
+#[test]
 fn bounded_codec_and_projection_preserve_original_facts() {
     let mut codec =
         JsonRpcMessageCodec::<ClientJsonRpcMessage>::new_with_max_length(MAX_MCP_REQUEST_BYTES);

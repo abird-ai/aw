@@ -942,6 +942,60 @@ async fn harnesses_list_rejects_pages_outside_the_bound_scope() {
 }
 
 #[tokio::test]
+async fn sandboxes_list_pins_even_an_implicit_empty_page_to_the_bound_project() {
+    let foreign = ProjectRef::new("/d:personal/i:alice/p:elsewhere").unwrap();
+    let (client, server) = duplex(4096);
+    let peer = tokio::spawn(async move {
+        let mut reader = handshake_with_methods(server, &[Method::SandboxesList]).await;
+        for project in [ProjectRef::new(origin().project_ref()).unwrap(), foreign] {
+            let request = next_request(&mut reader).await;
+            assert!(
+                matches!(&request.call, Call::SandboxesList(p) if p.project.is_none() && p.cursor.is_none())
+            );
+            assert!(request.operation_key.is_none());
+            write_json(
+                reader.get_mut(),
+                &Response::success(
+                    request.id,
+                    ResultValue::SandboxesList(SandboxPage {
+                        project,
+                        items: vec![],
+                        next_cursor: None,
+                    }),
+                ),
+            )
+            .await;
+        }
+    });
+    let (read, write) = split(client);
+    let mut client = StdioClient::attach(read, write).await.unwrap();
+    let implicit = ListSandboxesRequest {
+        project: None,
+        cursor: None,
+        limit: 1,
+    };
+    assert!(client
+        .sandboxes_list(ListSandboxesRequest {
+            cursor: Some(SandboxRef::new("/d:personal/i:alice/p:elsewhere/s:0").unwrap()),
+            ..implicit.clone()
+        })
+        .await
+        .is_err());
+    assert!(client
+        .sandboxes_list(implicit.clone())
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(matches!(
+        client.sandboxes_list(implicit).await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(!client.is_connected());
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn harness_candidates_and_activation_share_original_receipt_recovery() {
     let components = [
         ComponentRole::Context,

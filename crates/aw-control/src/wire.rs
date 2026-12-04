@@ -10,6 +10,10 @@ pub use candidates::{
 };
 mod inputs;
 mod observation;
+mod sandboxes;
+pub use sandboxes::{
+    ListSandboxesRequest, SandboxLifecycle, SandboxPage, SandboxSummary, MAX_SANDBOX_LIST,
+};
 #[cfg(feature = "schema")]
 mod schema;
 mod values;
@@ -53,6 +57,8 @@ pub const MAX_AGENT_ACCESS: usize = 512;
 pub enum Method {
     #[serde(rename = "system.describe")]
     SystemDescribe,
+    #[serde(rename = "sandboxes.list")]
+    SandboxesList,
     #[serde(rename = "agents.get")]
     AgentsGet,
     #[serde(rename = "agents.list")]
@@ -112,8 +118,9 @@ pub enum Method {
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::SystemDescribe,
+        Self::SandboxesList,
         Self::AgentsGet,
         Self::AgentsList,
         Self::AgentsCreate,
@@ -147,6 +154,7 @@ impl Method {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SystemDescribe => "system.describe",
+            Self::SandboxesList => "sandboxes.list",
             Self::AgentsGet => "agents.get",
             Self::AgentsList => "agents.list",
             Self::AgentsCreate => "agents.create",
@@ -476,6 +484,7 @@ pub struct GetOperationRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
     SystemDescribe(DescribeRequest),
+    SandboxesList(ListSandboxesRequest),
     AgentsGet(GetAgentRequest),
     AgentsList(ListAgentsRequest),
     AgentsCreate(CreateAgentRequest),
@@ -516,6 +525,7 @@ impl Call {
         let params = params.get();
         Ok(match method {
             Method::SystemDescribe => Self::SystemDescribe(serde_json::from_str(params)?),
+            Method::SandboxesList => Self::SandboxesList(serde_json::from_str(params)?),
             Method::AgentsGet => Self::AgentsGet(serde_json::from_str(params)?),
             Method::AgentsList => Self::AgentsList(serde_json::from_str(params)?),
             Method::AgentsCreate => Self::AgentsCreate(serde_json::from_str(params)?),
@@ -578,10 +588,12 @@ impl Call {
             Self::HarnessesBinding(_) => Method::HarnessesBinding,
             Self::HarnessesForTurn(_) => Method::HarnessesForTurn,
             Self::HarnessesActivate(_) => Method::HarnessesActivate,
+            Self::SandboxesList(_) => Method::SandboxesList,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
+            Self::SandboxesList(request) => request.validate(),
             Self::AgentsCreate(request) => request.validate(),
             Self::HarnessesPrepare(request) => request.validate(),
             Self::HarnessesList(request) => request.validate(),
@@ -684,6 +696,7 @@ impl Serialize for Request {
         output.serialize_field("method", &self.method())?;
         match &self.call {
             Call::SystemDescribe(params) => output.serialize_field("params", params)?,
+            Call::SandboxesList(params) => output.serialize_field("params", params)?,
             Call::AgentsGet(params) => output.serialize_field("params", params)?,
             Call::AgentsList(params) => output.serialize_field("params", params)?,
             Call::AgentsCreate(params) => output.serialize_field("params", params)?,
@@ -1377,6 +1390,8 @@ impl std::error::Error for ControlError {}
 pub enum ResultValue {
     #[serde(rename = "system.describe")]
     SystemDescribe(SystemDescription),
+    #[serde(rename = "sandboxes.list")]
+    SandboxesList(SandboxPage),
     #[serde(rename = "agents.get")]
     AgentsGet(AgentView),
     #[serde(rename = "agents.list")]
@@ -1437,6 +1452,7 @@ pub enum ResultValue {
 impl ResultValue {
     pub fn method(&self) -> Method {
         match self {
+            Self::SandboxesList(_) => Method::SandboxesList,
             Self::SystemDescribe(_) => Method::SystemDescribe,
             Self::AgentsGet(_) => Method::AgentsGet,
             Self::AgentsList(_) => Method::AgentsList,
@@ -1471,6 +1487,7 @@ impl ResultValue {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::SystemDescribe(value) => value.validate(),
+            Self::SandboxesList(value) => value.validate(),
             Self::AgentsGet(value)
             | Self::AgentsCreate(value)
             | Self::AgentsEdit(value)
@@ -1572,6 +1589,9 @@ impl Response {
                 }
                 (Call::HarnessesPrepare(request), ResultValue::HarnessesPrepare(value)) => {
                     value.validate_for(request)?;
+                }
+                (Call::SandboxesList(request), ResultValue::SandboxesList(value)) => {
+                    value.validate_range(request)?;
                 }
                 (Call::HarnessesList(request), ResultValue::HarnessesList(value)) => {
                     value.validate_range(request)?;

@@ -402,6 +402,7 @@ fn result_value(value: ResultValue) -> serde_json::Result<Value> {
         | ResultValue::AgentsAdmission(value)
         | ResultValue::AgentsAccessSet(value) => serde_json::to_value(value),
         ResultValue::AgentsList(value) => serde_json::to_value(value),
+        ResultValue::SandboxesList(value) => serde_json::to_value(value),
         ResultValue::AgentsAccessList(value) => serde_json::to_value(value),
         ResultValue::AgentsSend(value) => serde_json::to_value(value),
         ResultValue::InputsList(value) => serde_json::to_value(value),
@@ -460,6 +461,7 @@ fn tool_name(method: Method) -> &'static str {
         Method::SystemDescribe => "aw_system_describe",
         Method::AgentsGet => "aw_agents_get",
         Method::AgentsList => "aw_agents_list",
+        Method::SandboxesList => "aw_sandboxes_list",
         Method::AgentsCreate => "aw_agents_create",
         Method::AgentsClose => "aw_agents_close",
         Method::AgentsEdit => "aw_agents_edit",
@@ -512,6 +514,7 @@ fn tool_definition(method: Method) -> Result<Tool> {
         Method::SystemDescribe => "Describe the bound AW origin, control capabilities and limits.",
         Method::AgentsGet => "Read current Agent state with current authorization.",
         Method::AgentsList => "List a bounded page of currently visible Agents in a Project.",
+        Method::SandboxesList => "List logical Sandbox metadata in the bound Project. Use next_cursor for the next page; request a smaller limit if the complete result exceeds the MCP byte limit.",
         Method::AgentsCreate => "Create and activate an Agent through the configured host. Keep operation_key for this exact intent; inspect aw_operations_get after uncertainty.",
         Method::AgentsClose => "Close an Agent using expected_revision through its original lifecycle owner. Closing may precede terminal settlement; inspect current state after response loss. MCP cancellation does not cancel an entered close.",
         Method::AgentsEdit => "Set an Agent title using expected_revision. Inspect current state after an uncertain reply.",

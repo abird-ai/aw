@@ -26,6 +26,7 @@ impl Method {
     pub fn params_schema(self) -> Value {
         match self {
             Self::SystemDescribe => input_schema::<DescribeRequest>(),
+            Self::SandboxesList => input_schema::<ListSandboxesRequest>(),
             Self::AgentsGet => input_schema::<GetAgentRequest>(),
             Self::AgentsList => input_schema::<ListAgentsRequest>(),
             Self::AgentsCreate => input_schema::<CreateAgentRequest>(),

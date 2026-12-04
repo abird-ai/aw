@@ -26,11 +26,12 @@ use aw_control::{
     HarnessActivationReceipt, HarnessBindingLookup, HarnessPage, HarnessPrepareReceipt,
     HarnessRevision, HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission,
     InputText, JobLookup, ListAgentAccessRequest, ListAgentsRequest, ListHarnessesRequest,
-    ListInputsRequest, ObservationOutcome, OperationKey, OperationLookup, OperationView, Outcome,
-    PrepareHarnessRequest, ReadInputRequest, ReadObservationRequest, Request, RequestId, Response,
-    ResultValue, SendInputsRequest, SendTextRequest, SetAgentAccessRequest,
-    SetAgentAdmissionRequest, SystemDescription, TurnHarnessLookup, TurnRef,
-    WatchObservationRequest, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    ListInputsRequest, ListSandboxesRequest, ObservationOutcome, OperationKey, OperationLookup,
+    OperationView, Outcome, PrepareHarnessRequest, ProjectRef, ReadInputRequest,
+    ReadObservationRequest, Request, RequestId, Response, ResultValue, SandboxPage,
+    SendInputsRequest, SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest,
+    SystemDescription, TurnHarnessLookup, TurnRef, WatchObservationRequest, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -507,6 +508,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
+    /// Inspect logical Sandboxes only in the attached origin's Project. A full
+    /// page's continuation is exclusive; the next authorized page may be empty.
+    pub async fn sandboxes_list(&mut self, request: ListSandboxesRequest) -> Result<SandboxPage> {
+        let project = ProjectRef::new(self.description.origin_agent_ref.project_ref())
+            .map_err(|_| Error::Protocol("invalid bound Project"))?;
+        request
+            .validate_for(&project)
+            .map_err(|_| Error::Protocol("invalid Sandbox list range or Project"))?;
+        match self.call(Call::SandboxesList(request), None).await? {
+            ResultValue::SandboxesList(page) => Ok(page),
+            _ => self.unexpected_result(),
+        }
+    }
+
     /// Observe original keyed mutation custody without submitting or replaying it.
     ///
     /// A missing locator is a snapshot at this owner, not proof that a lost
@@ -618,6 +633,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         // can read another authorized Agent's revision; a prepare receipt cannot.
         let origin = &self.description.origin_agent_ref;
         let scope_matches = match (&request.call, &response.outcome) {
+            (_, Outcome::Result(ResultValue::SandboxesList(page)))
+                if page.project.as_str() != origin.project_ref() =>
+            {
+                return Err(Error::Protocol(
+                    "Sandbox page differs from the bound Project",
+                ));
+            }
             (Call::HarnessesList(list), Outcome::Result(ResultValue::HarnessesList(page))) => {
                 &page.scope_agent_ref == list.scope_agent_ref.as_ref().unwrap_or(origin)
                     && page.scope_agent_ref.project_ref() == origin.project_ref()

@@ -990,12 +990,92 @@ impl SessionStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SandboxSnapshot>> {
+        let connection = self.connection()?;
+        Self::sandbox_list_in(&connection, actor, project_ref, after, limit, |row| {
+            snapshot_with_sources(&connection, &db(row.get::<_, String>(0))?)
+        })
+    }
+
+    /// Control inspection: origin View and independent Project authority in one read
+    /// transaction. Count retained bindings without opening their private locators.
+    pub fn host_sandbox_list(
+        &self,
+        actor: &PrincipalId,
+        origin: &aw_control::AgentRef,
+        request: &aw_control::ListSandboxesRequest,
+    ) -> Result<aw_control::SandboxPage> {
+        use aw_control::{ProjectRef, SandboxPage, SandboxRef, SandboxSummary};
+        let project = ProjectRef::new(origin.project_ref())
+            .map_err(|_| Error::Protocol("invalid origin Project"))?;
+        request
+            .validate_for(&project)
+            .map_err(|_| Error::Denied("invalid Sandbox list scope or range"))?;
+        let sandbox_ref = |s: String| {
+            SandboxRef::new(s).map_err(|_| Error::Storage("invalid stored Sandbox ref"))
+        };
+        self.host_agent_read(actor, origin.as_str(), |connection| {
+            let limit = usize::from(request.limit);
+            let mut counts = if source_bindings::available(connection)? {
+                Some(db(connection.prepare(
+                    "SELECT count(*) FROM (SELECT 1 FROM sandbox_source_bindings_current
+                     WHERE sandbox_id=?1 LIMIT ?2)",
+                ))?)
+            } else {
+                None // No SourceBindings in the pre-v55 layout.
+            };
+            let cursor = request.cursor.as_ref().map(SandboxRef::as_str);
+            let items =
+                Self::sandbox_list_in(connection, actor, project.as_str(), cursor, limit, |row| {
+                    let reference = sandbox_ref(db(row.get(0))?)?;
+                    let source_count = match &mut counts {
+                        Some(statement) => db(statement.query_row(
+                            params![
+                                reference.as_str(),
+                                aw_agent_core::HARD_MAX_SOURCES_PER_SANDBOX + 1
+                            ],
+                            |row| row.get(0),
+                        ))?,
+                        None => 0,
+                    };
+                    Ok(SandboxSummary {
+                        sandbox_ref: reference,
+                        project: project.clone(),
+                        rev: db(row.get::<_, u64>(1))?.into(),
+                        lifecycle: match SandboxLifecycle::parse(&db(row.get::<_, String>(2))?)? {
+                            SandboxLifecycle::Open => aw_control::SandboxLifecycle::Open,
+                            SandboxLifecycle::Closed => aw_control::SandboxLifecycle::Closed,
+                        },
+                        parent: db(row.get::<_, Option<String>>(3))?
+                            .map(sandbox_ref)
+                            .transpose()?,
+                        source_count,
+                    })
+                })?;
+            let next_cursor = (items.len() == limit).then(|| items[limit - 1].sandbox_ref.clone());
+            let page = SandboxPage {
+                project: project.clone(),
+                items,
+                next_cursor,
+            };
+            page.validate_for(request, &project)
+                .map_err(|_| Error::Storage("invalid stored Sandbox page"))?;
+            Ok(page)
+        })
+    }
+
+    fn sandbox_list_in<T>(
+        connection: &Connection,
+        actor: &PrincipalId,
+        project_ref: &str,
+        after: Option<&str>,
+        limit: usize,
+        mut project_row: impl FnMut(&rusqlite::Row<'_>) -> Result<T>,
+    ) -> Result<Vec<T>> {
         if limit == 0 || limit > MAX_SANDBOX_LIST {
             return Err(Error::Limit("invalid Sandbox list limit"));
         }
         let project = parse_project_ref(project_ref)?;
-        let connection = self.connection()?;
-        authorize_project(&connection, actor, &project, false)?;
+        authorize_project(connection, actor, &project, false)?;
         let after_handle = if let Some(after) = after {
             let key = parse_sandbox_ref(after)?;
             if key.project != project {
@@ -1008,26 +1088,23 @@ impl SessionStore {
             None
         };
         let mut query = db(connection.prepare(
-            "SELECT sandbox_id FROM sandboxes_current
+            "SELECT sandbox_id,rev,lifecycle,parent_sandbox_id FROM sandboxes_current
              WHERE domain_handle=?1 AND identity_handle=?2 AND project_handle=?3
                AND (?4 IS NULL OR sandbox_handle>?4)
              ORDER BY sandbox_handle LIMIT ?5",
         ))?;
-        let rows = db(query.query_map(
-            params![
-                project.domain,
-                project.identity,
-                project.project,
-                after_handle,
-                limit as u64
-            ],
-            |row| row.get::<_, String>(0),
-        ))?;
-        let references = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-        references
-            .iter()
-            .map(|reference| snapshot_with_sources(&connection, reference))
-            .collect()
+        let mut rows = db(query.query(params![
+            project.domain,
+            project.identity,
+            project.project,
+            after_handle,
+            limit as u64
+        ]))?;
+        let mut items = Vec::new();
+        while let Some(row) = db(rows.next())? {
+            items.push(project_row(row)?);
+        }
+        Ok(items)
     }
 
     /// Create one fresh logical Sandbox for a trusted host-selected execution

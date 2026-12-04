@@ -722,7 +722,7 @@ fn authorize_host_origin_in(
 }
 
 impl SessionStore {
-    fn host_agent_read<T>(
+    pub(crate) fn host_agent_read<T>(
         &self,
         actor: &PrincipalId,
         origin_ref: &str,
@@ -2179,6 +2179,33 @@ mod tests {
                 Some(granted.rev),
             )
             .unwrap();
+        // Origin View alone is not Project authority; Project access cannot
+        // substitute for an absent origin or redirect a bound list either.
+        let list: aw_control::ListSandboxesRequest = serde_json::from_str("{}").unwrap();
+        let origin = aw_control::AgentRef::new(close_origin).unwrap();
+        assert!(matches!(
+            store.host_sandbox_list(&collaborator, &origin, &list),
+            Err(Error::Denied(_))
+        ));
+        assert!(!store
+            .host_sandbox_list(&actor, &origin, &list)
+            .unwrap()
+            .items
+            .is_empty());
+        let missing = aw_control::AgentRef::new(format!("{redirected_project}/a:missing")).unwrap();
+        assert!(matches!(
+            store.host_sandbox_list(&actor, &missing, &list),
+            Err(Error::Denied(_))
+        ));
+        let redirect = aw_control::ListSandboxesRequest {
+            project: Some(aw_control::ProjectRef::new(&project_ref).unwrap()),
+            ..list
+        };
+        assert!(matches!(
+            store.host_sandbox_list(&actor, &origin, &redirect),
+            Err(Error::Denied(_))
+        ));
+
         let origin_revoked = store
             .agent_access_set_ref(
                 &actor,
