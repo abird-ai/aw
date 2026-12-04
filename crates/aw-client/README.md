@@ -107,7 +107,10 @@ for the attached origin or an authorized `scope_agent_ref` in the same Project.
 Use a `limit` of 1–128. Pass `next_after` as `after` with the same scope to continue
 in ascending digest order; null ends the listing. Use `harnesses_get(&revision)`
 for the definition, or `harnesses_binding(&agent_ref)` for the selected revision.
-A listed candidate need not be active.
+A listed candidate need not be active. To inspect what ran, use
+`harnesses_for_turn(&turn_ref)`: it returns the Turn’s original binding even
+after activation. Null means there is no recorded binding for that exact Turn,
+not that it ran unbound or that execution should be retried.
 
 ### Inspect and edit Agent state
 

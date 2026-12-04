@@ -1713,6 +1713,12 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         let binding = client.harnesses_binding(&agent_ref).await.unwrap();
         assert_eq!(binding.agent_ref, agent_ref);
         assert!(binding.binding.is_none());
+        assert!(client
+            .harnesses_for_turn(&turn_ref)
+            .await
+            .unwrap()
+            .binding
+            .is_none());
         let replayed_candidate = client
             .harnesses_prepare(
                 OperationKey::new("harness-candidate").unwrap(),

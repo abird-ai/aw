@@ -2,7 +2,7 @@
 //! establish executable availability, activate a binding or grant authority.
 use super::{
     harness::validate_harness_name, values, AgentRef, DecimalU64, HarnessDefinition, HarnessDiff,
-    HarnessRevisionRef, NormalizedHarness, ValidationError, MAX_COMPONENT_ID_BYTES,
+    HarnessRevisionRef, NormalizedHarness, TurnRef, ValidationError, MAX_COMPONENT_ID_BYTES,
     MAX_HARNESS_COMPONENTS, MAX_HARNESS_SETTINGS,
 };
 use serde::{Deserialize, Serialize};
@@ -251,14 +251,36 @@ pub struct HarnessBindingLookup {
 }
 impl HarnessBindingLookup {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if let Some(binding) = &self.binding {
-            binding.validate()?;
-            if binding.agent_ref != self.agent_ref {
-                return Err(ValidationError("harness binding differs from its Agent"));
-            }
-        }
-        Ok(())
+        validate_binding_at(self.binding.as_ref(), self.agent_ref.as_str())
     }
+}
+
+/// The original local Turn's admitted binding. Null means no recorded selection,
+/// including a missing Turn or a legacy run. Never inferred from the live Agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnHarnessLookup {
+    pub execution_ref: TurnRef,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub binding: Option<HarnessBinding>,
+}
+impl TurnHarnessLookup {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        validate_binding_at(self.binding.as_ref(), self.execution_ref.agent_ref())
+    }
+}
+
+fn validate_binding_at(
+    binding: Option<&HarnessBinding>,
+    agent_ref: &str,
+) -> Result<(), ValidationError> {
+    if let Some(binding) = binding {
+        binding.validate()?;
+        if binding.agent_ref.as_str() != agent_ref {
+            return Err(ValidationError("harness binding differs from its Agent"));
+        }
+    }
+    Ok(())
 }
 
 /// Presence records committed metadata in original keyed operation custody.
@@ -699,6 +721,36 @@ mod tests {
             digest: definition.digest().unwrap(),
             binding_revision: DecimalU64::new(u64::MAX),
         };
+        let execution_ref = TurnRef::new(format!("{agent_ref}/t:1")).unwrap();
+        let historical = Request::new(
+            RequestId::new("history").unwrap(),
+            Call::HarnessesForTurn(crate::GetJobRequest {
+                execution_ref: execution_ref.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        let accepts = |turn: TurnRef, binding: &HarnessBinding| {
+            Response::success(
+                historical.id.clone(),
+                ResultValue::HarnessesForTurn(TurnHarnessLookup {
+                    execution_ref: turn,
+                    binding: Some(binding.clone()),
+                }),
+            )
+            .validate_for(&historical)
+            .is_ok()
+        };
+        assert!(accepts(execution_ref.clone(), &binding));
+        assert!(!accepts(
+            TurnRef::new(format!("{agent_ref}/t:2")).unwrap(),
+            &binding
+        ));
+        let other_agent = HarnessBinding {
+            agent_ref: AgentRef::new("/d:local/i:alice/p:repo/a:other").unwrap(),
+            ..binding.clone()
+        };
+        assert!(!accepts(execution_ref, &other_agent));
         binding_lookup.binding = Some(binding.clone());
         let bound = Response::success(
             binding_request.id.clone(),

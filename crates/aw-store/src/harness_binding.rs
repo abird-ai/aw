@@ -1135,9 +1135,7 @@ impl SessionStore {
             turn_observation::authorize_read_in(&transaction, caller, origin_ref, &target_ref)?;
         harness::authorize_origin(&transaction, caller, origin_ref, false)?;
         let scope = harness::authorize_origin(&transaction, caller, &target_ref, false)?;
-        let (turn, _) =
-            turn_observation::turn_in(&transaction, caller, &authority, turn_ref, turn_id)?;
-        if turn.is_none() {
+        if turn_observation::metadata_in(&transaction, caller, &authority, turn_id)?.is_none() {
             db(transaction.commit())?;
             return Ok(None);
         }

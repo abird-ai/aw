@@ -29,8 +29,8 @@ use aw_control::{
     ListInputsRequest, ObservationOutcome, OperationKey, OperationLookup, OperationView, Outcome,
     PrepareHarnessRequest, ReadInputRequest, ReadObservationRequest, Request, RequestId, Response,
     ResultValue, SendInputsRequest, SendTextRequest, SetAgentAccessRequest,
-    SetAgentAdmissionRequest, SystemDescription, TurnRef, WatchObservationRequest,
-    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    SetAgentAdmissionRequest, SystemDescription, TurnHarnessLookup, TurnRef,
+    WatchObservationRequest, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -427,6 +427,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             .await?
         {
             ResultValue::HarnessesBinding(binding) => Ok(binding),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Inspect the binding recorded at admission, not the Agent's current selection.
+    pub async fn harnesses_for_turn(
+        &mut self,
+        execution_ref: &TurnRef,
+    ) -> Result<TurnHarnessLookup> {
+        match self
+            .call(
+                Call::HarnessesForTurn(GetJobRequest {
+                    execution_ref: execution_ref.clone(),
+                }),
+                None,
+            )
+            .await?
+        {
+            ResultValue::HarnessesForTurn(value) => Ok(value),
             _ => self.unexpected_result(),
         }
     }

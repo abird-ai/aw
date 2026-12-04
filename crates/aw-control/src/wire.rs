@@ -6,7 +6,7 @@ pub use candidates::{
     ForkHarnessResult, GetHarnessBindingRequest, GetHarnessRequest, HarnessActivationBoundary,
     HarnessActivationReceipt, HarnessBinding, HarnessBindingLookup, HarnessPage,
     HarnessPrepareReceipt, HarnessRevision, HarnessSummary, ListHarnessesRequest,
-    PrepareHarnessRequest, MAX_HARNESS_LIST,
+    PrepareHarnessRequest, TurnHarnessLookup, MAX_HARNESS_LIST,
 };
 mod inputs;
 mod observation;
@@ -105,12 +105,14 @@ pub enum Method {
     HarnessesDiff,
     #[serde(rename = "harnesses.binding")]
     HarnessesBinding,
+    #[serde(rename = "harnesses.for_turn")]
+    HarnessesForTurn,
     #[serde(rename = "harnesses.activate")]
     HarnessesActivate,
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::SystemDescribe,
         Self::AgentsGet,
         Self::AgentsList,
@@ -138,6 +140,7 @@ impl Method {
         Self::HarnessesFork,
         Self::HarnessesDiff,
         Self::HarnessesBinding,
+        Self::HarnessesForTurn,
         Self::HarnessesActivate,
     ];
 
@@ -170,6 +173,7 @@ impl Method {
             Self::HarnessesFork => "harnesses.fork",
             Self::HarnessesDiff => "harnesses.diff",
             Self::HarnessesBinding => "harnesses.binding",
+            Self::HarnessesForTurn => "harnesses.for_turn",
             Self::HarnessesActivate => "harnesses.activate",
         }
     }
@@ -498,6 +502,7 @@ pub enum Call {
     HarnessesFork(ForkHarnessRequest),
     HarnessesDiff(DiffHarnessRequest),
     HarnessesBinding(GetHarnessBindingRequest),
+    HarnessesForTurn(GetJobRequest),
     HarnessesActivate(ActivateHarnessRequest),
 }
 impl Call {
@@ -537,6 +542,7 @@ impl Call {
             Method::HarnessesFork => Self::HarnessesFork(serde_json::from_str(params)?),
             Method::HarnessesDiff => Self::HarnessesDiff(serde_json::from_str(params)?),
             Method::HarnessesBinding => Self::HarnessesBinding(serde_json::from_str(params)?),
+            Method::HarnessesForTurn => Self::HarnessesForTurn(serde_json::from_str(params)?),
             Method::HarnessesActivate => Self::HarnessesActivate(serde_json::from_str(params)?),
         })
     }
@@ -570,6 +576,7 @@ impl Call {
             Self::HarnessesFork(_) => Method::HarnessesFork,
             Self::HarnessesDiff(_) => Method::HarnessesDiff,
             Self::HarnessesBinding(_) => Method::HarnessesBinding,
+            Self::HarnessesForTurn(_) => Method::HarnessesForTurn,
             Self::HarnessesActivate(_) => Method::HarnessesActivate,
         }
     }
@@ -686,7 +693,9 @@ impl Serialize for Request {
             Call::AgentsAccessList(params) => output.serialize_field("params", params)?,
             Call::AgentsAccessSet(params) => output.serialize_field("params", params)?,
             Call::AgentsSend(params) => output.serialize_field("params", params)?,
-            Call::JobsGet(params) => output.serialize_field("params", params)?,
+            Call::JobsGet(params) | Call::HarnessesForTurn(params) => {
+                output.serialize_field("params", params)?
+            }
             Call::JobsCancel(params) => output.serialize_field("params", params)?,
             Call::OperationsGet(params) => output.serialize_field("params", params)?,
             Call::ObservationsRead(params) => output.serialize_field("params", params)?,
@@ -802,6 +811,7 @@ impl Capabilities {
                 Method::HarnessesFork,
                 Method::HarnessesDiff,
                 Method::HarnessesBinding,
+                Method::HarnessesForTurn,
             ]
             .into_iter()
             .map(|method| method.as_str().to_owned())
@@ -1419,6 +1429,8 @@ pub enum ResultValue {
     HarnessesDiff(DiffHarnessResult),
     #[serde(rename = "harnesses.binding")]
     HarnessesBinding(HarnessBindingLookup),
+    #[serde(rename = "harnesses.for_turn")]
+    HarnessesForTurn(TurnHarnessLookup),
     #[serde(rename = "harnesses.activate")]
     HarnessesActivate(HarnessActivationReceipt),
 }
@@ -1452,6 +1464,7 @@ impl ResultValue {
             Self::HarnessesFork(_) => Method::HarnessesFork,
             Self::HarnessesDiff(_) => Method::HarnessesDiff,
             Self::HarnessesBinding(_) => Method::HarnessesBinding,
+            Self::HarnessesForTurn(_) => Method::HarnessesForTurn,
             Self::HarnessesActivate(_) => Method::HarnessesActivate,
         }
     }
@@ -1494,6 +1507,7 @@ impl ResultValue {
             Self::HarnessesFork(value) => value.validate(),
             Self::HarnessesDiff(value) => value.validate(),
             Self::HarnessesBinding(value) => value.validate(),
+            Self::HarnessesForTurn(value) => value.validate(),
             Self::HarnessesActivate(value) => value.validate(),
         }
     }
@@ -1544,6 +1558,13 @@ impl Response {
                 {
                     return Err(ValidationError(
                         "harness binding differs from requested Agent",
+                    ));
+                }
+                (Call::HarnessesForTurn(request), ResultValue::HarnessesForTurn(value))
+                    if value.execution_ref != request.execution_ref =>
+                {
+                    return Err(ValidationError(
+                        "harness lookup differs from requested Turn",
                     ));
                 }
                 (Call::HarnessesActivate(request), ResultValue::HarnessesActivate(value)) => {

@@ -35,7 +35,7 @@ impl Method {
             Self::AgentsAccessList => input_schema::<ListAgentAccessRequest>(),
             Self::AgentsAccessSet => input_schema::<SetAgentAccessRequest>(),
             Self::AgentsSend => input_schema::<SendTextRequest>(),
-            Self::JobsGet => input_schema::<GetJobRequest>(),
+            Self::JobsGet | Self::HarnessesForTurn => input_schema::<GetJobRequest>(),
             Self::JobsCancel => input_schema::<CancelTurnRequest>(),
             Self::OperationsGet => input_schema::<GetOperationRequest>(),
             Self::ObservationsRead => input_schema::<ReadObservationRequest>(),

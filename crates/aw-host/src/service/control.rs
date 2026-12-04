@@ -308,18 +308,8 @@ where
     fn execute(&self, request: &Request) -> std::result::Result<ResultValue, ControlError> {
         let context = self.context();
         let agents = self.service.agents();
-        if !self.service.harnesses().is_available()
-            && matches!(
-                &request.call,
-                Call::HarnessesPrepare(_)
-                    | Call::HarnessesList(_)
-                    | Call::HarnessesGet(_)
-                    | Call::HarnessesFork(_)
-                    | Call::HarnessesDiff(_)
-                    | Call::HarnessesBinding(_)
-                    | Call::HarnessesActivate(_)
-            )
-        {
+        let harness_available = self.service.harnesses().is_available();
+        if !harness_available && needs_harness_store(request.method().as_str()) {
             return Err(control_error(
                 ErrorCode::Unsupported,
                 "Harness candidate custody requires a persistent Store.",
@@ -332,18 +322,11 @@ where
                     .get(&context, ".")
                     .map_err(|error| host_error(error, EffectState::NotStarted))?;
                 let mut description = SystemDescription::baseline(self.origin_agent_ref.clone());
-                if !self.service.harnesses().is_available() {
-                    description.capabilities.methods.retain(|method| {
-                        !matches!(
-                            method.as_str(),
-                            "harnesses.prepare"
-                                | "harnesses.list"
-                                | "harnesses.get"
-                                | "harnesses.fork"
-                                | "harnesses.diff"
-                                | "harnesses.binding"
-                        )
-                    });
+                if !harness_available {
+                    description
+                        .capabilities
+                        .methods
+                        .retain(|method| !needs_harness_store(method));
                 }
                 if self.creator.is_some() {
                     description
@@ -351,7 +334,7 @@ where
                         .methods
                         .push(aw_control::Method::AgentsCreate.as_str().to_owned());
                 }
-                if self.harness_activator.is_some() && self.service.harnesses().is_available() {
+                if self.harness_activator.is_some() && harness_available {
                     description
                         .capabilities
                         .methods
@@ -632,6 +615,19 @@ where
                     Ok(ResultValue::HarnessesBinding(
                         aw_control::HarnessBindingLookup {
                             agent_ref: params.agent_ref.clone(),
+                            binding: binding.map(harness_binding).transpose()?,
+                        },
+                    ))
+                })
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::HarnessesForTurn(params) => self
+                .service
+                .harnesses()
+                .for_turn(&context, params.execution_ref.as_str())
+                .and_then(|binding| {
+                    Ok(ResultValue::HarnessesForTurn(
+                        aw_control::TurnHarnessLookup {
+                            execution_ref: params.execution_ref.clone(),
                             binding: binding.map(harness_binding).transpose()?,
                         },
                     ))
@@ -978,6 +974,11 @@ fn input_mutation_receipt(
             .map(input_id)
             .collect::<Result<Vec<_>>>()?,
     })
+}
+
+// The entire harness facet reads or writes original durable candidate custody.
+fn needs_harness_store(method: &str) -> bool {
+    method.starts_with("harnesses.")
 }
 
 fn harness_binding(binding: aw_store::HarnessBinding) -> Result<aw_control::HarnessBinding> {

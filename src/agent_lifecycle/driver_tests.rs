@@ -1145,6 +1145,14 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .await
         .expect("native preparation must release admission")
         .unwrap();
+        let historical = attached
+            .harnesses_for_turn(&completed.execution_ref)
+            .await
+            .unwrap();
+        let admitted = historical.binding.unwrap();
+        assert_eq!(admitted.revision, original_harness.revision);
+        assert_eq!(admitted.digest, first_pin.digest);
+        assert_eq!(admitted.binding_revision.get(), 1);
         drop(attached);
         server.join().unwrap();
         receipt
@@ -1351,12 +1359,26 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
         .await
         .unwrap();
+    let fourth_ref = format!("{canonical}/t:4");
+    let observed: aw_control::TurnHarnessLookup = serde_json::from_value(
+        control_result(
+            client.peer(),
+            "aw_harnesses_for_turn",
+            serde_json::json!({"execution_ref": fourth_ref}),
+        )
+        .await,
+    )
+    .unwrap();
     let fourth_pin = store
-        .host_harness_for_turn(&actor, &canonical, &format!("{canonical}/t:4"))
+        .host_harness_for_turn(&actor, &canonical, &fourth_ref)
         .unwrap()
         .expect("the next original Turn admits the selected native R2");
     assert_eq!(fourth_pin.revision, published.revision.as_str());
     assert_eq!(fourth_pin.binding_revision, 9);
+    assert_eq!(observed.execution_ref.as_str(), fourth_ref);
+    let admitted = observed.binding.unwrap();
+    assert_eq!(admitted.revision, published.revision);
+    assert_eq!(admitted.binding_revision.get(), fourth_pin.binding_revision);
     assert_eq!(
         *models.lock().unwrap(),
         ["model", "model", "model", "model-next"]
