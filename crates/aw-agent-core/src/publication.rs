@@ -144,6 +144,35 @@ impl<T> Publisher<T> {
         Ok(writer.current.clone())
     }
 
+    /// Linearize a short non-reentrant commit against this exact snapshot. A
+    /// busy writer refuses rather than inverting another owner's lock order.
+    /// Never hold the fence across an await or a component callback.
+    pub fn try_with_current<R>(
+        &self,
+        base: &Version<T>,
+        commit: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        self.try_with_latest(|version| {
+            if !std::ptr::eq(base, version) {
+                return Err(Error::Conflict("publication snapshot is not current"));
+            }
+            commit()
+        })
+    }
+
+    pub(crate) fn try_with_latest<R>(
+        &self,
+        inspect: impl FnOnce(&Version<T>) -> Result<R>,
+    ) -> Result<R> {
+        let writer = self.writer.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => Error::Conflict("publication is busy"),
+            std::sync::TryLockError::Poisoned(_) => Error::Storage("publication writer poisoned"),
+        })?;
+        check(&self.available)?;
+        let _panic = PanicFence(&self.available);
+        inspect(&writer.current)
+    }
+
     /// Build a complete successor exactly once. An ordinary error leaves the
     /// current version intact. Do not reenter this publisher from the mutator.
     /// Publication is synchronous; read guards only clone an Arc or inspect a bounded authorization verdict.
@@ -282,6 +311,37 @@ mod tests {
         assert_eq!(calls, 39);
         assert_eq!(original.generation, 0);
         assert_eq!(original.value, vec![0]);
+    }
+
+    #[test]
+    fn commit_fence_requires_exact_snapshot_without_waiting_or_publishing() {
+        let (publisher, factory) = channel(1);
+        let base = publisher.current().unwrap();
+        let foreign = channel(1).0.current().unwrap();
+        assert!(publisher
+            .try_with_current::<()>(&foreign, || panic!("foreign"))
+            .is_err());
+        publisher
+            .try_with_current(&base, || {
+                assert!(matches!(
+                    publisher.try_with_current::<()>(&base, || panic!("busy")),
+                    Err(Error::Conflict(_))
+                ));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(factory.reader().unwrap().snapshot().unwrap().generation, 0);
+        publisher.update_from(&base, |_| Ok((2, ()))).unwrap();
+        assert!(publisher
+            .try_with_current::<()>(&base, || panic!("stale"))
+            .is_err());
+        let current = publisher.current().unwrap();
+        let reader = factory.reader().unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = publisher.try_with_current::<()>(&current, || panic!("commit failed"));
+        }))
+        .is_err());
+        assert!(reader.snapshot().is_err());
     }
 
     #[test]

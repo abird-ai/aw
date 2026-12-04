@@ -163,6 +163,16 @@ pub trait AuxiliaryJournal: Send + Sync {
             Ok(None)
         })
     }
+    /// Independent owner-projected State. Only consulted after begin for an
+    /// explicitly reserved Prompt; delivery still passes the per-Hook fence.
+    fn released_prompt_state<'a>(
+        &'a self,
+        _input: &AuxiliaryInput,
+        _invocation: &InvocationContext,
+    ) -> Result<Option<&'a str>> {
+        Ok(None)
+    }
+
     fn finish<'a>(&'a self, result: &'a AuxiliaryResult) -> JournalFuture<'a, ()>;
 }
 
@@ -529,9 +539,14 @@ impl AuxiliaryExecutor {
                         .ok_or(Error::Protocol(
                             "selected auxiliary Prompt requires a final User message",
                         ))?;
+                    let mut prompt_context = context;
+                    if harness.is_none() {
+                        prompt_context.released_state_text =
+                            journal.released_prompt_state(input, &invocation)?;
+                    }
                     let messages = crate::hooks::dispatch_checked(
                         prompt_hooks,
-                        context,
+                        prompt_context,
                         crate::extension::HookEvent::Prompt {
                             input: prompt.content.clone(),
                             messages: input.messages.clone(),

@@ -27,14 +27,14 @@ struct NativeSelections {
     strategies: BTreeMap<ComponentRef, Arc<LoopStrategy>>,
     toolsets: BTreeMap<ComponentRef, Arc<ToolSelection>>,
     routes: BTreeMap<ComponentRef, ProviderSelection>,
-    writable_states: BTreeMap<ComponentRef, StateOwner>,
+    scoped_states: BTreeMap<ComponentRef, StateOwner>,
 }
 
 type ErasedState = Arc<dyn std::any::Any + Send + Sync>;
 
-enum StateOwner {
-    Agent(ErasedState),
-    Shared(ErasedState),
+struct StateOwner {
+    handle: ErasedState,
+    contract: Arc<StateContract>,
 }
 
 type NativeHandle = Arc<dyn Send + Sync>;
@@ -747,18 +747,21 @@ impl SnapshotResolver<'_> {
                     "snapshot State owner contract differs from expected declaration",
                 ));
             }
-            Ok((index, self.snapshot.state(key)?))
+            Ok((index, (self.snapshot.state(key)?, descriptor.contract)))
         })();
-        let owner = self.record(result, |value| value.clone())?;
-        let scoped = match expected_contract.scope {
-            aw_agent_core::StateScope::Agent => StateOwner::Agent,
-            aw_agent_core::StateScope::SharedService(_) => StateOwner::Shared,
-            _ => return Ok(owner),
-        };
-        self.selections
-            .writable_states
-            .entry(reference.clone())
-            .or_insert_with(|| scoped(owner.clone()));
+        let (owner, contract) = self.record(result, |(value, _)| value.clone())?;
+        if matches!(
+            contract.scope,
+            aw_agent_core::StateScope::Agent | aw_agent_core::StateScope::SharedService(_)
+        ) {
+            self.selections
+                .scoped_states
+                .entry(reference.clone())
+                .or_insert_with(|| StateOwner {
+                    handle: owner.clone(),
+                    contract: Arc::new(contract),
+                });
+        }
         Ok(owner)
     }
 
@@ -872,6 +875,25 @@ impl<T> PreparedHarness<T> {
         &self.definition.digest
     }
 
+    /// Capture the registered release owner, never its current value.
+    #[cfg(feature = "service")]
+    pub(crate) fn guardian_state_owner(
+        &self,
+        state: &ComponentRef,
+    ) -> Option<crate::service::harnesses::GuardianStateOwner> {
+        let owner = self.installed.selections.scoped_states.get(state)?;
+        if !matches!(
+            owner.contract.scope,
+            aw_agent_core::StateScope::SharedService(_)
+        ) {
+            return None;
+        }
+        Some(crate::service::harnesses::GuardianStateOwner {
+            contract: owner.contract.clone(),
+            publisher: owner.handle.clone().downcast().ok()?,
+        })
+    }
+
     /// Enroll one selected Write Tool against a direct, checked State dependency.
     /// Agent State requires the original `NativeAgentState<V>`; a named shared
     /// service requires a `Publisher<V>`. Enrollment never allocates a value.
@@ -904,14 +926,21 @@ impl<T> PreparedHarness<T> {
         let owner = self
             .installed
             .selections
-            .writable_states
+            .scoped_states
             .get(state)
             .ok_or(Error::Denied(
                 "State writer requires checked Agent or shared-service State",
             ))?;
-        let owner = match owner {
-            StateOwner::Agent(owner) => owner.clone().downcast().map(NativeStateOwner::Agent),
-            StateOwner::Shared(owner) => owner.clone().downcast().map(NativeStateOwner::Shared),
+        let owner = match owner.contract.scope {
+            aw_agent_core::StateScope::Agent => {
+                owner.handle.clone().downcast().map(NativeStateOwner::Agent)
+            }
+            aw_agent_core::StateScope::SharedService(_) => owner
+                .handle
+                .clone()
+                .downcast()
+                .map(NativeStateOwner::Shared),
+            _ => return Err(Error::Denied("State scope has no Tool writer")),
         }
         .map_err(|_| {
             Error::Conflict("registered State owner differs from requested type or scope")

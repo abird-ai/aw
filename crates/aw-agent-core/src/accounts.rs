@@ -503,6 +503,14 @@ impl ProviderSelection {
     pub fn revalidate(&self) -> Result<()> {
         self.reader()?.revalidate()
     }
+    /// Fence a short trusted owner's commit to this exact live grant. Never
+    /// wait on a contending writer or call the provider inside the commit.
+    pub fn try_while_authorized<R>(&self, commit: impl FnOnce() -> Result<R>) -> Result<R> {
+        self.pool.state.try_with_latest(|current| {
+            validate_selection(&current.value, &self.identity)?;
+            commit()
+        })
+    }
     /// Inspect the selected adapter's optional pin under the current account grant.
     /// Reads one registry snapshot; never calls the provider or resolves a model.
     pub fn authorized_component(&self) -> Result<Option<Arc<ProviderComponent>>> {

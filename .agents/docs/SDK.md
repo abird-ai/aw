@@ -199,13 +199,25 @@ successful `finish`, the caller gets `Error::Cancelled` but the receipt is compl
 inspect it rather than retrying. Title publication is separate.
 
 **Policy admission (native Rust).** `run_admission_guardian` is hook-free. To
-select Hooks independently, pass `(GuardianSelection { candidate, stages },
+select Hooks independently, pass `(GuardianSelection { candidate, stages, state: None },
 &prepared)` to `run_admission_guardian_with_hooks`. `Steps` sees the input digest
 and bounded reply; `PromptAndSteps` additionally sees one host-supplied public
 User message and may prefix it with System text. Do not pass Agent history.
 The original policy claim reserves the exact candidate, stages and Manage
 generation. A retry cannot widen disclosure, replace the provider, or pay again.
-Neither mode installs the candidate on the parent or grants State/Tool access.
+Neither mode installs the candidate on the parent or grants a Tool or State port.
+
+For one checked Prompt Hook with a direct shared-service State dependency, the
+State owner can explicitly release up to 4096 bytes of public UTF-8 for that
+Hook and provider. Before a fresh claim, use `GuardianStateRelease::publish`
+with its current snapshot, original `AuxiliaryInput`, request, and exact native
+Hook and provider recipients. Pass `state: Some(&proof)` with `PromptAndSteps`.
+Only that Prompt callback gets
+`HookContext::released_state_text`; it chooses whether to use the text. A new
+publication (including `None`) invalidates the proof. Inspect an existing claim
+rather than issuing a new release on replay. This process-local release does not
+restore State, expose the parent’s State, or authorize mutation. State-backed
+`Narrow` decisions are refused: there is no preauthorized public reference to record.
 
 ## Phase 11 — same API shape, tighter boundaries
 

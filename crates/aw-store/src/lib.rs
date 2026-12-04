@@ -215,8 +215,9 @@ pub use pipelines::*;
 #[cfg(all(feature = "pipelines", feature = "routing"))]
 pub use planner::*;
 pub use policy_admission::{
-    GuardianSelection, PolicyAdmissionFact, PolicyAdmissionRequest, PolicyAdmissionState,
-    PolicyAdmissionSubject, PolicyGuardianJournal, PreparedPolicyGuardian,
+    GuardianSelection, GuardianStateAudience, GuardianStateProof, GuardianStateRelease,
+    PolicyAdmissionFact, PolicyAdmissionRequest, PolicyAdmissionState, PolicyAdmissionSubject,
+    PolicyGuardianJournal, PreparedPolicyGuardian,
 };
 pub use principal_groups::*;
 pub use provider_credentials::*;

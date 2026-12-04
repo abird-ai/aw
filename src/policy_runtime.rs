@@ -66,6 +66,20 @@ fn terminal_or_waiting(state: PolicyAdmissionState) -> bool {
     )
 }
 
+fn check_guardian_identity(
+    request: &PolicyAdmissionRequest,
+    selected: &ProviderSelection,
+) -> Result<()> {
+    if request.guardian_identity.as_ref() != Some(selected.identity())
+        || request.guardian_site.as_deref() != Some(selected.identity().inference_executor.as_str())
+    {
+        return Err(Error::Denied(
+            "guardian provider/payer/site differs from the captured admission",
+        ));
+    }
+    Ok(())
+}
+
 fn route(value: Option<WireRoute>) -> Option<Strategy> {
     value.map(|route| match route {
         WireRoute::Local => Strategy::Local,
@@ -286,6 +300,7 @@ where
                 aw_store::GuardianSelection {
                     candidate,
                     stages: aw_agent_core::AuxiliaryHookStages::Steps,
+                    state: None,
                 },
                 prepared,
             )
@@ -297,6 +312,7 @@ where
 
 /// Independent native policy selection; Prompt disclosure is a distinct claim
 /// over one host-supplied operation message, never the parent Agent's context.
+/// A directly dependent Hook may receive its owner's exact release during Prompt only.
 pub async fn run_admission_guardian_with_hooks(
     admission: AdmissionGuardianRequest<'_>,
     hooks: Option<(
@@ -332,7 +348,33 @@ pub async fn run_admission_guardian_with_hooks(
             "guardian caller differs from original subject",
         ));
     }
-    let claimed = store.policy_admission_claim_with_hooks(request, hooks.map(|(pin, _)| pin))?;
+    let mut claim_selection = hooks.map(|(selection, _)| selection);
+    let bound_state;
+    if let Some((selection, prepared)) =
+        hooks.filter(|(s, _)| s.stages == aw_agent_core::AuxiliaryHookStages::PromptAndSteps)
+    {
+        // Only a fresh claim needs preflight: the wrong release would otherwise
+        // pin an unusable selection. The lookup is not the claim's replay match.
+        if store
+            .policy_admission_replay(
+                actor,
+                &request.session_id,
+                &request.branch_id,
+                request.turn_id,
+                &request.call_id,
+                &request.request_sha256,
+            )?
+            .is_none()
+        {
+            check_guardian_identity(&request, selected)?;
+            bound_state = prepared.check_guardian_binding(selection, selected)?;
+            claim_selection = Some(aw_store::GuardianSelection {
+                state: bound_state.as_ref(),
+                ..selection
+            });
+        }
+    }
+    let claimed = store.policy_admission_claim_with_hooks(request, claim_selection)?;
     if terminal_or_waiting(claimed.state) {
         return Ok(claimed);
     }
@@ -358,14 +400,7 @@ pub async fn run_admission_guardian_with_hooks(
         ));
     }
     selected.revalidate()?;
-    if claimed.request.guardian_identity.as_ref() != Some(selected.identity())
-        || claimed.request.guardian_site.as_deref()
-            != Some(selected.identity().inference_executor.as_str())
-    {
-        return Err(Error::Denied(
-            "guardian provider/payer/site differs from the captured admission",
-        ));
-    }
+    check_guardian_identity(&claimed.request, selected)?;
 
     let journal = PolicyGuardianJournal::new(
         store.clone(),
@@ -656,8 +691,12 @@ mod tests {
 
         // Independent native preparation. The parent is unbound and the policy
         // provider receives the original input, never the candidate Context.
-        use aw_agent_core::{ContextProgram, DecisionPhase, Extension, HookEvent, HookFlow};
+        use aw_agent_core::{
+            publication, ContextProgram, DecisionPhase, Extension, HookEvent, HookFlow,
+            StateContract, StateScope,
+        };
         use aw_control::{ComponentBinding, ComponentRef, ComponentRole, HarnessSummary};
+        use aw_store::{GuardianSelection, GuardianStateAudience, GuardianStateRelease};
         use aw_store_api::SessionBackend;
         struct NoContext;
         impl ContextProgram for NoContext {
@@ -694,7 +733,10 @@ mod tests {
                             aw_agent_core::Message::text(
                                 2,
                                 aw_agent_core::Role::System,
-                                "Selected policy prefix",
+                                ctx.released_state_text
+                                    .map_or("Selected policy prefix", |text| {
+                                        text.lines().next().unwrap()
+                                    }),
                             ),
                         );
                         return Ok(HookFlow::Next(Some(HookEvent::Prompt { input, messages })));
@@ -711,6 +753,7 @@ mod tests {
                         ctx.continuation.is_none()
                             && ctx.tools.is_none()
                             && ctx.tool_visibility.is_none()
+                            && ctx.released_state_text.is_none()
                     );
                     self.0.lock().unwrap().push(phase);
                     Ok(HookFlow::Next(Some(event)))
@@ -723,14 +766,41 @@ mod tests {
             role: ComponentRole::Hook,
             ..def.context.clone()
         };
+        let prompt = ComponentRef {
+            id: "prompt".into(),
+            ..step.clone()
+        };
+        let state = ComponentRef {
+            role: ComponentRole::State,
+            ..step.clone()
+        };
+        let contract = StateContract {
+            owner: state.owner.clone(),
+            namespace: "policy".into(),
+            key: "guidance".into(),
+            scope: StateScope::SharedService("guardian".into()),
+            schema_version: 1,
+            semantic_contract: "public-guidance-v1".into(),
+        };
+        let publisher = Arc::new(publication::channel(None).0);
         def.hooks = Some(vec![step.clone()]);
-        def.components.push(ComponentBinding {
-            component: step.clone(),
-            dependencies: vec![],
-        });
+        def.components.extend([
+            ComponentBinding {
+                component: step.clone(),
+                dependencies: vec![],
+            },
+            ComponentBinding {
+                component: prompt.clone(),
+                dependencies: vec![state.clone()],
+            },
+            ComponentBinding {
+                component: state.clone(),
+                dependencies: vec![],
+            },
+        ]);
         let registry = aw_agent_core::ExtensionRegistry::new();
         let root = &def.context;
-        let (context_key, strategy, hook) = registry
+        let (context_key, strategy, hook, prompt_key, state_key) = registry
             .register(&root.owner, None, |r| {
                 Ok((
                     r.context(&root.id, &root.revision, 1, NoContext)?,
@@ -741,29 +811,32 @@ mod tests {
                         aw_agent_core::LoopStrategy::new(Default::default())?,
                     )?,
                     r.hook(&step.id, &step.revision, 1, Steps(phases.clone()))?,
+                    r.hook(&prompt.id, &prompt.revision, 1, Steps(phases.clone()))?,
+                    r.state(
+                        &state.id,
+                        &state.revision,
+                        1,
+                        contract.clone(),
+                        publisher.clone(),
+                    )?,
                 ))
             })
             .unwrap();
         let tools = Arc::new(agent.tool_binding_authority().select_tools(&[]).unwrap());
-        let inventory = aw_host::FrozenComponents::from_resolved(
-            def.components.clone(),
-            &registry.snapshot().unwrap(),
-            |r| {
+        let snapshot = registry.snapshot().unwrap();
+        let recipient: Arc<dyn Extension> = snapshot.hook(&prompt_key).unwrap();
+        let inventory =
+            aw_host::FrozenComponents::from_resolved(def.components.clone(), &snapshot, |r| {
                 r.context(&def.context, &context_key)?;
                 r.loop_strategy(&def.strategy, &strategy)?;
                 r.toolset(&def.toolset, &tools)?;
                 r.route(&def.route, &selected)?;
                 r.hook(&step, &hook)?;
+                r.hook(&prompt, &prompt_key)?;
+                r.state(&state, &state_key, &contract)?;
                 Ok(())
-            },
-        )
-        .unwrap();
-        let prepared = inventory
-            .prepare(def.clone())
-            .unwrap()
-            .prepared
-            .unwrap()
-            .into();
+            })
+            .unwrap();
         let binding = store
             .agent_binding(&actor, &session.id, &branch.id)
             .unwrap();
@@ -774,13 +847,27 @@ mod tests {
             binding.project_handle,
             binding.agent_handle
         );
-        let receipt = store
-            .host_harness_prepare(&actor, &origin, "guardian-steps", def.clone())
-            .unwrap();
-        let pin = HarnessSummary {
-            revision: receipt.revision,
-            digest: receipt.digest,
+        let prepare = |key, def: aw_control::HarnessDefinition| {
+            let prepared = inventory
+                .prepare(def.clone())
+                .unwrap()
+                .prepared
+                .unwrap()
+                .into();
+            let receipt = store
+                .host_harness_prepare(&actor, &origin, key, def)
+                .unwrap();
+            (
+                HarnessSummary {
+                    revision: receipt.revision,
+                    digest: receipt.digest,
+                },
+                prepared,
+            )
         };
+        let (pin, prepared) = prepare("guardian-steps", def.clone());
+        def.hooks = Some(vec![prompt.clone()]);
+        let (prompt_pin, prompt_prepared) = prepare("guardian-prompt", def);
         let admission = |request| AdmissionGuardianRequest {
             store: &store,
             actor: &actor,
@@ -790,12 +877,10 @@ mod tests {
             input: &input,
             decision_revision: 4,
         };
-        def.hooks = Some(vec![]);
-        let wrong = inventory.prepare(def).unwrap().prepared.unwrap().into();
         assert!(matches!(
             run_admission_guardian_with_steps(
                 admission(request.clone()),
-                Some((&pin, &wrong)),
+                Some((&pin, &prompt_prepared)),
                 pending()
             )
             .await,
@@ -805,16 +890,19 @@ mod tests {
             run_admission_guardian(admission(request.clone()), pending()).await,
             Err(Error::Conflict(_))
         ));
-        let prompt_selection = aw_store::GuardianSelection {
+        let step_as_prompt = GuardianSelection {
             candidate: &pin,
             stages: aw_agent_core::AuxiliaryHookStages::PromptAndSteps,
-        };
-        let with_prompt = |req| {
-            run_admission_guardian_with_hooks(req, Some((prompt_selection, &prepared)), pending())
+            state: None,
         };
         assert!(
             matches!(
-                with_prompt(admission(request.clone())).await,
+                run_admission_guardian_with_hooks(
+                    admission(request.clone()),
+                    Some((step_as_prompt, &prepared)),
+                    pending()
+                )
+                .await,
                 Err(Error::Conflict(_))
             ),
             "Step-only claim cannot disclose the Prompt"
@@ -925,6 +1013,93 @@ mod tests {
             )],
             ..input.clone()
         };
+        let prompt_selection = GuardianSelection {
+            candidate: &prompt_pin,
+            ..step_as_prompt
+        };
+        let publish = |owner: &Arc<publication::Publisher<_>>,
+                       request: &PolicyAdmissionRequest,
+                       recipient_hook: &Arc<dyn Extension>,
+                       provider: &ProviderSelection| {
+            GuardianStateRelease::publish(
+                owner,
+                owner.current().unwrap().as_ref(),
+                &store,
+                GuardianStateAudience {
+                    request,
+                    selection: prompt_selection,
+                    input: &public,
+                    state: &state,
+                    contract: &contract,
+                    hook: &prompt,
+                    recipient_hook,
+                    provider,
+                },
+                "Constrain to read-only\nNot forwarded to provider",
+            )
+            .unwrap()
+        };
+        let release =
+            |req: &PolicyAdmissionRequest| publish(&publisher, req, &recipient, &selected);
+        let with_state =
+            async |request,
+                   input: &AuxiliaryInput,
+                   state: Option<&aw_store::GuardianStateProof>| {
+                run_admission_guardian_with_hooks(
+                    AdmissionGuardianRequest {
+                        input,
+                        ..admission(request)
+                    },
+                    Some((
+                        GuardianSelection {
+                            state,
+                            ..prompt_selection
+                        },
+                        &prompt_prepared,
+                    )),
+                    pending(),
+                )
+                .await
+            };
+        // Each failure must leave this *same* call fresh for a corrected release.
+        assert!(matches!(
+            with_state(other.clone(), &public, None).await,
+            Err(Error::Denied(_))
+        ));
+        let substitute = Arc::new(publication::channel(None).0);
+        let other_hook: Arc<dyn Extension> = snapshot.hook(&hook).unwrap();
+        let other_account = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
+            .build()
+            .unwrap()
+            .provider_accounts()
+            .select(&actor, &identity.account_id, &identity.model)
+            .unwrap();
+        assert_eq!(other_account.identity(), selected.identity());
+        for (owner, hook, account) in [
+            (&substitute, &recipient, &selected),
+            (&publisher, &other_hook, &selected),
+            (&publisher, &recipient, &other_account),
+        ] {
+            let wrong = publish(owner, &other, hook, account);
+            assert!(matches!(
+                with_state(other.clone(), &public, Some(&wrong)).await,
+                Err(Error::Denied(_))
+            ));
+        }
+
+        let proof = release(&other);
+        assert!(
+            store
+                .policy_admission_claim_with_hooks(
+                    other.clone(),
+                    Some(GuardianSelection {
+                        state: Some(&proof),
+                        ..prompt_selection
+                    })
+                )
+                .is_err(),
+            "an owner release is not yet a bound native selection"
+        );
         // A parent-shaped message list is not a public operation message.
         let mut history = public.clone();
         history.messages.insert(
@@ -932,33 +1107,111 @@ mod tests {
             aw_agent_core::Message::text(0, aw_agent_core::Role::System, "parent-only"),
         );
         assert!(matches!(
-            with_prompt(AdmissionGuardianRequest {
-                input: &history,
-                ..admission(other.clone())
-            })
-            .await,
+            with_state(other.clone(), &history, Some(&proof)).await,
             Err(Error::Denied(_))
         ));
+        // Even a valid public message must match the release before paid intent.
+        let mut changed = public.clone();
+        changed.messages[0].content.push('!');
+        let mut renumbered = public.clone();
+        renumbered.messages[0].id += 1;
+        let mut retimed = public.clone();
+        retimed.timeout += Duration::from_nanos(1);
+        for mismatch in [changed, renumbered, retimed] {
+            assert!(matches!(
+                with_state(other.clone(), &mismatch, Some(&proof)).await,
+                Err(Error::Denied(_))
+            ));
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        *provider.on_reply.lock().unwrap() = Some(Box::new(|messages| {
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].content, "Constrain to read-only");
+            assert_eq!(messages[1].content, "Review this operation");
+            r#"{"decision":"deny"}"#
+        }));
+        let projected = with_state(other.clone(), &public, Some(&proof))
+            .await
+            .unwrap();
+        assert_eq!(projected.state, PolicyAdmissionState::Denied);
+        assert_eq!(
+            projected.guardian_input_sha256.as_deref(),
+            Some(public.digest().unwrap().as_str())
+        );
+        assert_eq!(run(other.clone()).await.unwrap(), projected);
+        // Terminal Prompt replay needs neither State nor matching preparation,
+        // but it still goes through the original claim's request validation.
+        assert_eq!(
+            with_state(other.clone(), &public, None).await.unwrap(),
+            projected
+        );
+        let mut malformed = other.clone();
+        malformed.writer_epoch = 0;
+        assert!(with_state(malformed, &public, None).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        other.call_id = "guardian-withdrawn-release".into();
+        let proof = release(&other);
+        *provider.on_reply.lock().unwrap() = Some(Box::new({
+            let publisher = publisher.clone();
+            move |_| {
+                publisher.update(|_| Ok((None, ()))).unwrap();
+                r#"{"decision":"allow","route":"local"}"#
+            }
+        }));
+        assert!(matches!(
+            with_state(other.clone(), &public, Some(&proof)).await,
+            Err(Error::Conflict(_))
+        ));
+        let fact = store.policy_admission_claim(other.clone()).unwrap();
+        assert_eq!(fact.state, PolicyAdmissionState::GuardianUnknown);
+        assert_eq!(fact.guardian_meta.unwrap().usage.output_tokens, Some(7));
+        assert!(fact.decision_sha256.is_none());
+        assert!(matches!(
+            with_state(other.clone(), &public, Some(&proof)).await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+        other.call_id = "guardian-state-narrow".into();
+        let proof = release(&other);
+        *provider.on_reply.lock().unwrap() = Some(Box::new(
+            |_| r#"{"decision":"narrow","route":"local","narrow_ref":"private-reference"}"#,
+        ));
+        assert!(matches!(
+            with_state(other.clone(), &public, Some(&proof)).await,
+            Err(Error::Denied(_))
+        ));
+        let fact = store.policy_admission_claim(other.clone()).unwrap();
+        assert_eq!(fact.state, PolicyAdmissionState::GuardianSettled);
+        assert!(fact.narrow_ref.is_none() && fact.decision_sha256.is_none());
+
+        other.call_id = "guardian-stateless-prompt".into();
         *provider.on_reply.lock().unwrap() = Some(Box::new(|messages| {
             assert_eq!(messages.len(), 2);
             assert_eq!(messages[0].content, "Selected policy prefix");
             assert_eq!(messages[1].content, "Review this operation");
             r#"{"decision":"deny"}"#
         }));
-        let projected = with_prompt(AdmissionGuardianRequest {
-            input: &public,
-            ..admission(other.clone())
-        })
-        .await
-        .unwrap();
-        assert_eq!(projected.state, PolicyAdmissionState::Denied);
+        let stateless = async |input: &AuxiliaryInput| {
+            run_admission_guardian_with_hooks(
+                AdmissionGuardianRequest {
+                    input,
+                    ..admission(other.clone())
+                },
+                Some((step_as_prompt, &prepared)),
+                pending(),
+            )
+            .await
+        };
+        assert!(matches!(stateless(&history).await, Err(Error::Denied(_))));
+        let stateless = stateless(&public).await.unwrap();
+        assert_eq!(stateless.state, PolicyAdmissionState::Denied);
         assert_eq!(
-            projected.guardian_input_sha256.as_deref(),
-            Some(public.digest().unwrap().as_str())
+            stateless.guardian_input_sha256,
+            projected.guardian_input_sha256
         );
-        assert_eq!(run(other).await.unwrap(), projected);
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
     }
 
     #[cfg(unix)]

@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
+mod state_release;
+pub use state_release::{GuardianStateAudience, GuardianStateProof, GuardianStateRelease};
+
 const ACTION: &str = "policy.admission";
 const MAX_ADMISSIONS_PER_TURN: usize = 64;
 const MAX_APPROVERS: usize = 16;
@@ -703,6 +706,8 @@ fn validate_decision(
 pub struct GuardianSelection<'a> {
     pub candidate: &'a HarnessSummary,
     pub stages: AuxiliaryHookStages,
+    /// Owner-issued projection for a single directly dependent Prompt Hook.
+    pub state: Option<&'a GuardianStateProof>,
 }
 
 /// Resolve current Manage and candidate access on the policy operation's Agent,
@@ -715,6 +720,7 @@ fn authorized_steps(
     let Some(GuardianSelection {
         candidate: steps,
         stages,
+        ..
     }) = steps
     else {
         return Ok(None);
@@ -743,17 +749,60 @@ fn authorized_steps(
     Ok(Some(format!("{:x}", hash.finalize())))
 }
 
+fn guardian_commitment(
+    store: &SessionStore,
+    c: &rusqlite::Connection,
+    id: &str,
+    request: &PolicyAdmissionRequest,
+    selection: Option<GuardianSelection<'_>>,
+    input_sha256: Option<&str>,
+) -> Result<Option<String>> {
+    let base = authorized_steps(c, request, selection)?;
+    if let (Some(selection), Some(base)) = (selection, &base) {
+        if let Some(proof) = selection.state {
+            proof.check(store, id, request, selection, base, input_sha256)?;
+            let mut hash = Sha256::new();
+            hash.update(b"aw-policy-guardian-state-release-v1\0");
+            hash.update(base);
+            hash.update(proof.release_id());
+            return Ok(Some(format!("{:x}", hash.finalize())));
+        }
+    }
+    Ok(base)
+}
+
 fn check_steps(
+    store: &SessionStore,
     c: &rusqlite::Connection,
     fact: &PolicyAdmissionFact,
-    steps: Option<GuardianSelection<'_>>,
+    selection: Option<GuardianSelection<'_>>,
+    input_sha256: Option<&str>,
 ) -> Result<()> {
-    if fact.guardian_steps_sha256 != authorized_steps(c, &fact.request, steps)? {
+    if fact.guardian_steps_sha256
+        != guardian_commitment(
+            store,
+            c,
+            &fact.id,
+            &fact.request,
+            selection,
+            input_sha256.or(fact.guardian_input_sha256.as_deref()),
+        )?
+    {
         return Err(Error::Conflict(
-            "guardian Steps differ from the original claim",
+            "guardian selection differs from original claim",
         ));
     }
     Ok(())
+}
+
+fn with_current_state<R>(
+    selection: Option<GuardianSelection<'_>>,
+    commit: impl FnOnce() -> Result<R>,
+) -> Result<R> {
+    match selection.and_then(|s| s.state) {
+        Some(proof) => proof.with_current(commit),
+        None => commit(),
+    }
 }
 
 #[derive(Clone)]
@@ -769,6 +818,7 @@ pub struct PolicyGuardianJournal {
 struct SelectedSteps {
     pin: HarnessSummary,
     stages: AuxiliaryHookStages,
+    state: Option<GuardianStateProof>,
     process: String,
     commitment: String,
 }
@@ -778,6 +828,22 @@ struct SelectedSteps {
 pub struct PreparedPolicyGuardian<'a> {
     journal: PolicyGuardianJournal,
     hooks: &'a [std::sync::Arc<dyn aw_agent_core::Extension>],
+}
+
+fn public_guardian_message(input: &AuxiliaryInput) -> Result<&aw_agent_core::Message> {
+    match input.messages.as_slice() {
+        [m] if m.role == aw_agent_core::Role::User
+            && m.provider_context.is_none()
+            && m.tool_calls.is_empty()
+            && m.tool_call_id.is_none()
+            && m.name.is_none() =>
+        {
+            Ok(m)
+        }
+        _ => Err(Error::Denied(
+            "guardian Prompt requires one public operation message, not Agent history",
+        )),
+    }
 }
 
 impl PreparedPolicyGuardian<'_> {
@@ -802,19 +868,20 @@ impl PreparedPolicyGuardian<'_> {
                 "selected guardian requires a tool-free side input",
             ));
         }
+        let state = self.journal.steps.as_ref().and_then(|s| s.state.as_ref());
+        if let Some(proof) = state {
+            proof.check_public_input(input)?;
+            proof.require_recipients(self.hooks, selected)?;
+        }
         let stages = self
             .journal
             .steps
             .as_ref()
             .map_or(AuxiliaryHookStages::Steps, |s| s.stages);
-        if stages == AuxiliaryHookStages::PromptAndSteps
-            && !matches!(input.messages.as_slice(), [m] if m.role == aw_agent_core::Role::User && m.provider_context.is_none() && m.tool_calls.is_empty() && m.tool_call_id.is_none() && m.name.is_none())
-        {
-            return Err(Error::Denied(
-                "guardian Prompt requires one public operation message, not Agent history",
-            ));
+        if stages == AuxiliaryHookStages::PromptAndSteps {
+            public_guardian_message(input)?;
         }
-        aw_agent_core::AuxiliaryExecutor::execute_with_trusted_hooks(
+        let result = aw_agent_core::AuxiliaryExecutor::execute_with_trusted_hooks(
             self.hooks,
             stages,
             selected,
@@ -822,7 +889,16 @@ impl PreparedPolicyGuardian<'_> {
             &self.journal,
             cancel,
         )
-        .await
+        .await?;
+        if state.is_some() {
+            if result.outcome != Outcome::Completed {
+                return Err(Error::Conflict(
+                    "guardian State attempt did not release a complete result",
+                ));
+            }
+            self.journal.authorize_settled()?;
+        }
+        Ok(result)
     }
 
     pub fn record_decision(
@@ -872,6 +948,11 @@ impl PolicyGuardianJournal {
         claim: &PolicyAdmissionFact,
         hooks: &'a [std::sync::Arc<dyn aw_agent_core::Extension>],
     ) -> Result<PreparedPolicyGuardian<'a>> {
+        if selection.state.is_some_and(|proof| !proof.bound()) {
+            return Err(Error::Denied(
+                "guardian State requires its checked native binding",
+            ));
+        }
         if claim.id != self.admission_id
             || claim.request.subject.actor != self.actor
             || claim.request.session_id != self.session
@@ -888,6 +969,7 @@ impl PolicyGuardianJournal {
         self.steps = Some(SelectedSteps {
             pin: selection.candidate.clone(),
             stages: selection.stages,
+            state: selection.state.cloned(),
             process: process.process_id,
             commitment,
         });
@@ -914,6 +996,7 @@ impl PolicyGuardianJournal {
         Ok(Some(GuardianSelection {
             candidate: &steps.pin,
             stages: steps.stages,
+            state: steps.state.as_ref(),
         }))
     }
 
@@ -928,7 +1011,7 @@ impl PolicyGuardianJournal {
         let tx = db(connection.transaction())?;
         context::authorize_tree(&tx, &self.session, &self.actor)?;
         let fact = fact_in(&tx, &self.session, &self.admission_id)?;
-        check_steps(&tx, &fact, self.selection(&fact)?)?;
+        check_steps(&self.store, &tx, &fact, self.selection(&fact)?, None)?;
         if self.steps.is_some() {
             let owner = crate::session_in(&tx, &self.session)?.owner;
             require_active_turn(&tx, &owner, &fact.request)?;
@@ -956,6 +1039,22 @@ impl PolicyGuardianJournal {
             ));
         }
         Ok(())
+    }
+
+    // Factual settlement may have raced revocation. Reauthorize delivery without
+    // touching the projection or treating the settled invocation as restartable.
+    fn authorize_settled(&self) -> Result<()> {
+        let mut connection = self.store.connection()?;
+        let tx = db(connection.transaction())?;
+        context::authorize_tree(&tx, &self.session, &self.actor)?;
+        let fact = fact_in(&tx, &self.session, &self.admission_id)?;
+        if fact.compacted || fact.state != PolicyAdmissionState::GuardianSettled {
+            return Err(Error::Conflict("guardian has no settled reply to deliver"));
+        }
+        self.store.require_guardian_process(&fact)?;
+        let owner = crate::session_in(&tx, &self.session)?.owner;
+        require_active_turn(&tx, &owner, &fact.request)?;
+        check_steps(&self.store, &tx, &fact, self.selection(&fact)?, None)
     }
 
     fn check_identity(
@@ -1035,6 +1134,18 @@ impl AuxiliaryJournal for PolicyGuardianJournal {
         })
     }
 
+    fn released_prompt_state<'a>(
+        &'a self,
+        input: &AuxiliaryInput,
+        invocation: &InvocationContext,
+    ) -> Result<Option<&'a str>> {
+        let Some(proof) = self.steps.as_ref().and_then(|s| s.state.as_ref()) else {
+            return Ok(None);
+        };
+        self.authorize_current(input, &invocation.identity, Some(invocation))?;
+        Ok(Some(proof.text()))
+    }
+
     fn finish<'a>(&'a self, result: &'a AuxiliaryResult) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             self.store.finish_guardian(
@@ -1101,7 +1212,7 @@ impl SessionStore {
         self.policy_admission_claim_with_hooks(request, None)
     }
 
-    /// A trusted policy host may reserve an independent candidate's Step Hooks.
+    /// Reserve an independent guardian's exact native stages and optional State release.
     /// Replay observes the old fact; an open claim cannot switch selections.
     pub fn policy_admission_claim_with_hooks(
         &self,
@@ -1146,7 +1257,7 @@ impl SessionStore {
                 session_participation::SessionParticipationAction::View,
             )?;
             if existing.state == PolicyAdmissionState::Claimed {
-                check_steps(&tx, &existing, steps)?;
+                check_steps(self, &tx, &existing, steps, None)?;
                 if steps.is_some() && existing.request != request {
                     return Err(Error::Conflict(
                         "selected guardian claim changed before start",
@@ -1158,7 +1269,15 @@ impl SessionStore {
         }
 
         require_active_turn(&tx, &owner, &request)?;
-        let guardian_steps_sha256 = authorized_steps(&tx, &request, steps)?;
+        if steps
+            .and_then(|s| s.state)
+            .is_some_and(|proof| !proof.bound())
+        {
+            return Err(Error::Denied(
+                "reserve State only after checking the native binding",
+            ));
+        }
+        let guardian_steps_sha256 = guardian_commitment(self, &tx, &id, &request, steps, None)?;
         let unique: usize = db(tx.query_row(
             "SELECT count(*) FROM policy_admission_current
              WHERE session_id=?1 AND branch_id=?2 AND turn_id=?3",
@@ -1189,8 +1308,10 @@ impl SessionStore {
             approval_decided_by: None,
             note: None,
         };
-        audit_fact(&tx, &fact.request.subject.actor, &fact)?;
-        db(tx.commit())?;
+        with_current_state(steps, || {
+            audit_fact(&tx, &fact.request.subject.actor, &fact)?;
+            db(tx.commit())
+        })?;
         Ok(fact)
     }
 
@@ -1241,7 +1362,7 @@ impl SessionStore {
         };
         let owner = crate::session_in(&tx, session)?.owner;
         require_active_turn(&tx, &owner, &current.request)?;
-        check_steps(&tx, &current, steps)?;
+        check_steps(self, &tx, &current, steps, Some(input_sha256))?;
         if !current.request.guardian_required || current.request.guardian_identity.is_none() {
             return Err(Error::Denied(
                 "policy admission has no reserved guardian attempt",
@@ -1256,8 +1377,10 @@ impl SessionStore {
         next.guardian_process_id = Some(process.process_id);
         next.guardian_store_generation = Some(process.store_generation);
         next.guardian_input_sha256 = Some(input_sha256.to_owned());
-        audit_fact(&tx, &current.request.subject.actor, &next)?;
-        db(tx.commit())?;
+        with_current_state(steps, || {
+            audit_fact(&tx, &current.request.subject.actor, &next)?;
+            db(tx.commit())
+        })?;
         Ok(next)
     }
 
@@ -1331,17 +1454,29 @@ impl SessionStore {
         } else {
             None
         };
+        let released_state =
+            journal.is_some_and(|j| j.steps.as_ref().is_some_and(|s| s.state.is_some()));
         next.guardian_meta = result.meta.clone();
+        if let Some(meta) = next
+            .guardian_meta
+            .as_mut()
+            .filter(|m| released_state && !m.complete())
+        {
+            meta.finish_reason = "incomplete".into(); // provider text isn't a public receipt field
+        }
         if !complete {
-            next.note = Some(
+            // A callback error may quote State intended only for this Prompt.
+            next.note = Some(if released_state {
+                "guardian with released State did not deliver a complete decision".into()
+            } else {
                 result
                     .error
                     .as_deref()
                     .unwrap_or("guardian attempt did not produce a complete factual decision")
                     .chars()
                     .take(1_024)
-                    .collect(),
-            );
+                    .collect()
+            });
         }
         audit_fact(&tx, actor, &next)?;
         db(tx.commit())?;
@@ -1399,6 +1534,11 @@ impl SessionStore {
         } else {
             None
         };
+        if steps.is_some_and(|s| s.state.is_some()) && decision.narrow_ref.is_some() {
+            return Err(Error::Denied(
+                "guardian State release does not authorize publishing a narrow reference",
+            ));
+        }
         validate_decision(&current.request, &decision)?;
 
         if current.request.guardian_required {
@@ -1413,7 +1553,7 @@ impl SessionStore {
                 ));
             }
             self.require_guardian_process(&current)?;
-            check_steps(&tx, &current, steps)?;
+            check_steps(self, &tx, &current, steps, None)?;
             if steps.is_some() {
                 let owner = crate::session_in(&tx, session)?.owner;
                 require_active_turn(&tx, &owner, &current.request)?;
@@ -1435,8 +1575,10 @@ impl SessionStore {
         next.decision_sha256 = Some(decision_sha256.to_owned());
         next.decision_route = route_label(decision.route).map(str::to_owned);
         next.narrow_ref = decision.narrow_ref.map(str::to_owned);
-        audit_fact(&tx, &current.request.subject.actor, &next)?;
-        db(tx.commit())?;
+        with_current_state(steps, || {
+            audit_fact(&tx, &current.request.subject.actor, &next)?;
+            db(tx.commit())
+        })?;
         Ok(next)
     }
 

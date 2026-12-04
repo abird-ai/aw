@@ -17,7 +17,7 @@ pub type HookFuture<'a> = Pin<Box<dyn Future<Output = Result<HookFlow<HookEvent>
 
 /// Provider/account/actor provenance plus optional original-owner native ports.
 /// Provenance itself grants nothing; the host rechecks leases after awaits.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct HookContext<'a> {
     pub turn_id: u64,
     /// Only present when an authenticated Actor Session owns a bounded
@@ -29,11 +29,22 @@ pub struct HookContext<'a> {
     /// Confirmed side/title purpose for the selected native auxiliary Prompt
     /// only. No operation locator, source, invocation authority or wire port.
     pub auxiliary_kind: Option<crate::AuxiliaryKind>,
+    /// Bounded immutable State text explicitly released to this native Prompt
+    /// callback. Not a publisher, Tool grant, or automatic provider prefix.
+    pub released_state_text: Option<&'a str>,
     /// Scoped native inspection at original Agent Prompt, ToolCall and ToolResult callbacks.
     /// Tool callbacks inspect declarations from their originating model invocation.
     pub tools: Option<crate::NativeToolInspection<'a>>,
     /// Separately authorized native Prompt restriction; never a Tool invocation grant.
     pub tool_visibility: Option<crate::NativeToolVisibility<'a>>,
+}
+impl std::fmt::Debug for HookContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookContext")
+            .field("turn_id", &self.turn_id)
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
 }
 impl<'a> HookContext<'a> {
     /// Bare provenance; ports require explicit host admission.
@@ -45,6 +56,7 @@ impl<'a> HookContext<'a> {
             model: &identity.model,
             identity,
             auxiliary_kind: None,
+            released_state_text: None,
             tools: None,
             tool_visibility: None,
         }
