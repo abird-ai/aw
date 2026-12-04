@@ -21,7 +21,7 @@ cargo run --locked -p aw-host --features service,harness --example native_harnes
 
 Use a fresh private directory each time. The example leaves its disposable Store there for inspection; remove it when finished. This is direct native activation, not attached Control or MCP.
 
-To embed the same example outside this workspace, copy `src/native_harness.rs` as `src/main.rs` alongside `src/fixture.rs` (also copy `src/timing.rs` to run its opt-in test). Use path dependencies on the five AW crates above from the same checkout (`aw-host`: `service,harness`; `aw-control`: `wire`), plus Tokio with `macros,rt`. Run with `cargo run -- "$dir"` and a new private directory. [SDK guide](../../.agents/docs/SDK.md).
+To embed the same example outside this workspace, copy `src/native_harness.rs` as `src/main.rs` alongside `src/fixture.rs` (also copy `src/timing.rs` and `src/timing/` to run the opt-in tests). Use path dependencies on the five AW crates above from the same checkout (`aw-host`: `service,harness`; `aw-control`: `wire`), plus Tokio with `macros,rt`. Run with `cargo run -- "$dir"` and a new private directory. [SDK guide](../../.agents/docs/SDK.md).
 
 ### Local timing comparison (optional)
 
@@ -31,3 +31,9 @@ AW_TIMING_DIR=$(mktemp -d) cargo test --locked -p aw-host --features service,har
 ```
 
 The [probe](src/timing.rs) alternates two Agents: unbound and bound to the default graph. They share a Store and provider, with separate session journals, matching limits and identical prompts. It prints medians (µs) from prompt entry to `Started` **after journal admission, before inference** (15 Turns per window), and for an authorized `for_turn` read of Turn 1 (31 warm reads at histories of 16 and 48 Turns). The unbound read returns `None`; the bound read verifies the exact original pin. Setup, activation and provider completion aren't timed. Repeat in fresh directories; no timing threshold.
+
+For [Hook width](src/timing/width.rs), run the same command with `timing::width::prepared_hook_width` and a new directory. One idle Agent switches among 0, 4 and 16 selected pass-through Prompt Hooks from one checked installation. A fourth selection has 16 Tool-stage Hooks: the same width but no interested callbacks for this prompt. The four roots, account, provider and prompt stay fixed. The probe checks callback counts and historical Turn pins. After a warm cycle it reports 15-sample medians per selection (µs), interleaved so each follows every other equally often:
+
+- `resolve`: native `FrozenComponents::prepare` on an owned draft; inventory registration and durable candidate creation excluded.
+- `preflight`, `publish`: Store `host_harness_activate_prepare`, then `PreparedHarnessActivation::commit` with a fresh key and expected binding. The latter includes the transaction, authority/epoch checks, binding update and receipt; it is **not isolated SQL CAS time**.
+- `install`, `start`: catch up the idle receiver with `restore_with_preparation`, then measure `prompt` to journaled `Started`. The binding read between publication and catch-up is outside both timers. This staged path does not measure `activate_native` as a whole.

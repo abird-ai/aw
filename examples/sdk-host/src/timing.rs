@@ -1,4 +1,5 @@
 //! Opt-in local comparison; never assert elapsed time.
+mod width;
 use super::*;
 use aw_agent_core::AgentEvent;
 use std::time::{Duration, Instant};
