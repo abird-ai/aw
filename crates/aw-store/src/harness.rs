@@ -80,13 +80,22 @@ pub(super) struct Candidate {
     revision: String,
     session: String,
     branch: String,
-    digest: String,
+    pub(super) digest: String,
     first: String,
     second: Option<String>,
     bytes: usize,
 }
 
 impl Candidate {
+    /// Read the authorized immutable graph outside the Store lock. A pin alone
+    /// cannot prove State continuity or compatibility between writers.
+    pub(super) fn declares_state(&self, store: &SessionStore) -> Result<bool> {
+        Ok(read_definition(store, self)?
+            .components
+            .iter()
+            .any(|binding| binding.component.role == aw_control::ComponentRole::State))
+    }
+
     pub(super) fn execution_pin(
         &self,
         binding_revision: u64,
@@ -107,13 +116,9 @@ pub(super) fn require_stateless_overlap(
     store: &SessionStore,
     [before, after]: [Candidate; 2],
 ) -> Result<()> {
-    let declares_state = |candidate| -> Result<bool> {
-        Ok(read_definition(store, candidate)?
-            .components
-            .iter()
-            .any(|binding| binding.component.role == aw_control::ComponentRole::State))
-    };
-    if declares_state(&before)? || (before.revision != after.revision && declares_state(&after)?) {
+    if before.declares_state(store)?
+        || (before.revision != after.revision && after.declares_state(store)?)
+    {
         return Err(Error::Conflict(
             "declared State requires admitted harness work to settle",
         ));

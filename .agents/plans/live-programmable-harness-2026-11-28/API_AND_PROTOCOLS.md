@@ -1620,7 +1620,11 @@ Both the fixed base and Toolset must still belong to this installation; matching
 metadata alone is insufficient. Replacing the binding invalidates the writer
 even if only instructions changed. Enroll explicitly against the successor.
 Neither preparation nor enrollment initializes, copies or migrates a value.
-There is no durable State, Run/revision allocation, new grant or change to the drain rule.
+On a fresh receiver, `bind_native` returns `Unavailable` for an existing binding
+whose durable graph declares any State. The graph proves neither the prior value
+nor its recovery, even for a named shared service. The binding remains inspectable;
+the Queue cannot claim its Input. Stateless restore and warm activation on the
+original receiver are unchanged. Durable State and Run/revision allocation remain open.
 
 ### Implemented durable candidate metadata
 

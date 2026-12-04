@@ -990,7 +990,8 @@ impl SessionStore {
     }
 
     /// Trusted native adoption after exact handle preparation. This records only
-    /// the initial selection; it cannot replace a previously selected harness.
+    /// the initial selection. A fresh receiver may restore an exact stateless
+    /// binding; a declared State needs an owner recovery proof, not a new value.
     pub fn host_harness_bind_native(
         &self,
         caller: &PrincipalId,
@@ -1009,8 +1010,8 @@ impl SessionStore {
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let scope = native_binding_scope(&transaction, caller, origin_ref, target_ref)?;
         let agent = agent_owner::AgentKey::new(&scope.session, &scope.branch);
-        let stored_digest = harness::candidate_digest_in(&transaction, caller, &scope, revision)?;
-        if digest != stored_digest {
+        let candidate = harness::candidate_in(&transaction, caller, &scope, revision)?;
+        if digest != candidate.digest {
             return Err(Error::Conflict(
                 "native preparation differs from candidate digest",
             ));
@@ -1022,6 +1023,12 @@ impl SessionStore {
                 ));
             }
             db(transaction.commit())?;
+            drop(connection);
+            if candidate.declares_state(self)? {
+                return Err(Error::Unavailable(
+                    "native State recovery is required before restoring this harness",
+                ));
+            }
             return Ok(HarnessBinding::from_pin(target_ref.to_owned(), existing));
         }
         let (lifecycle, _) = agent_owner::lifecycle(&transaction, agent)?;

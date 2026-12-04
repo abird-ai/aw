@@ -2188,19 +2188,27 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         id: "local-counter".into(),
         ..state_ref.clone()
     };
+    let first_agent_ref = ComponentRef {
+        id: "first-agent-counter".into(),
+        ..state_ref.clone()
+    };
     graph
         .components
         .iter_mut()
         .find(|b| b.component == graph.toolset)
         .unwrap()
         .dependencies
-        .extend([state_ref.clone(), local_ref.clone()]);
+        .extend([
+            state_ref.clone(),
+            local_ref.clone(),
+            first_agent_ref.clone(),
+        ]);
     let unselected = ComponentRef {
         id: "other-counter".into(),
         ..state_ref.clone()
     };
     graph.components.extend(
-        [&state_ref, &local_ref, &unselected].map(|state| ComponentBinding {
+        [&state_ref, &local_ref, &first_agent_ref, &unselected].map(|state| ComponentBinding {
             component: state.clone(),
             dependencies: vec![],
         }),
@@ -2227,7 +2235,7 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
     let local = Arc::new(agent.allocate_state(0_u64).unwrap());
     let freeze = |publisher: Arc<publication::Publisher<u64>>, private| {
         let registry = ExtensionRegistry::new();
-        let (context, strategy, state, other, local_key) = registry
+        let (context, strategy, state, other, local_key, first_key) = registry
             .register(&state_ref.owner, None, |r| {
                 let (context, strategy) = register_original_programs(
                     r,
@@ -2246,7 +2254,14 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
                     local_contract.clone(),
                     private,
                 )?;
-                Ok((context, strategy, state, other, local_key))
+                let first_key = r.state(
+                    &first_agent_ref.id,
+                    &first_agent_ref.revision,
+                    1,
+                    local_contract.clone(),
+                    local.clone(),
+                )?;
+                Ok((context, strategy, state, other, local_key, first_key))
             })
             .unwrap();
         FrozenComponents::from_resolved(
@@ -2260,6 +2275,7 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
                 r.state(&state_ref, &state, &contract)?;
                 r.state(&unselected, &other, &contract)?;
                 r.state(&local_ref, &local_key, &local_contract)?;
+                r.state(&first_agent_ref, &first_key, &local_contract)?;
                 Ok(())
             },
         )
@@ -2378,11 +2394,11 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
     let receipt = facet
         .prepare(&second_ctx, "counter", graph.clone())
         .unwrap();
-    let load = || {
+    let load = |store: &SessionStore| {
         let mut peer = agent.fresh_execution_identity().unwrap();
         attach_journal(
             &mut peer,
-            &second.store,
+            store,
             &second.caller,
             &second.canonical,
             &second.session.id,
@@ -2390,26 +2406,7 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         );
         peer
     };
-    let bind = |peer: &mut Agent, installed: &aw_host::PreparedHarness<()>| {
-        facet
-            .bind_native(
-                &second_ctx,
-                &second.canonical,
-                receipt.revision.as_str(),
-                installed,
-                peer,
-            )
-            .unwrap();
-    };
-    let mut peer = load();
-    bind(&mut peer, &prepared);
-    assert!(matches!(
-        enroll(&prepared, &peer, &local_ref),
-        Err(aw_agent_core::Error::Denied(_))
-    ));
-    drop(peer);
-
-    let mut peer = load();
+    let mut peer = load(&second.store);
     let peer_state = Arc::new(peer.allocate_state(100_u64).unwrap());
     let peer_prepared = freeze(publisher.clone(), peer_state.clone())
         .prepare(graph.clone())
@@ -2417,18 +2414,103 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         .prepared
         .unwrap();
     assert_eq!(peer_prepared.digest(), prepared.digest());
-    bind(&mut peer, &peer_prepared);
+    let installed = facet
+        .bind_native(
+            &second_ctx,
+            &second.canonical,
+            receipt.revision.as_str(),
+            &peer_prepared,
+            &mut peer,
+        )
+        .unwrap();
+    assert!(matches!(
+        enroll(&peer_prepared, &peer, &first_agent_ref),
+        Err(aw_agent_core::Error::Denied(
+            "State belongs to a different Agent or journal"
+        ))
+    ));
     enroll(&peer_prepared, &peer, &local_ref).unwrap();
     assert_eq!(increment(&mut peer).await.answer, "published 1");
     assert_eq!(peer_state.current().unwrap().value, 101);
     assert_eq!(local.current().unwrap().value, 1);
     assert_eq!(publisher.current().unwrap().value, 42);
 
+    let epoch = second
+        .store
+        .workspace_writer(&second.caller, None, &second.session.workspace_id)
+        .unwrap()
+        .writer_epoch;
+    let pending = second
+        .store
+        .actor_queue_enqueue_minted(
+            &second.caller,
+            aw_store::ActorQueueRequest {
+                request_id: "next-increment".into(),
+                session_id: second.session.id.clone(),
+                branch_id: second.branch.id.clone(),
+                recipient_site: "local".into(),
+                sender: "r9g2a1g1".into(),
+                message_id: 0,
+                writer_epoch: epoch,
+                target: aw_store::QueueTarget::Auto,
+                priority: 0,
+            },
+            "increment",
+        )
+        .unwrap();
     drop(peer);
-    let mut reopened = load();
-    bind(&mut reopened, &peer_prepared);
+    drop(second_service);
+    drop(second.store);
+    let store = SessionStore::open(&second.temp.0).unwrap();
+    let mut reopened = load(&store);
+    let replacement = Arc::new(reopened.allocate_state(0_u64).unwrap());
+    let fresh = freeze(publisher.clone(), replacement.clone())
+        .prepare(graph)
+        .unwrap()
+        .prepared
+        .unwrap();
+    let service = Service::from_store(store.clone());
     assert!(matches!(
-        enroll(&peer_prepared, &reopened, &local_ref),
-        Err(aw_agent_core::Error::Denied(_))
+        service.harnesses().bind_native(
+            &second_ctx,
+            &second.canonical,
+            receipt.revision.as_str(),
+            &fresh,
+            &mut reopened
+        ),
+        Err(aw_agent_core::Error::Unavailable(_))
     ));
+    assert!(reopened.harness_execution_pin().is_none());
+    assert_eq!(
+        service
+            .harnesses()
+            .binding(&second_ctx, &second.canonical)
+            .unwrap(),
+        Some(installed)
+    );
+    assert!(matches!(
+        store.actor_queue_claim_next_for_agent(
+            &reopened,
+            &reopened.journal_scope().unwrap().unwrap(),
+            "local",
+            "r1g1a1g1",
+            epoch,
+            None
+        ),
+        Err(aw_agent_core::Error::Denied(
+            "selected harness requires its exact native preparation"
+        ))
+    ));
+    assert_eq!(
+        store
+            .actor_queue_fact(
+                &second.caller,
+                &second.session.id,
+                &pending.request.request_id
+            )
+            .unwrap(),
+        pending
+    );
+    assert_eq!(peer_state.current().unwrap().value, 101);
+    assert_eq!(replacement.current().unwrap().value, 0);
 }

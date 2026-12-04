@@ -114,8 +114,9 @@ impl Harnesses<'_> {
     /// Context root selects its native program. Instructions and execution ceilings
     /// use the original Agent; grants remain host-owned.
     /// Initial adoption requires an idle Agent with no prior admitted Turn.
-    /// Restoring the exact current binding is allowed at any binding revision;
-    /// replacement uses the keyed activation path.
+    /// A fresh Agent can restore a stateless binding at any revision. If the
+    /// graph declares State, its digest does not recover the value. An installed
+    /// Agent uses the keyed activation or catch-up path with retained custody.
     #[cfg(feature = "harness")]
     pub fn bind_native<T: Send + Sync + 'static>(
         &self,
