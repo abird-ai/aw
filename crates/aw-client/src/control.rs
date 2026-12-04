@@ -27,11 +27,11 @@ use aw_control::{
     HarnessRevision, HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission,
     InputText, JobLookup, ListAgentAccessRequest, ListAgentsRequest, ListHarnessesRequest,
     ListInputsRequest, ListSandboxesRequest, ObservationOutcome, OperationKey, OperationLookup,
-    OperationView, Outcome, PrepareHarnessRequest, ProjectRef, ReadInputRequest,
-    ReadObservationRequest, Request, RequestId, Response, ResultValue, SandboxPage,
-    SendInputsRequest, SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest,
-    SystemDescription, TurnHarnessLookup, TurnRef, WatchObservationRequest, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES,
+    OperationReceipt, OperationRef, OperationView, Outcome, PrepareHarnessRequest, ProjectRef,
+    ReadInputRequest, ReadObservationRequest, Request, RequestId, Response, ResultValue,
+    SandboxPage, SendInputsRequest, SendTextRequest, SetAgentAccessRequest,
+    SetAgentAdmissionRequest, SystemDescription, TurnHarnessLookup, TurnRef,
+    WatchObservationRequest, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -539,6 +539,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             ResultValue::OperationsGet(operation) => Ok(operation),
             _ => self.unexpected_result(),
         }
+    }
+
+    /// Read the original domain receipt using exactly one `operations.get`, never a mutation.
+    /// A ref is portable only back to the same authenticated host and stable principal;
+    /// this client checks the bound origin, not the identity of the supplied pipes.
+    pub async fn operation_receipt(
+        &mut self,
+        reference: &OperationRef,
+    ) -> Result<Option<OperationReceipt<OperationView>>> {
+        reference
+            .validate_origin(&self.description.origin_agent_ref)
+            .map_err(|_| Error::Protocol("operation ref differs from bound origin"))?;
+        self.operation(&reference.operation_key)
+            .await?
+            .into_receipt(&self.description.origin_agent_ref, reference)
+            .map_err(|_| Error::Protocol("invalid original operation receipt"))
     }
 
     /// Read a bounded public Agent or Turn snapshot, optionally comparing an

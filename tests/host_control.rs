@@ -719,10 +719,18 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
             matches!(attached.create(key("held"), req.clone()).await, Err(aw_client::Error::Control(e)) if e.code == ErrorCode::Unavailable)
         );
     }
-    let Some(OperationView::AgentsCreate(fact)) =
-        attached.operation(&key("held")).await.unwrap().operation
-    else {
-        panic!()
+    let receipt = attached
+        .operation_receipt(&aw_control::OperationRef {
+            origin_agent_ref: root.clone(),
+            operation_key: key("held"),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.disposition, aw_control::Disposition::Applied);
+    assert!(receipt.execution_ref.is_none());
+    let Some(OperationView::AgentsCreate(fact)) = receipt.value else {
+        panic!("missing original publication")
     };
     assert_eq!(fact.state, aw_control::AgentCreateState::Applied);
     let held = fact.agent_ref.unwrap();

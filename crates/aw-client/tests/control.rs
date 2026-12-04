@@ -71,6 +71,65 @@ async fn handshake_with_methods(
 }
 
 #[tokio::test]
+async fn receipt_ref_checks_origin_before_the_only_keyed_lookup() {
+    let reference = OperationRef {
+        origin_agent_ref: origin(),
+        operation_key: OperationKey::new("cancel:intent").unwrap(),
+    };
+    let (client, server) = duplex(4096);
+    let key = reference.operation_key.clone();
+    let peer = tokio::spawn(async move {
+        let mut reader = handshake(server).await;
+        let get = next_request(&mut reader).await;
+        assert_eq!(get.id.as_str(), "control-2");
+        assert!(matches!(get.call, Call::OperationsGet(p) if p.operation_key == key));
+        assert!(get.operation_key.is_none());
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                get.id,
+                ResultValue::OperationsGet(OperationLookup {
+                    operation_key: key,
+                    operation: Some(OperationView::JobsCancel(CancelOperation {
+                        execution_ref: TurnRef::new(format!("{OTHER}/t:7")).unwrap(),
+                        receipt: CancelReceipt {
+                            request_id: "owner:cancel".into(),
+                            state: ControlState::Inspected,
+                            turn_id: 7.into(),
+                        },
+                    })),
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(reader.read_line(&mut String::new()).await.unwrap(), 0);
+    });
+    let (read, write) = split(client);
+    let mut client = StdioClient::attach_to(read, write, &origin())
+        .await
+        .unwrap();
+    let wrong = OperationRef {
+        origin_agent_ref: AgentRef::new(OTHER).unwrap(),
+        ..reference.clone()
+    };
+    assert!(matches!(
+        client.operation_receipt(&wrong).await,
+        Err(Error::Protocol("operation ref differs from bound origin"))
+    ));
+    let receipt = client.operation_receipt(&reference).await.unwrap().unwrap();
+    receipt
+        .validate_projection_for(&origin(), &reference)
+        .unwrap();
+    assert_eq!(receipt.disposition, Disposition::Unknown);
+    assert!(receipt.execution_ref.is_none());
+    assert!(
+        matches!(receipt.value, Some(OperationView::JobsCancel(op)) if op.receipt.request_id == "owner:cancel")
+    );
+    drop(client);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin() {
     let (client, server) = duplex(4096);
     let peer = tokio::spawn(async move {

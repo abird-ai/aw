@@ -8,7 +8,9 @@ use crate::{
 };
 use serde_json::Value;
 
-/// Domain values, excluding transport IDs, outer operation keys and error frames.
+/// Parameters and success values, excluding transport envelopes and error frames.
+/// Declared keyed successes carry the original domain value inside `OperationReceipt`;
+/// implemented v2 methods retain their original success shapes.
 /// The original owner validates target correlation, current authority and UTF-8
 /// byte limits. A schema does not validate receipts or authorize replay.
 pub struct MethodSchemas {
@@ -30,27 +32,27 @@ macro_rules! families {
 families! {
     "jobs.list" => ListChildrenRequest, TurnChildren;
     "jobs.read" => ReadNodeRequest, StreamPage;
-    "jobs.send" => SendJobRequest, SendReceipt;
-    "jobs.ack" => AckNodeRequest, AckReceipt;
+    "jobs.send" => SendJobRequest, OperationReceipt<SendReceipt>;
+    "jobs.ack" => AckNodeRequest, OperationReceipt<AckReceipt>;
     "sandboxes.get" => GetSandboxRequest, SandboxSummary;
     "checkpoints.get" => CheckpointRequest, CheckpointSummary;
-    "checkpoints.create" => CreateCheckpointRequest, CheckpointSummary;
-    "checkpoints.restore" => CheckpointRequest, RestoredCheckpoint;
+    "checkpoints.create" => CreateCheckpointRequest, OperationReceipt<CheckpointSummary>;
+    "checkpoints.restore" => CheckpointRequest, OperationReceipt<RestoredCheckpoint>;
     "extensions.list" => DescribeRequest, ExtensionInventory;
     "extensions.get" => GetExtensionRequest, ExtensionRecord;
-    "extensions.reload" => ChangeExtensionRequest, ExtensionRecord;
-    "extensions.withdraw" => ChangeExtensionRequest, ExtensionRecord;
+    "extensions.reload" => ChangeExtensionRequest, OperationReceipt<ExtensionRecord>;
+    "extensions.withdraw" => ChangeExtensionRequest, OperationReceipt<ExtensionRecord>;
     "events.read" => ReadEventsRequest, EventReadResult;
-    "events.subscribe" => SubscribeEventsRequest, SubscriptionUpdate;
-    "events.publish" => PublishEventRequest, EventPublication;
+    "events.subscribe" => SubscribeEventsRequest, OperationReceipt<SubscriptionUpdate>;
+    "events.publish" => PublishEventRequest, OperationReceipt<EventPublication>;
     "context.inspect" => GetAgentRequest, ContextHead;
-    "context.prepare" => PrepareContextRequest, PreparedContextPlan;
-    "context.apply" => ApplyContextRequest, AppliedContext;
-    "experiments.compare" => ExperimentSpec, ExperimentStart;
+    "context.prepare" => PrepareContextRequest, OperationReceipt<PreparedContextPlan>;
+    "context.apply" => ApplyContextRequest, OperationReceipt<AppliedContext>;
+    "experiments.compare" => ExperimentSpec, OperationReceipt<ExperimentStart>;
     "experiments.list" => ListExperimentsRequest, ExperimentPage;
     "experiments.get" => ExperimentRequest, ExperimentView;
     "experiments.report" => ExperimentRequest, ExperimentReport;
-    "experiments.cancel" => ExperimentRequest, CancelAcknowledgement;
+    "experiments.cancel" => ExperimentRequest, OperationReceipt<CancelAcknowledgement>;
     "inference.capabilities" => InspectInferenceRequest, InferenceCapabilities;
     "inference.resolve" => InspectInferenceRequest, ResolvedInferenceTarget;
 }

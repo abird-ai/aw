@@ -23,6 +23,10 @@ pub mod inference;
 #[cfg(feature = "wire")]
 pub mod job_contracts;
 #[cfg(feature = "wire")]
+pub mod operation_receipt;
+#[cfg(feature = "wire")]
+pub use operation_receipt::{Disposition, OperationReceipt, OperationRef};
+#[cfg(feature = "wire")]
 pub mod process_extension;
 
 #[cfg(feature = "wire")]
