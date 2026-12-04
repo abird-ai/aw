@@ -39,6 +39,8 @@ from `accounts.select` to `resolver.route`. A pin identifies the adapter, not an
 account grant or the model behind an alias. Preparation makes no provider call.
 Routes without a Provider dependency still accept unversioned registrations.
 
+To inspect recorded model facts, use `aw_host::harness::inference::inspect(&bound_agent, &selection, &request)`. `Ok(None)` means the selected adapter does not implement the facet; `Unknown` means it implements the facet but cannot attest a particular revision. Requesting an exact pin never falls back to an alias. This native call neither contacts a provider nor authorizes or pins a later invocation.
+
 ## Pin a Tool in a native Toolset
 
 Register the implementation on the original `AgentBuilder`:

@@ -49,6 +49,21 @@ Contracts: [API and protocols](API_AND_PROTOCOLS.md) · Later work: [Authoring](
 
 Focused checks: CLI `policy_runtime::tests::`, `host_execution`, `host_control` and original root driver; Host `harness` and `harness_admission`; Core `auxiliary` integration and publication tests; SQLite auxiliary, Project-authority and Sandbox restart tests. A separate product-source export of `5889fce` passed all nine policy, native admission, `host_control` and `host_execution` tests without unrelated worktree changes. Local providers, not paid network inference. **HP-1–3/M1 remains open**: check delegated first binding/funding, all public families and budgets, and recovery/retirement before closing the gate.
 
+### Signed foundation work after `260b319`
+
+| Commit | Verified behavior | Boundary |
+|---|---|---|
+| `560b253` | Public Process ABI‑3: checked manifest, host/child JSONL envelopes, method-correlated replies and 18 scoped port operations. An independent Draft 2020‑12 validator accepted real host and child frames. | Data only. The process host executes ABI 2 and refuses explicit ABI 3 before probing. A declaration or callback match is not a grant. |
+| `f73e819` | State-bearing native replacement rejects an unrelated publisher before CAS and on warm catch-up. The original SQLite scenario continued the same counter from 42 to 43 after explicit writer enrollment. | Warm continuity is not reconstruction of values from cold storage or arbitrary migration. |
+| `0f2244b` | Actions, Resources and ordinary Settings resolve through root publication. The admitted native Action reached the original Service edit; the same retained handle was denied after withdrawal of permission. | Semantic UI selects presentation, not invocation. Headless Core does not enable the optional UI dependency. |
+| `f490f72` | Fourteen typed data contracts for Context, Events, configured Extensions and logical environments, reusing the original DL‑200 subject parser. Exact exported slice: `aw-control` all features 33 passed, minimal 11, strict Clippy passed. | No new Control/MCP advertisement, process discovery, paid context operation or checkpoint restore. |
+| `69110dd` | A native evaluator scored the released answer of one journaled Turn. The report retained unknown usage; the policy check could not activate an Agent. Provider facts came from the existing selection; revocation withheld the projection. | No experiment runner, evidence-required activation, remote probe, provider pin at dispatch or paid scorer. |
+| `a9103a1`, `df52dd5`, `757c778`, `b86091e` | The schema catalog covers all 13 §7 families: 30 understood Control methods plus 25 data-only declarations. Stdio preserves the ID and returns `unsupported/not_started` for an unimplemented method. Original JobsTools share six parsers; four portable profiles map into native arguments, preserving exact decimal counters. A finite read projection did not grant ACK credit. | The bound host advertises **only** its supported subset. Structured Jobs declarations do not add attached or MCP dispatch; `jobs.get/cancel` remain exact-Turn methods. |
+
+The [public Route example](../../../examples/sdk-host/README.md) (`b3645f9`) runs one original `Agent` on local `echo` then `review`; the journal reports Turn bindings 1 and 2. A separate Rust consumer reproduced it. No-argument CLI startup reached `/quit` with fresh HOME/XDG, no network or child execution and no SQLite file. Core-only and embedded-alloc wasm cuts and CLI stateless/minimal cuts passed. Local debug/tmpfs timing (3 Stores, 16/48 retained Turns): the selected path added **7.91–8.56 ms** to prompt → `Started`; historical pin lookup added **0.14–0.18 ms**. Not a release or disk-backed benchmark.
+
+Exact catalog slice, locked/offline: `aw-control --all-features` **42 passed**, default library **11**; wire-only check and strict all-target Clippy passed. Four real stdio protocol regressions passed. Original Jobs adapter checks: **19** Jobs-filtered, **3** finite-read/payload integrations with explicit `AW_BASH`/`AW_GIT`, plus **4** public argument/projection tests. No change to Store schema or process execution ABI.
+
 ### Foundation coverage and independent implementation
 
 HP-1–3 establish the shared substrate for the whole declared product. This includes
