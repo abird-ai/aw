@@ -2425,6 +2425,10 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         ..contract.clone()
     };
     let local = Arc::new(agent.allocate_state(0_u64).unwrap());
+    let next_toolset = ComponentRef {
+        revision: "native-v2".into(),
+        ..graph.toolset.clone()
+    };
     let freeze = |graph: &HarnessDefinition, publisher, private| {
         let registry = ExtensionRegistry::new();
         let (context, strategy, state, other, local_key, first_key) = registry
@@ -2459,21 +2463,29 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
                 Ok((context, strategy, state, other, local_key, first_key))
             })
             .unwrap();
-        FrozenComponents::from_resolved(
-            graph.components.clone(),
-            &registry.snapshot().unwrap(),
-            |r| {
-                r.context(&graph.context, &context)?;
-                r.loop_strategy(&graph.strategy, &strategy)?;
-                r.toolset(&graph.toolset, &selected)?;
-                r.route(&graph.route, &route)?;
-                r.state(&state_ref, &state, &contract)?;
-                r.state(&unselected, &other, &contract)?;
-                r.state(&local_ref, &local_key, &local_contract)?;
-                r.state(&first_agent_ref, &first_key, &local_contract)?;
-                Ok(())
-            },
-        )
+        let mut inventory = graph.components.clone();
+        let dependencies = inventory
+            .iter()
+            .find(|b| b.component == graph.toolset)
+            .unwrap()
+            .dependencies
+            .clone();
+        inventory.push(ComponentBinding {
+            component: next_toolset.clone(),
+            dependencies,
+        });
+        FrozenComponents::from_resolved(inventory, &registry.snapshot().unwrap(), |r| {
+            r.context(&graph.context, &context)?;
+            r.loop_strategy(&graph.strategy, &strategy)?;
+            r.toolset(&graph.toolset, &selected)?;
+            r.toolset(&next_toolset, &selected)?;
+            r.route(&graph.route, &route)?;
+            r.state(&state_ref, &state, &contract)?;
+            r.state(&unselected, &other, &contract)?;
+            r.state(&local_ref, &local_key, &local_contract)?;
+            r.state(&first_agent_ref, &first_key, &local_contract)?;
+            Ok(())
+        })
     };
     let publisher = Arc::new(publication::channel(40_u64).0);
     let mut relabeled = graph.clone();
@@ -2514,23 +2526,14 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
     // Registering a service in the graph does not select it for this Toolset.
     assert!(enroll(&prepared, &agent, &unselected).is_err());
     // Same declaration, Tool grant and Route; the other publisher is not installed.
-    let other = freeze(&graph, Arc::new(publication::channel(40).0), local.clone())
-        .unwrap()
-        .prepare(graph.clone())
-        .unwrap()
-        .prepared
-        .unwrap();
+    let foreign_state = Arc::new(publication::channel(40_u64).0);
+    let foreign = freeze(&graph, foreign_state.clone(), local.clone()).unwrap();
+    let other = foreign.prepare(graph.clone()).unwrap().prepared.unwrap();
     assert_eq!(other.digest(), prepared.digest());
     assert!(matches!(
         enroll(&other, &agent, &state_ref),
         Err(aw_agent_core::Error::Denied(_))
     ));
-    enroll(&prepared, &agent, &state_ref).unwrap();
-    let first = increment(&mut agent).await;
-    assert_eq!(first.answer, "published 1", "{:?}", first.error);
-    let before = publisher.current().unwrap();
-    assert_eq!((before.generation, before.value), (1, 41));
-
     let mut next_graph = graph.clone();
     next_graph.instructions = vec!["Keep counting.".into()];
     let next = installed
@@ -2541,18 +2544,46 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
     let next_receipt = harnesses
         .prepare(&context, "counter-next", next_graph)
         .unwrap();
-    harnesses
-        .activate_installed(
-            &context,
-            "activate-counter-next",
-            &ActivateHarnessRequest {
-                agent_ref: AgentRef::new(&canonical).unwrap(),
-                revision: next_receipt.revision,
-                expected_binding: binding.binding_revision.into(),
-                boundary: HarnessActivationBoundary::NextTurn,
-            },
-            &mut agent,
-        )
+    let request = ActivateHarnessRequest {
+        agent_ref: AgentRef::new(&canonical).unwrap(),
+        revision: next_receipt.revision,
+        expected_binding: binding.binding_revision.into(),
+        boundary: HarnessActivationBoundary::NextTurn,
+    };
+    let key = "activate-counter-next";
+    let aw_store::HarnessActivationStart::Prepared(change) = store
+        .host_harness_activate_prepare(&caller, &canonical, key, &request)
+        .unwrap()
+    else {
+        panic!("expected fresh activation")
+    };
+    let mut change = Some(change);
+    enroll(&prepared, &agent, &state_ref).unwrap();
+    let first = agent
+        .prompt("increment", std::future::pending(), |event| {
+            if matches!(event, aw_agent_core::AgentEvent::Started { .. }) {
+                let result = change.take().unwrap().commit().map(|_| ());
+                assert!(
+                    matches!(
+                        result,
+                        Err(aw_agent_core::Error::Conflict(
+                            "declared State requires admitted harness work to settle"
+                        ))
+                    ),
+                    "{result:?}"
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(change.is_none());
+    assert_eq!(first.answer, "published 1", "{:?}", first.error);
+    let before = publisher.current().unwrap();
+    assert_eq!((before.generation, before.value), (1, 41));
+
+    let activated = harnesses
+        .activate_installed(&context, key, &request, &mut agent)
         .unwrap();
     let stale = increment(&mut agent).await;
     assert_eq!(stale.outcome, Outcome::Failed);
@@ -2592,9 +2623,84 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         ]
     );
 
+    // Equal pins but a different allocation. Do not commit a Toolset whose
+    // writer cannot be enrolled against the retained State owner.
+    let mut successor = next.definition().clone();
+    successor
+        .repin_component(&graph.toolset, &next_toolset.revision)
+        .unwrap();
+    let changed = installed
+        .prepare(successor.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
+    let wrong = foreign
+        .prepare(successor.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
+    assert_eq!(wrong.digest(), changed.digest());
+    let request = ActivateHarnessRequest {
+        revision: harnesses
+            .prepare(&context, "new-toolset", successor)
+            .unwrap()
+            .revision,
+        expected_binding: activated.binding.binding_revision,
+        ..request
+    };
+    let pin = agent.harness_execution_pin().unwrap().clone();
+    let key = "replace-toolset";
+    let result = harnesses.activate_native(&context, key, &request, &wrong, &mut agent);
+    assert!(
+        matches!(
+            result,
+            Err(aw_agent_core::Error::Conflict(
+                "State-bearing replacement requires the installed native base"
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(agent.harness_execution_pin().unwrap(), &pin);
+    assert_eq!(
+        harnesses
+            .binding(&context, &canonical)
+            .unwrap()
+            .unwrap()
+            .binding_revision,
+        pin.binding_revision
+    );
+    // Recover a separately committed desired selection on the warm receiver.
+    let aw_store::HarnessActivationStart::Prepared(change) = store
+        .host_harness_activate_prepare(&caller, &canonical, key, &request)
+        .unwrap()
+    else {
+        panic!("refused preparation must not consume the key")
+    };
+    change.commit().unwrap();
+    let desired = harnesses.binding(&context, &canonical).unwrap().unwrap();
+    assert_eq!(desired.revision, request.revision.as_str());
+    assert!(matches!(
+        harnesses.restore_with_preparation(&context, &desired, Some(&wrong.into()), &mut agent),
+        Err(aw_agent_core::Error::Conflict(
+            "State-bearing replacement requires the installed native base"
+        ))
+    ));
+    assert_eq!(agent.harness_execution_pin(), Some(&pin));
+    harnesses
+        .restore_with_preparation(
+            &context,
+            &desired,
+            Some(&changed.clone().into()),
+            &mut agent,
+        )
+        .unwrap();
+    enroll(&changed, &agent, &state_ref).unwrap();
+    assert_eq!(increment(&mut agent).await.answer, "published 3");
+    assert_eq!(foreign_state.current().unwrap().generation, 0);
+
     // A fresh Agent can reuse the Tool registration, Route and graph, not the
     // first Agent's private value. Enrollment is explicit in each installation.
-    enroll(&next, &agent, &local_ref).unwrap();
+    enroll(&changed, &agent, &local_ref).unwrap();
     assert_eq!(increment(&mut agent).await.answer, "published 1");
     let mut second = harness_session();
     let second_service = Service::from_store(second.store.clone());
@@ -2680,7 +2786,7 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
     assert_eq!(increment(&mut peer).await.answer, "published 1");
     assert_eq!(peer_state.current().unwrap().value, 101);
     assert_eq!(local.current().unwrap().value, 1);
-    assert_eq!(publisher.current().unwrap().value, 42);
+    assert_eq!(publisher.current().unwrap().value, 43);
 
     let epoch = second
         .store

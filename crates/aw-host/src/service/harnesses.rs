@@ -335,6 +335,8 @@ impl Harnesses<'_> {
     /// Commit a compatible next-Turn selection and replace this idle native
     /// Agent's instructions, limits and selected Hook, Context, loop Strategy, Toolset and Route.
     /// Fixed host hooks and unchanged native components retain their original custody.
+    /// A State-bearing graph may replace slots only from the same fixed native base;
+    /// portable declarations cannot prove continuity between allocations.
     /// Historical or concurrent key replay returns the original receipt only.
     #[cfg(feature = "harness")]
     pub fn activate_native<T: Send + Sync + 'static>(
@@ -621,6 +623,26 @@ impl Harnesses<'_> {
                 limits,
             )?,
         };
+        // A new slot can retain dependencies from its preparation. Do not mix
+        // native bases under one State declaration, even with identical pins.
+        let replaces_slot = replace_hooks
+            || replace_context
+            || replace_strategy
+            || replace_toolset
+            || replace_route;
+        if replaces_slot
+            && prepared
+                .as_ref()
+                .is_some_and(|native| !installation.retains_base(&native.custody))
+            && after
+                .components
+                .iter()
+                .any(|b| b.component.role == ComponentRole::State)
+        {
+            return Err(Error::Conflict(
+                "State-bearing replacement requires the installed native base",
+            ));
+        }
         if let Some(NativePreparation {
             context_program: Some(program),
             custody,

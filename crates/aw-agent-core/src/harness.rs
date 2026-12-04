@@ -171,6 +171,11 @@ impl FrozenHarnessInstallation<'_> {
         self.agent
     }
 
+    /// Compare exact fixed native custody without exposing the owner's handles.
+    pub fn retains_base(&self, custody: &Arc<dyn Send + Sync>) -> bool {
+        Arc::ptr_eq(&self.harness.custody, custody)
+    }
+
     /// Stage a replaceable Hook suffix and its dependencies. Fixed host hooks
     /// and base custody stay installed. Captured executions keep their old suffix.
     pub fn with_hooks(
