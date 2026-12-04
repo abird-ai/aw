@@ -126,7 +126,8 @@ impl Harnesses<'_> {
         prepared: &crate::harness::PreparedHarness<T>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_store::HarnessBinding> {
-        require_native_agent(self.store, context, agent_ref, agent)?;
+        self.store
+            .require_native_receiver(context.caller, agent_ref, agent)?;
         let candidate = self.get(context, revision)?;
         if candidate.digest != prepared.digest() || &candidate.definition != prepared.definition() {
             return Err(aw_agent_core::Error::Conflict(
@@ -160,7 +161,7 @@ impl Harnesses<'_> {
             |error: aw_control::ValidationError| aw_agent_core::Error::Config(error.to_string()),
         )?;
         let mut installation = agent.prepare_frozen_harness_with_hooks(
-            pin.clone(),
+            pin,
             instructions,
             limits,
             prepared
@@ -183,23 +184,12 @@ impl Harnesses<'_> {
         if let Some(route) = prepared.route.as_ref() {
             installation = installation.with_route(route.clone(), prepared.custody())?;
         }
-        let binding = self.store.host_harness_bind_native(
+        let binding = self.store.host_harness_bind_installation(
             context.caller,
             context.current_agent_ref,
             agent_ref,
-            revision,
-            &candidate.digest,
+            &installation,
         )?;
-        // Exact restoration is read-only. A concurrent A→B→A activation must
-        // not install the older preparation under a newer binding generation.
-        if binding.revision != pin.revision
-            || binding.digest != pin.digest
-            || binding.binding_revision != pin.binding_revision
-        {
-            return Err(aw_agent_core::Error::Conflict(
-                "harness binding changed during native restoration",
-            ));
-        }
         installation.install();
         Ok(binding)
     }
@@ -317,7 +307,8 @@ impl Harnesses<'_> {
             aw_store::HarnessActivationStart::Replay(receipt) => return Ok(receipt),
             aw_store::HarnessActivationStart::Prepared(activation) => activation,
         };
-        require_native_agent(self.store, context, activation.agent_ref(), agent)?;
+        self.store
+            .require_native_receiver(context.caller, activation.agent_ref(), agent)?;
         let installation = self.prepare_replacement(
             context,
             activation.expected_pin(),
@@ -359,7 +350,8 @@ impl Harnesses<'_> {
         prepared: Option<&NativeHarnessPreparation>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<()> {
-        require_native_agent(self.store, context, &selected.agent_ref, agent)?;
+        self.store
+            .require_native_receiver(context.caller, &selected.agent_ref, agent)?;
         let expected =
             agent
                 .harness_execution_pin()
@@ -641,31 +633,4 @@ fn same_base_components(before: &HarnessDefinition, after: &HarnessDefinition) -
             .components
             .iter()
             .filter(|binding| !selected(&binding.component)))
-}
-
-fn require_native_agent(
-    store: &SessionStore,
-    context: &CallContext<'_>,
-    agent_ref: &str,
-    agent: &aw_agent_core::Agent,
-) -> Result<()> {
-    let execution = agent
-        .execution_binding()
-        .ok_or(aw_agent_core::Error::Conflict(
-            "native harness requires an Agent execution owner",
-        ))?;
-    if execution.canonical_ref() != agent_ref || agent.actor() != context.caller {
-        return Err(aw_agent_core::Error::Conflict(
-            "native harness target or caller differs from the Agent execution owner",
-        ));
-    }
-    let scope = agent.journal_scope()?.ok_or(aw_agent_core::Error::Denied(
-        "native harness requires its original journal",
-    ))?;
-    if scope.session_id != execution.session_id() || scope.branch_id != execution.branch_id() {
-        return Err(aw_agent_core::Error::Conflict(
-            "native harness journal differs from the Agent execution owner",
-        ));
-    }
-    store.require_native_journal(agent)
 }

@@ -3,7 +3,10 @@ use crate::{
     actor_queue, agent_owner, audit, db, harness, host_operation, turn_observation,
     workspace_writer, AgentPermission, SessionStore,
 };
-use aw_agent_core::{Error, HarnessExecutionPin, HarnessExecutionScope, PrincipalId, Result};
+use aw_agent_core::{
+    Agent, Error, FrozenHarnessInstallation, HarnessExecutionPin, HarnessExecutionScope,
+    PrincipalId, Result,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -880,6 +883,26 @@ fn require_workflow_quiescence_in(
     Ok(())
 }
 
+fn require_native_target(caller: &PrincipalId, agent_ref: &str, agent: &Agent) -> Result<()> {
+    let execution = agent.execution_binding().ok_or(Error::Conflict(
+        "native harness requires an Agent execution owner",
+    ))?;
+    if execution.canonical_ref() != agent_ref || agent.actor() != caller {
+        return Err(Error::Conflict(
+            "native harness target or caller differs from the Agent execution owner",
+        ));
+    }
+    let scope = agent.journal_scope()?.ok_or(Error::Denied(
+        "native harness requires its original journal",
+    ))?;
+    if scope.session_id != execution.session_id() || scope.branch_id != execution.branch_id() {
+        return Err(Error::Conflict(
+            "native harness journal differs from the Agent execution owner",
+        ));
+    }
+    Ok(())
+}
+
 fn native_binding_scope(
     connection: &Connection,
     caller: &PrincipalId,
@@ -989,9 +1012,8 @@ impl SessionStore {
         ))
     }
 
-    /// Trusted native adoption after exact handle preparation. This records only
-    /// the initial selection. A fresh receiver may restore an exact stateless
-    /// binding; a declared State needs an owner recovery proof, not a new value.
+    /// Trusted Store-only adoption. When installing on a native receiver, use
+    /// [`Self::host_harness_bind_installation`] to fence the receiver at commit.
     pub fn host_harness_bind_native(
         &self,
         caller: &PrincipalId,
@@ -1000,13 +1022,50 @@ impl SessionStore {
         revision: &str,
         digest: &str,
     ) -> Result<HarnessBinding> {
+        self.bind_native(caller, origin_ref, target_ref, revision, digest, None)
+    }
+
+    /// Commit the receiver's exact prepared selection on its original Process.
+    /// A fresh receiver can restore a stateless binding, not reconstruct State.
+    pub fn host_harness_bind_installation(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        target_ref: &str,
+        installation: &FrozenHarnessInstallation<'_>,
+    ) -> Result<HarnessBinding> {
+        require_native_target(caller, target_ref, installation.receiver())?;
+        let pin = installation.pin();
+        self.bind_native(
+            caller,
+            origin_ref,
+            target_ref,
+            &pin.revision,
+            &pin.digest,
+            Some(installation),
+        )
+    }
+
+    fn bind_native(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        target_ref: &str,
+        revision: &str,
+        digest: &str,
+        installation: Option<&FrozenHarnessInstallation<'_>>,
+    ) -> Result<HarnessBinding> {
         let initial = HarnessExecutionPin {
             revision: revision.to_owned(),
             digest: digest.to_owned(),
             binding_revision: 1,
         };
         initial.validate()?;
+        let incarnation = installation.map(|i| i.receiver().journal_owner_incarnation());
         let mut connection = self.connection()?;
+        if let Some(owner) = incarnation {
+            crate::coordination::require_journal_owner(connection.process.as_ref(), owner)?;
+        }
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let scope = native_binding_scope(&transaction, caller, origin_ref, target_ref)?;
         let agent = agent_owner::AgentKey::new(&scope.session, &scope.branch);
@@ -1016,7 +1075,15 @@ impl SessionStore {
                 "native preparation differs from candidate digest",
             ));
         }
-        if let Some(existing) = current_pin_in(&transaction, caller, &scope)? {
+        let existing = current_pin_in(&transaction, caller, &scope)?;
+        if installation.is_some_and(|i| {
+            i.pin().binding_revision != existing.as_ref().map_or(1, |p| p.binding_revision)
+        }) {
+            return Err(Error::Conflict(
+                "harness binding changed during native restoration",
+            ));
+        }
+        if let Some(existing) = existing {
             if existing.revision != revision || existing.digest != digest {
                 return Err(Error::Conflict(
                     "Agent adopted a different harness; restore requires its current exact selection",
@@ -1079,8 +1146,19 @@ impl SessionStore {
         Ok(HarnessBinding::from_pin(target_ref.to_owned(), initial))
     }
 
+    /// Check the original Agent and scoped journal before native preparation.
+    pub fn require_native_receiver(
+        &self,
+        caller: &PrincipalId,
+        target_ref: &str,
+        agent: &Agent,
+    ) -> Result<()> {
+        require_native_target(caller, target_ref, agent)?;
+        self.require_native_journal(agent)
+    }
+
     /// Preflight an actual native receiver, not just its portable selection.
-    pub fn require_native_journal(&self, agent: &aw_agent_core::Agent) -> Result<()> {
+    pub fn require_native_journal(&self, agent: &Agent) -> Result<()> {
         crate::coordination::require_journal_owner(
             self.process_identity()?.as_ref(),
             agent.journal_owner_incarnation(),

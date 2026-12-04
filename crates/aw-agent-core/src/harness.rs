@@ -161,6 +161,16 @@ pub struct FrozenHarnessInstallation<'a> {
 }
 
 impl FrozenHarnessInstallation<'_> {
+    /// Exact selection to be committed before installation.
+    pub fn pin(&self) -> &HarnessExecutionPin {
+        &self.harness.pin
+    }
+
+    /// The original receiver, still exclusively borrowed until install or drop.
+    pub fn receiver(&self) -> &Agent {
+        self.agent
+    }
+
     /// Stage a replaceable Hook suffix and its dependencies. Fixed host hooks
     /// and base custody stay installed. Captured executions keep their old suffix.
     pub fn with_hooks(

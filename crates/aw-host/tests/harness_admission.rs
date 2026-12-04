@@ -228,9 +228,13 @@ const PARALLEL_STRATEGY: ToolParallelism = ToolParallelism {
 struct SchedulingLifecycle {
     reject_parallel: AtomicBool,
     applied: Mutex<Vec<ToolParallelism>>,
+    restore: Mutex<Option<(SessionStore, PathBuf)>>,
 }
 impl ToolPolicyLifecycle for SchedulingLifecycle {
     fn validate_parallelism(&self, next: ToolParallelism) -> aw_agent_core::Result<()> {
+        if let Some((store, backup)) = self.restore.lock().unwrap().take() {
+            store.restore_backup(&backup)?;
+        }
         if self.reject_parallel.load(Ordering::Relaxed) && next.max_parallel_reads > 1 {
             return Err(aw_agent_core::Error::Denied(
                 "parallel strategy unavailable",
@@ -2160,10 +2164,12 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
     let context = CallContext::from_trusted_host(&caller, &canonical, &project).unwrap();
     let service = Service::from_store(store.clone());
     let harnesses = service.harnesses();
+    let lifecycle = Arc::new(SchedulingLifecycle::default());
     let mut agent = Agent::builder(
         Arc::new(CounterProvider),
         AgentOptions::new("fixture", "model"),
     )
+    .tool_policy_lifecycle(lifecycle.clone())
     .build()
     .unwrap();
     let tool = Arc::new(IncrementTool::default());
@@ -2386,7 +2392,7 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
     // first Agent's private value. Enrollment is explicit in each installation.
     enroll(&next, &agent, &local_ref).unwrap();
     assert_eq!(increment(&mut agent).await.answer, "published 1");
-    let second = harness_session();
+    let mut second = harness_session();
     let second_service = Service::from_store(second.store.clone());
     let facet = second_service.harnesses();
     let second_ctx =
@@ -2406,13 +2412,49 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         );
         peer
     };
+    let prepare_peer = |peer: &Agent| {
+        let state = Arc::new(peer.allocate_state(100_u64).unwrap());
+        let prepared = freeze(publisher.clone(), state.clone())
+            .prepare(graph.clone())
+            .unwrap()
+            .prepared
+            .unwrap();
+        (state, prepared)
+    };
+    // Restore after host preflight, while native Strategy validation is running.
+    // A stale receiver must not publish an initial binding in the restored Store.
+    let backup = second.temp.0.join("before-adoption.sqlite3");
+    second.store.backup(&backup).unwrap();
+    let mut stale = load(&second.store);
+    let (_, stale_prepared) = prepare_peer(&stale);
+    *lifecycle.restore.lock().unwrap() = Some((second.store.clone(), backup));
+    let result = facet.bind_native(
+        &second_ctx,
+        &second.canonical,
+        receipt.revision.as_str(),
+        &stale_prepared,
+        &mut stale,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(aw_agent_core::Error::Conflict(
+                "journal belongs to another Store incarnation"
+            ))
+        ),
+        "{result:?}"
+    );
+    assert!(stale.harness_execution_pin().is_none());
+    assert_eq!(facet.binding(&second_ctx, &second.canonical).unwrap(), None);
+    drop(stale);
+    drop(second_service);
+    drop(second.store);
+    // Reopen also rebuilds the original Event projection for the restored StoreScope.
+    second.store = SessionStore::open(&second.temp.0).unwrap();
+    let second_service = Service::from_store(second.store.clone());
+    let facet = second_service.harnesses();
     let mut peer = load(&second.store);
-    let peer_state = Arc::new(peer.allocate_state(100_u64).unwrap());
-    let peer_prepared = freeze(publisher.clone(), peer_state.clone())
-        .prepare(graph.clone())
-        .unwrap()
-        .prepared
-        .unwrap();
+    let (peer_state, peer_prepared) = prepare_peer(&peer);
     assert_eq!(peer_prepared.digest(), prepared.digest());
     let installed = facet
         .bind_native(
