@@ -6,6 +6,8 @@
 //! No registration, Store mutation, process startup or model call occurs here.
 
 mod authoring;
+pub mod evaluation;
+pub mod inference;
 
 use crate::ResolvedDefinition;
 use aw_agent_core::{
@@ -102,7 +104,7 @@ impl<T> FrozenComponents<T> {
     /// The inventory may contain multiple exact revisions of a component. A
     /// candidate still declares at most one, and preparation never selects a latest.
     /// The graph is validated before the trusted host callback runs. Every
-    /// declared Event, EventHandler, View, Hook, Context, Strategy, State and native driver must resolve
+    /// declared Event, EventHandler, Evaluator, View, Hook, Context, Strategy, State and native driver must resolve
     /// through its exact typed key with matching role, namespace, local ID and
     /// contract version.
     /// Errors abort construction even when the callback catches them. Other
@@ -184,11 +186,12 @@ impl<T> FrozenComponents<T> {
                 .map(|binding| {
                     !matches!(
                         binding.component.role,
-                        ComponentRole::Action
+                        ComponentRole::Event
+                            | ComponentRole::Action
                             | ComponentRole::Resource
                             | ComponentRole::Setting
-                            | ComponentRole::Event
                             | ComponentRole::EventHandler
+                            | ComponentRole::Evaluator
                             | ComponentRole::View
                             | ComponentRole::Hook
                             | ComponentRole::Context
@@ -262,6 +265,20 @@ impl<T> FrozenComponents<T> {
                     .collect()
             });
         let checked = !matches!(self.inner.bundle, Bundle::Attested(_));
+        if !checked {
+            // Evaluator readiness requires the exact native registration, not a
+            // matching descriptor or an arbitrary field in the opaque bundle.
+            missing.extend(
+                metadata
+                    .definition
+                    .as_definition()
+                    .components
+                    .iter()
+                    .map(|b| &b.component)
+                    .filter(|r| r.role == ComponentRole::Evaluator)
+                    .cloned(),
+            );
+        }
         let context_ref = &metadata.definition.as_definition().context;
         let context_program = self.inner.selections.contexts.get(context_ref).cloned();
         if checked && context_program.is_none() {

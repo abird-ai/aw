@@ -13,7 +13,11 @@ pub mod event_subject;
 pub mod events;
 pub mod execution_ref;
 #[cfg(feature = "wire")]
+pub mod experiments;
+#[cfg(feature = "wire")]
 pub mod extensions;
+#[cfg(feature = "wire")]
+pub mod inference;
 #[cfg(feature = "wire")]
 pub mod process_extension;
 

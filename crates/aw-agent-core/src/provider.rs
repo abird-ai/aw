@@ -1,4 +1,6 @@
 //! Object-safe, transport-independent generation boundary.
+pub mod target;
+
 use crate::{
     tool::{ToolCall, ToolSpec},
     CompletionMeta, Error, Message, Result,
@@ -60,6 +62,13 @@ pub type CompletionFuture<'a> = Pin<Box<dyn Future<Output = Result<CompletionMet
 /// and be cancellation-safe when their future is dropped. Dropping does not
 /// guarantee that a remote vendor stops computing or billing.
 pub trait Provider: Send + Sync {
+    /// Explicit, local metadata read for one configured model. Never probe,
+    /// invoke, load a model or create a continuation here. `None` means the
+    /// optional facts are not supported, not that usage or elapsed time is zero.
+    fn recorded_inference(&self, _model: &str) -> Result<Option<target::ModelFacts>> {
+        Ok(None)
+    }
+
     fn delegated_binding(&self) -> Option<DelegatedBinding> {
         None
     }

@@ -516,6 +516,17 @@ impl ProviderSelection {
     pub fn authorized_component(&self) -> Result<Option<Arc<ProviderComponent>>> {
         self.reader()?.inspect(|entry| entry.component.clone())
     }
+    /// Inspect recorded facts for this selection, explicitly and without inference.
+    /// Check the original grant on both sides of the trusted adapter callback;
+    /// no registry guard is held across it. Normal preparation does not call this.
+    pub fn recorded_inference(&self) -> Result<Option<crate::provider::target::ModelFacts>> {
+        let mut reader = self.reader()?;
+        reader.revalidate()?;
+        let facts = self.provider.recorded_inference(&self.identity.model);
+        reader.revalidate()?;
+        facts
+    }
+
     pub fn supports_tools(&self) -> bool {
         self.provider.supports_tools()
     }
