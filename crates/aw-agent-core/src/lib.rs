@@ -107,6 +107,7 @@ pub use provider::{
     DelegatedBinding, InvocationContext, InvocationScope, InvocationScopeLifecycle, ModelFuture,
     ModelReply,
 };
+pub use registry::{DriverRegistration, DriverVersion};
 pub use retry::{
     RetryPolicy as PreDispatchRetryPolicy, MAX_PRE_DISPATCH_RETRIES, MAX_PROVIDER_ATTEMPTS_PER_TURN,
 };

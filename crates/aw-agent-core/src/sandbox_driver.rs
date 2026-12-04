@@ -4,7 +4,7 @@ use crate::{
     extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
     registry::{DriverDefinitions, DriverHandle, StagedRegistry},
-    DriverKey, Result,
+    DriverKey, DriverRegistration, DriverVersion, Result,
 };
 use std::sync::Arc;
 
@@ -25,6 +25,10 @@ impl<T> Clone for SandboxDriverHandle<T> {
 }
 
 impl<T> SandboxDriverHandle<T> {
+    pub fn component_version(&self) -> Option<&DriverVersion> {
+        self.0.component_version()
+    }
+
     pub fn descriptor(&self) -> &SandboxDriverDescriptor {
         &self.0.descriptor
     }
@@ -34,7 +38,7 @@ pub(crate) type SandboxDriverSnapshot = DriverDefinitions<SandboxDriverDescripto
 
 pub(crate) fn register_in<T: Send + Sync + 'static>(
     snapshot: &mut SandboxDriverSnapshot,
-    driver: DriverKey,
+    driver: DriverRegistration<DriverKey>,
     implementation: T,
 ) -> Result<SandboxDriverHandle<T>> {
     snapshot
@@ -94,7 +98,7 @@ impl SandboxDriverRegistry {
 
     pub fn register<T: Send + Sync + 'static>(
         &self,
-        driver: DriverKey,
+        driver: impl Into<DriverRegistration<DriverKey>>,
         implementation: T,
     ) -> Result<SandboxDriverHandle<T>> {
         self.register_if(driver, implementation, None)
@@ -102,7 +106,7 @@ impl SandboxDriverRegistry {
 
     pub fn register_if<T: Send + Sync + 'static>(
         &self,
-        driver: DriverKey,
+        driver: impl Into<DriverRegistration<DriverKey>>,
         implementation: T,
         expected_revision: Option<u64>,
     ) -> Result<SandboxDriverHandle<T>> {
@@ -113,7 +117,7 @@ impl SandboxDriverRegistry {
                     .sandbox_drivers
                     .require_revision(expected_revision)?;
                 let mut next = current.clone();
-                let handle = register_in(&mut next.sandbox_drivers, driver, implementation)?;
+                let handle = register_in(&mut next.sandbox_drivers, driver.into(), implementation)?;
                 Ok((next, handle))
             },
             |next| next.sandbox_drivers.validate(),

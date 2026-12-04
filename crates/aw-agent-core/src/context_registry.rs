@@ -13,7 +13,6 @@ use crate::{
 use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
 
 const MAX_CONTEXT_PROGRAM_DEFINITIONS: usize = 1024;
-const MAX_IMPLEMENTATION_REVISION_BYTES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextProgramDescriptor {
@@ -95,20 +94,6 @@ pub(crate) struct ContextProgramSnapshot {
     entries: BTreeMap<(String, String, String), ContextProgramEntry>,
 }
 
-fn validate_implementation_revision(value: &str) -> Result<()> {
-    if value.is_empty()
-        || value.len() > MAX_IMPLEMENTATION_REVISION_BYTES
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
-    {
-        return Err(Error::Config(
-            "ContextProgram implementation revision requires 1..256 ASCII identifier bytes".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn entry_key(descriptor: &ContextProgramDescriptor) -> (String, String, String) {
     (
         descriptor.extension.clone(),
@@ -150,7 +135,7 @@ pub(crate) fn validate_snapshot(snapshot: &ContextProgramSnapshot) -> Result<()>
         }
         registry::validate_extension_id(extension)?;
         registry::validate_local_id(id)?;
-        validate_implementation_revision(revision)?;
+        registry::validate_implementation_revision(revision)?;
     }
     Ok(())
 }
@@ -165,7 +150,7 @@ pub(crate) fn register_in<P: ContextProgram + 'static>(
 ) -> Result<ContextProgramKey<P>> {
     registry::validate_extension_id(extension)?;
     registry::validate_local_id(id)?;
-    validate_implementation_revision(implementation_revision)?;
+    registry::validate_implementation_revision(implementation_revision)?;
     if contract_version == 0 {
         return Err(Error::Config(
             "ContextProgram contract version must be positive".into(),

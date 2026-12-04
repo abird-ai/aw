@@ -52,13 +52,87 @@ impl NativeDefinition {
     }
 }
 
+/// Owner-issued implementation and contract identity, independent of publication revisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriverVersion {
+    implementation_revision: String,
+    contract_version: u32,
+}
+
+impl DriverVersion {
+    pub fn new(implementation_revision: impl Into<String>, contract_version: u32) -> Result<Self> {
+        let implementation_revision = implementation_revision.into();
+        validate_implementation_revision(&implementation_revision)?;
+        if contract_version == 0 {
+            return Err(Error::Config(
+                "driver contract version must be positive".into(),
+            ));
+        }
+        Ok(Self {
+            implementation_revision,
+            contract_version,
+        })
+    }
+
+    pub fn implementation_revision(&self) -> &str {
+        &self.implementation_revision
+    }
+
+    pub const fn contract_version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
+/// A bare key leaves the new registration unversioned; `(key, version)` pins it.
+#[derive(Clone, Debug)]
+pub struct DriverRegistration<K> {
+    pub key: K,
+    pub component_version: Option<DriverVersion>,
+}
+
+impl<K> From<K> for DriverRegistration<K> {
+    fn from(key: K) -> Self {
+        Self {
+            key,
+            component_version: None,
+        }
+    }
+}
+
+impl<K> From<(K, DriverVersion)> for DriverRegistration<K> {
+    fn from((key, version): (K, DriverVersion)) -> Self {
+        Self {
+            key,
+            component_version: Some(version),
+        }
+    }
+}
+
+impl<'a> From<&'a String> for DriverRegistration<&'a str> {
+    fn from(id: &'a String) -> Self {
+        id.as_str().into()
+    }
+}
+
+impl<'a> From<(&'a String, DriverVersion)> for DriverRegistration<&'a str> {
+    fn from((id, version): (&'a String, DriverVersion)) -> Self {
+        (id.as_str(), version).into()
+    }
+}
+
 /// Proof of one insertion, not just its assigned name/revision (which a retry can reuse).
 /// Handles do not pin the implementation or publisher.
 #[derive(Debug)]
 pub(crate) struct DriverHandle<D, T> {
     pub(crate) descriptor: D,
-    registration: Arc<()>,
+    registration: Arc<Option<DriverVersion>>,
     implementation: PhantomData<fn() -> T>,
+}
+
+impl<D, T> DriverHandle<D, T> {
+    pub(crate) fn component_version(&self) -> Option<&DriverVersion> {
+        self.registration.as_ref().as_ref()
+    }
 }
 
 impl<D: Clone, T> Clone for DriverHandle<D, T> {
@@ -82,7 +156,7 @@ impl<D: Eq, T> Eq for DriverHandle<D, T> {}
 #[derive(Clone)]
 struct DriverEntry<D> {
     descriptor: D,
-    registration: Arc<()>,
+    registration: Arc<Option<DriverVersion>>,
     implementation: NativeDefinition,
 }
 
@@ -140,33 +214,33 @@ impl<D: Clone + Eq> DriverDefinitions<D> {
 
     pub(crate) fn register<T: Send + Sync + 'static>(
         &mut self,
-        key: DriverKey,
+        registration: DriverRegistration<DriverKey>,
         implementation: T,
         describe: impl FnOnce(&DriverKey, u64) -> D,
     ) -> Result<DriverHandle<D, T>> {
-        key.validate()?;
-        if self.entries.contains_key(&key) {
+        registration.key.validate()?;
+        if self.entries.contains_key(&registration.key) {
             return Err(Error::Conflict("driver definition is already registered"));
         }
         Self::check_count(self.entries.len() + 1)?;
         let revision = self.next_revision()?;
-        Ok(self.install(key, implementation, revision, describe))
+        Ok(self.install(registration, implementation, revision, describe))
     }
 
     fn install<T: Send + Sync + 'static>(
         &mut self,
-        key: DriverKey,
+        registration: DriverRegistration<DriverKey>,
         implementation: T,
         revision: u64,
         describe: impl FnOnce(&DriverKey, u64) -> D,
     ) -> DriverHandle<D, T> {
         let entry = DriverEntry {
-            descriptor: describe(&key, revision),
-            registration: Arc::new(()),
+            descriptor: describe(&registration.key, revision),
+            registration: Arc::new(registration.component_version),
             implementation: NativeDefinition::new(implementation),
         };
         let handle = entry.handle();
-        Arc::make_mut(&mut self.entries).insert(key, entry);
+        Arc::make_mut(&mut self.entries).insert(registration.key, entry);
         self.revision = revision;
         handle
     }
@@ -189,6 +263,7 @@ impl<D: Clone + Eq> DriverDefinitions<D> {
         &mut self,
         key: &DriverKey,
         handle: &DriverHandle<D, T>,
+        component_version: Option<DriverVersion>,
         implementation: U,
         describe: impl FnOnce(&DriverKey, u64) -> D,
         validate: impl FnOnce(&T, &U) -> Result<()>,
@@ -201,7 +276,15 @@ impl<D: Clone + Eq> DriverDefinitions<D> {
             validate(&user, &implementation)?;
         }
         previous.require_idle()?;
-        Ok(self.install(key.clone(), implementation, revision, describe))
+        Ok(self.install(
+            DriverRegistration {
+                key: key.clone(),
+                component_version,
+            },
+            implementation,
+            revision,
+            describe,
+        ))
     }
 
     pub(crate) fn exact<T>(
@@ -244,6 +327,26 @@ impl<D: Clone + Eq> DriverDefinitions<D> {
         self.revision = revision;
         Ok(revision)
     }
+}
+
+pub(crate) const MAX_IMPLEMENTATION_REVISION_BYTES: usize = 256;
+
+pub(crate) fn validate_token(value: &str, max_bytes: usize) -> Result<()> {
+    if value.is_empty()
+        || value.len() > max_bytes
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
+    {
+        return Err(Error::Config(
+            "native declaration requires a bounded nonempty ASCII identifier".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_implementation_revision(value: &str) -> Result<()> {
+    validate_token(value, MAX_IMPLEMENTATION_REVISION_BYTES)
 }
 
 pub(crate) const MAX_REGISTRATION_COMPONENT_BYTES: usize = 48;

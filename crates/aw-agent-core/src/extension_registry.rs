@@ -18,12 +18,13 @@ use crate::{
     vault_provider::{self, VaultProviderSnapshot},
     view::{self, ViewSnapshot},
     ContextProgram, ContextProgramDescriptor, ContextProgramKey, ContextProgramRegistry, DriverKey,
-    Error, EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistry, EventKey, EventPayload,
-    EventTypeDescriptor, EventTypeRegistry, Extension, HookDescriptor, HookKey, HookRegistry,
-    LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry, NativeStateKey,
-    Result, SandboxDriverHandle, SandboxDriverRegistry, SourceDriverHandle, SourceDriverRegistry,
-    SourceDriverSchemas, StateContract, StateDescriptor, StateRegistry, VaultProjection,
-    VaultProviderHandle, VaultProviderRegistry, View, ViewHandle, ViewRegistry,
+    DriverRegistration, Error, EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistry,
+    EventKey, EventPayload, EventTypeDescriptor, EventTypeRegistry, Extension, HookDescriptor,
+    HookKey, HookRegistry, LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey,
+    LoopStrategyRegistry, NativeStateKey, Result, SandboxDriverHandle, SandboxDriverRegistry,
+    SourceDriverHandle, SourceDriverRegistry, SourceDriverSchemas, StateContract, StateDescriptor,
+    StateRegistry, VaultProjection, VaultProviderHandle, VaultProviderRegistry, View, ViewHandle,
+    ViewRegistry,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::{Arc, Weak};
@@ -189,6 +190,15 @@ pub struct ExtensionRegistration<'a> {
     failed: bool,
 }
 
+impl DriverRegistration<&str> {
+    fn in_extension(self, extension: &str) -> Result<DriverRegistration<DriverKey>> {
+        Ok(DriverRegistration {
+            key: DriverKey::extension(extension, self.key)?,
+            component_version: self.component_version,
+        })
+    }
+}
+
 impl ExtensionRegistration<'_> {
     fn contribution<T>(&mut self, result: Result<T>) -> Result<T> {
         self.changed |= result.is_ok();
@@ -266,13 +276,13 @@ impl ExtensionRegistration<'_> {
         self.contribution(result)
     }
 
-    pub fn source_driver<T: Send + Sync + 'static>(
+    pub fn source_driver<'a, T: Send + Sync + 'static>(
         &mut self,
-        id: &str,
+        id: impl Into<DriverRegistration<&'a str>>,
         schemas: SourceDriverSchemas,
         implementation: T,
     ) -> Result<SourceDriverHandle<T>> {
-        let result = DriverKey::extension(self.extension, id).and_then(|driver| {
+        let result = id.into().in_extension(self.extension).and_then(|driver| {
             source_driver::register_in(
                 &mut self.snapshot.source_drivers,
                 driver,
@@ -283,24 +293,24 @@ impl ExtensionRegistration<'_> {
         self.contribution(result)
     }
 
-    pub fn sandbox_driver<T: Send + Sync + 'static>(
+    pub fn sandbox_driver<'a, T: Send + Sync + 'static>(
         &mut self,
-        id: &str,
+        id: impl Into<DriverRegistration<&'a str>>,
         implementation: T,
     ) -> Result<SandboxDriverHandle<T>> {
-        let result = DriverKey::extension(self.extension, id).and_then(|driver| {
+        let result = id.into().in_extension(self.extension).and_then(|driver| {
             sandbox_driver::register_in(&mut self.snapshot.sandbox_drivers, driver, implementation)
         });
         self.contribution(result)
     }
 
-    pub fn vault_provider<T: Send + Sync + 'static>(
+    pub fn vault_provider<'a, T: Send + Sync + 'static>(
         &mut self,
-        id: &str,
+        id: impl Into<DriverRegistration<&'a str>>,
         projections: Vec<VaultProjection>,
         implementation: T,
     ) -> Result<VaultProviderHandle<T>> {
-        let result = DriverKey::extension(self.extension, id).and_then(|provider| {
+        let result = id.into().in_extension(self.extension).and_then(|provider| {
             vault_provider::register_in(
                 &mut self.snapshot.vault_providers,
                 provider,

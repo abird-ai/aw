@@ -2,8 +2,9 @@
 //! Diagnostics are not driver authority or proof of external materialization.
 use crate::{db, Error, Inner, Result, SessionStore, StoreMode};
 use aw_agent_core::{
-    DriverArtifact, DriverKey, DriverSchemaPin, RetainedSourceArtifact, SourceDriverCompatibility,
-    SourceDriverHandle, SourceDriverRegistry, SourceDriverRegistryReader, SourceDriverSchemas,
+    DriverArtifact, DriverKey, DriverRegistration, DriverSchemaPin, RetainedSourceArtifact,
+    SourceDriverCompatibility, SourceDriverHandle, SourceDriverRegistry,
+    SourceDriverRegistryReader, SourceDriverSchemas,
 };
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -221,16 +222,18 @@ impl SessionStore {
 
     /// First replacement cut is deliberately dependency-free. A declared
     /// version range alone cannot prove recovery semantics for live data.
-    pub fn replace_source_driver<T: Send + Sync + 'static, U: Send + Sync + 'static>(
+    /// A versioned replacement supplies its own component pin, not its predecessor's.
+    pub fn replace_source_driver<'a, T: Send + Sync + 'static, U: Send + Sync + 'static>(
         &mut self,
-        handle: &SourceDriverHandle<T>,
+        handle: impl Into<DriverRegistration<&'a SourceDriverHandle<T>>>,
         schemas: SourceDriverSchemas,
         implementation: U,
         expected_revision: Option<u64>,
     ) -> Result<SourceDriverHandle<U>> {
+        let successor = handle.into();
         self.with_source_driver_maintenance(|tx, registry| {
-            require_unused_in(tx, registry, handle.driver())?;
-            registry.replace(handle, schemas, implementation, expected_revision)
+            require_unused_in(tx, registry, successor.key.driver())?;
+            registry.replace(successor, schemas, implementation, expected_revision)
         })
     }
 
@@ -238,17 +241,19 @@ impl SessionStore {
     /// the same concrete type. Neither a schema declaration nor a caller
     /// supplied success flag can admit retained custody. No durable writes
     /// or source effects, and no recovery-required status is cleared here.
-    pub fn replace_compatible_source_driver<T: SourceDriverCompatibility>(
+    pub fn replace_compatible_source_driver<'a, T: SourceDriverCompatibility>(
         &mut self,
-        handle: &SourceDriverHandle<T>,
+        handle: impl Into<DriverRegistration<&'a SourceDriverHandle<T>>>,
         schemas: SourceDriverSchemas,
         implementation: T,
         expected_revision: Option<u64>,
     ) -> Result<SourceDriverHandle<T>> {
+        let successor = handle.into();
+        let handle = successor.key;
         self.with_source_driver_maintenance(|tx, registry| {
             require_no_unresolved_mutation(tx)?;
             registry.replace_validated(
-                handle,
+                successor,
                 schemas,
                 implementation,
                 expected_revision,
@@ -384,9 +389,11 @@ mod tests {
             .source_driver_dependencies(&driver)
             .unwrap()
             .is_empty());
+        let v2 = aw_agent_core::DriverVersion::new("fixture:v2", 1).unwrap();
         let next = store
-            .replace_source_driver(&handle, schemas, 7u32, Some(rev))
+            .replace_source_driver((&handle, v2.clone()), schemas, 7u32, Some(rev))
             .unwrap();
+        assert_eq!(next.component_version(), Some(&v2));
         assert!(store
             .inner
             .source_drivers

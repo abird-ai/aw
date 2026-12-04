@@ -4,7 +4,7 @@ use crate::{
     extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
     registry::{DriverDefinitions, DriverHandle, StagedRegistry},
-    DriverKey, Error, Result,
+    DriverKey, DriverRegistration, DriverVersion, Error, Result,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Weak};
@@ -58,6 +58,10 @@ impl<T> Clone for VaultProviderHandle<T> {
 }
 
 impl<T> VaultProviderHandle<T> {
+    pub fn component_version(&self) -> Option<&DriverVersion> {
+        self.0.component_version()
+    }
+
     pub fn descriptor(&self) -> &VaultProviderDescriptor {
         &self.0.descriptor
     }
@@ -67,7 +71,7 @@ pub(crate) type VaultProviderSnapshot = DriverDefinitions<VaultProviderDescripto
 
 pub(crate) fn register_in<T: Send + Sync + 'static>(
     snapshot: &mut VaultProviderSnapshot,
-    provider: DriverKey,
+    provider: DriverRegistration<DriverKey>,
     mut projections: Vec<VaultProjection>,
     implementation: T,
 ) -> Result<VaultProviderHandle<T>> {
@@ -136,7 +140,7 @@ impl VaultProviderRegistry {
 
     pub fn register<T: Send + Sync + 'static>(
         &self,
-        provider: DriverKey,
+        provider: impl Into<DriverRegistration<DriverKey>>,
         projections: Vec<VaultProjection>,
         implementation: T,
     ) -> Result<VaultProviderHandle<T>> {
@@ -145,7 +149,7 @@ impl VaultProviderRegistry {
 
     pub fn register_if<T: Send + Sync + 'static>(
         &self,
-        provider: DriverKey,
+        provider: impl Into<DriverRegistration<DriverKey>>,
         projections: Vec<VaultProjection>,
         implementation: T,
         expected_revision: Option<u64>,
@@ -159,7 +163,7 @@ impl VaultProviderRegistry {
                 let mut next = current.clone();
                 let handle = register_in(
                     &mut next.vault_providers,
-                    provider,
+                    provider.into(),
                     projections,
                     implementation,
                 )?;

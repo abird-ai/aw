@@ -15,7 +15,6 @@ use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
 
 const MAX_STATE_DEFINITIONS: usize = 1024;
 const MAX_STATE_LABEL_BYTES: usize = 128;
-const MAX_STATE_REVISION_BYTES: usize = 256;
 
 /// Intended allocation/sharing dimension, not proof of instance isolation or
 /// compatible mutable writers. The original owner must bind actual instances.
@@ -39,30 +38,19 @@ pub struct StateContract {
     pub semantic_contract: String,
 }
 
-fn validate_token(value: &str, maximum: usize) -> Result<()> {
-    if value.is_empty()
-        || value.len() > maximum
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
-    {
-        return Err(Error::Config(
-            "State declaration requires bounded nonempty ASCII identifier tokens".into(),
-        ));
-    }
-    Ok(())
-}
-
 impl StateContract {
     /// Validate declaration syntax only; no owner method or authority is invoked.
     pub fn validate(&self) -> Result<()> {
         for value in [&self.owner, &self.namespace, &self.key] {
-            validate_token(value, MAX_STATE_LABEL_BYTES)?;
+            registry::validate_token(value, MAX_STATE_LABEL_BYTES)?;
         }
         if let StateScope::SharedService(service) = &self.scope {
-            validate_token(service, MAX_STATE_LABEL_BYTES)?;
+            registry::validate_token(service, MAX_STATE_LABEL_BYTES)?;
         }
-        validate_token(&self.semantic_contract, MAX_STATE_REVISION_BYTES)?;
+        registry::validate_token(
+            &self.semantic_contract,
+            registry::MAX_IMPLEMENTATION_REVISION_BYTES,
+        )?;
         if self.schema_version == 0 {
             return Err(Error::Config(
                 "State schema version must be positive".into(),
@@ -198,7 +186,7 @@ pub(crate) fn validate_snapshot(snapshot: &StateDefinitionSnapshot) -> Result<()
         }
         registry::validate_extension_id(extension)?;
         registry::validate_local_id(id)?;
-        validate_token(revision, MAX_STATE_REVISION_BYTES)?;
+        registry::validate_implementation_revision(revision)?;
         descriptor.contract.validate()?;
     }
     Ok(())
@@ -215,7 +203,7 @@ pub(crate) fn register_in<T: Send + Sync + 'static>(
 ) -> Result<NativeStateKey<T>> {
     registry::validate_extension_id(extension)?;
     registry::validate_local_id(id)?;
-    validate_token(implementation_revision, MAX_STATE_REVISION_BYTES)?;
+    registry::validate_implementation_revision(implementation_revision)?;
     contract.validate()?;
     if contract_version == 0 {
         return Err(Error::Config(

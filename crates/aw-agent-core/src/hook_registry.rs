@@ -14,7 +14,6 @@ use crate::{
 use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
 
 const MAX_HOOK_DEFINITIONS: usize = 1024;
-const MAX_IMPLEMENTATION_REVISION_BYTES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookDescriptor {
@@ -96,20 +95,6 @@ pub(crate) struct HookSnapshot {
     entries: BTreeMap<(String, String, String), HookEntry>,
 }
 
-fn validate_implementation_revision(value: &str) -> Result<()> {
-    if value.is_empty()
-        || value.len() > MAX_IMPLEMENTATION_REVISION_BYTES
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
-    {
-        return Err(Error::Config(
-            "Hook implementation revision requires 1..256 ASCII identifier bytes".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn entry_key(descriptor: &HookDescriptor) -> (String, String, String) {
     (
         descriptor.extension.clone(),
@@ -149,7 +134,7 @@ pub(crate) fn validate_snapshot(snapshot: &HookSnapshot) -> Result<()> {
         }
         registry::validate_extension_id(extension)?;
         registry::validate_local_id(id)?;
-        validate_implementation_revision(revision)?;
+        registry::validate_implementation_revision(revision)?;
     }
     Ok(())
 }
@@ -164,7 +149,7 @@ pub(crate) fn register_in<H: Extension + 'static>(
 ) -> Result<HookKey<H>> {
     registry::validate_extension_id(extension)?;
     registry::validate_local_id(id)?;
-    validate_implementation_revision(implementation_revision)?;
+    registry::validate_implementation_revision(implementation_revision)?;
     if schema_version == 0 {
         return Err(Error::Config("Hook schema version must be positive".into()));
     }

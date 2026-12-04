@@ -13,7 +13,6 @@ use crate::{
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 const MAX_LOOP_STRATEGY_DEFINITIONS: usize = 1024;
-const MAX_IMPLEMENTATION_REVISION_BYTES: usize = 256;
 
 /// Immutable scheduling of the original Agent loop, never a replacement engine.
 /// Budgets, tool grants, effect classification and receipts retain their owners.
@@ -112,20 +111,6 @@ pub(crate) struct LoopStrategySnapshot {
     entries: BTreeMap<(String, String, String), LoopStrategyEntry>,
 }
 
-fn validate_implementation_revision(value: &str) -> Result<()> {
-    if value.is_empty()
-        || value.len() > MAX_IMPLEMENTATION_REVISION_BYTES
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
-    {
-        return Err(Error::Config(
-            "LoopStrategy implementation revision requires 1..256 ASCII identifier bytes".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn entry_key(descriptor: &LoopStrategyDescriptor) -> (String, String, String) {
     (
         descriptor.extension.clone(),
@@ -167,7 +152,7 @@ pub(crate) fn validate_snapshot(snapshot: &LoopStrategySnapshot) -> Result<()> {
         }
         registry::validate_extension_id(extension)?;
         registry::validate_local_id(id)?;
-        validate_implementation_revision(revision)?;
+        registry::validate_implementation_revision(revision)?;
     }
     Ok(())
 }
@@ -182,7 +167,7 @@ pub(crate) fn register_in(
 ) -> Result<LoopStrategyKey> {
     registry::validate_extension_id(extension)?;
     registry::validate_local_id(id)?;
-    validate_implementation_revision(implementation_revision)?;
+    registry::validate_implementation_revision(implementation_revision)?;
     if contract_version == 0 {
         return Err(Error::Config(
             "LoopStrategy contract version must be positive".into(),

@@ -8,7 +8,7 @@ use crate::{
     extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
     registry::{self, DriverDefinitions, DriverHandle, StagedRegistry},
-    Error, Result,
+    DriverRegistration, DriverVersion, Error, Result,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -860,6 +860,10 @@ impl<T> PartialEq for SourceDriverHandle<T> {
 impl<T> Eq for SourceDriverHandle<T> {}
 
 impl<T> SourceDriverHandle<T> {
+    pub fn component_version(&self) -> Option<&DriverVersion> {
+        self.0.component_version()
+    }
+
     pub fn driver(&self) -> &DriverKey {
         &self.0.descriptor.driver
     }
@@ -891,7 +895,7 @@ fn describe(
 
 pub(crate) fn register_in<T: Send + Sync + 'static>(
     snapshot: &mut SourceDriverSnapshot,
-    driver: DriverKey,
+    driver: DriverRegistration<DriverKey>,
     schemas: SourceDriverSchemas,
     implementation: T,
 ) -> Result<SourceDriverHandle<T>> {
@@ -948,7 +952,7 @@ impl SourceDriverRegistry {
 
     pub fn register<T: Send + Sync + 'static>(
         &self,
-        driver: DriverKey,
+        driver: impl Into<DriverRegistration<DriverKey>>,
         schemas: SourceDriverSchemas,
         implementation: T,
     ) -> Result<SourceDriverHandle<T>> {
@@ -957,7 +961,7 @@ impl SourceDriverRegistry {
 
     pub fn register_if<T: Send + Sync + 'static>(
         &self,
-        driver: DriverKey,
+        driver: impl Into<DriverRegistration<DriverKey>>,
         schemas: SourceDriverSchemas,
         implementation: T,
         expected_revision: Option<u64>,
@@ -967,8 +971,12 @@ impl SourceDriverRegistry {
             |current, _| {
                 current.source_drivers.require_revision(expected_revision)?;
                 let mut next = current.clone();
-                let handle =
-                    register_in(&mut next.source_drivers, driver, schemas, implementation)?;
+                let handle = register_in(
+                    &mut next.source_drivers,
+                    driver.into(),
+                    schemas,
+                    implementation,
+                )?;
                 Ok((next, handle))
             },
             |next| next.source_drivers.validate(),
@@ -1008,9 +1016,9 @@ impl SourceDriverRegistry {
 
     /// Atomic quiescent replacement, never remove/register piecemeal.
     /// Durable dependency semantics are the attached Store's responsibility.
-    pub fn replace<T: Send + Sync + 'static, U: Send + Sync + 'static>(
+    pub fn replace<'a, T: Send + Sync + 'static, U: Send + Sync + 'static>(
         &mut self,
-        handle: &SourceDriverHandle<T>,
+        handle: impl Into<DriverRegistration<&'a SourceDriverHandle<T>>>,
         schemas: SourceDriverSchemas,
         implementation: U,
         expected_revision: Option<u64>,
@@ -1027,14 +1035,18 @@ impl SourceDriverRegistry {
     /// Validate the exact candidate under the same exclusive staged CAS as
     /// replacement. The attached Store supplies its original custody scan;
     /// no reader or implementation user can enter between scan and publish.
-    pub fn replace_validated<T: Send + Sync + 'static, U: Send + Sync + 'static>(
+    pub fn replace_validated<'a, T: Send + Sync + 'static, U: Send + Sync + 'static>(
         &mut self,
-        handle: &SourceDriverHandle<T>,
+        handle: impl Into<DriverRegistration<&'a SourceDriverHandle<T>>>,
         schemas: SourceDriverSchemas,
         implementation: U,
         expected_revision: Option<u64>,
         validate: impl FnOnce(&T, &U) -> Result<()>,
     ) -> Result<SourceDriverHandle<U>> {
+        let DriverRegistration {
+            key: handle,
+            component_version,
+        } = handle.into();
         schemas.validate()?;
         let owner = self.exclusive_owner()?;
         let stage = owner.stage(
@@ -1045,6 +1057,7 @@ impl SourceDriverRegistry {
                 let handle = next.source_drivers.replace_validated(
                     handle.driver(),
                     &handle.0,
+                    component_version,
                     implementation,
                     describe(schemas),
                     validate,
@@ -1144,8 +1157,13 @@ mod tests {
         let driver = DriverKey::builtin("git").unwrap();
         let root = ExtensionRegistry::new();
         let mut registry = root.source_drivers();
+        let version = DriverVersion::new("git-v1", 1).unwrap();
         let first = registry
-            .register(driver.clone(), v1_schemas(), GitV1("first"))
+            .register(
+                (driver.clone(), version.clone()),
+                v1_schemas(),
+                GitV1("first"),
+            )
             .unwrap();
         let held = root.snapshot().unwrap();
         root.event_types()
@@ -1181,6 +1199,7 @@ mod tests {
         assert!(registry.remove(&first, Some(rev)).is_err());
         drop(clone);
         let reader = registry.reader().unwrap();
+        let recovered = reader.handle::<GitV1>(&driver).unwrap();
         assert!(registry
             .replace(&first, v1_schemas(), GitV2("new"), Some(rev))
             .is_err());
@@ -1205,6 +1224,10 @@ mod tests {
             .replace(&first, v1_schemas(), GitV2("new"), Some(rev))
             .unwrap();
         assert_eq!(registry.revision().unwrap(), rev + 1);
+        assert_eq!(
+            (recovered.component_version(), next.component_version()),
+            (Some(&version), None)
+        );
         let reader = registry.reader().unwrap();
         assert!(reader.get(&first).is_err());
         assert_eq!(reader.get(&next).unwrap().as_ref(), &GitV2("new"));
