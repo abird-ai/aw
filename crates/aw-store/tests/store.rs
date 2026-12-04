@@ -818,14 +818,33 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
             )
             .unwrap();
         let (_, journal) = store.activate(&actor, child, branch_id).unwrap();
-        journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "participant policy task".into(),
-                identity: participant_identity.clone(),
-            })
-            .await
+        let start = TurnStart {
+            turn_id: 1,
+            prompt: "participant policy task".into(),
+            identity: participant_identity.clone(),
+        };
+        // Exact self-pay dispatch does not select native behavior for this child.
+        let unselected = HarnessExecutionPin {
+            revision: "hrev_parent".into(),
+            digest: "0".repeat(64),
+            binding_revision: 1,
+        };
+        assert!(matches!(
+            journal.begin_with_harness(start.clone(), unselected).await,
+            Err(Error::Conflict("operation has no exact harness selection"))
+        ));
+        let fact = store
+            .actor_input_fact(&actor, child, &input.request_id)
             .unwrap();
+        assert_eq!(fact.admission, input);
+        assert_eq!(fact.state, InputAdmissionState::Dispatching);
+        assert!(matches!(
+            reserve(1),
+            Err(Error::Denied(
+                "participant reservation requires an active child Turn"
+            ))
+        ));
+        journal.begin(start).await.unwrap();
         assert!(matches!(reserve(1), Err(Error::Denied(_))));
         journal
             .append(
