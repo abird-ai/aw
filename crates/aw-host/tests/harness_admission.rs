@@ -1,5 +1,8 @@
 #![cfg(all(feature = "harness", feature = "service", unix))]
 
+#[path = "harness_admission/cold_state.rs"]
+mod cold_state;
+
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
     publication, AccountDescriptor, Agent, AgentOptions, CompletionMeta, ContextFuture,
