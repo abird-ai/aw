@@ -730,28 +730,75 @@ impl Serialize for Request {
         output.end()
     }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRequest<M, P = Box<serde_json::value::RawValue>> {
+    v: u16,
+    id: RequestId,
+    #[serde(default)]
+    operation_key: Option<OperationKey>,
+    method: M,
+    // Do not normalize duplicate parameter fields through an intermediate Value.
+    params: P,
+}
+impl<M, P: std::ops::Deref<Target = serde_json::value::RawValue>> RawRequest<M, P> {
+    fn into_request(self, method: Method) -> Result<Request, ValidationError> {
+        if self.v != VERSION {
+            return Err(ValidationError("unsupported control version"));
+        }
+        let call = Call::decode_params(method, &self.params)
+            .map_err(|_| ValidationError("invalid closed control params"))?;
+        Request::new(self.id, call, self.operation_key)
+    }
+}
 impl<'de> Deserialize<'de> for Request {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Raw {
-            v: u16,
-            id: RequestId,
-            #[serde(default)]
-            operation_key: Option<OperationKey>,
-            method: Method,
-            // Retain the original JSON, including duplicate parameter fields;
-            // routing through Value first would silently discard duplicates.
-            params: Box<serde_json::value::RawValue>,
-        }
-        let raw = Raw::deserialize(deserializer)?;
-        if raw.v != VERSION {
-            return Err(serde::de::Error::custom("unsupported control version"));
-        }
-        let call =
-            Call::decode_params(raw.method, &raw.params).map_err(serde::de::Error::custom)?;
-        Self::new(raw.id, call, raw.operation_key).map_err(serde::de::Error::custom)
+        let raw = RawRequest::<Method>::deserialize(deserializer)?;
+        let method = raw.method;
+        raw.into_request(method).map_err(serde::de::Error::custom)
     }
+}
+
+/// A valid incoming v2 envelope does not imply that this build implements the
+/// requested operation. Unknown methods retain *only* their transport ID: there
+/// is no executable call or receipt. The ordinary typed client remains closed.
+#[derive(Debug)]
+pub enum IncomingError {
+    Invalid(ValidationError),
+    Unsupported(RequestId),
+}
+impl From<ValidationError> for IncomingError {
+    fn from(err: ValidationError) -> Self {
+        Self::Invalid(err)
+    }
+}
+
+fn valid_method_name(s: &str) -> bool {
+    s.len() <= 128
+        && s.contains('.')
+        && s.split('.').all(|part| {
+            part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+}
+
+/// Classify a bounded server-side frame before selecting a dispatcher. Never
+/// downgrade an unimplemented v2 operation into an unrelated legacy method.
+pub fn decode_incoming(bytes: &[u8]) -> Result<Request, IncomingError> {
+    if bytes.is_empty() || bytes.len() > MAX_REQUEST_BYTES {
+        return Err(ValidationError("control request frame outside bounds").into());
+    }
+    let raw: RawRequest<String, &serde_json::value::RawValue> = serde_json::from_slice(bytes)
+        .map_err(|_| ValidationError("invalid closed control request"))?;
+    if let Some(method) = Method::ALL.into_iter().find(|m| m.as_str() == raw.method) {
+        return raw.into_request(method).map_err(Into::into);
+    }
+    if raw.v != VERSION || !valid_method_name(&raw.method) || !raw.params.get().starts_with('{') {
+        return Err(ValidationError("invalid control version, method or parameters").into());
+    }
+    Err(IncomingError::Unsupported(raw.id))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -848,17 +895,7 @@ impl Capabilities {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.methods.is_empty()
             || self.methods.len() > 64
-            || self.methods.iter().any(|name| {
-                name.len() > 128
-                    || !name.contains('.')
-                    || name.split('.').any(|part| {
-                        part.is_empty()
-                            || !part.as_bytes()[0].is_ascii_lowercase()
-                            || !part.bytes().all(|byte| {
-                                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
-                            })
-                    })
-            })
+            || self.methods.iter().any(|name| !valid_method_name(name))
             || self
                 .methods
                 .iter()

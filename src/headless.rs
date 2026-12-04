@@ -758,9 +758,18 @@ fn stdin_reader<R: Read + Send + 'static>(
         // original bytes so duplicate/unknown fields cannot disappear through
         // an intermediate JSON Value before a mutation reaches its owner.
         if !line.1 {
-            if let Ok(request) = aw_control::decode_request(&line.0) {
+            let incoming = match aw_control::decode_incoming(&line.0) {
+                Ok(request) => Some(Ok(request)),
+                Err(aw_control::IncomingError::Unsupported(id)) => Some(Err(id)),
+                Err(aw_control::IncomingError::Invalid(_)) => None,
+            };
+            if let Some(incoming) = incoming {
                 use aw_control::{ControlError, EffectState, ErrorCode, Response};
-                let (rejection, exhausted) = if seen.contains(request.id.as_str()) {
+                let id = match &incoming {
+                    Ok(request) => &request.id,
+                    Err(id) => id,
+                };
+                let (rejection, exhausted) = if seen.contains(id.as_str()) {
                     (
                         Some((ErrorCode::InvalidArgument, "duplicate request ID")),
                         false,
@@ -771,27 +780,32 @@ fn stdin_reader<R: Read + Send + 'static>(
                         true,
                     )
                 } else {
-                    seen.insert(request.id.as_str().to_owned());
+                    seen.insert(id.as_str().to_owned());
                     (None, false)
                 };
-                let response = if let Some((code, message)) = rejection {
+                let error = |id, code, message| {
                     Response::error(
-                        request.id,
+                        id,
                         ControlError::new(code, message, EffectState::NotStarted)
                             .expect("bounded static control error"),
                     )
-                } else if let Some(port) = &ports.control {
-                    dispatch_control(port.as_ref(), &mut control_runtime, request)
+                };
+                let response = if let Some((code, message)) = rejection {
+                    error(id.clone(), code, message)
                 } else {
-                    Response::error(
-                        request.id,
-                        ControlError::new(
+                    match (incoming, &ports.control) {
+                        (Ok(request), Some(port)) => {
+                            dispatch_control(port.as_ref(), &mut control_runtime, request)
+                        }
+                        (Ok(request), None) => error(
+                            request.id,
                             ErrorCode::Unsupported,
                             "control v2 unavailable on this host",
-                            EffectState::NotStarted,
-                        )
-                        .expect("bounded static control error"),
-                    )
+                        ),
+                        (Err(id), _) => {
+                            error(id, ErrorCode::Unsupported, "control method not implemented")
+                        }
+                    }
                 };
                 if tx.send(Inbound::ControlResult(response)).is_err() || exhausted {
                     break;
@@ -1708,6 +1722,33 @@ mod r12_protocol_tests {
             "unbound stdio must never permit raw Actor, checkpoint or Vault authority"
         );
         assert_eq!(frames.iter().filter(|v| v["type"] == "started").count(), 1);
+    }
+    #[test]
+    fn absent_v2_engine_keeps_request_identity_without_legacy_fallback() {
+        let mut fake = Fake {
+            turns: vec![],
+            calls: 0,
+        };
+        let lines=[
+            r#"{"v":2,"id":"absent","method":"experiments.compare","operation_key":"not-started","params":{}}"#,
+            r#"{"v":2,"id":"absent","method":"system.describe","params":{}}"#,
+            r#"{"v":1,"id":"old","method":"get_state","params":{}}"#,
+        ].join("\n")+"\n";
+        let mut bytes = Vec::new();
+        serve_stdio(&mut fake, Cursor::new(lines), &mut bytes, false).unwrap();
+        let rows: Vec<Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(fake.calls, 0);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1]["id"], "absent");
+        assert_eq!(rows[1]["v"], 2);
+        assert_eq!(rows[1]["error"]["code"], "unsupported");
+        assert_eq!(rows[1]["error"]["effect_state"], "not_started");
+        assert_eq!(rows[2]["error"]["code"], "invalid_argument");
+        assert_eq!(rows[3]["id"], "old");
     }
     #[test]
     fn oversize_frame_is_rejected_but_next_valid_request_still_works_without_extra_memory() {
