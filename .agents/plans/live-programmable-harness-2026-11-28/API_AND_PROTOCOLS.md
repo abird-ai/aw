@@ -160,9 +160,9 @@ An immutable origin locator is atomically recorded with original custody, withou
 another outcome state machine or schema migration. New locators are capped at
 8192 per origin Session; existing replay remains available. Lookup reuses the
 Session audit index and is a scan within that Session, not a constant-time key
-index. These are current native results; the generic `OperationReceipt<T>`,
-operation references and the remaining domain schemas remain targets. Read-only
-lookup by the original operation key is implemented below.
+index. Existing v2 methods retain these native result shapes. The public
+`OperationReceipt<T>` read projection uses the original operation key and bound
+origin as described in §5; it does not change the wire method or re-key a receipt.
 
 ### Implemented shared control and attached stdio subset
 
@@ -842,8 +842,9 @@ its first run implicitly. Shutdown does not delete durable Agent resources or
 claim remote effects/billing stopped merely because the local host exited.
 Dropping an attached client detaches observation and does not shut down the host.
 
-The low-level Service/wire APIs retain their `OperationReceipt<T>` results.
-SDK Agent/Candidate/ExperimentRun values retain the original receipt and key;
+Existing Service/wire APIs retain their domain-specific results. The attached
+SDK can project `operations.get` as `OperationReceipt<OperationView>` without a
+mutation. The proposed richer SDK Agent/Candidate/ExperimentRun values retain the original receipt and key;
 they are client references, not additional execution or authority objects.
 Candidate.revision() exposes the exact durable revision, and readiness remains
 inspectable even when its optional native implementation closure is absent.
@@ -1287,7 +1288,7 @@ constructor receipt or introduces the minimal missing record in that owner.
 pub struct OperationReceipt<T> {
     pub operation_ref: OperationRef,
     pub disposition: Disposition,
-    pub execution_ref: Option<ExecutionRef>,
+    pub execution_ref: Option<ResolvedExecutionRef>,
     pub value: Option<T>,
     pub observation: Option<ObservationCursor>,
 }
@@ -1296,6 +1297,14 @@ pub enum Disposition {
     NotStarted, Accepted, Running, Applied, Failed, Cancelled, Unknown, Compacted,
 }
 ```
+
+`OperationRef` is `{ origin_agent_ref, operation_key }` in the same authenticated
+host and caller namespace, not an independently issued ID or grant. Use
+`StdioClient::operation_receipt(&reference)` on the bound connection: it checks
+the origin before the existing `operations.get` read, returns `None` if no
+receipt was observed and otherwise preserves the complete domain value. A
+settled Queue submission can identify its allocated Turn; a cancellation target
+alone cannot. No general compaction tombstone is synthesized.
 
 Dispositions describe the original operation. Accepted means its original owner
 accepted or queued the work; it does not imply an admitted Turn or successful
@@ -1312,7 +1321,7 @@ payload is no longer available.
   "result": {
     "method": "harnesses.activate",
     "value": {
-      "operation_ref": "operation:harness-activation:71",
+      "operation_ref": { "origin_agent_ref": "/d:personal/i:alice/p:repo/a:main", "operation_key": "activate:71" },
       "disposition": "applied",
       "value": {
         "binding": {
@@ -1327,8 +1336,11 @@ payload is no longer available.
 }
 ```
 
-The result envelope always carries its method discriminator and typed value.
-For this target mutation, that value is the serialized OperationReceipt<T>;
+The example illustrates a **target** receipt, not the current `harnesses.activate`
+response (which returns the original `HarnessActivationReceipt`). For the 12
+keyed, data-only catalog declarations the success schema wraps the domain value
+in `OperationReceipt<T>`. The result envelope carries its method discriminator;
+for a wrapped method its value is the serialized receipt;
 optional absent fields are omitted. Read-only results carry their domain value
 without a new receipt. Send/cancel currently project their original Queue/Control
 receipts directly. The deliberate CAS-only Agent state methods return current
@@ -3532,7 +3544,9 @@ revision from installed definitions. Missing code or required external startup
 returns unavailable; never choose a different revision or silently run effects.
 A durable revision remains inspectable independently.
 
-The one native prepare operation returns OperationReceipt<Preparation>:
+**Current native profile:** `Harnesses::prepare_native(context, key, definition, installed)` uses one request admission and the original keyed Store prepare. It resolves the exact stored candidate and rechecks the original key and caller before returning `Preparation<T>`. `prepared()` borrows the optional native closure; `portable_receipt()` projects the same key, bound origin, original `HarnessPrepareReceipt`, and either `ready` or `unavailable` with canonical missing pins. The receipt’s `Applied` is the metadata publication, not activation. On replay the receipt is stable; readiness describes the supplied inventory now. No executable hint is issued. A later resolution error cannot erase the publication. V2 `harnesses.prepare` retains its metadata-only result.
+
+The target spelling for the enriched operation was:
 
 ```rust
 pub struct Preparation {

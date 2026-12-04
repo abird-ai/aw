@@ -21,7 +21,13 @@ With `aw-host` features `service,harness`, the installation itself implements
 An absent pin returns `Unavailable`, not another revision. Activation still
 rechecks the authorized candidate and binding before installation.
 
+## Bound a request without changing its grants
+
+A trusted embedding can pass `origin.for_request(&stop, deadline, &charge)` instead of `&origin` to a Service facet. Supply the original cancellation token, absolute Tokio deadline and shared admission callback. The Service charges once per public call, not once per Store read or observation wake. `Control::with_request_limits` binds the same window to an attached/MCP endpoint. Neither a wire parameter nor a reconnect renews that window. An expired watch detaches; it does not cancel the Agent. Once a mutation enters its owner, inspect its factual receipt rather than treating a timeout as permission to retry.
+
 ## Select a new Agent’s first revision
+
+A native embedding can call `service.harnesses().prepare_native(context, key, definition, &inventory)` to publish and resolve one exact candidate. `prepared()` is local custody only. `portable_receipt()` reports the original publication and current missing pins or readiness; it cannot be used to install code. Attached/MCP `harnesses.prepare` remains a metadata-only operation.
 
 On a persistent host with a compatible creator, `agents.create` accepts the exact revision from `harnesses.prepare`. For example, with a connected `aw_client::control::StdioClient`:
 
