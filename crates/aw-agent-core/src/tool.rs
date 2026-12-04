@@ -742,7 +742,7 @@ pub struct ToolBindingSnapshot {
 #[derive(Clone, Debug)]
 pub struct CapturedToolGrant {
     issuer: WeakToolBindingAuthority,
-    registration: Weak<()>,
+    registration: Weak<RegisteredTool>,
     actor: PrincipalId,
     binding: ToolBindingSnapshot,
 }
@@ -756,7 +756,7 @@ impl CapturedToolGrant {
         let view = authority.view()?;
         let entry = view.permitted_entry(actor, name)?;
         Ok(Self {
-            registration: Arc::downgrade(&entry.registration),
+            registration: Arc::downgrade(entry),
             binding: view.snapshot_of(actor, entry)?,
             issuer: authority.downgrade(),
             actor: actor.clone(),
@@ -775,7 +775,7 @@ impl CapturedToolGrant {
         if registry
             .tools
             .get(&self.binding.name)
-            .is_some_and(|entry| self.registration.as_ptr() == Arc::as_ptr(&entry.registration))
+            .is_some_and(|entry| self.registration.as_ptr() == Arc::as_ptr(entry))
         {
             Ok(())
         } else {
@@ -1049,14 +1049,12 @@ impl ToolPolicy {
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct RegisteredTool {
     tool: Arc<dyn Tool>,
     spec: ToolSpec,
     source: ToolSource,
     result_ceiling_bytes: usize,
     registered_revision: u64,
-    registration: Arc<()>,
     claim_route: Option<ToolClaimRoute>,
 }
 impl RegisteredTool {
@@ -1075,7 +1073,7 @@ impl RegisteredTool {
 }
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
-    pub(crate) tools: BTreeMap<String, RegisteredTool>,
+    pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
     revision: u64,
 }
 impl ToolRegistry {
@@ -1151,7 +1149,7 @@ impl ToolRegistry {
         let existing = self
             .tools
             .values()
-            .map(RegisteredTool::capability)
+            .map(|entry| entry.capability())
             .collect::<Result<Vec<_>>>()?;
         let mut descriptors = existing;
         descriptors.push(candidate);
@@ -1164,15 +1162,14 @@ impl ToolRegistry {
         let name = spec.name.clone();
         self.tools.insert(
             name.clone(),
-            RegisteredTool {
+            Arc::new(RegisteredTool {
                 tool,
                 spec,
                 source,
                 result_ceiling_bytes,
                 registered_revision: next_revision,
-                registration: Arc::new(()),
                 claim_route,
-            },
+            }),
         );
         self.revision = next_revision;
         Ok(name)
@@ -1258,8 +1255,8 @@ pub trait AuthoredReadRequest {
 pub struct AuthoredReadScope {
     authority: WeakToolBindingAuthority,
     parent: String,
-    parent_registration: Weak<()>,
-    targets: Box<[(String, Weak<()>)]>,
+    parent_registration: Weak<RegisteredTool>,
+    targets: Box<[(String, Weak<RegisteredTool>)]>,
     max_calls: u32,
 }
 impl AuthoredReadScope {
@@ -1286,14 +1283,15 @@ impl AuthoredReadScope {
     ) -> Result<()> {
         if !self.authority.belongs_to(authority)
             || self.parent != parent
-            || !registry.tools.get(parent).is_some_and(|entry| {
-                self.parent_registration.as_ptr() == Arc::as_ptr(&entry.registration)
-            })
+            || registry
+                .tools
+                .get(parent)
+                .is_none_or(|entry| self.parent_registration.as_ptr() != Arc::as_ptr(entry))
             || self.targets.iter().any(|(name, registration)| {
                 registry
                     .tools
                     .get(name)
-                    .is_none_or(|entry| registration.as_ptr() != Arc::as_ptr(&entry.registration))
+                    .is_none_or(|entry| registration.as_ptr() != Arc::as_ptr(entry))
             })
         {
             return Err(Error::Denied(
@@ -1309,7 +1307,7 @@ impl AuthoredReadScope {
 /// Omission changes neither registration, callability nor native retirement.
 #[derive(Clone)]
 pub struct ToolSelection {
-    entries: BTreeMap<String, RegisteredTool>,
+    entries: BTreeMap<String, Arc<RegisteredTool>>,
     authority: WeakToolBindingAuthority,
 }
 
@@ -1339,7 +1337,7 @@ impl ToolSelection {
             if !registry
                 .tools
                 .get(name)
-                .is_some_and(|current| Arc::ptr_eq(&current.registration, &selected.registration))
+                .is_some_and(|current| Arc::ptr_eq(current, selected))
             {
                 return Err(Error::Denied("selected Tool registration changed"));
             }
@@ -1744,7 +1742,7 @@ struct BindingView {
 }
 
 impl BindingView {
-    fn permitted_entry(&self, actor: &PrincipalId, name: &str) -> Result<&RegisteredTool> {
+    fn permitted_entry(&self, actor: &PrincipalId, name: &str) -> Result<&Arc<RegisteredTool>> {
         self.registry
             .tools
             .get(name)
@@ -1885,12 +1883,12 @@ impl ToolBindingAuthority {
                     "authored Read requires distinct native non-claim registrations",
                 ));
             }
-            selected.push((target.to_owned(), Arc::downgrade(&entry.registration)));
+            selected.push((target.to_owned(), Arc::downgrade(entry)));
         }
         Ok(Arc::new(AuthoredReadScope {
             authority: self.downgrade(),
             parent: parent.to_owned(),
-            parent_registration: Arc::downgrade(&parent_entry.registration),
+            parent_registration: Arc::downgrade(parent_entry),
             targets: selected.into_boxed_slice(),
             max_calls,
         }))
@@ -1982,7 +1980,7 @@ impl ToolBindingAuthority {
                             && entry.source.epoch == key.source_epoch
                             && binding_effect_key(&entry.spec.effect) == key.effect
                     })
-                    .map(|entry| Arc::as_ptr(&entry.registration))
+                    .map(Arc::as_ptr)
             };
             let generation = if let Some(existing) = previous
                 .get(&key)
@@ -2630,6 +2628,10 @@ mod binding_authority_tests {
                 .collect::<Vec<_>>(),
             ["one", "two"]
         );
+        assert!(Arc::ptr_eq(
+            &selected.entries["one"],
+            &registry.tools["one"]
+        ));
         assert!(authority.select_tools(&["one", "one"]).is_err());
         assert!(authority.select_tools(&["unknown"]).is_err());
         let empty = authority.select_tools(&[]).unwrap();
@@ -2647,7 +2649,7 @@ mod binding_authority_tests {
         assert!(empty.validate_for(&foreign, &registry).is_err());
 
         // Same names, revisions, schemas and even Tool Arcs cannot alias a new
-        // registration. The original registry clones retain their actual nonce.
+        // registration. Clones and selections share immutable entries and schemas.
         let mut replacement = ToolRegistry::default();
         replacement.register(one).unwrap();
         replacement.register(two).unwrap();
