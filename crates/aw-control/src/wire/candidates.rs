@@ -20,6 +20,106 @@ impl PrepareHarnessRequest {
     }
 }
 
+pub const MAX_HARNESS_LIST: u16 = 128;
+
+/// List the caller's candidates from one Agent in the current Project.
+/// Omitted scope selects the bound Agent. `after` is an exclusive digest,
+/// not a snapshot, revision locator or capability.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListHarnessesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_agent_ref: Option<AgentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = "^[0-9a-f]{64}$")))]
+    pub after: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = MAX_HARNESS_LIST)))]
+    pub limit: u16,
+}
+impl ListHarnessesRequest {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !(1..=MAX_HARNESS_LIST).contains(&self.limit) {
+            return Err(ValidationError("invalid harness page limit"));
+        }
+        self.after.as_deref().map(digest).transpose()?;
+        Ok(())
+    }
+}
+
+/// Index metadata only. Fetch the exact revision for its name and definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessSummary {
+    pub revision: HarnessRevisionRef,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessPage {
+    pub scope_agent_ref: AgentRef,
+    pub candidates: Vec<HarnessSummary>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub next_after: Option<String>,
+}
+impl HarnessPage {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.candidates.len() > usize::from(MAX_HARNESS_LIST)
+            || self
+                .candidates
+                .windows(2)
+                .any(|pair| pair[0].digest >= pair[1].digest)
+            || self
+                .next_after
+                .as_ref()
+                .is_some_and(|after| self.candidates.last().map(|row| &row.digest) != Some(after))
+        {
+            return Err(ValidationError(
+                "invalid harness page order or continuation",
+            ));
+        }
+        let mut revisions = BTreeSet::new();
+        for row in &self.candidates {
+            digest(&row.digest)?;
+            if !revisions.insert(&row.revision) {
+                return Err(ValidationError("repeated harness revision"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_for(&self, request: &ListHarnessesRequest) -> Result<(), ValidationError> {
+        self.validate()?;
+        self.validate_range(request)
+    }
+
+    pub(super) fn validate_range(
+        &self,
+        request: &ListHarnessesRequest,
+    ) -> Result<(), ValidationError> {
+        request.validate()?;
+        let limit = usize::from(request.limit);
+        if request
+            .scope_agent_ref
+            .as_ref()
+            .is_some_and(|scope| scope != &self.scope_agent_ref)
+            || self.candidates.len() > limit
+            || (self.next_after.is_some() && self.candidates.len() != limit)
+            || request
+                .after
+                .as_ref()
+                .zip(self.candidates.first())
+                .is_some_and(|(after, row)| &row.digest <= after)
+        {
+            return Err(ValidationError(
+                "harness page differs from requested scope or range",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -361,6 +461,48 @@ mod tests {
     }
 
     #[test]
+    fn discovery_checks_the_returned_scope_and_digest_range() {
+        let scope = AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap();
+        let list = ListHarnessesRequest {
+            scope_agent_ref: Some(scope.clone()),
+            after: Some("1".repeat(64)),
+            limit: 1,
+        };
+        let request = Request::new(
+            RequestId::new("page").unwrap(),
+            Call::HarnessesList(list),
+            None,
+        )
+        .unwrap();
+        let digest = "2".repeat(64);
+        let mut page = HarnessPage {
+            scope_agent_ref: scope.clone(),
+            candidates: vec![HarnessSummary {
+                revision: HarnessRevisionRef::new("hrev_original").unwrap(),
+                digest: digest.clone(),
+            }],
+            next_after: Some(digest),
+        };
+        let accepts = |page: &HarnessPage| {
+            Response::success(request.id.clone(), ResultValue::HarnessesList(page.clone()))
+                .validate_for(&request)
+                .is_ok()
+        };
+        assert!(accepts(&page));
+        page.next_after = None; // A full last page is valid.
+        assert!(accepts(&page));
+        page.scope_agent_ref = AgentRef::new("/d:local/i:alice/p:repo/a:peer").unwrap();
+        assert!(!accepts(&page));
+        page.scope_agent_ref = scope;
+        page.candidates[0].digest = "0".repeat(64);
+        assert!(!accepts(&page));
+        assert!(decode_request(
+            br#"{"v":2,"id":"p","method":"harnesses.list","params":{"limit":129}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
     fn candidate_contracts_preserve_exact_identity_and_local_fork_semantics() {
         let definition = definition().normalize().unwrap();
         let revision = HarnessRevisionRef::new("hrev_original").unwrap();
@@ -681,6 +823,7 @@ mod tests {
             assert_eq!(schema["required"], serde_json::json!(["agent_ref"]));
         }
         for method in [
+            Method::HarnessesList,
             Method::HarnessesGet,
             Method::HarnessesFork,
             Method::HarnessesDiff,

@@ -560,6 +560,16 @@ impl Harnesses<'_> {
         )
     }
 
+    /// Discover private candidate revisions without reading their definitions.
+    pub fn list(
+        &self,
+        context: &CallContext<'_>,
+        request: &aw_control::ListHarnessesRequest,
+    ) -> Result<aw_control::HarnessPage> {
+        self.store
+            .host_harness_list(context.caller, context.current_agent_ref, request)
+    }
+
     pub fn get(&self, context: &CallContext<'_>, revision: &str) -> Result<HarnessRevision> {
         self.store
             .host_harness_get(context.caller, context.current_agent_ref, revision)

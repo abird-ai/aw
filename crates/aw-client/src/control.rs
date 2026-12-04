@@ -23,13 +23,14 @@ use aw_control::{
     DeleteInputsRequest, DescribeRequest, DiffHarnessRequest, DiffHarnessResult, EditAgentRequest,
     EditInputRequest, ForkHarnessRequest, ForkHarnessResult, GetAgentRequest,
     GetHarnessBindingRequest, GetHarnessRequest, GetJobRequest, GetOperationRequest,
-    HarnessActivationReceipt, HarnessBindingLookup, HarnessPrepareReceipt, HarnessRevision,
-    HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission, InputText, JobLookup,
-    ListAgentAccessRequest, ListAgentsRequest, ListInputsRequest, ObservationOutcome, OperationKey,
-    OperationLookup, OperationView, Outcome, PrepareHarnessRequest, ReadInputRequest,
-    ReadObservationRequest, Request, RequestId, Response, ResultValue, SendInputsRequest,
-    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnRef,
-    WatchObservationRequest, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    HarnessActivationReceipt, HarnessBindingLookup, HarnessPage, HarnessPrepareReceipt,
+    HarnessRevision, HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission,
+    InputText, JobLookup, ListAgentAccessRequest, ListAgentsRequest, ListHarnessesRequest,
+    ListInputsRequest, ObservationOutcome, OperationKey, OperationLookup, OperationView, Outcome,
+    PrepareHarnessRequest, ReadInputRequest, ReadObservationRequest, Request, RequestId, Response,
+    ResultValue, SendInputsRequest, SendTextRequest, SetAgentAccessRequest,
+    SetAgentAdmissionRequest, SystemDescription, TurnRef, WatchObservationRequest,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -360,6 +361,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
+    /// List the caller's candidate metadata for one Agent (default: the bound origin).
+    /// Continue with `next_after` and the same scope. This does not read definitions.
+    pub async fn harnesses_list(&mut self, request: ListHarnessesRequest) -> Result<HarnessPage> {
+        match self.call(Call::HarnessesList(request), None).await? {
+            ResultValue::HarnessesList(page) => Ok(page),
+            _ => self.unexpected_result(),
+        }
+    }
+
     /// Read an exact immutable candidate under current owner authorization.
     pub async fn harnesses_get(
         &mut self,
@@ -585,22 +595,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         )
         .await
         .map_err(|_| Error::Timeout)??;
-        // Candidate preparation is scoped to the attached origin, including
-        // receipt recovery. Exact revision reads may legitimately have another
-        // authorized scope and are not restricted by this correlation check.
-        let candidate_scope = match &response.outcome {
-            Outcome::Result(ResultValue::HarnessesPrepare(receipt)) => {
-                Some(&receipt.scope_agent_ref)
+        // Only the attached connection knows the bound origin. Exact get/fork
+        // can read another authorized Agent's revision; a prepare receipt cannot.
+        let origin = &self.description.origin_agent_ref;
+        let scope_matches = match (&request.call, &response.outcome) {
+            (Call::HarnessesList(list), Outcome::Result(ResultValue::HarnessesList(page))) => {
+                &page.scope_agent_ref == list.scope_agent_ref.as_ref().unwrap_or(origin)
+                    && page.scope_agent_ref.project_ref() == origin.project_ref()
             }
-            Outcome::Result(ResultValue::OperationsGet(lookup)) => match &lookup.operation {
-                Some(OperationView::HarnessesPrepare(receipt)) => Some(&receipt.scope_agent_ref),
-                _ => None,
-            },
-            _ => None,
+            (_, Outcome::Result(ResultValue::HarnessesPrepare(receipt))) => {
+                &receipt.scope_agent_ref == origin
+            }
+            (_, Outcome::Result(ResultValue::OperationsGet(lookup))) => !matches!(
+                &lookup.operation, Some(OperationView::HarnessesPrepare(receipt)) if &receipt.scope_agent_ref != origin
+            ),
+            _ => true,
         };
-        if candidate_scope.is_some_and(|scope| scope != &self.description.origin_agent_ref) {
+        if !scope_matches {
             return Err(Error::Protocol(
-                "candidate receipt differs from the bound origin",
+                "candidate response differs from the bound scope",
             ));
         }
         // A validated application error is a complete response and does not

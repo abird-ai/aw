@@ -100,6 +100,15 @@ published Agent. Applied does not establish current runtime readiness. Inspect
 that receipt before deliberately recovering the exact request under the same
 key. The SDK never retries, activates from a read, or generates recovery keys.
 
+### Discover harness candidates
+
+`harnesses_list(ListHarnessesRequest)` lists the caller’s private candidate revisions
+for the attached origin or an authorized `scope_agent_ref` in the same Project.
+Use a `limit` of 1–128. Pass `next_after` as `after` with the same scope to continue
+in ascending digest order; null ends the listing. Use `harnesses_get(&revision)`
+for the definition, or `harnesses_binding(&agent_ref)` for the selected revision.
+A listed candidate need not be active.
+
 ### Inspect and edit Agent state
 
 `list(ListAgentsRequest)` reads one Project page of at most 256 visible Agents.

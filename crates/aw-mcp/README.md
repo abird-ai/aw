@@ -78,7 +78,7 @@ driver requests stop but does not join it.
 
 Discovery selects the supported methods from the shared typed catalog. Creation
 and close appear only when the host supplies the corresponding trusted capability.
-The five harness tools require a persistent Store.
+Harness discovery and authoring require a persistent Store.
 
 | MCP tool | AW method | Write identity |
 |---|---|---|
@@ -99,6 +99,7 @@ The five harness tools require a persistent Store.
 | `aw_inputs_delete` | `inputs.delete` | Operation key and expected plan revision |
 | `aw_inputs_send` | `inputs.send` | Operation key and expected plan revision |
 | `aw_harnesses_prepare` | `harnesses.prepare` | Required operation key |
+| `aw_harnesses_list` | `harnesses.list` | Read a page of private candidate metadata |
 | `aw_harnesses_get` | `harnesses.get` | Read immutable candidate |
 | `aw_harnesses_fork` | `harnesses.fork` | Read editable definition value |
 | `aw_harnesses_diff` | `harnesses.diff` | Read semantic difference |
@@ -169,7 +170,13 @@ instructions, typed settings and existing Budget limits. Schema and semantic
 validation are shared with native Rust. Publication stores metadata; it does
 not resolve code or activate an Agent.
 
-`aw_harnesses_get` reads that immutable revision. `aw_harnesses_fork` accepts
+`aw_harnesses_list` with `{"limit": 16}` lists the caller's private candidates
+for the bound Agent, including inactive revisions. Optionally select one authorized
+`scope_agent_ref` in the same Project. Each entry contains only `revision` and
+`digest`. To continue, pass `next_after` as `after` with the same scope; null
+means no more candidates. The page limit is 1–128.
+
+`aw_harnesses_get` reads an immutable revision. `aw_harnesses_fork` accepts
 a revision and optional `proposed_name`, returning a local editable definition
 without creating a draft. `aw_harnesses_diff` compares exact `before` and
 `after` revisions and returns changed fields, setting keys and components.

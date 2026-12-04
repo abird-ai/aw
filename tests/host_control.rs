@@ -1128,6 +1128,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         let tools = client.list_all_tools().await.unwrap();
         assert!(tools.iter().any(|tool| tool.name == "aw_inputs_read"));
         assert!(tools.iter().any(|tool| tool.name == "aw_harnesses_prepare"));
+        assert!(tools.iter().any(|tool| tool.name == "aw_harnesses_list"));
         assert!(!tools
             .iter()
             .any(|tool| tool.name == "aw_harnesses_activate"));
@@ -1144,6 +1145,32 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .await,
         )
         .unwrap();
+        // Neither candidate is bound; discover both in digest order without a receipt key.
+        let mut expected = [&candidate_receipt, &variant_receipt];
+        expected.sort_unstable_by_key(|receipt| &receipt.digest);
+        let mut after = None;
+        for (index, expected) in expected.into_iter().enumerate() {
+            let page: aw_control::HarnessPage = serde_json::from_value(
+                mcp_call(
+                    client.peer(),
+                    "aw_harnesses_list",
+                    serde_json::json!({"after": after, "limit": 1}),
+                )
+                .await,
+            )
+            .unwrap();
+            assert_eq!(page.scope_agent_ref, agent_ref);
+            let [summary] = page.candidates.as_slice() else {
+                panic!("expected one harness per page")
+            };
+            assert_eq!(summary.revision, expected.revision);
+            assert_eq!(summary.digest, expected.digest);
+            assert_eq!(
+                page.next_after.as_ref(),
+                (index == 0).then_some(&summary.digest)
+            );
+            after = page.next_after;
+        }
         for (name, params) in [
             (
                 "aw_harnesses_binding",
@@ -1666,10 +1693,22 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .await
             .unwrap();
         assert_eq!(replay, input_sent);
-        let stored_candidate = client
-            .harnesses_get(&candidate_receipt.revision)
+        let page = client
+            .harnesses_list(aw_control::ListHarnessesRequest {
+                scope_agent_ref: Some(agent_ref.clone()),
+                after: None,
+                limit: 16,
+            })
             .await
             .unwrap();
+        assert_eq!(page.scope_agent_ref, agent_ref);
+        assert!(page.next_after.is_none());
+        let summary = page
+            .candidates
+            .iter()
+            .find(|candidate| candidate.digest == candidate_receipt.digest)
+            .expect("discover inactive candidate without its revision");
+        let stored_candidate = client.harnesses_get(&summary.revision).await.unwrap();
         assert_eq!(stored_candidate, candidate_view);
         let binding = client.harnesses_binding(&agent_ref).await.unwrap();
         assert_eq!(binding.agent_ref, agent_ref);

@@ -312,6 +312,7 @@ where
             && matches!(
                 &request.call,
                 Call::HarnessesPrepare(_)
+                    | Call::HarnessesList(_)
                     | Call::HarnessesGet(_)
                     | Call::HarnessesFork(_)
                     | Call::HarnessesDiff(_)
@@ -336,6 +337,7 @@ where
                         !matches!(
                             method.as_str(),
                             "harnesses.prepare"
+                                | "harnesses.list"
                                 | "harnesses.get"
                                 | "harnesses.fork"
                                 | "harnesses.diff"
@@ -595,6 +597,12 @@ where
                     .map(ResultValue::HarnessesPrepare)
                     .map_err(|error| host_error(error, EffectState::Unknown))
             }
+            Call::HarnessesList(params) => self
+                .service
+                .harnesses()
+                .list(&context, params)
+                .map(ResultValue::HarnessesList)
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::HarnessesGet(params) => self
                 .service
                 .harnesses()

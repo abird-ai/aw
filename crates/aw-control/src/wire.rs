@@ -4,8 +4,9 @@ pub mod harness;
 pub use candidates::{
     ActivateHarnessRequest, DiffHarnessRequest, DiffHarnessResult, ForkHarnessRequest,
     ForkHarnessResult, GetHarnessBindingRequest, GetHarnessRequest, HarnessActivationBoundary,
-    HarnessActivationReceipt, HarnessBinding, HarnessBindingLookup, HarnessPrepareReceipt,
-    HarnessRevision, PrepareHarnessRequest,
+    HarnessActivationReceipt, HarnessBinding, HarnessBindingLookup, HarnessPage,
+    HarnessPrepareReceipt, HarnessRevision, HarnessSummary, ListHarnessesRequest,
+    PrepareHarnessRequest, MAX_HARNESS_LIST,
 };
 mod inputs;
 mod observation;
@@ -94,6 +95,8 @@ pub enum Method {
     InputsSend,
     #[serde(rename = "harnesses.prepare")]
     HarnessesPrepare,
+    #[serde(rename = "harnesses.list")]
+    HarnessesList,
     #[serde(rename = "harnesses.get")]
     HarnessesGet,
     #[serde(rename = "harnesses.fork")]
@@ -107,7 +110,7 @@ pub enum Method {
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::SystemDescribe,
         Self::AgentsGet,
         Self::AgentsList,
@@ -130,6 +133,7 @@ impl Method {
         Self::InputsDelete,
         Self::InputsSend,
         Self::HarnessesPrepare,
+        Self::HarnessesList,
         Self::HarnessesGet,
         Self::HarnessesFork,
         Self::HarnessesDiff,
@@ -161,6 +165,7 @@ impl Method {
             Self::InputsDelete => "inputs.delete",
             Self::InputsSend => "inputs.send",
             Self::HarnessesPrepare => "harnesses.prepare",
+            Self::HarnessesList => "harnesses.list",
             Self::HarnessesGet => "harnesses.get",
             Self::HarnessesFork => "harnesses.fork",
             Self::HarnessesDiff => "harnesses.diff",
@@ -488,6 +493,7 @@ pub enum Call {
     InputsDelete(DeleteInputsRequest),
     InputsSend(SendInputsRequest),
     HarnessesPrepare(Box<PrepareHarnessRequest>),
+    HarnessesList(ListHarnessesRequest),
     HarnessesGet(GetHarnessRequest),
     HarnessesFork(ForkHarnessRequest),
     HarnessesDiff(DiffHarnessRequest),
@@ -526,6 +532,7 @@ impl Call {
             Method::InputsDelete => Self::InputsDelete(serde_json::from_str(params)?),
             Method::InputsSend => Self::InputsSend(serde_json::from_str(params)?),
             Method::HarnessesPrepare => Self::HarnessesPrepare(serde_json::from_str(params)?),
+            Method::HarnessesList => Self::HarnessesList(serde_json::from_str(params)?),
             Method::HarnessesGet => Self::HarnessesGet(serde_json::from_str(params)?),
             Method::HarnessesFork => Self::HarnessesFork(serde_json::from_str(params)?),
             Method::HarnessesDiff => Self::HarnessesDiff(serde_json::from_str(params)?),
@@ -558,6 +565,7 @@ impl Call {
             Self::InputsDelete(_) => Method::InputsDelete,
             Self::InputsSend(_) => Method::InputsSend,
             Self::HarnessesPrepare(_) => Method::HarnessesPrepare,
+            Self::HarnessesList(_) => Method::HarnessesList,
             Self::HarnessesGet(_) => Method::HarnessesGet,
             Self::HarnessesFork(_) => Method::HarnessesFork,
             Self::HarnessesDiff(_) => Method::HarnessesDiff,
@@ -569,6 +577,7 @@ impl Call {
         match self {
             Self::AgentsCreate(request) => request.validate(),
             Self::HarnessesPrepare(request) => request.validate(),
+            Self::HarnessesList(request) => request.validate(),
             Self::HarnessesActivate(request) => request.validate(),
             Self::HarnessesFork(request) => request.validate(),
             Self::AgentsList(request) => {
@@ -689,6 +698,7 @@ impl Serialize for Request {
             Call::InputsDelete(params) => output.serialize_field("params", params)?,
             Call::InputsSend(params) => output.serialize_field("params", params)?,
             Call::HarnessesPrepare(params) => output.serialize_field("params", params)?,
+            Call::HarnessesList(params) => output.serialize_field("params", params)?,
             Call::HarnessesGet(params) => output.serialize_field("params", params)?,
             Call::HarnessesFork(params) => output.serialize_field("params", params)?,
             Call::HarnessesDiff(params) => output.serialize_field("params", params)?,
@@ -787,6 +797,7 @@ impl Capabilities {
                 Method::InputsDelete,
                 Method::InputsSend,
                 Method::HarnessesPrepare,
+                Method::HarnessesList,
                 Method::HarnessesGet,
                 Method::HarnessesFork,
                 Method::HarnessesDiff,
@@ -1398,6 +1409,8 @@ pub enum ResultValue {
     InputsSend(InputMutationReceipt),
     #[serde(rename = "harnesses.prepare")]
     HarnessesPrepare(HarnessPrepareReceipt),
+    #[serde(rename = "harnesses.list")]
+    HarnessesList(HarnessPage),
     #[serde(rename = "harnesses.get")]
     HarnessesGet(Box<HarnessRevision>),
     #[serde(rename = "harnesses.fork")]
@@ -1434,6 +1447,7 @@ impl ResultValue {
             Self::InputsDelete(_) => Method::InputsDelete,
             Self::InputsSend(_) => Method::InputsSend,
             Self::HarnessesPrepare(_) => Method::HarnessesPrepare,
+            Self::HarnessesList(_) => Method::HarnessesList,
             Self::HarnessesGet(_) => Method::HarnessesGet,
             Self::HarnessesFork(_) => Method::HarnessesFork,
             Self::HarnessesDiff(_) => Method::HarnessesDiff,
@@ -1475,6 +1489,7 @@ impl ResultValue {
             Self::InputsDelete(value) => value.validate_applied(InputOperation::Delete),
             Self::InputsSend(value) => value.validate_applied(InputOperation::Send),
             Self::HarnessesPrepare(value) => value.validate(),
+            Self::HarnessesList(value) => value.validate(),
             Self::HarnessesGet(value) => value.validate(),
             Self::HarnessesFork(value) => value.validate(),
             Self::HarnessesDiff(value) => value.validate(),
@@ -1536,6 +1551,9 @@ impl Response {
                 }
                 (Call::HarnessesPrepare(request), ResultValue::HarnessesPrepare(value)) => {
                     value.validate_for(request)?;
+                }
+                (Call::HarnessesList(request), ResultValue::HarnessesList(value)) => {
+                    value.validate_range(request)?;
                 }
                 (Call::HarnessesGet(request), ResultValue::HarnessesGet(value))
                     if value.revision != request.revision =>
@@ -2488,7 +2506,7 @@ mod tests {
 
         let mut future =
             SystemDescription::baseline(AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap());
-        future.capabilities.methods.push("harnesses.list".into());
+        future.capabilities.methods.push("future.example".into());
         let advertised = Response::success(
             RequestId::new("describe").unwrap(),
             ResultValue::SystemDescribe(future.clone()),
@@ -2503,9 +2521,9 @@ mod tests {
             .capabilities
             .methods
             .iter()
-            .any(|name| name == "harnesses.list"));
+            .any(|name| name == "future.example"));
         assert!(
-            decode_request(br#"{"v":2,"id":"r","method":"harnesses.list","params":{}}"#).is_err()
+            decode_request(br#"{"v":2,"id":"r","method":"future.example","params":{}}"#).is_err()
         );
 
         // Decode raw bytes: neither duplicate members nor unsupported authority

@@ -411,6 +411,7 @@ fn result_value(value: ResultValue) -> serde_json::Result<Value> {
         | ResultValue::InputsDelete(value)
         | ResultValue::InputsSend(value) => serde_json::to_value(value),
         ResultValue::HarnessesPrepare(value) => serde_json::to_value(value),
+        ResultValue::HarnessesList(value) => serde_json::to_value(value),
         ResultValue::HarnessesGet(value) => serde_json::to_value(value),
         ResultValue::HarnessesFork(value) => serde_json::to_value(value),
         ResultValue::HarnessesDiff(value) => serde_json::to_value(value),
@@ -472,6 +473,7 @@ fn tool_name(method: Method) -> &'static str {
         Method::InputsDelete => "aw_inputs_delete",
         Method::InputsSend => "aw_inputs_send",
         Method::HarnessesPrepare => "aw_harnesses_prepare",
+        Method::HarnessesList => "aw_harnesses_list",
         Method::HarnessesGet => "aw_harnesses_get",
         Method::HarnessesFork => "aw_harnesses_fork",
         Method::HarnessesDiff => "aw_harnesses_diff",
@@ -522,6 +524,7 @@ fn tool_definition(method: Method) -> Result<Tool> {
         Method::InputsDelete => "Delete selected staged input drafts using expected_revision and operation_key. Keep the key and exact arguments after response loss.",
         Method::InputsSend => "Commit staged inputs through their original Queue or Control owners using expected_revision and operation_key. Acceptance is not Turn completion.",
         Method::HarnessesPrepare => "Persist a private immutable harness candidate. Keep operation_key and inspect aw_operations_get after uncertainty. This does not resolve executable code or activate an Agent.",
+        Method::HarnessesList => "List the caller's private harness revisions and digests for one Agent (default: the bound origin), including inactive candidates. Continue with next_after; use aw_harnesses_get for a definition.",
         Method::HarnessesGet => "Read an authorized exact harness candidate and its normalized definition.",
         Method::HarnessesFork => "Read a harness candidate as an editable local definition, optionally with a proposed name. This creates no persistent draft.",
         Method::HarnessesDiff => "Compare two authorized exact harness candidates by semantic fields, settings and component dependencies.",

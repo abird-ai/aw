@@ -894,6 +894,54 @@ async fn invalid_or_oversized_replies_and_wrong_attachment_origin_fail_closed() 
 }
 
 #[tokio::test]
+async fn harnesses_list_rejects_pages_outside_the_bound_scope() {
+    const FOREIGN: &str = "/d:personal/i:alice/p:elsewhere/a:other";
+    for (selector, returned, valid) in [
+        (None, ORIGIN, true),
+        (None, OTHER, false),
+        (Some(OTHER), OTHER, true),
+        (Some(FOREIGN), FOREIGN, false),
+    ] {
+        let (client, server) = duplex(4096);
+        let peer = tokio::spawn(async move {
+            let mut reader = handshake(server).await;
+            let request = next_request(&mut reader).await;
+            assert!(request.operation_key.is_none());
+            assert!(matches!(&request.call, Call::HarnessesList(params)
+                if params.scope_agent_ref.as_ref().map(AgentRef::as_str) == selector));
+            write_json(
+                reader.get_mut(),
+                &Response::success(
+                    request.id,
+                    ResultValue::HarnessesList(HarnessPage {
+                        scope_agent_ref: AgentRef::new(returned).unwrap(),
+                        candidates: vec![],
+                        next_after: None,
+                    }),
+                ),
+            )
+            .await;
+        });
+        let (read, write) = split(client);
+        let mut client = StdioClient::attach(read, write).await.unwrap();
+        let page = client
+            .harnesses_list(ListHarnessesRequest {
+                scope_agent_ref: selector.map(|scope| AgentRef::new(scope).unwrap()),
+                after: None,
+                limit: 1,
+            })
+            .await;
+        if valid {
+            assert_eq!(page.unwrap().scope_agent_ref.as_str(), returned);
+        } else {
+            assert!(matches!(page, Err(Error::Protocol(_))));
+        }
+        assert_eq!(client.is_connected(), valid);
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn harness_candidates_and_activation_share_original_receipt_recovery() {
     let components = [
         ComponentRole::Context,

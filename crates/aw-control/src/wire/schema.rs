@@ -47,6 +47,7 @@ impl Method {
             Self::InputsDelete => input_schema::<DeleteInputsRequest>(),
             Self::InputsSend => input_schema::<SendInputsRequest>(),
             Self::HarnessesPrepare => input_schema::<PrepareHarnessRequest>(),
+            Self::HarnessesList => input_schema::<ListHarnessesRequest>(),
             Self::HarnessesGet => input_schema::<GetHarnessRequest>(),
             Self::HarnessesFork => input_schema::<ForkHarnessRequest>(),
             Self::HarnessesDiff => input_schema::<DiffHarnessRequest>(),

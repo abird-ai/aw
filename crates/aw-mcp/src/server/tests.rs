@@ -68,6 +68,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     let input_id = format!("q:{}", "a".repeat(64));
     for (method, mut arguments) in [
         (Method::InputsList, json!({"agent_ref": agent_ref})),
+        (Method::HarnessesList, json!({"limit": 1})),
         (
             Method::InputsRead,
             json!({

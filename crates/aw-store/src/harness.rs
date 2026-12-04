@@ -6,8 +6,8 @@ use crate::{
 };
 use aw_agent_core::{Error, PrincipalId, Result};
 use aw_control::{
-    AgentRef, HarnessDefinition, HarnessDiff, HarnessPrepareReceipt, HarnessRevision,
-    HarnessRevisionRef, MAX_HARNESS_DEFINITION_BYTES,
+    AgentRef, HarnessDefinition, HarnessDiff, HarnessPage, HarnessPrepareReceipt, HarnessRevision,
+    HarnessRevisionRef, HarnessSummary, ListHarnessesRequest, MAX_HARNESS_DEFINITION_BYTES,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
@@ -18,7 +18,7 @@ pub(crate) struct Scope {
     pub(crate) user: String,
     pub(crate) session: String,
     pub(crate) branch: String,
-    project_ref: String,
+    agent_ref: AgentRef,
 }
 
 pub(crate) fn authorize_origin(
@@ -63,7 +63,7 @@ pub(crate) fn authorize_origin(
         user,
         session,
         branch,
-        project_ref: reference.project_ref().to_owned(),
+        agent_ref: reference,
     })
 }
 
@@ -138,7 +138,7 @@ pub(super) fn candidate_in(
         .query_row(
             "SELECT revision,session_id,branch_id,digest,payload_ref_1,payload_ref_2,payload_bytes
          FROM harness_candidates WHERE revision=?1 AND owner_user_id=?2 AND project_ref=?3",
-            params![revision, scope.user, scope.project_ref],
+            params![revision, scope.user, scope.agent_ref.project_ref()],
             |row| {
                 Ok(Candidate {
                     revision: row.get(0)?,
@@ -165,7 +165,8 @@ pub(super) fn candidate_in(
         connection,
         agent_owner::AgentKey::new(&candidate.session, &candidate.branch),
     )?;
-    if source_ref.rsplit_once("/a:").map(|(project, _)| project) != Some(scope.project_ref.as_str())
+    if source_ref.rsplit_once("/a:").map(|(project, _)| project)
+        != Some(scope.agent_ref.project_ref())
     {
         return Err(Error::Storage(
             "harness Project differs from its original scope",
@@ -366,7 +367,7 @@ impl SessionStore {
                     scope.user,
                     scope.session,
                     scope.branch,
-                    scope.project_ref,
+                    scope.agent_ref.project_ref(),
                     digest,
                     first,
                     second,
@@ -390,6 +391,69 @@ impl SessionStore {
         // must be able to inspect any accepted original publication.
         db(transaction.commit())?;
         Ok(receipt)
+    }
+
+    /// Page this creator's private metadata at one authorized origin; never open the vault.
+    pub fn host_harness_list(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        request: &ListHarnessesRequest,
+    ) -> Result<HarnessPage> {
+        request
+            .validate()
+            .map_err(|_| Error::Protocol("invalid harness list request"))?;
+        if self.directory().is_none() {
+            return Err(Error::Unavailable(
+                "harness metadata requires a persistent Store",
+            ));
+        }
+        let mut connection = self.connection()?;
+        let transaction = db(connection.transaction())?;
+        let mut scope = authorize_origin(&transaction, caller, origin_ref, false)?;
+        if let Some(selected) = &request.scope_agent_ref {
+            if selected.project_ref() != scope.agent_ref.project_ref() {
+                return Err(Error::Denied("harness list scope is unavailable"));
+            }
+            if *selected != scope.agent_ref {
+                scope = authorize_origin(&transaction, caller, selected.as_str(), false)?;
+            }
+        }
+        let mut page = HarnessPage {
+            scope_agent_ref: scope.agent_ref,
+            candidates: Vec::new(),
+            next_after: None,
+        };
+        {
+            let mut query = db(transaction.prepare(
+                "SELECT revision,digest FROM harness_candidates
+                 WHERE owner_user_id=?1 AND session_id=?2 AND branch_id=?3 AND project_ref=?4
+                   AND digest>?5 ORDER BY digest LIMIT ?6",
+            ))?;
+            let mut rows = db(query.query(params![
+                scope.user,
+                scope.session,
+                scope.branch,
+                page.scope_agent_ref.project_ref(),
+                request.after.as_deref().unwrap_or(""),
+                u32::from(request.limit) + 1,
+            ]))?;
+            while let Some(row) = db(rows.next())? {
+                if page.candidates.len() == usize::from(request.limit) {
+                    page.next_after = page.candidates.last().map(|last| last.digest.clone());
+                    break;
+                }
+                page.candidates.push(HarnessSummary {
+                    revision: HarnessRevisionRef::new(db(row.get::<_, String>(0))?)
+                        .map_err(|_| Error::Storage("invalid stored harness revision"))?,
+                    digest: db(row.get(1))?,
+                });
+            }
+        }
+        page.validate_for(request)
+            .map_err(|_| Error::Storage("invalid stored harness page"))?;
+        db(transaction.commit())?;
+        Ok(page)
     }
 
     pub fn host_harness_get(
@@ -681,7 +745,24 @@ mod tests {
         );
         assert_eq!(store.agent_get(&owner, &origin).unwrap(), before);
 
-        // Recovery of original publication needs no payload or new master key.
+        let sibling = create_agent(&store, &owner, &temp.0);
+        let one = ListHarnessesRequest {
+            scope_agent_ref: None,
+            after: None,
+            limit: 1,
+        };
+        let select = |agent: &str| ListHarnessesRequest {
+            scope_agent_ref: Some(AgentRef::new(agent).unwrap()),
+            ..one.clone()
+        };
+        let summary = |receipt: &HarnessPrepareReceipt| HarnessSummary {
+            revision: receipt.revision.clone(),
+            digest: receipt.digest.clone(),
+        };
+        let mut expected = [summary(&receipt), summary(&forked)];
+        expected.sort_by(|a, b| a.digest.cmp(&b.digest));
+
+        // Metadata paging and recovery of original publication need no vault reads.
         let master = temp.0.join("secrets/master.key");
         let parked = temp.0.join("secrets/master.parked");
         std::fs::rename(&master, &parked).unwrap();
@@ -700,6 +781,30 @@ mod tests {
                 .unwrap(),
             Some(crate::HostOperationReceipt::HarnessPrepare(receipt.clone()))
         );
+        let first = store.host_harness_list(&owner, &origin, &one).unwrap();
+        assert_eq!(first.scope_agent_ref.as_str(), origin);
+        assert_eq!(first.candidates, expected[..1]);
+        assert_eq!(first.next_after.as_ref(), Some(&expected[0].digest));
+        let continuation = ListHarnessesRequest {
+            after: first.next_after.clone(),
+            ..one.clone()
+        };
+        let last = store
+            .host_harness_list(&owner, &origin, &continuation)
+            .unwrap();
+        assert_eq!(last.candidates, expected[1..]);
+        assert_eq!(last.next_after, None);
+        assert_eq!(
+            store
+                .host_harness_list(&owner, &sibling, &select(&origin))
+                .unwrap(),
+            first
+        );
+        let empty = store
+            .host_harness_list(&owner, &origin, &select(&sibling))
+            .unwrap();
+        assert_eq!(empty.scope_agent_ref.as_str(), sibling);
+        assert!(empty.candidates.is_empty() && empty.next_after.is_none());
         assert!(store.local_secret_store().is_err());
         let mut fresh = definition.clone();
         fresh.name = "requires-new-custody".into();
@@ -749,6 +854,27 @@ mod tests {
         assert!(store
             .host_harness_get(&collaborator, &origin, receipt.revision.as_str())
             .is_err());
+        let empty = store
+            .host_harness_list(&collaborator, &origin, &one)
+            .unwrap();
+        assert!(empty.candidates.is_empty() && empty.next_after.is_none());
+        assert!(store
+            .host_harness_list(&collaborator, &origin, &select(&sibling))
+            .is_err());
+        assert!(store
+            .host_harness_list(&collaborator, &sibling, &select(&origin))
+            .is_err());
+        let other_origin = create_agent(&store, &collaborator, &temp.0);
+        let own = store
+            .host_harness_list(&collaborator, &other_origin, &one)
+            .unwrap();
+        assert_ne!(
+            own.scope_agent_ref.project_ref(),
+            first.scope_agent_ref.project_ref()
+        );
+        assert!(store
+            .host_harness_list(&collaborator, &other_origin, &select(&origin))
+            .is_err());
         let private = store
             .host_harness_prepare(
                 &collaborator,
@@ -758,6 +884,11 @@ mod tests {
             )
             .unwrap();
         assert_ne!(private.revision, receipt.revision);
+        let private_page = store
+            .host_harness_list(&collaborator, &origin, &one)
+            .unwrap();
+        assert_eq!(private_page.candidates, [summary(&private)]);
+        assert_eq!(private_page.next_after, None);
         assert!(store
             .host_harness_get(&owner, &origin, private.revision.as_str())
             .is_err());
@@ -765,6 +896,9 @@ mod tests {
         store
             .agent_access_set_ref(&owner, &origin, &group.reference, None, revision)
             .unwrap();
+        assert!(store
+            .host_harness_list(&collaborator, &origin, &one)
+            .is_err());
         assert!(store
             .host_harness_get(&collaborator, &origin, private.revision.as_str())
             .is_err());
@@ -797,6 +931,9 @@ mod tests {
         }
         assert!(store
             .host_harness_get(&owner, &origin, receipt.revision.as_str())
+            .is_err());
+        assert!(store
+            .host_harness_list(&owner, &origin, &continuation)
             .is_err());
         assert!(store
             .host_harness_prepare(&owner, &origin, "prepare-1", definition)
