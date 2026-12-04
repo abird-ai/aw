@@ -491,10 +491,6 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     definition.hooks = Some(vec![next_hook_ref.clone()]);
     definition.components.last_mut().unwrap().component = next_hook_ref.clone();
     let inventory = Arc::new(Mutex::new(installed));
-    let next_harness = service
-        .harnesses()
-        .prepare(&context, "driver-native-next", definition.clone())
-        .unwrap();
     let mut compatible_definition = service
         .harnesses()
         .get(&context, original_harness.revision.as_str())
@@ -593,17 +589,6 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             installed.resolve(candidate)
         })
     };
-    let mut activation_request = ActivateHarnessRequest {
-        agent_ref: aw_control::AgentRef::new(canonical.clone()).unwrap(),
-        revision: next_harness.revision.clone(),
-        expected_binding: DecimalU64::new(1),
-        boundary: HarnessActivationBoundary::NextTurn,
-    };
-    let mut activation_arguments = serde_json::to_value(&activation_request).unwrap();
-    activation_arguments.as_object_mut().unwrap().insert(
-        "operation_key".into(),
-        serde_json::json!("driver-native-activate"),
-    );
     let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
     let attach = |agent: &Agent| {
         let owner =
@@ -708,10 +693,13 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let tools = client.list_all_tools().await.unwrap();
     assert!(!tools.iter().any(|tool| tool.name == "aw_agents_close"));
-    assert!(tools
-        .iter()
-        .any(|tool| tool.name == "aw_harnesses_activate"));
-    for name in ["aw_observations_read", "aw_observations_watch"] {
+    for name in [
+        "aw_harnesses_prepare",
+        "aw_harnesses_binding",
+        "aw_harnesses_activate",
+        "aw_observations_read",
+        "aw_observations_watch",
+    ] {
         assert!(tools.iter().any(|tool| tool.name == name));
     }
     {
@@ -819,6 +807,41 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         hooks.remove(&hook_key, None),
         Err(Error::Conflict(_))
     ));
+
+    // Metadata preparation needs neither an idle Agent nor an installed R2 Hook.
+    let next_harness: aw_control::HarnessPrepareReceipt = serde_json::from_value(
+        control_result(
+            client.peer(),
+            "aw_harnesses_prepare",
+            serde_json::json!({"definition": definition, "operation_key": "driver-native-next"}),
+        )
+        .await,
+    )
+    .unwrap();
+    let current: aw_control::HarnessBindingLookup = serde_json::from_value(
+        control_result(
+            client.peer(),
+            "aw_harnesses_binding",
+            serde_json::json!({"agent_ref": canonical}),
+        )
+        .await,
+    )
+    .unwrap();
+    let current = current.binding.expect("R1 remains selected");
+    assert_eq!(current.agent_ref.as_str(), canonical);
+    assert_eq!(current.revision, original_harness.revision);
+    assert_eq!(current.digest, original_harness.digest);
+    assert_eq!(current.binding_revision.get(), 1);
+    assert_eq!(next_harness.scope_agent_ref, current.agent_ref);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
+    let mut activation_request = ActivateHarnessRequest {
+        agent_ref: current.agent_ref,
+        revision: next_harness.revision.clone(),
+        expected_binding: current.binding_revision,
+        boundary: HarnessActivationBoundary::NextTurn,
+    };
+    let mut activation_arguments = serde_json::to_value(&activation_request).unwrap();
+    activation_arguments["operation_key"] = serde_json::json!("driver-native-activate");
 
     // Publishing and preparing a future native revision does not mutate the
     // old snapshot or approve the original Runtime's parked continuation.
@@ -1128,6 +1151,13 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             aw_client::StdioClient::attach_to(reader, writer, &activation_request.agent_ref)
                 .await
                 .unwrap();
+        let candidate = attached
+            .harnesses_get(&next_harness.revision)
+            .await
+            .unwrap();
+        assert_eq!(candidate.scope_agent_ref, next_harness.scope_agent_ref);
+        assert_eq!(candidate.digest, next_harness.digest);
+        assert_eq!(candidate.definition.hooks, definition.hooks);
         let receipt = tokio::time::timeout(
             Duration::from_secs(3),
             attached.harnesses_activate(
@@ -1165,6 +1195,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap()
         .unwrap()
     };
+    assert_eq!(attached.binding.revision, next_harness.revision);
+    assert_eq!(attached.binding.digest, next_harness.digest);
     assert_eq!(attached.binding.binding_revision.get(), 2);
     {
         let (released, wake) = &*resolver_release;
