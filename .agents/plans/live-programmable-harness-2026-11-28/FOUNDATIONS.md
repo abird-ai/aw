@@ -37,6 +37,18 @@ Contracts: [API and protocols](API_AND_PROTOCOLS.md) · Later work: [Authoring](
 | `src/context_flow.rs`, Store context/history APIs | Canonical authorized context projections; no history edits |
 | `aw-tools-adapter::JobRuntime`, `aw-process` | Existing finite work and physical execution; no new scheduler |
 
+### Qualified slices after `d906d5d`
+
+| Original owner | Executed path | Still open |
+|---|---|---|
+| Policy admission (`6ec8009`, `622c236`, `0f12372`) | SQLite guardian: fixed default, independent Steps, public Prompt and one explicitly released shared-State projection. Wrong binding/input refuses before payment; withdrawal during a reply keeps usage without a decision or retry. | No general State read/write port, migration or recovery. `Narrow` with released State is unsupported. |
+| Agent and Queue (`f1f9657`, `4e8fd7f`) | Embedded Rust publishes a fresh Agent, binds its actual receiver and drives Turn 1. Two separately journaled fresh Agents execute the default and custom definitions from one checked inventory with their own accounts and Toolsets. | Public attached/MCP create does not atomically install a chosen harness before worker startup. No concurrent execution claim. |
+| Original driver (`c810e51`) | MCP prepares R2 while R1 is parked; attached Rust activates it. Historical attribution stays R1. Stdio reconnect/exact cancellation runs separately. | Broader overlap, retirement and restoration; not full V2/V7. |
+| Logical Sandbox (`5889fce`) | Opt-in Host Control, attached Rust and MCP page redacted metadata under origin View **and** current Project authority. Foreign Project/cursor refuses. | No source access, physical containment, or blanket HP-1 capability coverage. |
+| Participant funding (`28f62ba`) | Self-pay plus a dispatching child Input does not grant the parent’s pin or pay for a Turn that did not start. Four Store subagent regressions passed on the signed source plus this test. | Positive owner-paid delegated selection is not in `main`. It must bind the fresh receiver to the exact allocation before the original child Input and recheck funding at dispatch. |
+
+Focused checks: CLI `policy_runtime::tests::`, `host_execution`, `host_control` and original root driver; Host `harness` and `harness_admission`; Core `auxiliary` integration and publication tests; SQLite auxiliary, Project-authority and Sandbox restart tests. A separate product-source export of `5889fce` passed all nine policy, native admission, `host_control` and `host_execution` tests without unrelated worktree changes. Local providers, not paid network inference. **HP-1–3/M1 remains open**: check delegated first binding/funding, all public families and budgets, and recovery/retirement before closing the gate.
+
 ### Foundation coverage and independent implementation
 
 HP-1–3 establish the shared substrate for the whole declared product. This includes
