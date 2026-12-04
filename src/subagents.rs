@@ -323,6 +323,9 @@ impl TurnJournal for BudgetJournal {
     fn requires_output_gate(&self) -> JournalFuture<'_, bool> {
         self.inner.requires_output_gate()
     }
+    fn owner_incarnation(&self) -> Option<&str> {
+        self.inner.owner_incarnation()
+    }
     fn invocation_scope(&self) -> Result<Option<aw_agent_core::InvocationScope>> {
         self.inner.invocation_scope()
     }

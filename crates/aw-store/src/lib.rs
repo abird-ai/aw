@@ -2252,6 +2252,7 @@ impl SessionStore {
             actor.clone(),
             view.session.id.clone(),
             view.branch.clone(),
+            c.process.as_ref(),
         )
         .with_source_execution(source.cloned());
         Ok((view, handle))

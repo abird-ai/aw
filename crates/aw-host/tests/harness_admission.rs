@@ -2458,6 +2458,45 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
             "increment",
         )
         .unwrap();
+    // Same live Store object, durable pin and branch head; restore replaces
+    // the owner Process. The pre-restore publisher is not recovered State.
+    let backup = second.temp.0.join("before-restore.sqlite3");
+    second.store.backup(&backup).unwrap();
+    second.store.restore_backup(&backup).unwrap();
+    let claim = second
+        .store
+        .actor_queue_claim_next_for_agent(
+            &peer,
+            &peer.journal_scope().unwrap().unwrap(),
+            "local",
+            "r1g1a1g1",
+            epoch,
+            None,
+        )
+        .map(|claim| claim.map(|c| c.fact.state));
+    assert!(
+        matches!(
+            claim,
+            Err(aw_agent_core::Error::Conflict(
+                "native harness journal belongs to another Store incarnation"
+            ))
+        ),
+        "{claim:?}"
+    );
+    assert!(matches!(
+        peer.prompt("increment", std::future::pending(), |_| Ok(()))
+            .await,
+        Err(aw_agent_core::Error::Conflict(
+            "native harness journal belongs to another Store incarnation"
+        ))
+    ));
+    let (view, journal) = second
+        .store
+        .activate(&second.caller, &second.session.id, &second.branch.id)
+        .unwrap();
+    assert!(peer
+        .load_history(view.history, Some(Arc::new(journal)))
+        .is_err());
     drop(peer);
     drop(second_service);
     drop(second.store);

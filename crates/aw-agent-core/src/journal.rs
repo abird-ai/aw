@@ -1000,6 +1000,12 @@ pub trait TurnJournal: Send + Sync {
     fn requires_output_gate(&self) -> JournalFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
+    /// Incarnation of the original storage owner, if attested. A journal wrapper
+    /// forwards its owner's value; this identity is not an execution grant.
+    fn owner_incarnation(&self) -> Option<&str> {
+        None
+    }
+
     /// Current persisted branch identity; no credentials or mutable user defaults.
     fn invocation_scope(&self) -> Result<Option<crate::InvocationScope>> {
         Ok(None)

@@ -52,6 +52,7 @@ pub struct SessionHandle {
     actor: PrincipalId,
     session: String,
     cursor: Arc<Mutex<BranchInfo>>,
+    owner_incarnation: Option<Arc<str>>,
     sponsor: Option<Arc<crate::sponsored_fork::Funding>>,
     pending_web_receipt: Arc<Mutex<Option<u64>>>,
     pending_event_input: Arc<Mutex<Option<String>>>,
@@ -474,12 +475,14 @@ impl SessionHandle {
         actor: PrincipalId,
         session: String,
         branch: BranchInfo,
+        process: Option<&coordination::ProcessIdentity>,
     ) -> Self {
         Self {
             store,
             actor,
             session,
             cursor: Arc::new(Mutex::new(branch)),
+            owner_incarnation: process.map(|p| Arc::from(p.process_id.as_str())),
             sponsor: None,
             pending_web_receipt: Arc::new(Mutex::new(None)),
             pending_event_input: Arc::new(Mutex::new(None)),
@@ -495,6 +498,20 @@ impl SessionHandle {
     pub(crate) fn with_source_execution(mut self, source: Option<crate::SandboxExecution>) -> Self {
         self.source_execution = source;
         self
+    }
+
+    fn harness_connection(
+        &self,
+        pin: Option<&HarnessExecutionPin>,
+    ) -> Result<StoreConnectionGuard<'_>> {
+        let connection = self.store.connection()?;
+        if pin.is_some() {
+            harness_binding::require_incarnation(
+                connection.process.as_ref(),
+                self.owner_incarnation(),
+            )?;
+        }
+        Ok(connection)
     }
 
     pub fn session_id(&self) -> &str {
@@ -1028,9 +1045,11 @@ impl SessionHandle {
             .cursor
             .lock()
             .map_err(|_| Error::Storage("branch cursor unavailable"))?;
-        let process = self.store.process_identity()?;
-        let mut c = self.store.connection()?;
-        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let mut c = self.harness_connection(harness.as_ref())?;
+        let process = &c.process;
+        let tx = db(c
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
         let shared_submission = authorize_append_or_shared_receipt(
             &tx,
             &start.identity.actor,
@@ -2253,7 +2272,8 @@ impl SessionHandle {
                     &this.store,
                 )?;
                 let expected = this.branch()?;
-                let mut c = this.store.connection()?;
+                let mut c =
+                    this.harness_connection(admitted.as_ref().and_then(|(_, pin)| pin.as_ref()))?;
                 let tx = db(c.transaction())?;
                 if let Some((turn, pin)) = admitted {
                     this.validate_admitted_harness_in(
@@ -2367,7 +2387,7 @@ impl TurnJournal for SessionHandle {
                     .clone();
                 #[cfg(not(feature = "routing"))]
                 let routing: Option<Arc<PendingOperation>> = None;
-                let mut connection = this.store.connection()?;
+                let mut connection = this.harness_connection(harness.as_ref())?;
                 let transaction = db(connection.transaction())?;
                 let branch = branch_in(&transaction, &this.session, &cursor.id)?;
                 let constraint = this.harness_constraint_in(
@@ -2417,7 +2437,7 @@ impl TurnJournal for SessionHandle {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let cursor = this.branch()?;
-                let mut connection = this.store.connection()?;
+                let mut connection = this.harness_connection(harness.as_ref())?;
                 let tx = db(connection.transaction())?;
                 this.validate_admitted_harness_in(&tx, &cursor, turn_id, &actor, harness.as_ref())?;
                 db(tx.commit())
@@ -2698,6 +2718,10 @@ impl TurnJournal for SessionHandle {
             .await
             .map_err(|_| Error::Storage("output gate worker failed"))?
         })
+    }
+
+    fn owner_incarnation(&self) -> Option<&str> {
+        self.owner_incarnation.as_deref()
     }
 
     fn invocation_scope(&self) -> Result<Option<aw_agent_core::InvocationScope>> {
@@ -3677,7 +3701,7 @@ mod phase40_retry_destination_tests {
                 },
             )
             .unwrap();
-        let handle = SessionHandle::new(store, identity.actor.clone(), session.id, branch);
+        let handle = SessionHandle::new(store, identity.actor.clone(), session.id, branch, None);
         let stale = handle.bind_retry_operation_scoped("op_same").unwrap();
         let admitted = handle.take_turn_bindings().unwrap();
         let current = handle.bind_retry_operation_scoped("op_same").unwrap();

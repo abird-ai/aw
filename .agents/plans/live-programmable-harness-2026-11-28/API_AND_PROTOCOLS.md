@@ -1632,8 +1632,11 @@ Neither preparation nor enrollment initializes, copies or migrates a value.
 On a fresh receiver, `bind_native` returns `Unavailable` for an existing binding
 whose durable graph declares any State. The graph proves neither the prior value
 nor its recovery, even for a named shared service. The binding remains inspectable;
-the Queue cannot claim its Input. Stateless restore and warm activation on the
-original receiver are unchanged. Durable State and Run/revision allocation remain open.
+the Queue cannot claim its Input. An in-place SQLite restore also retires the
+old native receiver: Queue claim and Turn admission compare the journal’s original
+Store Process with the live one, even when the pin and branch head match. A fresh
+journal cannot be loaded into the old frozen Agent to renew it. Restore stateless
+bindings on a fresh receiver. Durable State and Run/revision allocation remain open.
 
 ### Implemented durable candidate metadata
 

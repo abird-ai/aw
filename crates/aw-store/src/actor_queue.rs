@@ -1677,7 +1677,7 @@ impl SessionStore {
             recipient_actor,
             writer_epoch,
             source,
-            prepared,
+            prepared.map(|pin| (pin, agent.journal_owner_incarnation())),
         )
     }
 
@@ -1691,7 +1691,7 @@ impl SessionStore {
         recipient_actor: &str,
         writer_epoch: u64,
         source: Option<&crate::SandboxExecution>,
-        prepared: Option<&aw_agent_core::HarnessExecutionPin>,
+        prepared: Option<(&aw_agent_core::HarnessExecutionPin, Option<&str>)>,
     ) -> Result<Option<ClaimedQueueInput>> {
         if source.is_some_and(|s| site != s.execution_site()) {
             return Err(Error::Denied(
@@ -1701,13 +1701,19 @@ impl SessionStore {
         if !token(site, 128) || !token(recipient_actor, 128) {
             return Err(Error::Denied("invalid bound queue recipient"));
         }
-        let process = self
-            .process_identity()?
-            .ok_or(Error::Denied("durable queue requires a real owner process"))?;
         let vault = self.local_secret_store()?;
         let guard = crate::sandbox_owner::execution::read(source, self)?;
         let mut conn = self.connection()?;
-        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let process = conn
+            .process
+            .as_ref()
+            .ok_or(Error::Denied("durable queue requires a real owner process"))?;
+        if let Some((_, incarnation)) = prepared {
+            crate::harness_binding::require_incarnation(Some(process), incarnation)?;
+        }
+        let tx = db(conn
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, writer_epoch)?;
         // Model-origin future Agent pause is checked inside the ORIGINAL
         // queue Claim transaction, before custody/ref decryption or claim
@@ -1781,7 +1787,7 @@ impl SessionStore {
         }
         // A claim is non-replayable. Fence the receiver before opening the payload.
         crate::harness_binding::current_constraint_in(&tx, owner, session, branch)?
-            .require_prepared(prepared)?;
+            .require_prepared(prepared.map(|(pin, _)| pin))?;
         let bytes = vault.get(&selected.payload_ref)?;
         if hash_payload(bytes.as_slice()) != selected.payload_sha256 {
             return Err(Error::Denied("queued private payload digest mismatch"));
@@ -1798,7 +1804,7 @@ impl SessionStore {
             message_id: next_id,
             turn_id: turn,
             writer_epoch,
-            owner_process_id: Some(process.process_id),
+            owner_process_id: Some(process.process_id.clone()),
             owner_store_generation: Some(process.store_generation),
         };
         let fact = ActorQueueFact {

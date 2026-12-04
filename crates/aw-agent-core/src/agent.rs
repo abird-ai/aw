@@ -1536,6 +1536,10 @@ impl Agent {
     pub fn is_journaled(&self) -> bool {
         self.journal.is_some()
     }
+    /// Storage owner captured by the attached journal, not the current host default.
+    pub fn journal_owner_incarnation(&self) -> Option<&str> {
+        self.journal.as_ref()?.owner_incarnation()
+    }
     /// Source of truth for an already authenticated Session/branch binding.
     /// No new Session grant can be constructed from an Actor's display name.
     pub fn journal_scope(&self) -> Result<Option<crate::InvocationScope>> {
@@ -1675,7 +1679,12 @@ impl Agent {
         let next_scope = journal
             .as_ref()
             .map_or(Ok(None), |journal| journal.invocation_scope())?;
-        if self.frozen_harness.is_some() && (journal.is_none() || previous_scope != next_scope) {
+        if self.frozen_harness.is_some()
+            && (journal.is_none()
+                || previous_scope != next_scope
+                || self.journal_owner_incarnation()
+                    != journal.as_ref().and_then(|j| j.owner_incarnation()))
+        {
             return Err(Error::Conflict(
                 "history replacement cannot retarget a frozen harness",
             ));

@@ -126,7 +126,7 @@ impl Harnesses<'_> {
         prepared: &crate::harness::PreparedHarness<T>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_store::HarnessBinding> {
-        require_native_agent(context, agent_ref, agent)?;
+        require_native_agent(self.store, context, agent_ref, agent)?;
         let candidate = self.get(context, revision)?;
         if candidate.digest != prepared.digest() || &candidate.definition != prepared.definition() {
             return Err(aw_agent_core::Error::Conflict(
@@ -317,7 +317,7 @@ impl Harnesses<'_> {
             aw_store::HarnessActivationStart::Replay(receipt) => return Ok(receipt),
             aw_store::HarnessActivationStart::Prepared(activation) => activation,
         };
-        require_native_agent(context, activation.agent_ref(), agent)?;
+        require_native_agent(self.store, context, activation.agent_ref(), agent)?;
         let installation = self.prepare_replacement(
             context,
             activation.expected_pin(),
@@ -359,7 +359,7 @@ impl Harnesses<'_> {
         prepared: Option<&NativeHarnessPreparation>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<()> {
-        require_native_agent(context, &selected.agent_ref, agent)?;
+        require_native_agent(self.store, context, &selected.agent_ref, agent)?;
         let expected =
             agent
                 .harness_execution_pin()
@@ -644,6 +644,7 @@ fn same_base_components(before: &HarnessDefinition, after: &HarnessDefinition) -
 }
 
 fn require_native_agent(
+    store: &SessionStore,
     context: &CallContext<'_>,
     agent_ref: &str,
     agent: &aw_agent_core::Agent,
@@ -666,5 +667,5 @@ fn require_native_agent(
             "native harness journal differs from the Agent execution owner",
         ));
     }
-    Ok(())
+    store.require_native_journal(agent)
 }
