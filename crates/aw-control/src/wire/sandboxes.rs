@@ -96,6 +96,7 @@ pub struct SandboxSummary {
     #[serde(rename = "ref")]
     pub sandbox_ref: SandboxRef,
     pub project: ProjectRef,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = super::schema::POSITIVE_DECIMAL)))]
     pub rev: DecimalU64,
     pub lifecycle: SandboxLifecycle,
     #[serde(deserialize_with = "Deserialize::deserialize")]

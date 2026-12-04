@@ -20,12 +20,18 @@ pub const MAX_INPUT_READ_BYTES: u32 = 16 * 1024;
 pub enum InputIntent {
     Followup {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "super::schema::optional_turn_schema")
+        )]
         after: Option<DecimalU64>,
     },
     Steer {
+        #[cfg_attr(feature = "schema", schemars(regex(pattern = super::schema::POSITIVE_DECIMAL)))]
         turn: DecimalU64,
     },
     Interrupt {
+        #[cfg_attr(feature = "schema", schemars(regex(pattern = super::schema::POSITIVE_DECIMAL)))]
         turn: DecimalU64,
     },
 }
@@ -40,6 +46,7 @@ impl InputIntent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InputSummary {
     pub id: InputId,
     pub intent: InputIntent,
@@ -48,9 +55,12 @@ pub struct InputSummary {
 /// Current ordered plan metadata. Revision belongs to the Input plan, not Agent state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InputPlanView {
     pub agent_ref: AgentRef,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = super::schema::POSITIVE_DECIMAL)))]
     pub revision: DecimalU64,
+    #[cfg_attr(feature = "schema", schemars(length(max = MAX_INPUT_ITEMS)))]
     pub items: Vec<InputSummary>,
 }
 impl InputPlanView {
@@ -105,14 +115,22 @@ impl ReadInputRequest {
 /// A bounded UTF-8 chunk. Explicit null next_offset means the body is complete.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InputText {
     pub agent_ref: AgentRef,
     pub id: InputId,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = super::schema::POSITIVE_DECIMAL)))]
     pub revision: DecimalU64,
+    #[cfg_attr(feature = "schema", schemars(range(max = MAX_TEXT_BYTES)))]
     pub offset: u32,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = MAX_TEXT_BYTES)))]
     pub total_bytes: u32,
+    #[cfg_attr(feature = "schema", schemars(length(max = MAX_INPUT_READ_BYTES)))]
     pub text: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(
+        with = "super::schema::RequiredNullable<u32>", range(min = 1, max = MAX_TEXT_BYTES - 1)
+    ))]
     pub next_offset: Option<u32>,
 }
 impl InputText {
@@ -311,6 +329,7 @@ impl SendInputsRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum InputOperation {
     Add,
     Edit,
@@ -320,6 +339,7 @@ pub enum InputOperation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum InputMutationState {
     Prepared,
     Applied,
@@ -331,13 +351,22 @@ pub enum InputMutationState {
 /// independently of execution completion. This is not the current Input plan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InputMutationReceipt {
     pub agent_ref: AgentRef,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "super::schema::receipt_id_schema")
+    )]
     pub request_id: String,
     pub operation: InputOperation,
     pub state: InputMutationState,
     #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(
+        with = "super::schema::RequiredNullable<DecimalU64>", regex(pattern = super::schema::POSITIVE_DECIMAL)
+    ))]
     pub resulting_revision: Option<DecimalU64>,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = MAX_INPUT_ITEMS), extend("uniqueItems" = true)))]
     pub input_ids: Vec<InputId>,
 }
 impl InputMutationReceipt {

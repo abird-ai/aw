@@ -161,7 +161,9 @@ pub struct HarnessDefinition {
     #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 128)))]
     pub name: String,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(length(max = MAX_HARNESS_INSTRUCTIONS)))]
+    #[cfg_attr(feature = "schema", schemars(
+        length(max = MAX_HARNESS_INSTRUCTIONS), inner(length(max = MAX_HARNESS_INSTRUCTION_BYTES))
+    ))]
     pub instructions: Vec<String>,
     pub context: ComponentRef,
     pub strategy: ComponentRef,
@@ -464,11 +466,14 @@ pub struct ComponentChange {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HarnessDiff {
-    #[cfg_attr(feature = "schema", schemars(length(max = 9)))]
+    #[cfg_attr(feature = "schema", schemars(length(max = 9), extend("uniqueItems" = true)))]
     pub fields: Vec<HarnessField>,
-    #[cfg_attr(feature = "schema", schemars(length(max = 128)))]
+    #[cfg_attr(feature = "schema", schemars(
+        length(max = MAX_HARNESS_SETTINGS * 2), inner(length(min = 1, max = 64), regex(pattern = "^[A-Za-z0-9._:-]+$")),
+        extend("uniqueItems" = true)
+    ))]
     pub settings: Vec<String>,
-    #[cfg_attr(feature = "schema", schemars(length(max = 128)))]
+    #[cfg_attr(feature = "schema", schemars(length(max = MAX_HARNESS_COMPONENTS * 2), extend("uniqueItems" = true)))]
     pub components: Vec<ComponentChange>,
 }
 impl HarnessDiff {

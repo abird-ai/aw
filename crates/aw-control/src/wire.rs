@@ -756,10 +756,15 @@ impl<'de> Deserialize<'de> for Request {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Limits {
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = MAX_REQUEST_BYTES)))]
     pub request_bytes: u32,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = MAX_RESPONSE_BYTES)))]
     pub response_bytes: u32,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = MAX_TEXT_BYTES)))]
     pub text_bytes: u32,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = MAX_OPERATION_KEY_BYTES)))]
     pub operation_key_bytes: u32,
 }
 impl Default for Limits {
@@ -790,8 +795,14 @@ impl Limits {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Capabilities {
     /// Additive discovery metadata; unknown methods confer no client behavior.
+    #[cfg_attr(feature = "schema", schemars(
+        length(min = 1, max = 64),
+        inner(length(max = 128), regex(pattern = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")),
+        extend("uniqueItems" = true, "contains" = {"const": Method::SystemDescribe})
+    ))]
     pub methods: Vec<String>,
 }
 impl Capabilities {
@@ -863,7 +874,9 @@ impl Capabilities {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SystemDescription {
+    #[cfg_attr(feature = "schema", schemars(extend("const" = VERSION)))]
     pub api_version: u16,
     pub origin_agent_ref: AgentRef,
     pub capabilities: Capabilities,
@@ -889,6 +902,7 @@ impl SystemDescription {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AgentLifecycle {
     Open,
     Closing,
@@ -915,13 +929,20 @@ pub struct AgentPermissions {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentView {
     pub agent_ref: AgentRef,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 160)))]
     pub title: String,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = schema::POSITIVE_DECIMAL)))]
     pub revision: DecimalU64,
     pub lifecycle: AgentLifecycle,
     pub admission: AgentAdmission,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::optional_turn_schema")
+    )]
     pub active_turn: Option<DecimalU64>,
     pub permissions: AgentPermissions,
 }
@@ -961,10 +982,16 @@ impl AgentPermissions {
 /// empty page; this is a continuation position, not a promise of more results.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentPage {
     pub project_ref: ProjectRef,
+    #[cfg_attr(feature = "schema", schemars(length(max = MAX_AGENT_LIST)))]
     pub agents: Vec<AgentView>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "schema::RequiredNullable<AgentRef>")
+    )]
     pub next_after: Option<AgentRef>,
 }
 impl AgentPage {
@@ -999,6 +1026,7 @@ impl AgentPage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum PrincipalKind {
     User,
     Group,
@@ -1006,21 +1034,27 @@ pub enum PrincipalKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentAccessEntry {
     pub principal_ref: PrincipalRef,
     pub kind: PrincipalKind,
     pub permissions: AgentPermissions,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = schema::POSITIVE_DECIMAL)))]
     pub grant_revision: DecimalU64,
 }
 
 /// Current authorized ACL projection; internal authority generations stay private.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentAccessView {
     pub agent_ref: AgentRef,
     pub owner_ref: PrincipalRef,
+    #[cfg_attr(feature = "schema", schemars(length(max = MAX_AGENT_ACCESS)))]
     pub entries: Vec<AgentAccessEntry>,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = schema::POSITIVE_DECIMAL)))]
     pub revision: DecimalU64,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = schema::POSITIVE_DECIMAL)))]
     pub acl_revision: DecimalU64,
     pub permissions: AgentPermissions,
 }
@@ -1052,6 +1086,7 @@ impl AgentAccessView {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum QueueState {
     Pending,
     Claimed,
@@ -1062,11 +1097,21 @@ pub enum QueueState {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InputSubmission {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::receipt_id_schema")
+    )]
     pub request_id: String,
     pub state: QueueState,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = schema::POSITIVE_DECIMAL)))]
     pub revision: DecimalU64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::optional_turn_schema")
+    )]
     pub turn_id: Option<DecimalU64>,
 }
 impl InputSubmission {
@@ -1089,6 +1134,7 @@ impl InputSubmission {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ControlState {
     Prepared,
     Applied,
@@ -1098,8 +1144,14 @@ pub enum ControlState {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CancelReceipt {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::receipt_id_schema")
+    )]
     pub request_id: String,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = schema::POSITIVE_DECIMAL)))]
     pub turn_id: DecimalU64,
     pub state: ControlState,
 }
@@ -1113,6 +1165,7 @@ impl CancelReceipt {
 /// The original execution owner's status, independent of history attachment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum TurnStatus {
     Running,
     Completed,
@@ -1126,6 +1179,7 @@ pub enum TurnStatus {
 /// pending attachment does not erase a paid result or request another execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum TurnAttachment {
     Pending,
     Attached,
@@ -1136,7 +1190,9 @@ pub enum TurnAttachment {
 /// Public result only; private provider reasoning and context are never exposed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TurnResult {
+    #[cfg_attr(feature = "schema", schemars(length(max = MAX_ANSWER_BYTES)))]
     pub answer: String,
     pub answer_truncated: bool,
     /// The retained final Turn's tool-effect reconciliation flag. It does not
@@ -1159,6 +1215,7 @@ impl TurnResult {
 /// Control acknowledgements or the absence of a current runtime route.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TurnObservation {
     pub status: TurnStatus,
     pub attachment: TurnAttachment,
@@ -1167,6 +1224,10 @@ pub struct TurnObservation {
     pub provider_dispatch_unknown: bool,
     // None means no retained final result, not a known empty result.
     #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "schema::RequiredNullable<TurnResult>")
+    )]
     pub result: Option<TurnResult>,
 }
 impl TurnObservation {
@@ -1184,9 +1245,14 @@ impl TurnObservation {
 /// previous request had no effects or that the caller should replay it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct JobLookup {
     pub execution_ref: TurnRef,
     #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "schema::RequiredNullable<TurnObservation>")
+    )]
     pub observation: Option<TurnObservation>,
 }
 impl JobLookup {
@@ -1203,6 +1269,7 @@ impl JobLookup {
 /// independently of whether subsequent live activation succeeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AgentCreateState {
     Prepared,
     Applied,
@@ -1212,10 +1279,19 @@ pub enum AgentCreateState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateAgentReceipt {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::receipt_id_schema")
+    )]
     pub request_id: String,
     pub state: AgentCreateState,
     #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "schema::RequiredNullable<AgentRef>")
+    )]
     pub agent_ref: Option<AgentRef>,
 }
 impl CreateAgentReceipt {
@@ -1233,6 +1309,7 @@ impl CreateAgentReceipt {
 /// Read projection of an original direct-submission receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SendOperation {
     pub agent_ref: AgentRef,
     pub receipt: InputSubmission,
@@ -1241,6 +1318,7 @@ pub struct SendOperation {
 /// Read projection of an original exact-Turn cancellation receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CancelOperation {
     pub execution_ref: TurnRef,
     pub receipt: CancelReceipt,
@@ -1250,6 +1328,7 @@ pub struct CancelOperation {
 /// observing a receipt neither wakes work nor delivers a control.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "value", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum OperationView {
     #[serde(rename = "agents.create")]
     AgentsCreate(CreateAgentReceipt),
@@ -1300,10 +1379,15 @@ impl OperationView {
 /// that an earlier intent had no effects or authorize automatic resubmission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OperationLookup {
     pub operation_key: OperationKey,
     // An explicit null is absence; a missing member is a malformed observation.
     #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "schema::RequiredNullable<OperationView>")
+    )]
     pub operation: Option<OperationView>,
 }
 impl OperationLookup {

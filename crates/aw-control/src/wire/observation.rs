@@ -79,6 +79,7 @@ impl WatchObservationRequest {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ObservationValue {
     Agent(AgentView),
     Turn(JobLookup),
@@ -107,6 +108,7 @@ impl ObservationValue {
 /// Current-state comparison, never a claim that every intermediate event was read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ObservationOutcome {
     Snapshot {
         cursor: ObservationCursor,

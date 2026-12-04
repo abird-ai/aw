@@ -32,7 +32,7 @@ pub struct ListHarnessesRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_agent_ref: Option<AgentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "schema", schemars(regex(pattern = "^[0-9a-f]{64}$")))]
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = DIGEST_PATTERN)))]
     pub after: Option<String>,
     #[cfg_attr(feature = "schema", schemars(range(min = 1, max = MAX_HARNESS_LIST)))]
     pub limit: u16,
@@ -50,17 +50,24 @@ impl ListHarnessesRequest {
 /// Index metadata only. Fetch the exact revision for its name and definition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HarnessSummary {
     pub revision: HarnessRevisionRef,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = DIGEST_PATTERN)))]
     pub digest: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HarnessPage {
     pub scope_agent_ref: AgentRef,
+    #[cfg_attr(feature = "schema", schemars(length(max = MAX_HARNESS_LIST)))]
     pub candidates: Vec<HarnessSummary>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(
+        with = "super::schema::RequiredNullable<String>", regex(pattern = DIGEST_PATTERN)
+    ))]
     pub next_after: Option<String>,
 }
 impl HarnessPage {
@@ -168,7 +175,9 @@ pub struct GetHarnessBindingRequest {
 pub struct HarnessBinding {
     pub agent_ref: AgentRef,
     pub revision: HarnessRevisionRef,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = DIGEST_PATTERN)))]
     pub digest: String,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = super::schema::POSITIVE_DECIMAL)))]
     pub binding_revision: DecimalU64,
 }
 impl HarnessBinding {
@@ -211,7 +220,12 @@ impl ActivateHarnessRequest {
 /// A replay returns this receipt without reinstalling its historical selection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HarnessActivationReceipt {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "super::schema::receipt_id_schema")
+    )]
     pub request_id: String,
     pub binding: HarnessBinding,
 }
@@ -259,9 +273,14 @@ impl HarnessBindingLookup {
 /// including a missing Turn or a legacy run. Never inferred from the live Agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TurnHarnessLookup {
     pub execution_ref: TurnRef,
     #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "super::schema::RequiredNullable<HarnessBinding>")
+    )]
     pub binding: Option<HarnessBinding>,
 }
 impl TurnHarnessLookup {
@@ -288,9 +307,15 @@ fn validate_binding_at(
 /// candidate execution state. No readiness or activation claim is implied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HarnessPrepareReceipt {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "super::schema::receipt_id_schema")
+    )]
     pub request_id: String,
     pub revision: HarnessRevisionRef,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = DIGEST_PATTERN)))]
     pub digest: String,
     pub scope_agent_ref: AgentRef,
 }
@@ -317,9 +342,11 @@ impl HarnessPrepareReceipt {
 /// Authorized immutable metadata. Exact references never carry read authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HarnessRevision {
     pub revision: HarnessRevisionRef,
     pub scope_agent_ref: AgentRef,
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = DIGEST_PATTERN)))]
     pub digest: String,
     pub definition: HarnessDefinition,
 }
@@ -338,6 +365,7 @@ impl HarnessRevision {
 /// Editable local authoring value; forking creates no persistent draft.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ForkHarnessResult {
     pub revision: HarnessRevisionRef,
     pub definition: HarnessDefinition,
@@ -364,6 +392,7 @@ impl ForkHarnessResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DiffHarnessResult {
     pub before: HarnessRevisionRef,
     pub after: HarnessRevisionRef,
@@ -412,6 +441,9 @@ impl HarnessDiff {
         Ok(())
     }
 }
+
+#[cfg(feature = "schema")]
+const DIGEST_PATTERN: &str = "^[0-9a-f]{64}$";
 
 fn digest(value: &str) -> Result<(), ValidationError> {
     if value.len() != 64

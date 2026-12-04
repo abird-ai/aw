@@ -1,4 +1,4 @@
-//! Input schemas are derived from the same DTOs used by every control adapter.
+//! Wire schemas are derived from the same DTOs used by every control adapter.
 //! Schemas describe JSON shape and portable bounds. Typed decoding and validation
 //! remain authoritative for UTF-8 byte limits, u64 overflow and cross-field rules.
 
@@ -11,6 +11,14 @@ use std::{borrow::Cow, marker::PhantomData};
 fn input_schema<T: JsonSchema>() -> Value {
     SchemaSettings::draft2020_12()
         .for_deserialize()
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value()
+}
+
+fn output_schema<T: JsonSchema>() -> Value {
+    SchemaSettings::draft2020_12()
+        .for_serialize()
         .into_generator()
         .into_root_schema_for::<T>()
         .to_value()
@@ -56,6 +64,69 @@ impl Method {
             Self::HarnessesActivate => input_schema::<ActivateHarnessRequest>(),
         }
     }
+
+    /// JSON Schema 2020-12 for the serialized success payload (`result.value`),
+    /// not the method tag, response envelope, error, or capability advertisement.
+    /// Character limits do not measure UTF-8 bytes; decimal strings still need
+    /// checked u64 parsing. [`ResultValue::validate`] checks queue state vs Turn
+    /// allocation, retained operation tag vs receipt, byte offsets, page order
+    /// and harness normalization/digests, among other semantic constraints.
+    /// [`Response::validate_for`] additionally checks the original request (e.g.
+    /// target, selection, revision and continuation/observation cursors).
+    pub fn result_schema(self) -> Value {
+        match self {
+            Self::SystemDescribe => output_schema::<SystemDescription>(),
+            Self::SandboxesList => output_schema::<SandboxPage>(),
+            Self::AgentsGet
+            | Self::AgentsCreate
+            | Self::AgentsEdit
+            | Self::AgentsAdmission
+            | Self::AgentsAccessSet => output_schema::<AgentView>(),
+            Self::AgentsClose => {
+                let mut schema = output_schema::<AgentView>();
+                schema["properties"]["lifecycle"]["enum"] =
+                    serde_json::json!([AgentLifecycle::Closing, AgentLifecycle::Closed]);
+                schema
+            }
+            Self::AgentsList => output_schema::<AgentPage>(),
+            Self::AgentsAccessList => output_schema::<AgentAccessView>(),
+            Self::AgentsSend => output_schema::<InputSubmission>(),
+            Self::JobsGet => output_schema::<JobLookup>(),
+            Self::JobsCancel => output_schema::<CancelReceipt>(),
+            Self::OperationsGet => output_schema::<OperationLookup>(),
+            Self::ObservationsRead | Self::ObservationsWatch => {
+                output_schema::<ObservationOutcome>()
+            }
+            Self::InputsList => output_schema::<InputPlanView>(),
+            Self::InputsRead => output_schema::<InputText>(),
+            Self::InputsAdd => applied_input_schema(InputOperation::Add),
+            Self::InputsEdit => applied_input_schema(InputOperation::Edit),
+            Self::InputsDelete => applied_input_schema(InputOperation::Delete),
+            Self::InputsSend => applied_input_schema(InputOperation::Send),
+            Self::HarnessesPrepare => output_schema::<HarnessPrepareReceipt>(),
+            Self::HarnessesList => output_schema::<HarnessPage>(),
+            Self::HarnessesGet => output_schema::<HarnessRevision>(),
+            Self::HarnessesFork => output_schema::<ForkHarnessResult>(),
+            Self::HarnessesDiff => output_schema::<DiffHarnessResult>(),
+            Self::HarnessesBinding => output_schema::<HarnessBindingLookup>(),
+            Self::HarnessesForTurn => output_schema::<TurnHarnessLookup>(),
+            Self::HarnessesActivate => output_schema::<HarnessActivationReceipt>(),
+        }
+    }
+}
+
+// Only direct write successes require applied custody. The same Serde DTO
+// inside operations.get also represents prepared, rejected and unknown receipts.
+fn applied_input_schema(operation: InputOperation) -> Value {
+    let mut schema = output_schema::<InputMutationReceipt>();
+    let props = &mut schema["properties"];
+    props["operation"]["const"] = serde_json::json!(operation);
+    props["state"]["const"] = serde_json::json!(InputMutationState::Applied);
+    props["resulting_revision"]["type"] = "string".into();
+    if operation == InputOperation::Edit {
+        props["input_ids"]["maxItems"] = 1.into();
+    }
+    schema
 }
 
 // Map cardinality uses maxProperties; a string/sequence length annotation
@@ -107,6 +178,24 @@ macro_rules! string_schema {
             }
         }
     };
+}
+
+// Original owner-issued receipt IDs, not the shorter transport RequestId.
+pub(super) fn receipt_id_schema(_: &mut SchemaGenerator) -> Schema {
+    identifier_schema(128)
+}
+
+pub(super) const POSITIVE_DECIMAL: &str = "^[1-9][0-9]{0,19}$";
+
+// Serde accepts explicit null on input but omits an unallocated Turn on output.
+pub(super) fn optional_turn_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = if generator.contract().is_serialize() {
+        DecimalU64::json_schema(generator)
+    } else {
+        Option::<DecimalU64>::json_schema(generator)
+    };
+    schema.insert("pattern".into(), POSITIVE_DECIMAL.into());
+    schema
 }
 
 fn identifier_schema(max: usize) -> Schema {
@@ -179,5 +268,43 @@ impl<T: JsonSchema> JsonSchema for RequiredNullable<T> {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         Option::<T>::json_schema(generator)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_schema_uses_live_portable_ceilings() {
+        let description = Method::SystemDescribe.result_schema();
+        assert_eq!(description["properties"]["api_version"]["const"], VERSION);
+        let limits = &description["$defs"]["Limits"]["properties"];
+        for (field, max) in [
+            ("request_bytes", MAX_REQUEST_BYTES),
+            ("response_bytes", MAX_RESPONSE_BYTES),
+            ("text_bytes", MAX_TEXT_BYTES),
+            ("operation_key_bytes", MAX_OPERATION_KEY_BYTES),
+        ] {
+            assert_eq!(limits[field]["minimum"], 1);
+            assert_eq!(limits[field]["maximum"], max);
+        }
+        for (method, field, max) in [
+            (Method::AgentsList, "agents", MAX_AGENT_LIST),
+            (Method::AgentsAccessList, "entries", MAX_AGENT_ACCESS),
+            (
+                Method::SandboxesList,
+                "items",
+                usize::from(MAX_SANDBOX_LIST),
+            ),
+            (Method::InputsList, "items", MAX_INPUT_ITEMS),
+            (
+                Method::HarnessesList,
+                "candidates",
+                usize::from(MAX_HARNESS_LIST),
+            ),
+        ] {
+            assert_eq!(method.result_schema()["properties"][field]["maxItems"], max);
+        }
     }
 }
