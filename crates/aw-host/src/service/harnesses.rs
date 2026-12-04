@@ -96,6 +96,39 @@ struct NativePreparation<'a> {
 }
 
 impl NativeHarnessPreparation {
+    /// Pair one original policy claim with only the candidate's checked Step
+    /// Hooks. The borrow retains native custody without exposing raw handles.
+    pub fn prepare_guardian_steps<'a>(
+        &'a self,
+        journal: aw_store::PolicyGuardianJournal,
+        claim: &aw_store::PolicyAdmissionFact,
+        pin: &aw_control::HarnessSummary,
+    ) -> Result<aw_store::PreparedPolicyGuardian<'a>> {
+        if self.definition.digest != pin.digest {
+            return Err(aw_agent_core::Error::Conflict(
+                "guardian preparation differs from reserved candidate",
+            ));
+        }
+        // No State admission, dependency ports or migration on this executor.
+        let definition = self.definition.definition.as_definition();
+        if definition.components.iter().any(|b| {
+            b.component.role == aw_control::ComponentRole::State
+                || (b.component.role == aw_control::ComponentRole::Hook
+                    && !b.dependencies.is_empty())
+        }) {
+            return Err(aw_agent_core::Error::Unavailable(
+                "auxiliary Steps require stateless independent Hooks",
+            ));
+        }
+        let hooks = self
+            .hooks
+            .as_ref()
+            .ok_or(aw_agent_core::Error::Unavailable(
+                "auxiliary Steps require an explicit ordered Hook selection",
+            ))?;
+        journal.with_trusted_steps(pin, claim, hooks)
+    }
+
     fn as_native(&self) -> NativePreparation<'_> {
         NativePreparation {
             definition: self.definition.definition.as_definition(),

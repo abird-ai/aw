@@ -5,8 +5,8 @@
 //! resource/payer authority when consuming the durable decision.
 
 use aw_agent_core::{
-    tool::ToolBindingAuthority, AuxiliaryExecutor, AuxiliaryInput, Error, Outcome, PrincipalId,
-    ProviderSelection, Result,
+    tool::ToolBindingAuthority, AuxiliaryInput, Error, Outcome, PrincipalId, ProviderSelection,
+    Result,
 };
 use aw_host::AuthenticatedToolGrantEvidence;
 use aw_policy::{AuthorizedPolicy, Decision, PolicyDecision, Strategy};
@@ -23,8 +23,6 @@ use aw_tools::remote_start::{
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::future::Future;
-
-const MAX_GUARDIAN_OUTPUT: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -262,6 +260,25 @@ pub async fn run_admission_guardian<C>(
 where
     C: Future<Output = ()> + Send,
 {
+    run_admission_guardian_with_steps(admission, None, cancel).await
+}
+
+/// Trusted native opt-in to just the candidate's ordered auxiliary Step Hooks.
+/// Manage on the claim's Agent and current private candidate access are required.
+/// Only stateless, dependency-free Hooks receive Side Step evidence. No parent
+/// binding, context, Tools, Route or fixed Hooks enter this execution.
+/// A lost response still recovers the original claim before inspecting preparation.
+pub async fn run_admission_guardian_with_steps<C>(
+    admission: AdmissionGuardianRequest<'_>,
+    steps: Option<(
+        &aw_control::HarnessSummary,
+        &aw_host::NativeHarnessPreparation,
+    )>,
+    cancel: C,
+) -> Result<PolicyAdmissionFact>
+where
+    C: Future<Output = ()> + Send,
+{
     let AdmissionGuardianRequest {
         store,
         actor,
@@ -279,16 +296,17 @@ where
             "admission guardian requires a pre-reserved guardian attempt",
         ));
     }
-    if input.max_output_bytes == 0 || input.max_output_bytes > MAX_GUARDIAN_OUTPUT {
-        return Err(Error::Limit(
-            "policy guardian output must be bounded to 1..8192 bytes",
-        ));
-    }
+    aw_store::PreparedPolicyGuardian::check_output_budget(input.max_output_bytes)?;
 
     // Replay lookup precedes mutable policy/provider authority. Recovering an
     // already committed decision is factual observation, not a new paid/effect
     // attempt. Current authority is required only below when work may start.
-    let claimed = store.policy_admission_claim(request)?;
+    if request.subject.actor != *actor {
+        return Err(Error::Denied(
+            "guardian caller differs from original subject",
+        ));
+    }
+    let claimed = store.policy_admission_claim_with_steps(request, steps.map(|(pin, _)| pin))?;
     if terminal_or_waiting(claimed.state) {
         return Ok(claimed);
     }
@@ -329,9 +347,11 @@ where
         claimed.request.session_id.clone(),
         claimed.id.clone(),
     );
-    let result = AuxiliaryExecutor::default()
-        .execute(selected, input, &journal, cancel)
-        .await?;
+    let guardian = match steps {
+        Some((pin, prepared)) => prepared.prepare_guardian_steps(journal, &claimed, pin)?,
+        None => journal.fixed(),
+    };
+    let result = guardian.execute(selected, input, cancel).await?;
     if result.outcome != Outcome::Completed {
         return Err(Error::Conflict(
             "policy guardian did not yield a complete decision; inspect, do not replay",
@@ -353,12 +373,8 @@ where
         .map_err(|_| Error::Denied("guardian decision exceeds the resolved policy envelope"))?;
 
     let digest = format!("{:x}", Sha256::digest(result.text.as_bytes()));
-    store.policy_admission_record_decision(
-        &claimed.request.session_id,
-        &claimed.id,
-        policy_decision,
-        &digest,
-    )
+    selected.revalidate()?;
+    guardian.record_decision(policy_decision, &digest)
 }
 
 #[cfg(test)]
@@ -410,6 +426,7 @@ mod tests {
     #[cfg(unix)]
     struct GuardianProvider {
         calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        on_reply: std::sync::Mutex<Option<Box<dyn FnOnce() -> &'static str + Send>>>,
     }
 
     #[cfg(unix)]
@@ -422,7 +439,12 @@ mod tests {
         ) -> aw_agent_core::CompletionFuture<'a> {
             Box::pin(async move {
                 self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                sink(r#"{"decision":"allow","route":"local"}"#)?;
+                let reply = self.on_reply.lock().unwrap().take();
+                sink(
+                    reply.map_or(r#"{"decision":"allow","route":"local"}"#, |respond| {
+                        respond()
+                    }),
+                )?;
                 Ok(aw_agent_core::CompletionMeta {
                     finish_reason: "stop".into(),
                     usage: aw_agent_core::Usage {
@@ -494,8 +516,9 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(GuardianProvider {
             calls: calls.clone(),
+            on_reply: Default::default(),
         });
-        let mut agent = Agent::builder(provider, AgentOptions::new("fixture", "model"))
+        let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
             .build()
             .unwrap();
         let actor = agent.actor().clone();
@@ -600,37 +623,160 @@ mod tests {
             timeout: Duration::from_secs(5),
         };
 
-        let first = run_admission_guardian(
-            AdmissionGuardianRequest {
-                store: &store,
-                actor: &actor,
-                request: request.clone(),
-                authorized,
-                selected: &selected,
-                input: &input,
-                decision_revision: 4,
+        // Independent native preparation. The parent is unbound and the policy
+        // provider receives the original input, never the candidate Context.
+        use aw_agent_core::{ContextProgram, DecisionPhase, Extension, HookEvent, HookFlow};
+        use aw_control::{ComponentBinding, ComponentRef, ComponentRole, HarnessSummary};
+        use aw_store_api::SessionBackend;
+        struct NoContext;
+        impl ContextProgram for NoContext {
+            fn project<'a>(
+                &'a self,
+                _: aw_agent_core::ContextInput<'a>,
+            ) -> aw_agent_core::ContextFuture<'a> {
+                panic!("guardian must not run candidate Context")
+            }
+        }
+        struct Steps(Arc<std::sync::Mutex<Vec<DecisionPhase>>>);
+        impl Extension for Steps {
+            fn name(&self) -> &str {
+                "policy-steps"
+            }
+            fn wants_stage(&self, _: aw_agent_core::HookStage) -> bool {
+                true
+            }
+            fn on_hook<'a>(
+                &'a self,
+                ctx: aw_agent_core::HookContext<'a>,
+                event: HookEvent,
+            ) -> aw_agent_core::HookFuture<'a> {
+                Box::pin(async move {
+                    let HookEvent::Step {
+                        kind: aw_agent_core::DecisionKind::Side,
+                        phase,
+                        ..
+                    } = event
+                    else {
+                        panic!("unexpected guardian callback")
+                    };
+                    assert!(
+                        ctx.continuation.is_none()
+                            && ctx.tools.is_none()
+                            && ctx.tool_visibility.is_none()
+                    );
+                    self.0.lock().unwrap().push(phase);
+                    Ok(HookFlow::Next(Some(event)))
+                })
+            }
+        }
+        let phases = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut def = crate::actor_owner::fixture_harness_definition();
+        let step = ComponentRef {
+            role: ComponentRole::Hook,
+            ..def.context.clone()
+        };
+        def.hooks = Some(vec![step.clone()]);
+        def.components.push(ComponentBinding {
+            component: step.clone(),
+            dependencies: vec![],
+        });
+        let registry = aw_agent_core::ExtensionRegistry::new();
+        let root = &def.context;
+        let (context_key, strategy, hook) = registry
+            .register(&root.owner, None, |r| {
+                Ok((
+                    r.context(&root.id, &root.revision, 1, NoContext)?,
+                    r.loop_strategy(
+                        &root.id,
+                        &root.revision,
+                        1,
+                        aw_agent_core::LoopStrategy::new(Default::default())?,
+                    )?,
+                    r.hook(&step.id, &step.revision, 1, Steps(phases.clone()))?,
+                ))
+            })
+            .unwrap();
+        let tools = Arc::new(agent.tool_binding_authority().select_tools(&[]).unwrap());
+        let inventory = aw_host::FrozenComponents::from_resolved(
+            def.components.clone(),
+            &registry.snapshot().unwrap(),
+            |r| {
+                r.context(&def.context, &context_key)?;
+                r.loop_strategy(&def.strategy, &strategy)?;
+                r.toolset(&def.toolset, &tools)?;
+                r.route(&def.route, &selected)?;
+                r.hook(&step, &hook)?;
+                Ok(())
             },
-            pending::<()>(),
+        )
+        .unwrap();
+        let prepared = inventory
+            .prepare(def.clone())
+            .unwrap()
+            .prepared
+            .unwrap()
+            .into();
+        let binding = store
+            .agent_binding(&actor, &session.id, &branch.id)
+            .unwrap();
+        let origin = format!(
+            "/d:{}/i:{}/p:{}/a:{}",
+            binding.domain_handle,
+            binding.identity_handle,
+            binding.project_handle,
+            binding.agent_handle
+        );
+        let receipt = store
+            .host_harness_prepare(&actor, &origin, "guardian-steps", def.clone())
+            .unwrap();
+        let pin = HarnessSummary {
+            revision: receipt.revision,
+            digest: receipt.digest,
+        };
+        let admission = |request| AdmissionGuardianRequest {
+            store: &store,
+            actor: &actor,
+            request,
+            authorized,
+            selected: &selected,
+            input: &input,
+            decision_revision: 4,
+        };
+        def.hooks = Some(vec![]);
+        let wrong = inventory.prepare(def).unwrap().prepared.unwrap().into();
+        assert!(matches!(
+            run_admission_guardian_with_steps(
+                admission(request.clone()),
+                Some((&pin, &wrong)),
+                pending()
+            )
+            .await,
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            run_admission_guardian(admission(request.clone()), pending()).await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(phases.lock().unwrap().is_empty());
+        let first = run_admission_guardian_with_steps(
+            admission(request.clone()),
+            Some((&pin, &prepared)),
+            pending(),
         )
         .await
         .unwrap();
+        assert!(first.guardian_steps_sha256.is_some());
         assert_eq!(first.state, PolicyAdmissionState::Allowed);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *phases.lock().unwrap(),
+            [DecisionPhase::Before, DecisionPhase::After]
+        );
 
-        let replay = run_admission_guardian(
-            AdmissionGuardianRequest {
-                store: &store,
-                actor: &actor,
-                request: request.clone(),
-                authorized,
-                selected: &selected,
-                input: &input,
-                decision_revision: 4,
-            },
-            pending::<()>(),
-        )
-        .await
-        .unwrap();
+        let replay = run_admission_guardian(admission(request.clone()), pending())
+            .await
+            .unwrap();
         assert_eq!(replay, first);
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -638,24 +784,13 @@ mod tests {
             "matching replay must never invoke the guardian again"
         );
 
-        let mut changed = request;
+        let mut changed = request.clone();
         changed.policy_revision_sha256 = "d".repeat(64);
         changed.writer_epoch = changed.writer_epoch.saturating_add(1);
         changed.subject.membership_epoch = changed.subject.membership_epoch.saturating_add(1);
-        let replay = run_admission_guardian(
-            AdmissionGuardianRequest {
-                store: &store,
-                actor: &actor,
-                request: changed,
-                authorized,
-                selected: &selected,
-                input: &input,
-                decision_revision: 4,
-            },
-            pending::<()>(),
-        )
-        .await
-        .unwrap();
+        let replay = run_admission_guardian(admission(changed), pending())
+            .await
+            .unwrap();
         assert_eq!(replay, first);
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -673,6 +808,51 @@ mod tests {
             ),
             Err(Error::Conflict(_))
         ));
+
+        // Withdraw the target during the paid reply. No After callback, decision,
+        // or redispatch even after reopening the original authority.
+        *provider.on_reply.lock().unwrap() = Some(Box::new({
+            let (store, actor, origin) = (store.clone(), actor.clone(), origin.clone());
+            move || {
+                store
+                    .agent_admission(&actor, &origin, aw_store::AgentAdmission::Held, None)
+                    .unwrap();
+                r#"{"decision":"deny"}"#
+            }
+        }));
+        let mut other = request;
+        other.call_id = "guardian-held".into();
+        let run = |req| {
+            run_admission_guardian_with_steps(admission(req), Some((&pin, &prepared)), pending())
+        };
+        assert!(matches!(run(other.clone()).await, Err(Error::Conflict(_))));
+        let fact = store.policy_admission_claim(other.clone()).unwrap();
+        assert_eq!(fact.state, PolicyAdmissionState::GuardianUnknown);
+        assert_eq!(fact.guardian_meta.unwrap().usage.output_tokens, Some(7));
+        assert!(fact.decision_sha256.is_none());
+        store
+            .agent_admission(&actor, &origin, aw_store::AgentAdmission::Open, None)
+            .unwrap();
+        assert!(matches!(run(other.clone()).await, Err(Error::Conflict(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *phases.lock().unwrap(),
+            [
+                DecisionPhase::Before,
+                DecisionPhase::After,
+                DecisionPhase::Before
+            ]
+        );
+
+        // Completed inference with an unattachable decision remains paid and terminal for retry.
+        other.call_id = "guardian-malformed".into();
+        *provider.on_reply.lock().unwrap() = Some(Box::new(|| "invalid json"));
+        assert!(matches!(run(other.clone()).await, Err(Error::Protocol(_))));
+        let fact = store.policy_admission_claim(other.clone()).unwrap();
+        assert_eq!(fact.state, PolicyAdmissionState::GuardianSettled);
+        assert!(fact.guardian_result_sha256.is_some() && fact.decision_sha256.is_none());
+        assert!(matches!(run(other).await, Err(Error::Conflict(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[cfg(unix)]
@@ -696,6 +876,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(GuardianProvider {
             calls: calls.clone(),
+            on_reply: Default::default(),
         });
         let mut agent = Agent::builder(provider, AgentOptions::new("fixture", "model"))
             .build()
@@ -869,6 +1050,7 @@ mod tests {
         let temp = Temp::new();
         let provider = Arc::new(GuardianProvider {
             calls: Arc::new(AtomicUsize::new(0)),
+            on_reply: Default::default(),
         });
         let make_agent = || {
             let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))

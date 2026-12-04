@@ -216,7 +216,7 @@ pub use pipelines::*;
 pub use planner::*;
 pub use policy_admission::{
     PolicyAdmissionFact, PolicyAdmissionRequest, PolicyAdmissionState, PolicyAdmissionSubject,
-    PolicyGuardianJournal,
+    PolicyGuardianJournal, PreparedPolicyGuardian,
 };
 pub use principal_groups::*;
 pub use provider_credentials::*;
