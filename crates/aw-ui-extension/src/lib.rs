@@ -10,7 +10,7 @@
 //! extension-host protocol without forcing IPC into the current implementation.
 
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 use thiserror::Error;
 
 pub mod prompt;
@@ -237,9 +237,19 @@ pub enum RegistryError {
     InvalidSettings,
 }
 
+/// Exact prepared presentation definition, not a renderer, grant or callback.
+#[derive(Clone, Debug)]
+pub struct UiKey(Arc<Manifest>);
+
+impl UiKey {
+    pub fn manifest(&self) -> &Manifest {
+        &self.0
+    }
+}
+
 #[derive(Clone)]
 struct HostedExtension {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     host: Arc<dyn ExtensionHost>,
 }
 
@@ -261,61 +271,187 @@ impl Registry {
     pub fn from_hosts(
         hosts: impl IntoIterator<Item = Arc<dyn ExtensionHost>>,
     ) -> Result<Self, RegistryError> {
-        let hosts = hosts.into_iter().collect::<Vec<_>>();
+        let hosts: Vec<_> = hosts.into_iter().take(MAX_UI_EXTENSIONS + 1).collect();
         if hosts.len() > MAX_UI_EXTENSIONS {
             return Err(RegistryError::TooMany);
         }
-        let mut ids = BTreeSet::new();
-        let mut extensions = Vec::with_capacity(hosts.len());
-        let mut definitions = Vec::new();
+        let mut result = Self::default();
         for host in hosts {
             let manifest = match host.request(Request::Manifest)? {
                 Response::Manifest { manifest } => manifest,
                 _ => return Err(RegistryError::InvalidHostResponse),
             };
-            if !valid_id(&manifest.id)
-                || !matches!(manifest.protocol_version, 1 | 2)
-                || (manifest.protocol_version == 1
-                    && manifest.slots.iter().any(|slot| {
-                        matches!(
-                            slot,
-                            Slot::LeftStatus
-                                | Slot::RightStatus
-                                | Slot::BelowStatus
-                                | Slot::AfterStep
-                                | Slot::AfterFinalOutput
-                        )
-                    }))
-                || manifest.slots.len() > 8
-                || !ids.insert(manifest.id.clone())
-            {
-                return Err(RegistryError::InvalidId);
-            }
-            if manifest
+            result.add_host(manifest, host)?;
+        }
+        Ok(result)
+    }
+
+    /// Stage an explicitly prepared, host-attested native manifest, without
+    /// calling any extension method. No Process host is constructed here.
+    pub fn add_native(
+        &mut self,
+        manifest: Manifest,
+        extension: impl UiExtension + 'static,
+    ) -> Result<UiKey, RegistryError> {
+        self.add_host(
+            manifest,
+            Arc::new(InProcessExtensionHost::new(Arc::new(extension))),
+        )
+    }
+
+    fn add_host(
+        &mut self,
+        manifest: Manifest,
+        host: Arc<dyn ExtensionHost>,
+    ) -> Result<UiKey, RegistryError> {
+        if self.extensions.len() >= MAX_UI_EXTENSIONS {
+            return Err(RegistryError::TooMany);
+        }
+        if !valid_id(&manifest.id)
+            || !matches!(manifest.protocol_version, 1 | 2)
+            || (manifest.protocol_version == 1
+                && manifest.slots.iter().any(|slot| {
+                    matches!(
+                        slot,
+                        Slot::LeftStatus
+                            | Slot::RightStatus
+                            | Slot::BelowStatus
+                            | Slot::AfterStep
+                            | Slot::AfterFinalOutput
+                    )
+                }))
+            || manifest.slots.len() > 8
+            || self
+                .extensions
+                .iter()
+                .any(|entry| entry.manifest.id == manifest.id)
+        {
+            return Err(RegistryError::InvalidId);
+        }
+        if manifest.settings.len() > settings::MAX_EXTENSION_SETTINGS
+            || manifest
                 .settings
                 .iter()
                 .any(|setting| setting.extension != manifest.id)
-            {
-                return Err(RegistryError::InvalidSettings);
-            }
-            definitions.extend(manifest.settings.clone());
-            extensions.push(HostedExtension { manifest, host });
+        {
+            return Err(RegistryError::InvalidSettings);
         }
-        let settings = settings::SettingsRegistry::new(definitions)
-            .map_err(|_| RegistryError::InvalidSettings)?;
-        Ok(Self {
-            extensions,
-            settings,
-        })
+        let mut settings = self.settings.clone();
+        for definition in &manifest.settings {
+            settings
+                .add_setting(definition.clone())
+                .map_err(|_| RegistryError::InvalidSettings)?;
+        }
+        let manifest = Arc::new(manifest);
+        self.extensions.push(HostedExtension {
+            manifest: manifest.clone(),
+            host,
+        });
+        self.settings = settings;
+        Ok(UiKey(manifest))
     }
 
     pub fn settings(&self) -> &settings::SettingsRegistry {
         &self.settings
     }
 
+    pub fn add_setting<T: settings::OrdinarySetting>(
+        &mut self,
+        definition: settings::SettingDefinition,
+    ) -> Result<settings::SettingKey<T>, settings::SettingError> {
+        if matches!(definition.kind, settings::SettingKind::Secret { .. }) {
+            return Err(settings::SettingError::SecretDenied);
+        }
+        if !T::matches(&definition.kind) {
+            return Err(settings::SettingError::InvalidValue);
+        }
+        let (extension, name) = (definition.extension.clone(), definition.name.clone());
+        self.settings.add_setting(definition)?;
+        self.settings.key(&extension, &name)
+    }
+
+    /// Withdraw only independent definitions. A UI manifest owns its own settings.
+    pub fn remove_setting<T>(
+        &mut self,
+        key: &settings::SettingKey<T>,
+    ) -> Result<(), RegistryError> {
+        let d = key.definition();
+        if self.extensions.iter().any(|entry| {
+            entry.manifest.id == d.extension
+                && entry.manifest.settings.iter().any(|s| s.name == d.name)
+        }) {
+            return Err(RegistryError::InvalidSettings);
+        }
+        self.settings
+            .remove(key)
+            .map_err(|_| RegistryError::InvalidSettings)
+    }
+
+    fn position(&self, key: &UiKey) -> Result<usize, RegistryError> {
+        self.extensions
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.manifest, &key.0))
+            .ok_or(RegistryError::InvalidId)
+    }
+
+    pub fn contains(&self, key: &UiKey) -> bool {
+        self.position(key).is_ok()
+    }
+
+    pub fn remove_ui(&mut self, key: &UiKey) -> Result<(), RegistryError> {
+        let index = self.position(key)?;
+        for definition in &self.extensions.remove(index).manifest.settings {
+            self.settings.remove_manifest(definition);
+        }
+        Ok(())
+    }
+
+    /// Disclose only to the explicitly selected renderer. The host authorizes
+    /// the projection first; returning a line is not permission to run an Action.
+    pub fn project_one(
+        &self,
+        key: &UiKey,
+        slot: Slot,
+        context: &Context,
+    ) -> Result<Vec<Line>, RegistryError> {
+        let entry = &self.extensions[self.position(key)?];
+        if [
+            &context.model,
+            &context.profile,
+            &context.provider,
+            &context.effort,
+            &context.directory,
+            &context.agent,
+            &context.branch,
+            &context.tools,
+            &context.session,
+            &context.state,
+        ]
+        .iter()
+        .any(|s| s.len() > MAX_TEXT_BYTES)
+        {
+            return Err(RegistryError::InvalidContribution);
+        }
+        Self::project_entries(
+            std::slice::from_ref(entry),
+            slot,
+            context,
+            Some(MAX_LINES_PER_CONTRIBUTION),
+        )
+    }
+
     pub fn project(&self, slot: Slot, context: &Context) -> Result<Vec<Line>, RegistryError> {
+        Self::project_entries(&self.extensions, slot, context, None)
+    }
+
+    fn project_entries(
+        entries: &[HostedExtension],
+        slot: Slot,
+        context: &Context,
+        selected_limit: Option<usize>,
+    ) -> Result<Vec<Line>, RegistryError> {
         let mut contributions = Vec::new();
-        for extension in &self.extensions {
+        for extension in entries {
             if !extension.manifest.slots.contains(&slot) {
                 continue;
             }
@@ -327,6 +463,17 @@ impl Registry {
                 Response::Error { .. } => return Err(RegistryError::HostRejected),
                 _ => return Err(RegistryError::InvalidHostResponse),
             };
+            // The single-renderer native release has an aggregate output bound.
+            // Existing multi-host projections retain their per-contribution contract.
+            if selected_limit.is_some_and(|limit| {
+                projected.len() > limit
+                    || projected
+                        .iter()
+                        .try_fold(limit, |remaining, c| remaining.checked_sub(c.lines.len()))
+                        .is_none()
+            }) {
+                return Err(RegistryError::InvalidContribution);
+            }
             for contribution in projected {
                 if contribution.extension != extension.manifest.id
                     || contribution.slot != slot

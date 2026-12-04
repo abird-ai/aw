@@ -4,7 +4,11 @@
 //! validates it. Project values must be verified by the host against its
 //! approved exact-source digest before being passed to `resolve`.
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
+    sync::Arc,
+};
 use thiserror::Error;
 
 pub const MAX_SETTING_DEFINITIONS: usize = 256;
@@ -134,9 +138,60 @@ impl SettingKind {
     }
 }
 
+/// An exact ordinary native setting. Does not retain a configuration layer or secret.
+#[derive(Clone, Debug)]
+pub struct SettingKey<T> {
+    definition: Arc<SettingDefinition>,
+    value: PhantomData<fn() -> T>,
+}
+
+impl<T> SettingKey<T> {
+    pub fn definition(&self) -> &SettingDefinition {
+        &self.definition
+    }
+}
+
+mod sealed {
+    pub trait Ordinary {}
+    impl Ordinary for bool {}
+    impl Ordinary for i64 {}
+    impl Ordinary for String {}
+}
+
+/// Native counterparts of the existing non-secret configuration value types.
+pub trait OrdinarySetting: sealed::Ordinary + Sized {
+    #[doc(hidden)]
+    fn matches(kind: &SettingKind) -> bool;
+    #[doc(hidden)]
+    fn decode(value: SettingValue) -> Result<Self, SettingError>;
+}
+
+macro_rules! ordinary {
+    ($ty:ty, $kind:pat, $variant:ident) => {
+        impl OrdinarySetting for $ty {
+            fn matches(kind: &SettingKind) -> bool {
+                matches!(kind, $kind)
+            }
+            fn decode(value: SettingValue) -> Result<Self, SettingError> {
+                match value {
+                    SettingValue::$variant(value) => Ok(value),
+                    _ => Err(SettingError::InvalidValue),
+                }
+            }
+        }
+    };
+}
+ordinary!(bool, SettingKind::Boolean, Boolean);
+ordinary!(i64, SettingKind::Integer { .. }, Integer);
+ordinary!(
+    String,
+    SettingKind::Text { .. } | SettingKind::Select { .. },
+    Text
+);
+
 #[derive(Clone, Default)]
 pub struct SettingsRegistry {
-    definitions: BTreeMap<(String, String), SettingDefinition>,
+    definitions: BTreeMap<(String, String), Arc<SettingDefinition>>,
 }
 impl SettingsRegistry {
     pub fn new(
@@ -187,7 +242,7 @@ impl SettingsRegistry {
         {
             return Err(SettingError::Limit);
         }
-        self.definitions.insert(key, definition);
+        self.definitions.insert(key, Arc::new(definition));
         Ok(())
     }
     pub fn definition(
@@ -197,10 +252,78 @@ impl SettingsRegistry {
     ) -> Result<&SettingDefinition, SettingError> {
         self.definitions
             .get(&(extension.to_owned(), name.to_owned()))
+            .map(Arc::as_ref)
             .ok_or(SettingError::NotRegistered)
     }
     pub fn definitions(&self) -> impl Iterator<Item = &SettingDefinition> {
-        self.definitions.values()
+        self.definitions.values().map(Arc::as_ref)
+    }
+
+    pub fn key<T: OrdinarySetting>(
+        &self,
+        extension: &str,
+        name: &str,
+    ) -> Result<SettingKey<T>, SettingError> {
+        let definition = self
+            .definitions
+            .get(&(extension.into(), name.into()))
+            .ok_or(SettingError::NotRegistered)?;
+        if matches!(definition.kind, SettingKind::Secret { .. }) {
+            return Err(SettingError::SecretDenied);
+        }
+        if !T::matches(&definition.kind) {
+            return Err(SettingError::InvalidValue);
+        }
+        Ok(SettingKey {
+            definition: definition.clone(),
+            value: PhantomData,
+        })
+    }
+
+    fn check_key<T>(&self, key: &SettingKey<T>) -> Result<(), SettingError> {
+        let d = key.definition();
+        if !std::ptr::eq(self.definition(&d.extension, &d.name)?, d) {
+            return Err(SettingError::NotRegistered);
+        }
+        Ok(())
+    }
+
+    /// Retain just the exact immutable definition for native preparation. Not a
+    /// value or a grant; ordinary resolution rechecks definition membership.
+    pub fn retain_definition<T>(
+        &self,
+        key: &SettingKey<T>,
+    ) -> Result<Arc<SettingDefinition>, SettingError> {
+        self.check_key(key)?;
+        Ok(key.definition.clone())
+    }
+
+    /// Resolve only host-released layers using the original precedence and bounds.
+    /// In particular, `project` still requires fresh project trust/digest verification.
+    pub fn resolve_key<T: OrdinarySetting>(
+        &self,
+        key: &SettingKey<T>,
+        cli: Option<&SettingValue>,
+        project: Option<&SettingValue>,
+        user: Option<&SettingValue>,
+    ) -> Result<(Option<T>, SettingSource), SettingError> {
+        self.check_key(key)?;
+        let d = key.definition();
+        let result = self.resolve(&d.extension, &d.name, cli, project, user)?;
+        Ok((result.value.map(T::decode).transpose()?, result.source))
+    }
+
+    pub(super) fn remove<T>(&mut self, key: &SettingKey<T>) -> Result<(), SettingError> {
+        self.check_key(key)?;
+        let d = key.definition();
+        self.definitions
+            .remove(&(d.extension.clone(), d.name.clone()));
+        Ok(())
+    }
+
+    pub(super) fn remove_manifest(&mut self, definition: &SettingDefinition) {
+        self.definitions
+            .remove(&(definition.extension.clone(), definition.name.clone()));
     }
     pub fn validate_user_value(
         &self,

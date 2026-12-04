@@ -216,6 +216,7 @@ dependencies = [
  "aw-embedded-example",
  "aw-pipeline",
  "aw-routing",
+ "aw-ui-extension",
  "futures-util",
  "left-right",
  "serde",

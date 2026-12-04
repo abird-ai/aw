@@ -10,12 +10,14 @@ publish = false
 
 [features]
 default = []
+native-ui = ["dep:aw-ui-extension"]
 routing = ["dep:aw-routing"]
 planner = ["dep:aw-pipeline"]
 reviewer = ["dep:aw-pipeline"]
 
 [dependencies]
 left-right = "=0.11.8"
+aw-ui-extension = { version = "=0.15.0", path = "../aw-ui-extension", optional = true }
 aw-agent-kernel = { version = "=0.15.0", path = "../aw-agent-kernel" }
 sha2 = "=0.10.9"
 aw-routing = { version = "=0.15.0", path = "../aw-routing", optional = true }

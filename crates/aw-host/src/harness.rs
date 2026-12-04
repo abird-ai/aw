@@ -5,6 +5,8 @@
 //! Invocation still uses each handle's original owner and current authorization.
 //! No registration, Store mutation, process startup or model call occurs here.
 
+mod authoring;
+
 use crate::ResolvedDefinition;
 use aw_agent_core::{
     ComponentVersion, ContextProgram, ContextProgramKey, DriverKey, DriverNamespace, Error,
@@ -182,7 +184,10 @@ impl<T> FrozenComponents<T> {
                 .map(|binding| {
                     !matches!(
                         binding.component.role,
-                        ComponentRole::Event
+                        ComponentRole::Action
+                            | ComponentRole::Resource
+                            | ComponentRole::Setting
+                            | ComponentRole::Event
                             | ComponentRole::EventHandler
                             | ComponentRole::View
                             | ComponentRole::Hook

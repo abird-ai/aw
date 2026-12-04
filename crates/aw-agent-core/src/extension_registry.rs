@@ -4,6 +4,8 @@
 //! SourceDriver, SandboxDriver and VaultProvider share publication with Events,
 //! Views, Hooks, Context, LoopStrategy and State. Maintenance stays with each leaf.
 
+pub mod authoring;
+
 use crate::{
     context_registry::{self, ContextProgramSnapshot},
     event_handler::{self, EventHandlerSnapshot},
@@ -31,6 +33,7 @@ use std::sync::{Arc, Weak};
 
 #[derive(Clone, Default)]
 pub(crate) struct DefinitionSnapshot {
+    authoring: authoring::AuthoringDefinitions,
     pub(crate) event_types: EventTypeSnapshot,
     pub(crate) event_handlers: EventHandlerSnapshot,
     pub(crate) views: ViewSnapshot,
