@@ -2541,8 +2541,8 @@ auxiliary selection, admitted old/new overlap and full foundation exit remain op
 `ToolBindingAuthority::select_tools(&[&str]) -> Result<ToolSelection>` captures
 cached registrations from the original ToolRegistry. Selection is bounded to 32
 names in canonical order; empty is explicit, duplicate/unknown names refuse.
-Each original registration now has a private nonce retained by registry clones.
-Equal names, revision numbers, schemas or even Tool allocations cannot substitute
+Registry clones and selections share each immutable registered entry. Equal
+names, revision numbers, schemas or even Tool allocations cannot substitute
 another registration. The capture retains cached native entries and weak original
 authority identity, without actor grants or availability. `specs()` and
 `revalidate()` invoke no Tool method; original owner disappearance or registration
@@ -2553,6 +2553,12 @@ Every declared Toolset must resolve; wrong role, unavailable owner and conflicti
 allocations for one reference poison the complete preparation, even when caught.
 This mapping of namespace/id/contract/revision is explicitly trusted host
 attestation. It is not an ExtensionRegistry registration or an invented Toolset key.
+Direct `Tool` dependencies of a checked Toolset must name selected, versioned
+native registrations. The component owner is the trusted Host source ID; name,
+implementation revision and contract must match. A pin does not grant access or
+make the Tool available. Other selected members need not be graph declarations;
+Tool declarations outside this edge remain host-attested. No remote pins or
+runtime Tool replacement are implied.
 DL-200's normative section is **Typed ToolRegistry, runtime ctx.tools**; it does
 not define a separate concrete ToolsetSpec DTO or permit ToolLoadout.
 

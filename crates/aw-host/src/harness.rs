@@ -621,7 +621,8 @@ impl SnapshotResolver<'_> {
     }
 
     /// Bind a trusted Toolset reference to an exact original-registry selection.
-    /// Reference metadata is host-attested; owner/membership checks invoke no Tools.
+    /// The Toolset identity is host-attested. Direct Tool dependencies must match
+    /// versioned members of this selection; neither check invokes a Tool.
     pub fn toolset(
         &mut self,
         reference: &ComponentRef,
@@ -630,6 +631,22 @@ impl SnapshotResolver<'_> {
         let result = (|| {
             let index = self.declared(reference, ComponentRole::Toolset)?;
             selection.revalidate()?;
+            for tool in self.bindings[index]
+                .dependencies
+                .iter()
+                .filter(|r| r.role == ComponentRole::Tool)
+            {
+                let (source, version) = selection.pinned_tool(&tool.id).ok_or(Error::Conflict(
+                    "Toolset dependency requires a selected, versioned Tool",
+                ))?;
+                Self::validate_contract(
+                    tool,
+                    &source.id,
+                    &tool.id,
+                    version.contract_version(),
+                    version.implementation_revision(),
+                )?;
+            }
             if self
                 .selections
                 .toolsets

@@ -1,5 +1,21 @@
 # Rust SDK
 
+## Pin a Tool in a native Toolset
+
+Register the implementation on the original `AgentBuilder`:
+
+```rust
+let builder = builder.versioned_tool(counter, ComponentVersion::new("counter-v1", 1)?);
+```
+
+In the harness graph, make `Tool / trusted-host / increment / counter-v1 / 1`
+(the Tool's registered name is `increment`) a direct dependency of the Toolset.
+Select `increment` with the Agent's `ToolBindingAuthority::select_tools` and pass
+that selection to `resolver.toolset`. Checked preparation rejects a missing,
+unversioned or differently pinned dependency. It doesn't invoke the Tool or
+change grants. Ordinary Toolsets need not declare individual pins; other
+selected members are not inferred as graph dependencies.
+
 ## Pin a native Event, handler or View
 
 For checked harness preparation, pass a `ComponentVersion` in place of the

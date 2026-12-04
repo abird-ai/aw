@@ -1,7 +1,10 @@
 //! Typed tools are proposals, never executable streamed fragments. Native
 //! implementations are trusted Rust code; ToolPolicy is an application grant,
 //! not an OS filesystem/network sandbox.
-use crate::{CancellationToken, Error, InvocationIdentity, InvocationScope, PrincipalId, Result};
+use crate::{
+    CancellationToken, ComponentVersion, Error, InvocationIdentity, InvocationScope, PrincipalId,
+    Result,
+};
 use aw_agent_kernel::capability::{Capability, Catalog, Effect, Grant, Source, SourceKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1055,6 +1058,7 @@ pub(crate) struct RegisteredTool {
     source: ToolSource,
     result_ceiling_bytes: usize,
     registered_revision: u64,
+    component_version: Option<ComponentVersion>,
     claim_route: Option<ToolClaimRoute>,
 }
 impl RegisteredTool {
@@ -1078,17 +1082,17 @@ pub struct ToolRegistry {
 }
 impl ToolRegistry {
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<()> {
-        self.register_with_name(tool, ToolSource::trusted_host())
-            .map(|_| ())
+        self.register_from(tool, ToolSource::trusted_host())
     }
     /// Trusted host registration with explicit origin. No grant is created.
     pub fn register_from(&mut self, tool: Arc<dyn Tool>, source: ToolSource) -> Result<()> {
-        self.register_with_name(tool, source).map(|_| ())
+        self.register_with_name(tool, source, None).map(|_| ())
     }
     pub(crate) fn register_with_name(
         &mut self,
         tool: Arc<dyn Tool>,
         source: ToolSource,
+        component_version: Option<ComponentVersion>,
     ) -> Result<String> {
         let spec = tool.spec();
         let claim_route = tool.claim_route();
@@ -1168,6 +1172,7 @@ impl ToolRegistry {
                 source,
                 result_ceiling_bytes,
                 registered_revision: next_revision,
+                component_version,
                 claim_route,
             }),
         );
@@ -1330,6 +1335,13 @@ impl ToolSelection {
             .values()
             .map(|entry| entry.spec.clone())
             .collect()
+    }
+
+    /// Original source and host-issued pin for a selected, versioned Tool.
+    /// Cached metadata only; neither liveness nor permission to invoke.
+    pub fn pinned_tool(&self, name: &str) -> Option<(&ToolSource, &ComponentVersion)> {
+        let entry = self.entries.get(name)?;
+        Some((&entry.source, entry.component_version.as_ref()?))
     }
 
     fn validate_registry(&self, registry: &ToolRegistry) -> Result<()> {

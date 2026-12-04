@@ -169,7 +169,7 @@ pub struct AgentBuilder {
     options: AgentOptions,
     extensions: Vec<Arc<dyn Extension>>,
     context_program: Option<Arc<dyn ContextProgram>>,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<(Arc<dyn Tool>, Option<ComponentVersion>)>,
     tool_policy: ToolPolicy,
     binding_authority: crate::tool::ToolBindingAuthority,
     scope_lifecycles: Vec<Arc<dyn crate::InvocationScopeLifecycle>>,
@@ -197,12 +197,17 @@ impl AgentBuilder {
         self.extensions.push(extension);
         self
     }
-    pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
-        self.tools.push(Arc::new(tool));
-        self
+    pub fn tool(self, tool: impl Tool + 'static) -> Self {
+        self.shared_tool(Arc::new(tool))
     }
     pub fn shared_tool(mut self, tool: Arc<dyn Tool>) -> Self {
-        self.tools.push(tool);
+        self.tools.push((tool, None));
+        self
+    }
+    /// Pin a native Tool implementation for checked Toolset dependencies. Like
+    /// `shared_tool`, registration alone grants no actor permission.
+    pub fn versioned_tool(mut self, tool: Arc<dyn Tool>, version: ComponentVersion) -> Self {
+        self.tools.push((tool, Some(version)));
         self
     }
     pub fn tool_policy(mut self, policy: ToolPolicy) -> Self {
@@ -271,8 +276,8 @@ impl AgentBuilder {
         self.tool_policy.validate()?;
         crate::extension::validate_extensions(&self.extensions)?;
         let mut tools = ToolRegistry::default();
-        for t in self.tools {
-            tools.register(t)?;
+        for (tool, version) in self.tools {
+            tools.register_with_name(tool, ToolSource::trusted_host(), version)?;
         }
         crate::extension::validate_tool_scopes(&self.extensions, &self.binding_authority, &tools)?;
         if let Some(program) = &self.context_program {
@@ -1247,9 +1252,9 @@ impl Agent {
         self.require_unfrozen_harness()?;
         // Register once and grant the exact validated cached name; do not
         // re-read a potentially stateful third-party Tool::spec implementation.
-        let name = self
-            .tools
-            .register_with_name(tool, crate::tool::ToolSource::trusted_host())?;
+        let name =
+            self.tools
+                .register_with_name(tool, crate::tool::ToolSource::trusted_host(), None)?;
         let effect = self
             .tools
             .effect_of(&name)
