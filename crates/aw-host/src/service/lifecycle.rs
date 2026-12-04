@@ -92,7 +92,8 @@ impl Agents<'_> {
         config: AgentCreateConfig<'_>,
         activation: &A,
     ) -> Result<AgentSnapshot> {
-        let creation = self.create_context(context, Some(request_id), config, activation)?;
+        let creation =
+            self.create_context(context, Some(request_id), config, activation.actor())?;
         let snapshot = self
             .store
             .agent_create(context.caller, &creation, request)?;
@@ -114,24 +115,40 @@ impl Agents<'_> {
         config: AgentCreateConfig<'_>,
         activation: &A,
     ) -> Result<AgentSnapshot> {
-        let creation = self.create_context(context, None, config, activation)?;
-        let snapshot = self.store.host_agent_create(
+        let snapshot =
+            self.publish_keyed(context, operation_key, request, config, activation.actor())?;
+        activation.activate(&snapshot.canonical_ref)?;
+        Ok(snapshot)
+    }
+
+    /// Publish through the same keyed creation owner, without starting or waking a worker.
+    /// An embedding host can attach the exact published Agent and bind its native harness
+    /// before first admission. An initial task, if supplied, goes to the original Queue;
+    /// publication (including replay) neither claims it nor proves receiver readiness.
+    pub fn publish_keyed(
+        &self,
+        context: &CallContext<'_>,
+        operation_key: &str,
+        request: AgentCreateRequest,
+        config: AgentCreateConfig<'_>,
+        runtime_actor: &PrincipalId,
+    ) -> Result<AgentSnapshot> {
+        let creation = self.create_context(context, None, config, runtime_actor)?;
+        self.store.host_agent_create(
             context.caller,
             context.current_agent_ref,
             operation_key,
             &creation,
             request,
-        )?;
-        activation.activate(&snapshot.canonical_ref)?;
-        Ok(snapshot)
+        )
     }
 
-    fn create_context<A: AgentActivator + ?Sized>(
+    fn create_context(
         &self,
         context: &CallContext<'_>,
         request_id: Option<&str>,
         config: AgentCreateConfig<'_>,
-        activation: &A,
+        runtime_actor: &PrincipalId,
     ) -> Result<AgentCreateContext> {
         let current = self
             .store
@@ -141,7 +158,7 @@ impl Agents<'_> {
         ))?;
         let stable_user = self.store.current_user(context.caller)?;
         let canonical_owner = aw_store::stable_user_principal(&stable_user.user_id)?;
-        if activation.actor() != &canonical_owner {
+        if runtime_actor != &canonical_owner {
             return Err(Error::Denied(
                 "host Agent activation principal is not the caller's canonical stable user",
             ));

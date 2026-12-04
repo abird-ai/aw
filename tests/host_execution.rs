@@ -4,10 +4,12 @@
 use aw::{actor_owner, agent_jobs};
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
-    Agent, AgentOptions, CancellationToken, Error, Message, PrincipalId, Result,
+    AccountDescriptor, Agent, AgentOptions, CancellationToken, Error, Message, PrincipalId, Result,
 };
 use aw_host::{
-    service::{AgentInputAdd, AgentInputIntent, InputRuntime},
+    service::{
+        AgentCreateConfig, AgentCreateRequest, AgentInputAdd, AgentInputIntent, InputRuntime,
+    },
     CallContext, Service,
 };
 use aw_store::{
@@ -41,11 +43,15 @@ struct BlockingProvider {
 impl Provider for BlockingProvider {
     fn stream<'a>(
         &'a self,
-        _: &'a [Message],
+        messages: &'a [Message],
         _: &'a str,
         _: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
         Box::pin(async move {
+            assert!(messages
+                .iter()
+                .any(|message| message.role == aw_agent_core::Role::System
+                    && message.content.contains("Use the child's instructions.")));
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.entered.notify_one();
             std::future::pending().await
@@ -84,7 +90,7 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     )));
     aw_platform::ensure_private_dir(&temp.0).unwrap();
     let store = SessionStore::open(&temp.0).unwrap();
-    let caller = PrincipalId::new("local").unwrap();
+    let origin = PrincipalId::new("local").unwrap();
     let session_binding = SessionBinding {
         working_directory: temp.0.clone(),
         tool_root: temp.0.clone(),
@@ -93,27 +99,51 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         model_hint: "model".into(),
         destination_fingerprint: "0".repeat(64),
     };
-    let (session, branch) = store
-        .create(&caller, "direct execution", session_binding.clone())
+    let (parent, root) = store
+        .create(&origin, "parent", session_binding.clone())
         .unwrap();
-    let binding = store
-        .agent_binding(&caller, &session.id, &branch.id)
-        .unwrap();
+    let binding = store.agent_binding(&origin, &parent.id, &root.id).unwrap();
     let project = format!(
         "/d:{}/i:{}/p:{}",
         binding.domain_handle, binding.identity_handle, binding.project_handle
     );
-    let canonical = format!("{project}/a:{}", binding.agent_handle);
-    let (other_session, other_branch) = store
-        .create(&caller, "other target", session_binding)
-        .unwrap();
-    let other = store
-        .agent_binding(&caller, &other_session.id, &other_branch.id)
-        .unwrap();
-    let other_ref = format!(
-        "/d:{}/i:{}/p:{}/a:{}",
-        other.domain_handle, other.identity_handle, other.project_handle, other.agent_handle
+    let parent_ref = format!("{project}/a:{}", binding.agent_handle);
+    let service = Service::from_store(store.clone());
+    let parent_context = CallContext::from_trusted_host(&origin, &parent_ref, &project).unwrap();
+    let caller =
+        aw_store::stable_user_principal(&store.current_user(&origin).unwrap().user_id).unwrap();
+    let publish = |actor: &PrincipalId| {
+        service.agents().publish_keyed(
+            &parent_context,
+            "fresh-child",
+            AgentCreateRequest::default(),
+            AgentCreateConfig {
+                binding: &session_binding,
+                execution_site: "local",
+            },
+            actor,
+        )
+    };
+    assert!(matches!(publish(&origin), Err(Error::Denied(_))));
+    assert!(service
+        .operations()
+        .get(&parent_context, "fresh-child")
+        .unwrap()
+        .is_none());
+    let child = publish(&caller).unwrap();
+    let canonical = child.canonical_ref;
+    assert_ne!(canonical, parent_ref);
+    assert_eq!(
+        child.sandbox_ref,
+        service
+            .agents()
+            .get(&parent_context, ".")
+            .unwrap()
+            .sandbox_ref
     );
+    let context = CallContext::from_trusted_host(&caller, &canonical, &project).unwrap();
+    let execution = store.agent_execution_binding(&caller, &canonical).unwrap();
+    let (session, branch) = (execution.session_id(), execution.branch_id());
 
     let entered = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
@@ -124,18 +154,93 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         }),
         AgentOptions::new("fixture", "model"),
     )
+    .account(
+        AccountDescriptor::personal("fixture", caller.clone(), "local", ["model".into()]),
+        caller.clone(),
+        "local",
+    )
     .build()
     .unwrap();
-    let (view, journal) = store.activate(&caller, &session.id, &branch.id).unwrap();
+    let (view, journal) = store.activate(&caller, session, branch).unwrap();
     agent
         .load_history(view.history, Some(Arc::new(journal)))
         .unwrap();
-    agent
-        .bind_execution_owner(store.agent_execution_binding(&caller, &canonical).unwrap())
+    agent.bind_execution_owner(execution.clone()).unwrap();
+
+    // Attest the fixed native loop and this receiver's actual account and toolset.
+    use aw_control::{
+        ComponentBinding, ComponentRef, ComponentRole, HarnessDefinition, HarnessLimits,
+    };
+    let [context_root, strategy, route, toolset] = [
+        ComponentRole::Context,
+        ComponentRole::Strategy,
+        ComponentRole::Route,
+        ComponentRole::Toolset,
+    ]
+    .map(|role| ComponentRef {
+        role,
+        owner: "fixture.embedded".into(),
+        id: "original".into(),
+        revision: "v1".into(),
+        contract_version: 1,
+    });
+    let definition = HarnessDefinition {
+        definition_schema: 1,
+        name: "fresh child".into(),
+        instructions: vec!["Use the child's instructions.".into()],
+        components: [&context_root, &strategy, &route, &toolset]
+            .map(|component| ComponentBinding {
+                component: component.clone(),
+                dependencies: vec![],
+            })
+            .into(),
+        context: context_root,
+        strategy,
+        route,
+        toolset,
+        limits: HarnessLimits {
+            max_model_rounds: 1,
+            max_tool_calls: 0,
+            // The original Actor owner supplies a 64-child, depth-8 envelope.
+            max_children: 64,
+            max_depth: 8,
+            max_output_bytes: 256,
+        },
+        hooks: None,
+        settings: Default::default(),
+    };
+    let installed = aw_host::FrozenComponents::new(
+        definition.components.clone(),
+        (
+            agent
+                .provider_accounts()
+                .select(&caller, "fixture", "model")
+                .unwrap(),
+            agent.tool_binding_authority().select_tools(&[]).unwrap(),
+        ),
+    )
+    .unwrap();
+    let prepared = installed
+        .prepare(definition.clone())
+        .unwrap()
+        .prepared
+        .unwrap();
+    let candidate = service
+        .harnesses()
+        .prepare(&parent_context, "child-instructions", definition)
+        .unwrap();
+    let pin = service
+        .harnesses()
+        .bind_native(
+            &context,
+            &canonical,
+            candidate.revision.as_str(),
+            &prepared,
+            &mut agent,
+        )
         .unwrap();
     let owner =
-        actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
-            .unwrap();
+        actor_owner::Service::attach_for_agent(store.clone(), session, branch, &agent).unwrap();
     let router = Arc::new(agent_jobs::Router::new(store.clone(), caller.clone(), 8).unwrap());
     router
         .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
@@ -145,8 +250,8 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         lookups: AtomicUsize::new(0),
         wakes: AtomicUsize::new(0),
     };
-    let service = Service::from_store(store.clone());
-    let context = CallContext::from_trusted_host(&caller, &canonical, &project).unwrap();
+    assert!(owner.queue_list().unwrap().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     let agents = service.agents();
     let jobs = service.jobs();
     let inputs = service.inputs(&runtime);
@@ -201,7 +306,7 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     // The same key binds the payload, exact target and revision precondition.
     for (target, text, revision) in [
         (canonical.as_str(), "changed input", Some(send_rev)),
-        (other_ref.as_str(), "first direct input", Some(send_rev)),
+        (parent_ref.as_str(), "first direct input", Some(send_rev)),
         (canonical.as_str(), "first direct input", Some(send_rev + 1)),
     ] {
         assert!(agents
@@ -224,6 +329,7 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         let result = first_owner
             .run_once_with_cancel(&mut agent, CancellationToken::new(), |_| Ok(()))
             .await;
+        assert!(result.is_ok(), "first dispatch: {result:?}");
         (agent, result)
     });
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
@@ -231,6 +337,12 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         .expect("Turn 1 must reach the real provider");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let turn_one = format!("{canonical}/t:1");
+    assert_eq!(
+        service.harnesses().for_turn(&context, &turn_one).unwrap(),
+        Some(pin)
+    );
+    assert_eq!(publish(&caller).unwrap().canonical_ref, canonical);
+    assert_eq!(owner.queue_list().unwrap().len(), 1);
     let cancel_rev = agents.get(&context, ".").unwrap().rev;
     assert!(jobs
         .cancel(
@@ -331,7 +443,7 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     assert!(!second.is_finished());
     assert_eq!(
         store
-            .active_turn_for_branch(&caller, &session.id, &branch.id)
+            .active_turn_for_branch(&caller, session, branch)
             .unwrap(),
         Some(2)
     );
@@ -348,7 +460,7 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     };
     let input = owner
         .fact(&aw_store::queued_input_request_id(
-            &session.id,
+            session,
             &second_accepted.request_id,
         ))
         .unwrap()
@@ -441,7 +553,7 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     assert!(!second.is_finished());
     assert_eq!(
         store
-            .active_turn_for_branch(&caller, &session.id, &branch.id)
+            .active_turn_for_branch(&caller, session, branch)
             .unwrap(),
         Some(2)
     );
