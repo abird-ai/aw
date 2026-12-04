@@ -6,7 +6,7 @@ pub use candidates::{
     ForkHarnessResult, GetHarnessBindingRequest, GetHarnessRequest, HarnessActivationBoundary,
     HarnessActivationReceipt, HarnessBinding, HarnessBindingLookup, HarnessPage,
     HarnessPrepareReceipt, HarnessRevision, HarnessSummary, ListHarnessesRequest,
-    PrepareHarnessRequest, TurnHarnessLookup, MAX_HARNESS_LIST,
+    PreparationSummary, PrepareHarnessRequest, TurnHarnessLookup, MAX_HARNESS_LIST,
 };
 mod inputs;
 mod observation;

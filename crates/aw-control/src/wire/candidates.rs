@@ -339,6 +339,81 @@ impl HarnessPrepareReceipt {
     }
 }
 
+/// Current resolution against one frozen native installation. The receipt (including
+/// revision and digest) is durable; readiness is not. Neither variant grants execution.
+/// Existing v2 `harnesses.prepare` still returns only [`HarnessPrepareReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "readiness", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum PreparationSummary {
+    Ready {
+        receipt: HarnessPrepareReceipt,
+    },
+    Unavailable {
+        receipt: HarnessPrepareReceipt,
+        /// Absent exact pins, unique and in canonical ComponentRef order.
+        #[cfg_attr(feature = "schema", schemars(length(min = 1, max = MAX_HARNESS_COMPONENTS), extend("uniqueItems" = true)))]
+        missing: Vec<super::ComponentRef>,
+    },
+}
+
+impl PreparationSummary {
+    pub fn receipt(&self) -> &HarnessPrepareReceipt {
+        match self {
+            Self::Ready { receipt } | Self::Unavailable { receipt, .. } => receipt,
+        }
+    }
+}
+
+impl crate::OperationReceipt<PreparationSummary> {
+    /// Check correlation and bounds against the original authorized key, receipt and graph.
+    /// `Applied` describes metadata publication only. Neither `Ready` nor validated bytes
+    /// prove live availability or yield an executable handle.
+    pub fn validate_preparation_for(
+        &self,
+        operation: &crate::OperationRef,
+        expected: &HarnessPrepareReceipt,
+        candidate: &HarnessRevision,
+    ) -> Result<(), ValidationError> {
+        self.validate_for(operation)?;
+        operation.validate_origin(&expected.scope_agent_ref)?;
+        expected.validate()?;
+        let summary = self
+            .value
+            .as_ref()
+            .ok_or(ValidationError("missing preparation summary"))?;
+        if self.disposition != crate::Disposition::Applied
+            || self.execution_ref.is_some()
+            || self.observation.is_some()
+            || summary.receipt() != expected
+            || expected.revision != candidate.revision
+            || expected.digest != candidate.digest
+            || expected.scope_agent_ref != candidate.scope_agent_ref
+        {
+            return Err(ValidationError("summary differs from original preparation"));
+        }
+        candidate.validate()?;
+        if let PreparationSummary::Unavailable { missing, .. } = summary {
+            if !(1..=MAX_HARNESS_COMPONENTS).contains(&missing.len())
+                || missing.windows(2).any(|pair| pair[0] >= pair[1])
+            {
+                return Err(ValidationError("invalid missing harness pins"));
+            }
+            for pin in missing {
+                if candidate
+                    .definition
+                    .components
+                    .binary_search_by(|b| b.component.cmp(pin))
+                    .is_err()
+                {
+                    return Err(ValidationError("missing pin outside prepared candidate"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Authorized immutable metadata. Exact references never carry read authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

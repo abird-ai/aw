@@ -2,6 +2,8 @@
 
 #[path = "harness_admission/cold_state.rs"]
 mod cold_state;
+#[path = "harness_admission/preparation.rs"]
+mod preparation;
 
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},

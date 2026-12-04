@@ -226,6 +226,38 @@ impl NativeHarnessPreparation {
     }
 }
 
+/// A factual keyed preparation and its optional local closure. Only the summary is portable.
+#[cfg(feature = "harness")]
+pub struct Preparation<T> {
+    operation_ref: aw_control::OperationRef,
+    summary: aw_control::PreparationSummary,
+    prepared: Option<crate::PreparedHarness<T>>,
+}
+
+#[cfg(feature = "harness")]
+impl<T> Preparation<T> {
+    pub fn summary(&self) -> &aw_control::PreparationSummary {
+        &self.summary
+    }
+
+    /// Project this same operation, not a second prepare or a live inventory lookup.
+    /// `Applied` is the original publication, including when exact components are absent.
+    /// No native handle, executable hint or authority survives serialization.
+    pub fn portable_receipt(&self) -> aw_control::OperationReceipt<aw_control::PreparationSummary> {
+        aw_control::OperationReceipt {
+            operation_ref: self.operation_ref.clone(),
+            disposition: aw_control::Disposition::Applied,
+            value: Some(self.summary.clone()),
+            execution_ref: None,
+            observation: None,
+        }
+    }
+
+    pub fn prepared(&self) -> Option<&crate::PreparedHarness<T>> {
+        self.prepared.as_ref()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Harnesses<'a> {
     store: &'a SessionStore,
@@ -726,6 +758,63 @@ impl Harnesses<'_> {
             operation_key,
             definition,
         )
+    }
+
+    /// Publish metadata once and resolve that exact authorized candidate without executing it.
+    /// Replay keeps the original receipt but reports availability in `installed` now. Ready
+    /// describes resolved components, not authorization, binding compatibility or activation.
+    /// If the subsequent read or resolution fails, inspect the original key via `operations.get`.
+    #[cfg(feature = "harness")]
+    pub fn prepare_native<'c, T>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        operation_key: &str,
+        definition: HarnessDefinition,
+        installed: &crate::FrozenComponents<T>,
+    ) -> Result<Preparation<T>> {
+        let call = context.into().enter()?;
+        let operation_ref = aw_control::OperationRef {
+            origin_agent_ref: aw_control::AgentRef::new(call.origin.current_agent_ref)
+                .map_err(|_| Error::Protocol("invalid harness origin"))?,
+            operation_key: aw_control::OperationKey::new(operation_key)
+                .map_err(|_| Error::Protocol("invalid operation key"))?,
+        };
+        let receipt = self.prepare(call, operation_key, definition)?;
+        let candidate = self.get(call, receipt.revision.as_str())?;
+        if candidate.revision != receipt.revision
+            || candidate.digest != receipt.digest
+            || candidate.scope_agent_ref != receipt.scope_agent_ref
+            || receipt.scope_agent_ref != operation_ref.origin_agent_ref
+        {
+            return Err(Error::Conflict(
+                "read differs from original harness candidate",
+            ));
+        }
+        let resolution = installed.prepare(candidate.definition);
+        // Even a manifest mismatch reveals installation detail. Recheck current View,
+        // caller, Project and original keyed custody before disclosing either outcome.
+        let original = call.read(|origin| {
+            self.store
+                .host_operation_get(origin.caller, origin.current_agent_ref, operation_key)
+        })?;
+        if !matches!(original, Some(aw_store::HostOperationReceipt::HarnessPrepare(ref r)) if r == &receipt)
+        {
+            return Err(Error::Conflict("original harness preparation unavailable"));
+        }
+        let resolved = resolution?;
+        let summary = match resolved.prepared {
+            Some(_) => aw_control::PreparationSummary::Ready { receipt },
+            None => aw_control::PreparationSummary::Unavailable {
+                receipt,
+                missing: resolved.summary.missing().to_vec(),
+            },
+        };
+        call.check()?;
+        Ok(Preparation {
+            operation_ref,
+            summary,
+            prepared: resolved.prepared,
+        })
     }
 
     /// Discover private candidate revisions without reading their definitions.

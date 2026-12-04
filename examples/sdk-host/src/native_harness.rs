@@ -187,33 +187,33 @@ async fn main() -> Result<()> {
     let review = custom.repin_component(&default.route, "v2")?;
     let installed = installation(&agent, &caller, &default, review)?;
 
-    // Local resolution holds the native handles; durable preparation stores only the definition.
-    let prepare = |key: &str, definition: HarnessDefinition| -> Result<_> {
-        let native = installed
-            .prepare(definition.clone())?
-            .prepared
-            .ok_or("exact native components unavailable")?;
-        Ok((native, harnesses.prepare(&ctx, key, definition)?))
-    };
-    let (native, candidate) = prepare("default", default)?;
+    let baseline = harnesses.prepare_native(&ctx, "default", default, &installed)?;
     let first = harnesses.bind_native(
         &ctx,
         &target,
-        candidate.revision.as_str(),
-        &native,
+        baseline.summary().receipt().revision.as_str(),
+        baseline
+            .prepared()
+            .ok_or("default components unavailable")?,
         &mut agent,
     )?;
     let t1 = prompt(&mut agent, "echo").await?;
 
-    let (native, candidate) = prepare("custom", custom)?;
+    let custom = harnesses.prepare_native(&ctx, "custom", custom, &installed)?;
+    let candidate = custom.summary().receipt();
     let request = ActivateHarnessRequest {
         agent_ref: AgentRef::new(target.clone())?,
-        revision: candidate.revision,
+        revision: candidate.revision.clone(),
         expected_binding: first.binding_revision.into(),
         boundary: HarnessActivationBoundary::NextTurn,
     };
-    let activated =
-        harnesses.activate_native(&ctx, "switch-route", &request, &native, &mut agent)?;
+    let activated = harnesses.activate_native(
+        &ctx,
+        "switch-route",
+        &request,
+        custom.prepared().ok_or("custom components unavailable")?,
+        &mut agent,
+    )?;
     let t2 = prompt(&mut agent, "review").await?;
 
     // Both lookups happen after activation. R2 never rewrites the Turn admitted on R1.
