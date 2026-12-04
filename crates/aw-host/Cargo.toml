@@ -10,6 +10,7 @@ description = "Thin reusable host composition: policy, Agent and original tool e
 [features]
 default = []
 native-ui = ["harness", "aw-agent-core/native-ui"]
+pipeline-strategy = ["harness", "dep:aw-store", "aw-store/pipelines"]
 harness = ["dep:aw-control"]
 service = ["dep:aw-store", "dep:aw-control"]
 sessions = ["dep:aw-session"]

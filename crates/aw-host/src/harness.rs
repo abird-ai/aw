@@ -8,6 +8,8 @@
 mod authoring;
 pub mod evaluation;
 pub mod inference;
+#[cfg(feature = "pipeline-strategy")]
+pub mod strategy;
 
 use crate::ResolvedDefinition;
 use aw_agent_core::{
