@@ -90,6 +90,36 @@ fn optional_target_facts_follow_original_account_and_never_invoke_or_fall_back()
         let selection = pool.select(&actor, "local", "m")?;
         req.required_revision = None;
         let facts = inspect(&agent, &selection, &req)?;
+        #[cfg(feature = "service")]
+        if matches!(pin, Some(ModelPin::Exact { .. })) {
+            let origin = aw_host::CallContext::from_trusted_host(
+                &actor,
+                agent.as_str(),
+                agent.project_ref(),
+            )?;
+            let stop = aw_agent_core::CancellationToken::new();
+            let count = AtomicUsize::new(0);
+            let charge = || {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            };
+            let call = origin.for_request(
+                &stop,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                &charge,
+            );
+            assert!(matches!(
+                call.read_port(|| {
+                    let facts = inspect(&agent, &selection, &req)?;
+                    assert!(facts.is_some());
+                    stop.cancel();
+                    Ok(facts)
+                }),
+                Err(Error::Cancelled)
+            ));
+            assert!(matches!(call.admit_port(), Err(Error::Cancelled)));
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        }
         let expected = pin.as_ref().map(|pin| match pin {
             ModelPin::Unknown => InferenceResolution::Unknown {},
             ModelPin::AliasOnly => InferenceResolution::AliasOnly {},

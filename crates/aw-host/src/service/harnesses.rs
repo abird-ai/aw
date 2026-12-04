@@ -1,7 +1,7 @@
 //! Durable candidate metadata through the original Store and operation custody.
 //! Metadata persistence and trusted native installation retain their original owners.
 
-use super::{CallContext, Service};
+use super::{ScopedCall, Service};
 use crate::ResolvedDefinition;
 use aw_agent_core::{Error, Result};
 use aw_control::{
@@ -256,16 +256,17 @@ impl Harnesses<'_> {
     /// graph declares State, its digest does not recover the value. An installed
     /// Agent uses the keyed activation or catch-up path with retained custody.
     #[cfg(feature = "harness")]
-    pub fn bind_native<T: Send + Sync + 'static>(
+    pub fn bind_native<'c, T: Send + Sync + 'static>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         agent_ref: &str,
         revision: &str,
         prepared: &crate::harness::PreparedHarness<T>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_store::HarnessBinding> {
+        let context = context.into().enter()?;
         self.store
-            .require_native_receiver(context.caller, agent_ref, agent)?;
+            .require_native_receiver(context.origin.caller, agent_ref, agent)?;
         let candidate = self.get(context, revision)?;
         if candidate.digest != prepared.digest() || &candidate.definition != prepared.definition() {
             return Err(aw_agent_core::Error::Conflict(
@@ -322,9 +323,10 @@ impl Harnesses<'_> {
         if let Some(route) = prepared.route.as_ref() {
             installation = installation.with_route(route.clone(), prepared.custody())?;
         }
+        context.check()?;
         let binding = self.store.host_harness_bind_installation(
-            context.caller,
-            context.current_agent_ref,
+            context.origin.caller,
+            context.origin.current_agent_ref,
             agent_ref,
             &installation,
         )?;
@@ -339,16 +341,16 @@ impl Harnesses<'_> {
     /// portable declarations cannot prove continuity between allocations.
     /// Historical or concurrent key replay returns the original receipt only.
     #[cfg(feature = "harness")]
-    pub fn activate_native<T: Send + Sync + 'static>(
+    pub fn activate_native<'c, T: Send + Sync + 'static>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         request: &aw_control::ActivateHarnessRequest,
         prepared: &crate::harness::PreparedHarness<T>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_control::HarnessActivationReceipt> {
         self.activate_installed_inner(
-            context,
+            context.into().enter()?,
             operation_key,
             request,
             Some(NativePreparation {
@@ -368,16 +370,16 @@ impl Harnesses<'_> {
     /// Activate retained resolver output through the same native validation,
     /// binding CAS and installation path as `activate_native`.
     /// Replay returns its original receipt without reinstalling old handles.
-    pub fn activate_prepared(
+    pub fn activate_prepared<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         request: &aw_control::ActivateHarnessRequest,
         prepared: &NativeHarnessPreparation,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_control::HarnessActivationReceipt> {
         self.activate_installed_inner(
-            context,
+            context.into().enter()?,
             operation_key,
             request,
             Some(prepared.as_native()),
@@ -391,27 +393,27 @@ impl Harnesses<'_> {
     ///
     /// No executable component comes from the request or candidate. Historical
     /// replay returns its original receipt without requiring native installation.
-    pub fn activate_installed(
+    pub fn activate_installed<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         request: &aw_control::ActivateHarnessRequest,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_control::HarnessActivationReceipt> {
-        self.activate_installed_inner(context, operation_key, request, None, agent)
+        self.activate_installed_inner(context.into().enter()?, operation_key, request, None, agent)
     }
 
     fn activate_installed_inner(
         &self,
-        context: &CallContext<'_>,
+        context: ScopedCall<'_>,
         operation_key: &str,
         request: &aw_control::ActivateHarnessRequest,
         prepared: Option<NativePreparation<'_>>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_control::HarnessActivationReceipt> {
         let start = self.store.host_harness_activate_prepare(
-            context.caller,
-            context.current_agent_ref,
+            context.origin.caller,
+            context.origin.current_agent_ref,
             operation_key,
             request,
         )?;
@@ -420,14 +422,19 @@ impl Harnesses<'_> {
 
     /// Finish an activation staged before native resolution or Queue handoff.
     /// Recheck the original Store, caller and epochs before touching the Agent.
-    pub fn resume_activation(
+    pub fn resume_activation<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         activation: aw_store::PreparedHarnessActivation,
         prepared: Option<&NativeHarnessPreparation>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_control::HarnessActivationReceipt> {
-        let start = activation.resume(self.store, context.caller, context.current_agent_ref)?;
+        let context = context.into().enter()?;
+        let start = activation.resume(
+            self.store,
+            context.origin.caller,
+            context.origin.current_agent_ref,
+        )?;
         self.install_activation(
             context,
             start,
@@ -438,7 +445,7 @@ impl Harnesses<'_> {
 
     fn install_activation(
         &self,
-        context: &CallContext<'_>,
+        context: ScopedCall<'_>,
         start: aw_store::HarnessActivationStart,
         prepared: Option<NativePreparation<'_>>,
         agent: &mut aw_agent_core::Agent,
@@ -448,7 +455,7 @@ impl Harnesses<'_> {
             aw_store::HarnessActivationStart::Prepared(activation) => activation,
         };
         self.store
-            .require_native_receiver(context.caller, activation.agent_ref(), agent)?;
+            .require_native_receiver(context.origin.caller, activation.agent_ref(), agent)?;
         let installation = self.prepare_replacement(
             context,
             activation.expected_pin(),
@@ -456,6 +463,7 @@ impl Harnesses<'_> {
             prepared,
             agent,
         )?;
+        context.check()?;
         match activation.commit()? {
             aw_store::HarnessActivationCommit::Applied(receipt) => {
                 installation.install();
@@ -472,9 +480,9 @@ impl Harnesses<'_> {
     /// The caller owns the idle original Agent. Replay does not call this method;
     /// preparation and install both check the exact current binding and Queue custody.
     /// A later publication still fences the next claim and Turn admission.
-    pub fn restore_installed(
+    pub fn restore_installed<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         selected: &aw_store::HarnessBinding,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<()> {
@@ -483,15 +491,16 @@ impl Harnesses<'_> {
 
     /// Catch up an idle original Agent without publishing. Changed components require
     /// the exact native preparation; unchanged components keep their installed handles.
-    pub fn restore_with_preparation(
+    pub fn restore_with_preparation<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         selected: &aw_store::HarnessBinding,
         prepared: Option<&NativeHarnessPreparation>,
         agent: &mut aw_agent_core::Agent,
     ) -> Result<()> {
+        let context = context.into().enter()?;
         self.store
-            .require_native_receiver(context.caller, &selected.agent_ref, agent)?;
+            .require_native_receiver(context.origin.caller, &selected.agent_ref, agent)?;
         let expected =
             agent
                 .harness_execution_pin()
@@ -500,11 +509,13 @@ impl Harnesses<'_> {
                     "restoring installed components requires an adopted Agent",
                 ))?;
         let check = || {
-            self.store.host_harness_check_install(
-                context.caller,
-                context.current_agent_ref,
-                selected,
-            )
+            context.read(|origin| {
+                self.store.host_harness_check_install(
+                    origin.caller,
+                    origin.current_agent_ref,
+                    selected,
+                )
+            })
         };
         check()?;
         let next = aw_agent_core::HarnessExecutionPin {
@@ -535,7 +546,7 @@ impl Harnesses<'_> {
 
     fn prepare_replacement<'a>(
         &self,
-        context: &CallContext<'_>,
+        context: ScopedCall<'_>,
         expected: &aw_agent_core::HarnessExecutionPin,
         next: &aw_agent_core::HarnessExecutionPin,
         prepared: Option<NativePreparation<'_>>,
@@ -679,31 +690,36 @@ impl Harnesses<'_> {
         Ok(installation)
     }
 
-    pub fn binding(
+    pub fn binding<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         agent_ref: &str,
     ) -> Result<Option<aw_store::HarnessBinding>> {
-        self.store
-            .host_harness_binding(context.caller, context.current_agent_ref, agent_ref)
+        context.into().read(|context| {
+            self.store
+                .host_harness_binding(context.caller, context.current_agent_ref, agent_ref)
+        })
     }
 
     /// Exact original Turn association; absence is explicitly legacy/unbound.
-    pub fn for_turn(
+    pub fn for_turn<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         turn_ref: &str,
     ) -> Result<Option<aw_store::HarnessBinding>> {
-        self.store
-            .host_harness_for_turn(context.caller, context.current_agent_ref, turn_ref)
+        context.into().read(|context| {
+            self.store
+                .host_harness_for_turn(context.caller, context.current_agent_ref, turn_ref)
+        })
     }
 
-    pub fn prepare(
+    pub fn prepare<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         definition: HarnessDefinition,
     ) -> Result<HarnessPrepareReceipt> {
+        let context = context.into().enter()?.origin;
         self.store.host_harness_prepare(
             context.caller,
             context.current_agent_ref,
@@ -713,43 +729,55 @@ impl Harnesses<'_> {
     }
 
     /// Discover private candidate revisions without reading their definitions.
-    pub fn list(
+    pub fn list<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         request: &aw_control::ListHarnessesRequest,
     ) -> Result<aw_control::HarnessPage> {
-        self.store
-            .host_harness_list(context.caller, context.current_agent_ref, request)
+        context.into().read(|context| {
+            self.store
+                .host_harness_list(context.caller, context.current_agent_ref, request)
+        })
     }
 
-    pub fn get(&self, context: &CallContext<'_>, revision: &str) -> Result<HarnessRevision> {
-        self.store
-            .host_harness_get(context.caller, context.current_agent_ref, revision)
+    pub fn get<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        revision: &str,
+    ) -> Result<HarnessRevision> {
+        context.into().read(|context| {
+            self.store
+                .host_harness_get(context.caller, context.current_agent_ref, revision)
+        })
     }
 
     /// Return a local authoring value; no persistent draft is created.
-    pub fn fork(
+    pub fn fork<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         revision: &str,
         proposed_name: Option<&str>,
     ) -> Result<HarnessDefinition> {
-        self.store.host_harness_fork(
-            context.caller,
-            context.current_agent_ref,
-            revision,
-            proposed_name,
-        )
+        context.into().read(|context| {
+            self.store.host_harness_fork(
+                context.caller,
+                context.current_agent_ref,
+                revision,
+                proposed_name,
+            )
+        })
     }
 
-    pub fn diff(
+    pub fn diff<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         before: &str,
         after: &str,
     ) -> Result<HarnessDiff> {
-        self.store
-            .host_harness_diff(context.caller, context.current_agent_ref, before, after)
+        context.into().read(|context| {
+            self.store
+                .host_harness_diff(context.caller, context.current_agent_ref, before, after)
+        })
     }
 }
 

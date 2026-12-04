@@ -1,6 +1,6 @@
 //! Read-only observation of original host operation custody.
 
-use super::{CallContext, Service};
+use super::{ScopedCall, Service};
 use aw_agent_core::Result;
 use aw_store::{HostOperationReceipt, SessionStore};
 
@@ -29,12 +29,14 @@ impl Operations<'_> {
     /// None means no locator was retained at the read instant. It is not proof
     /// that a concurrent attempt cannot be accepted, or permission to issue a
     /// replacement key. Missing/damaged custody behind a locator is an error.
-    pub fn get(
+    pub fn get<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
     ) -> Result<Option<HostOperationReceipt>> {
-        self.store
-            .host_operation_get(context.caller, context.current_agent_ref, operation_key)
+        context.into().read(|context| {
+            self.store
+                .host_operation_get(context.caller, context.current_agent_ref, operation_key)
+        })
     }
 }

@@ -57,6 +57,7 @@ impl Provider for BlockingProvider {
 struct Observed {
     calls: Vec<&'static str>,
     original_segment: Option<AuthoritySegment>,
+    request_stop: CancellationToken,
 }
 
 struct FaultRuntime {
@@ -100,6 +101,7 @@ impl InputOwner for FaultOwner {
         let mut observed = self.observed.lock().unwrap();
         observed.calls.push("stage");
         observed.original_segment = Some(segment.clone());
+        observed.request_stop.cancel();
         // Corrupt only the returned receipt. The real Runtime still holds its
         // authentic segment; both durable accept and mismatched withdrawal
         // must fail rather than fabricate a successful rollback.
@@ -207,10 +209,17 @@ async fn uncertain_send_retains_original_owner_and_blocks_replay() {
             None,
         )
         .unwrap();
+    let stop = observed.lock().unwrap().request_stop.clone();
+    let call = context.for_request(
+        &stop,
+        tokio::time::Instant::now() + Duration::from_secs(30),
+        &|| Ok(()),
+    );
     assert!(matches!(
-        inputs.send_keyed(&context, "send-control", ".", None, staged.inputs_rev),
+        inputs.send_keyed(call, "send-control", ".", None, staged.inputs_rev),
         Err(Error::Conflict(message)) if message.contains("outcome is unknown")
     ));
+    assert!(matches!(inputs.plan(call, "."), Err(Error::Cancelled)));
     assert!(!router.has_live_owner(&canonical).unwrap());
     assert_eq!(inputs.list(&context, ".").unwrap(), staged);
     assert!(owner.queue_list().unwrap().is_empty());

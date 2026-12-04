@@ -6,9 +6,9 @@
 
 use super::{
     AgentCloseRuntime, AgentCreator, AgentExecutionOwner, Agents, CallContext, InputRuntime,
-    Service,
+    ScopedCall, Service,
 };
-use aw_agent_core::{Error, PrincipalId, Result};
+use aw_agent_core::{CancellationToken, Error, PrincipalId, Result};
 use aw_control::{
     AgentRef, AgentView, Call, CancelReceipt, ControlError, DecimalU64, EffectState, ErrorCode,
     InputSubmission, Request, Response, ResultValue, SystemDescription,
@@ -21,7 +21,9 @@ use std::{future::Future, pin::Pin, sync::Arc};
 /// `Harnesses::activate_installed` or `Harnesses::activate_prepared` with its
 /// actual native Agent. They retain
 /// entered mutation work through response loss; requests never supply code,
-/// provider identity, a replacement runtime, or an authority grant.
+/// provider identity, a replacement runtime, or an authority grant. Control
+/// checks its bound request window before entry. Once entered, finish the
+/// original queued driver command; do not turn expiry into a lost receipt.
 pub trait HarnessActivator: Send + Sync {
     fn caller(&self) -> &PrincipalId;
     fn current_agent_ref(&self) -> &str;
@@ -38,7 +40,7 @@ trait BoundAgentCloser: Send + Sync {
     fn close<'a>(
         &'a self,
         agents: Agents<'a>,
-        context: CallContext<'a>,
+        context: ScopedCall<'a>,
         reference: &'a str,
         expected_rev: u64,
     ) -> Pin<Box<dyn Future<Output = Result<aw_store::AgentSnapshot>> + Send + 'a>>;
@@ -48,16 +50,23 @@ impl<C: AgentCloseRuntime + Send + Sync> BoundAgentCloser for C {
     fn close<'a>(
         &'a self,
         agents: Agents<'a>,
-        context: CallContext<'a>,
+        context: ScopedCall<'a>,
         reference: &'a str,
         expected_rev: u64,
     ) -> Pin<Box<dyn Future<Output = Result<aw_store::AgentSnapshot>> + Send + 'a>> {
         Box::pin(async move {
             agents
-                .close(&context, reference, Some(expected_rev), self)
+                .close(context, reference, Some(expected_rev), self)
                 .await
         })
     }
+}
+
+#[derive(Clone)]
+struct RequestLimits {
+    stop: CancellationToken,
+    deadline: tokio::time::Instant,
+    charge: Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
 /// A typed control endpoint bound to an existing host and immutable Agent origin.
@@ -77,6 +86,7 @@ pub struct Control<R: ?Sized> {
     harness_activator: Option<Arc<dyn HarnessActivator>>,
     closer: Option<Arc<dyn BoundAgentCloser>>,
     sandbox_list: bool,
+    request_limits: Option<RequestLimits>,
 }
 
 impl<R: ?Sized> Clone for Control<R> {
@@ -91,6 +101,7 @@ impl<R: ?Sized> Clone for Control<R> {
             harness_activator: self.harness_activator.clone(),
             closer: self.closer.clone(),
             sandbox_list: self.sandbox_list,
+            request_limits: self.request_limits.clone(),
         }
     }
 }
@@ -129,7 +140,27 @@ where
             harness_activator: None,
             closer: None,
             sandbox_list: false,
+            request_limits: None,
         })
+    }
+
+    /// Bind the existing host request budget and absolute deadline to this
+    /// endpoint and its clones. No wire field or reconnect replenishes them.
+    pub fn with_request_limits(
+        mut self,
+        stop: CancellationToken,
+        deadline: tokio::time::Instant,
+        charge: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<Self> {
+        if self.request_limits.is_some() {
+            return Err(Error::Conflict("Control request limits are already bound"));
+        }
+        self.request_limits = Some(RequestLimits {
+            stop,
+            deadline,
+            charge,
+        });
+        Ok(self)
     }
 
     /// Expose logical Sandbox listing through this Control's original Store.
@@ -215,12 +246,12 @@ where
     /// Neither path retries automatically. Applied cancellation means original Runtime
     /// delivery was requested; it does not mean the Turn has already settled.
     pub fn dispatch(&self, request: Request) -> Response {
-        if request.validate().is_err() {
-            return Response::error(request.id, invalid_request());
-        }
-
-        let result = self.execute(&request);
-        self.finish(request, result)
+        let context = match self.enter(&request) {
+            Ok(context) => context,
+            Err(error) => return Response::error(request.id, error),
+        };
+        let result = self.execute(&request, context);
+        self.finish(request, result, context)
     }
 
     /// Dispatch through the same owners, including close and bounded waits.
@@ -236,16 +267,16 @@ where
         ) {
             return self.dispatch(request);
         }
-        if request.validate().is_err() {
-            return Response::error(request.id, invalid_request());
-        }
-        let context = self.context();
+        let context = match self.enter(&request) {
+            Ok(context) => context,
+            Err(error) => return Response::error(request.id, error),
+        };
         let result = match &request.call {
             Call::ObservationsWatch(params) => self
                 .service
                 .observations()
                 .watch(
-                    &context,
+                    context,
                     params.target.as_str(),
                     params.after.as_str(),
                     u64::from(params.wait_ms),
@@ -274,14 +305,29 @@ where
             },
             _ => unreachable!("asynchronous calls were selected above"),
         };
-        self.finish(request, result)
+        self.finish(request, result, context)
+    }
+
+    fn enter(&self, request: &Request) -> std::result::Result<ScopedCall<'_>, ControlError> {
+        request.validate().map_err(|_| invalid_request())?;
+        let origin = self.context();
+        let call = match &self.request_limits {
+            Some(limits) => {
+                origin.for_request(&limits.stop, limits.deadline, limits.charge.as_ref())
+            }
+            None => ScopedCall::from(&origin),
+        };
+        call.enter()
+            .map_err(|error| host_error(error, EffectState::NotStarted))
     }
 
     fn finish(
         &self,
         request: Request,
         result: std::result::Result<ResultValue, ControlError>,
+        context: ScopedCall<'_>,
     ) -> Response {
+        let read = result.is_ok() && !request.method().is_mutating();
         let effect_state = match &result {
             Ok(_) if request.method().is_mutating() => EffectState::Accepted,
             Ok(_) => EffectState::NotStarted,
@@ -303,6 +349,11 @@ where
                 ),
             );
         }
+        if read {
+            if let Err(error) = context.check() {
+                return Response::error(request.id, host_error(error, EffectState::NotStarted));
+            }
+        }
         response
     }
 
@@ -315,8 +366,11 @@ where
         }
     }
 
-    fn execute(&self, request: &Request) -> std::result::Result<ResultValue, ControlError> {
-        let context = self.context();
+    fn execute(
+        &self,
+        request: &Request,
+        context: ScopedCall<'_>,
+    ) -> std::result::Result<ResultValue, ControlError> {
         let agents = self.service.agents();
         let harness_available = self.service.harnesses().is_available();
         if !harness_available && needs_harness_store(request.method().as_str()) {
@@ -329,7 +383,7 @@ where
         match &request.call {
             Call::SystemDescribe(_) => {
                 agents
-                    .get(&context, ".")
+                    .get(context, ".")
                     .map_err(|error| host_error(error, EffectState::NotStarted))?;
                 let mut description = SystemDescription::baseline(self.origin_agent_ref.clone());
                 if !harness_available {
@@ -373,20 +427,20 @@ where
                     ));
                 }
                 self.service
-                    .store
-                    .host_sandbox_list(context.caller(), &self.origin_agent_ref, params)
+                    .sandboxes()
+                    .list(context, params)
                     .map(ResultValue::SandboxesList)
                     .map_err(|error| host_error(error, EffectState::NotStarted))
             }
             Call::AgentsGet(params) => agents
-                .get(&context, params.agent_ref.as_str())
+                .get(context, params.agent_ref.as_str())
                 .and_then(agent_view)
                 .map(ResultValue::AgentsGet)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::AgentsList(params) => {
                 let snapshots = agents
                     .list(
-                        &context,
+                        context,
                         Some(params.project_ref.as_str()),
                         params.after.as_ref().map(AgentRef::as_str),
                         usize::from(params.limit),
@@ -426,8 +480,12 @@ where
                         EffectState::NotStarted,
                     ));
                 }
+                let creation = create_request(params);
+                context
+                    .admit_port()
+                    .map_err(|e| host_error(e, EffectState::NotStarted))?;
                 let snapshot = creator
-                    .create(key.as_str(), create_request(params))
+                    .create(key.as_str(), creation)
                     .map_err(|error| host_error(error, EffectState::Unknown))?;
                 let destination = params
                     .destination_project()
@@ -450,7 +508,7 @@ where
             )),
             Call::AgentsEdit(params) => agents
                 .edit(
-                    &context,
+                    context,
                     params.agent_ref.as_str(),
                     params.expected_revision.get(),
                     &params.title,
@@ -460,7 +518,7 @@ where
                 .map_err(|error| host_error(error, EffectState::Unknown)),
             Call::AgentsAdmission(params) => agents
                 .admission(
-                    &context,
+                    context,
                     params.agent_ref.as_str(),
                     match params.state {
                         aw_control::AgentAdmission::Open => aw_store::AgentAdmission::Open,
@@ -472,13 +530,13 @@ where
                 .map(ResultValue::AgentsAdmission)
                 .map_err(|error| host_error(error, EffectState::Unknown)),
             Call::AgentsAccessList(params) => agents
-                .access_list(&context, params.agent_ref.as_str())
+                .access_list(context, params.agent_ref.as_str())
                 .and_then(|snapshot| agent_access_view(params.agent_ref.clone(), snapshot))
                 .map(ResultValue::AgentsAccessList)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::AgentsAccessSet(params) => agents
                 .access_set(
-                    &context,
+                    context,
                     params.agent_ref.as_str(),
                     params.principal_ref.as_str(),
                     params.permissions.map(store_permissions),
@@ -490,7 +548,7 @@ where
             Call::InputsList(params) => self
                 .service
                 .inputs(self.runtime.as_ref())
-                .plan(&context, params.agent_ref.as_str())
+                .plan(context, params.agent_ref.as_str())
                 .and_then(input_plan_view)
                 .map(ResultValue::InputsList)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
@@ -498,7 +556,7 @@ where
                 .service
                 .inputs(self.runtime.as_ref())
                 .read(
-                    &context,
+                    context,
                     params.agent_ref.as_str(),
                     params.id.as_str(),
                     params.expected_revision.get(),
@@ -523,7 +581,7 @@ where
                 self.service
                     .inputs(self.runtime.as_ref())
                     .add_keyed(
-                        &context,
+                        context,
                         key.as_str(),
                         params.agent_ref.as_str(),
                         &items,
@@ -544,7 +602,7 @@ where
                 self.service
                     .inputs(self.runtime.as_ref())
                     .edit_keyed(
-                        &context,
+                        context,
                         key.as_str(),
                         params.agent_ref.as_str(),
                         params.id.as_str(),
@@ -565,7 +623,7 @@ where
                 self.service
                     .inputs(self.runtime.as_ref())
                     .delete_keyed(
-                        &context,
+                        context,
                         key.as_str(),
                         params.agent_ref.as_str(),
                         &ids,
@@ -585,7 +643,7 @@ where
                 self.service
                     .inputs(self.runtime.as_ref())
                     .send_keyed(
-                        &context,
+                        context,
                         key.as_str(),
                         params.agent_ref.as_str(),
                         ids.as_deref(),
@@ -604,6 +662,9 @@ where
                     )
                 })?;
                 let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                context
+                    .admit_port()
+                    .map_err(|e| host_error(e, EffectState::NotStarted))?;
                 activator
                     .activate(key.as_str(), params)
                     .map(ResultValue::HarnessesActivate)
@@ -613,27 +674,27 @@ where
                 let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
                 self.service
                     .harnesses()
-                    .prepare(&context, key.as_str(), params.definition.clone())
+                    .prepare(context, key.as_str(), params.definition.clone())
                     .map(ResultValue::HarnessesPrepare)
                     .map_err(|error| host_error(error, EffectState::Unknown))
             }
             Call::HarnessesList(params) => self
                 .service
                 .harnesses()
-                .list(&context, params)
+                .list(context, params)
                 .map(ResultValue::HarnessesList)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::HarnessesGet(params) => self
                 .service
                 .harnesses()
-                .get(&context, params.revision.as_str())
+                .get(context, params.revision.as_str())
                 .map(|revision| ResultValue::HarnessesGet(Box::new(revision)))
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::HarnessesFork(params) => self
                 .service
                 .harnesses()
                 .fork(
-                    &context,
+                    context,
                     params.revision.as_str(),
                     params.proposed_name.as_deref(),
                 )
@@ -647,7 +708,7 @@ where
             Call::HarnessesBinding(params) => self
                 .service
                 .harnesses()
-                .binding(&context, params.agent_ref.as_str())
+                .binding(context, params.agent_ref.as_str())
                 .and_then(|binding| {
                     Ok(ResultValue::HarnessesBinding(
                         aw_control::HarnessBindingLookup {
@@ -660,7 +721,7 @@ where
             Call::HarnessesForTurn(params) => self
                 .service
                 .harnesses()
-                .for_turn(&context, params.execution_ref.as_str())
+                .for_turn(context, params.execution_ref.as_str())
                 .and_then(|binding| {
                     Ok(ResultValue::HarnessesForTurn(
                         aw_control::TurnHarnessLookup {
@@ -673,7 +734,7 @@ where
             Call::HarnessesDiff(params) => self
                 .service
                 .harnesses()
-                .diff(&context, params.before.as_str(), params.after.as_str())
+                .diff(context, params.before.as_str(), params.after.as_str())
                 .map(|diff| {
                     ResultValue::HarnessesDiff(aw_control::DiffHarnessResult {
                         before: params.before.clone(),
@@ -686,7 +747,7 @@ where
                 let observation = self
                     .service
                     .jobs()
-                    .get(&context, params.execution_ref.as_str())
+                    .get(context, params.execution_ref.as_str())
                     .and_then(|view| job_lookup(&params.execution_ref, view))
                     .map_err(|error| host_error(error, EffectState::NotStarted))?;
                 Ok(ResultValue::JobsGet(observation))
@@ -695,7 +756,7 @@ where
                 .service
                 .observations()
                 .read(
-                    &context,
+                    context,
                     params.target.as_str(),
                     params
                         .after
@@ -715,7 +776,7 @@ where
                 let operation = self
                     .service
                     .operations()
-                    .get(&context, params.operation_key.as_str())
+                    .get(context, params.operation_key.as_str())
                     .and_then(|receipt| receipt.map(operation_view).transpose())
                     .map_err(|error| host_error(error, EffectState::NotStarted))?;
                 Ok(ResultValue::OperationsGet(aw_control::OperationLookup {
@@ -729,7 +790,7 @@ where
                 // exact replay before resolving the original live owner.
                 agents
                     .send(
-                        &context,
+                        context,
                         key.as_str(),
                         params.agent_ref.as_str(),
                         &params.text,
@@ -745,7 +806,7 @@ where
                 self.service
                     .jobs()
                     .cancel(
-                        &context,
+                        context,
                         key.as_str(),
                         params.execution_ref.as_str(),
                         params.expected_revision.map(DecimalU64::get),
@@ -1197,6 +1258,14 @@ fn host_error(error: Error, effect_state: EffectState) -> ControlError {
         Error::Config(_) | Error::Protocol(_) => (
             ErrorCode::InvalidArgument,
             "The native Agent operation is invalid.",
+        ),
+        Error::Cancelled if effect_state == EffectState::NotStarted => (
+            ErrorCode::Unavailable,
+            "The host request was cancelled.",
+        ),
+        Error::Timeout if effect_state == EffectState::NotStarted => (
+            ErrorCode::Unavailable,
+            "The host request deadline expired.",
         ),
         _ if effect_state == EffectState::Unknown => (
             ErrorCode::UnknownOutcome,

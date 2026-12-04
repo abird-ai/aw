@@ -5,7 +5,7 @@
 //! Inputs. No model ToolContext, hidden draft, runtime registry or retry ledger
 //! is synthesized by this facade.
 
-use super::{Agents, CallContext, InputOwner, InputRuntime, Service};
+use super::{Agents, InputOwner, InputRuntime, ScopedCall, Service};
 use aw_agent_core::Result;
 use aw_store::{
     ActorQueueView, AgentCancelReceipt, AgentCancelStart, AgentSendStart, AgentTurnView,
@@ -35,9 +35,9 @@ impl Agents<'_> {
     /// successful return reports durable queue acceptance, not completed
     /// inference. A wake failure does not undo that accepted queue entry or
     /// turn the result into a retryable submission failure.
-    pub fn send<R: InputRuntime + ?Sized>(
+    pub fn send<'c, R: InputRuntime + ?Sized>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         reference: &str,
         text: &str,
@@ -47,6 +47,8 @@ impl Agents<'_> {
     where
         R::Owner: AgentExecutionOwner,
     {
+        let call = context.into().enter()?;
+        let context = call.origin;
         let canonical = context.resolve_agent(reference)?;
         let prepared = match self.store.agent_send_prepare(
             context.caller,
@@ -62,7 +64,9 @@ impl Agents<'_> {
 
         // Lookup only after current authorization and replay checks, and
         // retain the same original owner through the acceptance operation.
+        call.check()?;
         let live = runtime.owner(prepared.agent_ref())?;
+        call.check()?;
         let receipt = live.send(prepared)?;
         let _ = runtime.wake(canonical);
         Ok(receipt)
@@ -95,16 +99,18 @@ impl Jobs<'_> {
     /// that an earlier submission had no effect. Status, history attachment,
     /// provider uncertainty and any retained public answer are independent facts.
     /// No live runtime, operation key or polling task is required.
-    pub fn get(
+    pub fn get<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         canonical_turn_ref: &str,
     ) -> Result<Option<AgentTurnView>> {
-        self.store.agent_turn_get(
-            context.caller,
-            context.current_agent_ref,
-            canonical_turn_ref,
-        )
+        context.into().read(|context| {
+            self.store.agent_turn_get(
+                context.caller,
+                context.current_agent_ref,
+                canonical_turn_ref,
+            )
+        })
     }
 
     /// Request cancellation of one fully canonical, exact Agent Turn.
@@ -117,9 +123,9 @@ impl Jobs<'_> {
     /// An applied Control receipt means cancellation was requested through the
     /// original owner. Observe that Turn for its eventual terminal outcome.
     /// This operation does not close the Agent or cancel its other work.
-    pub fn cancel<R: InputRuntime + ?Sized>(
+    pub fn cancel<'c, R: InputRuntime + ?Sized>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         canonical_turn_ref: &str,
         expected_rev: Option<u64>,
@@ -128,6 +134,8 @@ impl Jobs<'_> {
     where
         R::Owner: AgentExecutionOwner,
     {
+        let call = context.into().enter()?;
+        let context = call.origin;
         let prepared = match self.store.agent_cancel_prepare(
             context.caller,
             context.current_agent_ref,
@@ -139,7 +147,9 @@ impl Jobs<'_> {
             AgentCancelStart::Prepared(prepared) => prepared,
         };
 
+        call.check()?;
         let live = runtime.owner(prepared.agent_ref())?;
+        call.check()?;
         live.cancel(prepared)
     }
 }

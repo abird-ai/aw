@@ -63,6 +63,8 @@ struct FailingWake {
     router: Arc<agent_jobs::Router>,
     lookups: AtomicUsize,
     wakes: AtomicUsize,
+    stop_on_lookup: CancellationToken,
+    stop_on_wake: CancellationToken,
 }
 
 impl InputRuntime for FailingWake {
@@ -70,11 +72,13 @@ impl InputRuntime for FailingWake {
 
     fn owner(&self, canonical_ref: &str) -> Result<Self::Owner> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
+        self.stop_on_lookup.cancel();
         InputRuntime::owner(self.router.as_ref(), canonical_ref)
     }
 
     fn wake(&self, _: &str) -> Result<()> {
         self.wakes.fetch_add(1, Ordering::SeqCst);
+        self.stop_on_wake.cancel();
         Err(Error::Conflict(
             "fixture wake failed after durable acceptance",
         ))
@@ -130,7 +134,46 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         .get(&parent_context, "fresh-child")
         .unwrap()
         .is_none());
-    let child = publish(&caller).unwrap();
+    // One request spans keyed publication and activation. Stop at activation:
+    // the already-published child and factual return must survive.
+    struct Activated<'a>(&'a PrincipalId, &'a CancellationToken);
+    impl aw_host::service::AgentActivator for Activated<'_> {
+        fn actor(&self) -> &PrincipalId {
+            self.0
+        }
+        fn activate(&self, _: &str) -> Result<()> {
+            self.1.cancel();
+            Ok(())
+        }
+    }
+    let stop = CancellationToken::new();
+    let credits = tokio::sync::Semaphore::new(1);
+    let charge = || {
+        credits
+            .try_acquire()
+            .map(|p| p.forget())
+            .map_err(|_| Error::Limit("call budget exhausted"))
+    };
+    let request = parent_context.for_request(
+        &stop,
+        tokio::time::Instant::now() + Duration::from_secs(30),
+        &charge,
+    );
+    let child = service
+        .agents()
+        .create_keyed(
+            request,
+            "fresh-child",
+            AgentCreateRequest::default(),
+            AgentCreateConfig {
+                binding: &session_binding,
+                execution_site: "local",
+            },
+            &Activated(&caller, &stop),
+        )
+        .unwrap();
+    assert!(stop.is_cancelled());
+    assert_eq!(credits.available_permits(), 0);
     let canonical = child.canonical_ref;
     assert_ne!(canonical, parent_ref);
     assert_eq!(
@@ -229,16 +272,42 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         .harnesses()
         .prepare(&parent_context, "child-instructions", definition)
         .unwrap();
+    // Native adoption checks its candidate and binding inside one admission.
+    let admission_count = AtomicUsize::new(0);
+    let charge_binding = || {
+        admission_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let binding_stop = CancellationToken::new();
+    let binding_call = context.for_request(
+        &binding_stop,
+        tokio::time::Instant::now() + Duration::from_secs(30),
+        &charge_binding,
+    );
     let pin = service
         .harnesses()
         .bind_native(
-            &context,
+            binding_call,
             &canonical,
             candidate.revision.as_str(),
             &prepared,
             &mut agent,
         )
         .unwrap();
+    assert_eq!(admission_count.load(Ordering::SeqCst), 1);
+    binding_stop.cancel();
+    assert!(matches!(
+        service.harnesses().binding(binding_call, &canonical),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(
+        service
+            .harnesses()
+            .binding(&context, &canonical)
+            .unwrap()
+            .as_ref(),
+        Some(&pin)
+    );
     let owner =
         actor_owner::Service::attach_for_agent(store.clone(), session, branch, &agent).unwrap();
     let router = Arc::new(agent_jobs::Router::new(store.clone(), caller.clone(), 8).unwrap());
@@ -249,6 +318,8 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         router: router.clone(),
         lookups: AtomicUsize::new(0),
         wakes: AtomicUsize::new(0),
+        stop_on_lookup: CancellationToken::new(),
+        stop_on_wake: CancellationToken::new(),
     };
     assert!(owner.queue_list().unwrap().is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -271,10 +342,41 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         .unwrap();
     let send_rev = agents.get(&context, ".").unwrap().rev;
 
-    // Direct submission owns one real queue entry even when its wake fails.
+    // A stopped request during route resolution must not enter Queue custody.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let request = context.for_request(&runtime.stop_on_lookup, deadline, &|| Ok(()));
+    assert!(matches!(
+        agents.send(
+            request,
+            "never-sent",
+            ".",
+            "not accepted",
+            Some(send_rev),
+            &runtime
+        ),
+        Err(Error::Cancelled)
+    ));
+    assert!(service
+        .operations()
+        .get(&context, "never-sent")
+        .unwrap()
+        .is_none());
+    assert!(owner.queue_list().unwrap().is_empty());
+    assert_eq!(runtime.lookups.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(runtime.wakes.load(Ordering::SeqCst), 0);
+
+    // A stopped response wait during wake cannot erase the accepted mutation.
+    let permits = tokio::sync::Semaphore::new(1);
+    let charge = || {
+        permits
+            .try_acquire()
+            .map(|p| p.forget())
+            .map_err(|_| Error::Limit("call budget exhausted"))
+    };
+    let request = context.for_request(&runtime.stop_on_wake, deadline, &charge);
     let accepted = agents
         .send(
-            &context,
+            request,
             "send-first",
             ".",
             "first direct input",
@@ -284,6 +386,12 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         .unwrap();
     assert_eq!(accepted.state, QueueState::Pending);
     assert!(accepted.turn_id.is_none());
+    assert!(runtime.stop_on_wake.is_cancelled());
+    assert!(matches!(
+        service.operations().get(request, "send-first"),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(permits.available_permits(), 0);
     assert_eq!(inputs.list(&context, ".").unwrap(), draft);
     assert_eq!(owner.queue_list().unwrap().len(), 1);
     assert_eq!(runtime.lookups.load(Ordering::SeqCst), 1);
@@ -493,10 +601,23 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     assert_eq!(prepared_control.state, ActorControlState::Prepared);
     assert!(owner.controls().unwrap().contains(&prepared_control));
     let looked_up = runtime.lookups.load(Ordering::SeqCst);
-    // Read-only recovery exposes unresolved custody without redelivering it.
+    // Exhaustion blocks a new cancellation, not recovery of an old Prepared fact
+    // from a fresh request. Neither read nor refusal stops the running provider.
+    let stop = CancellationToken::new();
+    let request = context.for_request(&stop, deadline, &charge);
+    assert!(matches!(
+        jobs.cancel(request, "budget-refused", &turn_two, None, &runtime),
+        Err(Error::Limit(_))
+    ));
+    assert!(service
+        .operations()
+        .get(&context, "budget-refused")
+        .unwrap()
+        .is_none());
+    let inspection = context.for_request(&stop, deadline, &|| Ok(()));
     let observed = service
         .operations()
-        .get(&context, "cancel-interrupted")
+        .get(inspection, "cancel-interrupted")
         .unwrap()
         .unwrap();
     let HostOperationReceipt::Cancel {

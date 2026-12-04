@@ -5,7 +5,7 @@
 //! does not construct a second Agent runtime or infer execution authority from
 //! a request.
 
-use super::{Agents, CallContext};
+use super::{Agents, CallContext, ScopedCall};
 use aw_agent_core::{Error, PrincipalId, Result};
 use aw_store::{
     AgentCreateContext, AgentCreateRequest, AgentLifecycle, AgentSnapshot, SessionBinding,
@@ -29,6 +29,7 @@ pub struct AgentCreateConfig<'a> {
 /// Implementations retain their original provider selection, source grants,
 /// tool configuration, live-owner registration and worker-readiness checks.
 /// Activating an already-live canonical Agent must reuse its original owner.
+/// This is post-publication settlement, not a separately budgeted request.
 pub trait AgentActivator {
     /// Exact runtime principal selected by trusted host configuration.
     fn actor(&self) -> &PrincipalId;
@@ -48,7 +49,9 @@ pub trait AgentActivator {
 /// Implementations use trusted provider and execution configuration with
 /// `Agents::create_keyed` and the original activation route. A configured host
 /// may resolve its current provider selection per call. The caller/origin binding
-/// is immutable and checked when attaching it to `Control`.
+/// is immutable and checked when attaching it to `Control`. For request limits,
+/// bind `Control::with_request_limits` or call `Agents::create_keyed` with
+/// `CallContext::for_request`. Entered publication and activation stay together.
 pub trait AgentCreator: Send + Sync {
     fn caller(&self) -> &PrincipalId;
 
@@ -108,20 +111,22 @@ impl Agents<'_> {
     /// creation idempotent. If activation fails after publication, the durable
     /// Agent remains published; this method does not invent a rollback or retry
     /// ledger.
-    pub fn create<A: AgentActivator + ?Sized>(
+    pub fn create<'c, A: AgentActivator + ?Sized>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         request_id: &str,
         request: AgentCreateRequest,
         config: AgentCreateConfig<'_>,
         activation: &A,
     ) -> Result<AgentSnapshot> {
+        let call = context.into().enter()?;
         require_activation_profile(&request, activation)?;
         let creation =
-            self.create_context(context, Some(request_id), config, activation.actor())?;
+            self.create_context(&call.origin, Some(request_id), config, activation.actor())?;
+        call.check()?;
         let snapshot = self
             .store
-            .agent_create(context.caller, &creation, request)?;
+            .agent_create(call.origin.caller, &creation, request)?;
         if snapshot.lifecycle == AgentLifecycle::Open {
             activation.activate(&snapshot.canonical_ref)?;
         }
@@ -134,17 +139,18 @@ impl Agents<'_> {
     /// custody. An explicit retry reuses a published Agent and its existing live
     /// owner. If activation fails, publication remains observable through
     /// `Operations::get`; an Applied creation receipt does not assert readiness.
-    pub fn create_keyed<A: AgentActivator + ?Sized>(
+    pub fn create_keyed<'c, A: AgentActivator + ?Sized>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         request: AgentCreateRequest,
         config: AgentCreateConfig<'_>,
         activation: &A,
     ) -> Result<AgentSnapshot> {
+        let call = context.into().enter()?;
         require_activation_profile(&request, activation)?;
         let snapshot =
-            self.publish_keyed(context, operation_key, request, config, activation.actor())?;
+            self.publish_keyed(call, operation_key, request, config, activation.actor())?;
         // A factual creation replay cannot reopen a closing or closed Agent.
         if snapshot.lifecycle == AgentLifecycle::Open {
             activation.activate(&snapshot.canonical_ref)?;
@@ -156,18 +162,20 @@ impl Agents<'_> {
     /// An embedding host can attach the exact published Agent and bind its native harness
     /// before first admission. An initial task, if supplied, goes to the original Queue;
     /// publication (including replay) neither claims it nor proves receiver readiness.
-    pub fn publish_keyed(
+    pub fn publish_keyed<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         request: AgentCreateRequest,
         config: AgentCreateConfig<'_>,
         runtime_actor: &PrincipalId,
     ) -> Result<AgentSnapshot> {
-        let creation = self.create_context(context, None, config, runtime_actor)?;
+        let call = context.into().enter()?;
+        let creation = self.create_context(&call.origin, None, config, runtime_actor)?;
+        call.check()?;
         self.store.host_agent_create(
-            context.caller,
-            context.current_agent_ref,
+            call.origin.caller,
+            call.origin.current_agent_ref,
             operation_key,
             &creation,
             request,
@@ -217,13 +225,15 @@ impl Agents<'_> {
     /// close may return `Closing` after acceptance; observe the original Store
     /// for its eventual terminal result. Closing is not a synonym for merely
     /// cancelling the active Turn.
-    pub async fn close<R: AgentCloseRuntime + ?Sized>(
+    pub async fn close<'c, R: AgentCloseRuntime + ?Sized>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         reference: &str,
         expected_rev: Option<u64>,
         runtime: &R,
     ) -> Result<AgentSnapshot> {
+        let call = context.into().enter()?;
+        let context = call.origin;
         if runtime.caller() != context.caller
             || runtime.current_agent_ref() != context.current_agent_ref
         {
@@ -247,11 +257,13 @@ impl Agents<'_> {
         if canonical == runtime.current_agent_ref() {
             // Origin is this same Agent. Its original runtime admits close and
             // composes settlement; do not consume the CAS revision beforehand.
+            call.check()?;
             runtime.close_current(expected_rev).await?;
             return observe();
         }
 
         // Already-closed routed Agents require no surviving controller.
+        call.check()?;
         if current.lifecycle == AgentLifecycle::Closed {
             return Ok(current);
         }
@@ -261,6 +273,7 @@ impl Agents<'_> {
             ));
         }
 
+        call.check()?;
         self.store.host_agent_request_close(
             context.caller,
             context.current_agent_ref,

@@ -5,7 +5,7 @@
 //! and wake route. This module coordinates those owners without creating a
 //! controller, queue, runtime registry or retry ledger.
 
-use super::{CallContext, Service};
+use super::{ScopedCall, Service};
 use aw_agent_core::{AuthoritySegment, Error, PrincipalId, Result};
 use aw_store::{
     AgentInputAdd, AgentInputEdit, AgentInputMutationReceipt, AgentInputPlanSnapshot,
@@ -81,43 +81,52 @@ impl Service {
 
 impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
     /// Inspect the complete bounded plan metadata without loading payloads.
-    pub fn plan(&self, context: &CallContext<'_>, reference: &str) -> Result<AgentInputPlanView> {
-        self.store.host_inputs_list(
-            context.caller,
-            context.current_agent_ref,
-            context.resolve_agent(reference)?,
-        )
+    pub fn plan<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        reference: &str,
+    ) -> Result<AgentInputPlanView> {
+        context.into().read(|context| {
+            self.store.host_inputs_list(
+                context.caller,
+                context.current_agent_ref,
+                context.resolve_agent(reference)?,
+            )
+        })
     }
 
     /// Read a UTF-8 byte window at an exact Input-plan revision.
-    pub fn read(
+    pub fn read<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         reference: &str,
         id: &str,
         expected_rev: u64,
         offset: u32,
         limit: u32,
     ) -> Result<AgentInputText> {
-        self.store.host_inputs_read(
-            context.caller,
-            context.current_agent_ref,
-            context.resolve_agent(reference)?,
-            id,
-            expected_rev,
-            offset,
-            limit,
-        )
+        context.into().read(|context| {
+            self.store.host_inputs_read(
+                context.caller,
+                context.current_agent_ref,
+                context.resolve_agent(reference)?,
+                id,
+                expected_rev,
+                offset,
+                limit,
+            )
+        })
     }
 
-    pub fn add_keyed(
+    pub fn add_keyed<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         reference: &str,
         items: &[AgentInputAdd],
         expected_rev: u64,
     ) -> Result<AgentInputMutationReceipt> {
+        let context = context.into().enter()?.origin;
         self.store.host_inputs_add(
             context.caller,
             context.current_agent_ref,
@@ -128,15 +137,16 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         )
     }
 
-    pub fn edit_keyed(
+    pub fn edit_keyed<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         reference: &str,
         id: &str,
         edit: AgentInputEdit,
         expected_rev: u64,
     ) -> Result<AgentInputMutationReceipt> {
+        let context = context.into().enter()?.origin;
         self.store.host_inputs_edit(
             context.caller,
             context.current_agent_ref,
@@ -148,14 +158,15 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         )
     }
 
-    pub fn delete_keyed(
+    pub fn delete_keyed<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         reference: &str,
         ids: &[String],
         expected_rev: u64,
     ) -> Result<AgentInputMutationReceipt> {
+        let context = context.into().enter()?.origin;
         self.store.host_inputs_delete(
             context.caller,
             context.current_agent_ref,
@@ -167,14 +178,16 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
     }
 
     /// Send once through original custody; replay never resolves or wakes a route.
-    pub fn send_keyed(
+    pub fn send_keyed<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
         reference: &str,
         ids: Option<&[String]>,
         expected_rev: u64,
     ) -> Result<AgentInputMutationReceipt> {
+        let call = context.into().enter()?;
+        let context = call.origin;
         let canonical = context.resolve_agent(reference)?;
         let prepared = match self.store.host_inputs_prepare_send(
             context.caller,
@@ -188,7 +201,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
             HostAgentInputSendStart::Prepared(prepared) => *prepared,
         };
         self.publish_send(
-            context,
+            call,
             canonical,
             prepared,
             |store, actor, prepared, segment| {
@@ -197,23 +210,26 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         )
     }
 
-    pub fn list(
+    pub fn list<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         reference: &str,
     ) -> Result<AgentInputPlanSnapshot> {
-        self.store
-            .agent_inputs_list(context.caller, context.resolve_agent(reference)?)
+        context.into().read(|context| {
+            self.store
+                .agent_inputs_list(context.caller, context.resolve_agent(reference)?)
+        })
     }
 
-    pub fn add(
+    pub fn add<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         request_id: &str,
         reference: &str,
         items: &[AgentInputAdd],
         expected_rev: Option<u64>,
     ) -> Result<AgentInputPlanSnapshot> {
+        let context = context.into().enter()?.origin;
         self.store.agent_inputs_add_host(
             context.caller,
             context.resolve_agent(reference)?,
@@ -223,15 +239,16 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         )
     }
 
-    pub fn edit(
+    pub fn edit<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         request_id: &str,
         reference: &str,
         id: &str,
         edit: AgentInputEdit,
         expected_rev: u64,
     ) -> Result<AgentInputPlanSnapshot> {
+        let context = context.into().enter()?.origin;
         self.store.agent_inputs_edit_host(
             context.caller,
             context.resolve_agent(reference)?,
@@ -242,14 +259,15 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         )
     }
 
-    pub fn delete(
+    pub fn delete<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         request_id: &str,
         reference: &str,
         ids: &[String],
         expected_rev: u64,
     ) -> Result<AgentInputPlanSnapshot> {
+        let context = context.into().enter()?.origin;
         self.store.agent_inputs_delete_host(
             context.caller,
             context.resolve_agent(reference)?,
@@ -263,14 +281,16 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
     ///
     /// A successful return means the Inputs were accepted, not that a Turn
     /// completed. Exact replay returns through the Store before live lookup.
-    pub fn send(
+    pub fn send<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         request_id: &str,
         reference: &str,
         ids: Option<&[String]>,
         expected_rev: u64,
     ) -> Result<AgentInputPlanSnapshot> {
+        let call = context.into().enter()?;
+        let context = call.origin;
         let canonical = context.resolve_agent(reference)?;
         let prepared = match self.store.agent_inputs_prepare_send(
             context.caller,
@@ -284,7 +304,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         };
 
         self.publish_send(
-            context,
+            call,
             canonical,
             prepared,
             |store, actor, prepared, segment| {
@@ -295,7 +315,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
 
     fn publish_send<T>(
         &self,
-        context: &CallContext<'_>,
+        call: ScopedCall<'_>,
         canonical: &str,
         prepared: PreparedAgentInputSend,
         commit: impl FnOnce(
@@ -307,8 +327,13 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
     ) -> Result<T> {
         // Authorization intentionally precedes topology lookup. Retain this
         // same original owner for binding, staging and any later withdrawal.
+        call.check()?;
         let live = self.runtime.owner(canonical)?;
         let binding = live.binding();
+        // Binding can record Prepared control custody. Finish publication or
+        // withdrawal on the same owner even if this request stops thereafter.
+        call.check()?;
+        let context = call.origin;
         let bound = self.store.agent_inputs_bind_send_runtime(
             context.caller,
             prepared,
@@ -330,6 +355,8 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
                 }
             }
         } else {
+            // Followup-only binding has not published a receipt or live control.
+            call.check()?;
             None
         };
 

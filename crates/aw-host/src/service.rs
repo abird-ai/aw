@@ -5,6 +5,18 @@
 //! use operation identity in original construction, Queue and Control custody. Other methods
 //! retain their existing native mutation semantics. `Control` projects the same
 //! APIs into the bounded v2 contract without owning an attached transport.
+//!
+//! [`CallContext::for_request`] borrows trusted limits for Agent lifecycle/state,
+//! Inputs, exact Turns, harnesses, Sandbox listing, operation lookup and observations.
+//! Each public call spends one owner admission, not one per internal Store read
+//! or wake. [`ScopedCall::narrow_deadline`] preserves the same cancellation and
+//! budget. Reads can withhold a late result; an entered mutation returns the
+//! original owner's factual result, not a synthetic timeout or a retry permit.
+//! This request window does not set the execution deadline of accepted work.
+//! For an optional raw port, the trusted host supplies the same window via
+//! [`ScopedCall::read_port`] for synchronous inspection (e.g. selected provider
+//! facts) or [`ScopedCall::admit_port`] immediately before original effect
+//! entry. The port's exact authority and settlement are still required.
 
 use aw_agent_core::{Error, PrincipalId, Result};
 use aw_store::SessionStore;
@@ -17,6 +29,8 @@ pub mod inputs;
 pub mod lifecycle;
 pub mod observations;
 pub mod operations;
+mod request;
+pub use request::ScopedCall;
 
 pub use aw_store::{
     ActorControlState, ActorQueueView, AgentAccessEntry, AgentAccessSnapshot, AgentAdmission,
@@ -60,6 +74,31 @@ impl Service {
     #[inline]
     pub fn agents(&self) -> Agents<'_> {
         Agents { store: &self.store }
+    }
+
+    pub fn sandboxes(&self) -> Sandboxes<'_> {
+        Sandboxes { store: &self.store }
+    }
+}
+
+/// Logical metadata inspection only; no physical source or execution authority.
+#[derive(Clone, Copy)]
+pub struct Sandboxes<'a> {
+    store: &'a SessionStore,
+}
+
+impl Sandboxes<'_> {
+    pub fn list<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &aw_control::ListSandboxesRequest,
+    ) -> Result<aw_control::SandboxPage> {
+        context.into().read(|context| {
+            let origin = aw_control::AgentRef::new(context.current_agent_ref)
+                .map_err(|_| Error::Protocol("invalid Sandbox list origin"))?;
+            self.store
+                .host_sandbox_list(context.caller, &origin, request)
+        })
     }
 }
 
@@ -145,39 +184,47 @@ impl Agents<'_> {
     ///
     /// `after` must be a canonical Agent root returned by a previous page in
     /// that Project. Bounds and visibility are enforced by the original Store.
-    pub fn list(
+    pub fn list<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         project: Option<&str>,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AgentSnapshot>> {
-        let after = after.map(canonical_agent_ref).transpose()?;
-        self.store.host_agent_list(
-            context.caller,
-            context.current_agent_ref,
-            project.unwrap_or(context.current_project_ref),
-            after,
-            limit,
-        )
+        context.into().read(|context| {
+            self.store.host_agent_list(
+                context.caller,
+                context.current_agent_ref,
+                project.unwrap_or(context.current_project_ref),
+                after.map(canonical_agent_ref).transpose()?,
+                limit,
+            )
+        })
     }
 
-    pub fn get(&self, context: &CallContext<'_>, reference: &str) -> Result<AgentSnapshot> {
-        self.store.host_agent_get(
-            context.caller,
-            context.current_agent_ref,
-            context.resolve_agent(reference)?,
-        )
+    pub fn get<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        reference: &str,
+    ) -> Result<AgentSnapshot> {
+        context.into().read(|context| {
+            self.store.host_agent_get(
+                context.caller,
+                context.current_agent_ref,
+                context.resolve_agent(reference)?,
+            )
+        })
     }
 
     /// Edit a title using the original Agent revision comparison.
-    pub fn edit(
+    pub fn edit<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         reference: &str,
         expected_rev: u64,
         title: &str,
     ) -> Result<AgentSnapshot> {
+        let context = context.into().enter()?.origin;
         self.store.host_agent_edit(
             context.caller,
             context.current_agent_ref,
@@ -190,13 +237,14 @@ impl Agents<'_> {
     /// Change admission using the Store's existing optional revision guard.
     ///
     /// This does not start, stop or replace the live Agent runtime.
-    pub fn admission(
+    pub fn admission<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         reference: &str,
         state: AgentAdmission,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
+        let context = context.into().enter()?.origin;
         self.store.host_agent_admission(
             context.caller,
             context.current_agent_ref,
@@ -206,27 +254,30 @@ impl Agents<'_> {
         )
     }
 
-    pub fn access_list(
+    pub fn access_list<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         reference: &str,
     ) -> Result<AgentAccessSnapshot> {
-        self.store.host_agent_access_list(
-            context.caller,
-            context.current_agent_ref,
-            context.resolve_agent(reference)?,
-        )
+        context.into().read(|context| {
+            self.store.host_agent_access_list(
+                context.caller,
+                context.current_agent_ref,
+                context.resolve_agent(reference)?,
+            )
+        })
     }
 
     /// Set or revoke a grant using the original Agent revision comparison.
-    pub fn access_set(
+    pub fn access_set<'c>(
         &self,
-        context: &CallContext<'_>,
+        context: impl Into<ScopedCall<'c>>,
         reference: &str,
         principal: &str,
         permissions: Option<AgentPermissions>,
         expected_rev: u64,
     ) -> Result<AgentSnapshot> {
+        let context = context.into().enter()?.origin;
         self.store.host_agent_access_set(
             context.caller,
             context.current_agent_ref,

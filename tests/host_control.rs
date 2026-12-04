@@ -845,6 +845,9 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     let service = Service::from_store(store.clone());
     let context = CallContext::from_trusted_host(&caller, &canonical, &project).unwrap();
     let native = service.agents().get(&context, &canonical).unwrap();
+    let request_stop = CancellationToken::new();
+    let credits = Arc::new(tokio::sync::Semaphore::new(512));
+    let budget = credits.clone();
     let control = Arc::new(
         Control::new(
             Service::from_store(store.clone()),
@@ -852,6 +855,17 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             canonical.clone(),
             project.clone(),
             router.clone(),
+        )
+        .unwrap()
+        .with_request_limits(
+            request_stop.clone(),
+            tokio::time::Instant::now() + Duration::from_secs(120),
+            Arc::new(move || {
+                budget
+                    .try_acquire()
+                    .map(|p| p.forget())
+                    .map_err(|_| Error::Limit("request budget exhausted"))
+            }),
         )
         .unwrap(),
     );
@@ -873,6 +887,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     ];
     let replies = serve(&mut driver, &first);
     assert_eq!(replies.len(), first.len());
+    assert_eq!(credits.available_permits(), 512 - first.len());
     for (reply, request) in replies.iter().zip(&first) {
         reply.validate_for(request).unwrap();
     }
@@ -1992,6 +2007,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     };
     #[cfg(feature = "mcp-server")]
     {
+        let before = credits.available_permits();
         let lookup: aw_control::JobLookup = serde_json::from_value(
             mcp_call(
                 client.peer(),
@@ -2001,7 +2017,37 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .await,
         )
         .unwrap();
+        assert_eq!(credits.available_permits(), before - 1);
         assert_eq!(lookup, *cancelled_turn);
+        // Candidate preparation is refused before custody, even over MCP.
+        let held = credits
+            .try_acquire_many(credits.available_permits() as u32)
+            .unwrap();
+        let args = serde_json::json!({"operation_key":"budget-refused", "definition":harness_definition()});
+        let rmcp::model::CallToolResponse::Complete(refused) = client
+            .peer()
+            .call_tool_once(
+                rmcp::model::CallToolRequestParams::new("aw_harnesses_prepare")
+                    .with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected completed refusal")
+        };
+        assert_eq!(refused.is_error, Some(true));
+        let error: aw_control::ControlError =
+            serde_json::from_value(refused.structured_content.unwrap()).unwrap();
+        assert_eq!(
+            (error.code, error.effect_state),
+            (ErrorCode::LimitExceeded, EffectState::NotStarted)
+        );
+        assert!(service
+            .operations()
+            .get(&context, "budget-refused")
+            .unwrap()
+            .is_none());
+        drop(held);
         client.cancel().await.unwrap();
         serving.await.unwrap().unwrap();
     }
@@ -2243,9 +2289,10 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         };
         assert_eq!(attached_cursor, cursor);
         assert!(matches!(value, aw_control::ObservationValue::Turn(_)));
+        let before = credits.available_permits();
         let unchanged = client
             .observations_watch(aw_control::WatchObservationRequest {
-                target: observation_read.target,
+                target: observation_read.target.clone(),
                 after: attached_cursor,
                 wait_ms: 1,
             })
@@ -2255,6 +2302,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             unchanged,
             aw_control::ObservationOutcome::Unchanged { .. }
         ));
+        assert_eq!(credits.available_permits(), before - 1);
         let plan = client.inputs_list(&agent_ref).await.unwrap();
         assert!(plan.items.is_empty());
         let replay = client
@@ -2347,6 +2395,34 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .unwrap();
         assert_eq!(repeated.lifecycle, aw_control::AgentLifecycle::Closed);
         assert_eq!(repeated.revision.get(), closed.rev);
+        let aw_control::ObservationOutcome::Snapshot { cursor, .. } = client
+            .observations_read(observation_read.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("expected baseline")
+        };
+        let watch = request(
+            "stop-watch",
+            Call::ObservationsWatch(aw_control::WatchObservationRequest {
+                target: observation_read.target,
+                after: cursor,
+                wait_ms: 30_000,
+            }),
+            None,
+        );
+        let before = credits.available_permits();
+        let (response, ()) =
+            tokio::join!(biased; control.dispatch_async(watch), async { request_stop.cancel() });
+        assert!(
+            matches!(response.outcome, Outcome::Error(error) if error.effect_state == EffectState::NotStarted && error.code == ErrorCode::Unavailable)
+        );
+        assert_eq!(credits.available_permits(), before - 1);
+        let before = credits.available_permits();
+        assert!(matches!(client.agents_close(aw_control::CloseAgentRequest {
+            agent_ref: agent_ref.clone(), expected_revision: closed.rev.into(),
+        }).await, Err(aw_client::Error::Control(error)) if error.effect_state == EffectState::NotStarted && error.code == ErrorCode::Unavailable));
+        assert_eq!(credits.available_permits(), before);
         drop(client);
         server.join().unwrap();
     }
