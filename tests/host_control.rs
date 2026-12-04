@@ -664,10 +664,39 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         })
         .await
         .unwrap();
-        let observed = attached.job(&turn).await.unwrap().observation.unwrap();
+        let lookup = attached.job(&turn).await.unwrap();
+        let observed = lookup.observation.as_ref().unwrap();
         if child == &second.agent_ref {
+            assert_eq!(lookup.execution_ref, turn);
             assert_eq!(observed.status, TurnStatus::Completed);
-            assert_eq!(observed.result.unwrap().answer, "custom result");
+            let result = observed.result.as_ref().unwrap();
+            assert_eq!(result.answer, "custom result");
+
+            let native = service
+                .jobs()
+                .get(&context, turn.as_str())
+                .unwrap()
+                .unwrap();
+            assert_eq!(native.execution_ref, turn.as_str());
+            assert_eq!(native.status, aw_store::TurnStatus::Completed);
+            assert_eq!(json!(native.attachment), json!(observed.attachment));
+            assert_eq!(
+                native.provider_dispatch_unknown,
+                observed.provider_dispatch_unknown
+            );
+            let native_result = native.result.unwrap();
+            assert_eq!(native_result.answer, result.answer);
+            assert_eq!(native_result.answer_truncated, result.answer_truncated);
+            assert_eq!(
+                native_result.needs_reconciliation,
+                result.needs_reconciliation
+            );
+
+            let mcp_lookup: aw_control::JobLookup = serde_json::from_value(
+                mcp_call(mcp.peer(), "aw_jobs_get", json!({"execution_ref": turn})).await,
+            )
+            .unwrap();
+            assert_eq!(mcp_lookup, lookup);
         } else {
             assert_eq!(observed.status, TurnStatus::Cancelled);
         }
