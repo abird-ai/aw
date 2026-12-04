@@ -355,28 +355,27 @@ fn audit_hook_reference() -> ComponentRef {
     }
 }
 
-fn register_original_programs(
+fn register_programs(
     registration: &mut ExtensionRegistration<'_>,
+    revision: &str,
+    name: &'static str,
+    parallelism: ToolParallelism,
     tool_scope: Arc<ToolSelection>,
     order: Arc<Mutex<Vec<&'static str>>>,
 ) -> aw_agent_core::Result<(ContextProgramKey<NativeContextProgram>, LoopStrategyKey)> {
     let context = registration.context(
         "original",
-        "native-v1",
+        revision,
         1,
         NativeContextProgram {
-            name: "context-v1",
+            name,
             prefix_bytes: 15,
             tool_scope,
             order,
         },
     )?;
-    let strategy = registration.loop_strategy(
-        "original",
-        "native-v1",
-        1,
-        LoopStrategy::new(SERIAL_STRATEGY)?,
-    )?;
+    let strategy =
+        registration.loop_strategy("original", revision, 1, LoopStrategy::new(parallelism)?)?;
     Ok((context, strategy))
 }
 
@@ -399,8 +398,14 @@ fn frozen_components(
     let registry = ExtensionRegistry::new();
     let (context, strategy, view, hook, audit) = registry
         .register("fixture.native", Some(0), |registration| {
-            let (context, strategy) =
-                register_original_programs(registration, context_tools, order.clone())?;
+            let (context, strategy) = register_programs(
+                registration,
+                "native-v1",
+                "context-v1",
+                SERIAL_STRATEGY,
+                context_tools,
+                order.clone(),
+            )?;
             let view = registration.view(
                 "context",
                 aw_agent_core::ComponentVersion::new("native-v1", 1)?,
@@ -648,14 +653,21 @@ struct HarnessSession {
 }
 
 fn harness_session() -> HarnessSession {
-    let temp = Temp(std::env::temp_dir().join(format!(
-        "aw-native-harness-{}-{}", std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
-    )));
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "aw-native-harness-{}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
     std::fs::DirBuilder::new()
         .mode(0o700)
-        .create(&temp.0)
+        .create(&path)
         .unwrap();
+    let temp = Temp(path);
     let store = SessionStore::open(&temp.0).unwrap();
     let caller = PrincipalId::new("local").unwrap();
     let (session, branch) = store
@@ -689,6 +701,168 @@ fn harness_session() -> HarnessSession {
         project,
         canonical,
     }
+}
+
+#[tokio::test]
+async fn fresh_agents_take_default_and_custom_first_turns_from_one_installation(
+) -> aw_agent_core::Result<()> {
+    let s = harness_session();
+    let (peer, branch) = s
+        .store
+        .create(&s.caller, "custom receiver", s.session.binding.clone())?;
+    let address = s.store.agent_binding(&s.caller, &peer.id, &branch.id)?;
+    let peer_ref = format!("{}/a:{}", s.project, address.agent_handle);
+    assert_ne!(peer_ref, s.canonical);
+    let targets = [
+        (&s.canonical, &s.session.id, &s.branch.id),
+        (&peer_ref, &peer.id, &branch.id),
+    ];
+    let providers: [Arc<RecordingProvider>; 2] = Default::default();
+    let mut agents = [0, 1].map(|i| {
+        let (target, session, branch) = targets[i];
+        load_agent(
+            &s.store,
+            &s.caller,
+            target,
+            session,
+            branch,
+            providers[i].clone(),
+            None,
+            Default::default(),
+            Default::default(),
+        )
+    });
+    let tools = agents.each_ref().map(|agent| {
+        Arc::new(
+            agent
+                .tool_binding_authority()
+                .select_tools(&[PROBE_TOOL])
+                .unwrap(),
+        )
+    });
+    let models = ["model", "model-next"];
+    let routes = [0, 1].map(|i| {
+        agents[i]
+            .provider_accounts()
+            .select(&s.caller, "fixture", models[i])
+            .unwrap()
+    });
+    assert!(!routes[0].same_account_registration(&routes[1]));
+
+    let default = base_definition();
+    let mut custom = default.clone();
+    for root in [
+        &default.context,
+        &default.strategy,
+        &default.toolset,
+        &default.route,
+    ] {
+        custom.repin_component(root, "custom-v1").unwrap();
+    }
+    custom.instructions = vec!["Follow the custom review instructions.".into()];
+    let hook_ref = context_hook_reference();
+    custom.hooks = Some(vec![hook_ref.clone()]);
+    custom.components.push(ComponentBinding {
+        component: hook_ref.clone(),
+        dependencies: vec![custom.toolset.clone()],
+    });
+    let graphs = [default, custom];
+    let names = ["default", "custom"];
+    let strategies = [SERIAL_STRATEGY, PARALLEL_STRATEGY];
+    let registry = ExtensionRegistry::new();
+    let (programs, hook) = registry.register(&hook_ref.owner, None, |r| {
+        let [base, custom] = [0, 1].map(|i| {
+            register_programs(
+                r,
+                &graphs[i].context.revision,
+                names[i],
+                strategies[i],
+                tools[i].clone(),
+                Default::default(),
+            )
+        });
+        let hook = r.hook(
+            &hook_ref.id,
+            &hook_ref.revision,
+            1,
+            InstructionHook::new(
+                "context",
+                NativeInstructionProgram {
+                    prefix: NEXT_PREFIX,
+                    model: models[1],
+                    tool_scope: tools[1].clone(),
+                    calls: Default::default(),
+                    order: Default::default(),
+                },
+            ),
+        )?;
+        Ok(([base?, custom?], hook))
+    })?;
+    let inventory = FrozenComponents::from_resolved(
+        graphs
+            .iter()
+            .flat_map(|d| d.components.iter().cloned())
+            .collect(),
+        &registry.snapshot().unwrap(),
+        |r| {
+            for (i, graph) in graphs.iter().enumerate() {
+                r.context(&graph.context, &programs[i].0)?;
+                r.loop_strategy(&graph.strategy, &programs[i].1)?;
+                r.toolset(&graph.toolset, &tools[i])?;
+                r.route(&graph.route, &routes[i])?;
+            }
+            r.hook(&hook_ref, &hook)?;
+            Ok(())
+        },
+    )?;
+
+    let service = Service::from_store(s.store.clone());
+    let harnesses = service.harnesses();
+    let mut bindings = Vec::new();
+    for (i, graph) in graphs.iter().enumerate() {
+        let target = targets[i].0;
+        let context = CallContext::from_trusted_host(&s.caller, target, &s.project)?;
+        let prepared = inventory.prepare(graph.clone())?.prepared.unwrap();
+        let receipt = harnesses.prepare(&context, names[i], graph.clone())?;
+        let binding = harnesses.bind_native(
+            &context,
+            target,
+            receipt.revision.as_str(),
+            &prepared,
+            &mut agents[i],
+        )?;
+        assert_eq!(binding.revision, receipt.revision.as_str());
+        assert_eq!(binding.digest, receipt.digest);
+        assert_eq!(binding.binding_revision, 1);
+        bindings.push((context, binding));
+    }
+    // Both receivers coexist before either Turn; no resolution during inference.
+    drop(inventory);
+    for (i, (context, binding)) in bindings.into_iter().enumerate() {
+        assert_eq!(agents[i].tool_parallelism(), strategies[i]);
+        let turn = agents[i]
+            .prompt(names[i], std::future::pending(), |_| Ok(()))
+            .await?;
+        assert_eq!((turn.id, turn.outcome), (1, Outcome::Completed));
+        assert_eq!(&turn.invocations[0].identity, routes[i].identity());
+        assert_eq!(
+            harnesses.for_turn(&context, &format!("{}/t:1", binding.agent_ref))?,
+            Some(binding)
+        );
+        assert_eq!(*providers[i].models.lock().unwrap(), [models[i]]);
+        let prompts = providers[i].prompts.lock().unwrap();
+        let [messages] = prompts.as_slice() else {
+            panic!("expected one real inference per receiver")
+        };
+        assert_eq!(messages.last().unwrap().content, names[i]);
+        assert!(messages
+            .iter()
+            .any(|m| m.content.contains(&graphs[i].instructions[0])));
+        for prefix in [NEXT_PREFIX, TOOL_GUIDANCE] {
+            assert_eq!(messages.iter().any(|m| m.content == prefix), i == 1);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -946,22 +1120,13 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     let next_hook_calls = Arc::new(AtomicUsize::new(0));
     let (next_context, next_strategy, next_hook) = registry
         .register("fixture.native", Some(1), |registration| {
-            let context = registration.context(
-                "original",
+            let (context, strategy) = register_programs(
+                registration,
                 "native-v2",
-                1,
-                NativeContextProgram {
-                    name: "context-v2",
-                    prefix_bytes: 15,
-                    tool_scope: selected_tools.clone(),
-                    order: order.clone(),
-                },
-            )?;
-            let strategy = registration.loop_strategy(
-                "original",
-                "native-v2",
-                1,
-                LoopStrategy::new(PARALLEL_STRATEGY)?,
+                "context-v2",
+                PARALLEL_STRATEGY,
+                selected_tools.clone(),
+                order.clone(),
             )?;
             let hook = registration.hook(
                 "context-prefix",
@@ -2264,8 +2429,11 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         let registry = ExtensionRegistry::new();
         let (context, strategy, state, other, local_key, first_key) = registry
             .register(&state_ref.owner, None, |r| {
-                let (context, strategy) = register_original_programs(
+                let (context, strategy) = register_programs(
                     r,
+                    "native-v1",
+                    "context-v1",
+                    SERIAL_STRATEGY,
                     Arc::new(authority.select_tools(&[])?),
                     Default::default(),
                 )?;
