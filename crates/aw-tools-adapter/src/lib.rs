@@ -22,6 +22,7 @@ pub mod finite_job_send;
 pub mod finite_job_subscribe;
 mod job_control;
 pub mod job_host;
+pub mod job_payloads;
 pub mod job_runtime;
 pub mod job_tools;
 pub mod jobs_list;

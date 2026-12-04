@@ -19,6 +19,8 @@ pub mod extensions;
 #[cfg(feature = "wire")]
 pub mod inference;
 #[cfg(feature = "wire")]
+pub mod job_contracts;
+#[cfg(feature = "wire")]
 pub mod process_extension;
 
 #[cfg(feature = "wire")]

@@ -1,0 +1,150 @@
+//! Portable v2 profiles, projected into the same native Jobs arguments. All
+//! potentially wide counters are decimal strings on the wire. No key, caller,
+//! authority, delivery credit or Process handle comes from these params.
+use super::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListChildrenRequest {
+    #[serde(rename = "ref")]
+    pub turn: TurnRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 512)))]
+    pub cursor: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 64)))]
+    pub limit: u16,
+}
+impl ListChildrenRequest {
+    pub fn params(&self) -> Result<JobParams<'_>, ValidationError> {
+        if self.cursor.as_deref().is_some_and(|s| !valid_cursor(s))
+            || !(1..=MAX_CHILDREN).contains(&usize::from(self.limit))
+        {
+            return Err(ValidationError("invalid direct-child page"));
+        }
+        Ok(JobParams::List {
+            reference: Some(self.turn.as_str()),
+            scope: Some(ListScope::Children),
+            cursor: self.cursor.as_deref(),
+            limit: Some(self.limit.into()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReadNodeRequest {
+    #[serde(rename = "ref")]
+    pub node: FiniteRef,
+    pub view: Stream,
+    pub offset: DecimalU64,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 16384)))]
+    pub limit: u16,
+}
+impl ReadNodeRequest {
+    pub fn params(&self) -> Result<JobParams<'_>, ValidationError> {
+        if !self.node.is_node() || !(1..=MAX_STREAM_BYTES).contains(&usize::from(self.limit)) {
+            return Err(ValidationError("expected bounded exact Node stream"));
+        }
+        Ok(JobParams::Read {
+            reference: self.node.as_str(),
+            view: Some(self.view.view()),
+            filter: None,
+            cursor: None,
+            offset: Some(Offset::Absolute(self.offset.get())),
+            limit: Some(self.limit.into()),
+            encoding: Encoding::Text,
+            wait_ms: 0,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum ProcessInput {
+    Text {
+        #[cfg_attr(feature = "schema", schemars(length(max = 65536)))]
+        text: String,
+    },
+    Eof {},
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum SendJobRequest {
+    Queue {
+        #[serde(rename = "ref")]
+        target: AgentRef,
+        #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 65536)))]
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<DecimalU64>,
+    },
+    Process {
+        #[serde(rename = "ref")]
+        target: FiniteRef,
+        input: ProcessInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<DecimalU64>,
+    },
+}
+impl SendJobRequest {
+    pub fn params(&self) -> Result<JobParams<'_>, ValidationError> {
+        let (reference, rev, mode, input) = match self {
+            Self::Queue { target, text, rev } => {
+                if text.is_empty() || text.contains('\0') {
+                    return Err(ValidationError("invalid Agent queue text"));
+                }
+                (target.as_str(), rev, SendMode::Queue, JobInput::Text(text))
+            }
+            Self::Process { target, input, rev } => (
+                target.as_str(),
+                rev,
+                SendMode::Auto,
+                match input {
+                    ProcessInput::Text { text } => JobInput::Text(text),
+                    ProcessInput::Eof {} => JobInput::Eof,
+                },
+            ),
+        };
+        if rev.is_some_and(|n| n.get() == 0)
+            || matches!(input,JobInput::Text(s) if s.len()>crate::MAX_TEXT_BYTES)
+        {
+            return Err(ValidationError("invalid Job input or revision"));
+        }
+        Ok(JobParams::Send {
+            reference,
+            rev: rev.map(DecimalU64::get),
+            mode,
+            input,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AckNodeRequest {
+    #[serde(rename = "ref")]
+    pub node: FiniteRef,
+    pub boundary: AckBoundary,
+}
+impl AckNodeRequest {
+    pub fn params(&self) -> Result<JobParams<'_>, ValidationError> {
+        if !self.node.is_node() {
+            return Err(ValidationError("ACK requires exact Node"));
+        }
+        let (view, offset) = match self.boundary {
+            AckBoundary::Through { stream, through } => (Some(stream.view()), Some(through.get())),
+            AckBoundary::Finish {} => (None, None),
+        };
+        Ok(JobParams::Ack {
+            reference: self.node.as_str(),
+            view,
+            offset,
+        })
+    }
+}

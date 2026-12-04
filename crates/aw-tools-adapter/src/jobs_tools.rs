@@ -16,14 +16,15 @@ use crate::{
     Error, Result,
 };
 use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
+use aw_control::job_contracts::{
+    Encoding, JobInput, JobLimits, JobMethod, JobParams, JobView, ListScope, Offset, SendMode,
+};
 use aw_tools::{
-    filesystem::job_manager::{OutputPosition, OutputStream, MAX_JOB_LIST_PAGE},
+    filesystem::job_manager::{OutputPosition, OutputStream},
     job_event::{EventRule, EventRuleSet, JobEventKind, JobWakeMode},
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
-
-const MAX_WAIT_MS: u64 = 30_000;
 
 pub(crate) fn job_reference(reference: &str) -> Result<&str> {
     if reference.is_empty() || reference.len() > 2048 || reference.chars().any(char::is_control) {
@@ -111,34 +112,13 @@ impl JobsTool {
         job_reference(reference)
     }
 
-    fn list_request(arguments: &Value) -> Result<(Option<ListAnchor<'_>>, JobsList<'_>)> {
-        Self::object(arguments, &["ref", "scope", "cursor", "limit"])?;
-        let reference = arguments
-            .get("ref")
-            .map(|_| Self::reference(arguments, false))
-            .transpose()?;
-        let anchor = match arguments.get("scope").map(Value::as_str) {
-            None if reference.is_none() => None, // Legacy mixed roots.
-            None | Some(Some("children")) => Some(ListAnchor::parse(reference.unwrap_or("."))?),
-            Some(Some("turns")) => Some(ListAnchor::turns(reference.unwrap_or("."))?),
-            Some(Some("tree")) => Some(ListAnchor::tree(reference.unwrap_or("."))?),
-            _ => return Err(Error::Denied("unsupported jobs_list scope")),
-        };
-        let cursor = arguments
-            .get("cursor")
-            .filter(|v| !v.is_null())
-            .map(|v| v.as_str().ok_or(Error::Denied("cursor must be a string")))
-            .transpose()?;
-        let limit = arguments
-            .get("limit")
-            .filter(|v| !v.is_null())
-            .map(|v| {
-                v.as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or(Error::Denied("invalid jobs_list limit"))
-            })
-            .transpose()?;
-        Ok((anchor, JobsList { cursor, limit }))
+    fn anchor(reference: Option<&str>, scope: Option<ListScope>) -> Result<Option<ListAnchor<'_>>> {
+        Ok(match scope {
+            None if reference.is_none() => None,
+            None | Some(ListScope::Children) => Some(ListAnchor::parse(reference.unwrap_or("."))?),
+            Some(ListScope::Turns) => Some(ListAnchor::turns(reference.unwrap_or("."))?),
+            Some(ListScope::Tree) => Some(ListAnchor::tree(reference.unwrap_or("."))?),
+        })
     }
 
     fn revision(arguments: &Value) -> Result<Option<u64>> {
@@ -152,136 +132,11 @@ impl JobsTool {
         }
     }
 
-    fn view(arguments: &Value) -> Result<Option<&str>> {
-        match arguments.get("view") {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(value))
-                if matches!(
-                    value.as_str(),
-                    "result"
-                        | "stdout"
-                        | "stderr"
-                        | "messages"
-                        | "tool_calls"
-                        | "tool_outputs"
-                        | "trace"
-                ) =>
-            {
-                Ok(Some(value.as_str()))
-            }
-            _ => Err(Error::Denied("invalid jobs_read view")),
-        }
-    }
-
-    fn filter(arguments: &Value) -> Result<Option<&Value>> {
-        let Some(filter) = arguments.get("filter").filter(|value| !value.is_null()) else {
-            return Ok(None);
-        };
-        match filter {
-            Value::String(value) if matches!(value.as_str(), "default" | "none") => {
-                Ok(Some(filter))
-            }
-            Value::Object(object) => {
-                const ALLOWED: &[&str] = &[
-                    "result",
-                    "messages",
-                    "tool_calls",
-                    "tool_outputs",
-                    "tools",
-                    "exclude",
-                ];
-                if object.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
-                    return Err(Error::Denied("unknown Agent history filter field"));
-                }
-                for name in [
-                    "result",
-                    "messages",
-                    "tool_calls",
-                    "tool_outputs",
-                    "exclude",
-                ] {
-                    if object.get(name).is_some_and(|value| !value.is_boolean()) {
-                        return Err(Error::Denied("Agent history filter flags must be boolean"));
-                    }
-                }
-                let result = object.get("result").and_then(Value::as_bool) == Some(true);
-                let messages = object.get("messages").and_then(Value::as_bool) == Some(true);
-                let tool_calls = object.get("tool_calls").and_then(Value::as_bool) == Some(true);
-                let tool_outputs =
-                    object.get("tool_outputs").and_then(Value::as_bool) == Some(true);
-                if !(result || messages || tool_calls || tool_outputs) {
-                    return Err(Error::Denied(
-                        "Agent history filter requires at least one true category",
-                    ));
-                }
-                if let Some(tools) = object.get("tools") {
-                    if !(tool_calls || tool_outputs) {
-                        return Err(Error::Denied(
-                            "Agent history filter tools require tool_calls or tool_outputs",
-                        ));
-                    }
-                    let tools = tools
-                        .as_array()
-                        .ok_or(Error::Denied("Agent history filter tools must be an array"))?;
-                    let mut seen = std::collections::BTreeSet::new();
-                    if tools.len() > 64
-                        || tools.iter().any(|value| {
-                            value.as_str().is_none_or(|tool| {
-                                tool.is_empty() || tool.len() > 128 || !seen.insert(tool)
-                            })
-                        })
-                    {
-                        return Err(Error::Denied(
-                            "Agent history filter tools must be unique bounded names",
-                        ));
-                    }
-                }
-                Ok(Some(filter))
-            }
-            _ => Err(Error::Denied("invalid Agent history filter")),
-        }
-    }
-
-    fn send_mode(arguments: &Value) -> Result<AgentSendMode> {
-        match arguments.get("mode").and_then(Value::as_str) {
-            None | Some("auto") => Ok(AgentSendMode::Auto),
-            Some("queue") => Ok(AgentSendMode::Queue),
-            Some("steer") => Ok(AgentSendMode::Steer),
-            Some("interrupt") => Ok(AgentSendMode::Interrupt),
-            Some(_) => Err(Error::Denied("invalid jobs_send mode")),
-        }
-    }
-
-    fn send_input(arguments: &Value) -> Result<AgentSendInput> {
-        let input = arguments
-            .get("input")
-            .and_then(Value::as_object)
-            .ok_or(Error::Denied("jobs_send requires typed input"))?;
-        if let Some(text) = input.get("text").and_then(Value::as_str) {
-            return Ok(AgentSendInput::Text(text.to_owned()));
-        }
-        if input.get("eof").and_then(Value::as_bool) == Some(true) {
-            return Ok(AgentSendInput::Eof);
-        }
-        Err(Error::Denied("invalid jobs_send input"))
-    }
-
     fn event_rules(arguments: &Value) -> Result<EventRuleSet> {
         let events = arguments
             .get("events")
             .ok_or(Error::Denied("jobs_subscribe requires events array"))?;
         parse_event_rules(events)
-    }
-
-    fn encoding(arguments: &Value) -> Result<JobReadEncoding> {
-        match &arguments["encoding"] {
-            Value::Null => Ok(JobReadEncoding::Text),
-            value => match value.as_str() {
-                Some("text") => Ok(JobReadEncoding::Text),
-                Some("base64") => Ok(JobReadEncoding::Base64),
-                _ => Err(Error::Denied("encoding must be text or base64")),
-            },
-        }
     }
 
     fn control_fingerprint(
@@ -297,97 +152,82 @@ impl JobsTool {
         job_control::fingerprint(operation, &semantic)
     }
 
-    fn read_position(arguments: &Value) -> OutputPosition {
-        match arguments.get("offset") {
-            Some(Value::Number(number)) if number.as_i64().is_some_and(|n| n < 0) => {
-                OutputPosition::Tail(number.as_i64().unwrap().unsigned_abs())
-            }
-            Some(Value::Number(number)) => OutputPosition::Absolute(number.as_u64().unwrap_or(0)),
-            _ => OutputPosition::Absolute(0),
+    fn limits(&self) -> JobLimits {
+        let profile = self.runtime.job_profile();
+        JobLimits {
+            list_items: self.runtime.job_list_limit(),
+            tail_bytes: profile.get_tail_max,
+            get_wait_ms: profile.get_wait_max_ms,
+            read_bytes: profile.read_page_max_bytes,
+            read_wait_ms: profile.read_wait_max_ms,
         }
     }
 
+    fn parse<'a>(&self, args: &'a Value) -> Result<Option<JobParams<'a>>> {
+        let method = match self.kind {
+            JobsKind::List => JobMethod::List,
+            JobsKind::Get => JobMethod::Get,
+            JobsKind::Read => JobMethod::Read,
+            JobsKind::Ack => JobMethod::Ack,
+            JobsKind::Send => JobMethod::Send,
+            JobsKind::Cancel => JobMethod::Cancel,
+            JobsKind::Subscribe => {
+                Self::object(args, &["ref", "rev", "events"])?;
+                Self::reference(args, false)?;
+                Self::revision(args)?;
+                Self::event_rules(args)?;
+                return Ok(None);
+            }
+        };
+        method
+            .parse(args, self.limits())
+            .map(Some)
+            .map_err(Error::Denied)
+    }
+
     fn spec_for(&self) -> ToolSpec {
-        let profile = self.runtime.job_profile();
+        let mut profile = self.runtime.job_profile();
+        let limits = self.limits();
+        profile.list_page_max = limits.list_items;
+        let schema =
+            |method: JobMethod| method.params_schema(limits).expect("validated Jobs limits");
         let ref_schema = json!({"type":"string","minLength":1,"maxLength":2048});
         let rev_schema = json!({"type":["integer","null"],"minimum":1});
         let spec = match self.kind {
             JobsKind::List => ToolSpec {
                 name: "jobs_list".into(),
                 description: "Without ref or scope, list recent exposed Jobs. An Agent's work children are its visible delegated Agents and published finite Jobs, newest publication first. A Turn lists its published finite Jobs; an inherited Turn has none. A Graph lists Nodes in canonical ref order; a Process has none. Use . for the current Agent, or the full canonical ref for another Agent's Turn or finite Job. Foreign finite work is observed on its original live host. Status only; never reads or acknowledges output.".into(),
-                parameters: json!({"type":"object","properties":{
-                    "ref":ref_schema, "scope":{"type":"string","enum":["children","tree","turns"],"description":"turns lists the selected Agent Turn timeline, newest admission first. children is the default for an explicit ref. tree visits each visible work subtree before the next sibling, excluding the anchor and all Turns. With tree or turns alone the anchor is the current Agent."},
-                    "cursor":{"type":["string","null"],"minLength":1,"maxLength":512},
-                    "limit":{"type":["integer","null"],"minimum":1,"maximum":self.runtime.job_list_limit().min(MAX_JOB_LIST_PAGE)}
-                },"additionalProperties":false}),
+                parameters: schema(JobMethod::List),
                 effect: ToolEffect::Read,
             },
             JobsKind::Get => ToolSpec {
                 name: "jobs_get".into(),
-                description: "Get compact Job status and, for Process output, the last 512 raw bytes total across stdout/stderr. tail=0 disables output; explicit tail caps at 1024 combined. Never ACKs.".into(),
-                parameters: json!({"type":"object","properties":{
-                    "ref":ref_schema,
-                    "rev":rev_schema,
-                    "wait_ms":{"type":["integer","null"],"minimum":0,"maximum":MAX_WAIT_MS},
-                    "tail":{"type":["integer","null"],"minimum":0,"maximum":1024}
-                },"additionalProperties":false}),
+                description: "Get compact Job status. A Process tail needs independent output authority; tail=0 requests only status. Never credits or ACKs output.".into(),
+                parameters: schema(JobMethod::Get),
                 effect: ToolEffect::Read,
             },
             JobsKind::Read => ToolSpec {
                 name: "jobs_read".into(),
-                description: "Read the natural result or one kind-supported view. Agent refs additionally support messages/tool_calls/tool_outputs/trace and bounded history filters. Only finite Job output accepts byte offsets or Base64. Reading never ACKs.".into(),
-                parameters: json!({"type":"object","properties":{
-                    "ref":ref_schema,
-                    "view":{"type":["string","null"],"enum":["result","stdout","stderr","messages","tool_calls","tool_outputs","trace",null]},
-                    "filter":{"oneOf":[
-                        {"type":"string","enum":["default","none"]},
-                        {"type":"object","properties":{
-                            "result":{"type":"boolean"},"messages":{"type":"boolean"},
-                            "tool_calls":{"type":"boolean"},"tool_outputs":{"type":"boolean"},
-                            "tools":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":128}},
-                            "exclude":{"type":"boolean"}
-                        },"additionalProperties":false},
-                        {"type":"null"}
-                    ]},
-                    "cursor":{"type":["string","null"],"minLength":1,"maxLength":512},
-                    "offset":{"type":["integer","null"]},
-                    "limit":{"type":["integer","null"],"minimum":1,"maximum":self.runtime.job_profile().read_page_max_bytes},
-                    "encoding":{"type":["string","null"],"enum":["text","base64",null]},
-                    "wait_ms":{"type":["integer","null"],"minimum":0,"maximum":MAX_WAIT_MS}
-                },"additionalProperties":false}),
+                description: "Read the natural result or one supported view. Agent history can return messages or redacted Tool calls; requesting trace or Tool output does not grant disclosure. Only finite Job output accepts byte offsets or Base64. Reading never ACKs.".into(),
+                parameters: schema(JobMethod::Read),
                 effect: ToolEffect::Read,
             },
             JobsKind::Ack => ToolSpec {
                 name: "jobs_ack".into(),
                 description: "Finish this caller's terminal Job output with ref alone, including unread bytes; offset explicitly ACKs only an already-delivered contiguous raw prefix. Never ACKs another owner.".into(),
-                parameters: json!({"type":"object","properties":{
-                    "ref":ref_schema,
-                    "view":{"type":["string","null"],"enum":["result","stdout","stderr",null]},
-                    "offset":{"type":"integer","minimum":0}
-                },"required":["ref"],"additionalProperties":false}),
+                parameters: schema(JobMethod::Ack),
                 effect: ToolEffect::Control,
             },
             JobsKind::Send => ToolSpec {
                 name: "jobs_send".into(),
                 description: "Send typed input to the resolved Job. mode is auto by default; Process Jobs initially support only auto, which writes live stdin or EOF after independent current process.input authorization.".into(),
-                parameters: json!({"type":"object","properties":{
-                    "ref":ref_schema,
-                    "rev":rev_schema,
-                    "mode":{"type":["string","null"],"enum":["auto","queue","steer","interrupt",null]},
-                    "input":{"oneOf":[
-                        {"type":"object","properties":{"text":{"type":"string","maxLength":65536}},"required":["text"],"additionalProperties":false},
-                        {"type":"object","properties":{"eof":{"const":true}},"required":["eof"],"additionalProperties":false}
-                    ]}
-                },"required":["input"],"additionalProperties":false}),
+                parameters: schema(JobMethod::Send),
                 effect: ToolEffect::Control,
             },
             JobsKind::Cancel => ToolSpec {
                 name: "jobs_cancel".into(),
                 description: "Idempotently request cancellation of one Job. rev is an optional compare-and-act precondition; no restart capability exists.".into(),
-                parameters: json!({"type":"object","properties":{
-                    "ref":ref_schema,
-                    "rev":rev_schema
-                },"required":["ref"],"additionalProperties":false}),
+                parameters: schema(JobMethod::Cancel),
                 effect: ToolEffect::Control,
             },
             JobsKind::Subscribe => ToolSpec {
@@ -458,174 +298,33 @@ impl Tool for JobsTool {
     }
 
     fn validate(&self, arguments: &Value) -> Result<()> {
-        match self.kind {
-            JobsKind::List => Self::list_request(arguments)?
-                .1
-                .validate(self.runtime.job_list_limit())?,
-            JobsKind::Get => {
-                Self::object(arguments, &["ref", "rev", "wait_ms", "tail"])?;
-                let _ = Self::reference(arguments, true)?;
-                let _ = Self::revision(arguments)?;
-                if arguments
-                    .get("tail")
-                    .filter(|value| !value.is_null())
-                    .is_some_and(|tail| {
-                        tail.as_u64()
-                            .is_none_or(|n| n > self.runtime.job_profile().get_tail_max as u64)
-                    })
-                {
-                    return Err(Error::Denied(
-                        "jobs_get tail exceeds configured combined-byte ceiling",
-                    ));
-                }
-                if let Some(wait) = arguments.get("wait_ms").filter(|value| !value.is_null()) {
-                    if wait
-                        .as_u64()
-                        .is_none_or(|value| value > self.runtime.job_profile().get_wait_max_ms)
-                    {
-                        return Err(Error::Denied(
-                            "jobs_get wait_ms exceeds configured Job wait ceiling",
-                        ));
-                    }
-                }
-            }
-            JobsKind::Read => {
-                Self::object(
-                    arguments,
-                    &[
-                        "ref", "view", "filter", "cursor", "offset", "limit", "encoding", "wait_ms",
-                    ],
-                )?;
-                let _ = Self::reference(arguments, true)?;
-                let view = Self::view(arguments)?;
-                let filter = Self::filter(arguments)?;
-                if view.is_some() && filter.is_some() {
-                    return Err(Error::Denied(
-                        "jobs_read view and filter are mutually exclusive",
-                    ));
-                }
-                let _ = Self::encoding(arguments)?;
-                if arguments.get("cursor").is_some_and(|value| {
-                    !value.is_null()
-                        && value
-                            .as_str()
-                            .is_none_or(|cursor| cursor.is_empty() || cursor.len() > 512)
-                }) {
-                    return Err(Error::Denied("invalid jobs_read cursor"));
-                }
-                if arguments
-                    .get("limit")
-                    .filter(|value| !value.is_null())
-                    .is_some_and(|limit| {
-                        limit
-                            .as_u64()
-                            .and_then(|value| usize::try_from(value).ok())
-                            .is_none_or(|value| {
-                                self.runtime
-                                    .job_profile()
-                                    .resolve_read_page(Some(value))
-                                    .is_err()
-                            })
-                    })
-                {
-                    return Err(Error::Denied(
-                        "jobs_read limit exceeds configured Job page ceiling",
-                    ));
-                }
-                if arguments
-                    .get("wait_ms")
-                    .filter(|value| !value.is_null())
-                    .is_some_and(|wait| {
-                        wait.as_u64()
-                            .is_none_or(|value| value > self.runtime.job_profile().read_wait_max_ms)
-                    })
-                {
-                    return Err(Error::Denied(
-                        "jobs_read wait_ms exceeds configured Job wait ceiling",
-                    ));
-                }
-                if arguments
-                    .get("offset")
-                    .filter(|value| !value.is_null())
-                    .is_some_and(|value| value.as_i64().is_none() && value.as_u64().is_none())
-                {
-                    return Err(Error::Denied("offset must be a signed byte integer"));
-                }
-            }
-            JobsKind::Ack => {
-                Self::object(arguments, &["ref", "view", "offset"])?;
-                let _ = Self::reference(arguments, false)?;
-                let _ = Self::view(arguments)?;
-                if arguments
-                    .get("offset")
-                    .is_some_and(|v| v.as_u64().is_none())
-                {
-                    return Err(Error::Denied(
-                        "jobs_ack offset must be an absolute nonnegative byte count",
-                    ));
-                }
-            }
-            JobsKind::Send => {
-                Self::object(arguments, &["ref", "rev", "mode", "input"])?;
-                let _ = Self::reference(arguments, true)?;
-                let _ = Self::revision(arguments)?;
-                let _ = Self::send_mode(arguments)?;
-                let _ = Self::send_input(arguments)?;
-                match arguments.get("mode") {
-                    None | Some(Value::Null) => {}
-                    Some(Value::String(mode))
-                        if matches!(mode.as_str(), "auto" | "queue" | "steer" | "interrupt") => {}
-                    _ => {
-                        return Err(Error::Denied(
-                            "jobs_send mode must be auto, queue, steer or interrupt",
-                        ))
-                    }
-                }
-                let input = arguments
-                    .get("input")
-                    .and_then(Value::as_object)
-                    .ok_or(Error::Denied("jobs_send requires typed input"))?;
-                let text = input.get("text");
-                let eof = input.get("eof");
-                if input.len() != 1
-                    || (text.is_some() == eof.is_some())
-                    || text.is_some_and(|value| {
-                        value.as_str().is_none_or(|text| text.len() > 64 * 1024)
-                    })
-                    || eof.is_some_and(|value| value.as_bool() != Some(true))
-                {
-                    return Err(Error::Denied(
-                        "jobs_send input must be exactly {text:string} or {eof:true}",
-                    ));
-                }
-            }
-            JobsKind::Cancel => {
-                Self::object(arguments, &["ref", "rev"])?;
-                let _ = Self::reference(arguments, false)?;
-                let _ = Self::revision(arguments)?;
-            }
-            JobsKind::Subscribe => {
-                Self::object(arguments, &["ref", "rev", "events"])?;
-                let _ = Self::reference(arguments, false)?;
-                let _ = Self::revision(arguments)?;
-                let _ = Self::event_rules(arguments)?;
-            }
+        if let Some(JobParams::List {
+            reference, scope, ..
+        }) = self.parse(arguments)?
+        {
+            Self::anchor(reference, scope)?;
         }
         Ok(())
     }
 
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
-            self.validate(arguments)?;
+            let request = self.parse(arguments)?;
             if self.kind == JobsKind::Read {
                 ctx.extended_result_budget(aw_agent_core::tool::MAX_AGENT_TOOL_RESULT_BYTES)?;
             } else {
                 ctx.result_budget(self.runtime.result_limit())?;
             }
             let host = self.runtime.host_for(&ctx)?;
-            let output = match self.kind {
-                JobsKind::List => {
-                    let (anchor, page) = Self::list_request(arguments)?;
+            let output = match request {
+                Some(JobParams::List {
+                    reference,
+                    scope,
+                    cursor,
+                    limit,
+                }) => {
+                    let anchor = Self::anchor(reference, scope)?;
+                    let page = JobsList { cursor, limit };
                     return match anchor {
                         Some(ListAnchor::Turns(anchor)) => {
                             self.runtime
@@ -655,18 +354,17 @@ impl Tool for JobsTool {
                         None => self.runtime.list_jobs_with_host(&ctx, &host, page).await,
                     };
                 }
-                JobsKind::Get => {
+                Some(JobParams::Get {
+                    reference,
+                    rev,
+                    wait_ms,
+                    tail,
+                }) => {
                     let request = JobsGet {
-                        reference: Self::reference(arguments, true)?,
-                        revision: Self::revision(arguments)?,
-                        wait_ms: arguments
-                            .get("wait_ms")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                        tail: arguments
-                            .get("tail")
-                            .and_then(Value::as_u64)
-                            .and_then(|value| usize::try_from(value).ok()),
+                        reference,
+                        revision: rev,
+                        wait_ms,
+                        tail,
                     };
                     if let Some(router) = self.runtime.agent_jobs_router()? {
                         if let Some(output) = router
@@ -692,26 +390,27 @@ impl Tool for JobsTool {
                         .get_finite_with_host(&ctx, &host, request)
                         .await?
                 }
-                JobsKind::Read => {
-                    let reference = Self::reference(arguments, true)?;
-                    let encoding = Self::encoding(arguments)?;
-                    let view = Self::view(arguments)?;
-                    let filter = Self::filter(arguments)?;
-                    let cursor = arguments.get("cursor").and_then(Value::as_str);
-                    let requested_limit = arguments
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .and_then(|value| usize::try_from(value).ok());
+                Some(JobParams::Read {
+                    reference,
+                    encoding,
+                    view,
+                    filter,
+                    cursor,
+                    limit: requested_limit,
+                    offset,
+                    wait_ms,
+                }) => {
+                    let encoding = match encoding {
+                        Encoding::Text => JobReadEncoding::Text,
+                        Encoding::Base64 => JobReadEncoding::Base64,
+                    };
+                    let view = view.map(JobView::as_str);
                     let limit = self
                         .runtime
                         .job_profile()
                         .resolve_read_page(requested_limit)
                         .map_err(|_| Error::Denied("invalid jobs_read raw page size"))?
                         .get();
-                    let wait_ms = arguments
-                        .get("wait_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
                     if let Some(router) = self.runtime.agent_jobs_router()? {
                         if let Some(output) = router
                             .read(
@@ -727,8 +426,7 @@ impl Tool for JobsTool {
                             )
                             .await?
                         {
-                            if !arguments["offset"].is_null() || encoding == JobReadEncoding::Base64
-                            {
+                            if offset.is_some() || encoding == JobReadEncoding::Base64 {
                                 return Err(Error::Denied(
                                     "byte offsets and Base64 require finite Job output",
                                 ));
@@ -761,7 +459,13 @@ impl Tool for JobsTool {
                             FiniteJobRead {
                                 reference,
                                 view,
-                                position: Self::read_position(arguments),
+                                position: match offset.unwrap_or(Offset::Absolute(0)) {
+                                    Offset::Absolute(n) => OutputPosition::Absolute(n),
+                                    Offset::Signed(n) if n < 0 => {
+                                        OutputPosition::Tail(n.unsigned_abs())
+                                    }
+                                    Offset::Signed(n) => OutputPosition::Absolute(n as u64),
+                                },
                                 limit: Some(limit),
                                 encoding,
                                 wait_ms,
@@ -769,16 +473,19 @@ impl Tool for JobsTool {
                         )
                         .await;
                 }
-                JobsKind::Ack => {
-                    let requested = Self::reference(arguments, false)?;
-                    let view = match Self::view(arguments)? {
+                Some(JobParams::Ack {
+                    reference: requested,
+                    view,
+                    offset,
+                }) => {
+                    let view = match view.map(JobView::as_str) {
                         None => None,
                         Some("result") => Some(OutputStream::Result),
                         Some("stdout") => Some(OutputStream::Stdout),
                         Some("stderr") => Some(OutputStream::Stderr),
                         _ => return Err(Error::Denied("invalid retained Job ACK view")),
                     };
-                    if let Some(through) = arguments.get("offset").and_then(Value::as_u64) {
+                    if let Some(through) = offset {
                         return self.runtime.ack_finite_through_with_host(
                             &ctx,
                             &host,
@@ -798,13 +505,20 @@ impl Tool for JobsTool {
                         },
                     );
                 }
-                JobsKind::Send => {
-                    let requested_ref = Self::reference(arguments, true)?.to_owned();
-                    let revision = Self::revision(arguments)?;
-                    let mode = Self::send_mode(arguments)?;
-                    let input = Self::send_input(arguments)?;
+                Some(JobParams::Send {
+                    reference: requested_ref,
+                    rev: revision,
+                    mode,
+                    input,
+                }) => {
+                    let mode = match mode {
+                        SendMode::Auto => AgentSendMode::Auto,
+                        SendMode::Queue => AgentSendMode::Queue,
+                        SendMode::Steer => AgentSendMode::Steer,
+                        SendMode::Interrupt => AgentSendMode::Interrupt,
+                    };
                     let fingerprint =
-                        Self::control_fingerprint("jobs.send", &requested_ref, arguments)?;
+                        Self::control_fingerprint("jobs.send", requested_ref, arguments)?;
                     let claim =
                         self.runtime
                             .claim_control_replay(&ctx, &host, "jobs.send", fingerprint)?;
@@ -837,7 +551,7 @@ impl Tool for JobsTool {
                             let router = self.runtime.agent_jobs_router()?;
                             let agent_target = match router.as_ref() {
                                 Some(router) => {
-                                    match router.resolve_control_ref(&ctx, &requested_ref) {
+                                    match router.resolve_control_ref(&ctx, requested_ref) {
                                         Ok(target) => target,
                                         Err(error) => {
                                             return job_control::finish_control_error(
@@ -861,7 +575,12 @@ impl Tool for JobsTool {
                                             reference: canonical.clone(),
                                             revision,
                                             mode,
-                                            input: input.clone(),
+                                            input: match input {
+                                                JobInput::Text(text) => {
+                                                    AgentSendInput::Text(text.to_owned())
+                                                }
+                                                JobInput::Eof => AgentSendInput::Eof,
+                                            },
                                         },
                                     )
                                     .await
@@ -886,16 +605,16 @@ impl Tool for JobsTool {
                                     )?,
                                 }
                             } else {
-                                let input = match &input {
-                                    AgentSendInput::Text(text) => FiniteJobInput::Text(text),
-                                    AgentSendInput::Eof => FiniteJobInput::Eof,
+                                let input = match input {
+                                    JobInput::Text(text) => FiniteJobInput::Text(text),
+                                    JobInput::Eof => FiniteJobInput::Eof,
                                 };
                                 self.runtime
                                     .send_finite_claimed(
                                         &ctx,
                                         &host,
                                         FiniteJobSend {
-                                            reference: &requested_ref,
+                                            reference: requested_ref,
                                             revision,
                                             input,
                                         },
@@ -908,11 +627,12 @@ impl Tool for JobsTool {
                         }
                     }
                 }
-                JobsKind::Cancel => {
-                    let requested_ref = Self::reference(arguments, false)?.to_owned();
-                    let revision = Self::revision(arguments)?;
+                Some(JobParams::Cancel {
+                    reference: requested_ref,
+                    rev: revision,
+                }) => {
                     let fingerprint =
-                        Self::control_fingerprint("jobs.cancel", &requested_ref, arguments)?;
+                        Self::control_fingerprint("jobs.cancel", requested_ref, arguments)?;
                     let claim = self.runtime.claim_control_replay(
                         &ctx,
                         &host,
@@ -949,7 +669,7 @@ impl Tool for JobsTool {
                             let router = self.runtime.agent_jobs_router()?;
                             let agent_target = match router.as_ref() {
                                 Some(router) => {
-                                    match router.resolve_control_ref(&ctx, &requested_ref) {
+                                    match router.resolve_control_ref(&ctx, requested_ref) {
                                         Ok(target) => target,
                                         Err(error) => {
                                             return job_control::finish_control_error(
@@ -1001,7 +721,7 @@ impl Tool for JobsTool {
                                         &ctx,
                                         &host,
                                         FiniteJobCancel {
-                                            reference: &requested_ref,
+                                            reference: requested_ref,
                                             revision,
                                         },
                                         key,
@@ -1012,7 +732,7 @@ impl Tool for JobsTool {
                         }
                     }
                 }
-                JobsKind::Subscribe => {
+                None => {
                     return self
                         .runtime
                         .subscribe_jobs(

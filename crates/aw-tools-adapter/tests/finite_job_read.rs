@@ -342,6 +342,12 @@ async fn admitted_native_reader_uses_original_job_authority_budget_and_credit() 
     let output = last_native_output(&journal);
     assert!(!output.is_error, "{}", output.content);
     assert!(output.content.len() <= 512);
+    // A public consumer sees exactly the owner's fitted projection, including
+    // the raw continuation, not a newly computed rendered-text offset.
+    use aw_control::job_contracts::{JobMethod, JobOutput};
+    let wire = serde_json::to_vec(&output).unwrap();
+    let projection = JobOutput::decode(&wire, JobMethod::Read, 512).unwrap();
+    assert_eq!(serde_json::to_vec(&projection).unwrap(), wire);
     let first_end = next_offset(&output);
     assert!(first_end > 0 && first_end < 2400);
     let ctx = context.lock().unwrap().clone().unwrap();
@@ -356,6 +362,47 @@ async fn admitted_native_reader_uses_original_job_authority_budget_and_credit() 
         .unwrap();
     assert_eq!(state.through, 0, "reading never ACKs");
     assert!(!state.acknowledged);
+
+    // Trusted fixture inspection of the *next* raw page. Mapping a fact does
+    // not credit it: the first_end + 1 ACK below must still fail.
+    use aw_control::job_contracts::{
+        payload::{FiniteRef, JobPayload},
+        JobLimits,
+    };
+    let node = format!(
+        "{}/n:1",
+        host.finite_job_provenance(&id).unwrap().canonical_job_ref
+    );
+    let raw = host
+        .manager()
+        .output_page_for_owner_at(
+            &id,
+            1,
+            OutputStream::Result,
+            owner,
+            OutputPosition::Absolute(first_end),
+            8,
+        )
+        .unwrap();
+    let payload = JobPayload::Read(
+        aw_tools_adapter::job_payloads::stream_page(
+            FiniteRef::try_from(node.clone()).unwrap(),
+            OutputStream::Result,
+            8,
+            raw,
+        )
+        .unwrap(),
+    );
+    let args = serde_json::json!({"ref":node,"view":"result","offset":first_end,"limit":8});
+    let request = JobMethod::Read.parse(&args, JobLimits::MAX).unwrap();
+    JobPayload::decode_for(
+        &serde_json::to_vec(&payload).unwrap(),
+        512,
+        &request,
+        JobLimits::MAX,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         host.manager().acknowledge_delivered_output(
             &id,

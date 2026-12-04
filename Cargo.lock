@@ -799,6 +799,7 @@ dependencies = [
  "anyhow",
  "aw-agent-core",
  "aw-agent-kernel",
+ "aw-control",
  "aw-platform",
  "aw-process",
  "aw-terminal",
