@@ -15,6 +15,12 @@ Current work and verified completion belong in the [plan TODO hierarchy](../plan
 
 The architecture and security contracts remain in the live [State](STATE.md), [Database architecture](DATABASE-ARCHITECTURE.md), [SDK](SDK.md), [CLI](CLI.md) and [retry/recovery](LLM-RETRY-RECOVERY.md) documents. Historical phase names do not authorize a new phase, schema change, tag move or parity claim.
 
+## Local worktree build cache
+
+On Linux with Cargo 1.95+, keep the primary checkout's `target/` warm. In the AW `nix develop` environment, ordinary `cargo build`, `test`, and `run` use `scripts/aw-cargo`. Outside it, use `git aw-cargo` on the configured L5 clone, or invoke the **primary checkout's** `scripts/aw-cargo` from the desired worktree (including older branches) or trusted AW source export. Plain Cargo outside this setup keeps its normal isolated default. No global Cargo settings or Git hooks are needed.
+
+All these builds share the heavy intermediate files in `<primary>/target`; each checkout keeps its own final `target/debug/aw` or `target/release/aw`. The helper gives mutable workspace crates a source-tree-specific fingerprint; unmodified registry dependencies with matching features, flags, toolchain and profile can be reused. Keep local path dependencies in the workspace. Do **not** share a raw `CARGO_TARGET_DIR` across different source trees: alternating builds can report `Fresh` and run the wrong binary. Never use `cargo clean` in the primary checkout to retire one worktree. Explicit Cargo directory/wrapper settings take precedence. Clippy replaces the workspace wrapper; it and other external Cargo subcommands keep their normal local caches to avoid stale results.
+
 ## Validate the current candidate
 
 The plan TODO is the record; tick an item only after running its named command.

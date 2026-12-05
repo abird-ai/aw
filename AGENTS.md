@@ -57,6 +57,9 @@ for previously verified work. That acceptance does not complete the unchecked
 tests, release or external gates in current plans.
 
 - **XDG project:** `abird/aw`.
+- **Local Cargo builds:** use the primary checkout's `scripts/aw-cargo` from linked
+  worktrees and signed-source exports. Share the normal build cache, not raw
+  `CARGO_TARGET_DIR` or per-run target silos. See `.agents/docs/BUILD-STATUS.md`.
 
 ## Plans and parallel work
 
