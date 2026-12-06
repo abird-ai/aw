@@ -1855,17 +1855,28 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
             action,
             json,
         } => match action {
-            #[cfg(feature = "mcp-server")]
-            Some(mcp_cli::Action::Serve(args)) => {
-                if !options.is_empty() || json {
-                    return Err(Error::Denied(
-                        "MCP serving is separate from client inspection options",
-                    ));
-                }
-                run_agent(args.into_run()?)
-            }
             Some(mcp_cli::Action::Inspect(action)) => mcp_cli::inspect(options, Some(action), json),
             None => mcp_cli::inspect(options, None, json),
+            #[cfg(feature = "mcp-server")]
+            Some(_) if !options.is_empty() || json => Err(Error::Denied(
+                "MCP serving is separate from client inspection options",
+            )),
+            #[cfg(feature = "mcp-server")]
+            Some(mcp_cli::Action::Serve(args)) => run_agent(args.into_run()?),
+            #[cfg(all(feature = "mcp-server", target_os = "linux"))]
+            Some(mcp_cli::Action::Attach {
+                stdio,
+                socket,
+                origin,
+            }) => {
+                if !stdio {
+                    return Err(Error::Denied("MCP attachment requires explicit --stdio"));
+                }
+                runtime()?.block_on(aw_mcp::server::serve_stdio_attached_inspect(
+                    &socket, &origin,
+                ))?;
+                Ok(0)
+            }
         },
         TopCommand::Extension {
             options,
@@ -10375,10 +10386,10 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             let schema = cli_taxonomy::schema(cmd);
             if cfg!(feature = "full") {
                 if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1774);
+                    assert_eq!(schema.counts.flags, 1779);
                     assert_eq!(
                         schema.counts.command_paths,
-                        256 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))
+                        257 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))
                     );
                 } else {
                     assert_eq!(schema.counts.flags, 1725);

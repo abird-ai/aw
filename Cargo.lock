@@ -500,6 +500,7 @@ version = "0.15.0"
 dependencies = [
  "aw-agent-core",
  "aw-agent-kernel",
+ "aw-client",
  "aw-control",
  "aw-host",
  "aw-mcp-protocol",

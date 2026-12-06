@@ -145,7 +145,7 @@ async fn inspect_lists_and_dispatches_only_exported_reads() {
         .map(|tool| tool.name)
         .collect();
     names.sort();
-    // This host has neither candidate custody nor the optional Sandbox list capability.
+    // This Router supplies finite Job listing. Candidate custody and Sandbox listing are absent.
     assert_eq!(
         names,
         [
@@ -155,6 +155,7 @@ async fn inspect_lists_and_dispatches_only_exported_reads() {
             "aw_inputs_list",
             "aw_inputs_read",
             "aw_jobs_get",
+            "aw_jobs_list",
             "aw_operations_get",
             "aw_system_describe"
         ]

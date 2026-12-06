@@ -1,13 +1,17 @@
-"""Run the stock Linux owner, attach CLI and copy_finite against a loopback provider."""
+"""Exercise Rust, CLI and MCP consumers of one stock Linux owner and Process."""
 import argparse
+import base64
+from contextlib import contextmanager, ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import socket
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -60,6 +64,47 @@ def reset_view(path, revision):
             request(2, hello["instance"], {"op": "reset", "expected_revision": revision})
 
 
+@contextmanager
+def mcp_connection(argv, root, env):
+    with subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as peer:
+        request_id = 0
+
+        def send(method, params, *, notify=False):
+            nonlocal request_id
+            frame = {"jsonrpc": "2.0", "method": method, "params": params}
+            if not notify:
+                request_id += 1
+                frame["id"] = request_id
+            peer.stdin.write(json.dumps(frame).encode() + b"\n")
+            peer.stdin.flush()
+            return request_id
+
+        def receive(expected):
+            assert select.select([peer.stdout], [], [], 5)[0], f"no MCP reply to request {expected}"
+            line = peer.stdout.readline()
+            assert line, f"MCP closed: {peer.stderr.read().decode(errors='replace')}"
+            response = json.loads(line)
+            assert response["id"] == expected, response
+            return response
+
+        def request(method, params):
+            return receive(send(method, params))
+
+        try:
+            init = request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                          "clientInfo": {"name": "owner-copy", "version": "1"}})["result"]
+            assert init["protocolVersion"] == "2025-11-25" and "tools" in init["capabilities"]
+            assert "resources" not in init["capabilities"]
+            send("notifications/initialized", {}, notify=True)
+            yield request, send, receive
+            peer.stdin.close()
+            assert peer.wait(timeout=5) == 0, peer.stderr.read()
+        finally:
+            if peer.poll() is None:
+                peer.kill()
+
+
 def exercise(root, aw, copy_finite, provider):
     payload = bytes(range(256)) * 128 + b"\xff\x00!"
     (root / "payload").write_bytes(payload)
@@ -83,7 +128,7 @@ def exercise(root, aw, copy_finite, provider):
         return proc.stdout
 
     with subprocess.Popen(server, cwd=root, env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as owner:
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as owner, ExitStack() as clients:
         try:
             deadline = time.monotonic() + 15
             while not socket_path.exists():
@@ -117,9 +162,31 @@ def exercise(root, aw, copy_finite, provider):
             assert denied["error"]["code"] == "unsupported" and denied["error"]["effect_state"] == "not_started", denied
             assert rpc("operations.get", {"operation_key": "outside-profile"})["result"]["value"]["operation"] is None
 
+            inspect = [aw, "mcp", "attach", "--stdio", "--server-socket", socket_path, origin]
+            mcp, send, receive = clients.enter_context(mcp_connection(inspect, root, env))
+
+            def call(name, arguments):
+                return mcp("tools/call", {"name": name, "arguments": arguments})
+
+            catalog = {t["name"]: t for t in mcp("tools/list", {})["result"]["tools"]}
+            assert set(catalog) == {"aw_system_describe", "aw_jobs_list", "aw_jobs_get",
+                                    "aw_jobs_read", "aw_operations_get"}, catalog.keys()
+            props = catalog["aw_jobs_read"]["inputSchema"]["properties"]
+            assert props["encoding"]["const"] == "base64" and "for_ack" not in props
+            root_pattern = re.compile(catalog["aw_jobs_get"]["inputSchema"]["properties"]["ref"]["pattern"])
+            assert root_pattern.fullmatch(job)
+            assert not root_pattern.fullmatch(origin) and not root_pattern.fullmatch(job + "/n:1")
             status = rpc("jobs.get", {"ref": job})["result"]["value"]
             assert not status["value"]["job"]["settled"]
+            watch = send("tools/call", {"name": "aw_jobs_get", "arguments": {
+                "ref": job, "after": status["version"], "wait_ms": 15000,
+            }})
+            # The lookup must return on this same MCP connection before the Process is released.
+            listed = call("aw_jobs_list", {"ref": turn_ref, "limit": 1})["result"]["structuredContent"]
+            assert listed["children"] == [job]
             (root / "release").touch()
+            changed = receive(watch)["result"]["structuredContent"]
+            assert changed["status"] == "snapshot" and changed["version"] != status["version"]
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 status = rpc("jobs.get", {"ref": job, "after": status["version"], "wait_ms": 1000})["result"]["value"]
@@ -132,6 +199,31 @@ def exercise(root, aw, copy_finite, provider):
             args = [db, "fixture/local", origin, job + "/n:1", "stdout"]
             run([copy_finite, *args, "--socket", socket_path])
             assert run([copy_finite, "--export", db], ok=False) == b""
+
+            observed = call("aw_jobs_get", {"ref": job})["result"]["structuredContent"]
+            assert observed["value"]["job"]["settled"] and observed["version"] == status["version"]
+
+            with sqlite3.connect(db) as sink:
+                offset, key = sink.execute("SELECT copied, ack_key FROM aw_copy").fetchone()
+            original = rpc("operations.get", {"operation_key": key})["result"]["value"]
+            assert original["operation"]["method"] == "jobs.ack"
+            assert original["operation"]["value"]["disposition"] == "applied"
+            assert call("aw_operations_get", {"operation_key": key})["result"]["structuredContent"] == original
+
+            read = {"ref": job + "/n:1", "view": "stdout", "offset": str(offset), "limit": 257, "encoding": "base64"}
+            page = call("aw_jobs_read", read)["result"]["structuredContent"]
+            end = offset + read["limit"]
+            assert base64.b64decode(page["base64"], validate=True) == payload[offset:end]
+            assert page["next_offset"] == str(end)
+            rejected = call("aw_jobs_read", {**read, "for_ack": True})["result"]
+            assert rejected["isError"] and rejected["structuredContent"]["code"] == "unsupported"
+            assert rejected["structuredContent"]["effect_state"] == "not_started"
+            ack = {"ref": read["ref"], "boundary": {"mode": "through", "stream": "stdout", "through": str(end)}}
+            assert call("aw_jobs_ack", {**ack, "operation_key": "inspect-ack"})["error"]["code"] == -32602
+            assert rpc("operations.get", {"operation_key": "inspect-ack"})["result"]["value"]["operation"] is None
+            # The real writer cannot ACK the bytes that Inspect just read.
+            assert rpc("jobs.ack", ack, operation_key="uncredited")["result"]["value"]["disposition"] == "failed"
+
             run([copy_finite, "--pages", "2", *args, "--", *bridge])
             assert run([copy_finite, "--export", db]) == payload
             # The legacy view change must also fence an already-upgraded byte stream.
@@ -150,6 +242,10 @@ def exercise(root, aw, copy_finite, provider):
                     if held.poll() is None:
                         held.kill()
                         held.wait()
+            stale = call("aw_jobs_read", read)["result"]
+            assert stale["isError"] and stale["structuredContent"]["code"] == "unavailable", stale
+            clients.close()
+            run(inspect, ok=False)
             run(bridge, ok=False)
             assert json.loads(run(attach + ["--attach-snapshot"]))["saved"] != snapshot["saved"]
             assert provider.calls == 2
@@ -176,4 +272,4 @@ if __name__ == "__main__":
             exercise(Path(directory), args.aw.resolve(), args.copy.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock owner attachment: 32,771 bytes verified across reconnect")
+    print("stock owner attachment: 32,771-byte copy verified; MCP Inspect read output and recovered the original ACK")

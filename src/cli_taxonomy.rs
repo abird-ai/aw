@@ -149,7 +149,7 @@ fn heading(long: &str) -> Option<&'static str> {
 fn explicit(old: &str, command: &str) -> Option<&'static str> {
     let top = command.split_whitespace().nth(1).unwrap_or("");
     Some(match old {
-        "stdio" if command == "aw mcp serve" => "stdio",
+        "stdio" if matches!(command, "aw mcp serve" | "aw mcp attach") => "stdio",
         "profile" => "provider-profile",
         "model" => "model-id",
         "provider" => "provider-kind",

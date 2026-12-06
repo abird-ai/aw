@@ -133,6 +133,12 @@ pub fn schema_for(
     flat_schema(method, method.params_schema_for(capabilities))
 }
 
+/// Flat jobs.get arguments for endpoints that can observe only finite roots.
+#[cfg(feature = "schema")]
+pub fn finite_get_schema() -> Result<Map<String, Value>, crate::ValidationError> {
+    flat_schema(Method::JobsGet, crate::wire::schema::finite_get_schema())
+}
+
 /// Input schema for the jobs.read representations supported by the bound finite output owner.
 #[cfg(feature = "schema")]
 pub fn read_schema(

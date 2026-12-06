@@ -90,6 +90,12 @@ fn process_send_schema() -> Value {
     schema
 }
 
+pub(crate) fn finite_get_schema() -> Value {
+    let mut schema = input_schema::<GetJobRequest>();
+    schema["properties"]["ref"] = finite_ref_schema("").to_value();
+    schema
+}
+
 pub(crate) fn stream_read_schema(for_ack: bool, binary: bool) -> Value {
     let mut schema = input_schema::<ReadStreamRequest>();
     if binary {

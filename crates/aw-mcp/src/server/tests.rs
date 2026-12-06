@@ -63,6 +63,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             FiniteExports {
                 cancel: true,
                 binary_read: true,
+                ..Default::default()
             },
         )
         .unwrap();

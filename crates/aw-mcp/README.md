@@ -5,6 +5,19 @@ and Streamable HTTP. The optional `server` feature exposes an existing,
 authenticated AW control service to an MCP client over an explicit local
 connection. Both paths reuse the original tool and execution owners.
 
+## Inspect a running Linux owner over stdio
+
+Start the owner with `aw agent --server-control --server-socket "$SOCKET"` and its usual Session and tool options. Discover the Agent once and save its canonical ref. Configure your MCP client to run `aw mcp attach` with that socket and the saved ref.
+
+```sh
+origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+aw mcp attach --stdio --server-socket "$SOCKET" "$origin"
+```
+
+The adapter connects to the existing private same-user socket. The owner keeps the Store, JobManager, provider and tools. Use MCP `tools/list` to discover the permitted subset of `aw_system_describe`, `aw_jobs_list`, `aw_jobs_get`, `aw_jobs_read` and `aw_operations_get`. List the original Turn’s Jobs, pass a listed Process or Graph root to `aw_jobs_get`, and use its version for a later conditional read. For binary output, request `encoding: "base64"` when the read schema offers it.
+
+Inspect can look up an original ACK by its operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. The finite profile exposes tools only. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
+
 ## Serve AW over stdio
 
 With the root product's `mcp-server` feature enabled (included in `full`):
@@ -43,8 +56,7 @@ Store permissions still apply to every listed read.
 
 ### Inspect the bound origin as a resource
 
-On an `inspect` connection, `resources/list` advertises fixed addresses, not Agent
-titles, IDs or contents. Read an advertised URI with `resources/read`:
+On an `inspect` connection that advertises origin resources, `resources/list` gives their fixed addresses. Use `resources/read` on an advertised URI.
 
 | URI | JSON text returned under current authority |
 |---|---|
@@ -59,8 +71,7 @@ an error with no contents. MCP 2026 responses use `ttlMs: 0` and
 `cacheScope: "private"`; older clients must issue a new read for current state.
 There are no URI templates, subscriptions or resource writes. The `work`, `harness` and `authoring` profiles expose tools.
 
-`inspect` makes the **MCP calls** read-only, not the CLI's durable host
-initialization. Startup opens the ordinary SQLite owner and, without
+Standalone `aw mcp serve --stdio --mcp-profile inspect` opens the ordinary SQLite owner and, without
 `--session-id` or `--session-resume`, creates a Session. Selecting an existing
 Session avoids that creation but is not a write-free database open: owner
 registration can, for example, reconcile retained legacy event inputs into

@@ -37,6 +37,12 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
+mod attached;
+#[cfg(target_os = "linux")]
+pub use attached::serve_stdio_attached_inspect;
+mod endpoint;
+use endpoint::Endpoint;
 mod framing;
 mod origin;
 mod tasks;
@@ -129,6 +135,8 @@ impl ExportProfile {
 
 #[derive(Clone, Copy, Default)]
 struct FiniteExports {
+    /// jobs.get accepts finite roots exclusively on the local owner socket.
+    roots_only: bool,
     cancel: bool,
     binary_read: bool,
 }
@@ -139,8 +147,11 @@ struct FiniteExports {
 /// Agent. Each tool call still passes through current Store authorization.
 /// Normal transport shutdown waits for entered dispatches; dropping the serving
 /// future or killing the process cannot promise delivery of their responses.
-pub struct ControlServer<R: ?Sized> {
-    control: Arc<Control<R>>,
+pub type ControlServer<R> = ProjectedServer<Control<R>>;
+
+#[doc(hidden)]
+pub struct ProjectedServer<E> {
+    control: Arc<E>,
     profile: ExportProfile,
     finite: FiniteExports,
     tools: Vec<Tool>,
@@ -174,6 +185,27 @@ where
             Outcome::Result(ResultValue::SystemDescribe(description)) => description,
             _ => return Err(Error::Denied("MCP control discovery is not authorized")),
         };
+        let finite = FiniteExports {
+            roots_only: false,
+            cancel: matches!(
+                profile,
+                ExportProfile::Work | ExportProfile::Harness | ExportProfile::Authoring
+            ) && control.supports_finite_cancel(),
+            binary_read: profile.exports(Method::JobsRead)
+                && description.capabilities.supports(Method::JobsRead)
+                && control.supports_finite_binary_read(),
+        };
+        Self::project(control, profile, description, finite)
+    }
+}
+
+impl<E> ProjectedServer<E> {
+    fn project(
+        control: Arc<E>,
+        profile: ExportProfile,
+        description: aw_control::SystemDescription,
+        finite: FiniteExports,
+    ) -> Result<Self> {
         // Bound parameter schemas and dispatch use the same positive method list.
         let mut capabilities = description.capabilities;
         if !profile.exports(Method::JobsAck) {
@@ -181,15 +213,6 @@ where
                 .methods
                 .retain(|name| name != Method::JobsAck.as_str());
         }
-        let finite = FiniteExports {
-            cancel: matches!(
-                profile,
-                ExportProfile::Work | ExportProfile::Harness | ExportProfile::Authoring
-            ) && control.supports_finite_cancel(),
-            binary_read: profile.exports(Method::JobsRead)
-                && capabilities.supports(Method::JobsRead)
-                && control.supports_finite_binary_read(),
-        };
         let tools = Method::ALL
             .into_iter()
             .filter(|method| profile.exports(*method) && capabilities.supports(*method))
@@ -206,7 +229,12 @@ where
         {
             return Err(Error::Limit("MCP tool definitions exceed their byte limit"));
         }
-        let resources = origin::Projection::catalog(profile, description.origin_agent_ref, &tools);
+        // A finite-only owner cannot serve an Agent status or Agent metadata resource.
+        let resources = if finite.roots_only {
+            Vec::new()
+        } else {
+            origin::Projection::catalog(profile, description.origin_agent_ref, &tools)
+        };
         Ok(Self {
             control,
             profile,
@@ -230,6 +258,7 @@ where
     /// retry or AW cancellation is attached to MCP request cancellation.
     pub async fn serve<Read, Write>(self, reader: Read, writer: Write) -> Result<()>
     where
+        Self: ServerHandler + 'static,
         Read: AsyncRead + Send + Unpin + 'static,
         Write: AsyncWrite + Send + Unpin + 'static,
     {
@@ -291,11 +320,7 @@ where
         .await
 }
 
-impl<R> ServerHandler for ControlServer<R>
-where
-    R: InputRuntime + Send + Sync + 'static + ?Sized,
-    R::Owner: AgentExecutionOwner,
-{
+impl<E: Endpoint> ServerHandler for ProjectedServer<E> {
     fn get_info(&self) -> ServerConfig {
         let capabilities = ServerCapabilities::builder().enable_tools();
         let capabilities = if self.profile == ExportProfile::Tasks {
@@ -500,7 +525,7 @@ where
                 biased;
                 _ = context.ct.cancelled() => cancelled(),
                 _ = self.watch_closing.cancelled() => cancelled(),
-                response = self.control.dispatch_async(request) => project_response(false, response),
+                response = self.control.watch(request) => project_response(false, response),
             });
         }
         let mutating = request.call.is_mutating();
@@ -547,11 +572,7 @@ where
     }
 }
 
-impl<R> ControlServer<R>
-where
-    R: InputRuntime + Send + Sync + 'static + ?Sized,
-    R::Owner: AgentExecutionOwner,
-{
+impl<E: Endpoint> ProjectedServer<E> {
     // Keep the permit with entered native work, even if the transport waiter detaches.
     fn dispatch_permit(
         &self,
@@ -579,38 +600,8 @@ where
         request: Request,
         stop: &CancellationToken,
     ) -> std::result::Result<Response, ControlError> {
-        let method = request.method();
-        let mutating = request.call.is_mutating();
         let permit = self.dispatch_permit(stop)?;
-        let control = self.control.clone();
-        let dispatched = if matches!(
-            method,
-            Method::AgentsClose | Method::EventsRead | Method::JobsSend
-        ) {
-            // Entered async work retains its permit and original completion through response loss.
-            tokio::spawn(async move {
-                let _permit = permit;
-                control.dispatch_async(request).await
-            })
-            .await
-        } else {
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                control.dispatch(request)
-            })
-            .await
-        };
-        dispatched.map_err(|_| {
-            control_error(
-                ErrorCode::Internal,
-                "AW dispatch ended without a reliable response; inspect original state.",
-                if mutating {
-                    EffectState::Unknown
-                } else {
-                    EffectState::NotStarted
-                },
-            )
-        })
+        self.control.clone().dispatch_entered(request, permit).await
     }
 }
 
@@ -745,6 +736,7 @@ fn tool_definition(
     finite: FiniteExports,
 ) -> Result<Tool> {
     let schema = match method {
+        Method::JobsGet if finite.roots_only => aw_control::tool_arguments::finite_get_schema(),
         Method::JobsRead => aw_control::tool_arguments::read_schema(
             capabilities.supports(Method::JobsAck),
             finite.binary_read,

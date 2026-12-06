@@ -9,7 +9,10 @@ description = "Explicit stdio/Streamable HTTP MCP client adapters for aw"
 
 [features]
 default = []
-server = ["dep:aw-host", "dep:aw-control", "rmcp/server", "tokio/io-std"]
+server = ["dep:aw-client", "dep:aw-host", "dep:aw-control", "rmcp/server", "tokio/io-std"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aw-client = { version = "=0.15.0", path = "../aw-client", optional = true }
 
 [dependencies]
 aw-host = { version = "=0.15.0", path = "../aw-host", features = ["service"], optional = true }

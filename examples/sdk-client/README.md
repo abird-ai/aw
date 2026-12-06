@@ -33,7 +33,7 @@ When the writer has finished and all bytes are copied, export the raw stream to 
 "$copy" --export "$COPY_DB" > copied.bin
 ```
 
-To exercise the stock Linux owner and both client paths, build the example as above and run the following with Bash and Python 3 on `PATH`. The first test starts a local fixture provider and a real `aw agent`. The second exercises lost ACK replies and cold Store recovery.
+To exercise the stock Linux owner with its Rust, CLI and MCP clients, build the example as above and run the following with Bash and Python 3 on `PATH`. The first test starts a local fixture provider and a real `aw agent`. It compares the original owner’s output and ACK receipts across the Rust client, the CLI bridge and read-only MCP Inspect. The second exercises lost ACK replies and cold Store recovery.
 
 ```sh
 scripts/aw-cargo build --locked -p aw-cli --bin aw

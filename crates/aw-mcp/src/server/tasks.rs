@@ -107,11 +107,7 @@ impl Snapshot {
     }
 }
 
-impl<R> ControlServer<R>
-where
-    R: InputRuntime + Send + Sync + 'static + ?Sized,
-    R::Owner: AgentExecutionOwner,
-{
+impl<E: Endpoint> ProjectedServer<E> {
     async fn submission(
         &self,
         id: &str,
@@ -123,7 +119,7 @@ where
         let id = id.to_owned();
         let read = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            control.send_receipt_by_id(&id, expected_key.as_ref())
+            control.task_receipt(&id, expected_key.as_ref())
         })
         .await
         .map_err(|_| {
