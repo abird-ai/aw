@@ -438,6 +438,194 @@ async fn file_changes_replay_after_restart_and_protect_detail_during_delivery() 
     assert!(facts.iter().all(|e| e.data.is_none()));
 }
 
+#[tokio::test]
+async fn directory_watch_delivery_preserves_original_authority_and_recovers_blocked_inputs() {
+    use aw_control::{
+        events::{EventPattern, SubscribeEventsRequest},
+        sources::{FileChange, FileChangeKind, FileChanges},
+        AgentRef,
+    };
+    let fixture = SourceFixture::new();
+    let journal = fixture.begin_turn().await;
+    let SourceFixture {
+        actor,
+        origin,
+        turn,
+        dir,
+        store,
+        session,
+        ..
+    } = fixture;
+    let binding = [6; 32];
+    let watch = store
+        .source_job_register(
+            &actor,
+            &origin,
+            "watch",
+            &turn,
+            &SourceCondition::Changes(FileChanges::new("src", [FileChangeKind::Create])),
+            None,
+            Some(&binding),
+        )
+        .unwrap();
+    let subject = watch.stream.as_ref().unwrap().subject.as_str();
+    let mut req = SubscribeEventsRequest {
+        recipient_ref: AgentRef::new(&origin).unwrap(),
+        subject: EventPattern::parse_absolute(subject).unwrap(),
+        enabled: true,
+        once: true,
+    };
+    // The same arguments cannot transfer an existing receipt or active rule between schedulers.
+    let ordinary = store
+        .host_events_subscribe(&actor, &origin, "ordinary", &req)
+        .unwrap();
+    assert!(matches!(
+        store.subscribe_directory_watch(&actor, &origin, "ordinary", &req, &binding),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        store
+            .host_operation_get(&actor, &origin, "ordinary")
+            .unwrap(),
+        Some(HostOperationReceipt::EventsSubscribe(ordinary))
+    );
+    assert!(matches!(
+        store.subscribe_directory_watch(&actor, &origin, "collision", &req, &binding),
+        Err(Error::Conflict(_))
+    ));
+    assert!(store
+        .host_operation_get(&actor, &origin, "collision")
+        .unwrap()
+        .is_none());
+    store
+        .events_subscribe(&actor, subject, &origin, false)
+        .unwrap();
+    let once = store
+        .subscribe_directory_watch(&actor, &origin, "once", &req, &binding)
+        .unwrap();
+    assert!(matches!(
+        store.events_subscribe(&actor, subject, &origin, true),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.event_subscription_deliver(&origin, subject, 32),
+        Err(Error::Denied(_))
+    ));
+    let batch = [
+        FileChange::Create { path: "one".into() },
+        FileChange::Create { path: "two".into() },
+    ];
+    let inputs = |store: &SessionStore| -> usize {
+        store.connection().unwrap().query_row(
+            "SELECT count(*) FROM agent_event_inputs WHERE source_ref=?1 AND recipient_ref=?2 AND data_json IS NULL",
+            params![watch.job_ref, origin], |r| r.get(0),
+        ).unwrap()
+    };
+    store
+        .append_file_changes(&actor, &origin, &watch.job_ref, &binding, &batch)
+        .unwrap();
+    assert_eq!(inputs(&store), 1); // Fulfilled atomically with this batch.
+    assert!(store
+        .event_wake_rules(&actor, &origin, None, 8)
+        .unwrap()
+        .is_empty());
+    req.once = false;
+    let rearmed = store
+        .subscribe_directory_watch(&actor, &origin, "standing", &req, &binding)
+        .unwrap();
+    assert!(rearmed.generation > once.generation);
+    // A quiet watch advances past unrelated Events so retention can release them.
+    let progress = || {
+        store.connection().unwrap().query_row(
+        "SELECT scan_position FROM event_subscriptions_current WHERE recipient_ref=?1 AND subject=?2",
+        params![origin, subject], |r| r.get::<_, u64>(0),
+    ).unwrap()
+    };
+    let before = progress();
+    store
+        .host_events_publish(
+            &actor,
+            &origin,
+            "unrelated",
+            &aw_control::events::PublishEventRequest {
+                subject: aw_control::events::EventSubject::from_resource_ref(&origin, "#unrelated")
+                    .unwrap(),
+            },
+        )
+        .unwrap();
+    assert!(!store
+        .reconcile_directory_watch_delivery(&actor, &origin, &watch.job_ref, &binding)
+        .unwrap());
+    assert!(progress() > before);
+    assert_eq!(inputs(&store), 1);
+
+    // Losing delivery after publication preserves complete replay and original scan progress.
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER interrupt_watch_input BEFORE INSERT ON agent_event_inputs
+             WHEN EXISTS(SELECT 1 FROM agent_event_inputs WHERE recipient_ref=NEW.recipient_ref
+                 AND subscription_subject=NEW.subscription_subject
+                 AND subscription_generation=NEW.subscription_generation)
+             BEGIN SELECT RAISE(ABORT,'interrupted second input'); END;",
+        )
+        .unwrap();
+    store
+        .append_file_changes(&actor, &origin, &watch.job_ref, &binding, &batch)
+        .unwrap();
+    assert_eq!(inputs(&store), 1);
+    drop(journal);
+    drop(store);
+    let store = SessionStore::open(&dir.0).unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER interrupt_watch_input")
+        .unwrap();
+    assert!(matches!(
+        store.reconcile_directory_watch_delivery(&actor, &origin, &watch.job_ref, &[2; 32]),
+        Err(Error::Denied(_))
+    ));
+    store
+        .reconcile_directory_watch_delivery(&actor, &origin, &watch.job_ref, &binding)
+        .unwrap();
+    assert_eq!(inputs(&store), 3);
+    store
+        .reconcile_directory_watch_delivery(&actor, &origin, &watch.job_ref, &binding)
+        .unwrap();
+    assert_eq!(inputs(&store), 3);
+
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1
+         WHERE workspace_id=(SELECT workspace_id FROM sessions WHERE id=?1)",
+            [session],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.reconcile_directory_watch_delivery(&actor, &origin, &watch.job_ref, &binding),
+        Err(Error::Denied(_))
+    ));
+    req.enabled = false;
+    assert!(matches!(
+        store.subscribe_directory_watch(&actor, &origin, "new-writer", &req, &binding),
+        Err(Error::Denied(_))
+    ));
+    assert!(store
+        .host_operation_get(&actor, &origin, "new-writer")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .host_operation_get(&actor, &origin, "standing")
+            .unwrap(),
+        Some(HostOperationReceipt::EventsSubscribe(rearmed))
+    );
+}
+
 #[test]
 fn continuous_source_schema_preserves_existing_registrations_and_cancellations() {
     let mut db = Connection::open_in_memory().unwrap();

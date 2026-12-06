@@ -1,7 +1,7 @@
 //! Clock and filesystem source Jobs are owned by their issuing Turn.
 //! Registration, operation lookup and optional one-shot delivery share a transaction.
 mod changes;
-pub(crate) use changes::file_change_subscription_in;
+pub(crate) use changes::{authorize_stream_in, file_change_subscription_in};
 mod condition;
 use super::*;
 use crate::{

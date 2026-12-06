@@ -99,6 +99,7 @@ pub struct Control<R: ?Sized> {
     closer: Option<Arc<dyn BoundAgentCloser>>,
     sandbox_list: bool,
     directory_watch_cancellation_only: bool,
+    directory_watch_subscriptions: bool,
     request_limits: Option<RequestLimits>,
 }
 
@@ -116,6 +117,7 @@ impl<R: ?Sized> Clone for Control<R> {
             closer: self.closer.clone(),
             sandbox_list: self.sandbox_list,
             directory_watch_cancellation_only: self.directory_watch_cancellation_only,
+            directory_watch_subscriptions: self.directory_watch_subscriptions,
             request_limits: self.request_limits.clone(),
         }
     }
@@ -158,6 +160,7 @@ where
             closer: None,
             sandbox_list: false,
             directory_watch_cancellation_only: false,
+            directory_watch_subscriptions: false,
             request_limits: None,
         })
     }
@@ -191,6 +194,13 @@ where
     /// watches. The live native file grant and the Store registration must agree at commit.
     pub fn with_source_cancellation_limited_to_directory_watches(mut self) -> Self {
         self.directory_watch_cancellation_only = true;
+        self
+    }
+
+    /// Limit subscription changes to the origin's own directory-watch EventInputs.
+    /// No automatic Turn or paid model call is authorized by this attachment.
+    pub fn with_directory_watch_subscriptions(mut self) -> Self {
+        self.directory_watch_subscriptions = true;
         self
     }
 
@@ -676,10 +686,16 @@ where
                     .map_err(|error| host_error(error, EffectState::NotStarted))?;
                 let mut description = SystemDescription::baseline(self.origin_agent_ref.clone());
                 if self.has_persistent_store() {
-                    description
-                        .capabilities
-                        .methods
-                        .extend(EVENT_METHODS.map(|m| m.as_str().to_owned()));
+                    let watch_available = !self.directory_watch_subscriptions
+                        || self.can_read_file_changes(None).unwrap_or(false);
+                    description.capabilities.methods.extend(
+                        EVENT_METHODS
+                            .into_iter()
+                            .filter(|m| {
+                                *m != aw_control::Method::EventsSubscribe || watch_available
+                            })
+                            .map(|m| m.as_str().to_owned()),
+                    );
                 }
                 if let Some(runtime) = self
                     .runtime
@@ -1086,16 +1102,28 @@ where
                 register(&params.turn, params.watch.clone().into(), params.wake)
                     .map(ResultValue::FsWatch)
             }
-            Call::EventsSubscribe(params) => self
-                .service
-                .events_with_runtime(self.runtime.event_runtime())
-                .subscribe(
-                    context,
-                    request.operation_key.as_ref().ok_or_else(invalid_request)?,
-                    params,
-                )
+            Call::EventsSubscribe(params) => {
+                let events = self
+                    .service
+                    .events_with_runtime(self.runtime.event_runtime());
+                let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                if self.directory_watch_subscriptions {
+                    events
+                        .subscribe_directory_watch(context, key, params)
+                        .map_err(|error| {
+                            let effect = match error {
+                                Error::Denied(_) | Error::Conflict(_) => EffectState::NotStarted,
+                                _ => EffectState::Unknown,
+                            };
+                            host_error(error, effect)
+                        })
+                } else {
+                    events
+                        .subscribe(context, key, params)
+                        .map_err(|error| host_error(error, EffectState::Unknown))
+                }
                 .map(|receipt| ResultValue::EventsSubscribe(Box::new(receipt)))
-                .map_err(|e| host_error(e, EffectState::Unknown)),
+            }
             Call::EventsPublish(params) => self
                 .service
                 .events_with_runtime(self.runtime.event_runtime())

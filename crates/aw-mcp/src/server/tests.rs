@@ -245,6 +245,42 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         assert!(!watch.is_valid(&args));
     }
 
+    let recipient = aw_control::AgentRef::new("/d:d/i:i/p:p/a:a").unwrap();
+    let subscription = tool_definition(
+        Method::EventsSubscribe,
+        &live,
+        FiniteExports::default(),
+        WatchExports {
+            subject: Some(&subject),
+            subscription_recipient: Some(&recipient),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, _, subscription) = crate::offered(&subscription, "aw").unwrap();
+    let mut args = json!({
+        "subject": subject, "recipient_ref": recipient, "enabled": true,
+        "once": true, "operation_key": "watch-delivery",
+    });
+    assert!(subscription.is_valid(&args));
+    args["enabled"] = json!(false);
+    assert!(subscription.is_valid(&args));
+    for (field, value) in [
+        (
+            "subject",
+            json!(subject.as_str().replace("j:src_a", "j:src_b")),
+        ),
+        ("subject", json!("d:d.i:i.p:p.a:a.>")),
+        ("recipient_ref", json!("/d:d/i:i/p:p/a:other")),
+    ] {
+        let mut outside = args.clone();
+        outside[field] = value;
+        assert!(validator(Method::EventsSubscribe).is_valid(&outside));
+        assert!(!subscription.is_valid(&outside));
+    }
+    args.as_object_mut().unwrap().remove("operation_key");
+    assert!(!subscription.is_valid(&args));
+
     let retired = json!({"subject":"d:d.i:i.p:p.a:a.e:#ready", "after":{"kind":"cursor","cursor":"evc_old"}, "limit":1,"wait_ms":0});
     assert!(!validator(Method::EventsRead).is_valid(&retired));
     assert!(decode(Method::EventsRead, &retired).is_err());

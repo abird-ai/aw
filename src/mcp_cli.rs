@@ -26,14 +26,15 @@ pub(crate) enum Action {
         /// Select Inspect for reads or Work for explicitly selected owner-granted operations.
         #[arg(long = "mcp-profile", value_enum, default_value_t = aw_mcp::server::AttachedProfile::default())]
         mcp_profile: aw_mcp::server::AttachedProfile,
-        /// Job writes to export from the socket. Choose jobs.ack, jobs.send, jobs.cancel, or none.
+        /// Export jobs.ack, jobs.send, jobs.cancel, events.subscribe, or none to Work.
+        /// Selecting events.subscribe requires --mcp-watch.
         #[arg(
             long = "mcp-writes",
             value_name = "METHODS",
             default_value = "jobs.ack"
         )]
-        mcp_writes: aw_mcp::server::JobWrites,
-        /// Select a registered directory watch by key for replay, status and permitted cancellation.
+        mcp_writes: aw_mcp::server::ControlWrites,
+        /// Select a registered directory watch by key for replay, status, cancellation and future delivery.
         #[arg(long = "mcp-watch", value_name = "OPERATION_KEY")]
         watch: Option<aw_control::OperationKey>,
         /// Allow Work to register a directory change watch under an existing Turn.

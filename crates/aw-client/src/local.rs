@@ -52,26 +52,65 @@ impl JobWrites {
     }
 }
 
-impl FromStr for JobWrites {
-    type Err = &'static str;
+/// Write methods selected independently by a local owner or an attached MCP client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlWrites {
+    pub jobs: JobWrites,
+    /// Set future delivery for an exact standing directory watch.
+    pub subscribe: bool,
+}
 
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        let mut writes = Self::NONE;
+impl Default for ControlWrites {
+    fn default() -> Self {
+        Self {
+            jobs: JobWrites::OUTPUT_ACK,
+            subscribe: false,
+        }
+    }
+}
+
+impl ControlWrites {
+    fn parse_list(value: &str, include_events: bool) -> std::result::Result<Self, &'static str> {
+        let mut writes = Self {
+            jobs: JobWrites::NONE,
+            subscribe: false,
+        };
         if value != "none" {
             for method in value.split(',') {
-                let selected = match method {
-                    "jobs.ack" => &mut writes.ack,
-                    "jobs.send" => &mut writes.send,
-                    "jobs.cancel" => &mut writes.cancel,
-                    _ => return Err("expected jobs.ack, jobs.send, jobs.cancel or none"),
-                };
+                let selected =
+                    match method {
+                        "jobs.ack" => &mut writes.jobs.ack,
+                        "jobs.send" => &mut writes.jobs.send,
+                        "jobs.cancel" => &mut writes.jobs.cancel,
+                        "events.subscribe" if include_events => &mut writes.subscribe,
+                        _ if include_events => return Err(
+                            "expected jobs.ack, jobs.send, jobs.cancel, events.subscribe or none",
+                        ),
+                        _ => return Err("expected jobs.ack, jobs.send, jobs.cancel or none"),
+                    };
                 if *selected {
-                    return Err("duplicate Job write method");
+                    return Err("duplicate write method");
                 }
                 *selected = true;
             }
         }
         Ok(writes)
+    }
+}
+
+impl FromStr for ControlWrites {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse_list(value, true)
+    }
+}
+
+impl FromStr for JobWrites {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Ok(ControlWrites::parse_list(value, false)?.jobs)
     }
 }
 

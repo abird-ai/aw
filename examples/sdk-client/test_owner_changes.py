@@ -1,4 +1,4 @@
-"""Register, replay and retire directory watches on a stock Linux owner through Rust and MCP."""
+"""Register, subscribe, replay and retire directory watches on a stock Linux owner through Rust and MCP."""
 import argparse
 from contextlib import closing
 from http.server import HTTPServer
@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 
 from test_owner_copy import Provider, mcp_connection, owner_env, reset_view, stop_owner, submit_losing_reply, wait_for_socket
 
@@ -26,8 +27,8 @@ def exercise(root, aw, consumer, provider):
     env = owner_env(root)
     socket_path = root / "owner.sock"
     server = [aw, "agent", "--server-socket", socket_path, "--server-control", "--server-control-watch-events",
-              "--server-control-register-watch", "--server-control-writes", "jobs.cancel", "--state-dir", root / "state",
-              "--workspace-directory", source, "--tools-root", source,
+              "--server-control-register-watch", "--server-control-writes", "jobs.cancel,events.subscribe",
+              "--state-dir", root / "state", "--workspace-directory", source, "--tools-root", source,
               "--tools-mode", "read-only", "--tools-allow", "read", "--provider-profile", "llama",
               "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1", "--model-id", "fixture"]
     attach = [aw, "attach", "--server-socket", socket_path]
@@ -42,6 +43,24 @@ def exercise(root, aw, consumer, provider):
             checkpoint, = db.execute("SELECT checkpoint FROM aw_watch WHERE id=1").fetchone()
             dirty = dict(db.execute("SELECT path, at_checkpoint FROM aw_dirty"))
         return checkpoint, dirty
+
+    def delivered(source_ref):
+        # Read only the stock recipient's immutable EventInput evidence; the application uses events.read.
+        location = (root / "state" / "sessions.sqlite3").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(location, uri=True)) as db:
+            return db.execute(
+                "SELECT event_id, recipient_ref, subscription_subject, subscription_generation, data_json "
+                "FROM agent_event_inputs WHERE source_ref=? ORDER BY event_position", (source_ref,),
+            ).fetchall()
+
+    def await_marker(source_ref, event, origin, generation):
+        expected = [(event["id"], origin, event["subject"], int(generation), None)]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if delivered(source_ref) == expected:
+                return expected
+            time.sleep(.025)
+        raise AssertionError((delivered(source_ref), expected))
 
     with subprocess.Popen(server, cwd=source, env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as owner:
@@ -85,7 +104,7 @@ def exercise(root, aw, consumer, provider):
             work = [*inspect, "--mcp-profile", "work", "--mcp-writes", "none"]
             with mcp_connection(work, root, env) as (request, _, _):
                 tools = {t["name"] for t in request("tools/list", {})["result"]["tools"]}
-                assert "aw_fs_watch" not in tools
+                assert {"aw_fs_watch", "aw_events_subscribe"}.isdisjoint(tools)
             with mcp_connection(work + ["--mcp-register-watch"], root, env) as (request, send, _):
                 tools = {t["name"] for t in request("tools/list", {})["result"]["tools"]}
                 assert "aw_fs_watch" in tools and "aw_events_read" not in tools
@@ -118,7 +137,7 @@ def exercise(root, aw, consumer, provider):
 
             with mcp_connection(inspect, root, env) as (request, _, _):
                 tools = request("tools/list", {})["result"]["tools"]
-                assert {"aw_fs_watch", "aw_events_read"}.isdisjoint(t["name"] for t in tools)
+                assert {"aw_fs_watch", "aw_events_read", "aw_events_subscribe"}.isdisjoint(t["name"] for t in tools)
                 refused = request("tools/call", read_args(subject, checkpoint))
                 assert refused["error"]["code"] == -32602, refused
 
@@ -126,10 +145,30 @@ def exercise(root, aw, consumer, provider):
             with mcp_connection(inspect + ["--mcp-watch", "watched"], root, env) as (request, send, receive):
                 tools = {t["name"]: t for t in request("tools/list", {})["result"]["tools"]}
                 schema = tools["aw_events_read"]["inputSchema"]["properties"]["subject"]
-                assert schema["const"] == subject and "aw_jobs_cancel" not in tools
+                assert schema["const"] == subject and {"aw_jobs_cancel", "aw_events_subscribe"}.isdisjoint(tools)
                 refused = request("tools/call", read_args(other["subject"], other["after"]))["result"]
                 error = refused["structuredContent"]
                 assert refused["isError"] and (error["code"], error["effect_state"]) == ("unsupported", "not_started"), refused
+
+                subscribe = {"subject": subject, "recipient_ref": origin, "enabled": True}
+                work_delivery = [*inspect, "--mcp-profile", "work", "--mcp-writes", "events.subscribe",
+                                 "--mcp-watch", "watched"]
+                with mcp_connection(work_delivery, root, env) as (work_call, work_send, _):
+                    catalog = {t["name"]: t for t in work_call("tools/list", {})["result"]["tools"]}
+                    selected_scope = catalog["aw_events_subscribe"]["inputSchema"]["properties"]
+                    assert selected_scope["subject"]["const"] == subject
+                    assert selected_scope["recipient_ref"]["const"] == origin and "aw_jobs_cancel" not in catalog
+                    for outside in ({"subject": other["subject"]}, {"recipient_ref": origin + "-other"}):
+                        args = {**subscribe, **outside, "operation_key": "outside-delivery"}
+                        denied = work_call("tools/call", {"name": "aw_events_subscribe", "arguments": args})["result"]
+                        assert denied["isError"] and denied["structuredContent"]["code"] == "unsupported", denied
+                    assert lookup("outside-delivery")["operation"] is None
+                    enabled = submit_losing_reply(work_send, lookup, "events.subscribe", "enable-watched", subscribe,
+                                                  ready=lambda receipt: receipt["changed"])
+                assert enabled["subscription"] == subscribe and int(enabled["generation"]) > 0, enabled
+                delivery = [consumer, "--delivery", socket_path, origin, "watched"]
+                replay_enable = json.loads(run([*delivery, "enable", "enable-watched"]))
+                assert replay_enable["disposition"] == "applied" and replay_enable["value"] == enabled
 
                 pending = send("tools/call", read_args(subject, checkpoint, 15000))
                 # Another request on the same MCP stream must complete before the change.
@@ -142,6 +181,16 @@ def exercise(root, aw, consumer, provider):
                 run(index)
                 committed, paths = saved()
                 assert paths == {**dirty, "entry": committed}
+
+                original_input = await_marker(lost["ref"], event, origin, enabled["generation"])
+                withdrawn = json.loads(run([*delivery, "disable", "withdraw-watched"]))
+                assert withdrawn["disposition"] == "applied"
+                assert withdrawn["value"] == {
+                    "subscription": {**subscribe, "enabled": False}, "changed": True, "generation": enabled["generation"],
+                }
+                assert lookup("withdraw-watched")["operation"]["value"] == withdrawn["value"]
+                # Recovering the original enable after withdrawal must not re-arm the old generation.
+                assert json.loads(run([*delivery, "enable", "enable-watched"])) == replay_enable
 
                 # Both Rust invocations are now disconnected. The original watcher keeps running.
                 (watched / "entry").rename(watched / "moved")
@@ -176,13 +225,26 @@ def exercise(root, aw, consumer, provider):
                 assert changed["status"] == "snapshot" and changed["version"] != waiting["version"], changed
                 assert changed["value"]["job"]["observation"]["state"] == "cancelled", changed
                 assert status(job, waiting["version"]) == changed
+                run([*delivery, "enable", "retired-delivery"], ok=False)
+                assert lookup("retired-delivery")["operation"] is None
 
                 # The other watch still records changes. The retired watch retains only its old history.
                 baseline = rpc("events.read", {"subject": other["subject"], "after": "now"})["result"]["value"]["next"]
+                once = json.loads(run([consumer, "--delivery", socket_path, origin, "unselected", "once", "once-other"]))
+                assert once["value"]["subscription"]["once"] and once["value"]["changed"]
                 (watched / "after-stop").touch()
-                (source / "unselected" / "still-running").touch()
+                # Publish one directory entry at a time, with no open/write on the watched name.
+                fixture_file = root / "outside-watch"
+                fixture_file.touch()
+                (source / "unselected" / "still-running").hardlink_to(fixture_file)
                 active = rpc("events.read", {"subject": other["subject"], "after": baseline, "wait_ms": 5000})
-                assert {"kind": "create", "path": "still-running"} in [e["data"] for e in active["result"]["value"]["events"]]
+                event, = active["result"]["value"]["events"]
+                assert event["data"] == {"kind": "create", "path": "still-running"}
+                other_input = await_marker(other_job, event, origin, once["value"]["generation"])
+                (source / "unselected" / "after-once").hardlink_to(fixture_file)
+                tail = rpc("events.read", {"subject": other["subject"], "after": active["result"]["value"]["next"],
+                                           "wait_ms": 5000})["result"]["value"]
+                assert any(e["data"] == {"kind": "create", "path": "after-once"} for e in tail["events"])
                 stopped = json.loads(run([consumer, "--cancel", socket_path, other_job, "stop-other"]))
                 assert stopped == lookup("stop-other")["operation"]["value"] and stopped["state"] == "applied"
                 assert status(other_job)["value"]["job"]["observation"]["state"] == "cancelled"
@@ -194,6 +256,7 @@ def exercise(root, aw, consumer, provider):
                 committed, paths = saved()
                 assert paths == {**dirty, "entry": committed, "moved": committed}
                 assert run(index).decode().strip() == "no matching changes on this page"
+                assert delivered(job) == original_input and delivered(other_job) == other_input
                 expected = saved()
                 assert expected[1] == paths
                 tail = request("tools/call", read_args(subject, expected[0]))["result"]["structuredContent"]
@@ -235,4 +298,4 @@ if __name__ == "__main__":
             exercise(Path(directory), args.aw.resolve(), args.changes.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock directory watches: registration, conditional status, lost cancellation reply and retained SQLite/MCP replay verified")
+    print("stock directory watches: registration, selected delivery, receipt recovery, withdrawal, conditional status and retained SQLite/MCP replay verified")

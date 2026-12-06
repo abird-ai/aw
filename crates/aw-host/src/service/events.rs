@@ -171,6 +171,38 @@ impl Events<'_> {
         receipt(origin.current_agent_ref, key, value)
     }
 
+    pub(super) fn subscribe_directory_watch<'a>(
+        &self,
+        call: ScopedCall<'a>,
+        key: &OperationKey,
+        req: &SubscribeEventsRequest,
+    ) -> Result<OperationReceipt<SubscriptionUpdate>> {
+        let origin = call.enter()?.origin;
+        let runtime = self
+            .runtime
+            .ok_or(Error::Denied("native file grant unavailable"))?;
+        let mut update = None;
+        runtime.with_file_event_binding(
+            origin.caller,
+            origin.current_agent_ref,
+            &mut |binding| {
+                update = Some(self.store.subscribe_directory_watch(
+                    origin.caller,
+                    origin.current_agent_ref,
+                    key.as_str(),
+                    req,
+                    binding,
+                )?);
+                Ok(())
+            },
+        )?;
+        receipt(
+            origin.current_agent_ref,
+            key,
+            update.ok_or(Error::Denied("original watch unavailable"))?,
+        )
+    }
+
     pub fn publish<'a>(
         &self,
         call: impl Into<ScopedCall<'a>>,

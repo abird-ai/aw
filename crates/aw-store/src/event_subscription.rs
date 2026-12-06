@@ -19,6 +19,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 const HOST_AUTHORITY_REF: &str = "host:events.subscribe";
+pub(crate) const DIRECTORY_WATCH_AUTHORITY: &str = "host:directory-watch-input";
+
+enum Delivery<'a> {
+    Scheduler,
+    Wake(&'a EventSubscriptionView),
+    DirectoryWatch {
+        caller: &'a PrincipalId,
+        job: &'a str,
+        binding: &'a [u8; 32],
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +104,7 @@ pub(crate) struct StoredSubscription {
     pub(crate) placement_token: [u8; 32],
     pub(crate) scan_position: u64,
     pub(crate) created_by: String,
+    authority_ref: String,
 }
 
 impl SessionStore {
@@ -189,7 +201,7 @@ impl SessionStore {
         )
     }
 
-    fn subscribe_events_with_authority_in(
+    pub(crate) fn subscribe_events_with_authority_in(
         tx: &rusqlite::Connection,
         actor: &PrincipalId,
         subject: &str,
@@ -215,6 +227,16 @@ impl SessionStore {
         }
 
         let existing = subscription_row(tx, recipient_ref, pattern.as_str())?;
+        if existing.as_ref().is_some_and(|row| {
+            row.state != "disabled"
+                && row.authority_ref != authority
+                && (authority == DIRECTORY_WATCH_AUTHORITY
+                    || (enabled && row.authority_ref == DIRECTORY_WATCH_AUTHORITY))
+        }) {
+            return Err(Error::Conflict(
+                "active subscription has a different delivery owner",
+            ));
+        }
         if !enabled {
             let Some(existing) = existing else {
                 return Ok(update(
@@ -441,6 +463,7 @@ impl SessionStore {
 
     /// Bounded scheduler page. A fulfilled one-shot retains the authority of its
     /// original generation until its EventInput has a Turn, even across a rearm.
+    /// Directory-watch inputs have no automatic Turn authority.
     pub fn event_wake_rules(
         &self,
         actor: &PrincipalId,
@@ -463,16 +486,22 @@ impl SessionStore {
             "SELECT s.subject,s.generation,s.state,s.created_by,s.authority_ref,s.created_at,o.generation IS NOT NULL
              FROM event_subscriptions_current s LEFT JOIN event_one_shot_subscriptions o
                USING(recipient_ref,subject,generation)
-             WHERE s.recipient_ref=?1 AND s.state='active' AND (s.subject,s.generation)>(?2,?3)
+             WHERE s.recipient_ref=?1 AND s.state='active' AND s.authority_ref<>?5 AND (s.subject,s.generation)>(?2,?3)
              UNION ALL
              SELECT o.subject,o.generation,'fulfilled',o.created_by,o.authority_ref,i.created_at,1
              FROM event_one_shot_subscriptions o JOIN agent_event_inputs i ON i.delivery_id=o.delivery_id
-             WHERE o.recipient_ref=?1 AND (o.subject,o.generation)>(?2,?3)
+             WHERE o.recipient_ref=?1 AND o.authority_ref<>?5 AND (o.subject,o.generation)>(?2,?3)
                AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.event_input_delivery_id=o.delivery_id)
              ORDER BY 1,2 LIMIT ?4",
         ))?;
         let rows = db(query.query_map(
-            params![recipient_ref, subject, generation, limit as i64],
+            params![
+                recipient_ref,
+                subject,
+                generation,
+                limit as i64,
+                DIRECTORY_WATCH_AUTHORITY
+            ],
             |row| subscription_view(recipient_ref, row),
         ))?;
         db(rows.collect())
@@ -494,6 +523,11 @@ impl SessionStore {
         let (session, branch) = agent_owner::key_for_ref(&connection, &rule.recipient_ref)?;
         let recipient = agent_owner::AgentKey::new(&session, &branch);
         authorize_management(&connection, actor, recipient)?;
+        if rule.authority_ref == DIRECTORY_WATCH_AUTHORITY {
+            return Err(Error::Denied(
+                "directory watch inputs do not authorize automatic Turns",
+            ));
+        }
         let recipient_access = agent_owner::authorize_permission(
             &connection,
             actor,
@@ -604,7 +638,7 @@ impl SessionStore {
         subject: &str,
         limit: usize,
     ) -> Result<EventSubscriptionDeliveryRun> {
-        self.deliver_subscription(recipient_ref, subject, limit, None)
+        self.deliver_subscription(recipient_ref, subject, limit, Delivery::Scheduler)
     }
 
     /// Sweep only the exact subscription generation authorized by the live
@@ -614,7 +648,50 @@ impl SessionStore {
         rule: &EventSubscriptionView,
         limit: usize,
     ) -> Result<EventSubscriptionDeliveryRun> {
-        self.deliver_subscription(&rule.recipient_ref, &rule.subject, limit, Some(rule))
+        self.deliver_subscription(
+            &rule.recipient_ref,
+            &rule.subject,
+            limit,
+            Delivery::Wake(rule),
+        )
+    }
+
+    /// Check the Store tail so quiet streams can advance past unrelated Events before retention.
+    /// Caught-up and unsubscribed watches do not acquire the SQLite writer.
+    pub(crate) fn directory_watch_delivery_pending(
+        c: &rusqlite::Connection,
+        origin: &str,
+        subject: &aw_control::events::EventSubject,
+    ) -> Result<bool> {
+        db(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event_subscriptions_current s
+             WHERE s.recipient_ref=?1 AND s.subject=?2 AND s.state='active' AND s.authority_ref=?3
+             AND EXISTS(SELECT 1 FROM event_projection_index e WHERE e.commit_position>s.scan_position))",
+            params![origin, subject.as_str(), DIRECTORY_WATCH_AUTHORITY],
+            |r| r.get(0),
+        ))
+    }
+
+    pub(crate) fn deliver_directory_watch_in(
+        tx: &rusqlite::Connection,
+        caller: &PrincipalId,
+        origin: &str,
+        subject: &aw_control::events::EventSubject,
+        binding: &[u8; 32],
+        limit: usize,
+    ) -> Result<bool> {
+        let run = Self::deliver_subscription_in(
+            tx,
+            origin,
+            subject.as_str(),
+            limit,
+            Delivery::DirectoryWatch {
+                caller,
+                job: subject.source_ref(),
+                binding,
+            },
+        )?;
+        Ok(run.more && Self::directory_watch_delivery_pending(tx, origin, subject)?)
     }
 
     fn deliver_subscription(
@@ -622,7 +699,21 @@ impl SessionStore {
         recipient_ref: &str,
         subject: &str,
         limit: usize,
-        expected: Option<&EventSubscriptionView>,
+        delivery: Delivery<'_>,
+    ) -> Result<EventSubscriptionDeliveryRun> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let run = Self::deliver_subscription_in(&tx, recipient_ref, subject, limit, delivery)?;
+        db(tx.commit())?;
+        Ok(run)
+    }
+
+    fn deliver_subscription_in(
+        tx: &rusqlite::Connection,
+        recipient_ref: &str,
+        subject: &str,
+        limit: usize,
+        delivery: Delivery<'_>,
     ) -> Result<EventSubscriptionDeliveryRun> {
         if limit == 0 || limit > 256 {
             return Err(Error::Limit(
@@ -631,12 +722,43 @@ impl SessionStore {
         }
         let pattern = EventPattern::parse_absolute(subject)
             .map_err(|_| Error::Denied("invalid Event subscription subject"))?;
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let Some(subscription) = subscription_row(&tx, recipient_ref, pattern.as_str())? else {
-            return Err(Error::Denied("Event subscription is unavailable"));
+        let Some(subscription) = subscription_row(tx, recipient_ref, pattern.as_str())? else {
+            return match delivery {
+                Delivery::DirectoryWatch { .. } => Ok(EventSubscriptionDeliveryRun::default()),
+                _ => Err(Error::Denied("Event subscription is unavailable")),
+            };
         };
-        if let Some(rule) = expected {
+        let watch_rule = subscription.authority_ref == DIRECTORY_WATCH_AUTHORITY;
+        match delivery {
+            Delivery::DirectoryWatch {
+                caller,
+                job,
+                binding,
+            } => {
+                if !watch_rule || subscription.state != "active" {
+                    return Ok(EventSubscriptionDeliveryRun::default());
+                }
+                if subscription.created_by != caller.as_str() {
+                    return Err(Error::Denied(
+                        "directory watch recipient differs from creator",
+                    ));
+                }
+                crate::host_operation::sources::authorize_stream_in(
+                    tx,
+                    caller,
+                    recipient_ref,
+                    job,
+                    binding,
+                )?;
+            }
+            _ if watch_rule => {
+                return Err(Error::Denied(
+                    "directory watch delivery needs its original file grant",
+                ))
+            }
+            _ => {}
+        }
+        if let Delivery::Wake(rule) = delivery {
             let matches: bool = db(tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM event_subscriptions_current
                  WHERE recipient_ref=?1 AND subject=?2 AND generation=?3 AND authority_ref=?4 AND state='active')",
@@ -650,11 +772,16 @@ impl SessionStore {
                     "SELECT EXISTS(SELECT 1 FROM event_one_shot_subscriptions
                      WHERE recipient_ref=?1 AND subject=?2 AND generation=?3 AND authority_ref=?4
                        AND created_by=?5 AND delivery_id IS NOT NULL)",
-                    params![recipient_ref, subject, rule.generation, rule.authority_ref, rule.created_by],
+                    params![
+                        recipient_ref,
+                        subject,
+                        rule.generation,
+                        rule.authority_ref,
+                        rule.created_by
+                    ],
                     |row| row.get(0),
                 ))?;
                 if accepted {
-                    db(tx.commit())?;
                     return Ok(EventSubscriptionDeliveryRun::default());
                 }
                 return Err(Error::Conflict("Event subscription replaced before wake"));
@@ -666,7 +793,6 @@ impl SessionStore {
             ..Default::default()
         };
         if subscription.state != "active" {
-            db(tx.commit())?;
             return Ok(run);
         }
 
@@ -682,47 +808,43 @@ impl SessionStore {
         }
 
         let creator = PrincipalId::new(subscription.created_by.clone())?;
-        let scope = StoreScope::load(&tx)?;
+        let scope = StoreScope::load(tx)?;
         if subscription.store_id != scope.id().as_str()
             || subscription.restore_generation != scope.restore_generation()
             || subscription.placement_token != placement.token(&scope)
         {
-            lag_subscription_in(&tx, &subscription, "store_scope_stale")?;
-            db(tx.commit())?;
+            lag_subscription_in(tx, &subscription, "store_scope_stale")?;
             run.lagged = true;
             return Ok(run);
         }
-        let placement_snapshot = match event_placement::snapshot(&tx, &creator, &placement) {
+        let placement_snapshot = match event_placement::snapshot(tx, &creator, &placement) {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => {
-                lag_subscription_in(&tx, &subscription, "placement_stale")?;
-                db(tx.commit())?;
+                lag_subscription_in(tx, &subscription, "placement_stale")?;
                 run.lagged = true;
                 return Ok(run);
             }
             Err(Error::Conflict(_)) => {
                 run.blocked = true;
-                db(tx.commit())?;
                 return Ok(run);
             }
             Err(other) => return Err(other),
         };
         let start = StorePos::new(subscription.scan_position);
-        if event_retention::expired_now(&tx, start)? {
-            lag_subscription_in(&tx, &subscription, "retention_overtook_scan")?;
-            db(tx.commit())?;
+        if event_retention::expired_now(tx, start)? {
+            lag_subscription_in(tx, &subscription, "retention_overtook_scan")?;
             run.lagged = true;
             return Ok(run);
         }
 
-        let once = is_once(&tx, &subscription)?;
+        let once = is_once(tx, &subscription)?;
         let legacy_shadow = !once
             && event_input::has_legacy_shadow(
-                &tx,
+                tx,
                 &subscription.recipient_ref,
                 &subscription.subject,
             )?;
-        let fence = EventScanFence::capture(&tx)?;
+        let fence = EventScanFence::capture(tx)?;
         let mut position = start;
         let mut examined = 0usize;
         let mut terminal = 0usize;
@@ -732,15 +854,15 @@ impl SessionStore {
         while terminal < limit && examined < MAX_EVENT_SCAN_ROWS {
             let remaining = MAX_EVENT_SCAN_ROWS - examined;
             let result = event_scan::scan_events(
-                &tx,
+                tx,
                 &fence,
                 position,
                 &pattern,
                 remaining,
-                || event_placement::state(&tx, &creator, &placement, &placement_snapshot),
+                || event_placement::state(tx, &creator, &placement, &placement_snapshot),
                 |source| {
                     event_authority::source_visibility(
-                        &tx,
+                        tx,
                         &creator,
                         &placement,
                         source,
@@ -763,7 +885,7 @@ impl SessionStore {
                         candidate_evidence,
                     } = *candidate;
                     let primary = event_input::admit_subscription_candidate(
-                        &tx,
+                        tx,
                         &subscription,
                         &event,
                         &source_evidence,
@@ -777,7 +899,7 @@ impl SessionStore {
                             break;
                         }
                         AdmissionProgress::Stale => {
-                            lag_subscription_in(&tx, &subscription, "placement_stale")?;
+                            lag_subscription_in(tx, &subscription, "placement_stale")?;
                             run.lagged = true;
                             break;
                         }
@@ -788,7 +910,7 @@ impl SessionStore {
                     }
                     if legacy_shadow {
                         let shadow = event_input::admit_legacy_shadow_candidate(
-                            &tx,
+                            tx,
                             &subscription,
                             &event,
                             &source_evidence,
@@ -801,7 +923,7 @@ impl SessionStore {
                                 break;
                             }
                             AdmissionProgress::Stale => {
-                                lag_subscription_in(&tx, &subscription, "placement_stale")?;
+                                lag_subscription_in(tx, &subscription, "placement_stale")?;
                                 run.lagged = true;
                                 break;
                             }
@@ -823,7 +945,7 @@ impl SessionStore {
                     break;
                 }
                 EventScanResult::Stale => {
-                    lag_subscription_in(&tx, &subscription, "placement_stale")?;
+                    lag_subscription_in(tx, &subscription, "placement_stale")?;
                     run.lagged = true;
                     break;
                 }
@@ -835,7 +957,7 @@ impl SessionStore {
         }
 
         if !run.lagged && position != start {
-            advance_scan_in(&tx, &subscription, start, position)?;
+            advance_scan_in(tx, &subscription, start, position)?;
         }
         let fulfilled = once && !run.ready_inputs.is_empty();
         if fulfilled {
@@ -866,7 +988,6 @@ impl SessionStore {
             && position != start
             && (terminal == limit || examined >= MAX_EVENT_SCAN_ROWS);
         run.through = position.get();
-        db(tx.commit())?;
         Ok(run)
     }
 }
@@ -1022,7 +1143,7 @@ pub(crate) fn subscription_row(
     db(connection
         .query_row(
             "SELECT recipient_ref,subject,generation,state,store_id,restore_generation,
-                    placement_kind,placement_ref,placement_token,scan_position,created_by
+                    placement_kind,placement_ref,placement_token,scan_position,created_by,authority_ref
              FROM event_subscriptions_current
              WHERE recipient_ref=?1 AND subject=?2",
             params![recipient_ref, subject],
@@ -1039,6 +1160,7 @@ pub(crate) fn subscription_row(
                     row.get::<_, Vec<u8>>(8)?,
                     row.get::<_, u64>(9)?,
                     row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
                 ))
             },
         )
@@ -1056,6 +1178,7 @@ pub(crate) fn subscription_row(
             placement_token,
             scan_position,
             created_by,
+            authority_ref,
         )| {
             if !matches!(state.as_str(), "active" | "lagged" | "disabled")
                 || !matches!(placement_kind.as_str(), "agent" | "project" | "universe")
@@ -1077,6 +1200,7 @@ pub(crate) fn subscription_row(
                 placement_token,
                 scan_position,
                 created_by,
+                authority_ref,
             })
         },
     )

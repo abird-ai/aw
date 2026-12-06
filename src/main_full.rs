@@ -718,15 +718,15 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control")]
     server_control: bool,
-    /// Select Job writes on the socket as a comma-separated list of jobs.ack, jobs.send, jobs.cancel, or none. Defaults to jobs.ack.
+    /// Select socket writes from jobs.ack, jobs.send, jobs.cancel and events.subscribe, or none. Defaults to jobs.ack.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(
         long = "server-control-writes",
         value_name = "METHODS",
         requires = "server_control"
     )]
-    server_control_writes: Option<aw_client::local::JobWrites>,
-    /// Allow replay and Job status for standing directory watches under the original file grant. Select jobs.cancel to retire them.
+    server_control_writes: Option<aw_client::local::ControlWrites>,
+    /// Allow replay and Job status for standing directory watches under the original file grant. Select jobs.cancel to retire them or events.subscribe to deliver future changes.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-watch-events", requires = "server_control")]
     server_control_watch_events: bool,
@@ -1187,7 +1187,7 @@ pub(crate) struct RunArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
-    server_control_writes: aw_client::local::JobWrites,
+    server_control_writes: aw_client::local::ControlWrites,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_watch_events: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1345,9 +1345,7 @@ impl RunArgs {
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control: owner.server_control,
             #[cfg(all(feature = "web", target_os = "linux"))]
-            server_control_writes: owner
-                .server_control_writes
-                .unwrap_or(aw_client::local::JobWrites::OUTPUT_ACK),
+            server_control_writes: owner.server_control_writes.unwrap_or_default(),
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_watch_events: owner.server_control_watch_events,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1917,10 +1915,11 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                     &origin,
                     mcp_profile,
                     aw_mcp::server::AttachedOptions {
-                        writes: mcp_writes,
+                        writes: mcp_writes.jobs,
                         watch,
                     }
-                    .with_watch_registration(register_watch),
+                    .with_watch_registration(register_watch)
+                    .with_watch_subscription(mcp_writes.subscribe),
                 ))?;
                 Ok(0)
             }
@@ -2112,6 +2111,12 @@ fn run_agent_with_shell_containment(
         && (!wants_owner || args.no_state || args.device_links.len() > 4)
     {
         return Err(Error::Config("--device-link requires durable aw agent mode; at most four links; no memory-only delegation".into()));
+    }
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    if args.server_control_writes.subscribe && !args.server_control_watch_events {
+        return Err(Error::Config(
+            "events.subscribe on the owner socket requires --server-control-watch-events".into(),
+        ));
     }
     if wants_owner && args.no_state {
         return Err(Error::Config("aw agent requires durable state".into()));
@@ -3142,10 +3147,11 @@ fn run_agent_with_shell_containment(
                         .join("owner.sock")
                 });
                 let control_selection = aw::web::LocalControlSelection {
-                    writes: args.server_control_writes,
+                    writes: args.server_control_writes.jobs,
                     watch_events: args.server_control_watch_events,
                 }
-                .with_watch_registration(args.server_control_register_watch);
+                .with_watch_registration(args.server_control_register_watch)
+                .with_watch_subscription(args.server_control_writes.subscribe);
                 let owner_options = aw::web::LocalOwnerOptions {
                     workspace,
                     socket: &owner_socket,

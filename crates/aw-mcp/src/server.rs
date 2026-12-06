@@ -46,7 +46,7 @@ pub use attached::{
     AttachedProfile, AttachedSelection,
 };
 #[cfg(target_os = "linux")]
-pub use aw_client::local::{FiniteJobWrites, JobWrites};
+pub use aw_client::local::{ControlWrites, FiniteJobWrites, JobWrites};
 mod endpoint;
 use endpoint::Endpoint;
 mod framing;
@@ -153,6 +153,7 @@ struct WatchExports<'a> {
     subject: Option<&'a aw_control::events::EventSubject>,
     job: Option<&'a aw_control::SourceJobRef>,
     registration_origin: Option<&'a aw_control::AgentRef>,
+    subscription_recipient: Option<&'a aw_control::AgentRef>,
 }
 
 /// Optional stdio/local adapter over the original bound control service.
@@ -771,6 +772,12 @@ fn tool_definition(
         },
         Method::EventsRead => match watch.subject {
             Some(subject) => aw_control::tool_arguments::events_read_subject_schema(subject),
+            None => aw_control::tool_arguments::schema_for(method, capabilities),
+        },
+        Method::EventsSubscribe => match watch.subject.zip(watch.subscription_recipient) {
+            Some((subject, recipient)) => {
+                aw_control::tool_arguments::events_subscribe_subject_schema(subject, recipient)
+            }
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
         Method::JobsGet if finite.attached => {

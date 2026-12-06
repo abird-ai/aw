@@ -20,6 +20,7 @@ use tokio::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FOLLOW_WAIT_MS: u32 = 15_000;
 const USAGE: &str = "durable_changes --register SOCKET TURN WATCH-KEY DIRECTORY\n\
+    durable_changes --delivery SOCKET ORIGIN WATCH-KEY enable|once|disable OPERATION-KEY\n\
     durable_changes --status SOCKET SOURCE-REF [AFTER]\n\
     durable_changes --cancel SOCKET SOURCE-REF CANCEL-KEY\n\
     durable_changes [--follow] [--resync-expired] STATE.sqlite HOST-CALLER ORIGIN WATCH-KEY -- PROGRAM [ARG ...]";
@@ -58,6 +59,38 @@ async fn register(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         .fs_watch(key, WatchFileRequest::new(turn, watch))
         .await?;
     println!("{}", serde_json::to_string(&registration)?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn configure_delivery(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    use aw_client::contracts::events::SubscribeEventsRequest;
+
+    let socket = args.next().ok_or(USAGE)?;
+    let origin = AgentRef::new(string(args.next())?)?;
+    let watch_key = OperationKey::new(string(args.next())?)?;
+    let (enabled, once) = match string(args.next())?.as_str() {
+        "enable" => (true, false),
+        "once" => (true, true),
+        "disable" => (false, false),
+        _ => return Err(USAGE.into()),
+    };
+    let key = OperationKey::new(string(args.next())?)?;
+    if args.next().is_some() {
+        return Err(USAGE.into());
+    }
+    let owner = aw_client::Client::connect(Path::new(&socket)).await?;
+    let mut client = owner.into_control(&origin).await?;
+    let operation = client.operation_ref(&watch_key);
+    let (_, stream) = selected_watch(&mut client, &operation).await?;
+    let request = SubscribeEventsRequest {
+        recipient_ref: origin,
+        subject: stream.subject.into(),
+        enabled,
+        once,
+    };
+    let receipt = client.events_subscribe(key, request).await?;
+    println!("{}", serde_json::to_string(&receipt)?);
     Ok(())
 }
 
@@ -101,6 +134,12 @@ async fn main() -> Result<()> {
         return register(args).await;
         #[cfg(not(target_os = "linux"))]
         return Err("registering on a local owner socket requires Linux".into());
+    }
+    if args.next_if(|arg| arg == "--delivery").is_some() {
+        #[cfg(target_os = "linux")]
+        return configure_delivery(args).await;
+        #[cfg(not(target_os = "linux"))]
+        return Err("configuring delivery on a local owner socket requires Linux".into());
     }
     if let Some(action) = args.next_if(|arg| arg == "--status" || arg == "--cancel") {
         #[cfg(target_os = "linux")]
@@ -186,6 +225,25 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn selected_watch<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    client: &mut StdioClient<R, W>,
+    operation: &OperationRef,
+) -> Result<(FileChanges, ChangeStream)> {
+    let receipt = client
+        .operation_receipt(operation)
+        .await?
+        .and_then(|receipt| receipt.value);
+    let Some(OperationView::FsWatch(registration)) = receipt else {
+        return Err("original fs.watch receipt unavailable; verify the connection, origin and registration key".into());
+    };
+    let (SourceCondition::Changes(watch), Some(stream)) =
+        (registration.condition, registration.stream)
+    else {
+        return Err("the original operation must register a directory change stream".into());
+    };
+    Ok((watch, stream))
+}
+
 async fn consume<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     client: &mut StdioClient<R, W>,
     state: &Path,
@@ -195,20 +253,9 @@ async fn consume<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     follow: bool,
 ) -> Result<&'static str> {
     let operation = client.operation_ref(key);
-    let receipt = client
-        .operation_receipt(&operation)
-        .await?
-        .and_then(|receipt| receipt.value);
-    let Some(OperationView::FsWatch(registration)) = receipt else {
-        return Err("original fs.watch receipt unavailable; verify the connection, origin and registration key".into());
-    };
-    let (SourceCondition::Changes(watch), Some(stream)) =
-        (&registration.condition, &registration.stream)
-    else {
-        return Err("the original operation must register a directory change stream".into());
-    };
+    let (watch, stream) = selected_watch(client, &operation).await?;
     let mut db = Connection::open(state)?;
-    let mut previous = load_checkpoint(&mut db, identity, &operation, watch, stream)?;
+    let mut previous = load_checkpoint(&mut db, identity, &operation, &watch, &stream)?;
     loop {
         let mut request = ReadEventsRequest::new(
             stream.subject.clone().into(),
@@ -219,11 +266,11 @@ async fn consume<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             request.wait_ms = FOLLOW_WAIT_MS;
         }
         let (next, events, rescan) = read_page(client, request, resync_expired).await?;
-        if !apply(&mut db, &previous, &next, &events, rescan, watch)? {
+        if !apply(&mut db, &previous, &next, &events, rescan, &watch)? {
             if !follow {
                 return Ok("another consumer advanced this watch; rerun to read from its committed checkpoint");
             }
-            previous = load_checkpoint(&mut db, identity, &operation, watch, stream)?;
+            previous = load_checkpoint(&mut db, identity, &operation, &watch, &stream)?;
             continue;
         }
         if !follow {

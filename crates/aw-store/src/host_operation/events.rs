@@ -14,8 +14,15 @@ struct TurnInput {
     data_digest: String,
 }
 
+#[derive(Clone, Copy)]
+enum SubscriptionAuthority<'a> {
+    Host,
+    Wake(&'a str),
+    DirectoryWatch(&'a [u8; 32]),
+}
+
 enum Change<'a> {
-    Subscribe(&'a SubscribeEventsRequest, Option<&'a str>),
+    Subscribe(&'a SubscribeEventsRequest, SubscriptionAuthority<'a>),
     Publish(
         &'a EventSubject,
         Option<(TurnInput, Option<&'a serde_json::Value>)>,
@@ -70,18 +77,31 @@ impl<'a> Change<'a> {
         target: agent_owner::AgentKey<'_>,
     ) -> Result<Fact> {
         match self {
-            Self::Subscribe(req, wake) => {
-                let update = match wake {
-                    Some(wake) => SessionStore::subscribe_events_with_wake_in(
-                        tx,
-                        caller,
-                        req.subject.as_str(),
-                        req.recipient_ref.as_str(),
-                        req.enabled,
-                        req.once,
-                        wake,
-                    ),
-                    None => SessionStore::subscribe_events_in(
+            Self::Subscribe(req, authority) => {
+                let update = match authority {
+                    SubscriptionAuthority::Wake(wake) => {
+                        SessionStore::subscribe_events_with_wake_in(
+                            tx,
+                            caller,
+                            req.subject.as_str(),
+                            req.recipient_ref.as_str(),
+                            req.enabled,
+                            req.once,
+                            wake,
+                        )
+                    }
+                    SubscriptionAuthority::DirectoryWatch(_) => {
+                        SessionStore::subscribe_events_with_authority_in(
+                            tx,
+                            caller,
+                            req.subject.as_str(),
+                            req.recipient_ref.as_str(),
+                            req.enabled,
+                            req.once,
+                            crate::event_subscription::DIRECTORY_WATCH_AUTHORITY,
+                        )
+                    }
+                    SubscriptionAuthority::Host => SessionStore::subscribe_events_in(
                         tx,
                         caller,
                         req.subject.as_str(),
@@ -183,7 +203,7 @@ impl Fact {
             Self::Subscribe(update) => {
                 crate::event_subscription::authorize_management(connection, actor, target)?;
                 let (kind, reference, fingerprint) =
-                    Change::Subscribe(&update.subscription, None).identity();
+                    Change::Subscribe(&update.subscription, SubscriptionAuthority::Host).identity();
                 update.validate_for(&update.subscription).is_ok()
                     && kind == locator.kind
                     && reference == canonical
@@ -257,7 +277,42 @@ impl SessionStore {
         request: &SubscribeEventsRequest,
         wake: Option<&str>,
     ) -> Result<SubscriptionUpdate> {
-        match self.apply_event_change(caller, origin_ref, key, Change::Subscribe(request, wake))? {
+        let authority = wake.map_or(SubscriptionAuthority::Host, SubscriptionAuthority::Wake);
+        self.update_subscription(caller, origin_ref, key, request, authority)
+    }
+
+    /// Native watch owner holds the original file grant until receipt and rule commit.
+    pub fn subscribe_directory_watch(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        key: &str,
+        request: &SubscribeEventsRequest,
+        binding: &[u8; 32],
+    ) -> Result<SubscriptionUpdate> {
+        self.update_subscription(
+            caller,
+            origin_ref,
+            key,
+            request,
+            SubscriptionAuthority::DirectoryWatch(binding),
+        )
+    }
+
+    fn update_subscription(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        key: &str,
+        request: &SubscribeEventsRequest,
+        authority: SubscriptionAuthority<'_>,
+    ) -> Result<SubscriptionUpdate> {
+        match self.apply_event_change(
+            caller,
+            origin_ref,
+            key,
+            Change::Subscribe(request, authority),
+        )? {
             Fact::Subscribe(update) => Ok(update),
             _ => Err(Error::Storage("invalid Event subscription receipt")),
         }
@@ -334,6 +389,24 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (origin_session, origin_branch, caller_user) =
             authorized_origin_in(&tx, caller, origin_ref)?;
+        let settled_watch_enable =
+            if let Change::Subscribe(req, SubscriptionAuthority::DirectoryWatch(binding)) = &change
+            {
+                if req.recipient_ref.as_str() != origin_ref {
+                    return Err(Error::Denied(
+                        "directory watch delivery requires its issuing Agent",
+                    ));
+                }
+                let job = req
+                    .subject
+                    .file_change_source()
+                    .ok_or(Error::Denied("exact watch subject required"))?;
+                let waiting =
+                    sources::authorize_stream_in(&tx, caller, origin_ref, job.as_str(), binding)?;
+                Some(req.enabled && !waiting)
+            } else {
+                None
+            };
         let request_id = operation_request_id(&caller_user, &origin_session, &origin_branch, key)?;
         let (target_session, target_branch) = agent_owner::key_for_ref(&tx, target)?;
         let locator = Locator {
@@ -355,22 +428,35 @@ impl SessionStore {
                     "host operation key was reused with changed semantics",
                 ));
             }
-            let fact = read_in(&tx, caller, &origin_session, &locator)?;
+            let fact = read_in(
+                &tx,
+                caller,
+                &origin_session,
+                &locator,
+                Some(settled_watch_enable.is_some()),
+            )?;
             db(tx.commit())?;
             return Ok(fact);
         }
 
+        if settled_watch_enable == Some(true) {
+            return Err(Error::Conflict("directory watch has settled"));
+        }
         let fact = change.apply(
             &tx,
             caller,
             agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch),
         )?;
+        let mut record = serde_json::json!({"request_id": locator.request_id, "fact": fact});
+        if settled_watch_enable.is_some() {
+            record["delivery_owner"] = crate::event_subscription::DIRECTORY_WATCH_AUTHORITY.into();
+        }
         audit_with_security_metadata(
             &tx,
             &origin_session,
             caller,
             APPLIED,
-            serde_json::json!({"request_id": locator.request_id, "fact": fact}),
+            record,
             Some(serde_json::json!({"request_id": locator.request_id})),
         )?;
         record_locator_in(&tx, &origin_session, caller, &locator)?;
@@ -388,15 +474,24 @@ fn read_in(
     caller: &PrincipalId,
     origin_session: &str,
     locator: &Locator,
+    directory_watch: Option<bool>,
 ) -> Result<Fact> {
-    let mut query = db(connection.prepare("SELECT json_extract(data_json,'$.fact') FROM audit WHERE session_id=?1 AND action=?2 AND json_extract(data_json,'$.request_id')=?3 ORDER BY seq LIMIT 2"))?;
+    let mut query = db(connection.prepare("SELECT json_extract(data_json,'$.fact'),json_extract(data_json,'$.delivery_owner') FROM audit WHERE session_id=?1 AND action=?2 AND json_extract(data_json,'$.request_id')=?3 ORDER BY seq LIMIT 2"))?;
     let mut rows = db(query.query(params![origin_session, APPLIED, locator.request_id]))?;
     let row = db(rows.next())?.ok_or(Error::Storage("original Event receipt is missing"))?;
     let fact: Fact = crate::decode(&db(row.get::<_, String>(0))?)?;
+    let owner: Option<String> = db(row.get(1))?;
     if db(rows.next())?.is_some() {
         return Err(Error::Storage("original Event receipt is duplicated"));
     }
     fact.validate(connection, caller, locator)?;
+    if directory_watch.is_some_and(|expected| {
+        owner.as_deref() != expected.then_some(crate::event_subscription::DIRECTORY_WATCH_AUTHORITY)
+    }) {
+        return Err(Error::Conflict(
+            "operation key belongs to a different delivery owner",
+        ));
+    }
     Ok(fact)
 }
 
@@ -407,7 +502,7 @@ pub(super) fn receipt_in(
     locator: &Locator,
 ) -> Result<HostOperationReceipt> {
     Ok(
-        match read_in(connection, caller, origin_session, locator)? {
+        match read_in(connection, caller, origin_session, locator, None)? {
             Fact::Subscribe(update) => HostOperationReceipt::EventsSubscribe(update),
             Fact::Publish(publication) => HostOperationReceipt::EventsPublish(publication.marker()),
         },

@@ -82,7 +82,7 @@ async fn run(
     }
     let publish = |changes: &[FileChange]| {
         grant.with_authority(|| {
-            store.append_file_changes(caller, origin, reference, binding, changes)
+            store.append_file_changes_with_delivery(caller, origin, reference, binding, changes)
         })
     };
     let watch = Arc::new(watch.clone());
@@ -95,19 +95,38 @@ async fn run(
         restored
     };
     let mut io = AsyncFd::new(native.as_fd().try_clone_to_owned()?)?;
+    // Recover a blocked or interrupted scan without waiting for another file mutation.
+    // Between bounded windows give the kernel queue a chance to publish fresh facts.
+    let period = Duration::from_secs(30);
+    let mut maintenance = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut reconcile = true;
     loop {
-        let mut ready = match tokio::time::timeout(Duration::from_secs(30), io.readable()).await {
-            Ok(result) => result?,
-            Err(_) => {
+        let more = reconcile
+            && grant
+                .with_authority(|| {
+                    store.reconcile_directory_watch_delivery(caller, origin, reference, binding)
+                })
+                .unwrap_or(false);
+        let mut ready = tokio::select! {
+            biased;
+            _ = maintenance.tick() => {
                 if !waiting()? {
                     return Ok(());
                 }
                 if current_grant(store, host, caller)?.digest() != binding {
                     return Err(Error::Denied("file source grant changed"));
                 }
+                reconcile = true;
+                continue;
+            }
+            ready = io.readable() => ready?,
+            _ = tokio::task::yield_now(), if more => {
+                reconcile = true;
                 continue;
             }
         };
+        reconcile = more;
         let reader = grant.clone();
         let filter = watch.clone();
         let (returned, batch) = tokio::task::spawn_blocking(move || {
@@ -133,7 +152,7 @@ async fn run(
             io = AsyncFd::new(native.as_fd().try_clone_to_owned()?)?;
         }
         if !changes.is_empty() {
-            publish(&changes)?;
+            reconcile |= publish(&changes)?;
             let _ = host.notify_file_events().await;
         }
         tokio::task::yield_now().await;

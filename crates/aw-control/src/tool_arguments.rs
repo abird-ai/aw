@@ -190,6 +190,18 @@ pub fn events_read_subject_schema(
     flat_schema(Method::EventsRead, schema)
 }
 
+/// Flat events.subscribe arguments for one selected watch and its authorized recipient.
+#[cfg(feature = "schema")]
+pub fn events_subscribe_subject_schema(
+    subject: &crate::events::EventSubject,
+    recipient: &crate::AgentRef,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    let mut schema = Method::EventsSubscribe.params_schema();
+    schema["properties"]["subject"]["const"] = Value::String(subject.as_str().to_owned());
+    schema["properties"]["recipient_ref"]["const"] = Value::String(recipient.as_str().to_owned());
+    flat_schema(Method::EventsSubscribe, schema)
+}
+
 /// Input schema for the jobs.read representations supported by the bound finite output owner.
 #[cfg(feature = "schema")]
 pub fn read_schema(

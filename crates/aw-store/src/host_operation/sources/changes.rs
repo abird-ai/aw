@@ -75,27 +75,31 @@ fn file_detail_authority(
     Ok((access.access_generation, writer.writer_epoch))
 }
 
-pub(super) fn authorize_stream_in(
+/// Return whether the exact authorized watch is still waiting.
+pub(crate) fn authorize_stream_in(
     c: &Connection,
     caller: &PrincipalId,
     origin: &str,
     job: &str,
     binding: &[u8; 32],
-) -> Result<()> {
-    let current = file_detail_authority(c, caller, origin)?;
-    let original = db(c
-        .query_row(
-            "SELECT access_generation, writer_epoch FROM durable_source_jobs
-             WHERE job_ref=?1 AND origin_ref=?2 AND created_by=?3 AND source_binding=?4
-               AND start_checkpoint IS NOT NULL",
-            params![job, origin, caller.as_str(), binding.as_slice()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional())?;
-    if original != Some(current) {
-        return Err(Error::Denied("original watch stream unavailable"));
-    }
-    Ok(())
+) -> Result<bool> {
+    let (access, writer) = file_detail_authority(c, caller, origin)?;
+    db(c.query_row(
+        "SELECT state='waiting' FROM durable_source_jobs
+         WHERE job_ref=?1 AND origin_ref=?2 AND created_by=?3 AND source_binding=?4
+           AND access_generation=?5 AND writer_epoch=?6 AND start_checkpoint IS NOT NULL",
+        params![
+            job,
+            origin,
+            caller.as_str(),
+            binding.as_slice(),
+            access.as_slice(),
+            writer
+        ],
+        |r| r.get(0),
+    )
+    .optional())?
+    .ok_or(Error::Denied("original watch stream unavailable"))
 }
 
 impl SessionStore {
@@ -110,7 +114,7 @@ impl SessionStore {
     ) -> Result<()> {
         let mut c = self.connection()?;
         let tx = db(c.transaction())?;
-        authorize_stream_in(&tx, caller, origin, job.as_str(), binding)
+        authorize_stream_in(&tx, caller, origin, job.as_str(), binding).map(drop)
     }
 
     /// Original native producer, under its captured read grant. One batch commits together.
@@ -122,11 +126,24 @@ impl SessionStore {
         binding: &[u8; 32],
         batch: &[FileChange],
     ) -> Result<()> {
+        self.append_file_changes_with_delivery(caller, origin, job, binding, batch)
+            .map(drop)
+    }
+
+    /// Publish the batch and report whether the native producer should continue a bounded delivery scan.
+    pub fn append_file_changes_with_delivery(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        job: &str,
+        binding: &[u8; 32],
+        batch: &[FileChange],
+    ) -> Result<bool> {
         if batch.is_empty() || batch.len() > 256 {
             return Err(Error::Limit("file change batch needs 1..256 entries"));
         }
         let mut c = self.connection()?;
-        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let mut tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let row = bound_job(&tx, caller, origin, job, binding)?;
         if row.state != SourceJobState::Waiting {
             return Err(Error::Conflict("file watch has settled"));
@@ -155,9 +172,57 @@ impl SessionStore {
             }
         }
         drop(insert);
+        // Admit immediately deliverable markers with their publication. Isolate a
+        // failed delivery so its durable scan can retry without losing file facts.
+        let stream = row
+            .stream
+            .as_ref()
+            .ok_or(Error::Storage("standing watch stream unavailable"))?;
+        let pending = Self::directory_watch_delivery_pending(&tx, origin, &stream.subject)?;
+        let mut more = false;
+        if pending {
+            let delivery = db(tx.savepoint())?;
+            match Self::deliver_directory_watch_in(
+                &delivery,
+                caller,
+                origin,
+                &stream.subject,
+                binding,
+                batch.len(),
+            ) {
+                Ok(run) => {
+                    more = run;
+                    db(delivery.commit())?;
+                }
+                Err(_) => db(delivery.finish())?,
+            }
+        }
         db(tx.commit())?;
         self.signal_event_wake();
-        Ok(())
+        Ok(more)
+    }
+
+    /// Retry one bounded window under the original live watch grant after a blocked delivery.
+    pub fn reconcile_directory_watch_delivery(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        job: &str,
+        binding: &[u8; 32],
+    ) -> Result<bool> {
+        let mut c = self.connection()?;
+        let subject = subject(job)?;
+        {
+            let read = db(c.transaction())?;
+            authorize_stream_in(&read, caller, origin, job, binding)?;
+            if !Self::directory_watch_delivery_pending(&read, origin, &subject)? {
+                return Ok(false);
+            }
+        }
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let more = Self::deliver_directory_watch_in(&tx, caller, origin, &subject, binding, 32)?;
+        db(tx.commit())?;
+        Ok(more)
     }
 
     /// Close an unusable driver without releasing observations. Native custody is

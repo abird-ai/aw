@@ -995,6 +995,7 @@ impl Default for LocalControlSelection {
 pub struct LocalControlOptions {
     methods: LocalControlSelection,
     register_watch: bool,
+    subscribe_watch: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1004,7 +1005,18 @@ impl LocalControlSelection {
         LocalControlOptions {
             methods: self,
             register_watch: enabled,
+            subscribe_watch: false,
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LocalControlOptions {
+    /// Allow the bound Agent to receive durable Event inputs from its own directory watches.
+    /// The socket must also export directory watch observation.
+    pub fn with_watch_subscription(mut self, enabled: bool) -> Self {
+        self.subscribe_watch = enabled;
+        self
     }
 }
 
@@ -1151,8 +1163,11 @@ where
                 "local Control must belong to this Store, Unix principal and Agent",
             ));
         }
-        let control =
+        let mut control =
             Arc::unwrap_or_clone(control).with_source_cancellation_limited_to_directory_watches();
+        if selection.subscribe_watch {
+            control = control.with_directory_watch_subscriptions();
+        }
         *app.0.local_control.write().await = Some(Arc::new(control));
     }
     eprintln!("aw owner: {} · unix:{uid}", socket.display());

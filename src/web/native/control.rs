@@ -9,7 +9,7 @@ use aw_control::{
 use std::collections::BTreeSet;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const METHODS: [Method; 10] = [
+const METHODS: [Method; 11] = [
     Method::SystemDescribe,
     Method::JobsList,
     Method::JobsGet,
@@ -19,6 +19,7 @@ const METHODS: [Method; 10] = [
     Method::JobsSend,
     Method::OperationsGet,
     Method::EventsRead,
+    Method::EventsSubscribe,
     Method::FsWatch,
 ];
 
@@ -267,6 +268,12 @@ async fn dispatch(
         Call::FsWatch(watch) => {
             projection.owner.register_watch && watch.is_directory_registration_for(origin)
         }
+        Call::EventsSubscribe(sub) => {
+            projection.owner.subscribe_watch
+                && projection.owner.methods.watch_events
+                && sub.recipient_ref == *origin
+                && sub.subject.file_change_source().is_some()
+        }
         call if !projection.owner.methods.writes.allows_call(call) => false,
         Call::JobsGet(get) => matches!(get.target, JobTarget::Finite(_)),
         Call::JobsCancel(cancel) => match cancel.target {
@@ -329,6 +336,9 @@ async fn dispatch(
                                         || (watch && projection.owner.methods.writes.cancel)
                                 }
                                 Method::EventsRead => capabilities.watch_events,
+                                Method::EventsSubscribe => {
+                                    projection.owner.subscribe_watch && capabilities.watch_events
+                                }
                                 Method::FsWatch => projection.owner.register_watch,
                                 _ => projection.owner.methods.writes.allows(*method),
                             }

@@ -106,9 +106,7 @@ impl ReadEventsRequest {
 
     /// Exact source of a standing watch's change selector. Its owner verifies registration.
     pub fn file_change_source(&self) -> Option<SourceJobRef> {
-        EventSubject::parse(self.subject.as_str())
-            .ok()?
-            .file_change_source()
+        self.subject.file_change_source()
     }
 
     pub fn waits(&self) -> bool {
@@ -155,6 +153,15 @@ impl ReadEventsRequest {
             return Err(ValidationError("invalid Event read limit or wait"));
         }
         Ok(())
+    }
+}
+
+impl EventPattern {
+    /// The source of an exact directory change selector. Registration belongs to the owner.
+    pub fn file_change_source(&self) -> Option<SourceJobRef> {
+        EventSubject::parse(self.as_str())
+            .ok()?
+            .file_change_source()
     }
 }
 

@@ -80,6 +80,21 @@ Set `STATE_DB` in a private application directory outside the watched tree. Use 
 
 The example retains reconciliation work. The application owns file reads, deletion of stale index entries, and the graph or search index.
 
+### Deliver future changes to the issuing Agent
+
+Add `--server-control-writes events.subscribe` to the watch-enabled owner command. Save a new operation key for each change to delivery. The example resolves the subject from the original `WATCH_KEY` and selects its bound Agent as the recipient.
+
+```sh
+changes=target/debug/examples/durable_changes
+"$changes" --delivery "$SOCKET" "$origin" "$WATCH_KEY" enable "$ENABLE_KEY"
+# Drain from the application's saved checkpoint, including changes recorded before enable.
+"$changes" "$STATE_DB" "$HOST_CALLER" "$origin" "$WATCH_KEY" -- \
+  aw attach --server-socket "$SOCKET" --attach-control-stdio "$origin"
+"$changes" --delivery "$SOCKET" "$origin" "$WATCH_KEY" disable "$DISABLE_KEY"
+```
+
+A new generation starts at the current Event position. Repeating the original enable key recovers that generation’s update, including after withdrawal. Use `once` in place of `enable` to admit a single EventInput. The foreground owner records the occurrence for the recipient without starting a model Turn. Path details come from `events.read`. Disable withdraws future delivery and preserves retained changes and the application's checkpoint. If a reply is lost, use `operations.get` with its original enable or disable key to recover the update and generation.
+
 ### Observe and retire a directory watch
 
 Save the `ref` printed by `--register` as `SOURCE_REF`. With watch replay enabled, query the source's current status. To allow cancellation, also start the owner with `--server-control-writes jobs.cancel`. Save a cancellation key before submitting the call.
@@ -95,7 +110,7 @@ changes=target/debug/examples/durable_changes
 
 The cancellation response is a keyed receipt. If it is lost, recover it with `operations.get` using `CANCEL_KEY`. The status call reports settlement. The SQLite drain can still replay changes committed before cancellation under the original file grant.
 
-To exercise two independent watches, conditional status, cancellation and replay after settlement, build `aw` and `durable_changes`, then run the stock-owner workflow.
+To exercise independent watches, lost subscription and cancellation replies, recipient delivery, withdrawal and replay after settlement, build `aw` and `durable_changes`, then run the stock-owner workflow.
 
 ```sh
 scripts/aw-cargo build --locked -p aw-cli --bin aw -p aw-owner-client-example --example durable_changes

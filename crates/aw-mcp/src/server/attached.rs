@@ -22,7 +22,7 @@ pub enum AttachedProfile {
     /// Inspect Job status, retained output and original operation receipts.
     #[default]
     Inspect,
-    /// Allow selected Job writes and directory watch registration under the owner's grants.
+    /// Allow selected Job writes, directory watch registration and future Event delivery.
     Work,
 }
 
@@ -39,6 +39,7 @@ pub struct AttachedOptions {
 pub struct AttachedSelection {
     options: AttachedOptions,
     register_watch: bool,
+    subscribe_watch: bool,
 }
 
 impl AttachedOptions {
@@ -47,7 +48,16 @@ impl AttachedOptions {
         AttachedSelection {
             options: self,
             register_watch: enabled,
+            subscribe_watch: false,
         }
+    }
+}
+
+impl AttachedSelection {
+    /// Allow Work to set future delivery from its selected watch to the bound Agent.
+    pub fn with_watch_subscription(mut self, enabled: bool) -> Self {
+        self.subscribe_watch = enabled;
+        self
     }
 }
 
@@ -119,7 +129,14 @@ pub async fn serve_stdio_attached_with_selection(
     let AttachedSelection {
         options,
         register_watch,
+        subscribe_watch,
     } = selection;
+    let subscribe_watch = profile == AttachedProfile::Work && subscribe_watch;
+    if subscribe_watch && options.watch.is_none() {
+        return Err(Error::Denied(
+            "events.subscribe requires selection of a directory watch",
+        ));
+    }
     let (export, writes) = match profile {
         AttachedProfile::Inspect if register_watch => {
             return Err(Error::Denied(
@@ -167,6 +184,9 @@ pub async fn serve_stdio_attached_with_selection(
         if name == Method::EventsRead.as_str() {
             return watch_subject.is_some();
         }
+        if name == Method::EventsSubscribe.as_str() {
+            return subscribe_watch;
+        }
         if name == Method::JobsGet.as_str() {
             return finite.get || watch_job.is_some();
         }
@@ -194,6 +214,7 @@ pub async fn serve_stdio_attached_with_selection(
         watch_subject,
         watch_job,
         register_watch,
+        subscribe_watch: description.capabilities.supports(Method::EventsSubscribe),
         idle: Mutex::new(Some(client)),
     });
     ProjectedServer::project(
@@ -205,6 +226,7 @@ pub async fn serve_stdio_attached_with_selection(
             subject: endpoint.watch_subject.as_ref(),
             job: endpoint.watch_job.as_ref(),
             registration_origin: register_watch.then_some(origin),
+            subscription_recipient: endpoint.subscribe_watch.then_some(origin),
         },
     )?
     .serve(tokio::io::stdin(), tokio::io::stdout())
@@ -256,6 +278,7 @@ struct AttachedOwner {
     watch_subject: Option<EventSubject>,
     watch_job: Option<SourceJobRef>,
     register_watch: bool,
+    subscribe_watch: bool,
     // Reuse one ordered connection between calls. Concurrent reads and waits take independent
     // verified connections so a wait or its cancellation cannot stall or poison another reader.
     idle: Mutex<Option<Connection>>,
@@ -293,6 +316,12 @@ impl AttachedOwner {
             Call::EventsRead(read) => {
                 self.watch_subject.as_ref().map(EventSubject::as_str) == Some(read.subject.as_str())
             }
+            Call::EventsSubscribe(subscribe) => {
+                self.subscribe_watch
+                    && subscribe.recipient_ref == self.origin
+                    && self.watch_subject.as_ref().map(EventSubject::as_str)
+                        == Some(subscribe.subject.as_str())
+            }
             Call::JobsGet(get) => match &get.target {
                 JobTarget::Finite(_) => self.finite.get,
                 JobTarget::Source(source) => self.watch_job.as_ref() == Some(source),
@@ -325,6 +354,10 @@ impl AttachedOwner {
             (Call::EventsRead(read), _) => {
                 client.events_read(read).await.map(ResultValue::EventsRead)
             }
+            (Call::EventsSubscribe(subscribe), Some(key)) => client
+                .events_subscribe(key, subscribe)
+                .await
+                .map(|receipt| ResultValue::EventsSubscribe(Box::new(receipt))),
             (Call::JobsList(get), _) => client.jobs_list(get).await.map(ResultValue::JobsList),
             (Call::JobsGet(get), _) => client.jobs_get(get).await.map(ResultValue::JobsGet),
             (Call::OperationsGet(get), _) => client
@@ -389,6 +422,7 @@ fn uncertain_delivery(method: Method) -> ControlError {
         ErrorCode::UnknownOutcome,
         match method {
             Method::FsWatch => "Watch registration outcome unknown. Look up the original operation_key with aw_operations_get to recover the change stream and its starting checkpoint.",
+            Method::EventsSubscribe => "Subscription update outcome unknown. Look up the original operation_key with aw_operations_get before changing future delivery.",
             Method::JobsRead => "Output delivery credit is uncertain. Read again at the original offset before acknowledging.",
             Method::JobsCancel => "Cancellation outcome unknown. Look up the original operation_key with aw_operations_get and observe settlement with aw_jobs_get.",
             Method::JobsSend => "Stdin write outcome unknown. Input may have been partly written. Look up the original operation_key with aw_operations_get before sending more input.",
