@@ -42,6 +42,8 @@ When `client.supports_binary_read()` is true, `client.jobs_read_binary(request).
 
 To acknowledge output, use `client.jobs_read_for_ack(request)` on an exact node when the host also advertises `jobs.ack`. Then use `client.jobs_ack(key, AckNodeRequest { node, boundary })` with `AckBoundary::Through` for processed bytes or `AckBoundary::Finish {}` to discard unread output from this consumer’s enrolled terminal streams. A Process has node 1. Resume a lost read at its original offset and recover a lost ACK through `client.operation(&key)`. [Consumer workflow](../../.agents/docs/SDK.md#acknowledge-output-after-processing-it)
 
+The [finite-copy example](../../examples/sdk-client/README.md#copy-a-finite-output-stream) uses a trusted stdio bridge to the original live owner. It copies bounded pages into SQLite, resumes after reconnect, and streams the completed bytes to stdout offline.
+
 For a host advertising `jobs.send`, call `client.jobs_send(key, SendJobRequest::Process { target, input, rev: None }).await?`. Use the Process root or an interactive Graph node with `ProcessInput::Text { text }`, and use a separate key with `ProcessInput::Eof {}` to close stdin. The original writer confirms an `applied` result. If the response is lost, inspect the original key. An `unknown` write may have reached the child in part. [Interactive input workflow](../../.agents/docs/SDK.md#send-text-or-eof-to-a-live-process)
 
 Retain the operation key and exact request when recovering an uncertain result. The client never reconnects or retries automatically. `attach_to` checks the server-bound origin; the embedding application must still authenticate the same host and stable principal. Matching an Agent reference alone does not establish caller authority or Store identity. Drain a spawned process's stderr independently.
@@ -53,8 +55,7 @@ records the owner's acceptance. Use `jobs_get` to observe settlement.
 
 After explicitly reattaching to the same authenticated owner and origin, use
 `client.operation(&operation_key).await?` to observe original custody without
-resubmitting its request. The result echoes the key and contains either the
-original receipt, including supported source registrations and Event writes. Creation has a published Agent
+resubmitting its request. The result echoes the key. Its `operation` field holds the original typed result when available and `None` when the lookup finds no record. Supported results include finite ACK receipts, source registrations and Event writes. Creation has a published Agent
 ref only after Applied. Agent submissions identify their Agent, confirmed Process input identifies its Job or node, and cancellations identify the exact Turn, source or finite Job. Construction, Queue and Control states remain distinct. Unresolved
 construction or Control receipts can be inspected without repeating effects.
 Authorization checks current origin and any published target visibility.

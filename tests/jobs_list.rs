@@ -2446,6 +2446,10 @@ mod attached_control;
 mod ack;
 
 #[cfg(all(unix, feature = "client", feature = "mcp-server"))]
+#[path = "jobs_list/copy_finite.rs"]
+mod copy_finite;
+
+#[cfg(all(unix, feature = "client", feature = "mcp-server"))]
 #[path = "jobs_list/finite_control.rs"]
 mod finite_control;
 

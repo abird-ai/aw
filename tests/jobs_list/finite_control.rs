@@ -150,7 +150,10 @@ impl ShellJobs {
         .expect("finite runner did not settle")
     }
 
-    pub async fn assert_reopened(self, state: &Temp, receipts: Vec<(OperationKey, OperationView)>) {
+    pub async fn reopen(
+        self,
+        state: &Temp,
+    ) -> (AgentRef, Arc<aw_host::Control<agent_jobs::Router>>) {
         self.mcp.cancel().await.unwrap();
         self.serving.await.unwrap().unwrap();
         drop(self.sdk);
@@ -161,7 +164,12 @@ impl ShellJobs {
 
         let store = SessionStore::open(&state.0.join("state")).unwrap();
         let (_, control) = bound_control(&store, &self.caller, &self.origin);
-        let (mut sdk, stdio) = attach(control, &self.origin).await;
+        (self.origin, control)
+    }
+
+    pub async fn assert_reopened(self, state: &Temp, receipts: Vec<(OperationKey, OperationView)>) {
+        let (origin, control) = self.reopen(state).await;
+        let (mut sdk, stdio) = attach(control, &origin).await;
         for (key, receipt) in receipts {
             let recovered = sdk.operation(&key).await.unwrap();
             assert_eq!(recovered.operation_key, key);
