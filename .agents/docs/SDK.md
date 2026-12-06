@@ -121,7 +121,7 @@ On MCP, check the input schema of `aw_jobs_read` for `encoding`, then pass `"enc
 
 Rust embedders constructing raw Control results can use `ResultValue::JobsRead(page.into())` or `JobPayload::Read(page.into())`. To inspect a raw result, match `StreamReadPage::Text(page)` or `StreamReadPage::Binary(page)`. The typed `jobs_read` and `jobs_read_for_ack` methods still return `StreamPage`.
 
-The [runnable finite-copy example](../../examples/sdk-client/README.md#copy-a-finite-output-stream) saves a bounded page and its ACK key together, resumes at the saved raw-byte offset, and exports the complete binary stream offline. Further pages require the original live JobManager. The original Store can recover an ACK after that JobManager exits.
+The [runnable finite-copy example](../../examples/sdk-client/README.md#copy-a-finite-output-stream) saves each page and its ACK key together, resumes at the saved raw-byte offset, and exports the complete stream offline. On Linux, start the original owner with `aw agent --server-control`. Use `aw attach --server-socket PATH --attach-control-origin` for initial discovery, then `aw attach --server-socket PATH --attach-control-stdio ORIGIN` with the saved Agent ref. Further pages require the original live JobManager. The original Store can recover an ACK after that JobManager exits.
 
 For acknowledged delivery on an exact node, use `jobs_read_binary_for_ack` in Rust or add `"for_ack":true` on an eligible MCP connection. Text and binary reads for the same consumer and stream share one delivered prefix. The ACK boundary is the raw offset through which your application has processed output.
 

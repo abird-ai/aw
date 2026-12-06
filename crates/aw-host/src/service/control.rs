@@ -248,6 +248,18 @@ where
         Ok(self)
     }
 
+    /// Check the exact live Store, caller and Agent before exporting an existing endpoint.
+    pub fn is_bound_to(
+        &self,
+        store: &aw_store::SessionStore,
+        caller: &PrincipalId,
+        origin: &str,
+    ) -> bool {
+        self.service.store.shares_owner(store)
+            && &self.caller == caller
+            && self.origin_agent_ref.as_str() == origin
+    }
+
     /// The trusted origin used for relative scope and operation-key identity.
     pub fn origin_agent_ref(&self) -> &str {
         self.origin_agent_ref.as_str()

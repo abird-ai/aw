@@ -15,7 +15,7 @@ use tokio::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "copy_finite [--pages N | --retry-ack] STATE.sqlite HOST-CALLER ORIGIN NODE stdout|stderr|result -- PROGRAM [ARG ...]\ncopy_finite --export STATE.sqlite";
+const USAGE: &str = "copy_finite [--pages N | --retry-ack] STATE.sqlite HOST-CALLER ORIGIN NODE stdout|stderr|result (--socket PATH | -- PROGRAM [ARG ...])\ncopy_finite --export STATE.sqlite";
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
         "result" => Stream::Result,
         _ => return Err(USAGE.into()),
     };
-    if host_caller.is_empty() || args.next().as_deref() != Some("--".as_ref()) {
+    if host_caller.is_empty() {
         return Err(USAGE.into());
     }
     if !node.is_node() || node.agent_ref() != origin.as_str() {
@@ -97,6 +97,26 @@ async fn main() -> Result<()> {
         node,
         stream,
     };
+    let transport = args.next().ok_or(USAGE)?;
+    if transport == "--socket" {
+        #[cfg(target_os = "linux")]
+        {
+            let socket = args.next().ok_or(USAGE)?;
+            if args.next().is_some() {
+                return Err(USAGE.into());
+            }
+            let client = aw_client::Client::connect(Path::new(&socket))
+                .await?
+                .into_control(&scope.origin)
+                .await?;
+            return copy(client, Path::new(&state), &scope, &stream_name, mode).await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("local owner sockets require Linux".into());
+    }
+    if transport != "--" {
+        return Err(USAGE.into());
+    }
     let mut bridge = Command::new(args.next().ok_or(USAGE)?)
         .args(args)
         .stdin(Stdio::piped())
@@ -107,14 +127,8 @@ async fn main() -> Result<()> {
     let reader = bridge.stdout.take().ok_or("missing bridge stdout")?;
     let writer = bridge.stdin.take().ok_or("missing bridge stdin")?;
     let outcome = async {
-        let mut client = StdioClient::attach_to(reader, writer, &scope.origin).await?;
-        let mut db = Connection::open_with_flags(
-            state,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        let saved = load(&mut db, &scope, &stream_name)?;
-        copy(&mut client, &mut db, &scope, saved, mode).await
+        let client = StdioClient::attach_to(reader, writer, &scope.origin).await?;
+        copy(client, Path::new(&state), &scope, &stream_name, mode).await
     }
     .await;
     let status = match tokio::time::timeout(Duration::from_secs(3), bridge.wait()).await {
@@ -177,12 +191,18 @@ fn load(db: &mut Connection, scope: &Scope, stream_name: &str) -> Result<Checkpo
 }
 
 async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    client: &mut StdioClient<R, W>,
-    db: &mut Connection,
+    mut client: StdioClient<R, W>,
+    state: &Path,
     scope: &Scope,
-    saved: Checkpoint,
+    stream_name: &str,
     mode: Mode,
 ) -> Result<()> {
+    let mut db = Connection::open_with_flags(
+        state,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    let saved = load(&mut db, scope, stream_name)?;
     // Resolve the previous ACK at its owner before advancing, even for a completed copy.
     if let Some(key) = &saved.ack_key {
         let request = scope.ack(saved.copied);
@@ -235,7 +255,7 @@ async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         let finished = page.writer_finished && page.next_offset.is_none();
         let through = offset + page.bytes.len() as u64;
-        if let Some(key) = record_page(db, offset, &page.bytes, finished)? {
+        if let Some(key) = record_page(&mut db, offset, &page.bytes, finished)? {
             // A broken pipe here leaves the durable bytes and their exact ACK key together.
             let request = scope.ack(through);
             let receipt = client.jobs_ack(key.clone(), request.clone()).await?;

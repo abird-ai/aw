@@ -1,6 +1,6 @@
 //! Owner-client SDK. No provider, agent engine, SQLite or HTTP dependency.
 //! Unix attachment uses same-UID Linux IPC. Typed control v2 uses trusted host
-//! stdio pipes supplied by the embedding application.
+//! stdio pipes or an explicitly upgraded local owner connection.
 pub mod control;
 pub use aw_control as contracts;
 pub use aw_control::{
@@ -134,6 +134,40 @@ impl Client {
     pub fn is_connected(&self) -> bool {
         self.stream.is_some()
     }
+    /// Inspect the current Control origin without selecting a Session or reading its history.
+    pub async fn control_origin(&mut self) -> Result<contracts::AgentRef> {
+        let binding: protocol::ControlAttachment = self.call(Command::ControlOrigin).await?;
+        Ok(binding.origin)
+    }
+
+    /// Consume an authenticated local connection and negotiate typed Control with the same owner.
+    pub async fn into_control(
+        self,
+        origin: &contracts::AgentRef,
+    ) -> Result<StdioClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>>
+    {
+        let (reader, writer) = self.into_control_stream(origin).await?.into_split();
+        StdioClient::attach_to(reader, writer, origin).await
+    }
+
+    /// Upgrade a verified socket for a byte relay. Its first unread line is the Control greeting.
+    pub async fn into_control_stream(
+        mut self,
+        origin: &contracts::AgentRef,
+    ) -> Result<tokio::net::UnixStream> {
+        let accepted: protocol::ControlAttachment = self
+            .exchange(Command::AttachControl {
+                origin: origin.clone(),
+            })
+            .await?;
+        if &accepted.origin != origin {
+            return Err(Error::Protocol(
+                "local owner accepted a different Control origin",
+            ));
+        }
+        self.stream.take().ok_or(Error::Closed)
+    }
+
     pub async fn snapshot(&mut self) -> Result<Snapshot> {
         self.call(Command::Snapshot).await
     }
@@ -143,6 +177,11 @@ impl Client {
                 "use start_follow to preserve the connection state",
             ));
         }
+        if matches!(&command, Command::AttachControl { .. }) {
+            return Err(Error::Protocol(
+                "use into_control to upgrade the connection",
+            ));
+        }
         self.exchange(command).await
     }
     async fn exchange<T: DeserializeOwned>(&mut self, command: Command) -> Result<T> {
@@ -150,6 +189,17 @@ impl Client {
             return Err(Error::Protocol(
                 "connection is following a run; use another client for control",
             ));
+        }
+        if matches!(
+            command,
+            Command::AttachControl { .. } | Command::ControlOrigin
+        ) && !self
+            .hello
+            .capabilities
+            .iter()
+            .any(|c| c == protocol::CONTROL_V2)
+        {
+            return Err(Error::Protocol("local owner does not offer Control v2"));
         }
         command.validate().map_err(Error::Protocol)?;
         if matches!(command, Command::Hello) {

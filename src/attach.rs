@@ -11,12 +11,21 @@ use std::{
 };
 
 #[derive(ClapArgs, Debug)]
+#[command(group(clap::ArgGroup::new("control_attachment")
+    .args(["control_origin", "control_stdio"])
+    .conflicts_with_all(["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id"])))]
 pub(crate) struct Args {
     /// Explicit context command JSON file. Provider credentials remain at their executor.
     #[arg(long)]
     context_action: Option<PathBuf>,
     #[arg(long)]
     socket: PathBuf,
+    /// Print the currently available Control Agent ref.
+    #[arg(long)]
+    control_origin: bool,
+    /// Relay Control v2 over stdin/stdout for this exact Agent on the running owner.
+    #[arg(long, value_name = "ORIGIN")]
+    control_stdio: Option<aw_control::AgentRef>,
     /// Send one prompt. stdin is read only with --output-print and no --attach-send.
     #[arg(long, conflicts_with_all=["snapshot", "sessions", "tree", "inspect"])]
     send: Option<String>,
@@ -420,8 +429,73 @@ impl Attached {
 }
 const HELP:&str="/context-flow {JSON}: explicit prepare/generate/apply; /summary-cancel REQUEST_ID\n/help /quit /status /refresh /reconnect /history /accounts\n/use ACCOUNT MODEL | /use default (next prompt only, owner-registered targets)\n/sessions /branches /tree /usage /inspect SESSION [BRANCH] (read only)\n/open SESSION [BRANCH] /new /fork NAME [NODE] /checkpoint TEXT (change shared active view)\n/follow /cancel /acknowledge inspected\n/retry OPERATION retries an offered durable attempt from its exact original head.\n/recover looks up the exact unresolved request; never submits it again.\n/discard-request abandons LOCAL recovery metadata only; not effect acknowledgement.\nEnter sends; Alt+Enter newline; Ctrl-C requests cancellation during a stream; Ctrl-D detaches.\nNo local credentials/config/store are loaded by attach. No remote fullscreen client yet.";
 
+/// Relay the greeting, then each request followed by its response. An interrupted frame
+/// closes the attachment. The bridge has no mutation retry or independent dispatch.
+fn relay_control(socket: std::os::unix::net::UnixStream) -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    fn frame(
+        source: &mut impl BufRead,
+        destination: &mut impl Write,
+        bytes: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<bool> {
+        bytes.clear();
+        if source.take(limit as u64 + 1).read_until(b'\n', bytes)? == 0 {
+            return Ok(false);
+        }
+        if bytes.len() > limit || bytes.last() != Some(&b'\n') {
+            return Err(Error::Protocol("incomplete or oversized Control frame"));
+        }
+        destination.write_all(bytes)?;
+        destination.flush()?;
+        Ok(true)
+    }
+
+    socket.set_nonblocking(false)?;
+    let mut owner = BufReader::new(socket);
+    let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
+    let mut bytes = Vec::new();
+    loop {
+        if !frame(
+            &mut owner,
+            &mut output,
+            &mut bytes,
+            aw_control::MAX_RESPONSE_BYTES,
+        )? {
+            return Err(Error::Protocol("Control owner closed before its reply"));
+        }
+        if !frame(
+            &mut input,
+            owner.get_mut(),
+            &mut bytes,
+            aw_control::MAX_REQUEST_BYTES,
+        )? {
+            return Ok(());
+        }
+    }
+}
+
 pub(crate) fn run_args(args: Args) -> Result<u8> {
     let rt = crate::runtime()?;
+    if args.control_origin {
+        let origin = rt
+            .block_on(async { Client::connect(&args.socket).await?.control_origin().await })
+            .map_err(convert)?;
+        writeln!(io::stdout().lock(), "{origin}")?;
+        return Ok(0);
+    }
+    if let Some(origin) = &args.control_stdio {
+        let socket = rt
+            .block_on(async {
+                Client::connect(&args.socket)
+                    .await?
+                    .into_control_stream(origin)
+                    .await
+            })
+            .map_err(convert)?;
+        relay_control(socket.into_std()?)?;
+        return Ok(0);
+    }
     let selected = args.account.zip(args.model);
     let mut host = rt
         .block_on(Attached::connect(args.socket, selected))

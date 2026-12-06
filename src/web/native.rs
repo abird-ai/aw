@@ -8,6 +8,8 @@ use aw_client::{
 };
 use tokio::net::UnixStream;
 
+mod control;
+
 const CONNECTIONS: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -74,14 +76,25 @@ fn as_value<T: Serialize>(value: T) -> ApiResult<serde_json::Value> {
         )
     })
 }
-fn hello(app: &AppState) -> aw_client::protocol::Hello {
+fn hello(app: &AppState, has_control: bool) -> aw_client::protocol::Hello {
+    let mut capabilities = vec![
+        "snapshot".into(),
+        "prompt".into(),
+        "follow".into(),
+        "current-accounts".into(),
+        "history-inspection".into(),
+        "context-flow-v1".into(),
+    ];
+    if has_control {
+        capabilities.push(protocol::CONTROL_V2.into());
+    }
     aw_client::protocol::Hello {
         protocol: protocol::VERSION,
         instance: lock(&app.0.session.state).snapshot.instance.clone(),
         principal: app.0.session.actor.as_str().to_owned(),
         owner_uid: app.0.local_owner_uid.unwrap_or(u32::MAX),
         package_version: env!("CARGO_PKG_VERSION").into(),
-        capabilities: vec!["snapshot".into(), "prompt".into(), "follow".into(), "current-accounts".into(), "history-inspection".into(), "context-flow-v1".into()],
+        capabilities,
         shared_active_view: true,
         inference_location: "explicit per-prompt registered accounts; personal-device custody requires an enabled authorized device link".into(),
     }
@@ -111,11 +124,12 @@ async fn connection(app: AppState, mut socket: UnixStream) -> aw_client::Result<
         .await?;
         return Ok(());
     }
+    let has_control = app.0.local_control.read().await.is_some();
     send(
         &mut socket,
         first.id,
         Packet::Result {
-            value: serde_json::to_value(hello(&app))
+            value: serde_json::to_value(hello(&app, has_control))
                 .map_err(|_| aw_client::Error::Protocol("hello serialization failed"))?,
         },
     )
@@ -174,6 +188,19 @@ async fn connection(app: AppState, mut socket: UnixStream) -> aw_client::Result<
         if let Command::Follow { run_id } = &request.command {
             follow(&app, &mut socket, request.id, *run_id).await?;
             continue;
+        }
+        if let Command::AttachControl { origin } = &request.command {
+            let (attachment, binary) = match control::binding(&app, Some(origin)).await {
+                Ok(binding) => binding,
+                Err(error) => {
+                    send(&mut socket, request.id, failure(error)).await?;
+                    continue;
+                }
+            };
+            let value = serde_json::to_value(&attachment)
+                .map_err(|_| aw_client::Error::Protocol("cannot encode Control binding"))?;
+            send(&mut socket, request.id, Packet::Result { value }).await?;
+            return control::serve(&app, socket, attachment.origin, binary).await;
         }
         let result = dispatch(&app, request.command).await;
         let packet = match result {
@@ -328,7 +355,8 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
             }).await?;
             Ok(view)
         }
-        Command::Hello | Command::Follow { .. } => Err(ApiError(
+        Command::ControlOrigin => as_value(control::binding(app, None).await?.0),
+        Command::Hello | Command::AttachControl { .. } | Command::Follow { .. } => Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid dispatcher command",
         )),
@@ -617,7 +645,7 @@ mod tests {
     #[test]
     fn handshake_contains_no_credentials_or_endpoints() {
         let (app, calls) = setup(false, true);
-        let value = serde_json::to_value(hello(&app)).unwrap();
+        let value = serde_json::to_value(hello(&app, false)).unwrap();
         assert_eq!(
             value["principal"],
             format!("unix:{}", aw_client::local::effective_uid().unwrap())

@@ -8,6 +8,24 @@ No HTTP client, model provider, agent loop, filesystem tool, SQLite or UI is a d
 
 See [owner contract](../../.agents/docs/LOCAL-OWNER.md) and [protocol](../../.agents/docs/LOCAL-PROTOCOL.md) for the Unix socket v1 surface.
 
+## Attach to a running Linux owner
+
+Start the owner with `aw agent --server-control --server-socket "$SOCKET"` and the Session and tools it will use. A native Rust client can discover its Agent and use the existing typed Jobs methods directly.
+
+```rust,no_run
+# #[cfg(target_os = "linux")]
+# async fn example(socket: &std::path::Path) -> aw_client::Result<()> {
+let mut owner = aw_client::Client::connect(socket).await?;
+let origin = owner.control_origin().await?;
+let mut client = owner.into_control(&origin).await?;
+let description = client.describe().await?;
+assert_eq!(description.origin_agent_ref, origin);
+# Ok(())
+# }
+```
+
+Save the original `AgentRef` with a resumable operation. On reconnect, pass that saved ref to `into_control`. The client checks the private socket, peer UID and owner instance before upgrading, and verifies the agreed origin against Control discovery. The available methods depend on the original Agent’s grants. The [runnable copy](../../examples/sdk-client/README.md#copy-a-finite-output-stream) uses the same path through the CLI.
+
 ## Typed control over existing stdio pipes
 
 `StdioClient` supports `describe`, Agent `list/get/edit/admission/access_list/access_set`, advertised `create`, direct `send`, advertised `jobs_list`, versioned `jobs_get` and keyed `jobs_cancel`, and read-only `operation` lookup. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
@@ -42,7 +60,7 @@ When `client.supports_binary_read()` is true, `client.jobs_read_binary(request).
 
 To acknowledge output, use `client.jobs_read_for_ack(request)` on an exact node when the host also advertises `jobs.ack`. Then use `client.jobs_ack(key, AckNodeRequest { node, boundary })` with `AckBoundary::Through` for processed bytes or `AckBoundary::Finish {}` to discard unread output from this consumer’s enrolled terminal streams. A Process has node 1. Resume a lost read at its original offset and recover a lost ACK through `client.operation(&key)`. [Consumer workflow](../../.agents/docs/SDK.md#acknowledge-output-after-processing-it)
 
-The [finite-copy example](../../examples/sdk-client/README.md#copy-a-finite-output-stream) uses a trusted stdio bridge to the original live owner. It copies bounded pages into SQLite, resumes after reconnect, and streams the completed bytes to stdout offline.
+The [finite-copy example](../../examples/sdk-client/README.md#copy-a-finite-output-stream) reaches the original live owner through a direct Linux socket, the stock `aw attach` bridge, or a trusted embedding’s stdio bridge. It copies bounded pages into SQLite, resumes after reconnect, and streams the completed bytes to stdout offline.
 
 For a host advertising `jobs.send`, call `client.jobs_send(key, SendJobRequest::Process { target, input, rev: None }).await?`. Use the Process root or an interactive Graph node with `ProcessInput::Text { text }`, and use a separate key with `ProcessInput::Eof {}` to close stdin. The original writer confirms an `applied` result. If the response is lost, inspect the original key. An `unknown` write may have reached the child in part. [Interactive input workflow](../../.agents/docs/SDK.md#send-text-or-eof-to-a-live-process)
 

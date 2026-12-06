@@ -154,8 +154,13 @@ enum Authority {
     Local(u32),
     LocalWeb,
 }
+#[cfg(target_os = "linux")]
+type LocalControl = Arc<aw_host::Control<crate::agent_jobs::Router>>;
+
 struct AppInner {
     local_owner_uid: Option<u32>,
+    #[cfg(target_os = "linux")]
+    local_control: Arc<tokio::sync::RwLock<Option<LocalControl>>>,
     owned_sessions_only: bool,
     authority: String,
     origin: String,
@@ -936,6 +941,49 @@ pub async fn serve_local_owner_origin<C>(
 where
     C: Future<Output = ()> + Send + 'static,
 {
+    serve_local_owner_with_options(
+        agent,
+        persistence,
+        LocalOwnerOptions {
+            workspace: options,
+            socket,
+            http,
+            browser_origin: configured_browser_origin,
+            control: None,
+        },
+        shutdown,
+    )
+    .await
+}
+
+/// Listener configuration for the existing same-user owner.
+#[cfg(target_os = "linux")]
+pub struct LocalOwnerOptions<'a> {
+    pub workspace: Option<WorkspaceOptions>,
+    pub socket: &'a std::path::Path,
+    pub http: Option<SocketAddr>,
+    pub browser_origin: Option<String>,
+    /// Original Store, Unix principal and Agent. Enables the finite Control socket profile.
+    pub control: Option<Arc<aw_host::Control<crate::agent_jobs::Router>>>,
+}
+
+#[cfg(target_os = "linux")]
+pub async fn serve_local_owner_with_options<C>(
+    agent: Agent,
+    persistence: Option<PersistentSession>,
+    options: LocalOwnerOptions<'_>,
+    shutdown: C,
+) -> Result<()>
+where
+    C: Future<Output = ()> + Send + 'static,
+{
+    let LocalOwnerOptions {
+        workspace: options,
+        socket,
+        http,
+        browser_origin: configured_browser_origin,
+        control,
+    } = options;
     let uid = aw_client::local::effective_uid().map_err(|e| Error::Config(e.to_string()))?;
     if agent.actor().as_str() != format!("unix:{uid}") {
         return Err(Error::Denied(
@@ -974,6 +1022,24 @@ where
         Some(browser.clone()),
         Some(uid),
     )?;
+    if let Some(control) = control {
+        let agent = app.0.session.agent.lock().await;
+        let bound = app
+            .0
+            .session
+            .store
+            .as_ref()
+            .zip(agent.execution_binding())
+            .is_some_and(|(store, origin)| {
+                control.is_bound_to(store, agent.actor(), origin.canonical_ref())
+            });
+        if !bound {
+            return Err(Error::Denied(
+                "finite Control must belong to this Store, Unix principal and Agent",
+            ));
+        }
+        *app.0.local_control.write().await = Some(control);
+    }
     eprintln!("aw owner: {} · unix:{uid}", socket.display());
     eprintln!("Attach uses explicitly configured OWNER accounts/tools; no client credentials are uploaded or inferred.");
     if listener.is_some() {
@@ -1025,6 +1091,8 @@ where
     if let Some(token) = &lock(&app.0.session.state).cancel {
         token.cancel();
     }
+    // Joined ownership includes Control work whose client disconnected during dispatch.
+    app.0.local_control.write().await.take();
     shutdown_surfaces(&app).await;
     let until = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1272,6 +1340,8 @@ fn application_scoped(
     let state = AppState(
         Arc::new(AppInner {
             local_owner_uid,
+            #[cfg(target_os = "linux")]
+            local_control: Arc::default(),
             owned_sessions_only,
             authority: browser.authority,
             origin: browser.origin,
@@ -3330,6 +3400,9 @@ async fn change_view_with_membership(
         None
     };
     let owned = app.0.owned_sessions_only;
+    // Serialize changes to the execution binding with original-owner socket calls.
+    #[cfg(target_os = "linux")]
+    let mut local_control = app.0.local_control.write().await;
     let (next, view, saved) = store_work(move || {
         if let ViewChange::Open(ref session, _) = change {
             if owned && !allow_explicit_member && store.session(&actor, session)?.owner != actor {
@@ -3365,7 +3438,18 @@ async fn change_view_with_membership(
     let shared_read_only = allow_explicit_member && view.session.owner != next.actor;
     let shared_history = shared_read_only.then(|| view.history.clone());
     if !shared_read_only {
-        next.apply(&mut agent).map_err(api_error)?;
+        #[cfg(target_os = "linux")]
+        let original = local_control
+            .as_ref()
+            .and(agent.execution_binding())
+            .cloned();
+        let applied = next.apply(&mut agent);
+        // Even a failed load can replace the Agent. Retire the exact original binding.
+        #[cfg(target_os = "linux")]
+        if local_control.is_some() && original.as_ref() != agent.execution_binding() {
+            *local_control = None;
+        }
+        applied.map_err(api_error)?;
     }
     *lock(&app.0.session.persistence) = Some(next);
     let snapshot = if let Some(history) = shared_history {

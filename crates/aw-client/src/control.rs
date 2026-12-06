@@ -1,9 +1,8 @@
-//! Typed control v2 over the existing durable host's stdio JSONL connection.
+//! Typed Control v2 over trusted host pipes or an upgraded local owner socket.
 //!
-//! The embedding application supplies pipes to an explicitly selected, trusted
-//! host. This module neither starts an owner nor authenticates arbitrary streams.
-//! The server binds caller and current Agent; requests contain no authority fields.
-//! Unix-socket v1 and its framing remain a separate, unchanged transport.
+//! An embedding supplies authenticated streams. On Linux, `Client::into_control`
+//! upgrades an existing same-user connection after checking its owner and exact Agent.
+//! The server binds each request to the caller and current Agent.
 //!
 //! One call may be in flight. Cancelling a call, a timeout, malformed output, or
 //! transport loss closes both pipes without retrying. A lost mutation response

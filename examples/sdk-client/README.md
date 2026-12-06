@@ -12,13 +12,18 @@ This accesses the existing owner's configured accounts and history. It is not a 
 
 The `copy_finite` example copies a finite node’s output into an application-owned SQLite database. It reads one 16 KiB page by default. Use `--pages N` to drain up to N pages on the same attachment. Pass a root returned by `jobs.list` to `jobs.get`. From the returned Process view, select `job.node(1)?`. For a Graph, select the node that produced the stream. Choose `stdout`, `stderr`, or `result` according to the node's available streams.
 
+Start the Linux owner with `aw agent --server-control --server-socket "$SOCKET"` and its usual Session, provider and tool options. Use an absolute socket path inside a private, user-owned directory. For a shell Process, select the original Bash tool grant. In another terminal, discover the Agent once and save its ref with the node ref for reconnects.
+
 ```sh
 scripts/aw-cargo build --locked -p aw-owner-client-example --example copy_finite
 copy=target/debug/examples/copy_finite
-"$copy" --pages 64 "$COPY_DB" "$HOST_CALLER" "$ORIGIN_AGENT_REF" "$NODE_REF" stdout -- "$CONTROL_BRIDGE"
+origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+"$copy" --pages 64 "$COPY_DB" "$HOST_CALLER" "$origin" "$NODE_REF" stdout --socket "$SOCKET"
 ```
 
-`COPY_DB` is a dedicated file in your application’s private directory. Use a new file for a new stream, or the same copy database to resume. `CONTROL_BRIDGE` is an executable supplied by the embedding that connects its stdin and stdout to the existing Control v2 owner. Pass any bridge arguments after the executable. `HOST_CALLER` is your stable label for that trusted host and principal. The example also binds the copy to the Agent origin, exact node, and named stream. Copying more output requires the original live JobManager and its retained bytes. A new `aw rpc --session-id` process can look up a stored ACK but cannot reopen another process's finite spool.
+The direct SDK connection reaches the running JobManager. Programs using stdio can use `-- aw attach --server-socket "$SOCKET" --attach-control-stdio "$origin"` in place of `--socket "$SOCKET"`. Both paths leave the owner running on disconnect. A trusted embedding can also supply its own bridge. A Session or branch switch that replaces the executing Agent retires the old Control binding.
+
+`COPY_DB` is a dedicated file in your application’s private directory. Use a new file for a new stream, or the same copy database to resume. `HOST_CALLER` is your stable label for that trusted host and principal. Copying more output requires the original JobManager and its retained bytes. A restarted owner of the original Store can still recover a saved ACK.
 
 Run the same command again to continue from the saved raw-byte offset. Each page commits its bytes, ending offset, and ACK key together before the consumer asks the owner to acknowledge that prefix. A bounded run stops early when it catches up to a live writer or finishes the stream. After a lost reply, it looks up the saved key through `operations.get`. If no receipt is visible, verify the original connection and authority. To submit just the saved ACK, use `--retry-ack` in place of `--pages N`, with the same database, scope and bridge. A failed or uncertain receipt keeps the checkpoint available for inspection.
 
@@ -28,9 +33,11 @@ When the writer has finished and all bytes are copied, export the raw stream to 
 "$copy" --export "$COPY_DB" > copied.bin
 ```
 
-To run the Linux end-to-end example from this checkout, build it as above and run the following test with Bash and Python 3 on `PATH`. It starts the original Process and its stdio bridge locally.
+To exercise the stock Linux owner and both client paths, build the example as above and run the following with Bash and Python 3 on `PATH`. The first test starts a local fixture provider and a real `aw agent`. The second exercises lost ACK replies and cold Store recovery.
 
 ```sh
+scripts/aw-cargo build --locked -p aw-cli --bin aw
+python3 examples/sdk-client/test_owner_copy.py --aw target/debug/aw --copy "$copy"
 AW_COPY_FINITE_EXAMPLE="$PWD/$copy" scripts/aw-cargo test --locked -p aw-cli \
   --features client,mcp-server --test jobs_list copy_finite:: -- --ignored
 ```

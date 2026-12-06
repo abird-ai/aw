@@ -714,6 +714,10 @@ pub(crate) struct WebCliArgs {
 pub(crate) struct OwnerCliArgs {
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// Allow same-user clients to attach to this Agent's finite Jobs Control profile.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long = "server-control")]
+    server_control: bool,
     #[arg(long)]
     serve_web: bool,
     #[arg(long = "device-link")]
@@ -747,6 +751,8 @@ impl Default for OwnerCliArgs {
     fn default() -> Self {
         Self {
             socket: None,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control: false,
             serve_web: false,
             device_links: Vec::new(),
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1156,6 +1162,8 @@ pub(crate) struct RunArgs {
     app_mode: AppModeArg,
     tui_mode_override: Option<config::TuiMode>,
     socket: Option<PathBuf>,
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control: bool,
     serve_web: bool,
     device_links: Vec<PathBuf>,
     #[cfg(all(feature = "net", feature = "web"))]
@@ -1306,6 +1314,8 @@ impl RunArgs {
             app_mode: AppModeArg::Agent,
             tui_mode_override: None,
             socket: owner.socket,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control: owner.server_control,
             serve_web: owner.serve_web,
             device_links: owner.device_links,
             #[cfg(all(feature = "net", feature = "web"))]
@@ -3062,6 +3072,19 @@ fn run_agent_with_shell_containment(
                         .expect("durable agent directory")
                         .join("owner.sock")
                 });
+                let owner_options = aw::web::LocalOwnerOptions {
+                    workspace,
+                    socket: &owner_socket,
+                    http,
+                    browser_origin: args.browser_origin.clone(),
+                    control: if args.server_control {
+                        Some(host.control_port.take().ok_or(Error::Denied(
+                            "--server-control requires the original durable SQLite Agent",
+                        ))?)
+                    } else {
+                        None
+                    },
+                };
                 #[cfg(feature = "net")]
                 let remote_control = if let (Some(peer), Some(room), Some(rendezvous)) = (
                     args.remote_control_peer.clone(),
@@ -3164,13 +3187,10 @@ fn run_agent_with_shell_containment(
                             let token = stop.clone();
                             tasks.push(tokio::spawn(async move { listener.run(token).await }));
                         }
-                        let result = aw::web::serve_local_owner_origin(
+                        let result = aw::web::serve_local_owner_with_options(
                             agent,
                             host.persistent,
-                            workspace,
-                            &owner_socket,
-                            http,
-                            args.browser_origin.clone(),
+                            owner_options,
                             interrupt(),
                         )
                         .await;
@@ -3197,13 +3217,10 @@ fn run_agent_with_shell_containment(
                     }
                     #[cfg(not(feature = "device"))]
                     {
-                        let result = aw::web::serve_local_owner_origin(
+                        let result = aw::web::serve_local_owner_with_options(
                             agent,
                             host.persistent,
-                            workspace,
-                            &owner_socket,
-                            http,
-                            args.browser_origin.clone(),
+                            owner_options,
                             interrupt(),
                         )
                         .await;

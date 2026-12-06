@@ -28,6 +28,8 @@ The shared owner reuses the existing application handlers and `Agent::prompt_as`
 
 Ordinary `aw`, `--workspace` and `aw web` remain distinct existing launch paths. No socket/client machinery is initialized on their minimal native path. `serve` starts a Unix listener explicitly and is foreground; TCP is started only with `--serve-web`. No background service is installed and a dropped terminal that kills the foreground owner is not process persistence. Use an explicitly chosen service manager/tmux on the host when needed.
 
+For [finite Jobs attachment](LOCAL-PROTOCOL.md#finite-jobs-over-the-same-user-socket), start `aw agent --server-control --server-socket PATH` with the original Agent’s tool configuration. This opt-in adds a bounded Control profile to the existing private Unix socket. A connected Rust client or the stock `aw attach` bridge can resume output and recover an ACK at that owner.
+
 ## Identity and pairing
 
 The owner and native peer are both the verified effective Unix UID on the same Linux machine. Socket parent/private mode plus kernel `SO_PEERCRED` checks reject other UIDs, not malicious code already running under the same UID. Root/kernel compromise, user namespace remapping, transferred descriptors and SSH/proxy forwarders are not solved by attaching a username to JSON. Only deploy this slice for trusted same-user local processes.

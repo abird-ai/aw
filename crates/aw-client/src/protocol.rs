@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u16 = 1;
+/// Hello capability for an exclusive transition from this protocol to bound Control v2.
+pub const CONTROL_V2: &str = "control-v2";
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
@@ -21,6 +23,12 @@ pub struct Request {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Hello,
+    /// Inspect the currently available local Control origin without upgrading.
+    ControlOrigin,
+    /// Upgrade this verified connection for the owner's exact Agent origin.
+    AttachControl {
+        origin: aw_control::AgentRef,
+    },
     Snapshot,
     Context {
         expected_revision: u64,
@@ -194,6 +202,13 @@ pub enum Packet {
     End {
         reason: String,
     },
+}
+
+/// The owner's canonical origin at inspection or a successful Control upgrade.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlAttachment {
+    pub origin: aw_control::AgentRef,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

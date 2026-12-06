@@ -379,18 +379,14 @@ impl<W: Write> Emitter<W> {
         Ok(())
     }
     fn control_response(&mut self, response: &aw_control::Response) -> Result<()> {
-        let encoded = serde_json::to_vec(response)
-            .map_err(|_| Error::Protocol("control response encoding failed"))?;
-        if encoded.len().saturating_add(1) > MAX_FRAME_BYTES {
-            return Err(Error::Limit("control response exceeds frame bound"));
-        }
+        let mut encoded = Vec::new();
+        encode_control_response(response, &mut encoded)?;
         self.writer.write_all(&encoded)?;
-        self.writer.write_all(b"\n")?;
         self.writer.flush()?;
         if self.diagnostics {
             eprintln!(
                 "aw control v2: response_bytes={} data=redacted",
-                encoded.len()
+                encoded.len() - 1
             );
         }
         Ok(())
@@ -747,6 +743,87 @@ fn dispatch_control(
         .block_on(port.dispatch_async(request))
 }
 
+/// Write a bounded Control response including its required JSONL delimiter.
+pub(crate) fn encode_control_response(
+    response: &aw_control::Response,
+    bytes: &mut Vec<u8>,
+) -> Result<()> {
+    bytes.clear();
+    serde_json::to_writer(&mut *bytes, response)
+        .map_err(|_| Error::Protocol("control response encoding failed"))?;
+    if bytes.len() >= MAX_FRAME_BYTES {
+        return Err(Error::Limit("control response exceeds frame bound"));
+    }
+    bytes.push(b'\n');
+    Ok(())
+}
+
+/// A v2 frame admitted against this connection's transport ID budget.
+pub(crate) enum ControlFrame {
+    Request(aw_control::Request),
+    Rejected {
+        response: aw_control::Response,
+        exhausted: bool,
+    },
+}
+
+impl ControlFrame {
+    pub(crate) fn decode(bytes: &[u8], seen: &mut BTreeSet<String>) -> Option<Self> {
+        use aw_control::{ErrorCode, IncomingError};
+        let incoming = match aw_control::decode_incoming(bytes) {
+            Ok(request) => Ok(request),
+            Err(IncomingError::Unsupported(id)) => Err(id),
+            Err(IncomingError::Invalid(_)) => return None,
+        };
+        let id = match &incoming {
+            Ok(request) => &request.id,
+            Err(id) => id,
+        };
+        let reject = |code, message, exhausted| Self::Rejected {
+            response: reject_control(id.clone(), code, message),
+            exhausted,
+        };
+        if seen.contains(id.as_str()) {
+            return Some(reject(
+                ErrorCode::InvalidArgument,
+                "duplicate request ID",
+                false,
+            ));
+        }
+        if seen.len() >= MAX_IDS {
+            return Some(reject(
+                ErrorCode::LimitExceeded,
+                "request ID budget exhausted",
+                true,
+            ));
+        }
+        seen.insert(id.as_str().to_owned());
+        Some(match incoming {
+            Ok(request) => Self::Request(request),
+            Err(id) => Self::Rejected {
+                response: reject_control(
+                    id,
+                    ErrorCode::Unsupported,
+                    "control method not implemented",
+                ),
+                exhausted: false,
+            },
+        })
+    }
+}
+
+pub(crate) fn reject_control(
+    id: aw_control::RequestId,
+    code: aw_control::ErrorCode,
+    message: &'static str,
+) -> aw_control::Response {
+    aw_control::Response::error(
+        id,
+        aw_control::ControlError::new(code, message, aw_control::EffectState::NotStarted)
+            .expect("bounded static control error"),
+    )
+}
+
 fn stdin_reader<R: Read + Send + 'static>(
     input: R,
     tx: mpsc::SyncSender<Inbound>,
@@ -769,61 +846,35 @@ fn stdin_reader<R: Read + Send + 'static>(
         // Control v2 shares the original connection ID budget with v1. Decode
         // original bytes so duplicate/unknown fields cannot disappear through
         // an intermediate JSON Value before a mutation reaches its owner.
-        if !line.1 {
-            let incoming = match aw_control::decode_incoming(&line.0) {
-                Ok(request) => Some(Ok(request)),
-                Err(aw_control::IncomingError::Unsupported(id)) => Some(Err(id)),
-                Err(aw_control::IncomingError::Invalid(_)) => None,
-            };
-            if let Some(incoming) = incoming {
-                use aw_control::{ControlError, EffectState, ErrorCode, Response};
-                let id = match &incoming {
-                    Ok(request) => &request.id,
-                    Err(id) => id,
-                };
-                let (rejection, exhausted) = if seen.contains(id.as_str()) {
-                    (
-                        Some((ErrorCode::InvalidArgument, "duplicate request ID")),
-                        false,
-                    )
-                } else if seen.len() >= MAX_IDS {
-                    (
-                        Some((ErrorCode::LimitExceeded, "request ID budget exhausted")),
-                        true,
-                    )
-                } else {
-                    seen.insert(id.as_str().to_owned());
-                    (None, false)
-                };
-                let error = |id, code, message| {
-                    Response::error(
-                        id,
-                        ControlError::new(code, message, EffectState::NotStarted)
-                            .expect("bounded static control error"),
-                    )
-                };
-                let response = if let Some((code, message)) = rejection {
-                    error(id.clone(), code, message)
-                } else {
-                    match (incoming, &ports.control) {
-                        (Ok(request), Some(port)) => {
+        let control_frame = if line.1 {
+            None
+        } else {
+            ControlFrame::decode(&line.0, &mut seen)
+        };
+        if let Some(frame) = control_frame {
+            let (response, exhausted) = match frame {
+                ControlFrame::Request(request) => (
+                    match &ports.control {
+                        Some(port) => {
                             dispatch_control(port.as_ref(), &mut control_runtime, request)
                         }
-                        (Ok(request), None) => error(
+                        None => reject_control(
                             request.id,
-                            ErrorCode::Unsupported,
+                            aw_control::ErrorCode::Unsupported,
                             "control v2 unavailable on this host",
                         ),
-                        (Err(id), _) => {
-                            error(id, ErrorCode::Unsupported, "control method not implemented")
-                        }
-                    }
-                };
-                if tx.send(Inbound::ControlResult(response)).is_err() || exhausted {
-                    break;
-                }
-                continue;
+                    },
+                    false,
+                ),
+                ControlFrame::Rejected {
+                    response,
+                    exhausted,
+                } => (response, exhausted),
+            };
+            if tx.send(Inbound::ControlResult(response)).is_err() || exhausted {
+                break;
             }
+            continue;
         }
         let mut parsed = if line.1 {
             Inbound::Invalid

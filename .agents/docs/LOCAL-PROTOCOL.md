@@ -1,5 +1,11 @@
 # Local owner protocol — Phase 7
 
+## Finite Jobs over the same-user socket
+
+`aw agent --server-control` offers the `control-v2` capability on its existing Linux owner socket. A client completes the usual v1 Hello, peer UID and owner-instance checks. Native `control_origin` returns the currently bound Agent ref. Native `attach_control` accepts that exact `origin` and echoes it in the v1 result. Only after that result does the connection switch to ordered Control v2 JSONL with the usual `aw.rpc` greeting. Ordinary v1 connections continue to use length-prefixed frames.
+
+The client can use `aw attach --server-socket PATH --attach-control-origin` to discover the Agent and `--attach-control-stdio ORIGIN` for the bridge. The owner checks that the Control port belongs to its live Store, Unix principal and executing Agent. The client supplies the saved origin on reconnect. The endpoint advertises the supported subset of `system.describe`, `jobs.list`, finite-root `jobs.get`, `jobs.read`, `jobs.ack` and `operations.get`. Receipt lookup uses the existing caller/origin rules across operation types. A shared view switch to another Session or branch retires the binding. Reconnects recheck the live owner, authority and exact origin. [Rust SDK and runnable binary copy](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
+
 ## Phase 8 nonbreaking control-protocol note
 
 The native client protocol remains version1. The existing permitted account list may now include an explicit personal-device Bridge; prompt selection already carries account/model. No client endpoint/key/actor mutation field is added. The device inference protocol is a distinct authenticated bounded connection with its own version/schema, not a raw escape hatch in `Prompt`. Native attach still loads no local provider configuration; `aw device run` is the separate explicit worker. [Device protocol](DEVICE-PROTOCOL.md).

@@ -1,0 +1,204 @@
+//! Control-only JSONL after the local owner handshake. Each attachment remains pinned to its origin.
+use super::*;
+use crate::headless::{encode_control_response, reject_control, ControlFrame, Emitter};
+use aw_control::{
+    AgentRef, Call, DescribeRequest, ErrorCode, JobTarget, Method, Outcome,
+    Request as ControlRequest, RequestId, Response as ControlResponse, ResultValue,
+};
+use std::collections::BTreeSet;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+const METHODS: [Method; 6] = [
+    Method::SystemDescribe,
+    Method::JobsList,
+    Method::JobsGet,
+    Method::JobsRead,
+    Method::JobsAck,
+    Method::OperationsGet,
+];
+
+pub(super) async fn binding(
+    app: &AppState,
+    expected: Option<&AgentRef>,
+) -> ApiResult<(protocol::ControlAttachment, bool)> {
+    let unavailable = || ApiError(StatusCode::CONFLICT, "local Control binding unavailable");
+    let binding = app.0.local_control.clone().read_owned().await;
+    let app = app.clone();
+    let expected = expected.cloned();
+    tokio::task::spawn_blocking(move || {
+        let control = binding
+            .as_ref()
+            .filter(|control| {
+                auth_alive(&app)
+                    && expected
+                        .as_ref()
+                        .is_none_or(|id| id.as_str() == control.origin_agent_ref())
+            })
+            .ok_or_else(unavailable)?;
+        let request = ControlRequest::new(
+            RequestId::new("local-binding").expect("static ID"),
+            Call::SystemDescribe(DescribeRequest {}),
+            None,
+        )
+        .expect("valid discovery request");
+        let Outcome::Result(ResultValue::SystemDescribe(description)) =
+            control.dispatch(request).outcome
+        else {
+            return Err(unavailable());
+        };
+        let binary = description.capabilities.supports(Method::JobsRead)
+            && control.supports_finite_binary_read();
+        Ok((
+            protocol::ControlAttachment {
+                origin: description.origin_agent_ref,
+            },
+            binary,
+        ))
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+pub(super) async fn serve(
+    app: &AppState,
+    mut socket: UnixStream,
+    origin: AgentRef,
+    binary: bool,
+) -> aw_client::Result<()> {
+    let mut output = Vec::new();
+    Emitter::new(&mut output)
+        .emit(
+            "hello",
+            None,
+            serde_json::json!({
+                "protocol": "aw.rpc", "version": crate::headless::VERSION, "transport": "stdio",
+                "capabilities": {"control_v2":true, "jobs_read_base64":binary}
+            }),
+        )
+        .map_err(|_| aw_client::Error::Protocol("cannot encode Control greeting"))?;
+    let (read, mut write) = socket.split();
+    let mut read = BufReader::new(read);
+    let mut line = Vec::new();
+    let mut seen = BTreeSet::new();
+    write_frame(&mut write, &output).await?;
+    loop {
+        line.clear();
+        // Limit before reading through a newline; a partial/oversized command closes the connection.
+        let mut bounded = (&mut read).take(aw_control::MAX_REQUEST_BYTES as u64);
+        let size = tokio::select! {
+            _ = app.0.shutdown.cancelled() => return Ok(()),
+            size = tokio::time::timeout(IDLE_TIMEOUT, bounded.read_until(b'\n', &mut line)) =>
+                size.map_err(|_| aw_client::Error::Timeout)??,
+        };
+        if size == 0 {
+            return Ok(());
+        }
+        if line.last() != Some(&b'\n') {
+            return Err(aw_client::Error::Protocol(
+                "incomplete or oversized Control command",
+            ));
+        }
+        let (response, stop) = match ControlFrame::decode(&line, &mut seen) {
+            Some(ControlFrame::Request(request)) => (dispatch(app, &origin, request).await, false),
+            Some(ControlFrame::Rejected {
+                response,
+                exhausted,
+            }) => (response, exhausted),
+            None => return Err(aw_client::Error::Protocol("invalid Control command")),
+        };
+        encode_control_response(&response, &mut output)
+            .map_err(|_| aw_client::Error::Protocol("cannot encode Control response"))?;
+        write_frame(&mut write, &output).await?;
+        if stop {
+            return Ok(());
+        }
+    }
+}
+
+async fn write_frame(
+    writer: &mut tokio::net::unix::WriteHalf<'_>,
+    bytes: &[u8],
+) -> aw_client::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(bytes))
+        .await
+        .map_err(|_| aw_client::Error::Timeout)??;
+    Ok(())
+}
+
+async fn dispatch(app: &AppState, origin: &AgentRef, request: ControlRequest) -> ControlResponse {
+    // View replacement takes the matching write lock. Hold the original binding through its
+    // operation, including the final disclosure check, but never while writing to the client.
+    let binding = app.0.local_control.clone().read_owned().await;
+    let Some(control) = binding
+        .as_ref()
+        .filter(|control| auth_alive(app) && origin.as_str() == control.origin_agent_ref())
+    else {
+        return reject_control(
+            request.id,
+            ErrorCode::Unavailable,
+            "original local Control binding unavailable",
+        );
+    };
+    if !METHODS.contains(&request.method())
+        || matches!(&request.call, Call::JobsGet(get) if !matches!(get.target, JobTarget::Finite(_)))
+    {
+        return reject_control(
+            request.id,
+            ErrorCode::Unsupported,
+            "operation outside local finite Job profile",
+        );
+    }
+    let id = request.id.clone();
+    let mut response = if matches!(&request.call, Call::JobsGet(get) if get.wait_ms > 0) {
+        // This observation is detachable; its wait never occupies a blocking worker.
+        tokio::select! {
+            response = control.dispatch_async(request) => response,
+            _ = app.0.shutdown.cancelled() => reject_control(id, ErrorCode::Unavailable, "local owner stopped"),
+        }
+    } else {
+        let app = app.clone();
+        let mutating = request.call.is_mutating();
+        // Moving the guard into the worker keeps accepted reads/ACKs fenced even when the
+        // transport disappears. The existing connection limit bounds queued work.
+        tokio::task::spawn_blocking(move || {
+            if !auth_alive(&app) {
+                return reject_control(request.id, ErrorCode::Unavailable, "local owner stopped");
+            }
+            binding
+                .as_ref()
+                .expect("checked binding held")
+                .dispatch(request)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            if mutating && error.is_panic() {
+                ControlResponse::error(
+                    id,
+                    aw_control::ControlError::new(
+                        ErrorCode::UnknownOutcome,
+                        "local Control worker stopped; inspect original custody",
+                        aw_control::EffectState::Unknown,
+                    )
+                    .expect("bounded static error"),
+                )
+            } else {
+                reject_control(
+                    id,
+                    ErrorCode::Unavailable,
+                    "local Control worker unavailable",
+                )
+            }
+        })
+    };
+    if let Outcome::Result(ResultValue::SystemDescribe(description)) = &mut response.outcome {
+        // Every bound FiniteJobsRuntime implements both list and status. A base Agent-only
+        // jobs.get does not give this projection a finite status reader.
+        let finite = description.capabilities.supports(Method::JobsList);
+        description.capabilities.methods.retain(|name| {
+            METHODS
+                .iter()
+                .any(|method| (*method != Method::JobsGet || finite) && name == method.as_str())
+        });
+    }
+    response
+}

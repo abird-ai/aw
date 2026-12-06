@@ -60,6 +60,13 @@ fn hello() -> Hello {
     }
 }
 async fn serve_hello(socket: &mut tokio::net::UnixStream, reader: &mut framing::Reader) {
+    reply_hello(socket, reader, hello()).await
+}
+async fn reply_hello(
+    socket: &mut tokio::net::UnixStream,
+    reader: &mut framing::Reader,
+    hello: Hello,
+) {
     let first: Request = reader
         .next(socket, MAX_REQUEST_BYTES)
         .await
@@ -72,7 +79,7 @@ async fn serve_hello(socket: &mut tokio::net::UnixStream, reader: &mut framing::
             version: VERSION,
             id: 1,
             packet: Packet::Result {
-                value: serde_json::to_value(hello()).unwrap(),
+                value: serde_json::to_value(hello).unwrap(),
             },
         },
         MAX_RESPONSE_BYTES,
@@ -362,8 +369,61 @@ async fn verified_peer_handshake_and_snapshot() {
         .unwrap();
     });
     let mut c = Client::connect(&d.socket()).await.unwrap();
+    // A legacy hello declines the upgrade locally; ordinary v1 calls still work.
+    assert!(matches!(c.control_origin().await, Err(Error::Protocol(_))));
     let v: Value = c.call(Command::Accounts).await.unwrap();
     assert_eq!(v["fixture"], true);
+    task.await.unwrap();
+}
+#[tokio::test]
+async fn control_upgrade_rejects_a_different_origin_before_exposing_the_stream() {
+    use aw_client::contracts::AgentRef;
+    let origin = AgentRef::new("/d:local/i:me/p:project/a:root").unwrap();
+    let other = AgentRef::new("/d:local/i:me/p:project/a:other").unwrap();
+    let d = Dir::new();
+    let bound = local::BoundSocket::bind(&d.socket()).unwrap();
+    let expected = origin.clone();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = bound.listener.accept().await.unwrap();
+        let mut reader = framing::Reader::new();
+        let mut h = hello();
+        h.capabilities.push(CONTROL_V2.into());
+        reply_hello(&mut socket, &mut reader, h).await;
+        let request: Request = reader
+            .next(&mut socket, MAX_REQUEST_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            request.expected_instance.as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        assert!(matches!(request.command, Command::AttachControl { origin } if origin == expected));
+        framing::write(
+            &mut socket,
+            &Response {
+                version: VERSION,
+                id: request.id,
+                packet: Packet::Result {
+                    value: json!({"origin":other}),
+                },
+            },
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+        .unwrap();
+        // No Control request was sent after the mismatched native acknowledgement.
+        assert!(reader
+            .next::<_, Request>(&mut socket, MAX_REQUEST_BYTES)
+            .await
+            .unwrap()
+            .is_none());
+    });
+    let client = Client::connect(&d.socket()).await.unwrap();
+    assert!(matches!(
+        client.into_control(&origin).await,
+        Err(Error::Protocol(_))
+    ));
     task.await.unwrap();
 }
 #[tokio::test]
