@@ -12,6 +12,7 @@ default = []
 native-ui = ["harness", "aw-agent-core/native-ui"]
 pipeline-strategy = ["harness", "dep:aw-store", "aw-store/pipelines"]
 harness = ["dep:aw-control"]
+model-tools = ["service", "aw-control/schema", "dep:serde_json"]
 service = ["dep:aw-store", "dep:aw-control", "dep:tokio"]
 sessions = ["dep:aw-session"]
 source-effects = ["dep:aw-store", "dep:aw-platform", "dep:tokio", "dep:serde_json"]
@@ -46,3 +47,8 @@ tokio = { version = "=1.48.0", default-features = false, features = ["rt", "macr
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[[example]]
+name = "plan_work_review"
+required-features = ["pipeline-strategy"]
+test = true

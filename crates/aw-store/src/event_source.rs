@@ -310,6 +310,7 @@ pub(crate) fn emit_system_events(
     Ok(Some(event_rev))
 }
 
+#[cfg(test)]
 pub(crate) fn legacy_delivery_admission_open(
     connection: &Connection,
     source_ref: &str,

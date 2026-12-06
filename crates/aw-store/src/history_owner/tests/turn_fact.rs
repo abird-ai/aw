@@ -237,7 +237,12 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
             .unwrap()
             .rev
     };
+    let inherited = || {
+        inherited_outcome_in(&store.connection().unwrap(), &reader, &d.id, &fork.id, 1)
+            .unwrap()
+    };
     let added = members(std::slice::from_ref(&reader), group.rev);
+    assert_eq!(inherited().unwrap().0, Outcome::Completed);
     let original = fact(&store, &owner, &source_ref, &source_ref, 1).unwrap();
     let redacted = get().unwrap();
     assert_eq!(redacted.history_fact_id, original.history_fact_id);
@@ -279,9 +284,14 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
     );
     store.grant(&owner, &s.id, &reader, Some(false)).unwrap();
     assert_eq!(get().unwrap().provenance, original.provenance);
+    let before_revoke = inherited().unwrap().1;
     let removed = members(&[], added);
     unavailable(get()); // source access cannot replace destination authority
+    assert_eq!(inherited(), None);
     members(std::slice::from_ref(&reader), removed);
+    let (snapshot, after_regrant) = inherited().unwrap();
+    assert_eq!(snapshot, Outcome::Completed);
+    assert_ne!(before_revoke, after_regrant);
     assert_eq!(get().unwrap().provenance, original.provenance);
     store.grant(&owner, &s.id, &reader, None).unwrap();
     assert_eq!(get().unwrap(), redacted);

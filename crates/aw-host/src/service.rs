@@ -23,11 +23,12 @@ use aw_store::SessionStore;
 use aw_tools::execution_ref::ExecutionRef;
 
 pub mod control;
+pub mod events;
+pub mod sources;
 pub mod execution;
 pub mod harnesses;
 pub mod inputs;
 pub mod lifecycle;
-pub mod observations;
 pub mod operations;
 mod request;
 pub use request::ScopedCall;
@@ -37,7 +38,8 @@ pub use aw_store::{
     AgentCancelReceipt, AgentCreateAccess, AgentCreateAccessGrant, AgentCreateRequest,
     AgentInputAdd, AgentInputEdit, AgentInputIntent, AgentInputPlanItem, AgentInputPlanSnapshot,
     AgentInputSendControl, AgentLifecycle, AgentPermissions, AgentSandboxSelection, AgentSnapshot,
-    PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget, SessionBinding,
+    PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget, SendReceiptMetadata,
+    SessionBinding,
 };
 pub use aw_store::{
     AgentCreateReceipt, AgentCreateState, AgentTurnResult, AgentTurnView, HostOperationReceipt,
@@ -47,13 +49,11 @@ pub use aw_store::{
     AgentInputMutationOperation, AgentInputMutationReceipt, AgentInputMutationState,
     AgentInputPlanView, AgentInputSummary, AgentInputText,
 };
-pub use aw_store::{ObservationOutcome, ObservationValue};
 pub use control::{Control, HarnessActivator};
 pub use execution::{AgentExecutionOwner, Jobs};
 pub use harnesses::{HarnessResolver, Harnesses, NativeHarnessPreparation};
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
 pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig, AgentCreator};
-pub use observations::Observations;
 pub use operations::Operations;
 
 /// Reusable native service over the host's existing durable Store.

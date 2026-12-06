@@ -2,9 +2,7 @@
 //! JobManager/Process owner; they do not create a second scheduler or store.
 
 use crate::{
-    agent_jobs::{
-        AgentJobCancel, AgentJobGet, AgentJobRead, AgentJobSend, AgentSendInput, AgentSendMode,
-    },
+    agent_jobs::{AgentJobCancel, AgentJobRead, AgentJobSend, AgentSendInput, AgentSendMode},
     finite_job_ack::{FiniteJobAckThrough, FiniteJobFinish},
     finite_job_cancel::FiniteJobCancel,
     finite_job_get::JobsGet,
@@ -23,7 +21,7 @@ use aw_tools::{
     filesystem::job_manager::{OutputPosition, OutputStream},
     job_event::{EventRule, EventRuleSet, JobEventKind, JobWakeMode},
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::sync::Arc;
 
 pub(crate) fn job_reference(reference: &str) -> Result<&str> {
@@ -76,7 +74,6 @@ pub(crate) enum JobsKind {
     Ack,
     Send,
     Cancel,
-    Subscribe,
 }
 
 #[derive(Clone)]
@@ -90,28 +87,6 @@ impl JobsTool {
         Self { runtime, kind }
     }
 
-    fn object<'a>(
-        arguments: &'a Value,
-        allowed: &[&str],
-    ) -> Result<&'a serde_json::Map<String, Value>> {
-        let object = arguments
-            .as_object()
-            .ok_or(Error::Denied("jobs_* arguments must be an object"))?;
-        if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-            return Err(Error::Denied("unknown jobs_* argument"));
-        }
-        Ok(object)
-    }
-
-    fn reference(arguments: &Value, default_current: bool) -> Result<&str> {
-        let reference = match arguments.get("ref") {
-            None | Some(Value::Null) if default_current => ".",
-            Some(Value::String(reference)) => reference.as_str(),
-            _ => return Err(Error::Denied("jobs_* requires a valid ref")),
-        };
-        job_reference(reference)
-    }
-
     fn anchor(reference: Option<&str>, scope: Option<ListScope>) -> Result<Option<ListAnchor<'_>>> {
         Ok(match scope {
             None if reference.is_none() => None,
@@ -119,24 +94,6 @@ impl JobsTool {
             Some(ListScope::Turns) => Some(ListAnchor::turns(reference.unwrap_or("."))?),
             Some(ListScope::Tree) => Some(ListAnchor::tree(reference.unwrap_or("."))?),
         })
-    }
-
-    fn revision(arguments: &Value) -> Result<Option<u64>> {
-        match arguments.get("rev") {
-            None | Some(Value::Null) => Ok(None),
-            Some(value) => value
-                .as_u64()
-                .filter(|value| *value != 0)
-                .map(Some)
-                .ok_or(Error::Denied("rev must be a non-zero integer")),
-        }
-    }
-
-    fn event_rules(arguments: &Value) -> Result<EventRuleSet> {
-        let events = arguments
-            .get("events")
-            .ok_or(Error::Denied("jobs_subscribe requires events array"))?;
-        parse_event_rules(events)
     }
 
     fn control_fingerprint(
@@ -163,7 +120,7 @@ impl JobsTool {
         }
     }
 
-    fn parse<'a>(&self, args: &'a Value) -> Result<Option<JobParams<'a>>> {
+    fn parse<'a>(&self, args: &'a Value) -> Result<JobParams<'a>> {
         let method = match self.kind {
             JobsKind::List => JobMethod::List,
             JobsKind::Get => JobMethod::Get,
@@ -171,18 +128,8 @@ impl JobsTool {
             JobsKind::Ack => JobMethod::Ack,
             JobsKind::Send => JobMethod::Send,
             JobsKind::Cancel => JobMethod::Cancel,
-            JobsKind::Subscribe => {
-                Self::object(args, &["ref", "rev", "events"])?;
-                Self::reference(args, false)?;
-                Self::revision(args)?;
-                Self::event_rules(args)?;
-                return Ok(None);
-            }
         };
-        method
-            .parse(args, self.limits())
-            .map(Some)
-            .map_err(Error::Denied)
+        method.parse(args, self.limits()).map_err(Error::Denied)
     }
 
     fn spec_for(&self) -> ToolSpec {
@@ -191,8 +138,6 @@ impl JobsTool {
         profile.list_page_max = limits.list_items;
         let schema =
             |method: JobMethod| method.params_schema(limits).expect("validated Jobs limits");
-        let ref_schema = json!({"type":"string","minLength":1,"maxLength":2048});
-        let rev_schema = json!({"type":["integer","null"],"minimum":1});
         let spec = match self.kind {
             JobsKind::List => ToolSpec {
                 name: "jobs_list".into(),
@@ -202,7 +147,7 @@ impl JobsTool {
             },
             JobsKind::Get => ToolSpec {
                 name: "jobs_get".into(),
-                description: "Get compact Job status. A Process tail needs independent output authority; tail=0 requests only status. Never credits or ACKs output.".into(),
+                description: "Read Job status. Agents, Turns and durable clock/file Jobs return a snapshot version. Pass after to compare and wait_ms to bound that comparison. Process and Graph status use rev and optionally tail with output authority. Reads never acknowledge output.".into(),
                 parameters: schema(JobMethod::Get),
                 effect: ToolEffect::Read,
             },
@@ -230,28 +175,6 @@ impl JobsTool {
                 parameters: schema(JobMethod::Cancel),
                 effect: ToolEffect::Control,
             },
-            JobsKind::Subscribe => ToolSpec {
-                name: "jobs_subscribe".into(),
-                description: "Replace this Agent's future wake rule on one explicit Job source. Empty events clears the rule; no historical event fires retroactively.".into(),
-                parameters: json!({"type":"object","properties":{
-                    "ref":ref_schema,
-                    "rev":rev_schema,
-                    "events":{
-                        "type":"array",
-                        "maxItems":aw_tools::job_event::MAX_EVENT_RULES,
-                        "items":{
-                            "type":"array",
-                            "minItems":1,
-                            "maxItems":2,
-                            "prefixItems":[
-                                {"type":"string","enum":["result","settled","attention"]},
-                                {"type":"string","enum":["auto","queue","steer","interrupt"]}
-                            ]
-                        }
-                    }
-                },"required":["ref","events"],"additionalProperties":false}),
-                effect: ToolEffect::Control,
-            },
         };
         // The model descriptor comes from the same validated tool profile
         // as dispatch limits. AW alone supplies Agent-history specialization.
@@ -267,7 +190,6 @@ impl JobsTool {
             JobsKind::Ack => aw_tools::OperationId::JobsAck,
             JobsKind::Send => aw_tools::OperationId::JobsSend,
             JobsKind::Cancel => aw_tools::OperationId::JobsCancel,
-            JobsKind::Subscribe => aw_tools::OperationId::JobsSubscribe,
         };
         let descriptor = factory
             .describe_operation(operation, spec.parameters, &spec.description)
@@ -298,9 +220,9 @@ impl Tool for JobsTool {
     }
 
     fn validate(&self, arguments: &Value) -> Result<()> {
-        if let Some(JobParams::List {
+        if let JobParams::List {
             reference, scope, ..
-        }) = self.parse(arguments)?
+        } = self.parse(arguments)?
         {
             Self::anchor(reference, scope)?;
         }
@@ -317,12 +239,12 @@ impl Tool for JobsTool {
             }
             let host = self.runtime.host_for(&ctx)?;
             let output = match request {
-                Some(JobParams::List {
+                JobParams::List {
                     reference,
                     scope,
                     cursor,
                     limit,
-                }) => {
+                } => {
                     let anchor = Self::anchor(reference, scope)?;
                     let page = JobsList { cursor, limit };
                     return match anchor {
@@ -354,43 +276,40 @@ impl Tool for JobsTool {
                         None => self.runtime.list_jobs_with_host(&ctx, &host, page).await,
                     };
                 }
-                Some(JobParams::Get {
+                JobParams::Get {
                     reference,
                     rev,
+                    after,
                     wait_ms,
                     tail,
-                }) => {
-                    let request = JobsGet {
-                        reference,
-                        revision: rev,
-                        wait_ms,
-                        tail,
-                    };
-                    if let Some(router) = self.runtime.agent_jobs_router()? {
-                        if let Some(output) = router
-                            .get(
+                } => {
+                    if aw_control::job_contracts::uses_job_snapshot(reference)
+                        .map_err(Error::Denied)?
+                    {
+                        let router = self
+                            .runtime
+                            .agent_jobs_router()?
+                            .ok_or(Error::Denied("Job snapshot owner unavailable"))?;
+                        router
+                            .get_snapshot(&ctx, reference, after, wait_ms)
+                            .await?
+                            .ok_or(Error::Denied("Job snapshot unavailable"))?
+                    } else {
+                        self.runtime
+                            .get_finite_with_host(
                                 &ctx,
-                                AgentJobGet {
-                                    reference: request.reference.to_owned(),
-                                    revision: request.revision,
-                                    wait_ms: request.wait_ms,
+                                &host,
+                                JobsGet {
+                                    reference,
+                                    revision: rev,
+                                    wait_ms,
+                                    tail,
                                 },
                             )
                             .await?
-                        {
-                            if request.tail.unwrap_or(0) != 0 {
-                                return Err(Error::Denied(
-                                    "Agent/Turn status does not have Process tails",
-                                ));
-                            }
-                            return Ok(output);
-                        }
                     }
-                    self.runtime
-                        .get_finite_with_host(&ctx, &host, request)
-                        .await?
                 }
-                Some(JobParams::Read {
+                JobParams::Read {
                     reference,
                     encoding,
                     view,
@@ -399,7 +318,7 @@ impl Tool for JobsTool {
                     limit: requested_limit,
                     offset,
                     wait_ms,
-                }) => {
+                } => {
                     let encoding = match encoding {
                         Encoding::Text => JobReadEncoding::Text,
                         Encoding::Base64 => JobReadEncoding::Base64,
@@ -473,11 +392,11 @@ impl Tool for JobsTool {
                         )
                         .await;
                 }
-                Some(JobParams::Ack {
+                JobParams::Ack {
                     reference: requested,
                     view,
                     offset,
-                }) => {
+                } => {
                     let view = match view.map(JobView::as_str) {
                         None => None,
                         Some("result") => Some(OutputStream::Result),
@@ -505,12 +424,12 @@ impl Tool for JobsTool {
                         },
                     );
                 }
-                Some(JobParams::Send {
+                JobParams::Send {
                     reference: requested_ref,
                     rev: revision,
                     mode,
                     input,
-                }) => {
+                } => {
                     let mode = match mode {
                         SendMode::Auto => AgentSendMode::Auto,
                         SendMode::Queue => AgentSendMode::Queue,
@@ -627,10 +546,17 @@ impl Tool for JobsTool {
                         }
                     }
                 }
-                Some(JobParams::Cancel {
+                JobParams::Cancel {
                     reference: requested_ref,
                     rev: revision,
-                }) => {
+                } => {
+                    if let Some(router) = self.runtime.agent_jobs_router()? {
+                        if let Some(output) =
+                            router.cancel_source(&ctx, requested_ref, revision).await?
+                        {
+                            return Ok(output);
+                        }
+                    }
                     let fingerprint =
                         Self::control_fingerprint("jobs.cancel", requested_ref, arguments)?;
                     let claim = self.runtime.claim_control_replay(
@@ -731,19 +657,6 @@ impl Tool for JobsTool {
                             }
                         }
                     }
-                }
-                None => {
-                    return self
-                        .runtime
-                        .subscribe_jobs(
-                            &ctx,
-                            &host,
-                            Self::reference(arguments, false)?,
-                            Self::revision(arguments)?,
-                            Self::event_rules(arguments)?,
-                            crate::finite_job_subscribe::Sources::Unified,
-                        )
-                        .await;
                 }
             };
             output.validate()?;

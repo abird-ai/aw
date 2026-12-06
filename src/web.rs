@@ -3856,6 +3856,7 @@ mod tests {
             graph_host_tools: Default::default(),
             allow_agent_graph: false,
             allow_wake: false,
+            durable_jobs: false,
             private_state_dir: None,
             concurrency: crate::LocalToolConcurrency::default(),
             limits: crate::LocalToolLimits::default(),

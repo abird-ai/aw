@@ -6,7 +6,9 @@
 
 mod creation_harness;
 mod driver;
-pub use creation_harness::fixed_creation_components;
+pub use creation_harness::{
+    fixed_creation_components, install_creation_harness, prepare_fixed_creation_harness,
+};
 pub use driver::BoundAgentDriver;
 #[cfg(all(test, feature = "mcp-server"))]
 mod driver_tests;
@@ -301,8 +303,95 @@ impl aw_host::service::AgentExecutionOwner for actor_owner::Service {
     }
 }
 
+impl aw_host::service::events::EventRuntime for agent_jobs::Router {
+    fn subscription_wake(&self, caller: &PrincipalId, recipient: &str) -> Result<Option<String>> {
+        self.event_subscription_wake(caller, recipient)
+    }
+
+    fn published(&self) {
+        self.notify_event_subscribers();
+    }
+
+    fn with_file_event_binding(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        read: &mut dyn FnMut(&[u8; 32]) -> Result<()>,
+    ) -> Result<bool> {
+        agent_jobs::Router::with_file_event_binding(self, caller, origin, read)
+    }
+}
+
+impl aw_host::service::sources::SourceRuntime for agent_jobs::Router {
+    fn available(&self, caller: &PrincipalId, origin: &str, method: aw_control::Method) -> bool {
+        match method {
+            aw_control::Method::Alarm => self.clock_available(caller, origin),
+            aw_control::Method::FsWatch => self.file_watch_available(caller, origin),
+            _ => false,
+        }
+    }
+    fn register(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        key: &aw_control::OperationKey,
+        parent: &aw_control::TurnRef,
+        condition: &aw_control::sources::SourceCondition,
+        wake: bool,
+    ) -> Result<aw_control::sources::SourceJobRegistration> {
+        let wake = if wake {
+            Some(self.source_constructor_wake(caller, origin)?)
+        } else {
+            None
+        };
+        match condition {
+            aw_control::sources::SourceCondition::Alarm { at } => self.register_clock(
+                caller,
+                origin,
+                key.as_str(),
+                parent.as_str(),
+                *at,
+                wake.as_deref(),
+            ),
+            aw_control::sources::SourceCondition::Changes(watch) => self.register_file_changes(
+                caller,
+                origin,
+                key.as_str(),
+                parent.as_str(),
+                watch,
+                wake.as_deref(),
+            ),
+            aw_control::sources::SourceCondition::File(watch) => self.register_file_watch(
+                caller,
+                origin,
+                key.as_str(),
+                parent.as_str(),
+                watch,
+                wake.as_deref(),
+            ),
+        }
+    }
+}
+
 impl aw_host::service::InputRuntime for agent_jobs::Router {
     type Owner = actor_owner::Service;
+
+    fn bind_job_listing(
+        self: Arc<Self>,
+        store: &SessionStore,
+        caller: &PrincipalId,
+    ) -> Option<Arc<dyn aw_host::service::execution::TurnChildrenRuntime>> {
+        self.supports_host_job_listing(store, caller)
+            .then_some(self)
+    }
+
+    fn source_runtime(&self) -> Option<&dyn aw_host::service::sources::SourceRuntime> {
+        Some(self)
+    }
+
+    fn event_runtime(&self) -> Option<&dyn aw_host::service::events::EventRuntime> {
+        Some(self)
+    }
 
     fn owner(&self, canonical_ref: &str) -> Result<Self::Owner> {
         self.host_live_owner(canonical_ref)
@@ -828,7 +917,14 @@ impl HostAgentActivation {
         agent.load_history(view.history, Some(Arc::new(journal)))?;
         agent.bind_execution_owner(execution)?;
         if !native_source {
-            creation_harness::install(self, canonical_ref, &ceiling, &mut agent)?;
+            install_creation_harness(
+                &self.store,
+                &self.actor,
+                &self.selection,
+                None,
+                &ceiling,
+                &mut agent,
+            )?;
         }
 
         let owner = match source {
@@ -4773,7 +4869,11 @@ mod tests {
             ] {
                 let (client_io, server_io) = tokio::io::duplex(256 * 1024);
                 let (reader, writer) = tokio::io::split(server_io);
-                let server = aw_mcp::server::ControlServer::new(Arc::new(control.clone())).unwrap();
+                let server = aw_mcp::server::ControlServer::with_profile(
+                    Arc::new(control.clone()),
+                    aw_mcp::server::ExportProfile::Authoring,
+                )
+                .unwrap();
                 let serving = tokio::spawn(server.serve(reader, writer));
                 let client = ClientConfig::new(
                     Default::default(),

@@ -1,0 +1,180 @@
+//! Flat tool parameters over the typed Control protocol. SDK calls keep their
+//! native DTOs. MCP and in-process model tools share this argument projection.
+
+use crate::{
+    Call, ControlError, EffectState, ErrorCode, Method, OperationKey, Request, RequestId,
+    ResultValue, MAX_REQUEST_BYTES,
+};
+use serde_json::{Map, Value};
+
+/// Stable fallback for a model invocation. Original operation keys are scoped
+/// by caller and Agent origin at the Store. An SDK or MCP caller provides its key.
+pub fn invocation_key(method: Method, turn: u64, call_id: &str) -> OperationKey {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"aw.model.control.v1\0");
+    // A journaled call keeps its original operation key across public spelling changes.
+    let identity = match method {
+        Method::Alarm => "clock.at",
+        other => other.as_str(),
+    };
+    hash.update(identity.as_bytes());
+    hash.update([0]);
+    hash.update(turn.to_be_bytes());
+    hash.update(call_id.as_bytes());
+    OperationKey::new(format!("{:x}", hash.finalize())).expect("64 hexadecimal characters")
+}
+
+pub fn decode(
+    id: RequestId,
+    method: Method,
+    mut arguments: Map<String, Value>,
+) -> std::result::Result<Request, ControlError> {
+    let invalid = || {
+        control_error(
+            ErrorCode::InvalidArgument,
+            "Arguments do not match the closed AW tool contract.",
+            EffectState::NotStarted,
+        )
+    };
+    let operation_key = if method.requires_operation_key() {
+        Some(
+            serde_json::from_value::<OperationKey>(
+                arguments.remove("operation_key").ok_or_else(invalid)?,
+            )
+            .map_err(|_| invalid())?,
+        )
+    } else {
+        // operations.get owns its lookup key inside the original parameters.
+        None
+    };
+    let raw = serde_json::value::to_raw_value(&arguments).map_err(|_| invalid())?;
+    if raw.get().len() > MAX_REQUEST_BYTES {
+        return Err(control_error(
+            ErrorCode::LimitExceeded,
+            "AW tool arguments exceed their byte limit.",
+            EffectState::NotStarted,
+        ));
+    }
+    let call = Call::decode_params(method, &raw).map_err(|_| invalid())?;
+    let request = Request::new(id, call, operation_key).map_err(|_| invalid())?;
+    if crate::bounded_json::encoded_size(&request, MAX_REQUEST_BYTES).is_err() {
+        return Err(control_error(
+            ErrorCode::LimitExceeded,
+            "AW control request exceeds its byte limit.",
+            EffectState::NotStarted,
+        ));
+    }
+    Ok(request)
+}
+
+fn control_error(
+    code: ErrorCode,
+    message: &'static str,
+    effect_state: EffectState,
+) -> ControlError {
+    ControlError {
+        code,
+        message: message.into(),
+        effect_state,
+    }
+}
+
+pub fn result_value(value: ResultValue) -> serde_json::Result<Value> {
+    match value {
+        ResultValue::FsWatch(value) | ResultValue::Alarm(value) => serde_json::to_value(value),
+        ResultValue::EventsRead(value) => serde_json::to_value(value),
+        ResultValue::EventsSubscribe(value) => serde_json::to_value(value),
+        ResultValue::EventsPublish(value) => serde_json::to_value(value),
+        ResultValue::SystemDescribe(value) => serde_json::to_value(value),
+        ResultValue::AgentsGet(value)
+        | ResultValue::AgentsCreate(value)
+        | ResultValue::AgentsClose(value)
+        | ResultValue::AgentsEdit(value)
+        | ResultValue::AgentsAdmission(value)
+        | ResultValue::AgentsAccessSet(value) => serde_json::to_value(value),
+        ResultValue::AgentsList(value) => serde_json::to_value(value),
+        ResultValue::SandboxesList(value) => serde_json::to_value(value),
+        ResultValue::AgentsAccessList(value) => serde_json::to_value(value),
+        ResultValue::AgentsSend(value) => serde_json::to_value(value),
+        ResultValue::InputsList(value) => serde_json::to_value(value),
+        ResultValue::InputsRead(value) => serde_json::to_value(value),
+        ResultValue::InputsAdd(value)
+        | ResultValue::InputsEdit(value)
+        | ResultValue::InputsDelete(value)
+        | ResultValue::InputsSend(value) => serde_json::to_value(value),
+        ResultValue::HarnessesPrepare(value) => serde_json::to_value(value),
+        ResultValue::HarnessesList(value) => serde_json::to_value(value),
+        ResultValue::HarnessesGet(value) => serde_json::to_value(value),
+        ResultValue::HarnessesDiff(value) => serde_json::to_value(value),
+        ResultValue::HarnessesActivate(value) => serde_json::to_value(value),
+        ResultValue::JobsList(value) => serde_json::to_value(value),
+        ResultValue::JobsGet(value) => serde_json::to_value(value),
+        ResultValue::JobsCancel(value) => serde_json::to_value(value),
+        ResultValue::OperationsGet(value) => serde_json::to_value(value),
+    }
+}
+
+/// Schema of the flat arguments (the operation key belongs to keyed mutations).
+#[cfg(feature = "schema")]
+pub fn schema(method: Method) -> Result<Map<String, Value>, crate::ValidationError> {
+    let mut schema = method.params_schema();
+    let schema = schema.as_object_mut().ok_or(crate::ValidationError(
+        "AW parameter schema must be an object",
+    ))?;
+    if method.requires_operation_key() {
+        schema
+            .entry("properties")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or(crate::ValidationError(
+                "AW schema properties must be an object",
+            ))?
+            .insert("operation_key".into(), OperationKey::schema());
+        schema
+            .entry("required")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or(crate::ValidationError(
+                "AW required properties must be an array",
+            ))?
+            .push(Value::String("operation_key".into()));
+    }
+    Ok(std::mem::take(schema))
+}
+
+pub fn description(method: Method) -> &'static str {
+    match method {
+        Method::Alarm => "Register one alarm under the issuing Turn. at is UTC Unix milliseconds as a decimal string. Returns the original Job ref.",
+        Method::FsWatch => "Watch a scoped path. Use until for a one-shot file condition or on for directory changes. Returns a Job ref; continuous watches also return a replay checkpoint.",
+        Method::EventsRead => "Read authorized Event facts from a reusable checkpoint. Start with now or earliest, then pass the returned next checkpoint. Save it after processing the page.",
+        Method::EventsSubscribe => "Set future delivery of matching Events to the exact authorized Agent. Keep the original operation key for recovery.",
+        Method::EventsPublish => "Publish a custom marker as an authorized open Agent. Keep the original operation key for recovery.",
+        Method::SystemDescribe => "Describe the bound AW origin, control capabilities and limits.",
+        Method::AgentsGet => "Read current Agent state with current authorization.",
+        Method::AgentsList => "List a bounded page of currently visible Agents in a Project.",
+        Method::SandboxesList => "List logical Sandbox metadata in the bound Project. Use next_cursor for the next page; request a smaller limit if the complete result exceeds the MCP byte limit.",
+        Method::AgentsCreate => "Create and activate an Agent through the configured host. Keep operation_key for this exact intent; inspect operations.get after uncertainty.",
+        Method::AgentsClose => "Close an Agent using expected_revision through its original lifecycle owner. Closing may precede terminal settlement; inspect current state after response loss. MCP cancellation does not cancel an entered close.",
+        Method::AgentsEdit => "Set an Agent title using expected_revision. Inspect current state after an uncertain reply.",
+        Method::AgentsAdmission => "Open or hold Agent admission using expected_revision; this does not cancel an active Turn.",
+        Method::AgentsAccessList => "Read the Agent owner, explicit access grants and current permissions.",
+        Method::AgentsAccessSet => "Set an Agent access grant using expected_revision. Explicit permissions:null revokes the grant.",
+        Method::AgentsSend => "Commit input through the original Agent Queue. Keep operation_key for this exact intent; acceptance is not Turn completion.",
+        Method::InputsList => "Read the complete bounded order and intent of staged inputs without loading their text.",
+        Method::InputsRead => "Read a bounded UTF-8 text chunk from one staged input at an exact plan revision. Offsets and limits count bytes.",
+        Method::InputsAdd => "Add staged input drafts using expected_revision and operation_key. Keep the key and exact arguments after response loss.",
+        Method::InputsEdit => "Edit or reorder one staged input using expected_revision and operation_key. Keep the key and exact arguments after response loss.",
+        Method::InputsDelete => "Delete selected staged input drafts using expected_revision and operation_key. Keep the key and exact arguments after response loss.",
+        Method::InputsSend => "Commit staged inputs through their original Queue or Control owners using expected_revision and operation_key. Acceptance is not Turn completion.",
+        Method::HarnessesPrepare => "Persist a private immutable harness candidate. Keep operation_key and inspect operations.get after uncertainty. This does not resolve executable code or activate an Agent.",
+        Method::HarnessesList => "List the caller's private harness revisions and digests for one Agent (default: the bound origin), including inactive candidates. Continue with next_after; use harnesses.get for a definition.",
+        Method::HarnessesGet => "Read an authorized exact harness candidate and its normalized definition.",
+        Method::HarnessesDiff => "Compare two authorized exact harness candidates by semantic fields, settings and component dependencies.",
+        Method::HarnessesActivate => "Activate a compatible prepared candidate through this host's original native Agent owner before the next Turn. Requires idle original execution, the current expected_binding and a stable operation_key. After uncertainty inspect operations.get; do not choose a new key or infer that old work changed.",
+        Method::JobsList => "List the direct published finite Jobs of an exact Turn. Pass next_cursor as cursor to continue, including after an empty page.",
+        Method::JobsGet => "Read the current Agent, Turn or durable source snapshot and visible harness selection. Supply the previous version to compare, optionally waiting up to 30000 ms.",
+        Method::JobsCancel => "Request cancellation through the original owner. Keep operation_key; applied delivery is not settled completion.",
+        Method::OperationsGet => "Recover the recorded outcome of a previous write using its operation_key, including any resource ref the write produced.",
+    }
+}

@@ -17,6 +17,10 @@ use aw_tools::{
     filesystem::job_manager::{FiniteJobKind, Limits, Snapshot},
     job_event::EventRuleSet,
 };
+#[cfg(target_os = "linux")]
+mod file_watch;
+#[cfg(target_os = "linux")]
+pub use file_watch::FileWatchGrant;
 use futures_util::FutureExt as _;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -71,6 +75,8 @@ impl LiveScope {
 
 struct State {
     generation: u64,
+    #[cfg(target_os = "linux")]
+    file_scope: Arc<HostRegistration>,
     scope: LiveScope,
     host: Arc<JobHost>,
     closing: bool,
@@ -81,8 +87,6 @@ struct State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ControlReplayReceipt {
     pub canonical_ref: Option<String>,
-    pub recipient_ref: Option<String>,
-    pub recipient_authority_ref: Option<String>,
     pub output: ToolOutput,
 }
 
@@ -192,41 +196,6 @@ impl JobScope<'_> {
         match self.ctx.authorize_peer_tool(&self.binding) {
             Err(Error::Denied(_)) => Err(Error::Denied(denied)),
             result => result,
-        }
-    }
-
-    pub(crate) fn check_subscribe(&self) -> Result<()> {
-        let denied = "Job subscription authority is no longer live";
-        self.check_scope(denied)?;
-        self.check_peer(denied)?;
-        self.check_current(denied, denied)
-    }
-
-    /// No producer/router callbacks under these guards. Admission also takes
-    /// state before authority, so never wait for state in the opposite order.
-    pub(crate) fn with_control_commit<T>(
-        &self,
-        commit: impl FnOnce() -> Result<T>,
-    ) -> Result<(T, Result<()>)> {
-        let mut outcome = None;
-        let guarded =
-            self.runtime
-                .authority
-                .with_revalidated_binding(&self.ctx.actor, &self.binding, || {
-                    self.ctx.with_peer_tool_commit(&self.binding, || {
-                        outcome = Some((|| {
-                            let state = self.runtime.try_state()?;
-                            self.check_locked(&state, "Job Control scope is no longer live")?;
-                            self.check_cancellation()?;
-                            commit()
-                        })());
-                        Ok(())
-                    })
-                });
-        // The source owner's answer is factual even if a gate fails on return.
-        match outcome {
-            Some(outcome) => outcome.map(|value| (value, guarded)),
-            None => guarded.and(Err(Error::Protocol("missing Job Control commit"))),
         }
     }
 
@@ -577,8 +546,38 @@ pub struct AgentListHost {
     router: Weak<dyn crate::agent_jobs::AgentJobRouter>,
     epoch: u64,
     binding: AgentExecutionBinding,
-    retired: Arc<AtomicBool>,
+    registration: Arc<HostRegistration>,
+    #[cfg(target_os = "linux")]
+    file_scope: Arc<HostRegistration>,
     id: [u8; 32],
+}
+
+#[derive(Default)]
+struct HostRegistration {
+    retired: AtomicBool,
+    // Serialize short native file commits with replacing this exact host.
+    #[cfg(target_os = "linux")]
+    file_commits: std::sync::RwLock<()>,
+}
+
+impl HostRegistration {
+    fn retire(&self) {
+        #[cfg(target_os = "linux")]
+        let _retiring = self.file_commits.write().unwrap_or_else(|p| p.into_inner());
+        self.retired.store(true, Ordering::Release);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn while_current<T>(&self, apply: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _current = self
+            .file_commits
+            .read()
+            .map_err(|_| Error::Storage("file registration fence poisoned"))?;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(AgentListHost::STALE);
+        }
+        apply()
+    }
 }
 
 impl AgentListHost {
@@ -592,10 +591,9 @@ impl AgentListHost {
         self.id
     }
 
-    /// The registry must retire this witness under its lock before removing
-    /// or replacing this registration. Old readers can check it without a callback.
+    /// Fence captured file commits before removing or replacing this registration.
     pub fn retire_registration(&self) {
-        self.retired.store(true, Ordering::Release);
+        self.registration.retire();
     }
 
     /// Registration identity only; equivalent Session labels do not suffice.
@@ -623,11 +621,23 @@ impl AgentListHost {
                 if scope.session_id == self.binding.session_id()
                 && scope.branch_id == self.binding.branch_id())
             || !runtime.agent_jobs.matches(self.epoch, router)?
-            || self.retired.load(Ordering::Acquire)
+            || self.registration.retired.load(Ordering::Acquire)
         {
             return Err(Self::STALE);
         }
         Ok(())
+    }
+
+    pub(crate) fn require_original_tools(&self, authority: &ToolBindingAuthority) -> Result<()> {
+        if self
+            .runtime
+            .upgrade()
+            .is_some_and(|runtime| runtime.belongs_to_tools(authority))
+        {
+            Ok(())
+        } else {
+            Err(Self::STALE)
+        }
     }
 
     pub(crate) fn host(&self) -> Result<Arc<JobHost>> {
@@ -730,7 +740,7 @@ impl JobRuntime {
     }
 
     pub(crate) fn new_with_native_tools_bounded(
-        root: Arc<aw_platform::scoped_fs::Root>,
+        root: impl Into<Option<Arc<aw_platform::scoped_fs::Root>>>,
         authority: ToolBindingAuthority,
         tool_limits: crate::LocalToolLimits,
         concurrency: crate::LocalToolConcurrency,
@@ -738,7 +748,7 @@ impl JobRuntime {
         native_tools: Vec<aw_tools::filesystem::schema::Tool>,
     ) -> Result<Arc<Self>> {
         Self::new_inner(
-            Some(root),
+            root.into(),
             None,
             authority,
             tool_limits,
@@ -851,6 +861,8 @@ impl JobRuntime {
             max_graph_nodes,
             state: Mutex::new(State {
                 generation: 1,
+                #[cfg(target_os = "linux")]
+                file_scope: Arc::new(HostRegistration::default()),
                 scope,
                 host,
                 closing: false,
@@ -882,11 +894,17 @@ impl JobRuntime {
                 "source-native Graph list disclosure is unavailable",
             ));
         }
+        #[cfg(target_os = "linux")]
+        let file_scope;
         let (generation, host) = {
             let state = self
                 .state
                 .lock()
                 .map_err(|_| Error::Protocol("Job runtime state poisoned"))?;
+            #[cfg(target_os = "linux")]
+            {
+                file_scope = state.file_scope.clone();
+            }
             (state.generation, Arc::downgrade(&state.host))
         };
         let (epoch, router) = self.agent_jobs.capture()?;
@@ -906,7 +924,9 @@ impl JobRuntime {
             router: Arc::downgrade(&router),
             epoch,
             binding: owner.clone(),
-            retired: Arc::new(AtomicBool::new(false)),
+            registration: Arc::new(HostRegistration::default()),
+            #[cfg(target_os = "linux")]
+            file_scope,
             id,
         };
         // The label callback ran without guards. Recheck the original identities
@@ -960,23 +980,6 @@ impl JobRuntime {
         )?);
         read.check()?;
         Ok(read)
-    }
-
-    pub(crate) fn subscribe_control_scope<'a>(
-        &'a self,
-        ctx: &'a ToolContext,
-        host: &Arc<JobHost>,
-    ) -> Result<JobScope<'a>> {
-        let scope = self.operation_scope(
-            ctx,
-            host,
-            "jobs_subscribe",
-            aw_agent_core::ToolEffect::Control,
-            "Job subscription scope is no longer live",
-            "Job subscription authority is no longer live",
-        )?;
-        scope.check_subscribe()?;
-        Ok(scope)
     }
 
     /// Bind cancellation before callbacks or an async wait can change its
@@ -1637,7 +1640,7 @@ impl JobRuntime {
                     ))
                 }
             };
-            host_for_task
+            let publication = host_for_task
                 .deliver_finite_terminal_events(&runner_id)
                 .await;
             if let Some(scope) = ownership_scope.as_ref() {
@@ -1658,7 +1661,7 @@ impl JobRuntime {
             if let Some(runtime) = runtime.upgrade() {
                 runtime.runner_finished(generation, &runner_id);
             }
-            result
+            result.and_then(|snapshot| publication.map(|()| snapshot))
         }))
     }
 
@@ -2219,6 +2222,11 @@ impl InvocationScopeLifecycle for JobRuntime {
             .generation
             .checked_add(1)
             .ok_or(Error::Limit("Job runtime scope generations exhausted"))?;
+        #[cfg(target_os = "linux")]
+        {
+            state.file_scope.retire();
+            state.file_scope = Arc::new(HostRegistration::default());
+        }
         state.scope = scope;
         state.host = host;
         state.closing = false;
@@ -2267,15 +2275,24 @@ mod tests {
     struct ReplayRouter {
         kind_probe: Option<Arc<aw_tools::filesystem::job_manager::JobManager>>,
         published_kinds: Mutex<HashMap<String, FiniteJobKind>>,
+        settled_refs: Mutex<Vec<String>>,
         parent: std::sync::Mutex<String>,
         seen_refs: std::sync::Mutex<Vec<String>>,
-        subscribe_calls: std::sync::atomic::AtomicUsize,
         deliveries: std::sync::Mutex<Vec<aw_tools::job_event::JobEventDelivery>>,
         recipient: String,
         mints: std::sync::atomic::AtomicUsize,
     }
 
     impl crate::agent_jobs::AgentJobRouter for ReplayRouter {
+        fn settle_finite(
+            &self,
+            _: &crate::agent_jobs::FiniteExposureOwner,
+            reference: &str,
+        ) -> Result<()> {
+            self.settled_refs.lock().unwrap().push(reference.to_owned());
+            Ok(())
+        }
+
         fn publish_finite(
             &self,
             _: &crate::agent_jobs::FiniteExposureOwner,
@@ -2373,146 +2390,6 @@ mod tests {
             self.deliveries.lock().unwrap().push(delivery);
             Box::pin(async { Ok(()) })
         }
-
-        fn subscribe<'a>(
-            &'a self,
-            _ctx: &'a ToolContext,
-            request: crate::agent_jobs::AgentJobSubscribe,
-        ) -> crate::agent_jobs::AgentJobFuture<'a> {
-            self.subscribe_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async move {
-                Ok(Some(aw_agent_core::ToolOutput::text(format!(
-                    "{} subscription=active generation=7",
-                    request.reference
-                ))))
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn jobs_subscribe_replay_claim_precedes_parent_ref_reresolution() {
-        use aw_agent_core::Tool as _;
-        let root =
-            std::env::temp_dir().join(format!("aw-jobs-subscribe-replay-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let actor = PrincipalId::new("local").unwrap();
-        let agent = configure(
-            Agent::builder(
-                Arc::new(UnusedProvider),
-                AgentOptions::new("fixture", "model"),
-            ),
-            actor.clone(),
-            &LocalToolOptions::new(&root, ToolMode::ReadOnly),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
-
-        let router = Arc::new(ReplayRouter {
-            parent: std::sync::Mutex::new("/d:0/i:0/p:0/a:parent-a".into()),
-            recipient: "/d:0/i:0/p:0/a:child".into(),
-            ..Default::default()
-        });
-        let router_slot = Arc::new(crate::agent_jobs::AgentJobRouterSlot::default());
-
-        let runtime = JobRuntime::new_with_native_tools_bounded(
-            Arc::new(aw_platform::scoped_fs::Root::open(&root).unwrap()),
-            agent.tool_binding_authority(),
-            crate::LocalToolLimits::default(),
-            crate::LocalToolConcurrency::default(),
-            JobRuntimeOptions {
-                agent_jobs: router_slot.clone(),
-                ..Default::default()
-            },
-            vec![aw_tools::filesystem::schema::Tool::Read],
-        )
-        .unwrap();
-        let mut ctx = ToolContext {
-            actor: actor.clone(),
-            turn_id: 7,
-            call_id: "subscribe-replay-call".into(),
-            source: ToolSource::trusted_host(),
-            effect: ToolEffect::Control,
-            execution_site: "local".into(),
-            cancellation: CancellationToken::new(),
-            result_budget_bytes: aw_agent_core::tool::MAX_TOOL_RESULT_BYTES,
-            identity: agent.default_identity().unwrap(),
-            scope: None,
-            execution_owner: Some(
-                aw_agent_core::AgentExecutionBinding::from_trusted_host(
-                    "/d:0/i:0/p:0/a:child",
-                    "fixture-child",
-                    "main",
-                )
-                .unwrap(),
-            ),
-            execution_scope: None,
-            live_step_gate: None,
-        };
-        let tool =
-            crate::jobs_tools::JobsTool::new(runtime, crate::jobs_tools::JobsKind::Subscribe);
-        let arguments = serde_json::json!({
-            "ref":"^",
-            "events":[["result","queue"]]
-        });
-        let denied = tool.execute(ctx.clone(), &arguments).await.unwrap();
-        assert!(denied.is_error && denied.content.contains("recipient owner"));
-        router_slot.replace(router.clone()).unwrap();
-        assert_eq!(tool.execute(ctx.clone(), &arguments).await.unwrap(), denied);
-        assert_eq!(router.mints.load(std::sync::atomic::Ordering::SeqCst), 0);
-        ctx.call_id.push_str("-new");
-        let first = tool.execute(ctx.clone(), &arguments).await.unwrap();
-        assert!(first.content.contains("parent-a"));
-        *router.parent.lock().unwrap() = "/d:0/i:0/p:0/a:parent-b".into();
-
-        let replay = tool.execute(ctx, &arguments).await.unwrap();
-        assert_eq!(replay, first);
-        assert_eq!(router.mints.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(
-            router
-                .subscribe_calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(
-            router.seen_refs.lock().unwrap().as_slice(),
-            ["^".to_owned(), "/d:0/i:0/p:0/a:parent-a".to_owned()],
-            "replay may reauthorize only the stored canonical target, never re-resolve ^"
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    // Fail on return on both paths; only an actual source replacement may
-    // be reported as committed. Cancellation happens inside the Actor fence.
-    struct SubscribeCommitGate(Option<CancellationToken>);
-    impl aw_agent_core::control::AgentStepGate for SubscribeCommitGate {
-        fn checkpoint<'a>(
-            &'a self,
-            _: u64,
-            _: u32,
-            _: aw_agent_core::control::AgentGatePoint,
-        ) -> aw_agent_core::JournalFuture<'a, ()> {
-            Box::pin(async { Ok(()) })
-        }
-        fn allow_tool(&self, name: &str, _: &ToolSource, effect: &ToolEffect) -> Result<()> {
-            assert_eq!((name, effect), ("jobs_subscribe", &ToolEffect::Control));
-            Ok(())
-        }
-        fn with_authorized_tool_commit(
-            &self,
-            _: &str,
-            _: &ToolSource,
-            _: &ToolEffect,
-            commit: &mut dyn FnMut() -> Result<()>,
-        ) -> Result<()> {
-            if let Some(token) = &self.0 {
-                token.cancel();
-            }
-            commit()?;
-            Err(Error::Denied("fixture gate failed after source callback"))
-        }
     }
 
     #[tokio::test]
@@ -2585,7 +2462,6 @@ mod tests {
             "ops":[["read",{"path":"a.txt","numbered":false}]]
         });
         let prepared = host.prepare(&ctx, &graph).unwrap();
-        let id = host.admit_exposed(prepared).unwrap();
         let rules = aw_tools::job_event::EventRuleSet::new([
             aw_tools::job_event::EventRule::new(
                 aw_tools::job_event::JobEventKind::Result,
@@ -2597,84 +2473,21 @@ mod tests {
             ),
         ])
         .unwrap();
-        use crate::finite_job_subscribe::FiniteJobSubscribe;
-        use aw_agent_core::Tool as _;
-        let reference = host.job_ref(&id, None).unwrap().to_string();
-        let request = FiniteJobSubscribe {
-            reference: &reference,
-            revision: None,
-            rules: rules.as_slice(),
+        let decision = host
+            .admit_replay_with_initial_wake(crate::job_host::InitialWakeAdmissionRequest {
+                prepared,
+                namespace: "fixture",
+                request_id: "constructor",
+                reserve_exposed: true,
+                actor: &actor,
+                recipient_ref: &router.recipient,
+                recipient_authority_ref: "jwa_constructor",
+                rules,
+            })
+            .unwrap();
+        let crate::job_host::AdmissionDecision::New(id) = decision else {
+            panic!("new constructor expected");
         };
-        // The producer's Read is neither an admitted Control nor a recipient grant.
-        assert!(matches!(
-            runtime.subscribe_finite(&ctx, request).await,
-            Err(Error::Denied(_))
-        ));
-        assert_eq!(router.mints.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let mut control = ctx.clone();
-        control.effect = ToolEffect::Control;
-        let installed = runtime.subscribe_finite(&control, request).await.unwrap();
-        assert_eq!(
-            installed.content,
-            format!("{reference} subscription=active generation=1")
-        );
-        let wire = crate::jobs_tools::JobsTool::new(
-            runtime.clone(),
-            crate::jobs_tools::JobsKind::Subscribe,
-        );
-        let same = serde_json::json!({"ref":reference,"rev":null,"events":[["settled","queue"],["result"]]});
-        assert_eq!(
-            wire.execute(control.clone(), &same).await.unwrap(),
-            installed
-        );
-        assert_eq!(router.mints.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let clear = FiniteJobSubscribe {
-            rules: &[],
-            ..request
-        };
-        assert!(matches!(
-            runtime.subscribe_finite(&control, clear).await,
-            Err(Error::Denied(_))
-        ));
-        control.call_id = "clear".into();
-        let cleared = runtime.subscribe_finite(&control, clear).await.unwrap();
-        assert_eq!(
-            cleared.content,
-            format!("{reference} subscription=cleared generation=2")
-        );
-        let mut reinstall = control.clone();
-        reinstall.call_id = "restore-rules".into();
-        let mut cancelled = reinstall.clone();
-        cancelled.call_id = "cancelled-install".into();
-        let cancel = CancellationToken::new();
-        cancelled.execution_scope = Some(
-            aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
-                "/d:0/i:0/p:0/a:0/t:1/j:fixture/n:1",
-                cancel.clone(),
-            )
-            .unwrap(),
-        );
-        cancelled.live_step_gate = Some(Arc::new(SubscribeCommitGate(Some(cancel))));
-        assert!(matches!(
-            runtime.subscribe_finite(&cancelled, request).await,
-            Err(Error::Cancelled)
-        ));
-        reinstall.live_step_gate = Some(Arc::new(SubscribeCommitGate(None)));
-        let restored = runtime.subscribe_finite(&reinstall, request).await.unwrap();
-        assert!(
-            restored.is_error
-                && restored.content
-                    == "subscription=active generation=3; Control gate failed after commit"
-        );
-        reinstall.live_step_gate = None;
-        assert_eq!(
-            runtime.subscribe_finite(&reinstall, request).await.unwrap(),
-            restored
-        );
-        assert_eq!(
-            runtime.subscribe_finite(&control, clear).await.unwrap(),
-            cleared
-        );
         let snapshot = host
             .run_graph(&ctx, &id, CancellationToken::new())
             .await
@@ -2683,12 +2496,12 @@ mod tests {
             snapshot.lifecycle,
             aw_tools::filesystem::job::Lifecycle::Terminal
         );
-        host.deliver_finite_terminal_events(&id).await;
+        host.deliver_finite_terminal_events(&id).await.unwrap();
         let deliveries = router.deliveries.lock().unwrap().clone();
         assert_eq!(deliveries.len(), 2);
         assert_eq!(deliveries[0].event_rev, deliveries[1].event_rev);
-        assert_eq!(deliveries[0].subscription_generation, 3);
-        assert_eq!(deliveries[1].subscription_generation, 3);
+        assert_eq!(deliveries[0].subscription_generation, 1);
+        assert_eq!(deliveries[1].subscription_generation, 1);
         assert!(
             host.commit_finite_terminal_events(&id).unwrap().is_empty(),
             "terminal source checkpoint must commit only once"
@@ -2789,6 +2602,7 @@ mod tests {
             panic!("first constructor wake must create one Job")
         };
         let first_id = started.id.clone();
+        let host = started.host.clone();
         let snapshot = started.task.await.unwrap().unwrap();
         assert_eq!(
             snapshot.lifecycle,
@@ -2800,6 +2614,28 @@ mod tests {
         assert!(deliveries
             .iter()
             .all(|delivery| delivery.recipient_ref == router.recipient));
+
+        // A hidden foreground completion produces no public Event. Promoting
+        // its already-terminal handle must publish the same original root.
+        assert!(router.settled_refs.lock().unwrap().is_empty());
+        host.expose(&first_id).unwrap();
+        let first_ref = router.settled_refs.lock().unwrap().clone();
+        assert_eq!(first_ref.len(), 1);
+        assert!(first_ref[0].ends_with(&format!("/j:{first_id}")));
+
+        // Conversely, when the handle is already public at admission, the
+        // later runner completion performs publication without a second expose.
+        let mut visible_ctx = ctx.clone();
+        visible_ctx.call_id = "expose-before-settle".to_owned();
+        let StartDecision::New(visible) = runtime.start_replay(&visible_ctx, &graph, true).unwrap()
+        else {
+            panic!("independent public graph must start")
+        };
+        let visible_id = visible.id.clone();
+        visible.task.await.unwrap().unwrap();
+        let settled = router.settled_refs.lock().unwrap().clone();
+        assert_eq!(settled.len(), 2);
+        assert!(settled[1].ends_with(&format!("/j:{visible_id}")));
 
         let same = runtime.prepare_initial_wake(&ctx, rules).unwrap().unwrap();
         match runtime
@@ -3210,42 +3046,6 @@ mod tests {
             assert!(!fresh.is_error, "{}", fresh.content);
             let _ = fs::remove_dir_all(root);
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn finite_subscribe_commit_rejects_regrants_and_namespace_round_trips() {
-        let (root, mut agent, runtime, mut ctx) = shell_runtime_fixture();
-        ctx.effect = ToolEffect::Control;
-        let host = runtime.host_for(&ctx).unwrap();
-        let original = runtime.subscribe_control_scope(&ctx, &host).unwrap();
-        agent
-            .revoke_registered_source_tool(
-                &ctx.actor,
-                "jobs_subscribe",
-                &ToolSource::trusted_host(),
-            )
-            .unwrap();
-        agent
-            .permit_registered_host_tool(ctx.actor.clone(), "jobs_subscribe")
-            .unwrap();
-        let no_effect = || -> Result<()> { panic!("stale subscription reached source commit") };
-        assert!(matches!(
-            original.with_control_commit(no_effect),
-            Err(Error::Denied(_))
-        ));
-        let fresh = runtime.subscribe_control_scope(&ctx, &host).unwrap();
-        let other = InvocationScope {
-            session_id: "other".into(),
-            branch_id: "main".into(),
-        };
-        runtime.replace_scope(None, Some(&other)).unwrap();
-        runtime.replace_scope(Some(&other), None).unwrap();
-        assert!(matches!(
-            fresh.with_control_commit(no_effect),
-            Err(Error::Denied(_))
-        ));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

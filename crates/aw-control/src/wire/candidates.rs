@@ -1,9 +1,9 @@
 //! Durable candidate metadata. Preparation records a definition; it does not
 //! establish executable availability, activate a binding or grant authority.
 use super::{
-    harness::validate_harness_name, values, AgentRef, DecimalU64, HarnessDefinition, HarnessDiff,
-    HarnessRevisionRef, NormalizedHarness, TurnRef, ValidationError, MAX_COMPONENT_ID_BYTES,
-    MAX_HARNESS_COMPONENTS, MAX_HARNESS_SETTINGS,
+    values, AgentRef, DecimalU64, HarnessDefinition, HarnessDiff, HarnessRevisionRef,
+    NormalizedHarness, TurnRef, ValidationError, MAX_COMPONENT_ID_BYTES, MAX_HARNESS_COMPONENTS,
+    MAX_HARNESS_SETTINGS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -137,35 +137,9 @@ pub struct GetHarnessRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ForkHarnessRequest {
-    pub revision: HarnessRevisionRef,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 128)))]
-    pub proposed_name: Option<String>,
-}
-impl ForkHarnessRequest {
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        self.proposed_name
-            .as_deref()
-            .map(validate_harness_name)
-            .transpose()
-            .map(|_| ())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DiffHarnessRequest {
     pub before: HarnessRevisionRef,
     pub after: HarnessRevisionRef,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct GetHarnessBindingRequest {
-    pub agent_ref: AgentRef,
 }
 
 /// The Agent's exact selected revision, independently of active Turn state.
@@ -206,6 +180,20 @@ pub struct ActivateHarnessRequest {
     pub boundary: HarnessActivationBoundary,
 }
 impl ActivateHarnessRequest {
+    /// Construct the canonical next-Turn CAS. No lookup, key generation or retry.
+    pub fn next_turn(
+        agent_ref: AgentRef,
+        revision: HarnessRevisionRef,
+        expected_binding: DecimalU64,
+    ) -> Self {
+        Self {
+            agent_ref,
+            revision,
+            expected_binding,
+            boundary: HarnessActivationBoundary::NextTurn,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         super::positive(self.expected_binding)?;
         self.expected_binding
@@ -250,25 +238,6 @@ impl HarnessActivationReceipt {
     }
 }
 
-/// Explicit null preserves legacy absence; it does not infer a revision.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct HarnessBindingLookup {
-    pub agent_ref: AgentRef,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(with = "super::schema::RequiredNullable<HarnessBinding>")
-    )]
-    pub binding: Option<HarnessBinding>,
-}
-impl HarnessBindingLookup {
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        validate_binding_at(self.binding.as_ref(), self.agent_ref.as_str())
-    }
-}
-
 /// The original local Turn's admitted binding. Null means no recorded selection,
 /// including a missing Turn or a legacy run. Never inferred from the live Agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,7 +258,7 @@ impl TurnHarnessLookup {
     }
 }
 
-fn validate_binding_at(
+pub(super) fn validate_binding_at(
     binding: Option<&HarnessBinding>,
     agent_ref: &str,
 ) -> Result<(), ValidationError> {
@@ -431,34 +400,6 @@ impl HarnessRevision {
         if normalized(&self.definition)?.digest()? != self.digest {
             return Err(ValidationError(
                 "harness definition differs from its digest",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Editable local authoring value; forking creates no persistent draft.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ForkHarnessResult {
-    pub revision: HarnessRevisionRef,
-    pub definition: HarnessDefinition,
-}
-impl ForkHarnessResult {
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        normalized(&self.definition).map(|_| ())
-    }
-
-    pub(super) fn validate_for(&self, request: &ForkHarnessRequest) -> Result<(), ValidationError> {
-        if self.revision != request.revision
-            || request
-                .proposed_name
-                .as_ref()
-                .is_some_and(|name| &self.definition.name != name)
-        {
-            return Err(ValidationError(
-                "forked definition differs from requested revision or name",
             ));
         }
         Ok(())
@@ -710,45 +651,12 @@ mod tests {
         .validate_for(&get)
         .is_err());
 
-        let fork = Request::new(
-            RequestId::new("fork").unwrap(),
-            Call::HarnessesFork(ForkHarnessRequest {
-                revision: revision.clone(),
-                proposed_name: Some("my variant".into()),
-            }),
-            None,
-        )
-        .unwrap();
-        let mut value = definition.as_definition().clone();
-        value.name = "my variant".into();
-        let forked = ForkHarnessResult {
-            revision: revision.clone(),
-            definition: value,
-        };
-        Response::success(
-            fork.id.clone(),
-            ResultValue::HarnessesFork(Box::new(forked.clone())),
-        )
-        .validate_for(&fork)
-        .unwrap();
-        let mut wrong = forked.clone();
-        wrong.definition.name = "unexpected".into();
-        assert!(
-            Response::success(fork.id.clone(), ResultValue::HarnessesFork(Box::new(wrong)))
-                .validate_for(&fork)
-                .is_err()
-        );
-        assert!(!Method::HarnessesFork.is_mutating());
-        assert!(ForkHarnessRequest {
-            revision: revision.clone(),
-            proposed_name: Some(" ".into())
-        }
-        .validate()
-        .is_err());
+        let mut variant = definition.as_definition().clone();
+        variant.name = "my variant".into();
         let diff = DiffHarnessResult {
             before: revision.clone(),
             after: other.clone(),
-            diff: definition.diff(&forked.definition.normalize().unwrap()),
+            diff: definition.diff(&variant.normalize().unwrap()),
         };
         let diff_request = Request::new(
             RequestId::new("diff").unwrap(),
@@ -790,98 +698,17 @@ mod tests {
         .validate_for(&lookup)
         .unwrap();
         let agent_ref = AgentRef::new("/d:local/i:alice/p:repo/a:root").unwrap();
-        let binding_request = Request::new(
-            RequestId::new("binding").unwrap(),
-            Call::HarnessesBinding(GetHarnessBindingRequest {
-                agent_ref: agent_ref.clone(),
-            }),
-            None,
-        )
-        .unwrap();
-        assert!(!Method::HarnessesBinding.is_mutating());
-        assert_eq!(
-            decode_request(&serde_json::to_vec(&binding_request).unwrap()).unwrap(),
-            binding_request
-        );
-        let mut binding_lookup = HarnessBindingLookup {
-            agent_ref: agent_ref.clone(),
-            binding: None,
-        };
-        let absent = serde_json::to_value(&binding_lookup).unwrap();
-        assert_eq!(absent.get("binding"), Some(&serde_json::Value::Null));
-        assert_eq!(
-            serde_json::from_value::<HarnessBindingLookup>(absent.clone()).unwrap(),
-            binding_lookup
-        );
-        let mut omitted = absent;
-        omitted.as_object_mut().unwrap().remove("binding");
-        assert!(serde_json::from_value::<HarnessBindingLookup>(omitted).is_err());
-        Response::success(
-            binding_request.id.clone(),
-            ResultValue::HarnessesBinding(binding_lookup.clone()),
-        )
-        .validate_for(&binding_request)
-        .unwrap();
         let mut binding = HarnessBinding {
             agent_ref: agent_ref.clone(),
             revision,
             digest: definition.digest().unwrap(),
             binding_revision: DecimalU64::new(u64::MAX),
         };
-        let execution_ref = TurnRef::new(format!("{agent_ref}/t:1")).unwrap();
-        let historical = Request::new(
-            RequestId::new("history").unwrap(),
-            Call::HarnessesForTurn(crate::GetJobRequest {
-                execution_ref: execution_ref.clone(),
-            }),
-            None,
-        )
-        .unwrap();
-        let accepts = |turn: TurnRef, binding: &HarnessBinding| {
-            Response::success(
-                historical.id.clone(),
-                ResultValue::HarnessesForTurn(TurnHarnessLookup {
-                    execution_ref: turn,
-                    binding: Some(binding.clone()),
-                }),
-            )
-            .validate_for(&historical)
-            .is_ok()
-        };
-        assert!(accepts(execution_ref.clone(), &binding));
-        assert!(!accepts(
-            TurnRef::new(format!("{agent_ref}/t:2")).unwrap(),
-            &binding
-        ));
-        let other_agent = HarnessBinding {
-            agent_ref: AgentRef::new("/d:local/i:alice/p:repo/a:other").unwrap(),
-            ..binding.clone()
-        };
-        assert!(!accepts(execution_ref, &other_agent));
-        binding_lookup.binding = Some(binding.clone());
-        let bound = Response::success(
-            binding_request.id.clone(),
-            ResultValue::HarnessesBinding(binding_lookup.clone()),
-        );
-        decode_response(&serde_json::to_vec(&bound).unwrap())
-            .unwrap()
-            .validate_for(&binding_request)
-            .unwrap();
         binding.binding_revision = DecimalU64::new(0);
         assert!(binding.validate().is_err());
         binding.binding_revision = DecimalU64::new(1);
         binding.digest = "INVALID".into();
         assert!(binding.validate().is_err());
-        binding_lookup.agent_ref = AgentRef::new("/d:local/i:alice/p:repo/a:other").unwrap();
-        assert!(binding_lookup.validate().is_err());
-        binding_lookup.binding.as_mut().unwrap().agent_ref = binding_lookup.agent_ref.clone();
-        binding_lookup.validate().unwrap();
-        assert!(Response::success(
-            binding_request.id.clone(),
-            ResultValue::HarnessesBinding(binding_lookup),
-        )
-        .validate_for(&binding_request)
-        .is_err());
         let activation = ActivateHarnessRequest {
             agent_ref: agent_ref.clone(),
             revision: HarnessRevisionRef::new("hrev_activated").unwrap(),
@@ -976,17 +803,10 @@ mod tests {
             .validate_for(&activation_lookup)
             .unwrap();
 
-        #[cfg(feature = "schema")]
-        {
-            let schema = Method::HarnessesBinding.params_schema();
-            assert_eq!(schema["required"], serde_json::json!(["agent_ref"]));
-        }
         for method in [
             Method::HarnessesList,
             Method::HarnessesGet,
-            Method::HarnessesFork,
             Method::HarnessesDiff,
-            Method::HarnessesBinding,
         ] {
             assert!(!method.requires_operation_key());
             #[cfg(feature = "schema")]

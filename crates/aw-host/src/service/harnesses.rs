@@ -749,7 +749,7 @@ impl Harnesses<'_> {
         &self,
         context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
-        definition: HarnessDefinition,
+        definition: impl Into<aw_control::HarnessSpec>,
     ) -> Result<HarnessPrepareReceipt> {
         let context = context.into().enter()?.origin;
         self.store.host_harness_prepare(
@@ -769,7 +769,7 @@ impl Harnesses<'_> {
         &self,
         context: impl Into<ScopedCall<'c>>,
         operation_key: &str,
-        definition: HarnessDefinition,
+        definition: impl Into<aw_control::HarnessSpec>,
         installed: &crate::FrozenComponents<T>,
     ) -> Result<Preparation<T>> {
         let call = context.into().enter()?;

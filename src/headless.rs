@@ -706,7 +706,9 @@ fn dispatch_control(
 ) -> aw_control::Response {
     if !matches!(
         request.method(),
-        aw_control::Method::ObservationsWatch | aw_control::Method::AgentsClose
+        aw_control::Method::JobsGet
+            | aw_control::Method::EventsRead
+            | aw_control::Method::AgentsClose
     ) {
         return port.dispatch(request);
     }

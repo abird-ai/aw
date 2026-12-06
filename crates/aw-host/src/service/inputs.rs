@@ -12,6 +12,7 @@ use aw_store::{
     AgentInputPlanView, AgentInputSendControl, AgentInputSendStart, AgentInputText,
     HostAgentInputSendStart, PreparedAgentInputSend, SessionStore,
 };
+use std::sync::Arc;
 
 /// Structural identity borrowed from the original live Input owner.
 ///
@@ -44,6 +45,25 @@ pub trait InputOwner {
 /// the exact canonical Agent and retain it for the duration of Send.
 pub trait InputRuntime {
     type Owner: InputOwner;
+
+    fn source_runtime(&self) -> Option<&dyn super::sources::SourceRuntime> {
+        None
+    }
+
+    /// Bind this endpoint's original finite publication registry once. The
+    /// registry rechecks the caller, origin and target on each listing.
+    fn bind_job_listing(
+        self: Arc<Self>,
+        _store: &SessionStore,
+        _caller: &PrincipalId,
+    ) -> Option<Arc<dyn super::execution::TurnChildrenRuntime>> {
+        None
+    }
+
+    /// An attached host may use the same original live recipient for EventInputs.
+    fn event_runtime(&self) -> Option<&dyn super::events::EventRuntime> {
+        None
+    }
 
     /// Resolve after the Store has authorized and prepared the selected Input.
     fn owner(&self, canonical_ref: &str) -> Result<Self::Owner>;

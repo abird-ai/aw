@@ -1,11 +1,16 @@
 //! Queue driving for an already-built Agent and its original attached owner.
 use super::*;
-use std::{sync::mpsc::TrySendError, thread::JoinHandle};
+use std::{
+    sync::mpsc::TrySendError,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 const DRIVER_COMMAND_CAPACITY: usize = 16;
 
 enum DriverCommand {
     Wake,
+    Sources,
     Harness(Box<HarnessCommand>),
 }
 
@@ -146,6 +151,9 @@ fn command_reply<T>(
 }
 
 struct DriverWake {
+    source_changed: tokio::sync::Notify,
+    source_clock_dirty: AtomicBool,
+    source_command_queued: AtomicBool,
     sender: mpsc::SyncSender<DriverCommand>,
     admission: Mutex<()>,
     stopping: AtomicBool,
@@ -199,6 +207,22 @@ impl DriverWake {
 }
 
 impl agent_jobs::LiveAgentWake for DriverWake {
+    fn drives_source_jobs(&self) -> bool {
+        true
+    }
+    fn source_job_changed(&self) {
+        // Even a full command channel must invalidate the cached deadline.
+        self.source_clock_dirty.store(true, Ordering::Release);
+        self.source_changed.notify_one();
+        // Keep at most one timer-only hint in the shared channel. A channel
+        // full of these hints would otherwise swallow an ordinary queue wake.
+        if !self.source_command_queued.swap(true, Ordering::AcqRel)
+            && self.sender.try_send(DriverCommand::Sources).is_err()
+        {
+            self.source_command_queued.store(false, Ordering::Release);
+        }
+    }
+
     fn wake(&self) -> Result<()> {
         if self.stopping.load(Ordering::Acquire) || self.control.is_closing() {
             return Err(Error::Conflict("bound Agent driver is stopping or closing"));
@@ -229,6 +253,9 @@ fn channel() -> (Arc<DriverWake>, mpsc::Receiver<DriverCommand>) {
     let (sender, receiver) = mpsc::sync_channel(DRIVER_COMMAND_CAPACITY);
     (
         Arc::new(DriverWake {
+            source_changed: tokio::sync::Notify::new(),
+            source_clock_dirty: AtomicBool::new(false),
+            source_command_queued: AtomicBool::new(false),
             sender,
             admission: Mutex::new(()),
             stopping: AtomicBool::new(false),
@@ -523,6 +550,38 @@ fn harness_context(close: &RootAgentClose) -> Result<aw_host::CallContext<'_>> {
     aw_host::CallContext::from_trusted_host(&close.actor, &close.canonical_ref, project)
 }
 
+struct QueueRetry {
+    root: Option<aw_store::QueueRootWait>,
+    at: Instant,
+    delay: Duration,
+}
+
+impl QueueRetry {
+    fn schedule(pending: &mut Option<Self>, root: Option<aw_store::QueueRootWait>) {
+        match pending {
+            Some(retry) => {
+                if root.is_some() {
+                    retry.root = root;
+                }
+                retry.back_off();
+            }
+            None => {
+                let delay = Duration::from_millis(50);
+                *pending = Some(Self {
+                    root,
+                    at: Instant::now() + delay,
+                    delay,
+                });
+            }
+        }
+    }
+
+    fn back_off(&mut self) {
+        self.delay = (self.delay * 2).min(Duration::from_secs(1));
+        self.at = Instant::now() + self.delay;
+    }
+}
+
 fn drive(
     mut agent: Agent,
     selection: ProviderSelection,
@@ -561,12 +620,75 @@ fn drive(
         receiver: &receiver,
         wake: &wake,
     };
-    while let Ok(command) = receiver.recv() {
-        let mut command = Some(command);
+    // This driver already owns the Agent's queue and lifecycle. Clock expiry
+    // only settles source Jobs. An explicit prearmed EventInput supplies the
+    // separate ordinary queue wake if its grant is still current.
+    let recovery = std::time::Duration::from_secs(30);
+    let mut next_scan = std::time::Instant::now() + recovery;
+    let mut next_clock = || {
+        if std::time::Instant::now() >= next_scan {
+            let _ = close
+                .router
+                .reconcile_recipient_events(&close.canonical_ref);
+            next_scan = std::time::Instant::now() + recovery;
+        }
+        let delay = close
+            .store
+            .source_clock_delay(&close.actor, &close.canonical_ref)
+            .ok()
+            .flatten()
+            .unwrap_or(recovery);
+        if delay.is_zero() {
+            match close
+                .store
+                .source_jobs_tick(&close.actor, &close.canonical_ref, 64)
+            {
+                Ok(count) if count > 0 => {
+                    close.router.notify_event_subscribers();
+                    std::time::Duration::from_millis(1)
+                }
+                _ => std::time::Duration::from_secs(1),
+            }
+        } else {
+            delay.min(next_scan.saturating_duration_since(std::time::Instant::now()))
+        }
+    };
+    // A signaled queue can wait for Store access or a live execution root.
+    // Completed and uncertain claims never arm this timer.
+    let mut queue_retry: Option<QueueRetry> = None;
+    let mut source_at = Instant::now();
+    loop {
+        if wake.stopping.load(Ordering::Acquire) && !wake.control.is_closing() {
+            return Ok(());
+        }
+        if wake.source_clock_dirty.swap(false, Ordering::AcqRel) || source_at <= Instant::now() {
+            source_at = Instant::now() + next_clock();
+        }
+        let wake_at = queue_retry
+            .as_ref()
+            .map_or(source_at, |retry| retry.at.min(source_at));
+        let mut command =
+            match receiver.recv_timeout(wake_at.saturating_duration_since(Instant::now())) {
+                Ok(DriverCommand::Sources) => {
+                    wake.source_command_queued.store(false, Ordering::Release);
+                    None
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Ok(command) => Some(command),
+            };
+        if command.is_none()
+            && !queue_retry
+                .as_ref()
+                .is_some_and(|retry| retry.at <= Instant::now())
+        {
+            continue;
+        }
         loop {
             // Explicit lifecycle close precedes a host-only stop and preserves
             // its original cooperative cancellation and terminal Store checks.
             if wake.control.is_closing() {
+                queue_retry = None;
                 let closed = runtime.block_on(close.close(None));
                 if closed.is_ok() {
                     return Ok(());
@@ -580,7 +702,7 @@ fn drive(
             // Drop retired and candidate handles outside admission (including on errors).
             // Ordinary wakes and claims allocate nothing here.
             let mut native_custody = Vec::new();
-            let (turn_selection, token, guard) = {
+            let (turn_selection, permit, token, guard) = {
                 let _admission = wake.lock_admission()?;
                 if wake.stopping.load(Ordering::Acquire) {
                     return Ok(());
@@ -592,6 +714,7 @@ fn drive(
                 // A dropped reply never cancels already accepted activation.
                 // Wake producers do not hold admission. Bound draining so a
                 // continuous wake stream cannot starve the next Queue claim.
+                let mut queue_wake = false;
                 for _ in 0..=DRIVER_COMMAND_CAPACITY {
                     if wake.stopping.load(Ordering::Acquire) {
                         return Ok(());
@@ -599,8 +722,20 @@ fn drive(
                     let Some(next) = command.take().or_else(|| receiver.try_recv().ok()) else {
                         break;
                     };
-                    let DriverCommand::Harness(command) = next else {
-                        continue;
+                    let command = match next {
+                        DriverCommand::Harness(command) => {
+                            // The installed provider can change the effective execution root.
+                            queue_retry = None;
+                            command
+                        }
+                        DriverCommand::Wake => {
+                            queue_wake = true;
+                            continue;
+                        }
+                        DriverCommand::Sources => {
+                            wake.source_command_queued.store(false, Ordering::Release);
+                            continue;
+                        }
                     };
                     let prepared = command.preparation.map(|prepared| {
                         native_custody.push((agent.retain_harness_hook_custody(), prepared));
@@ -628,26 +763,81 @@ fn drive(
                 if wake.stopping.load(Ordering::Acquire) {
                     return Ok(());
                 }
+                if let Some(retry) = queue_retry.as_mut() {
+                    let due = retry.at <= Instant::now();
+                    if !due && (!queue_wake || retry.root.is_none()) {
+                        break;
+                    }
+                    if let Some(root) = &retry.root {
+                        match root.blocked() {
+                            Ok(true) => {
+                                if due {
+                                    retry.back_off();
+                                }
+                                break;
+                            }
+                            Ok(false) => {} // Only the transaction can claim a ready root.
+                            Err(_) => {
+                                queue_retry = None;
+                                break;
+                            }
+                        }
+                    }
+                }
                 let Ok(installed) = agent.frozen_provider_selection() else {
+                    queue_retry = None;
                     break;
                 };
-                // Never retry an uncertain claim. Publish busy under the same
-                // fence as the claim: a parked Turn must not wait on this worker.
-                if !matches!(close.owner.admit_next_queued(&agent), Ok(Some(_))) {
-                    break;
-                }
+                let selected = installed.as_ref().unwrap_or(&selection);
+                let permit = match close
+                    .owner
+                    .admit_next_for_driver(&agent, selected.identity())
+                {
+                    Ok(aw_store::QueueAdmission::Claimed(permit)) => {
+                        queue_retry = None;
+                        permit
+                    }
+                    Ok(aw_store::QueueAdmission::Deferred(root)) => {
+                        QueueRetry::schedule(&mut queue_retry, Some(root));
+                        break;
+                    }
+                    Ok(aw_store::QueueAdmission::StoreBusy(_)) => {
+                        QueueRetry::schedule(&mut queue_retry, None);
+                        break;
+                    }
+                    Ok(aw_store::QueueAdmission::Idle) | Err(_) => {
+                        queue_retry = None;
+                        break;
+                    }
+                };
+                // Publish busy under the same fence as the claim so a parked
+                // Turn cannot wait on this worker.
                 let token = CancellationToken::new();
                 let guard = wake.control.begin_turn(token.clone())?;
-                (installed, token, guard)
+                (installed, permit, token, guard)
             };
             drop(native_custody);
-            let ran = runtime.block_on(close.owner.run_once_selected_with_cancel(
-                &mut agent,
-                turn_selection.as_ref().unwrap_or(&selection),
-                token,
-                |_| Ok(()),
-            ));
+            let ran = runtime.block_on(async {
+                let turn = close.owner.run_once_selected_with_cancel(
+                    &mut agent,
+                    turn_selection.as_ref().unwrap_or(&selection),
+                    token,
+                    |_| Ok(()),
+                );
+                let turn = permit.run(turn);
+                tokio::pin!(turn);
+                loop {
+                    // A call inside this Turn may register and wait on its own clock.
+                    let delay = next_clock();
+                    tokio::select! {
+                        result = &mut turn => break result,
+                        _ = wake.source_changed.notified() => {}
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            });
             drop(guard);
+            source_at = Instant::now();
             let _ = runtime.block_on(
                 aw_tools_adapter::agent_jobs::AgentJobRouter::deliver_source_events(
                     close.router.as_ref(),
@@ -661,5 +851,4 @@ fn drive(
             // runs. Stop and close are checked again before each claim.
         }
     }
-    Ok(())
 }

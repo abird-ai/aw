@@ -3,6 +3,9 @@
 //! data; the sealed-report projection is test input, not an AW-issued report.
 #![cfg(feature = "harness")]
 
+#[path = "optional_components/paired.rs"]
+mod paired_projection;
+
 use aw_agent_core::{
     provider::target::{ModelFacts, ModelPin},
     AccountDescriptor, CompletionFuture, CompletionMeta, ComponentVersion, DeltaSink, Error,

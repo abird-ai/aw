@@ -14,6 +14,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 pub const MAX_SUMMARY_INPUT: usize = 512 * 1024;
 pub const MAX_SUMMARY_OUTPUT: usize = 64 * 1024;
 pub const MAX_CONTEXT_BLOCKS: usize = 128;
+pub(crate) const MAX_EVIDENCE_REFS: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,7 +122,7 @@ impl ContextBlock {
         if self.before_turn > turns
             || self.text.trim().is_empty()
             || self.text.len() > MAX_SUMMARY_OUTPUT
-            || self.sources.len() > 512
+            || self.sources.len() > MAX_EVIDENCE_REFS
             || self.node_id.len() > 128
             || self.artifact_id.len() > 128
         {
@@ -199,7 +200,7 @@ impl SummaryInput {
             || self.evidence_json.is_empty()
             || self.evidence_json.len() > MAX_SUMMARY_INPUT
             || self.sources.is_empty()
-            || self.sources.len() > 512
+            || self.sources.len() > MAX_EVIDENCE_REFS
             || self.max_output_bytes == 0
             || self.max_output_bytes > MAX_SUMMARY_OUTPUT
             || !(1..=600).contains(&self.timeout_seconds)

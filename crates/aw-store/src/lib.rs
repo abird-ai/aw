@@ -73,6 +73,7 @@ mod planner;
 mod policy_admission;
 mod principal_groups;
 mod provider_credentials;
+mod queue_execution;
 mod remote_start;
 mod remote_view;
 mod resources;
@@ -114,7 +115,7 @@ pub use actor_peer::{ActorPeerGrant, ActorPeerGrantState, ActorPeerPermission};
 pub use actor_queue::{
     model_queue_disposition_id, model_queue_request_id, queued_input_request_id, ActorQueueFact,
     ActorQueueRequest, ActorQueueView, ClaimedQueueInput, ModelQueueDispositionKind,
-    ModelQueueDispositionRequest, QueueClaim, QueueState, QueueTarget,
+    ModelQueueDispositionRequest, QueueAdmission, QueueClaim, QueueState, QueueTarget,
 };
 pub use agent_host::{
     AgentAdmission, AgentCreateAccess, AgentCreateAccessGrant, AgentCreateContext,
@@ -147,6 +148,7 @@ use aw_agent_core::{
     Conversation, Error, HistoryState, InvocationContext, InvocationIdentity, JournalFuture,
     Outcome, PrincipalId, Result, Role, SourceDriverRegistry, SourceSetLimit,
 };
+pub use aw_control::sources::{SourceCondition, SourceJobRegistration};
 pub use checkpoint_owner::{
     CheckpointCaptureRequest, CheckpointCaptureSelection, CheckpointCreateScope,
     CheckpointDeleteOutcome, CheckpointLifecycle, CheckpointRestoreLayout,
@@ -159,6 +161,7 @@ pub use context::{
     MaterializedContextProjection, MaterializedContextRequest, PlanKind, PrepareContext, Selection,
     SourceSelection, SummaryArtifact, SummaryHarnessAdmission, SummaryOperation, TargetHead,
 };
+use coordination::queue_store_contention;
 pub use coordination::{
     LocalCoordinationLease, LocalLeaseKind, LocalMaintenanceLease, LocalProcessInfo,
 };
@@ -175,7 +178,7 @@ pub use event_handler::{
 pub use event_publish::{EventPublishOutcome, EventPublished};
 pub use event_read::{EventReadAfter, EventReadEvent, EventReadOutcome, EventReadPage};
 pub use event_subscription::{
-    EventSubscriptionDeliveryRun, EventSubscriptionState, EventSubscriptionUpdate,
+    EventReadyInput, EventSubscriptionDeliveryRun, EventSubscriptionState, EventSubscriptionUpdate,
     EventSubscriptionView,
 };
 pub use extension_secret::{SecretSettingScope, SecretSettingState, SecretSettingView};
@@ -186,14 +189,17 @@ pub use harness_binding::{
 };
 pub use history_owner::turn_order::TurnTimelineStatus;
 pub use history_owner::{AgentHistoryForkAccess, CommittedTurnFact, TurnFactProvenance};
+pub(crate) use host_operation::sources::{source_job_read_in, source_wake_matches_in};
+pub use host_operation::sources::{SourceJob, SourceJobState};
 pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
-    HostControlStart, HostOperationReceipt, PreparedAgentCancel, PreparedAgentSend,
+    HostControlStart, HostOperationReceipt, PairedMember, PreparedAgentCancel, PreparedAgentSend,
+    SendReceiptMetadata, SettledTrialFacts,
 };
 pub use identity_continuity::*;
 pub use job_exposure::{
-    FiniteExposure, FiniteExposureState, JobRootPager, PreparedRootPage, PreparedTurnTimeline,
-    TurnPageDecision, TurnTimelineItem, TurnTimelinePage,
+    FiniteExposure, FiniteExposureState, HostTurnListing, JobRootPager, PreparedRootPage,
+    PreparedTurnTimeline, TurnPageDecision, TurnTimelineItem, TurnTimelinePage,
 };
 pub use journal::{SessionHandle, SessionOperationGuard};
 pub use model_agent_pause::{
@@ -207,7 +213,8 @@ pub use model_process::{
 pub use multiplayer::*;
 pub use oauth_connector::*;
 pub use observation::{
-    ObservationOutcome, ObservationValue, MAX_OBSERVATION_WAIT_MS, OBSERVATION_CURSOR_BYTES,
+    ObservationOutcome, ObservationValue, SnapshotContent, MAX_OBSERVATION_WAIT_MS,
+    OBSERVATION_CURSOR_BYTES,
 };
 pub use oidc_login::*;
 #[cfg(feature = "pipelines")]
@@ -221,6 +228,7 @@ pub use policy_admission::{
 };
 pub use principal_groups::*;
 pub use provider_credentials::*;
+pub use queue_execution::{QueueExecutionPermit, QueueRootWait};
 pub use remote_start::RemoteStartPolicyAdmission;
 pub use remote_view::*;
 pub use resources::sponsored_fork;
@@ -396,7 +404,7 @@ const PROMPT_CONTEXT_PROJECTION_SCHEMA: &str =
     include_str!("../migrations/069_prompt_context_projections.sql");
 const PROMPT_CONTEXT_PREFIX_SCHEMA: &str =
     include_str!("../migrations/070_prompt_context_prefixes.sql");
-const LATEST_SCHEMA_VERSION: i64 = 71;
+const LATEST_SCHEMA_VERSION: i64 = 76;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -422,6 +430,9 @@ pub(crate) struct Inner {
     pub conn: Mutex<Connection>,
     _lock: Option<File>,
     pub state_dir: Option<PathBuf>,
+    /// Pin physical identity for native watchers even if this directory moves.
+    #[cfg(target_os = "linux")]
+    state_directory_handle: Option<File>,
     process: Mutex<Option<coordination::ProcessIdentity>>,
     harness_inputs: Mutex<harness_binding::LiveInputs>,
     /// AW-P6-10N: retain the original owner-private OS vault barrier for the
@@ -576,16 +587,19 @@ fn sqlite_error_detail(error: &rusqlite::Error) -> String {
     }
 }
 
+const SQLITE_BUSY: &str =
+    "SQLite busy/locked; retry transaction acquisition explicitly; no external effect was replayed";
+
 pub(crate) fn db<T>(v: rusqlite::Result<T>) -> Result<T> {
     v.map_err(|e| match &e {
         rusqlite::Error::SqliteFailure(code, _)
             if matches!(
                 code.code,
-                rusqlite::ffi::ErrorCode::DatabaseBusy
-                    | rusqlite::ffi::ErrorCode::DatabaseLocked
-            ) => Error::Conflict(
-                "SQLite busy/locked; retry transaction acquisition explicitly; no external effect was replayed",
-            ),
+                rusqlite::ffi::ErrorCode::DatabaseBusy | rusqlite::ffi::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            Error::Conflict(SQLITE_BUSY)
+        }
         _ => Error::StorageDetail(sqlite_error_detail(&e)),
     })
 }
@@ -1182,6 +1196,8 @@ impl SessionStore {
             Error::Denied("state directory requires platform-verified owner-only private custody")
         })?;
         let directory = directory.canonicalize()?;
+        #[cfg(target_os = "linux")]
+        let state_directory_handle = Some(aw_platform::pin_private_directory(&directory)?);
         // Must reject BEFORE owner.lock / SQLite file creation/registration.
         reject_unapproved_cold_restore(&directory)?;
         let lock = aw_platform::open_private_rw_create(&directory.join("owner.lock"))
@@ -1204,6 +1220,8 @@ impl SessionStore {
                 conn: Mutex::new(conn),
                 _lock: Some(lock),
                 state_dir: Some(directory),
+                #[cfg(target_os = "linux")]
+                state_directory_handle,
                 process: Mutex::new(Some(process)),
                 harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
@@ -1240,6 +1258,8 @@ impl SessionStore {
             ));
         }
         let directory = existing_private_state_directory(directory)?;
+        #[cfg(target_os = "linux")]
+        let state_directory_handle = Some(aw_platform::pin_private_directory(&directory)?);
         reject_unapproved_cold_restore(&directory)?;
         ensure_supported_local_filesystem(&directory)?;
         let lock = open_existing_private_state_file(&directory, "owner.lock")?;
@@ -1274,6 +1294,8 @@ impl SessionStore {
                 conn: Mutex::new(conn),
                 _lock: Some(lock),
                 state_dir: Some(directory),
+                #[cfg(target_os = "linux")]
+                state_directory_handle,
                 process: Mutex::new(Some(process)),
                 harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
@@ -1311,6 +1333,8 @@ impl SessionStore {
                 conn: Mutex::new(c),
                 _lock: None,
                 state_dir: None,
+                #[cfg(target_os = "linux")]
+                state_directory_handle: None,
                 process: Mutex::new(None),
                 harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
@@ -1338,6 +1362,8 @@ impl SessionStore {
                 conn: Mutex::new(c),
                 _lock: None,
                 state_dir: Some(directory.to_owned()),
+                #[cfg(target_os = "linux")]
+                state_directory_handle: Some(aw_platform::pin_private_directory(directory)?),
                 process: Mutex::new(Some(process)),
                 harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
@@ -1359,6 +1385,19 @@ impl SessionStore {
 
     pub fn directory(&self) -> Option<&Path> {
         self.inner.state_dir.as_deref()
+    }
+
+    /// The original state directory to exclude from native file observation.
+    /// The caller receives a duplicate of the open descriptor, so renames leave
+    /// the exclusion attached to the same directory. Memory stores have none.
+    #[cfg(target_os = "linux")]
+    pub fn source_state_directory(&self) -> Result<Option<File>> {
+        Ok(self
+            .inner
+            .state_directory_handle
+            .as_ref()
+            .map(File::try_clone)
+            .transpose()?)
     }
     pub(crate) fn process_identity(&self) -> Result<Option<coordination::ProcessIdentity>> {
         self.inner.process.lock().map(|p| p.clone()).map_err(|_| {
@@ -1401,7 +1440,7 @@ impl SessionStore {
                 &mut conn,
                 process,
                 LocalLeaseKind::Write,
-                "store:ordinary-access",
+                coordination::ORDINARY_ACCESS_SCOPE,
                 None,
                 Duration::from_secs(30 * 60),
             )?)
@@ -2956,6 +2995,43 @@ fn initialize_through(c: &mut Connection, target: i64) -> Result<()> {
             )?,
             // Reader contract only: older binaries must not discard typed invocation evidence.
             70 => migrate_source_schema(c, 71, "tool-declaration-evidence", "")?,
+            71 => migrate_source_schema_with(
+                c,
+                72,
+                "event-read-checkpoints",
+                include_str!("../migrations/072_event_read_checkpoints.sql"),
+                event_read::initialize_key,
+            )?,
+            72 => migrate_source_schema(
+                c,
+                73,
+                "event-one-shot-subscriptions",
+                include_str!("../migrations/073_event_one_shot_subscriptions.sql"),
+            )?,
+            73 => migrate_source_schema(
+                c,
+                74,
+                "durable-source-jobs",
+                include_str!("../migrations/074_durable_source_jobs.sql"),
+            )?,
+            74 => migrate_source_schema(
+                c,
+                75,
+                "schedule-occurrence-events",
+                include_str!("../migrations/075_schedule_occurrence_events.sql"),
+            )?,
+            75 => migrate_source_schema_with(c, 76, "continuous-file-sources", "", |tx| {
+                let migrated: bool = db(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('durable_source_jobs') WHERE name='start_checkpoint')",
+                    [], |r| r.get(0),
+                ))?;
+                if !migrated {
+                    db(tx.execute_batch(include_str!(
+                        "../migrations/076_continuous_file_sources.sql"
+                    )))?;
+                }
+                Ok(())
+            })?,
             _ => return Err(Error::Storage("missing Store migration")),
         }
         let migrated = db(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)))?;
@@ -3454,6 +3530,16 @@ fn migrate_source_schema(
     holder: &str,
     schema: &str,
 ) -> Result<()> {
+    migrate_source_schema_with(c, target, holder, schema, |_| Ok(()))
+}
+
+fn migrate_source_schema_with(
+    c: &mut Connection,
+    target: i64,
+    holder: &str,
+    schema: &str,
+    initialize: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+) -> Result<()> {
     let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let lease_changed = db(tx.execute(
         "UPDATE migration_lease
@@ -3468,6 +3554,7 @@ fn migrate_source_schema(
         ));
     }
     db(tx.execute_batch(schema))?;
+    initialize(&tx)?;
     let violations: i64 = db(tx.query_row(
         "SELECT count(*) FROM pragma_foreign_key_check",
         [],
@@ -5225,9 +5312,22 @@ fn seed_v1_session(
     ids
 }
 
-/// Remove the v67–70 indexes and projection table from a migration fixture.
+#[cfg(test)]
+fn remove_post_v71_fixture_objects(c: &Connection) {
+    c.execute_batch(
+        "DROP TABLE IF EXISTS file_change_details;
+                     DROP TABLE durable_source_cancellations;
+                     DROP TABLE durable_source_jobs;
+                     DROP TABLE event_one_shot_subscriptions;
+                     DROP TABLE event_read_checkpoint_key;",
+    )
+    .unwrap();
+}
+
+/// Recreate the state before the v67 indexes and later projection tables.
 #[cfg(test)]
 fn remove_post_v66_fixture_objects(c: &Connection) {
+    remove_post_v71_fixture_objects(c);
     c.execute_batch(
         "DROP TABLE context_prompt_projections;
          DROP INDEX commit_log_auxiliary_target;
@@ -5303,6 +5403,7 @@ mod session_view_regressions {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
+        remove_post_v71_fixture_objects(&c);
         c.execute_batch(
             "PRAGMA user_version=70;
             UPDATE store_meta SET value='70' WHERE key='schema_epoch';
@@ -5314,7 +5415,7 @@ mod session_view_regressions {
         assert_eq!(
             c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            71
+            LATEST_SCHEMA_VERSION
         );
         let after: (String, String) = c
             .query_row(
@@ -5359,6 +5460,7 @@ mod session_view_regressions {
             ).unwrap();
         }
         let before = node_in(&c, &session.id, "n_projection").unwrap();
+        remove_post_v71_fixture_objects(&c);
         c.execute_batch(
             "DROP TABLE context_prompt_projections;
              PRAGMA user_version=68;
@@ -5448,6 +5550,7 @@ mod session_view_regressions {
             "SELECT artifact_ids_json FROM context_prompt_projections WHERE prompt_node='n_projection'",
             [], |row| row.get(0),
         ).unwrap();
+        remove_post_v71_fixture_objects(&c);
         c.execute_batch(
             "ALTER TABLE context_prompt_projections DROP COLUMN prefix_bytes_json;
              PRAGMA user_version=69;
@@ -5530,6 +5633,7 @@ mod session_view_regressions {
             original.clone(),
         )
         .unwrap();
+        remove_post_v71_fixture_objects(&c);
         c.execute_batch(
             "DROP TABLE context_prompt_projections;
              DROP INDEX commit_log_auxiliary_target;

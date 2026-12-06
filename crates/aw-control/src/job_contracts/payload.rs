@@ -1,4 +1,4 @@
-//! Narrow structured result profiles, not installed control methods. Produce these
+//! Structured Jobs result profiles. Produce these
 //! only from **final authorized owner facts**, never from compact ToolOutput text,
 //! an unfinished Store draft, or by repeating a read/write after a lost reply.
 //! Unsupported selectors and committed-but-unavailable/unknown outcomes are not
@@ -20,6 +20,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+#[cfg(feature = "schema")]
+const CURSOR_PATTERN: &str = r"^[!-~]+$";
+
 pub const MAX_CHILDREN: usize = 64;
 pub const MAX_STREAM_BYTES: usize = 16 * 1024;
 
@@ -40,7 +43,10 @@ impl TryFrom<String> for FiniteRef {
         }
         let (turn, _) = value.rsplit_once("/j:").ok_or(invalid)?;
         TurnRef::new(turn)?;
-        JobRef::parse(&value[turn.len() + 1..]).map_err(|_| invalid)?;
+        let job = JobRef::parse(&value[turn.len() + 1..]).map_err(|_| invalid)?;
+        if crate::SourceJobRef::is_source_handle(job.job().as_str()) {
+            return Err(invalid);
+        }
         Ok(Self(value))
     }
 }
@@ -63,14 +69,69 @@ impl FiniteRef {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TurnChildren {
     pub turn: TurnRef,
-    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 512)))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(length(min = 1, max = 512), regex(pattern = CURSOR_PATTERN))
+    )]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub after: Option<String>,
     #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 64)))]
     pub limit: u16,
     #[cfg_attr(feature = "schema", schemars(length(max = 64)))]
     pub children: Vec<FiniteRef>,
-    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 512)))]
+    /// Retired positions can advance the cursor even when no live child remains on this page.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(length(min = 1, max = 512), regex(pattern = CURSOR_PATTERN))
+    )]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub next_cursor: Option<String>,
+}
+
+impl TurnChildren {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        let limit = usize::from(self.limit);
+        if !(1..=MAX_CHILDREN).contains(&limit)
+            || self.children.len() > limit
+            || self
+                .after
+                .as_deref()
+                .is_some_and(|cursor| !valid_cursor(cursor))
+            || self
+                .next_cursor
+                .as_deref()
+                .is_some_and(|next| !valid_cursor(next) || self.after.as_deref() == Some(next))
+        {
+            return Err(ValidationError("invalid direct Turn child page"));
+        }
+        let mut seen = HashSet::with_capacity(self.children.len());
+        for child in &self.children {
+            if child.turn() != self.turn.as_str() || child.is_node() || !seen.insert(child.as_str())
+            {
+                return Err(ValidationError(
+                    "expected unique direct finite Jobs of the listed Turn",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_range(
+        &self,
+        turn: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(), ValidationError> {
+        if self.turn.as_str() != turn
+            || self.after.as_deref() != after
+            || usize::from(self.limit) != limit
+        {
+            return Err(ValidationError(
+                "direct Turn child page differs from requested range",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,24 +282,11 @@ impl JobPayload {
                     limit: Some(limit),
                 },
             ) => {
-                if page.turn.as_str() != target
-                    || page.after.as_deref() != cursor
-                    || cursor.is_some_and(|s| !valid_cursor(s))
-                    || !(1..=limits.list_items.min(MAX_CHILDREN)).contains(&limit)
-                    || limit != usize::from(page.limit)
-                    || page.children.len() > limit
-                    || page.next_cursor.as_deref().is_some_and(|n| {
-                        !valid_cursor(n) || Some(n) == cursor || page.children.is_empty()
-                    })
-                {
+                if limit > limits.list_items {
                     return Err(mismatch);
                 }
-                let mut seen = HashSet::new();
-                for child in &page.children {
-                    if child.turn() != target || child.is_node() || !seen.insert(child.as_str()) {
-                        return Err(mismatch);
-                    }
-                }
+                page.validate()?;
+                page.validate_range(target, cursor, limit)?;
             }
             (
                 Self::Read(page),

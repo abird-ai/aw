@@ -76,41 +76,47 @@ impl SessionStore {
     ) -> Result<EventPublishOutcome> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (session, branch) = agent_owner::key_for_ref(&tx, agent_ref)?;
-        let agent = agent_owner::AgentKey::new(&session, &branch);
-        let (lifecycle, _) = agent_owner::lifecycle(&tx, agent)?;
-        if lifecycle != "open" {
-            return Err(Error::Conflict(
-                "custom Event publication requires an open Agent",
-            ));
-        }
-        agent_owner::authorize_permission(
-            &tx,
-            actor,
-            agent,
-            agent_owner::AgentPermission::Control,
-        )?;
-        let canonical = agent_owner::canonical_ref(&tx, agent)?;
-        if canonical != agent_ref {
-            return Err(Error::Denied(
-                "custom Event source must be one exact canonical Agent",
-            ));
-        }
-        let manifest = history_owner::event_publication_manifest_for_agent(&tx, &session, &branch)?;
-        let outcome = event_source::emit_custom_event(
-            &tx, agent_ref, actor, None, event, data, schema, &manifest,
-        )?;
-        crate::agent_job_events::advance_legacy_revision_without_delivery_in(
-            &tx,
-            agent_ref,
-            outcome.event_rev(),
-        )?;
-        let result = project_outcome(outcome, None, schema.cloned());
+        let (result, _) = Self::publish_host_event_in(&tx, actor, agent_ref, event, data, schema)?;
         db(tx.commit())?;
         if matches!(result, EventPublishOutcome::Published(_)) {
             self.signal_event_wake();
         }
         Ok(result)
+    }
+
+    pub(crate) fn publish_host_event_in(
+        tx: &rusqlite::Connection,
+        actor: &PrincipalId,
+        agent_ref: &str,
+        event: &str,
+        data: Option<&serde_json::Value>,
+        schema: Option<&EventSchemaRef>,
+    ) -> Result<(EventPublishOutcome, String)> {
+        let (session, branch) = agent_owner::key_for_ref(tx, agent_ref)?;
+        let agent = agent_owner::AgentKey::new(&session, &branch);
+        let (lifecycle, _) = agent_owner::lifecycle(tx, agent)?;
+        if lifecycle != "open" {
+            return Err(Error::Conflict(
+                "custom Event publication requires an open Agent",
+            ));
+        }
+        agent_owner::authorize_permission(tx, actor, agent, agent_owner::AgentPermission::Control)?;
+        let canonical = agent_owner::canonical_ref(tx, agent)?;
+        if canonical != agent_ref {
+            return Err(Error::Denied(
+                "custom Event source must be one exact canonical Agent",
+            ));
+        }
+        let manifest = history_owner::event_publication_manifest_for_agent(tx, &session, &branch)?;
+        let outcome = event_source::emit_custom_event(
+            tx, agent_ref, actor, None, event, data, schema, &manifest,
+        )?;
+        crate::agent_job_events::advance_legacy_revision_without_delivery_in(
+            tx,
+            agent_ref,
+            outcome.event_rev(),
+        )?;
+        Ok((project_outcome(outcome, None, schema.cloned()), manifest))
     }
 }
 
@@ -140,15 +146,40 @@ impl SessionStore {
         data: Option<&serde_json::Value>,
         schema: Option<&EventSchemaRef>,
     ) -> Result<EventPublishOutcome> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let (result, _) = Self::publish_turn_event_in(
+            &tx,
+            agent_owner::AgentKey::new(session, branch),
+            None,
+            turn,
+            event,
+            data,
+            schema,
+        )?;
+        db(tx.commit())?;
+        if matches!(result, EventPublishOutcome::Published(_)) {
+            self.signal_event_wake();
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn publish_turn_event_in(
+        tx: &rusqlite::Connection,
+        agent: agent_owner::AgentKey<'_>,
+        expected_actor: Option<&PrincipalId>,
+        turn: u64,
+        event: &str,
+        data: Option<&serde_json::Value>,
+        schema: Option<&EventSchemaRef>,
+    ) -> Result<(EventPublishOutcome, String)> {
+        let (session, branch) = (agent.session, agent.branch);
         if turn == 0 {
             return Err(Error::Denied(
                 "model Event publication requires a current Turn",
             ));
         }
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let agent = agent_owner::AgentKey::new(session, branch);
-        let (lifecycle, _) = agent_owner::lifecycle(&tx, agent)?;
+        let (lifecycle, _) = agent_owner::lifecycle(tx, agent)?;
         if lifecycle != "open" {
             return Err(Error::Conflict(
                 "model custom Event publication requires an open Agent",
@@ -170,7 +201,12 @@ impl SessionStore {
             ));
         };
         let identity: InvocationIdentity = decode(&identity_json)?;
-        let source_ref = agent_owner::canonical_ref(&tx, agent)?;
+        if expected_actor.is_some_and(|actor| actor != &identity.actor) {
+            return Err(Error::Denied(
+                "model Event caller differs from its active Turn",
+            ));
+        }
+        let source_ref = agent_owner::canonical_ref(tx, agent)?;
 
         let current_count: u64 = db(tx.query_row(
             "SELECT COALESCE(
@@ -188,9 +224,9 @@ impl SessionStore {
         }
 
         let manifest =
-            history_owner::event_publication_manifest_for_turn(&tx, session, branch, turn)?;
+            history_owner::event_publication_manifest_for_turn(tx, session, branch, turn)?;
         let outcome = event_source::emit_custom_event(
-            &tx,
+            tx,
             &source_ref,
             &identity.actor,
             Some(turn),
@@ -200,7 +236,7 @@ impl SessionStore {
             &manifest,
         )?;
         crate::agent_job_events::advance_legacy_revision_without_delivery_in(
-            &tx,
+            tx,
             &source_ref,
             outcome.event_rev(),
         )?;
@@ -238,11 +274,7 @@ impl SessionStore {
                 }
             }
         };
-        db(tx.commit())?;
-        if matches!(result, EventPublishOutcome::Published(_)) {
-            self.signal_event_wake();
-        }
-        Ok(result)
+        Ok((result, manifest))
     }
 }
 

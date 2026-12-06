@@ -107,9 +107,9 @@ string_value!(OperationKey, |value: &str| identifier(
 ));
 
 // Portable opaque owner-issued comparison token. Contents never grant authority.
-string_value!(ObservationCursor, |value: &str| identifier(
+string_value!(JobVersion, |value: &str| identifier(
     value,
-    super::MAX_OBSERVATION_CURSOR_BYTES
+    super::MAX_JOB_VERSION_BYTES
 ));
 
 fn canonical_agent(value: &str) -> Result<(), ValidationError> {
@@ -187,6 +187,35 @@ impl ProjectRef {
 impl PrincipalRef {
     pub fn domain_ref(&self) -> &str {
         self.0.split_once("/i:").expect("validated principal ref").0
+    }
+}
+
+// A durable source issued under an exact parent Turn.
+string_value!(SourceJobRef, |value: &str| {
+    let (parent, handle) = value
+        .rsplit_once("/j:")
+        .ok_or(ValidationError("missing source job suffix"))?;
+    TurnRef::new(parent)?;
+    if !SourceJobRef::is_source_handle(handle) {
+        return Err(ValidationError("invalid source job identifier"));
+    }
+    Ok(())
+});
+impl SourceJobRef {
+    /// The reserved handle allocated by the durable source owner.
+    pub fn is_source_handle(handle: &str) -> bool {
+        handle.strip_prefix("src_").is_some_and(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+    pub fn parent_turn_ref(&self) -> &str {
+        self.as_str()
+            .rsplit_once("/j:")
+            .expect("validated source job")
+            .0
     }
 }
 

@@ -2,6 +2,9 @@
 use aw::{terminal, Error, Result};
 use std::time::Duration;
 
+#[cfg(all(test, feature = "mcp-server"))]
+mod inspect_tests;
+
 #[cfg(feature = "durable")]
 #[derive(clap::Subcommand, Debug)]
 #[allow(clippy::large_enum_variant)] // Typed CLI variants own their complete argument groups.
@@ -14,23 +17,20 @@ pub(crate) enum Action {
 }
 
 #[cfg(feature = "mcp-server")]
-#[derive(clap::ValueEnum, Clone, Copy, Debug)]
-pub(crate) enum Profile {
-    Authoring,
-}
+use aw_mcp::server::ExportProfile;
 
 #[cfg(feature = "mcp-server")]
 #[derive(clap::Args, Debug)]
 #[command(
-    after_help = "New submissions wake the selected Agent. On disconnect, its current Turn finishes; pending inputs and the Agent's admission remain unchanged."
+    after_help = "Authoring and tasks submissions wake the selected Agent. On disconnect, its current Turn finishes; pending inputs and the Agent's admission remain unchanged. The inspect profile starts no root Queue driver."
 )]
 pub(crate) struct ServeArgs {
     /// Serve MCP over stdin/stdout; diagnostics use stderr.
     #[arg(long, required = true)]
     stdio: bool,
-    /// Advertise the supported harness authoring operations.
-    #[arg(long = "mcp-profile", value_enum, default_value = "authoring")]
-    mcp_profile: Profile,
+    /// Select the tools exported over this connection.
+    #[arg(long = "mcp-profile", value_enum, default_value_t = ExportProfile::default())]
+    mcp_profile: ExportProfile,
     #[command(flatten)]
     provider: crate::ProviderCliArgs,
     #[command(flatten)]
@@ -76,9 +76,7 @@ impl ServeArgs {
             false,
             false,
         );
-        match self.mcp_profile {
-            Profile::Authoring => run.mcp_stdio = true,
-        }
+        run.mcp_profile = Some(self.mcp_profile);
         Ok(run)
     }
 }

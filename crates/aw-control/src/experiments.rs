@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 pub struct Digest(
     #[cfg_attr(feature = "schema", schemars(regex(pattern = "^[0-9a-f]{64}$")))] String,
 );
+impl Digest {
+    /// Borrow the validated lowercase hexadecimal representation.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 impl TryFrom<String> for Digest {
     type Error = ValidationError;
     fn try_from(value: String) -> Result<Self, Self::Error> {
@@ -119,7 +125,9 @@ fn content_digest(domain: &[u8], value: &impl Serialize) -> Result<Digest, Valid
 }
 
 /// Original experiment locator in the host-bound caller/origin namespace, not
-/// necessarily an admitted Turn. `compare` uses the shared outer operation key.
+/// necessarily an admitted Turn. A `compare` operation uses the shared outer
+/// operation key. Native paired membership uses this value only as a group
+/// label; it neither publishes that operation nor reserves its key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -157,6 +165,58 @@ impl ExperimentStart {
 pub enum Arm {
     Baseline,
     Candidate,
+}
+
+/// Native paired profile: bound the entire report, including unobserved slots.
+pub const MAX_PAIRED_SLOTS: u32 = 256;
+
+/// Derive a slot's ordinary send key before admission. This is a content
+/// identity, not membership, replay permission or authority over either Agent.
+pub fn paired_send_key(
+    run: &ExperimentRef,
+    spec: &ExperimentSpec,
+    case_index: u16,
+    arm: Arm,
+    repetition: u8,
+) -> Result<OperationKey, ValidationError> {
+    let digest = spec.digest()?;
+    if run.origin != spec.baseline.agent_ref
+        || 2 * spec.requested_per_arm() > MAX_PAIRED_SLOTS
+        || case_index >= spec.case_count
+        || repetition >= spec.repetitions
+    {
+        return Err(ValidationError("trial outside native paired profile"));
+    }
+    paired_slot_key(run, &digest, case_index, arm, repetition)
+}
+
+/// Same versioned identity from a retained digest. Does not validate bounds
+/// against an absent spec or prove that any send was admitted.
+pub fn paired_slot_key(
+    run: &ExperimentRef,
+    digest: &Digest,
+    case_index: u16,
+    arm: Arm,
+    repetition: u8,
+) -> Result<OperationKey, ValidationError> {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    for bytes in [
+        b"aw.host.paired.trial-send-key.v1".as_slice(),
+        run.origin.as_str().as_bytes(),
+        run.key.as_str().as_bytes(),
+        digest.as_str().as_bytes(),
+        &case_index.to_be_bytes(),
+        &[match arm {
+            Arm::Baseline => 0,
+            Arm::Candidate => 1,
+        }],
+        &[repetition],
+    ] {
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    }
+    OperationKey::new(format!("{:x}", h.finalize()))
 }
 
 /// One original admitted Turn in an exact experiment; never a synthetic Job.

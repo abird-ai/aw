@@ -3,7 +3,7 @@
 use crate::{
     bounded_json::encoded_size,
     execution_ref::{ExecutionRef, ResolvedExecutionRef},
-    AgentCreateState, AgentRef, ControlState, InputMutationState, ObservationCursor, OperationKey,
+    AgentCreateState, AgentRef, ControlState, InputMutationState, JobVersion, OperationKey,
     OperationLookup, OperationView, QueueState, ValidationError, MAX_RESPONSE_BYTES,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -72,11 +72,13 @@ pub struct OperationReceipt<T> {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    #[cfg_attr(feature = "schema", schemars(with = "ObservationCursor"))]
-    pub observation: Option<ObservationCursor>,
+    #[cfg_attr(feature = "schema", schemars(with = "JobVersion"))]
+    pub observation: Option<JobVersion>,
 }
 
-fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
@@ -203,37 +205,46 @@ impl OperationReceipt<OperationView> {
     }
 }
 
+fn input_execution(
+    input: &crate::InputSubmission,
+    agent: &AgentRef,
+) -> Result<Option<ResolvedExecutionRef>, ValidationError> {
+    input
+        .settled_turn(agent)?
+        .map(|turn| canonical_execution(turn.as_str()))
+        .transpose()
+}
+
 fn fields(
     view: &OperationView,
     origin: &AgentRef,
 ) -> Result<(Disposition, Option<ResolvedExecutionRef>), ValidationError> {
     view.validate()?;
     let disposition = match view {
-        OperationView::AgentsCreate(op) => match op.state {
-            AgentCreateState::Prepared => Disposition::Accepted,
-            AgentCreateState::Applied => Disposition::Applied,
-            AgentCreateState::Rejected => Disposition::Failed,
-            AgentCreateState::Unknown => Disposition::Unknown,
-        },
-        OperationView::AgentsSend(op) => match op.receipt.state {
-            // Claim snapshots next_turn; ACK confirms Input delivery, not Run allocation.
-            QueueState::Pending | QueueState::Claimed | QueueState::Accepted => {
-                Disposition::Accepted
+        OperationView::AgentsCreate(op) => {
+            let disposition = match op.state {
+                AgentCreateState::Prepared => Disposition::Accepted,
+                AgentCreateState::Applied => Disposition::Applied,
+                AgentCreateState::Rejected => Disposition::Failed,
+                AgentCreateState::Unknown => Disposition::Unknown,
+            };
+            if let (Some(agent), Some(input)) = (&op.agent_ref, &op.initial_input) {
+                return Ok((disposition, input_execution(input, agent)?));
             }
-            QueueState::Settled => {
-                // Queue finalization checked the original durable Turn. Applied describes
-                // the submission, not the success or external effects of that Turn.
-                let id = op
-                    .receipt
-                    .turn_id
-                    .ok_or(ValidationError("settled queue lacks original Turn"))?;
-                let execution = canonical_execution(&format!("{}/t:{id}", op.agent_ref))?;
-                return Ok((Disposition::Applied, Some(execution)));
-            }
-            QueueState::Deleted => Disposition::Cancelled,
-            QueueState::Inspected => Disposition::Unknown,
-        },
-        OperationView::JobsCancel(op) => match op.receipt.state {
+            disposition
+        }
+        OperationView::AgentsSend(op) => {
+            let disposition = match op.receipt.state {
+                QueueState::Pending | QueueState::Claimed | QueueState::Accepted => {
+                    Disposition::Accepted
+                }
+                QueueState::Settled => Disposition::Applied,
+                QueueState::Deleted => Disposition::Cancelled,
+                QueueState::Inspected => Disposition::Unknown,
+            };
+            return Ok((disposition, input_execution(&op.receipt, &op.agent_ref)?));
+        }
+        OperationView::JobsCancel(op) => match op.state {
             ControlState::Prepared => Disposition::Accepted,
             ControlState::Applied => Disposition::Applied, // control applied, not Turn settlement
             ControlState::Rejected => Disposition::Failed,
@@ -256,7 +267,18 @@ fn fields(
             }
             Disposition::Applied
         }
-        OperationView::HarnessesActivate(_) => Disposition::Applied,
+        OperationView::Alarm(job) | OperationView::FsWatch(job) => {
+            if crate::TurnRef::new(&job.parent_turn_ref)?.agent_ref() != origin.as_str() {
+                return Err(ValidationError("source Job belongs to another origin"));
+            }
+            return Ok((
+                Disposition::Applied,
+                Some(canonical_execution(&job.job_ref)?),
+            ));
+        }
+        OperationView::HarnessesActivate(_)
+        | OperationView::EventsSubscribe(_)
+        | OperationView::EventsPublish(_) => Disposition::Applied,
     };
     Ok((disposition, None))
 }

@@ -1,7 +1,10 @@
-//! Durable opaque DL-200 Event read cursors for exact Agent-scoped selectors.
-//!
-//! This is the first real EventScan consumer. The public page never exposes a
-//! StorePos, hidden-row count, source authorization evidence or manifest identity.
+//! Replayable DL-200 Event reads. Checkpoints encode one caller's safe position
+//! in an authorized selector. Reads neither write progress nor pin retention.
+
+mod checkpoint;
+#[cfg(test)]
+mod tests;
+pub(crate) use checkpoint::initialize_key;
 
 use crate::{
     agent_owner, db,
@@ -12,25 +15,23 @@ use crate::{
         self, EventAuthorization, EventCandidate, EventPlacement, EventScanFence, EventScanResult,
         MAX_EVENT_SCAN_ROWS,
     },
-    id, now,
-    store_scope::{StorePos, StoreScope},
+    now,
+    store_scope::StorePos,
     Error, PrincipalId, Result, SessionStore,
 };
 use aw_agent_core::EventSchemaRef;
 use aw_tools::event_subject::EventPattern;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
 
 const MAX_VISIBLE_EVENTS: usize = 256;
-const MAX_CURSORS_PER_PRINCIPAL: u64 = 64;
-const CURSOR_IDLE_MICROS: i64 = 24 * 60 * 60 * 1_000_000;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventReadAfter {
     Now,
-    Cursor(String),
+    Earliest,
+    Checkpoint(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -55,7 +56,7 @@ pub struct EventReadEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventReadPage {
-    pub cursor: String,
+    pub next: String,
     pub events: Vec<EventReadEvent>,
 }
 
@@ -63,27 +64,15 @@ pub struct EventReadPage {
 #[serde(rename_all = "snake_case", tag = "status", content = "result")]
 pub enum EventReadOutcome {
     Page(EventReadPage),
-    AuthorizationUnavailable { cursor: String },
-    CursorStale,
-    CursorExpired,
-}
-
-struct CursorRow {
-    principal: String,
-    selector_sha256: [u8; 32],
-    placement_kind: String,
-    placement_ref: String,
-    placement_token: [u8; 32],
-    store_id: String,
-    restore_generation: u64,
-    position: StorePos,
-    last_used_at: i64,
+    AuthorizationUnavailable,
+    CheckpointStale,
+    CheckpointExpired,
 }
 
 impl SessionStore {
     /// Wait for one authorized Event page without polling.
     ///
-    /// The process-local watch is only a wake accelerator. The durable cursor and
+    /// The process-local watch is only a wake accelerator. The checkpoint and
     /// Event projection are re-read after registration and once more at timeout,
     /// so missed/external-process wakes cannot become durable loss.
     pub async fn events_read(
@@ -94,32 +83,61 @@ impl SessionStore {
         limit: usize,
         wait_ms: u64,
     ) -> Result<EventReadOutcome> {
-        if wait_ms > 30_000 {
+        self.events_read_scoped(actor, None, subject, after, limit, wait_ms)
+            .await
+    }
+
+    /// Read through a bound Control origin. Reauthorize that origin in each
+    /// transaction that establishes a baseline or reads from a checkpoint.
+    pub async fn host_events_read(
+        &self,
+        actor: &PrincipalId,
+        origin: &str,
+        subject: &str,
+        after: EventReadAfter,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<EventReadOutcome> {
+        crate::host_operation::canonical_target(origin, false)?;
+        self.events_read_scoped(actor, Some(origin), subject, after, limit, wait_ms)
+            .await
+    }
+
+    async fn events_read_scoped(
+        &self,
+        actor: &PrincipalId,
+        origin: Option<&str>,
+        subject: &str,
+        after: EventReadAfter,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<EventReadOutcome> {
+        if wait_ms > u64::from(aw_control::events::MAX_EVENT_WAIT_MS) {
             return Err(Error::Limit("Event read wait_ms must be 0..30000"));
         }
-        if wait_ms == 0 {
-            return self.events_read_page(actor, subject, after, limit);
+        if wait_ms == 0 || !matches!(after, EventReadAfter::Checkpoint(_)) {
+            return self.events_page_scoped(actor, origin, subject, after, limit);
         }
 
         let mut wake = self.event_wake_receiver();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         let mut after = after;
         loop {
-            let outcome = self.events_read_page(actor, subject, after.clone(), limit)?;
+            let outcome = self.events_page_scoped(actor, origin, subject, after.clone(), limit)?;
             let EventReadOutcome::Page(page) = outcome else {
                 return Ok(outcome);
             };
             if !page.events.is_empty() {
                 return Ok(EventReadOutcome::Page(page));
             }
-            after = EventReadAfter::Cursor(page.cursor.clone());
+            after = EventReadAfter::Checkpoint(page.next);
 
             match tokio::time::timeout_at(deadline, wake.changed()).await {
                 Ok(Ok(())) => continue,
                 Ok(Err(_)) | Err(_) => {
                     // Final durable recheck covers timeout races and Event commits
                     // made through another trusted-local process.
-                    return self.events_read_page(actor, subject, after, limit);
+                    return self.events_page_scoped(actor, origin, subject, after, limit);
                 }
             }
         }
@@ -137,136 +155,108 @@ impl SessionStore {
         after: EventReadAfter,
         limit: usize,
     ) -> Result<EventReadOutcome> {
+        self.events_page_scoped(actor, None, subject, after, limit)
+    }
+
+    fn events_page_scoped(
+        &self,
+        actor: &PrincipalId,
+        origin: Option<&str>,
+        subject: &str,
+        after: EventReadAfter,
+        limit: usize,
+    ) -> Result<EventReadOutcome> {
         if limit == 0 || limit > MAX_VISIBLE_EVENTS {
             return Err(Error::Limit("Event read limit must be 1..256"));
         }
-        let pattern = EventPattern::parse_absolute(subject)
-            .map_err(|_| Error::Denied("invalid Event subject pattern"))?;
-        let placement = EventSelectorPlacement::from_pattern(&pattern)?;
-        let selector_sha256 = event_scan::selector_hash(pattern.as_str());
-
         let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let at = now();
-
-        match after {
-            EventReadAfter::Now => {
-                cleanup_expired_cursors(&tx, actor, at)?;
-                let _placement_snapshot = event_placement::admit(&tx, actor, &placement)?;
-
-                let live: u64 = db(tx.query_row(
-                    "SELECT count(*) FROM event_read_cursors_current
-                     WHERE principal=?1",
-                    [actor.as_str()],
-                    |row| row.get(0),
-                ))?;
-                if live >= MAX_CURSORS_PER_PRINCIPAL {
-                    return Err(Error::Limit("Event read cursor capacity exhausted"));
-                }
-
-                let projection = event_projection::snapshot(&tx)?;
-                if !projection.usable {
-                    return Err(Error::Storage(
-                        "Event projection is unavailable; owner normalization required",
-                    ));
-                }
-                let token = placement.token(&projection.scope);
-                let cursor = id("evc")?;
-                db(tx.execute(
-                    "INSERT INTO event_read_cursors_current(
-                         cursor_id,principal,selector_sha256,placement_ref,placement_token,
-                         store_id,restore_generation,position,created_at,last_used_at,placement_kind
-                     ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10)",
-                    params![
-                        cursor,
-                        actor.as_str(),
-                        selector_sha256.as_slice(),
-                        placement.reference(),
-                        token.as_slice(),
-                        projection.scope.id().as_str(),
-                        projection.scope.restore_generation(),
-                        projection.indexed_through.get(),
-                        at,
-                        placement.kind(),
-                    ],
-                ))?;
-                db(tx.commit())?;
-                Ok(EventReadOutcome::Page(EventReadPage {
-                    cursor,
+        let tx = db(connection.transaction())?;
+        let (pattern, placement, projection, codec) = read_scope(&tx, actor, origin, subject)?;
+        let position = match after {
+            EventReadAfter::Now | EventReadAfter::Earliest => {
+                event_placement::admit(&tx, actor, &placement)?;
+                let start = match after {
+                    EventReadAfter::Earliest => event_retention::earliest_available_after(&tx)?,
+                    _ => projection.indexed_through,
+                };
+                return Ok(EventReadOutcome::Page(EventReadPage {
+                    next: codec.seal(start)?,
                     events: Vec::new(),
-                }))
+                }));
             }
-            EventReadAfter::Cursor(cursor) => {
-                if cursor.is_empty()
-                    || cursor.len() > 96
-                    || !cursor.is_ascii()
-                    || cursor.chars().any(char::is_control)
-                {
-                    return Err(Error::Denied("invalid Event read cursor"));
-                }
-                read_cursor_page(
-                    tx,
-                    actor,
-                    &pattern,
-                    &placement,
-                    selector_sha256,
-                    cursor,
-                    limit,
-                    at,
-                )
+            EventReadAfter::Checkpoint(checkpoint) => {
+                let Some(position) = codec.open(&checkpoint)? else {
+                    return Ok(EventReadOutcome::CheckpointStale);
+                };
+                position
             }
-        }
+        };
+        read_page(&tx, actor, &pattern, &placement, &codec, position, limit)
     }
 }
 
-fn read_cursor_page(
-    tx: rusqlite::Transaction<'_>,
+fn read_scope(
+    tx: &Transaction<'_>,
+    actor: &PrincipalId,
+    origin: Option<&str>,
+    subject: &str,
+) -> Result<(
+    EventPattern,
+    EventSelectorPlacement,
+    event_projection::EventProjectionSnapshot,
+    checkpoint::Codec,
+)> {
+    let pattern = EventPattern::parse_absolute(subject)
+        .map_err(|_| Error::Denied("invalid Event subject pattern"))?;
+    let placement = EventSelectorPlacement::from_pattern(&pattern)?;
+    if let Some(origin) = origin {
+        crate::host_operation::authorized_origin_in(tx, actor, origin)?;
+    }
+    let projection = event_projection::snapshot(tx)?;
+    if !projection.usable {
+        return Err(Error::Storage(
+            "Event projection is unavailable; owner normalization required",
+        ));
+    }
+    let codec = checkpoint::Codec::load(
+        tx,
+        &projection.scope,
+        actor,
+        origin,
+        pattern.as_str(),
+        &placement,
+    )?;
+    Ok((pattern, placement, projection, codec))
+}
+
+/// Mint a reader-bound baseline inside the producer's registration transaction.
+pub(crate) fn starting_checkpoint(
+    tx: &Transaction<'_>,
+    actor: &PrincipalId,
+    origin: &str,
+    subject: &str,
+) -> Result<String> {
+    let (_, placement, projection, codec) = read_scope(tx, actor, Some(origin), subject)?;
+    event_placement::admit(tx, actor, &placement)?;
+    codec.seal(projection.indexed_through)
+}
+
+fn read_page(
+    tx: &Transaction<'_>,
     actor: &PrincipalId,
     pattern: &EventPattern,
     placement: &EventSelectorPlacement,
-    selector_sha256: [u8; 32],
-    cursor: String,
+    codec: &checkpoint::Codec,
+    mut position: StorePos,
     limit: usize,
-    at: i64,
 ) -> Result<EventReadOutcome> {
-    let Some(row) = cursor_row(&tx, &cursor)? else {
-        return Ok(EventReadOutcome::CursorExpired);
+    let Some(placement_snapshot) = event_placement::snapshot(tx, actor, placement)? else {
+        return Ok(EventReadOutcome::CheckpointStale);
     };
-    if row.principal != actor.as_str()
-        || row.selector_sha256 != selector_sha256
-        || row.placement_kind != placement.kind()
-        || row.placement_ref != placement.reference()
-    {
-        return Err(Error::Denied(
-            "Event read cursor belongs to another selector",
-        ));
+    if event_retention::position_is_expired(tx, position, now())? {
+        return Ok(EventReadOutcome::CheckpointExpired);
     }
-    if row.last_used_at <= at.saturating_sub(CURSOR_IDLE_MICROS) {
-        db(tx.execute(
-            "DELETE FROM event_read_cursors_current WHERE cursor_id=?1",
-            [&cursor],
-        ))?;
-        db(tx.commit())?;
-        return Ok(EventReadOutcome::CursorExpired);
-    }
-
-    let scope = StoreScope::load(&tx)?;
-    if row.store_id != scope.id().as_str() || row.restore_generation != scope.restore_generation() {
-        return Ok(EventReadOutcome::CursorStale);
-    }
-    let Some(placement_snapshot) = event_placement::snapshot(&tx, actor, placement)? else {
-        return Ok(EventReadOutcome::CursorStale);
-    };
-    if row.placement_token != placement.token(&scope) {
-        return Ok(EventReadOutcome::CursorStale);
-    }
-    if event_retention::position_is_expired(&tx, row.position, at)? {
-        return Ok(EventReadOutcome::CursorExpired);
-    }
-
-    let fence = EventScanFence::capture(&tx)?;
-    let original_position = row.position;
-    let mut position = row.position;
+    let fence = EventScanFence::capture(tx)?;
     let mut examined = 0usize;
     let mut events = Vec::with_capacity(limit);
     let mut authority_cache =
@@ -276,15 +266,15 @@ fn read_cursor_page(
     while events.len() < limit && examined < MAX_EVENT_SCAN_ROWS {
         let remaining = MAX_EVENT_SCAN_ROWS - examined;
         let result = event_scan::scan_events(
-            &tx,
+            tx,
             &fence,
             position,
             pattern,
             remaining,
-            || event_placement::state(&tx, actor, placement, &placement_snapshot),
+            || event_placement::state(tx, actor, placement, &placement_snapshot),
             |source| {
                 event_authority::source_visibility(
-                    &tx,
+                    tx,
                     actor,
                     placement,
                     source,
@@ -292,7 +282,7 @@ fn read_cursor_page(
                 )
             },
             |candidate, _source_evidence| {
-                event_authority::candidate_authority(&tx, actor, candidate)
+                event_authority::candidate_authority(tx, actor, candidate)
             },
         )?;
         match result {
@@ -324,119 +314,32 @@ fn read_cursor_page(
                 break;
             }
             EventScanResult::BlockedUnknown => {
-                touch_cursor(&tx, &cursor, original_position, at)?;
-                db(tx.commit())?;
-                return Ok(EventReadOutcome::AuthorizationUnavailable { cursor });
+                return Ok(EventReadOutcome::AuthorizationUnavailable);
             }
-            EventScanResult::Stale => return Ok(EventReadOutcome::CursorStale),
+            EventScanResult::Stale => return Ok(EventReadOutcome::CheckpointStale),
         }
     }
 
-    let current_scope = StoreScope::load(&tx)?;
-    if current_scope != scope {
-        return Ok(EventReadOutcome::CursorStale);
-    }
-    match event_placement::state(&tx, actor, placement, &placement_snapshot)? {
+    match event_placement::state(tx, actor, placement, &placement_snapshot)? {
         EventPlacement::Current => {}
-        EventPlacement::Stale => return Ok(EventReadOutcome::CursorStale),
+        EventPlacement::Stale => return Ok(EventReadOutcome::CheckpointStale),
         EventPlacement::Unknown => {
-            touch_cursor(&tx, &cursor, original_position, at)?;
-            db(tx.commit())?;
-            return Ok(EventReadOutcome::AuthorizationUnavailable { cursor });
+            return Ok(EventReadOutcome::AuthorizationUnavailable);
         }
     }
     for (agent_ref, expected) in visible_evidence {
-        match event_authority::authorize_agent_ref(&tx, actor, &agent_ref)? {
+        match event_authority::authorize_agent_ref(tx, actor, &agent_ref)? {
             EventAuthorization::Allow(current) if current == expected => {}
             _ => {
-                touch_cursor(&tx, &cursor, original_position, at)?;
-                db(tx.commit())?;
-                return Ok(EventReadOutcome::AuthorizationUnavailable { cursor });
+                return Ok(EventReadOutcome::AuthorizationUnavailable);
             }
         }
     }
 
-    let changed = db(tx.execute(
-        "UPDATE event_read_cursors_current
-         SET position=?1,last_used_at=?2
-         WHERE cursor_id=?3 AND principal=?4 AND position=?5
-           AND store_id=?6 AND restore_generation=?7",
-        params![
-            position.get(),
-            at,
-            cursor,
-            actor.as_str(),
-            original_position.get(),
-            scope.id().as_str(),
-            scope.restore_generation(),
-        ],
-    ))?;
-    if changed != 1 {
-        return Ok(EventReadOutcome::CursorStale);
-    }
-    db(tx.commit())?;
-    Ok(EventReadOutcome::Page(EventReadPage { cursor, events }))
-}
-
-fn cursor_row(connection: &Connection, cursor: &str) -> Result<Option<CursorRow>> {
-    db(connection
-        .query_row(
-            "SELECT principal,selector_sha256,placement_kind,placement_ref,placement_token,store_id,
-                    restore_generation,position,last_used_at
-             FROM event_read_cursors_current WHERE cursor_id=?1",
-            [cursor],
-            |row| {
-                let selector: Vec<u8> = row.get(1)?;
-                let placement: Vec<u8> = row.get(4)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    selector,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    placement,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, u64>(6)?,
-                    row.get::<_, u64>(7)?,
-                    row.get::<_, i64>(8)?,
-                ))
-            },
-        )
-        .optional())?
-    .map(
-        |(
-            principal,
-            selector,
-            placement_kind,
-            placement_ref,
-            placement,
-            store_id,
-            restore_generation,
-            position,
-            last_used_at,
-        )| {
-            let selector_sha256: [u8; 32] = selector
-                .try_into()
-                .map_err(|_| Error::Storage("invalid Event cursor selector digest"))?;
-            let placement_token: [u8; 32] = placement
-                .try_into()
-                .map_err(|_| Error::Storage("invalid Event cursor placement token"))?;
-            if !matches!(placement_kind.as_str(), "agent" | "project" | "universe") {
-                return Err(Error::Storage("invalid Event cursor placement kind"));
-            }
-            Ok(CursorRow {
-                principal,
-                selector_sha256,
-                placement_kind,
-                placement_ref,
-                placement_token,
-                store_id,
-                restore_generation,
-                position: StorePos::new(position),
-                last_used_at,
-            })
-        },
-    )
-    .transpose()
+    Ok(EventReadOutcome::Page(EventReadPage {
+        next: codec.seal(position)?,
+        events,
+    }))
 }
 
 pub(crate) fn project_event(candidate: &EventCandidate, envelope: EventEnvelope) -> EventReadEvent {
@@ -451,25 +354,4 @@ pub(crate) fn project_event(candidate: &EventCandidate, envelope: EventEnvelope)
         causal_hop: envelope.causal_hop,
         schema: envelope.schema,
     }
-}
-
-fn cleanup_expired_cursors(connection: &Connection, actor: &PrincipalId, at: i64) -> Result<()> {
-    db(connection.execute(
-        "DELETE FROM event_read_cursors_current
-         WHERE principal=?1 AND last_used_at<=?2",
-        params![actor.as_str(), at.saturating_sub(CURSOR_IDLE_MICROS)],
-    ))?;
-    Ok(())
-}
-
-fn touch_cursor(connection: &Connection, cursor: &str, position: StorePos, at: i64) -> Result<()> {
-    let changed = db(connection.execute(
-        "UPDATE event_read_cursors_current SET last_used_at=?1
-         WHERE cursor_id=?2 AND position=?3",
-        params![at, cursor, position.get()],
-    ))?;
-    if changed != 1 {
-        return Err(Error::Conflict("Event read cursor changed concurrently"));
-    }
-    Ok(())
 }

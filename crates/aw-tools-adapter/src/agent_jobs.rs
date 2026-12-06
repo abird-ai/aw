@@ -7,13 +7,16 @@
 
 use crate::{job_runtime::AgentListHost, Error, Result};
 use aw_agent_core::{ToolContext, ToolOutput};
-use aw_tools::job_event::{EventRuleSet, JobEventDelivery};
+use aw_tools::job_event::JobEventDelivery;
 use serde_json::Value;
 use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, RwLock},
 };
+
+/// Host-only continuation for work started with a constructor wake.
+pub const CONSTRUCTOR_WAKE_CAPABILITY: &str = "constructor_wake";
 
 pub type AgentJobFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<ToolOutput>>> + Send + 'a>>;
 pub type AgentJobListFuture<'a> =
@@ -131,18 +134,10 @@ pub struct AgentJobCancel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentJobSubscribe {
-    pub reference: String,
-    pub revision: Option<u64>,
-    pub rules: EventRuleSet,
-    pub recipient: AgentWakeRecipient,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentWakeRecipient {
     pub canonical_ref: String,
     /// Opaque host-issued admission identity bound to the original
-    /// participant, membership/audience epoch and exact jobs_subscribe grant.
+    /// participant, membership/audience epoch and exact wake authority.
     pub authority_ref: String,
 }
 
@@ -199,6 +194,10 @@ pub trait AgentJobRouter: Send + Sync {
         Ok(())
     }
     fn publish_finite(&self, _owner: &FiniteExposureOwner, _canonical_ref: &str) -> Result<()> {
+        Ok(())
+    }
+    /// The original finite owner observed a known-terminal, published root.
+    fn settle_finite(&self, _owner: &FiniteExposureOwner, _canonical_ref: &str) -> Result<()> {
         Ok(())
     }
     fn release_unpublished_finite(
@@ -522,18 +521,35 @@ pub trait AgentJobRouter: Send + Sync {
         Err(Error::Denied("Agent wake recipient is unavailable"))
     }
 
+    /// Route cancellation to a durable source before live finite-Job resolution.
+    /// Equality proof for an exact, currently visible durable source leaf.
+    fn source_leaf_version(&self, _ctx: &ToolContext, _reference: &str) -> Result<String> {
+        Err(Error::Denied("finite source unavailable"))
+    }
+
+    fn cancel_source<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _reference: &'a str,
+        _revision: Option<u64>,
+    ) -> AgentJobFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Read a strong snapshot through the original durable owner.
+    fn get_snapshot<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _reference: &'a str,
+        _after: Option<&'a str>,
+        _wait_ms: u64,
+    ) -> AgentJobFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn get<'a>(&'a self, ctx: &'a ToolContext, request: AgentJobGet) -> AgentJobFuture<'a>;
     fn read<'a>(&'a self, ctx: &'a ToolContext, request: AgentJobRead) -> AgentJobFuture<'a>;
     fn send<'a>(&'a self, ctx: &'a ToolContext, request: AgentJobSend) -> AgentJobFuture<'a>;
     fn cancel<'a>(&'a self, ctx: &'a ToolContext, request: AgentJobCancel) -> AgentJobFuture<'a>;
-
-    fn subscribe<'a>(
-        &'a self,
-        _ctx: &'a ToolContext,
-        _request: AgentJobSubscribe,
-    ) -> AgentJobFuture<'a> {
-        Box::pin(async { Ok(None) })
-    }
 
     /// Recipient-side admission for a source-owned factual event. The source
     /// commit already happened; rejection here must never rewrite it.
@@ -621,6 +637,30 @@ impl AgentJobRouterSlot {
                 .current
                 .as_ref()
                 .is_some_and(|r| Arc::ptr_eq(r, router)))
+    }
+
+    /// Short native publication protected against clearing/replacing the router.
+    /// The callback must not re-enter this slot.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_registration<T>(
+        &self,
+        epoch: u64,
+        router: &Arc<dyn AgentJobRouter>,
+        apply: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let state = self
+            .inner
+            .read()
+            .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?;
+        if state.epoch != epoch
+            || !state
+                .current
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, router))
+        {
+            return Err(Error::Denied("Agent Job router registration changed"));
+        }
+        apply()
     }
 
     pub(crate) fn current(&self) -> Result<Option<Arc<dyn AgentJobRouter>>> {

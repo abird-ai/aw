@@ -83,6 +83,9 @@ pub(crate) struct FiniteJobListPage {
     pub next_cursor: Option<String>,
 }
 
+pub(crate) type FiniteProjection<T> =
+    fn(&JobManager, &str) -> std::result::Result<T, JobManagerError>;
+
 enum ListRefSource {
     Caller,
     PublishedPage,
@@ -618,14 +621,12 @@ fn direct_error_result(
     )
 }
 
-pub(crate) struct FiniteSubscriptionRequest<'a> {
-    pub(crate) actor: &'a PrincipalId,
-    pub(crate) id: &'a str,
-    pub(crate) node: Option<usize>,
-    pub(crate) expected_revision: Option<u64>,
-    pub(crate) recipient_ref: &'a str,
-    pub(crate) recipient_authority_ref: &'a str,
-    pub(crate) rules: EventRuleSet,
+struct ConstructorWake<'a> {
+    actor: &'a PrincipalId,
+    id: &'a str,
+    recipient_ref: &'a str,
+    recipient_authority_ref: &'a str,
+    rules: EventRuleSet,
 }
 
 pub(crate) struct InitialWakeAdmissionRequest<'a> {
@@ -795,65 +796,20 @@ impl JobHost {
         }
     }
 
-    pub(crate) fn subscribe_finite(
-        &self,
-        request: FiniteSubscriptionRequest<'_>,
-    ) -> Result<SubscriptionUpdate> {
+    fn install_constructor_wake(&self, request: ConstructorWake<'_>) -> Result<SubscriptionUpdate> {
         let _transition = self
             .transition_gate
             .lock()
             .map_err(|_| Error::Protocol("Job transition gate poisoned"))?;
-        self.check_subscription_source(&request)?;
-        self.replace_finite_subscription(request, || Ok(()))
-    }
-
-    pub(crate) fn subscribe_finite_control(
-        &self,
-        request: FiniteSubscriptionRequest<'_>,
-        scope: &crate::job_runtime::JobScope<'_>,
-    ) -> Result<(SubscriptionUpdate, Result<()>)> {
-        // Producer callbacks may reenter authority. Keep them outside the
-        // short Control fence; this is preflight, not atomic producer custody.
-        self.check_subscription_source(&request)?;
-        scope.with_control_commit(|| {
-            let _transition = self.try_transition()?;
-            self.replace_finite_subscription(request, || scope.check_cancellation())
-        })
-    }
-
-    fn check_subscription_source(&self, request: &FiniteSubscriptionRequest<'_>) -> Result<()> {
-        if request.node.is_some() {
-            return Err(Error::Denied(
-                "initial finite jobs_subscribe targets a Process/Graph Job root",
-            ));
-        }
-        if !self.payload_authorized(request.actor, request.id) {
-            return Err(Error::Denied("Job subscription source is not authorized"));
-        }
-        Ok(())
-    }
-
-    // Caller holds transition_gate: revision check and source replacement are ordered
-    // with the original terminal checkpoint, including constructor-installed rules.
-    fn replace_finite_subscription(
-        &self,
-        request: FiniteSubscriptionRequest<'_>,
-        before_replace: impl FnOnce() -> Result<()>,
-    ) -> Result<SubscriptionUpdate> {
-        let FiniteSubscriptionRequest {
+        let ConstructorWake {
+            actor,
             id,
-            expected_revision,
             recipient_ref,
             recipient_authority_ref,
             rules,
-            ..
         } = request;
-        let snapshot = self
-            .manager
-            .runtime_snapshot(id)
-            .map_err(|_| Error::Denied("Job subscription source is unavailable"))?;
-        if expected_revision.is_some_and(|revision| revision != snapshot.sequence) {
-            return Err(Error::Conflict("stale Job revision"));
+        if !self.payload_authorized(actor, id) {
+            return Err(Error::Denied("Job subscription source is not authorized"));
         }
         for rule in rules.as_slice() {
             match rule.event {
@@ -882,7 +838,6 @@ impl JobHost {
             .events
             .lock()
             .map_err(|_| Error::Protocol("Job event source state poisoned"))?;
-        before_replace()?;
         events
             .sources
             .entry(canonical)
@@ -921,22 +876,48 @@ impl JobHost {
         Ok(deliveries)
     }
 
-    pub(crate) async fn deliver_finite_terminal_events(&self, id: &str) {
+    /// Exposure and settlement may arrive in either order (foreground timeout
+    /// promotion can race a fast exit). Check the original host on both paths.
+    fn publish_settled_if_exposed(&self, id: &str) -> Result<()> {
+        let (epoch, router) = self.agent_jobs.capture()?;
+        let Some(router) = router else { return Ok(()) };
+        let snapshot = self
+            .manager
+            .runtime_snapshot(id)
+            .map_err(|_| Error::Denied("finite Event source is unavailable"))?;
+        if !snapshot.is_known_terminal() {
+            return Ok(());
+        }
+        let (owner, reference) = self.finite_exposure_for_id(id)?;
+        if self
+            .exposure
+            .is_list_publication(id, self.finite_origin(&reference, Some(epoch)))?
+        {
+            router.settle_finite(&owner, &reference)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn deliver_finite_terminal_events(&self, id: &str) -> Result<()> {
+        // Creator continuations keep their own bounded wake authority, even if
+        // the Store is temporarily unavailable for system Event publication.
+        let publication = self.publish_settled_if_exposed(id);
         let deliveries = match self.commit_finite_terminal_events(id) {
             Ok(deliveries) => deliveries,
-            Err(_) => return,
+            Err(error) => return Err(error),
         };
         if deliveries.is_empty() {
-            return;
+            return publication;
         }
         let Ok(Some(router)) = self.agent_jobs.current() else {
-            return;
+            return publication;
         };
         for delivery in deliveries {
             // Source commitment is already factual. Receiver revocation or
             // admission failure suppresses future work without rewriting it.
             let _ = router.admit_event(delivery).await;
         }
+        publication
     }
 
     pub(crate) fn bind_execution_owner(&self, ctx: &ToolContext) -> Result<AgentRef> {
@@ -1069,7 +1050,7 @@ impl JobHost {
             router.publish_finite(&owner, &reference)?;
         }
         self.exposure.publish_finite(id, origin)?;
-        Ok(())
+        self.publish_settled_if_exposed(id)
     }
 
     fn release_unpublished_finite_exposure(
@@ -1301,16 +1282,41 @@ impl JobHost {
 
     /// Resolve a caller-selected finite anchor. A hidden Job appears missing.
     pub(crate) fn list_job_snapshot(&self, requested: &str) -> Result<Option<Snapshot>> {
-        self.list_snapshot(requested, ListRefSource::Caller)
+        Ok(self
+            .list_projection(requested, ListRefSource::Caller, JobManager::get)?
+            .map(|(_, snapshot)| snapshot))
     }
 
     /// Only for a finite row from an authorized Store page, never a caller's anchor.
     /// Publication can precede manager exposure; retry without consuming that row.
     pub(crate) fn list_published_job_snapshot(&self, reference: &str) -> Result<Option<Snapshot>> {
-        self.list_snapshot(reference, ListRefSource::PublishedPage)
+        Ok(self
+            .list_projection(reference, ListRefSource::PublishedPage, JobManager::get)?
+            .map(|(_, snapshot)| snapshot))
     }
 
-    fn list_snapshot(&self, requested: &str, source: ListRefSource) -> Result<Option<Snapshot>> {
+    /// Recover the original Task provenance for either an identity row or a status row.
+    pub(crate) fn list_published_finite<T>(
+        &self,
+        reference: &str,
+        project: FiniteProjection<T>,
+    ) -> Result<Option<(T, FiniteJobProvenance)>> {
+        let Some((id, row)) =
+            self.list_projection(reference, ListRefSource::PublishedPage, project)?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .list_job_provenance(&id)?
+            .map(|provenance| (row, provenance)))
+    }
+
+    fn list_projection<T>(
+        &self,
+        requested: &str,
+        source: ListRefSource,
+        project: FiniteProjection<T>,
+    ) -> Result<Option<(String, T)>> {
         let (id, expected_turn) = if let Ok(flat) = JobRef::parse(requested) {
             if flat.node().is_some() {
                 return Err(Error::Protocol(
@@ -1344,12 +1350,12 @@ impl JobHost {
                 }
             }
         };
-        let snapshot = match (source, self.manager.get(&id)) {
-            (_, Ok(snapshot)) => Ok(Some(snapshot)),
+        let projection = match (source, project(&self.manager, &id)) {
+            (_, Ok(value)) => Ok(value),
             (ListRefSource::PublishedPage, Err(JobManagerError::NotExposed)) => Err(
                 Error::Conflict("published finite Job is not yet exposed; retry page"),
             ),
-            (_, lookup) => return listed_owner(lookup),
+            (_, Err(error)) => return listed_owner(Err(error)),
         };
         // Verify even a pending publication belongs to the referenced Turn.
         if let Some(expected_turn) = expected_turn {
@@ -1360,7 +1366,7 @@ impl JobHost {
                 return Err(Error::Denied("Job ref Turn does not match retained Job"));
             }
         }
-        snapshot
+        projection.map(|value| Some((id, value)))
     }
 
     pub(crate) fn agent_tree_cursors(
@@ -1950,11 +1956,9 @@ impl JobHost {
             let actor = actor.ok_or(Error::Protocol(
                 "initial Graph wake registration lacks authenticated actor",
             ))?;
-            if let Err(error) = self.subscribe_finite(FiniteSubscriptionRequest {
+            if let Err(error) = self.install_constructor_wake(ConstructorWake {
                 actor,
                 id: &reservation.id,
-                node: None,
-                expected_revision: None,
                 recipient_ref: recipient,
                 recipient_authority_ref: authority_ref,
                 rules,
@@ -2135,11 +2139,9 @@ impl JobHost {
                     let actor = actor.ok_or(Error::Protocol(
                         "initial replay wake registration lacks authenticated actor",
                     ))?;
-                    if let Err(error) = self.subscribe_finite(FiniteSubscriptionRequest {
+                    if let Err(error) = self.install_constructor_wake(ConstructorWake {
                         actor,
                         id: &job_id,
-                        node: None,
-                        expected_revision: None,
                         recipient_ref: recipient,
                         recipient_authority_ref: authority_ref,
                         rules: rules.clone(),
@@ -4199,6 +4201,7 @@ mod tests {
             graph_host_tools: Default::default(),
             allow_agent_graph: false,
             allow_wake: false,
+            durable_jobs: false,
             private_state_dir: None,
             selected_tools: Vec::new(),
             concurrency: crate::LocalToolConcurrency::default(),

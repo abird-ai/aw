@@ -17,7 +17,8 @@ pub enum OperationId {
     JobsAck,
     JobsSend,
     JobsCancel,
-    JobsSubscribe,
+    EventsPublish,
+    EventsSubscribe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +31,7 @@ pub enum ExecutionClass {
 }
 
 impl OperationId {
-    pub const MODEL_SURFACE_MAX: usize = 25;
+    pub const MODEL_SURFACE_MAX: usize = 26;
 
     pub fn from_model_name(name: &str) -> Option<Self> {
         if let Some(tool) = FsTool::from_name(name) {
@@ -48,7 +49,8 @@ impl OperationId {
             "jobs_ack" => Self::JobsAck,
             "jobs_send" => Self::JobsSend,
             "jobs_cancel" => Self::JobsCancel,
-            "jobs_subscribe" => Self::JobsSubscribe,
+            "events_publish" => Self::EventsPublish,
+            "events_subscribe" => Self::EventsSubscribe,
             _ => return None,
         })
     }
@@ -69,12 +71,13 @@ impl OperationId {
             "jobs.ack" => Self::JobsAck,
             "jobs.send" => Self::JobsSend,
             "jobs.cancel" => Self::JobsCancel,
-            "jobs.subscribe" => Self::JobsSubscribe,
+            "events.publish" => Self::EventsPublish,
+            "events.subscribe" => Self::EventsSubscribe,
             _ => return None,
         })
     }
 
-    pub fn model_name(self) -> &'static str {
+    pub const fn model_name(self) -> &'static str {
         match self {
             Self::Fs(tool) => tool.name(),
             Self::Bash => "bash",
@@ -88,7 +91,8 @@ impl OperationId {
             Self::JobsAck => "jobs_ack",
             Self::JobsSend => "jobs_send",
             Self::JobsCancel => "jobs_cancel",
-            Self::JobsSubscribe => "jobs_subscribe",
+            Self::EventsPublish => "events_publish",
+            Self::EventsSubscribe => "events_subscribe",
         }
     }
 
@@ -118,7 +122,8 @@ impl OperationId {
             Self::JobsAck => "jobs.ack",
             Self::JobsSend => "jobs.send",
             Self::JobsCancel => "jobs.cancel",
-            Self::JobsSubscribe => "jobs.subscribe",
+            Self::EventsPublish => "events.publish",
+            Self::EventsSubscribe => "events.subscribe",
         }
     }
 
@@ -134,7 +139,8 @@ impl OperationId {
             | Self::JobsAck
             | Self::JobsSend
             | Self::JobsCancel
-            | Self::JobsSubscribe => ExecutionClass::Control,
+            | Self::EventsPublish
+            | Self::EventsSubscribe => ExecutionClass::Control,
         }
     }
 
@@ -179,7 +185,12 @@ pub mod tools {
         pub const ACK: OperationId = OperationId::JobsAck;
         pub const SEND: OperationId = OperationId::JobsSend;
         pub const CANCEL: OperationId = OperationId::JobsCancel;
-        pub const SUBSCRIBE: OperationId = OperationId::JobsSubscribe;
+    }
+
+    pub mod events {
+        use super::OperationId;
+        pub const PUBLISH: OperationId = OperationId::EventsPublish;
+        pub const SUBSCRIBE: OperationId = OperationId::EventsSubscribe;
     }
 
     pub const BASH: OperationId = OperationId::Bash;
@@ -230,7 +241,8 @@ mod tests {
             OperationId::JobsAck,
             OperationId::JobsSend,
             OperationId::JobsCancel,
-            OperationId::JobsSubscribe,
+            OperationId::EventsPublish,
+            OperationId::EventsSubscribe,
         ] {
             assert_eq!(OperationId::from_model_name(op.model_name()), Some(op));
             assert_eq!(
@@ -244,6 +256,8 @@ mod tests {
         assert_eq!(OperationId::Pwsh.semantic_name(), "pwsh");
         assert_eq!(OperationId::Powershell.semantic_name(), "powershell");
         assert!(OperationId::from_semantic_name("process.bash").is_none());
+        assert!(OperationId::from_model_name("jobs_subscribe").is_none());
+        assert!(OperationId::from_semantic_name("jobs.subscribe").is_none());
         assert!(OperationId::from_model_name("job_start").is_none());
         assert!(OperationId::from_model_name("subagent").is_none());
     }

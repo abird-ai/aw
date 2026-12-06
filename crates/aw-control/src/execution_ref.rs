@@ -478,6 +478,11 @@ impl ExecutionRef {
         &self.raw
     }
 
+    #[cfg(feature = "wire")]
+    pub(crate) fn suffix(&self) -> &[ExecutionSegment] {
+        &self.suffix
+    }
+
     pub const fn is_canonical(&self) -> bool {
         self.absolute
     }

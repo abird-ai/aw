@@ -285,7 +285,8 @@ async fn turn_timeline_status_read_does_not_evaluate_result_payload() {
         .unwrap()
         .is_none());
     assert!(
-        turn_observation::turn_in(&tx, &actor, &read, &turn, 1).is_err(),
+        turn_observation::turn_in(&tx, &actor, &read, &turn, 1, crate::SnapshotContent::Full)
+            .is_err(),
         "trap must actually fire for get"
     );
 }

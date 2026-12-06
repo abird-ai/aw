@@ -10,23 +10,79 @@ use aw_tools_adapter::events::EventRouter;
 use serde_json::Value;
 
 impl EventRouter for agent_jobs::Router {
-    fn publish(&self, ctx: &ToolContext, event: &str, data: Option<&Value>) -> Result<Value> {
-        let (_canonical, session, branch) = self.current_event_agent(ctx)?;
-        let outcome =
-            self.event_store()
-                .events_publish_turn(&session, &branch, ctx.turn_id, event, data)?;
-        serde_json::to_value(outcome)
-            .map_err(|_| Error::Protocol("cannot encode model Event publication result"))
+    fn publish(
+        &self,
+        ctx: &ToolContext,
+        event: &str,
+        data: Option<&Value>,
+        key: Option<&aw_control::OperationKey>,
+    ) -> Result<Value> {
+        let (canonical, _, _) = self.current_event_agent(ctx)?;
+        let key = key.cloned().unwrap_or_else(|| {
+            aw_control::tool_arguments::invocation_key(
+                aw_control::Method::EventsPublish,
+                ctx.turn_id,
+                &ctx.call_id,
+            )
+        });
+        let outcome = self.event_store().model_events_publish(
+            &ctx.actor,
+            &canonical,
+            key.as_str(),
+            ctx.turn_id,
+            event,
+            data,
+        )?;
+        self.notify_event_subscribers();
+        let mut result = serde_json::to_value(outcome)
+            .map_err(|_| Error::Protocol("cannot encode model Event publication result"))?;
+        result["operation_key"] = serde_json::json!(key);
+        Ok(result)
     }
 
-    fn subscribe(&self, ctx: &ToolContext, subject: &str, enabled: bool) -> Result<Value> {
+    fn subscribe(
+        &self,
+        ctx: &ToolContext,
+        subject: &str,
+        enabled: bool,
+        once: bool,
+        key: Option<&aw_control::OperationKey>,
+    ) -> Result<Value> {
         let (canonical, _session, _branch) = self.current_event_agent(ctx)?;
         let subject = contextualize_pattern(&canonical, subject)?;
-        let update = self
-            .event_store()
-            .events_subscribe(&ctx.actor, &subject, &canonical, enabled)?;
-        serde_json::to_value(update)
-            .map_err(|_| Error::Protocol("cannot encode model Event subscription result"))
+        let request = aw_control::events::SubscribeEventsRequest {
+            subject: EventPattern::parse_absolute(&subject)
+                .map_err(|_| Error::Protocol("invalid normalized Event selector"))?,
+            recipient_ref: aw_control::AgentRef::new(&canonical)
+                .map_err(|_| Error::Protocol("invalid bound Event recipient"))?,
+            enabled,
+            once,
+        };
+        let key = key.cloned().unwrap_or_else(|| {
+            aw_control::tool_arguments::invocation_key(
+                aw_control::Method::EventsSubscribe,
+                ctx.turn_id,
+                &ctx.call_id,
+            )
+        });
+        let wake = if enabled {
+            self.event_subscription_wake(&ctx.actor, &canonical)?
+        } else {
+            None
+        };
+        let update = self.event_store().host_events_subscribe_with_wake(
+            &ctx.actor,
+            &canonical,
+            key.as_str(),
+            &request,
+            wake.as_deref(),
+        )?;
+        let result = serde_json::json!({
+            "operation_key":key, "recipient_ref":request.recipient_ref, "subject":request.subject,
+            "enabled":enabled, "once":once, "changed":update.changed, "generation":update.generation.map(|n| n.get()),
+        });
+
+        Ok(result)
     }
 }
 
@@ -178,7 +234,7 @@ mod tests {
             .unwrap();
 
         let router = agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap();
-        let ctx = ToolContext {
+        let mut ctx = ToolContext {
             actor: actor.clone(),
             turn_id: 1,
             call_id: "events-tool-fixture".into(),
@@ -204,7 +260,8 @@ mod tests {
             live_step_gate: None,
         };
 
-        let subscribed = EventRouter::subscribe(&router, &ctx, "e:#ready", true).unwrap();
+        let subscribed =
+            EventRouter::subscribe(&router, &ctx, "e:#ready", true, true, None).unwrap();
         assert_eq!(subscribed["enabled"], true);
         let subject = EventSubject::from_resource_ref(&canonical, "#ready").unwrap();
         assert_eq!(subscribed["subject"], subject.as_str());
@@ -213,6 +270,8 @@ mod tests {
             &ctx,
             "d:other.i:local.p:other.a:*.e:#ready",
             true,
+            false,
+            None,
         )
         .is_err());
 
@@ -222,20 +281,64 @@ mod tests {
         {
             EventReadOutcome::Page(page) => {
                 assert!(page.events.is_empty());
-                page.cursor
+                page.next
             }
             other => panic!("unexpected Event cursor outcome: {other:?}"),
         };
 
-        let published =
-            EventRouter::publish(&router, &ctx, "#ready", Some(&serde_json::json!({"n":1})))
-                .unwrap();
+        let key = aw_control::OperationKey::new("publish-ready").unwrap();
+        let published = EventRouter::publish(
+            &router,
+            &ctx,
+            "#ready",
+            Some(&serde_json::json!({"n":1})),
+            Some(&key),
+        )
+        .unwrap();
         assert_eq!(published["status"], "published");
+        assert_eq!(published["operation_key"], "publish-ready");
         assert_eq!(published["result"]["turn"], 1);
         assert_eq!(published["result"]["subject"], subject.as_str());
+        assert_eq!(
+            EventRouter::publish(
+                &router,
+                &ctx,
+                "#ready",
+                Some(&serde_json::json!({"n":1})),
+                Some(&key)
+            )
+            .unwrap(),
+            published
+        );
+        assert!(matches!(
+            EventRouter::publish(
+                &router,
+                &ctx,
+                "#ready",
+                Some(&serde_json::json!({"n":2})),
+                Some(&key)
+            ),
+            Err(Error::Conflict(_))
+        ));
+        let publication = store
+            .host_operation_get(
+                &actor,
+                &canonical,
+                published["operation_key"].as_str().unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(publication, aw_store::HostOperationReceipt::EventsPublish(original) if original.subject == subject)
+        );
 
         let page = match store
-            .events_read_page(&actor, subject.as_str(), EventReadAfter::Cursor(cursor), 16)
+            .events_read_page(
+                &actor,
+                subject.as_str(),
+                EventReadAfter::Checkpoint(cursor),
+                16,
+            )
             .unwrap()
         {
             EventReadOutcome::Page(page) => page,
@@ -247,7 +350,9 @@ mod tests {
         assert_eq!(page.events[0].data, Some(serde_json::json!({"n":1})));
         assert!(page.events[0].schema.is_none());
 
-        let disabled = EventRouter::subscribe(&router, &ctx, "e:#ready", false).unwrap();
+        ctx.call_id = "disable-event".into();
+        let disabled =
+            EventRouter::subscribe(&router, &ctx, "e:#ready", false, false, None).unwrap();
         assert_eq!(disabled["enabled"], false);
         assert!(disabled["changed"].as_bool().unwrap());
     }

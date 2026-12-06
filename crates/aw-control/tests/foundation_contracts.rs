@@ -48,23 +48,27 @@ fn retired_checkpoint_replay_does_not_claim_empty_live_sources() {
 }
 
 #[test]
-fn consuming_event_pages_match_the_original_cursor_and_selector() {
-    let mut req: ReadEventsRequest = from_value(json!({"subject":"d:d.i:i.p:p%2Efoo.a:*.e:*", "after":{"kind":"cursor", "cursor":"evc_original"}, "limit":1,"wait_ms":0})).unwrap();
-    let wire = json!({"status":"page","cursor":"evc_original","events":[{"id":"event_1", "event_rev":"1","subject":"d:d.i:i.p:p%2Efoo.a:a.e:#ready"}]});
+fn event_pages_bind_selectors_and_return_reusable_checkpoints() {
+    let mut req: ReadEventsRequest = from_value(json!({"subject":"d:d.i:i.p:p%2Efoo.a:*.e:*", "after":"ec1_original", "limit":1,"wait_ms":0})).unwrap();
+    let mut bounded = req.clone();
+    bounded.limit = 128;
+    bounded.limit_for_budget(128 * 1024).unwrap();
+    assert!((1..128).contains(&bounded.limit));
+    assert!(bounded.limit_for_budget(256).is_err());
+    let wire = json!({"status":"page","next":"ec1_successor","events":[{"id":"event_1", "event_rev":"1","subject":"d:d.i:i.p:p%2Efoo.a:a.e:#ready"}]});
     let result: EventReadResult = from_value(wire.clone()).unwrap();
     assert_eq!(to_value(&result).unwrap(), wire);
     result.validate_for(&req).unwrap();
-    req.after = ReadAfter::Now {};
+    req.after = ReadAfter::Now;
     assert!(result.validate_for(&req).is_err()); // immediate new baseline cannot contain old rows
-    assert!(EventReadResult::CursorExpired {}
+    assert!(EventReadResult::CheckpointExpired {}
         .validate_for(&req)
         .is_err());
-    req.after = ReadAfter::Cursor {
-        cursor: "evc_other".to_owned().try_into().unwrap(),
-    };
-    assert!(result.validate_for(&req).is_err());
-    req.after = ReadAfter::Now {};
+    req.after = ReadAfter::Earliest;
     req.wait_ms = 100;
+    assert!(result.validate_for(&req).is_err()); // starting baselines always return immediately and empty
+    req.after = ReadAfter::Checkpoint("ec1_other".to_owned().try_into().unwrap());
+    result.validate_for(&req).unwrap();
     req.subject = EventPattern::parse_absolute("d:d.i:i.p:other.a:*.e:*").unwrap();
     assert!(result.validate_for(&req).is_err());
     let publish = |name| from_value::<PublishEventRequest>(json!({"subject":name})).unwrap();
@@ -165,9 +169,6 @@ fn bounded_schemas_are_not_runtime_capabilities() {
         "checkpoints.create",
         "checkpoints.restore",
         "sandboxes.get",
-        "events.read",
-        "events.publish",
-        "events.subscribe",
         "context.inspect",
         "context.prepare",
         "context.apply",

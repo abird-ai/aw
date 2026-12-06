@@ -10,7 +10,7 @@ See [owner contract](../../.agents/docs/LOCAL-OWNER.md) and [protocol](../../.ag
 
 ## Typed control over existing stdio pipes
 
-`StdioClient` supports `describe`, Agent `list/get/edit/admission/access_list/access_set`, advertised `create`, direct `send`, exact-Turn `job` observation and `cancel`, and read-only `operation` lookup. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
+`StdioClient` supports `describe`, Agent `list/get/edit/admission/access_list/access_set`, advertised `create`, direct `send`, advertised `jobs_list`, versioned `jobs_get` and keyed `jobs_cancel`, and read-only `operation` lookup. It consumes the existing v1 greeting, requires its `control_v2` capability, and uses the shared `aw-control` contracts re-exported as `aw_client::contracts`. The embedding application supplies trusted pipes; the SDK does not spawn a process or start another owner.
 
 ```rust
 use aw_client::{
@@ -34,14 +34,15 @@ async fn submit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 ```
 
+For a host advertising `jobs.list`, call `client.jobs_list(ListChildrenRequest { turn, cursor: None, limit: 32 }).await?` to read direct published finite Jobs under an exact Turn. The page contains canonical Job refs. Pass its `next_cursor` back with the same Turn to continue. An empty page can advance past retired entries. Finish when `next_cursor` is `None`.
+
 Retain the operation key and exact request when recovering an uncertain result. The client never reconnects or retries automatically. `attach_to` checks the server-bound origin; the embedding application must still authenticate the same host and stable principal. Matching an Agent reference alone does not establish caller authority or Store identity. Drain a spawned process's stderr independently.
 
 After explicitly reattaching to the same authenticated owner and origin, use
 `client.operation(&operation_key).await?` to observe original custody without
 resubmitting its request. The result echoes the key and contains either the
-original creation, send or cancellation receipt. Creation has a published Agent
-ref only after Applied; sends identify their Agent and cancellations their exact
-Turn. Construction, Queue and Control states remain distinct. Unresolved
+original receipt, including supported source registrations and Event writes. Creation has a published Agent
+ref only after Applied. Sends identify their Agent and cancellations identify the exact Turn or source Job. Construction, Queue and Control states remain distinct. Unresolved
 construction or Control receipts can be inspected without repeating effects.
 Authorization checks current origin and any published target visibility.
 
@@ -54,30 +55,71 @@ content, authority metadata, or hidden storage locator.
 
 Acceptance records work in the original Queue. The current root Agent still needs its original host drive path to run queued work; existing child workers use their original wake and execution path. A pending submission does not imply a started Turn, and an applied cancellation receipt does not imply terminal completion.
 
-### Create an Agent through its original owner
+### Register an alarm
 
-`create(operation_key, CreateAgentRequest)` is available when the host advertises
-`agents.create`. The host supplies the trusted execution binding and existing
-activation route. A successful call returns the published `AgentView`.
+When the owner advertises `alarm`, call `client.alarm(operation_key, request)`
+with an `aw_client::contracts::sources::AlarmRequest`. Supply the issuing Turn,
+`at` as a `DecimalU64` Unix timestamp in milliseconds, and `wake` to select
+whether firing should wake the Agent. The returned `registration.reference()?`
+can be passed directly to `jobs_get` or used as the target for `jobs_cancel`.
+To read terminal history, build the `settled` subject with
+`EventSubject::from_resource_ref(&registration.job_ref, "settled")` and pass
+`EventPattern::parse_absolute(subject.as_str())?` in the `events_read` request.
+Start from `ReadAfter::Earliest` or a saved checkpoint to include an alarm
+that fired before the first read. Use the original operation
+key to recover an uncertain registration.
+
+### Index directory changes
+
+Use `fs_watch` to establish a stream and `events_read` to consume it. This example uses the initial checkpoint from a recursive watch.
 
 ```rust
-use aw_client::{
-    contracts::{AgentView, CreateAgentRequest, OperationKey},
-    StdioClient,
-};
-use tokio::io::{AsyncRead, AsyncWrite};
+use aw_client::contracts::sources::{FileChangeKind, FileChanges, WatchFileRequest};
 
-async fn create_reviewer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    client: &mut StdioClient<R, W>,
-    operation_key: OperationKey,
-) -> aw_client::Result<AgentView> {
-    client.create(operation_key, CreateAgentRequest {
-        title: Some("Reviewer".into()),
-        task: Some("Review the current project.".into()),
-        ..Default::default()
-    }).await
+let mut changes = FileChanges::new("src", [
+    FileChangeKind::Create, FileChangeKind::Modify,
+    FileChangeKind::Remove, FileChangeKind::Rename,
+]);
+changes.recursive = true;
+let receipt = client.fs_watch(key, WatchFileRequest::new(turn, changes)).await?;
+let stream = receipt.stream.expect("a directory watch returns its stream");
+let page = client.events_read(stream.into_read_request()).await?;
+```
+
+Register before scanning the initial directory contents. Apply each subsequent page and its next checkpoint atomically. A `rescan_required` occurrence asks the consumer to reconcile its index with the directory. An exact stream read requires the issuing caller and its live, matching filesystem grant. `jobs_get` and `jobs_cancel` use the Job ref from the receipt.
+
+### Create an Agent through its original owner
+
+On an attached host that advertises `agents.create` and `operations.get`, `client.agents().create(&key, spec)` performs one create and one lookup of the original publication receipt. The result carries the operation ref, the receipt and the view returned by create. Bind the result to operate on that exact child.
+
+```rust
+let original = client.operation_ref(&create_key);
+// Persist original before sending if the workflow needs crash recovery.
+let spec = aw_client::AgentSpec::new("Reviewer").harness(candidate.revision().clone());
+let creation = client.agents().create(&create_key, spec).await?;
+if let Some(mut reviewer) = creation.bind(&mut client)? {
+    let current = reviewer.get().await?;
 }
 ```
+
+After reconnecting to the same trusted host, caller and origin, use `client.agents().recover_create(&original).await?`. The call returns the original receipt if visible. Only an applied receipt identifies a child to bind. A recovered handle has no captured create view. Use the bound Agent’s `get()` for its current view. If the create response arrives and the subsequent lookup fails or disagrees about the child, `Error::CreateObservation` retains the returned view, operation ref and lookup error.
+
+When the constructor accepted an initial `task`, `creation.receipt.initial_input` carries its original Queue receipt if visible. The same create key can recover the task after reconnecting, including after later Turns have run on the child.
+
+```rust
+let creation = client.agents().recover_create(&original).await?;
+if let Some(creation) = creation {
+    if let Some(mut child) = creation.bind(&mut client)? {
+        if let Some(run) = child.resume_run(&original, aw_client::RunWait::default()).await? {
+            println!("Initial Input {} is {:?}", run.submission.request_id, run.submission.state);
+        }
+    }
+}
+```
+
+An absent initial Input indicates that the lookup supplied no visible Queue receipt. A claimed or accepted Input can have a provisional Turn number. Wait for Queue settlement before using its exact Turn. The common operation receipt then carries that execution ref, while its disposition continues to describe publication of the child.
+
+The single-call wire wrapper `client.create(key, spec)` returns the published `AgentView`. Both entry points use the host’s existing execution binding and activation route.
 
 The request can select canonical Agent or settled Turn history through `from`,
 an explicit `project_ref`, a title, an initial task, private/inherited/custom
@@ -100,17 +142,23 @@ published Agent. Applied does not establish current runtime readiness. Inspect
 that receipt before deliberately recovering the exact request under the same
 key. The SDK never retries, activates from a read, or generates recovery keys.
 
+### Read or deliver Events
+
+Persistent Control hosts advertise `events_read`, `events_subscribe`, and `events_publish` through their corresponding dotted method IDs. Use `ReadAfter::Now` or `ReadAfter::Earliest` to obtain a starting checkpoint immediately. Persist it, then pass `ReadAfter::Checkpoint(next)`. Commit each page’s local effects with its successor. Retrying the previous checkpoint recovers retained, currently authorized markers after a lost response. Subscription changes and custom marker publication take a stable operation key. Each returns an applied receipt and supports keyed recovery through `operation`.
+
 ### Discover harness candidates
+
+Use `client.harnesses().prepare(&key, spec).await?` to publish a full or derived definition and retain its immutable revision, digest, scope and original operation ref. `candidate.revision()` selects that revision for a new Agent. `candidate.get(&mut client).await?` reads and verifies the authorized definition against the publication receipt. To recover after a lost response, save `client.operation_ref(&key)` before preparing, then call `client.harnesses().recover_prepare(&original).await?` on the original host, caller and origin. Attached preparation establishes publication. Native installation determines execution readiness.
+
+`harnesses_prepare` accepts a complete `HarnessDefinition`, the original `PrepareHarnessRequest`, or a `DeriveHarnessRequest { from, changes }`. Both creation forms publish one immutable candidate. The compact changes support `append_instruction`, `name`, `limits`, and `repin` for an exact declared component. Keep the original key and the same construction arguments on recovery.
 
 `harnesses_list(ListHarnessesRequest)` lists the caller’s private candidate revisions
 for the attached origin or an authorized `scope_agent_ref` in the same Project.
 Use a `limit` of 1–128. Pass `next_after` as `after` with the same scope to continue
 in ascending digest order; null ends the listing. Use `harnesses_get(&revision)`
-for the definition, or `harnesses_binding(&agent_ref)` for the selected revision.
-A listed candidate need not be active. To inspect what ran, use
-`harnesses_for_turn(&turn_ref)`: it returns the Turn’s original binding even
-after activation. Null means there is no recorded binding for that exact Turn,
-not that it ran unbound or that execution should be retried.
+for the definition. `client.agent(&agent_ref).harness()` reads the visible selection.
+Use `client.jobs_get(turn_ref)` to inspect the revision recorded at Turn admission.
+A selection reports `bound`, `unbound` or `unavailable`.
 
 ### Inspect and edit Agent state
 
@@ -161,26 +209,37 @@ and deliberately select a fresh revision before another edit; there is no
 automatic retry or keyed `operation` lookup for these state changes.
 Holding admission does not cancel an already running Turn.
 
-### Observe execution and its public result
+### Submit once and follow the original Turn
 
-Once a submission has an allocated Turn, `client.job(&turn_ref).await?` reads
-that exact Turn from its original owner. The result echoes the complete Turn
-reference and returns `observation: None` when the authorized lookup finds no
-retained Turn at that instant. It does not select the current Turn or infer an
-outcome from Queue or Control receipts. The call performs one read; the SDK
-never polls, resumes execution, or retries on the caller's behalf.
+`agent.run` submits one `agents.send` and spends a bounded number of reads following that Input. Record the target Agent, the connection’s origin Agent and a stable key before sending. The target may be a child of the origin. The returned `AgentRun` retains both identities as `agent_ref` and `operation_ref.origin_agent_ref`.
 
 ```rust
-use aw_client::{contracts::{JobLookup, TurnRef}, StdioClient};
-use tokio::io::{AsyncRead, AsyncWrite};
+use aw_client::RunWait;
 
-async fn observe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    client: &mut StdioClient<R, W>,
-    execution_ref: &TurnRef,
-) -> aw_client::Result<JobLookup> {
-    client.job(execution_ref).await
+// client is attached to the expected origin. target and key identify this request.
+let operation = client.operation_ref(&key);
+// Persist (target, operation) here if the application needs crash recovery.
+let run = client.agent(&target).run("Review the change", &key, RunWait::default()).await?;
+match run.turn.as_ref().and_then(|job| job.observation.as_ref()) {
+    Some(observation) => {
+        println!("Turn status {:?}", observation.status);
+        if let Some(result) = &observation.result {
+            println!("{}", result.answer);
+        }
+    }
+    None => println!("Input {} is {:?}", run.submission.request_id, run.submission.state),
 }
 ```
+
+To continue after a lost response, reconnect to the same trusted host and principal, then call `client.agent(&target).resume_run(&operation, RunWait::default()).await?`. Recovery performs reads only. `Ok(None)` means the lookup returned no visible Input for this run. A successful send followed by a failed read yields `Error::RunObservation` with the last valid submission, its operation ref and the read error.
+
+The default window permits 40 reads and waits 250 ms between repeated receipt lookups. A call may return earlier, and transport time adds to elapsed time. With `max_reads: 0`, `run` returns the submission immediately. Recovery needs at least one read. With `poll_interval_ms: 0`, the client checks the receipt once and can read a confirmed Turn with any remaining credit.
+
+Only a settled Input confirms which Turn executed it. A claimed Input can carry a prospective Turn number. When the window ends, inspect `run.submission.state` and `run.turn`. A confirmed Turn’s observation holds its execution status, attachment, retained result and provider uncertainty. Work on the owner can continue after the client stops observing.
+
+### Observe execution and its public result
+
+Use `client.jobs_get(turn_ref).await?` to read an exact Turn. A `JobSnapshot::Snapshot` returns a version and a `JobSnapshotValue::Turn` with the original Job lookup and its admission-time harness selection. A missing retained Turn yields `job.observation == None`. The attached owner checks current authority on every call.
 
 The observation keeps three facts separate: the original execution status,
 whether its result attached to history, and any unknown provider dispatch.
@@ -192,5 +251,12 @@ visibility. Provider-private reasoning and context are excluded.
 
 Public answers contain at most 64 KiB of UTF-8 and carry an explicit
 `answer_truncated` flag. The complete answer stays with its original owner.
-This bounded `jobs.get` contract accepts canonical Turn references only;
-finite Job references and streaming observations are not supported yet.
+The same method accepts an Agent ref for current Agent state. Use `events_read` to replay retained facts.
+
+For repeated Agent or Turn snapshots, `let mut window = client.watch_job(target, 4, 250)?`
+sets a budget of four calls: one initial `jobs.get`, then up to three conditional
+`jobs.get` calls with a 250 ms server wait each. Pull with
+`window.next().await?`; `None` means the window ended, **not** that the Turn
+finished. `Unchanged` spends one call. A stale cursor or error ends the window
+without a hidden retry. Drop it between calls to use the same client again;
+dropping an in-flight exchange closes that connection but does not cancel work.

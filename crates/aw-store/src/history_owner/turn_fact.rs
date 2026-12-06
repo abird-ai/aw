@@ -83,7 +83,7 @@ fn project_member_in<T>(
     destination: agent_owner::AgentKey<'_>,
     turn_id: u64,
     checkpoint: &dyn Fn() -> Result<()>,
-    project: impl FnOnce(SettledFact<'_>) -> Result<T>,
+    project: impl FnOnce(SettledFact<'_>, [u8; 32]) -> Result<T>,
 ) -> Result<T> {
     let member = turn_member_in(connection, viewer, destination, turn_id, checkpoint)?;
     let (session, node, source) = match &member.origin {
@@ -106,14 +106,48 @@ fn project_member_in<T>(
            AND json_extract(n.payload,'$.id')=r.turn_id AND p.kind='prompt'
            AND json_type(p.payload,'$.turn_id')='integer' AND json_extract(p.payload,'$.turn_id')=r.turn_id",
         params![session, turn_id, node], |r| r.get(0),
-    ))?;
+    ).optional())?.ok_or(UNAVAILABLE)?;
     let original = agent_owner::AgentKey::new(session, &branch);
-    project(SettledFact {
-        original,
-        node,
-        turn: turn_id,
-        source,
-    })
+    project(
+        SettledFact {
+            original,
+            node,
+            turn: turn_id,
+            source,
+        },
+        member.scope,
+    )
+}
+
+/// Immutable inherited outcome and its exact disclosure witness, sampled in the
+/// caller's snapshot transaction. A local run belongs to the live Turn owner.
+pub(crate) fn inherited_outcome_in(
+    c: &Connection,
+    caller: &PrincipalId,
+    session: &str,
+    branch: &str,
+    turn: u64,
+) -> Result<Option<(aw_agent_core::Outcome, [u8; 32])>> {
+    let destination = agent_owner::AgentKey::new(session, branch);
+    let result = project_member_in(c, caller, destination, turn, &|| Ok(()), |fact, scope| {
+        if fact.source == FactSource::Local {
+            return Ok(None);
+        }
+        let outcome = fact.outcome_in(c)?;
+        // A sealed grant covers a prefix, so also pin the exact original fact.
+        let mut witness = Sha256::new();
+        witness.update(b"aw-inherited-turn-outcome-v1\0");
+        witness.update(scope);
+        for part in [fact.original.session, fact.node] {
+            witness.update((part.len() as u64).to_be_bytes());
+            witness.update(part.as_bytes());
+        }
+        Ok(Some((outcome, witness.finalize().into())))
+    });
+    match result {
+        Err(Error::Denied(_)) => Ok(None),
+        result => result,
+    }
 }
 
 impl SettledFact<'_> {
@@ -274,7 +308,7 @@ impl SessionStore {
             agent_owner::AgentKey::new(&authority.session, &authority.branch),
             turn_id,
             checkpoint,
-            |member| project(&tx, member),
+            |member, _| project(&tx, member),
         )
         .map_err(private_error)?;
         checkpoint()?;

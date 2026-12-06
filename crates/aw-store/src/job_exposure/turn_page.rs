@@ -5,10 +5,34 @@ use super::{
     AgentBindingInfo, AgentExecutionBinding, CancellationToken, Digest, Error, JobExposureListItem,
     JobListPage, JobListRequest, JobRootPager, PrincipalId, Result, SessionStore, StoreScope,
 };
+use aw_control::{
+    job_contracts::payload::{ListChildrenRequest, MAX_CHILDREN},
+    TurnRef,
+};
 use aw_tools::{filesystem::job_manager::MAX_JOB_LIST_PAGE, jobs_list::AgentChildrenPage};
 use rusqlite::{params, Transaction};
 
+/// Attached origin and live target registration for a direct Turn listing. Both Agent
+/// Views and the Turn's current history disclosure are proved in the Store.
+#[derive(Clone, Copy)]
+pub struct HostTurnListing<'a> {
+    pub origin_ref: &'a str,
+    pub target: &'a AgentExecutionBinding,
+    pub route: [u8; 32],
+    pub writer_epoch: u64,
+}
+
+impl HostTurnListing<'_> {
+    fn turn_id(self, turn: &TurnRef) -> Result<u64> {
+        if self.target.canonical_ref() != turn.agent_ref() || self.route == [0; 32] {
+            return Err(Error::Denied("Turn child anchor unavailable"));
+        }
+        Ok(turn.turn_id())
+    }
+}
+
 enum TurnListing<'a> {
+    Host(HostTurnListing<'a>),
     Children(&'a AgentExecutionBinding, Option<u64>),
     RoutedChildren(ChildrenAuthority<'a>),
     Tree(ChildrenAuthority<'a>),
@@ -68,7 +92,7 @@ impl JobRootPager {
         grant: [u8; 32],
         cancel: &CancellationToken,
     ) -> Result<TurnAnchor> {
-        let (authority, domain): (_, &[u8]) = match listing {
+        let (binding, mut hash) = match listing {
             TurnListing::Children(owner, writer) => {
                 let mut anchor = self.turn_anchor(tx, viewer, owner, turn, grant, cancel)?;
                 if let Some(epoch) = writer {
@@ -85,11 +109,52 @@ impl JobRootPager {
                 }
                 return Ok(anchor);
             }
-            TurnListing::RoutedChildren(a) => (a, b"aw-routed-turn-children-v1\0"),
-            TurnListing::Tree(a) => (a, b"aw-turn-tree-v1\0"),
+            TurnListing::RoutedChildren(a) => self.children_authority_anchor(
+                tx,
+                viewer,
+                a,
+                grant,
+                b"aw-routed-turn-children-v1\0",
+                cancel,
+            )?,
+            TurnListing::Tree(a) => {
+                self.children_authority_anchor(tx, viewer, a, grant, b"aw-turn-tree-v1\0", cancel)?
+            }
+            TurnListing::Host(host) => {
+                let authority = crate::turn_observation::authorize_read_in(
+                    tx,
+                    viewer,
+                    host.origin_ref,
+                    host.target.canonical_ref(),
+                )?;
+                if authority.session != host.target.session_id()
+                    || authority.branch != host.target.branch_id()
+                {
+                    return Err(Error::Denied("Turn child anchor unavailable"));
+                }
+                crate::workspace_writer::verify_writer_epoch_for_session(
+                    tx,
+                    &authority.session,
+                    host.writer_epoch,
+                )?;
+                let binding =
+                    crate::agent_binding_unchecked(tx, &authority.session, &authority.branch)?;
+                let mut hash = self.caller_scope(
+                    b"aw-host-turn-children-v1\0",
+                    &StoreScope::load(tx)?,
+                    viewer,
+                    &binding,
+                    host.route,
+                );
+                hash.update(self.instance);
+                hash.update((host.origin_ref.len() as u64).to_be_bytes());
+                hash.update(host.origin_ref.as_bytes());
+                hash.update(authority.origin.access_generation);
+                hash.update(authority.target.access_generation);
+                hash.update(host.writer_epoch.to_be_bytes());
+                (binding, hash)
+            }
         };
-        let (binding, mut hash) =
-            self.children_authority_anchor(tx, viewer, authority, grant, domain, cancel)?;
         let (local, disclosure) = crate::history_owner::turn_children_origin(
             tx,
             viewer,
@@ -106,6 +171,70 @@ impl JobRootPager {
             local,
             scope: hash.finalize().into(),
         })
+    }
+
+    /// Read the bounded publication slice under the attached caller's current
+    /// access to its origin and the target. Project live membership before release.
+    pub fn host_turn_children_page(
+        &self,
+        store: &SessionStore,
+        viewer: &PrincipalId,
+        host: HostTurnListing<'_>,
+        request: &ListChildrenRequest,
+        cancel: &CancellationToken,
+    ) -> Result<AgentChildrenPage> {
+        request
+            .params()
+            .map_err(|_| Error::Denied("invalid Turn children request"))?;
+        let turn = host.turn_id(&request.turn)?;
+        self.turn_listing_page(
+            store,
+            viewer,
+            TurnListing::Host(host),
+            turn,
+            JobListRequest {
+                limit: usize::from(request.limit),
+                cursor: request.cursor.clone(),
+                authority_fingerprint: host.route,
+            },
+            false,
+            cancel,
+        )
+    }
+
+    /// Recheck the page proof and each live manager's original publication in
+    /// one read snapshot, including the disclosure scope of empty pages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_host_turn_children<'a>(
+        &self,
+        store: &SessionStore,
+        viewer: &PrincipalId,
+        host: HostTurnListing<'_>,
+        turn: &TurnRef,
+        proof: [u8; 32],
+        jobs: impl IntoIterator<Item = (&'a str, &'a str)>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        check_cancelled(cancel, None)?;
+        let id = host.turn_id(turn)?;
+        let mut connection = store.connection()?;
+        check_cancelled(cancel, None)?;
+        let tx = db(connection.transaction())?;
+        let anchor =
+            self.listing_anchor(&tx, viewer, TurnListing::Host(host), id, host.route, cancel)?;
+        if anchor.scope != proof {
+            return Err(Error::Denied("Turn child listing authority changed"));
+        }
+        let prefix = format!("{}/j:", turn.as_str());
+        for (index, (reference, producer)) in jobs.into_iter().enumerate() {
+            check_cancelled(cancel, None)?;
+            if !anchor.local || index >= MAX_CHILDREN || !reference.starts_with(&prefix) {
+                return Err(Error::Denied("unexpected Turn child publication"));
+            }
+            original_publication(&tx, producer, &anchor.binding, self.generation(), reference)?;
+        }
+        db(tx.commit())?;
+        check_cancelled(cancel, None)
     }
 
     /// Recheck the routed Turn disclosure, independent of finite child membership.

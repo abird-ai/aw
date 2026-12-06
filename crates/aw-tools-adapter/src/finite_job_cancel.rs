@@ -231,8 +231,6 @@ impl JobRuntime {
     ) -> Result<ToolOutput> {
         let receipt = ControlReplayReceipt {
             canonical_ref: Some(canonical),
-            recipient_ref: None,
-            recipient_authority_ref: None,
             output: output.clone(),
         };
         if self.finish_control_replay(key, receipt).is_err() {

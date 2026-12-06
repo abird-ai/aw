@@ -8,16 +8,32 @@ use crate::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+mod activity;
+
 pub const MAX_OBSERVATION_WAIT_MS: u64 = 30_000;
-pub const OBSERVATION_CURSOR_BYTES: usize = 134;
+pub const OBSERVATION_CURSOR_BYTES: usize = 199;
+
+/// Selects the authorized Turn projection before storage reads and versioning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotContent {
+    Full,
+    Status,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObservationValue {
-    Agent(AgentSnapshot),
+    Agent {
+        agent: AgentSnapshot,
+        activity: Option<aw_control::AgentJobActivity>,
+        selected_harness: aw_control::HarnessSelection,
+    },
     Turn {
         execution_ref: String,
         observation: Option<AgentTurnView>,
+        activity: Option<aw_control::TurnJobActivity>,
+        admitted_harness: aw_control::HarnessSelection,
     },
+    Source(aw_control::SourceJobView),
 }
 
 // One bounded native snapshot per call; keep it inline without an extra heap allocation.
@@ -43,27 +59,43 @@ fn digest(domain: &[u8], value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn cursor_parts(cursor: &str) -> Result<(&str, &str)> {
-    let parts = cursor
-        .strip_prefix("obs1.")
-        .and_then(|rest| rest.split_once('.'))
-        .filter(|(scope, snapshot)| {
-            cursor.len() == OBSERVATION_CURSOR_BYTES
-                && [*scope, *snapshot].iter().all(|part| {
-                    part.len() == 64
-                        && part
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                })
-        });
-    parts.ok_or(Error::Protocol("invalid observation cursor"))
+fn cursor_parts(cursor: &str) -> Result<(&str, &str, &str)> {
+    let invalid = || Error::Protocol("invalid job snapshot version");
+    let mut parts = cursor.strip_prefix("job1.").ok_or_else(invalid)?.split('.');
+    let scope = parts.next().ok_or_else(invalid)?;
+    let value = parts.next().ok_or_else(invalid)?;
+    let harness_authority = parts.next().ok_or_else(invalid)?;
+    if cursor.len() != OBSERVATION_CURSOR_BYTES
+        || parts.next().is_some()
+        || [scope, value, harness_authority].iter().any(|part| {
+            part.len() != 64
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    {
+        return Err(invalid());
+    }
+    Ok((scope, value, harness_authority))
+}
+
+#[derive(Default)]
+struct Disclosure {
+    node: Option<String>,
+    harness_generation: Option<[u8; 32]>,
+    file_binding: Option<[u8; 32]>,
+    inherited_generation: Option<[u8; 32]>,
 }
 
 fn value_digest(value: &ObservationValue) -> Result<String> {
     match value {
         // Hash the established public AgentView projection, not native-only
         // history, provenance, Sandbox or timestamp fields.
-        ObservationValue::Agent(agent) => digest(
+        ObservationValue::Agent {
+            agent,
+            activity,
+            selected_harness,
+        } => digest(
             b"aw-observation-agent-v1\0",
             &(
                 &agent.canonical_ref,
@@ -73,17 +105,25 @@ fn value_digest(value: &ObservationValue) -> Result<String> {
                 agent.lifecycle,
                 agent.admission,
                 agent.active_turn,
+                activity,
+                selected_harness,
             ),
         ),
         ObservationValue::Turn {
             execution_ref,
             observation,
-        } => digest(b"aw-observation-turn-v1\0", &(execution_ref, observation)),
+            activity,
+            admitted_harness,
+        } => digest(
+            b"aw-observation-turn-v1\0",
+            &(execution_ref, observation, activity, admitted_harness),
+        ),
+        ObservationValue::Source(job) => digest(b"aw-source-snapshot-v1\0", job),
     }
 }
 
 impl SessionStore {
-    /// Read an exact canonical Agent or Turn from one authorized snapshot.
+    /// Read an exact Agent, Turn or durable source from one authorized snapshot.
     ///
     /// Reusing a cursor never advances retained state. Current origin, target and
     /// original source gates run before comparison. Scope/authority changes make
@@ -91,48 +131,148 @@ impl SessionStore {
     /// Missing Turns remain explicit values, not an unchanged/empty response.
     pub fn observation_read(
         &self,
+        content: SnapshotContent,
         caller: &PrincipalId,
         origin_ref: &str,
         canonical_ref: &str,
         after: Option<&str>,
     ) -> Result<ObservationOutcome> {
-        // The original parser rejects relative references and all other suffixes.
+        let source = canonical_ref
+            .contains("/j:")
+            .then(|| {
+                aw_control::SourceJobRef::new(canonical_ref)
+                    .map_err(|_| Error::Protocol("invalid durable source job ref"))
+            })
+            .transpose()?;
+        let parent = source
+            .as_ref()
+            .map_or(canonical_ref, |r| r.parent_turn_ref());
         let (agent_ref, turn_id) =
-            host_operation::canonical_target(canonical_ref, canonical_ref.contains("/t:"))?;
+            host_operation::canonical_target(parent, parent.contains("/t:"))?;
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction())?;
         let authority =
             turn_observation::authorize_read_in(&transaction, caller, origin_ref, &agent_ref)?;
-        let (value, disclosure_node) = if let Some(turn) = turn_id {
-            let (observation, node) =
-                turn_observation::turn_in(&transaction, caller, &authority, canonical_ref, turn)?;
-            (
-                ObservationValue::Turn {
-                    execution_ref: canonical_ref.to_owned(),
-                    observation,
-                },
-                node,
-            )
-        } else {
-            (
-                ObservationValue::Agent(agent_host::snapshot_in(&transaction, caller, &agent_ref)?),
-                None,
-            )
+        let (value, disclosure) = match (source, turn_id) {
+            (Some(job_ref), Some(turn)) => {
+                let metadata =
+                    turn_observation::metadata_in(&transaction, caller, &authority, turn)?;
+                let job =
+                    crate::source_job_read_in(&transaction, caller, origin_ref, job_ref.as_str())?;
+                let source_binding = job.as_ref().and_then(|j| j.source_binding);
+                let observation = job.map(|j| aw_control::SourceJobStatus {
+                    kind: match j.condition {
+                        crate::SourceCondition::Alarm { .. } => aw_control::SourceJobKind::Alarm,
+                        crate::SourceCondition::File(_) | crate::SourceCondition::Changes(_) => aw_control::SourceJobKind::File,
+                    },
+                    state: j.state,
+                    revision: j.version.into(),
+                });
+                (
+                    ObservationValue::Source(aw_control::SourceJobView {
+                        job_ref,
+                        observation,
+                    }),
+                    Disclosure {
+                        node: metadata.map(|m| m.disclosure_node),
+                        file_binding: source_binding,
+                        ..Default::default()
+                    },
+                )
+            }
+            (None, Some(turn)) => {
+                let (observation, node) = turn_observation::turn_in(
+                    &transaction,
+                    caller,
+                    &authority,
+                    canonical_ref,
+                    turn,
+                    content,
+                )?;
+                let (activity, inherited_generation) = activity::turn_activity_in(
+                    &transaction,
+                    caller,
+                    &authority,
+                    turn,
+                    observation.as_ref(),
+                )?;
+                let (admitted_harness, generation) = crate::harness_binding::job_harness_in(
+                    &transaction,
+                    caller,
+                    origin_ref,
+                    &agent_ref,
+                    &authority,
+                    Some(turn),
+                    observation.is_none(),
+                )?;
+                (
+                    ObservationValue::Turn {
+                        execution_ref: canonical_ref.to_owned(),
+                        observation,
+                        activity,
+                        admitted_harness,
+                    },
+                    Disclosure {
+                        node,
+                        inherited_generation,
+                        harness_generation: generation,
+                        ..Default::default()
+                    },
+                )
+            }
+            (None, None) => {
+                let agent = agent_host::snapshot_in(&transaction, caller, &agent_ref)?;
+                let activity =
+                    activity::agent_activity_in(&transaction, caller, &authority, agent.lifecycle)?;
+                let (selected_harness, generation) = crate::harness_binding::job_harness_in(
+                    &transaction,
+                    caller,
+                    origin_ref,
+                    &agent_ref,
+                    &authority,
+                    None,
+                    false,
+                )?;
+                (
+                    ObservationValue::Agent {
+                        agent,
+                        activity,
+                        selected_harness,
+                    },
+                    Disclosure {
+                        harness_generation: generation,
+                        ..Default::default()
+                    },
+                )
+            }
+            (Some(_), None) => return Err(Error::Protocol("source job requires a parent Turn")),
         };
         let scope = StoreScope::load(&transaction)?;
         let source_generation = match &value {
-            ObservationValue::Agent(_) => [0; 32],
-            ObservationValue::Turn { .. } => context::observation_generation(
-                &transaction,
-                caller,
-                &authority.session,
-                disclosure_node.as_deref(),
-            )?,
+            ObservationValue::Agent { .. } => [0; 32],
+            ObservationValue::Turn { .. } | ObservationValue::Source(_) => {
+                context::observation_generation(
+                    &transaction,
+                    caller,
+                    &authority.session,
+                    disclosure.node.as_deref(),
+                )?
+            }
         };
         let origin_ceiling =
             crate::history_owner::source::session_ceiling(&transaction, &authority.origin_session)?;
         let target_ceiling =
             crate::history_owner::source::session_ceiling(&transaction, &authority.session)?;
+        let hidden_harness = matches!(
+            &value,
+            ObservationValue::Agent {
+                selected_harness: aw_control::HarnessSelection::Unavailable,
+                ..
+            } | ObservationValue::Turn {
+                admitted_harness: aw_control::HarnessSelection::Unavailable,
+                ..
+            }
+        );
         let scope_digest = digest(
             b"aw-observation-scope-v1\0",
             &(
@@ -146,15 +286,36 @@ impl SessionStore {
                 source_generation,
                 origin_ceiling,
                 target_ceiling,
+                hidden_harness,
+                disclosure.file_binding,
+                disclosure.inherited_generation,
+                matches!(
+                    value,
+                    ObservationValue::Agent {
+                        activity: Some(_),
+                        ..
+                    }
+                ),
+                content == SnapshotContent::Status
+                    && matches!(value, ObservationValue::Turn { .. }),
             ),
         )?;
         let snapshot_digest = value_digest(&value)?;
-        let cursor = format!("obs1.{scope_digest}.{snapshot_digest}");
+        let harness_scope = digest(
+            b"aw-job-harness-authority-v1\0",
+            &disclosure.harness_generation,
+        )?;
+        let cursor = format!("job1.{scope_digest}.{snapshot_digest}.{harness_scope}");
         let outcome = match after.map(cursor_parts).transpose()? {
-            Some((previous_scope, _)) if previous_scope != scope_digest => {
+            Some((previous_scope, _, _)) if previous_scope != scope_digest => {
                 ObservationOutcome::Stale
             }
-            Some((_, previous_snapshot)) if previous_snapshot == snapshot_digest => {
+            Some((_, previous_snapshot, previous_authority))
+                if previous_snapshot == snapshot_digest && previous_authority != harness_scope =>
+            {
+                ObservationOutcome::Stale
+            }
+            Some((_, previous_snapshot, _)) if previous_snapshot == snapshot_digest => {
                 ObservationOutcome::Unchanged { cursor }
             }
             _ => ObservationOutcome::Snapshot { cursor, value },
@@ -171,6 +332,7 @@ impl SessionStore {
     /// Dropping this future neither consumes a cursor nor changes execution.
     pub async fn observation_watch(
         &self,
+        content: SnapshotContent,
         caller: &PrincipalId,
         origin_ref: &str,
         canonical_ref: &str,
@@ -181,12 +343,13 @@ impl SessionStore {
             return Err(Error::Limit("observation wait_ms must be 0..30000"));
         }
         if wait_ms == 0 {
-            return self.observation_read(caller, origin_ref, canonical_ref, Some(after));
+            return self.observation_read(content, caller, origin_ref, canonical_ref, Some(after));
         }
         let mut wake = self.event_wake_receiver();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
-            let outcome = self.observation_read(caller, origin_ref, canonical_ref, Some(after))?;
+            let outcome =
+                self.observation_read(content, caller, origin_ref, canonical_ref, Some(after))?;
             if !matches!(outcome, ObservationOutcome::Unchanged { .. })
                 || tokio::time::Instant::now() >= deadline
             {
@@ -195,7 +358,13 @@ impl SessionStore {
             match tokio::time::timeout_at(deadline, wake.changed()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) | Err(_) => {
-                    return self.observation_read(caller, origin_ref, canonical_ref, Some(after));
+                    return self.observation_read(
+                        content,
+                        caller,
+                        origin_ref,
+                        canonical_ref,
+                        Some(after),
+                    );
                 }
             }
         }
@@ -215,7 +384,7 @@ mod tests {
 
     fn snapshot(outcome: ObservationOutcome) -> (String, ObservationValue) {
         match outcome {
-            ObservationOutcome::Snapshot { cursor, value } => (cursor, value),
+            ObservationOutcome::Snapshot { cursor, value, .. } => (cursor, value),
             other => panic!("expected an authorized snapshot, got {other:?}"),
         }
     }
@@ -243,9 +412,13 @@ mod tests {
             bound.domain_handle, bound.identity_handle, bound.project_handle, bound.agent_handle
         );
         let read = |actor: &PrincipalId, target: &str, after: Option<&str>| {
-            store.observation_read(actor, &agent, target, after)
+            store.observation_read(SnapshotContent::Full, actor, &agent, target, after)
         };
-        let (initial, _) = snapshot(read(&owner, &agent, None).unwrap());
+        let (initial, initial_value) = snapshot(read(&owner, &agent, None).unwrap());
+        assert!(
+            matches!(initial_value, ObservationValue::Agent { activity: Some(state), .. }
+            if state.state == aw_control::AgentJobState::Idle && state.current_turn.get() == 1 && state.queued.get() == 0)
+        );
         assert_eq!(initial.len(), OBSERVATION_CURSOR_BYTES);
         assert_eq!(
             read(&owner, &agent, Some(&initial)).unwrap(),
@@ -255,7 +428,7 @@ mod tests {
         );
         assert!(matches!(
             store
-                .observation_watch(&owner, &agent, &agent, &initial, 1)
+                .observation_watch(SnapshotContent::Full, &owner, &agent, &agent, &initial, 1)
                 .await
                 .unwrap(),
             ObservationOutcome::Unchanged { .. }
@@ -265,7 +438,14 @@ mod tests {
         // durable read path without creating an observation registration.
         let revision = store.agent_get(&owner, &agent).unwrap().rev;
         let (changed, _) = tokio::join!(
-            store.observation_watch(&owner, &agent, &agent, &initial, 1_000),
+            store.observation_watch(
+                SnapshotContent::Full,
+                &owner,
+                &agent,
+                &agent,
+                &initial,
+                1_000
+            ),
             async {
                 tokio::task::yield_now().await;
                 store
@@ -275,7 +455,7 @@ mod tests {
         );
         let changed = changed.unwrap();
         assert!(matches!(&changed,
-            ObservationOutcome::Snapshot { value: ObservationValue::Agent(value), .. }
+            ObservationOutcome::Snapshot { value: ObservationValue::Agent { agent: value, .. }, .. }
                 if value.title == "Edited"));
         assert_eq!(read(&owner, &agent, Some(&initial)).unwrap(), changed);
         assert_eq!(read(&owner, &agent, Some(&initial)).unwrap(), changed);
@@ -313,8 +493,77 @@ mod tests {
             .unwrap();
         let (running, value) = snapshot(read(&owner, &turn_ref, Some(&absent)).unwrap());
         assert!(matches!(value,
-            ObservationValue::Turn { observation: Some(value), .. }
+            ObservationValue::Turn { observation: Some(value), activity: Some(aw_control::TurnJobActivity::Running), .. }
                 if value.status == crate::TurnStatus::Running));
+        let registered = store
+            .source_job_register(
+                &owner,
+                &agent,
+                "watch-clock",
+                &turn_ref,
+                &crate::SourceCondition::Alarm {
+                    at: 4_102_444_800_000,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let (source_version, source_value) =
+            snapshot(read(&owner, &registered.job_ref, None).unwrap());
+        assert!(matches!(
+            source_value,
+            ObservationValue::Source(aw_control::SourceJobView {
+                observation: Some(aw_control::SourceJobStatus {
+                    state: aw_control::SourceJobState::Waiting,
+                    ..
+                }),
+                ..
+            })
+        ));
+        let (changed, cancellation) = tokio::join!(
+            store.observation_watch(
+                SnapshotContent::Full,
+                &owner,
+                &agent,
+                &registered.job_ref,
+                &source_version,
+                500
+            ),
+            async {
+                tokio::task::yield_now().await;
+                store.source_job_cancel(
+                    &owner,
+                    &agent,
+                    &registered.job_ref,
+                    "cancel-clock",
+                    Some(1),
+                )
+            }
+        );
+        let (request_id, stopped) = cancellation.unwrap();
+        assert_eq!(stopped.state, crate::SourceJobState::Cancelled);
+        let (stopped_version, stopped_value) = snapshot(changed.unwrap());
+        assert_ne!(source_version, stopped_version);
+        assert!(matches!(
+            stopped_value,
+            ObservationValue::Source(aw_control::SourceJobView {
+                observation: Some(aw_control::SourceJobStatus {
+                    state: aw_control::SourceJobState::Cancelled,
+                    ..
+                }),
+                ..
+            })
+        ));
+        assert_eq!(
+            store
+                .source_job_cancel(&owner, &agent, &registered.job_ref, "cancel-clock", Some(1))
+                .unwrap(),
+            (request_id, stopped)
+        );
+        assert!(matches!(
+            read(&owner, &registered.job_ref, Some(&stopped_version)).unwrap(),
+            ObservationOutcome::Unchanged { .. }
+        ));
         journal
             .finish(Turn {
                 id: 1,
@@ -335,7 +584,14 @@ mod tests {
             .unwrap();
         let (_, value) = snapshot(
             store
-                .observation_watch(&owner, &agent, &turn_ref, &running, 0)
+                .observation_watch(
+                    SnapshotContent::Full,
+                    &owner,
+                    &agent,
+                    &turn_ref,
+                    &running,
+                    0,
+                )
                 .await
                 .unwrap(),
         );
@@ -343,6 +599,57 @@ mod tests {
             ObservationValue::Turn { observation: Some(value), .. }
                 if value.status == crate::TurnStatus::Completed
                     && value.result.as_ref().unwrap().answer == "retained answer"));
+
+        // A status grant must neither select answer bytes nor disclose a digest
+        // that could be used to guess the answer. Use two payload projections
+        // under the same retained target, permissions and execution state.
+        let status = |after: Option<&str>| {
+            store.observation_read(SnapshotContent::Status, &owner, &agent, &turn_ref, after)
+        };
+        let (metadata_version, metadata) = snapshot(status(None).unwrap());
+        assert!(
+            matches!(metadata, ObservationValue::Turn { observation:Some(job), .. } if job.result.is_none())
+        );
+        let (answer_version, _) = snapshot(read(&owner, &turn_ref, None).unwrap());
+        assert!(matches!(
+            status(Some(&answer_version)).unwrap(),
+            ObservationOutcome::Stale
+        ));
+        assert!(matches!(
+            read(&owner, &turn_ref, Some(&metadata_version)).unwrap(),
+            ObservationOutcome::Stale
+        ));
+        store.connection().unwrap().execute_batch(
+            "CREATE TEMP VIEW nodes AS SELECT seq,id,session_id,parent_id,kind,actor,created_at,
+             json_set(payload,'$.answer','different private answer') AS payload FROM main.nodes"
+        ).unwrap();
+        assert!(matches!(
+            status(Some(&metadata_version)).unwrap(),
+            ObservationOutcome::Unchanged { .. }
+        ));
+        assert!(matches!(
+            read(&owner, &turn_ref, Some(&answer_version)).unwrap(),
+            ObservationOutcome::Snapshot { .. }
+        ));
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "DROP VIEW temp.nodes;
+             CREATE TEMP VIEW nodes AS SELECT seq,id,session_id,parent_id,kind,actor,created_at,
+             json('invalid JSON') AS payload FROM main.nodes",
+            )
+            .unwrap();
+        assert!(matches!(
+            status(Some(&metadata_version)).unwrap(),
+            ObservationOutcome::Unchanged { .. }
+        ));
+        assert!(read(&owner, &turn_ref, None).is_err());
+        store
+            .connection()
+            .unwrap()
+            .execute_batch("DROP VIEW temp.nodes")
+            .unwrap();
 
         // Revocation is an authorization error even with a malformed cursor.
         // Regrant cannot revive the old authority scope.
@@ -359,7 +666,11 @@ mod tests {
         let granted = store
             .agent_access_set_ref(&owner, &agent, &viewer_ref, Some(permissions), revision)
             .unwrap();
-        let (viewer_cursor, _) = snapshot(read(&viewer, &agent, None).unwrap());
+        let (viewer_cursor, shared_view) = snapshot(read(&viewer, &agent, None).unwrap());
+        assert!(matches!(
+            shared_view,
+            ObservationValue::Agent { activity: None, .. }
+        ));
         let revoked = store
             .agent_access_set_ref(&owner, &agent, &viewer_ref, None, granted.rev)
             .unwrap();

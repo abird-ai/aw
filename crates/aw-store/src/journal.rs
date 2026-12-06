@@ -18,6 +18,7 @@ type PendingOperationSlot = Arc<Mutex<Option<Arc<PendingOperation>>>>;
 
 struct TurnAdmissionBindings {
     receipt: Option<u64>,
+    queue_execution: Option<Arc<crate::queue_execution::QueueExecutionProof>>,
     event_input: Option<String>,
     retry_binding: Option<Arc<PendingOperation>>,
     pipeline_binding: Option<Arc<PendingOperation>>,
@@ -994,6 +995,7 @@ impl SessionHandle {
         let routing_operation: Option<String> = None;
         Ok(TurnAdmissionBindings {
             receipt,
+            queue_execution: crate::queue_execution::QueueExecutionProof::current(),
             event_input,
             retry_binding,
             pipeline_binding,
@@ -1014,6 +1016,7 @@ impl SessionHandle {
             crate::sandbox_owner::execution::read(self.source_execution.as_ref(), &self.store)?;
         let TurnAdmissionBindings {
             receipt,
+            queue_execution,
             event_input,
             retry_binding,
             pipeline_binding,
@@ -1177,20 +1180,25 @@ impl SessionHandle {
                 )
             })
             .transpose()?;
-        let physical_root = key(&s.binding)?;
-        let child_run_key = crate::subagents::model_only_child_run_key(
+        let root = crate::queue_execution::available_root_in(
             &tx,
             &self.session,
-            &physical_root,
+            key(&s.binding)?,
             &start.identity,
+            process.is_none(),
+        )?
+        .ok_or(Error::Denied("execution root already has an active Run"))?;
+        let queue_execution = queue_execution
+            .as_deref()
+            .filter(|proof| proof.matches(&self.store, &self.session, &b.id, start.turn_id));
+        crate::queue_execution::admit_journal_in(
+            &tx,
+            process.as_ref(),
+            &root,
+            &start,
+            writer.writer_epoch,
+            queue_execution,
         )?;
-        let blocked:i64=db(tx.query_row("SELECT (SELECT count(*) FROM hazards WHERE root_key=?1 AND state<>'settled') + (SELECT count(*) FROM runs WHERE root_key=?1 AND status='running')",[&physical_root],|r|r.get(0)))?;
-        if blocked > 0 && child_run_key.is_none() {
-            return Err(Error::Denied(
-                "execution context busy or needs inspection; resume the affected session",
-            ));
-        }
-        let root = child_run_key.unwrap_or(physical_root);
         let count: i64 = db(tx.query_row(
             "SELECT count(*) FROM nodes WHERE session_id=?1",
             [&self.session],
@@ -1459,6 +1467,9 @@ impl SessionHandle {
         let next = branch_in(&tx, &self.session, &b.id)?;
         crate::agent_owner::changed(&tx, crate::agent_owner::AgentKey::new(&self.session, &b.id))?;
         db(tx.commit())?;
+        if let Some(proof) = queue_execution {
+            proof.committed();
+        }
         *cursor = next;
         Ok(())
     }

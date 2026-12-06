@@ -2,9 +2,35 @@
 
 ## Inspect a contract without starting a host
 
-With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control version and JSON Schemas for the parameters and success payload. **This is not discovery.** Check the bound host’s `system.describe` before sending a call. The existing `jobs.get` and `jobs.cancel` methods still refer to exact Turns. A valid v2 envelope for an unimplemented method receives `unsupported` / `not_started`; a malformed frame is not an executable request.
+With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control version and JSON Schemas for the parameters and success payload. **This is not discovery.** Check the bound host’s `system.describe` before sending a call. Inspect the schema on the bound host for the target kinds supported by `jobs.get` and `jobs.cancel`. A valid v2 envelope for an unimplemented method receives `unsupported` / `not_started`; a malformed frame is not an executable request.
 
 The declared `jobs.read` profile accepts `job_contracts::payload::ReadNodeRequest`: a canonical Node ref, named stream, decimal-string absolute offset and byte limit. `request.params()?` borrows the original native Jobs arguments. The corresponding `StreamPage` describes retained bytes; decoding it does not authorize a read or earn ACK credit. Use `Method::result_schema()` for the serialized payload of an implemented method, not for an error or transport envelope.
+
+## List finite Jobs created by a Turn
+
+On a host that advertises `jobs.list`, pass the canonical Turn ref and a limit from 1 to 64. The page contains canonical refs for directly published finite Jobs. For example, a background batch contributes one Graph ref. The model's finite-Job tools can inspect the Graph and its nodes. The attached `jobs.get` currently accepts Agent, Turn and durable source Job refs.
+
+```rust
+use aw_client::contracts::ListChildrenRequest;
+
+let mut cursor = None;
+loop {
+    let page = client.jobs_list(ListChildrenRequest {
+        turn: turn.clone(),
+        cursor,
+        limit: 32,
+    }).await?;
+    for job in page.children {
+        println!("{}", job.as_str());
+    }
+    let Some(next) = page.next_cursor else { break };
+    cursor = Some(next);
+}
+```
+
+Continue through an empty page if it carries `next_cursor`. With the same caller, origin and live host, the attached Rust client and MCP can resume each other's cursors. The host checks current access to both Agents, Turn history and the original Job publication before releasing each page. If an access grant changes or the target's manager registration is replaced, restart the listing with current authority. Use `events.read` with a committed checkpoint for a crash-recoverable Histate index.
+
+The model's `jobs_list({ref, scope: "children", limit})` uses the same publications and live Job manager under its tool grant. Native Rust tools can request a structured page with `JobRuntime::list_turn_children_page(ctx, &request)`. Resume a model cursor through that tool path using its original listing grant.
 
 ## Prepare two native revisions from one installation
 
@@ -25,23 +51,100 @@ rechecks the authorized candidate and binding before installation.
 
 A trusted embedding can pass `origin.for_request(&stop, deadline, &charge)` instead of `&origin` to a Service facet. Supply the original cancellation token, absolute Tokio deadline and shared admission callback. The Service charges once per public call, not once per Store read or observation wake. `Control::with_request_limits` binds the same window to an attached/MCP endpoint. Neither a wire parameter nor a reconnect renews that window. An expired watch detaches; it does not cancel the Agent. Once a mutation enters its owner, inspect its factual receipt rather than treating a timeout as permission to retry.
 
+## Use the same operation from Rust, MCP or a model
+
+Discover the capabilities of the bound host with `system.describe`. MCP defaults to the `work` profile. Select `--mcp-profile harness` to add harness authoring, or `--mcp-profile authoring` for every available Control operation. The attached SDK sends typed Control calls. MCP uses flat arguments and the `aw_` prefix. A local durable Agent exposes the following additional model tools only when selected by its host. The same Store, caller and Agent authorize each operation.
+
+| Intent | Attached Rust client | MCP | Model |
+|---|---|---|---|
+| Prepare a definition or derive an immutable revision | `harnesses_prepare(key, spec)` | `aw_harnesses_prepare` | `harness({definition})` or `harness({from, changes})` |
+| Create work with an initial selection | `create(key, AgentSpec::new(title).harness(revision))` | `aw_agents_create` | `agent({task, harness_revision})` with subagents and harness selection enabled |
+| Recover a prior keyed write | `operation(&key)` | `aw_operations_get` | `operations_get({operation_key})` |
+| List a Turn’s direct finite Jobs | `jobs_list(ListChildrenRequest { turn, cursor, limit })` | `aw_jobs_list({ref, cursor?, limit})` | `jobs_list({ref, scope: "children", limit})` |
+| Read current Agent, Turn or durable source Job state | `jobs_get(target)` | `aw_jobs_get` | `jobs_get({ref})` |
+| Wait for that snapshot to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get` | `jobs_get({ref, after, wait_ms})` |
+| Cancel an exact Turn or durable source Job | `jobs_cancel(key, request)` | `aw_jobs_cancel` | `jobs_cancel({ref})` |
+| Read subsequent Event facts | `events_read(request)` | `aw_events_read` | `events_read({subject, after, limit, wait_ms})` |
+| Arrange future delivery | `events_subscribe(key, request)` | `aw_events_subscribe` | `events_subscribe({subject, enabled, once?})` for the calling Agent |
+| Publish a custom Event | `events_publish(key, request)` | `aw_events_publish` | `events_publish({event, data?})` within the current Turn |
+
+For example, use `--subagents --tools-allow harness,operations_get,jobs_get` to select those three tools and enable the funded child constructor. Add native tools by name to the same exact allowlist when needed. `harness` returns the private immutable revision. Pass it to `agent` to select it for a new child. Optional inspection names are `harnesses_list`, `harnesses_get`, and `harnesses_diff`. A host with an attached activator can also offer `harnesses_activate`. Each grant is independent.
+
+A keyed model Control write may omit `operation_key`. The host derives it from the journaled invocation and includes it in the reply. An application that must recover after losing the whole reply should supply and retain its own stable key. A receipt establishes the original write's outcome. A Turn ref lets the caller inspect the resulting execution. Reuse the snapshot’s `version` as the next `after` to compare current state. Event reads take an immutable checkpoint. Start with `after: "now"` for future markers or `after: "earliest"` for retained history. Both return an empty page and a concrete `next` checkpoint. Persist that starting checkpoint before processing. For each subsequent page, commit its effects and `next` together. Reuse the last committed checkpoint after a disconnect. Reads recheck current visibility. A stale or expired checkpoint requires an explicit new baseline and reconciliation.
+
+Finite Process and Graph roots publish `result` and `settled` Events. Use `events_subscribe` for future delivery from another source. For a previously listed Process or Graph, its `provenance.job` identifies the canonical issuing Turn and Job for an Event subject. For the calling Agent’s own fast background work, request its existing constructor `wake` when creating the job. The owner installs that continuation before the job can finish. A subscription opened after creation can miss an earlier completion. For an already issued ref, use `jobs_get` to inspect current state. The public model Jobs controls are `jobs_list`, `jobs_get`, `jobs_read`, `jobs_send`, `jobs_ack` and `jobs_cancel`.
+
+The Rust shortcut `client.agent(&reference)` binds a ref without I/O. Its `get()`, `send(text, key)`, `harness()` and `use_harness(revision, expected_binding, key)` delegate to the same typed methods. Read the current binding before requesting activation. A conflict requires an explicit new decision. The Turn snapshot carries its immutable `admitted_harness`. The Agent snapshot carries `selected_harness`. Each reports `bound`, `unbound` or `unavailable` under current authority. An Agent snapshot also carries its execution state, branch queue depth, and current Turn coordinate when the caller can inspect the original Session queue. A Turn can have `activity.state == "waiting"` before admission. In that case `job.observation` is still null.
+
+For a complete attached Rust call, `client.agent(&target).run(text, &key, RunWait::default())` sends once and follows the original Input through `operations.get`. A settled receipt identifies the exact Turn. `jobs.get` checks current authority before returning its observation. The returned `AgentRun` carries the submission and any observed Turn, including cancellation or an incomplete result. After a disconnect, use `resume_run(&operation_ref, wait)` against the same origin and target. Retain both references and the key before submitting. The [client guide](../../crates/aw-client/README.md#submit-once-and-follow-the-original-turn) covers the read budget and partial outcomes.
+
+## Wait for a source
+
+A source registration returns a Job ref. Keep the operation key until you have recorded the ref. Use `operations.get` to recover a lost registration, `jobs.get` to inspect the Job, and `jobs.cancel` to cancel it. Terminal source Jobs publish `result` and `settled`. Read Events from a saved checkpoint for an index. Use a one-shot subscription for delivery to an Agent.
+
+| What you need to wait for | Raw Control | Model | Attached Rust client / MCP |
+|---|---|---|---|
+| A UTC deadline | `alarm` | `alarm({at: "1893456000000", wake: true})` | `alarm` / `aw_alarm` |
+| A regular file under the Agent’s scoped root | `fs.watch` | `fs_watch({path: "artifacts/out", until: "present", wake: true})` | `fs_watch` / `aw_fs_watch` |
+| Changes in an existing directory | `fs.watch` | `fs_watch({path:"src", on:["create","modify","remove","rename"], recursive:true})` | `fs_watch` / `aw_fs_watch` |
+| An Event a producer already publishes | `events.subscribe` | `events_subscribe({subject, once: true})` | `events_subscribe` / `aw_events_subscribe` |
+
+The SDK and MCP constructors take an existing parent `turn` and an operation key. The host binds the principal and issuing Turn for model calls. Both constructors are opt-in model tools. With `wake: true`, an attached Agent with wake authority installs a one-shot delivery in the registration transaction, before the condition can settle. A foreground client can use `wake: false` (the default) and observe through Jobs or Events. The standing file watch’s `stream` field identifies its Event history. Buffered process output uses the separate `jobs_read` and `jobs_ack` tools.
+
+**Alarms.** On a local durable host with a clock driver, `--tools-mode off --tools-allow alarm,jobs_get` gives the model the constructor and status lookup. The Queue driver can settle an alarm during an active Turn. A foreground stdio owner can settle one while waiting for its next request. Reattachment reconciles overdue alarms.
+
+**Files.** On a local durable Linux host, select `--tools-mode read-only --tools-allow read,fs_watch`. Include `jobs_get` if the model needs to inspect the returned ref. The watcher tests the predicate when armed, including when the file already satisfies it. Supported predicates are `"present"`, `"absent"`, and `{"differs_from":"<lowercase SHA-256>"}`. The digest follows the scoped reader’s UTF-8 and size limits. Reattachment checks current state, so a change that reverses while the host is offline can go unseen.
+
+**Continuous directory watches.** Select `on` for an ongoing stream. The filter accepts any nonempty set of `create`, `modify`, `remove`, and `rename`. `recursive` defaults to false. Paths in change records are relative to the watched directory. Use `path:"."` to watch the Agent’s scoped root. A recursive watch skips the runtime’s private state directory, including when it lives inside the project, so journal writes cannot produce further file Events. The native driver bounds each watch to 1,024 directories and 65,536 visible entries, with a per-directory listing limit of 16,384. Use `jobs.get` for lifecycle and `jobs.cancel` to end the watch.
+
+The receipt includes `stream.subject` and `stream.after`. The latter is a checkpoint taken during registration. Pass both to `events.read`. Commit the index changes and the response’s `next` in one transaction. A keyed retry or `operations.get` recovers the same starting checkpoint. If an Agent also needs delivery, subscribe to the subject first, then drain from the saved checkpoint. A wake is a prompt to drain; it need not carry file names.
+
+For an authorized reader, `EventFact.data` carries one observed change, such as `{"kind":"rename","from":"old.rs","to":"new.rs"}`. A reader needs the original caller, Agent, and matching live read grant for path details. An exact stream read whose details are withheld returns `authorization_unavailable` and preserves its checkpoint. Broad subscriptions deliver occurrence markers. Reattachment and gaps in filesystem coverage produce `{"kind":"rescan_required"}` on that same subject, regardless of the filter. Reconcile current files on that record or an expired history checkpoint. Notifications can coalesce. The stream carries names and change kinds. Read the file under its scoped grant for its current contents. A permanent loss of the source settles the Job as `failed`. A long-lived consumer can observe the Job’s `settled` subject or call `jobs.get` with its last version and a bounded wait. An empty change page only means that the read found no matching occurrences. For a standing watch, `wake: true` requests delivery on settlement. Subscribe to `stream.subject` for change notifications.
+
+For a new Histate index, register the watch first, scan the directory, then replay from the registration checkpoint. Treat changes as candidates to reconcile against current files so that duplicate observations are safe. If the checkpoint expires, capture a new `after:"now"` checkpoint on the same subject before starting the replacement scan. The Store’s logical replay window covers the last seven days and at least the newest 65,536 Events across the Store. The underlying SQLite journal and file-change detail grow with recorded activity. The [durable changes example](../../examples/sdk-client/README.md#drain-a-directory-watch-into-sqlite) demonstrates the application transaction, process restart, and explicit recovery after retention expires.
+
+**Schedules and external runs.** Use the producer’s Event subject. A pipeline schedule defined with `aw schedule define --event-agent <canonical-agent>` returns an `event_subject`. The `aw schedule run-due` driver records a marker for each occurrence, including overlap skips. For a CI run, the integration publishes its own completion Event after verifying the run and attempt.
+
 ## Select a new Agent’s first revision
 
 A native embedding can call `service.harnesses().prepare_native(context, key, definition, &inventory)` to publish and resolve one exact candidate. `prepared()` is local custody only. `portable_receipt()` reports the original publication and current missing pins or readiness; it cannot be used to install code. Attached/MCP `harnesses.prepare` remains a metadata-only operation.
 
-On a persistent host with a compatible creator, `agents.create` accepts the exact revision from `harnesses.prepare`. For example, with a connected `aw_client::control::StdioClient`:
+On a persistent host with a compatible creator, the attached Rust SDK can publish a private candidate and select its exact revision for a child’s first Turn. Record both operation refs before making their calls if the workflow needs to survive a crash.
 
 ```rust
-let child = client.create(key, aw_control::CreateAgentRequest {
-    harness_revision: Some(revision),
-    task: Some("Review this change".into()),
-    ..Default::default()
-}).await?;
+let prepare_op = client.operation_ref(&prepare_key);
+let create_op = client.operation_ref(&create_key);
+// Persist prepare_op and create_op with the workflow.
+let candidate = client.harnesses().prepare(&prepare_key, definition).await?;
+let spec = aw_client::AgentSpec::new("Reviewer").harness(candidate.revision().clone());
+let creation = client.agents().create(&create_key, spec).await?;
+if let Some(mut reviewer) = creation.bind(&mut client)? {
+    let run = reviewer.run("Review this change", &run_key, aw_client::RunWait::default()).await?;
+}
 ```
+
+On reconnect to the same trusted host, caller and origin, `client.harnesses().recover_prepare(&prepare_op)` and `client.agents().recover_create(&create_op)` each perform one receipt lookup. An applied creation identifies the published child. The recovered handle can bind that child even if the original create response was lost. A separate `run` uses its own send key. If `spec.task` supplied the initial Input at creation, use the creation key for that Input too. Its visible Queue receipt is `initial_input` on `operations.get`. After settlement, the common receipt identifies its exact child Turn. On the bound child, `resume_run(&create_op, wait)` follows that original Input even after the child has handled later work.
 
 MCP `aw_agents_create` uses the same `harness_revision` parameter and original operation key. A task-less create does not drive a Turn. With no explicit revision, the concrete creator uses its configured default (or its legacy fixed configuration), never the current Agent’s active revision. The CLI’s source-free worker accepts its four `aw.cli / created-agent / fixed-v1` slots, the configured provider and Tool ceiling, and the original 64-child/depth-8 envelope. Metadata preparation does not make a different native installation available.
 
-A creator that does not support exact initial selection refuses before publication. Read `operations.get` if the key had already been used. Publication, worker readiness and Turn admission are distinct. If an opted-in worker cannot install the exact candidate, inspect `operations.get` with the same key: the child and an unclaimed initial Input may already exist. Never create another child to compensate for a lost response. A Turn’s `for_turn` result, not the desired revision alone, identifies the admitted selection.
+A creator that does not support exact initial selection refuses before publication. Read `operations.get` if the key had already been used. Publication, worker readiness and Turn admission are distinct. If an opted-in worker cannot install the exact candidate, inspect `operations.get` with the same key: the child and an unclaimed initial Input may already exist. Never create another child to compensate for a lost response. The Turn snapshot’s `admitted_harness` identifies the selected revision at admission.
+
+For an already-bound Agent, `ActivationRequest::next_turn(agent, revision, expected_binding)` builds the existing CAS request. Pass it and the original operation key to the [native activator](../../examples/sdk-host/src/native_harness.rs) or `client.harnesses_activate`. It does not fetch a newer binding, attach experiment evidence or retry. Both `aw_client` and `aw_host` (with `service` or `harness`) export these same request types.
+
+To watch without submitting work, call `client.watch_job(agent_or_turn, max_calls, wait_ms)?` and pull with `next().await?`. The initial snapshot and every comparison each consume one call. A stale cursor is returned once, never silently reset. Exhaustion means stop observing, not that the Turn finished. See the [client guide](../../crates/aw-client/README.md).
+
+### Coordinate child work
+
+Each separately submitted Input needs one stable key. To chain two child runs, observe the first Input's settled Turn, read its authorized answer through `jobs.get`, then submit that answer as part of the second Input. A client that needs crash recovery should persist the chosen second request and its key before sending. Reopening a read-only browser Agent view finds the child’s committed history in the original Store.
+
+A host can submit work to several Control-created children at once. Within one Store, the native bound workers serialize ordinary Turns that share the same tool root. Execution order across sibling queues is unspecified. While one child holds that root, a sibling’s original Input stays `pending` with no Turn assigned. Keep the send key (or the creation key for an initial task). Read `operations.get` or call `resume_run` with that key. Once the holder finishes, the waiting worker claims the Input, and its settled receipt gives the exact Turn for `jobs.get`. A client disconnect does not require another submission.
+
+An ordinary child needs the shared root to be free before its Turn can begin. If the parent Turn holds that root, return from the Turn and observe the child from the SDK or a later Turn. A model-only delegated child can run alongside its parent when the Store verifies the original delegation. An interrupted Run or an unresolved effect still requires inspection. [Journal admission](../../crates/aw-store/src/journal.rs) · [Queue driver](../../src/agent_lifecycle/driver.rs)
+
+## Try the native Context and Strategy recipes
+
+- [Recent pinned context](../../examples/sdk-context/examples/recent_pinned.rs): give `RecentPinnedContext` the exact ordered evidence refs and a byte budget. It keeps the most recent whole pending attachments that fit, in their original capture order. Other occurrences are **discarded** on successful admission, not saved for the next prompt. The pin selects already-authorized evidence; it does not authorize a read. Run `cargo run --locked -p aw-context-example --example recent_pinned`.
+- [Plan/work/review](../../crates/aw-host/examples/plan_work_review.rs): run `cargo run --locked -p aw-host --features pipeline-strategy --example plan_work_review -- 3 'Fix scrolling'`. The caller explicitly approves the plan and reviews the formatted bullet before emission. Each credit advances the original admitted pipeline; it does not approve a gate. This local example uses in-memory SQLite and deterministic work, not a paid Agent or delegated child.
 
 ## Pin the Provider behind a native Route
 
@@ -78,6 +181,100 @@ that selection to `resolver.toolset`. Checked preparation rejects a missing,
 unversioned or differently pinned dependency. It doesn't invoke the Tool or
 change grants. Ordinary Toolsets need not declare individual pins; other
 selected members are not inferred as graph dependencies.
+
+## Share compatible State across native harness revisions
+
+Two independently bound Agents can share a counter in one process. Register the
+**same** `Arc<publication::Publisher<u64>>` under the same `StateContract`
+(owner, namespace, key, `SharedService` scope, schema and semantics). Declare the
+State as a direct dependency of each selected Toolset. Each Agent needs its own
+Write grant and `PreparedHarness::bind_state_writer`; never copy a writer from
+one Agent to the other. Inside the admitted Tool, `NativeToolWrite::snapshot`
+then `replace` publishes only against that exact base. A stale base conflicts;
+it is not permission to retry a journaled Write.
+
+The [two-revision fixture](../../tests/host_control/state_coexistence.rs) uses
+distinct physical Tool roots; sharing State does not relax the journal's root
+exclusion. R1 parks its ToolResult after publication. R2 advances the counter;
+`jobs.cancel` on R1's exact Turn releases its continuation without undoing
+either Write or the recorded model usage. The Turn is `Cancelled`, but its
+Queue entry stays `Accepted` pending inspection of the entered Write. The same
+inspection boundary applies to an interrupted Write that lost the snapshot CAS.
+
+This is not concurrent replacement on one Agent: a State-bearing rebind must
+drain admitted work. A matching contract cannot recover a lost publisher on
+cold reopen.
+
+## Compare two native revisions without activating either
+
+Use `aw_host::harness::evaluation::paired` for an offline comparison. Unlike
+live State coexistence, give **each trial its own publisher**, initialized from
+the same authorized start value. Isolate its Agent, history, grants and Tool
+root too. Never lend the production writer to a trial.
+
+1. Pin an `ExperimentSpec` (baseline binding, candidate, case set/partition,
+   initial evidence, model target, independent evaluator, limits). Keep case
+   labels with the judge; send only the task. Alternate arm order and reserve
+   the trial's worst-case allowance from **one shared budget before send**.
+2. On a persistent `Control` bound to `run.origin`, call `submit_trial(&run,
+   &spec, case_index, arm, repetition, &target, task_text)`. The first accepted
+   send establishes the spec digest. Each accepted send records its slot in
+   the **same transaction** as the original Queue entry. The input owner still
+   controls execution. A slot is not evidence that the intended pin ran.
+3. After a lost reply or restart, call `trial_members(&run)` from the same
+   caller and origin. It lists retained admissions in order, with their slot,
+   spec digest, send key, target and current Queue receipt; it never wakes an
+   Agent. Every member requires current target View or the list is refused.
+   Empty means no retained membership: not a completed empty experiment or an
+   invitation to retry. The run key is a native group locator, **not** a
+   published `experiments.compare` operation receipt. An ordinary keyed send is
+   still valid for manual reporting, but cannot be retroactively enrolled.
+   Recovery reads never route or wake a worker. Concurrent explicit sends
+   retain the ordinary Queue owner's wake-hint behavior.
+4. For a `Settled` slot, call `settled_member(&run, &spec, &member, task_text)`.
+   It joins membership to the exact Turn in the roster's Store generation. If
+   that generation changed, discard the partial report and read a fresh roster.
+   For a manually associated send, `settled_trial` remains a lower-level read
+   that does **not** attest membership. Both check the original and consumed task,
+   exact settled Input, terminal Turn, historical harness binding and actor /
+   account / executor / model. Invocation counts describe journaled attempts
+   on this Turn, **not** a bill or Agent-wide total. Missing metadata stays
+   unknown. No retained invocation yields `None`, not zero. This bounded native
+   read refuses origin or target sessions with more than 8,192 audit entries.
+5. Pass those facts and currently released scorer cases as `RecordedTrial`s to
+   `provisional_report`. The report retains **all requested slots** (up to 256
+   total); its mean is over scored answers only. A missing slot has no invented
+   terminal outcome. A terminal Turn need not have a score. Incomplete coverage
+   or a missing usage summary withholds the arm total, not the original receipts.
+   Rebuilding reads evidence and runs the scorer; it does not submit work.
+
+To request a stop, call `cancel_trial(&run, &spec, case_index, arm, repetition)`.
+The original cancellation owner must match the member's **Actor Input request
+as well as its Turn** and recheck current Control for new delivery. A Store
+restore between membership lookup and Control admission invalidates that
+preparation, even if a textual Turn or Queue ID reappears. A pending send has
+no Turn to cancel. A missing owner is not permission to start one;
+`Applied` is not settlement. Look up `trial_cancel_key(&member.send_key)` with
+`operations.get` for the original control receipt. This stops at most one
+existing trial, not future submissions to the group. Recovery stores no
+prompts, case labels, State writers, scores or second copy of Queue status.
+The membership payload is private to the Store read path, not omitted from a
+full SQLite backup. Security audit records the action, actor, origin and time,
+not the slot data. This recipe is local reopen, not portable export/restore.
+
+The [offline fixture](../../tests/host_control/state_coexistence/paired.rs)
+shows a two-case comparison. The candidate's instruction changes the first
+answer from `published 1` to `receipt: published 1`. The independent judge
+scores that case for each arm; the candidate fails on case two and the budget
+refuses the last baseline send. Neither is scored. A cold observer rebuilds
+the report from durable membership plus the separately released spec and cases;
+no in-memory dispatch list survives. An edit that changes a pending task before
+claim makes the settled Input ineligible for scoring, not a different member.
+
+This is a trusted native host recipe, not an experiment service. The host owns
+case release, isolation and budgeting. A Turn receipt is not proof that a caller
+followed the recipe. No wire endpoint, immutable model attestation, sealed
+report, promotion or activation authority is implied.
 
 ## Pin a native Event, handler or View
 

@@ -1,0 +1,117 @@
+use super::{
+    harness, Call, ComponentRef, HarnessDefinition, HarnessLimits, HarnessRevisionRef,
+    PrepareHarnessRequest, ValidationError,
+};
+use serde::{Deserialize, Serialize};
+
+/// One candidate publication, either from a complete composition or from an exact private revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HarnessSpec {
+    Definition(Box<PrepareHarnessRequest>),
+    Derived(DeriveHarnessRequest),
+}
+
+impl From<HarnessDefinition> for HarnessSpec {
+    fn from(definition: HarnessDefinition) -> Self {
+        Self::Definition(Box::new(PrepareHarnessRequest { definition }))
+    }
+}
+
+impl From<PrepareHarnessRequest> for HarnessSpec {
+    fn from(request: PrepareHarnessRequest) -> Self {
+        Self::Definition(Box::new(request))
+    }
+}
+
+impl From<DeriveHarnessRequest> for HarnessSpec {
+    fn from(request: DeriveHarnessRequest) -> Self {
+        Self::Derived(request)
+    }
+}
+
+impl From<HarnessSpec> for Call {
+    fn from(request: HarnessSpec) -> Self {
+        match request {
+            HarnessSpec::Definition(request) => Self::HarnessesPrepare(request),
+            HarnessSpec::Derived(request) => Self::HarnessesPrepareDerived(Box::new(request)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DeriveHarnessRequest {
+    pub from: HarnessRevisionRef,
+    pub changes: HarnessChanges,
+}
+
+/// Omitted fields retain their exact base values. A repin updates every reference
+/// to the expected component, including root selections and dependent components.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HarnessChanges {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 128)))]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(max = harness::MAX_HARNESS_INSTRUCTION_BYTES)))]
+    pub append_instruction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<HarnessLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repin: Option<ComponentRepin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ComponentRepin {
+    pub expected: ComponentRef,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = harness::MAX_COMPONENT_REVISION_BYTES)))]
+    pub revision: String,
+}
+
+impl HarnessChanges {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self == &Self::default() {
+            return Err(ValidationError(
+                "an exact-base harness edit requires changes",
+            ));
+        }
+        if let Some(name) = &self.name {
+            harness::validate_harness_name(name)?;
+        }
+        if let Some(instruction) = &self.append_instruction {
+            harness::text(instruction, harness::MAX_HARNESS_INSTRUCTION_BYTES)?;
+        }
+        if let Some(limits) = self.limits {
+            limits.validate()?;
+        }
+        if let Some(repin) = &self.repin {
+            repin.expected.validate()?;
+            super::values::identifier(&repin.revision, harness::MAX_COMPONENT_REVISION_BYTES)?;
+        }
+        Ok(())
+    }
+
+    /// Edit an owned base. The sole publication path normalizes the whole result.
+    pub fn apply(self, mut base: HarnessDefinition) -> Result<HarnessDefinition, ValidationError> {
+        self.validate()?;
+        if let Some(name) = self.name {
+            base.name = name;
+        }
+        if let Some(instruction) = self.append_instruction {
+            base.instructions.push(instruction);
+        }
+        if let Some(limits) = self.limits {
+            base.limits = limits;
+        }
+        if let Some(repin) = self.repin {
+            base.repin_component(&repin.expected, &repin.revision)?;
+        }
+        Ok(base)
+    }
+}

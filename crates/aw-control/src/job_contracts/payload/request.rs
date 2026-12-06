@@ -3,14 +3,17 @@
 //! authority, delivery credit or Process handle comes from these params.
 use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListChildrenRequest {
     #[serde(rename = "ref")]
     pub turn: TurnRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 512)))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(length(min = 1, max = 512), regex(pattern = CURSOR_PATTERN))
+    )]
     pub cursor: Option<String>,
     #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 64)))]
     pub limit: u16,

@@ -7,6 +7,10 @@ publish = false
 license = "MIT"
 description = "Independent tool-free context summary and additive-import SDK consumer"
 
+[[example]]
+name = "recent_pinned"
+test = true
+
 [dependencies]
 aw-agent-core = { path = "../../crates/aw-agent-core", version = "=0.15.0" }
 aw-store = { path = "../../crates/aw-store", version = "=0.15.0" }

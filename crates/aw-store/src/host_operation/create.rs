@@ -28,6 +28,8 @@ pub struct AgentCreateReceipt {
     pub request_id: String,
     pub state: AgentCreateState,
     pub agent_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_input: Option<aw_control::InputSubmission>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +116,8 @@ impl HostCreateOperation {
                 "host operation key was reused with changed semantics",
             ));
         }
-        let receipt = receipt_in(connection, &self.caller, &self.origin_session, &locator)?;
+        let (receipt, _) =
+            publication_in(connection, &self.caller, &self.origin_session, &locator)?;
         match receipt.state {
             AgentCreateState::Applied => {
                 let reference = receipt.agent_ref.ok_or(Error::Storage(
@@ -175,7 +178,40 @@ pub(super) fn receipt_in(
     origin_session: &str,
     locator: &Locator,
 ) -> Result<AgentCreateReceipt> {
-    let (state, agent_ref) = match locator.creation {
+    let (mut receipt, task) = publication_in(connection, caller, origin_session, locator)?;
+    if let Some(task) = task {
+        let (first, latest, _, _) = super::send_receipt::queue_span_by_id_in(
+            connection,
+            &locator.target_session,
+            &locator.target_branch,
+            &task.queue_request_id,
+        )?;
+        if first.request.sender != "host:create"
+            || latest.request.sender != first.request.sender
+            || first.payload_ref != task.payload_ref
+            || first.payload_sha256 != task.payload_sha256
+        {
+            return Err(Error::Storage(
+                "initial Input differs from its construction custody",
+            ));
+        }
+        receipt.initial_input = Some(crate::ActorQueueView::from(&latest).into());
+    }
+    Ok(receipt)
+}
+
+// Keyed replay needs only the publication. The optional task is returned only
+// under the same Manage grant as agent_created_initial_task.
+fn publication_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_session: &str,
+    locator: &Locator,
+) -> Result<(
+    AgentCreateReceipt,
+    Option<construction_receipt::InitialTask>,
+)> {
+    let (state, agent_ref, mut task) = match locator.creation {
         Some(CreateCustody::Task) => {
             let operation = construction_receipt::ConstructionOperation::AgentCreate;
             let scope = operation.scope(
@@ -210,7 +246,7 @@ pub(super) fn receipt_in(
                 construction_receipt::PreparationState::Rejected => AgentCreateState::Rejected,
                 construction_receipt::PreparationState::Unknown => AgentCreateState::Unknown,
             };
-            (state, receipt.result_ref)
+            (state, receipt.result_ref, receipt.task)
         }
         Some(CreateCustody::Publication) => {
             // Metadata-only creation has no external preparation. Its original
@@ -245,7 +281,7 @@ pub(super) fn receipt_in(
                     "host creation publication differs from its origin locator",
                 ));
             }
-            (AgentCreateState::Applied, Some(reference.clone()))
+            (AgentCreateState::Applied, Some(reference.clone()), None)
         }
         None => return Err(Error::Storage("host creation has no original custody kind")),
     };
@@ -256,16 +292,26 @@ pub(super) fn receipt_in(
     }
     if let Some(reference) = &agent_ref {
         let target = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
-        agent_owner::authorize_permission(connection, caller, target, AgentPermission::View)?;
+        let access =
+            agent_owner::authorize_permission(connection, caller, target, AgentPermission::View)?;
+        if !access.effective_permissions.manage {
+            task = None;
+        }
         if agent_owner::canonical_ref(connection, target)? != *reference {
             return Err(Error::Storage(
                 "host creation published reference differs from its original candidate",
             ));
         }
+    } else {
+        task = None;
     }
-    Ok(AgentCreateReceipt {
-        request_id: locator.request_id.clone(),
-        state,
-        agent_ref,
-    })
+    Ok((
+        AgentCreateReceipt {
+            request_id: locator.request_id.clone(),
+            state,
+            agent_ref,
+            initial_input: None,
+        },
+        task,
+    ))
 }

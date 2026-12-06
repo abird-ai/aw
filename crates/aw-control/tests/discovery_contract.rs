@@ -28,6 +28,23 @@ fn schemas_are_not_capabilities_or_executable_requests() {
     for method in Method::ALL {
         assert!(catalog::lookup(method.as_str()).is_some());
     }
+    for retired in [
+        "clock.at",
+        "clock_at",
+        "observations.read",
+        "observations.watch",
+        "harnesses.binding",
+        "harnesses.for_turn",
+        "harnesses.fork",
+    ] {
+        assert!(catalog::lookup(retired).is_none());
+        let frame = serde_json::to_vec(&json!({"v":2,"id":"retired","method":retired,"params":{}}))
+            .unwrap();
+        assert!(matches!(
+            decode_incoming(&frame),
+            Err(IncomingError::Unsupported(_))
+        ));
+    }
     assert!(catalog::lookup("jobs.start").is_none());
     let job = catalog::lookup("jobs.read").unwrap();
     let offset = &job.params["properties"]["offset"];
@@ -48,5 +65,32 @@ fn schemas_are_not_capabilities_or_executable_requests() {
             decode_incoming(frame.as_bytes()),
             Err(IncomingError::Invalid(_))
         ));
+    }
+}
+
+#[test]
+fn a_single_component_method_is_discoverable_and_routable() {
+    let mut caps = Capabilities::baseline();
+    assert!(!caps.supports(Method::Alarm));
+    caps.methods.push(Method::Alarm.as_str().into());
+    caps.validate().unwrap();
+    let params = json!({"turn":"/d:d/i:i/p:p/a:a/t:1","at":"0"});
+    let mut frame = json!({"v":2,"id":"a","operation_key":"set","method":"alarm","params":params});
+    assert_eq!(
+        decode_incoming(&serde_json::to_vec(&frame).unwrap())
+            .unwrap()
+            .call
+            .method(),
+        Method::Alarm
+    );
+    frame["v"] = json!(1);
+    assert!(matches!(
+        decode_incoming(&serde_json::to_vec(&frame).unwrap()),
+        Err(IncomingError::Invalid(_))
+    ));
+
+    for malformed in ["", ".alarm", "alarm.", "alarm..get", "Alarm", "9alarm"] {
+        *caps.methods.last_mut().unwrap() = malformed.into();
+        assert!(caps.validate().is_err(), "{malformed}");
     }
 }

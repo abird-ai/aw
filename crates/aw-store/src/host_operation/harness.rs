@@ -13,6 +13,7 @@ pub(crate) struct HostHarnessOperation {
     scope: harness::Scope,
     request_id: String,
     fingerprint: String,
+    derived: bool,
 }
 
 impl HostHarnessOperation {
@@ -22,6 +23,7 @@ impl HostHarnessOperation {
         origin_ref: &str,
         key: &str,
         fingerprint: String,
+        derived: bool,
     ) -> Result<Self> {
         canonical_target(origin_ref, false)?;
         let scope = harness::authorize_origin(connection, caller, origin_ref, false)?;
@@ -31,6 +33,7 @@ impl HostHarnessOperation {
             scope,
             request_id,
             fingerprint,
+            derived,
         })
     }
 
@@ -59,6 +62,7 @@ impl HostHarnessOperation {
         &self,
         connection: &Connection,
         revision: &str,
+        expected_digest: &str,
     ) -> Result<HarnessPrepareReceipt> {
         if locator_in(connection, &self.scope.session, &self.request_id)?.is_some() {
             return Err(Error::Conflict(
@@ -72,7 +76,9 @@ impl HostHarnessOperation {
             &self.request_id,
             revision,
         )?;
-        if receipt.digest != self.fingerprint {
+        if receipt.digest != expected_digest
+            || (!self.derived && receipt.digest != self.fingerprint)
+        {
             return Err(Error::Storage(
                 "harness candidate differs from its operation identity",
             ));
@@ -87,6 +93,7 @@ impl HostHarnessOperation {
                 "fingerprint": self.fingerprint,
                 "revision": revision,
                 "digest": receipt.digest,
+                "derived": self.derived,
             }),
             Some(serde_json::json!({"request_id":self.request_id,"revision":revision})),
         )?;
@@ -133,7 +140,7 @@ pub(super) fn receipt_in(
     }
     let mut query = db(connection.prepare(
         "SELECT json_extract(data_json,'$.revision'),json_extract(data_json,'$.fingerprint'),
-                json_extract(data_json,'$.digest')
+                json_extract(data_json,'$.digest'),coalesce(json_extract(data_json,'$.derived'),0)
          FROM audit WHERE session_id=?1 AND action='harness.prepared'
            AND json_extract(data_json,'$.request_id')=?2 ORDER BY seq LIMIT 2",
     ))?;
@@ -143,16 +150,17 @@ pub(super) fn receipt_in(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
             ))
         }),
     )?;
     let values = db(values.collect::<rusqlite::Result<Vec<_>>>())?;
-    let [(revision, fingerprint, digest)] = values.as_slice() else {
+    let [(revision, fingerprint, digest, derived)] = values.as_slice() else {
         return Err(Error::Storage(
             "harness publication custody is missing or duplicated",
         ));
     };
-    if fingerprint != &locator.fingerprint || digest != fingerprint {
+    if fingerprint != &locator.fingerprint || (!derived && digest != fingerprint) {
         return Err(Error::Storage(
             "harness publication identity differs from locator",
         ));

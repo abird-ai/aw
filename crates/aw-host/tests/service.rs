@@ -68,24 +68,27 @@ async fn scoped_calls_share_admission_and_watch_only_detaches_the_reader() {
     assert_eq!(sandboxes.project.as_str(), project);
     assert_eq!(sandboxes.items.len(), 1);
     assert_eq!(permits.available_permits(), 2);
-    let observations = service.observations();
-    let aw_store::ObservationOutcome::Snapshot { cursor, .. } =
-        observations.read(request, &agent, None).unwrap()
+    let jobs = service.jobs();
+    let baseline = aw_control::GetJobRequest::from(aw_control::AgentRef::new(&agent).unwrap());
+    let aw_control::JobSnapshot::Snapshot { version, .. } =
+        jobs.snapshot(request, &baseline).await.unwrap()
     else {
         panic!("expected baseline")
     };
 
     // Child cannot widen its absolute deadline. The 30s Store wait is
     // interruptible; its internal reads don't spend another call.
+    let compared = aw_control::GetJobRequest {
+        after: Some(version),
+        wait_ms: 30_000,
+        ..baseline.clone()
+    };
     let child = request.narrow_deadline(Instant::now() + Duration::from_millis(250));
     let later = child.narrow_deadline(Instant::now() + Duration::from_secs(60));
     assert!(matches!(
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            observations.watch(later, &agent, &cursor, 30_000)
-        )
-        .await
-        .unwrap(),
+        tokio::time::timeout(Duration::from_secs(2), jobs.snapshot(later, &compared))
+            .await
+            .unwrap(),
         Err(Error::Timeout)
     ));
     assert!(matches!(
@@ -96,7 +99,7 @@ async fn scoped_calls_share_admission_and_watch_only_detaches_the_reader() {
     // replenish the earlier request's budget or consume its cursor.
     let request = origin.for_request(&stop, Instant::now() + Duration::from_secs(30), &|| Ok(()));
     let (result, ()) = tokio::join!(biased;
-        observations.watch(request, &agent, &cursor, 30_000),
+        jobs.snapshot(request, &compared),
         async { stop.cancel() },
     );
     assert!(matches!(result, Err(Error::Cancelled)));
@@ -106,12 +109,20 @@ async fn scoped_calls_share_admission_and_watch_only_detaches_the_reader() {
     ));
     assert_eq!(permits.available_permits(), 0);
     assert!(matches!(
-        observations.read(request, &agent, None),
+        jobs.snapshot(request, &baseline).await,
         Err(Error::Cancelled)
     ));
     assert!(matches!(
-        observations.read(&origin, &agent, Some(&cursor)).unwrap(),
-        aw_store::ObservationOutcome::Unchanged { .. }
+        jobs.snapshot(
+            &origin,
+            &aw_control::GetJobRequest {
+                wait_ms: 0,
+                ..compared
+            }
+        )
+        .await
+        .unwrap(),
+        aw_control::JobSnapshot::Unchanged { .. }
     ));
 }
 

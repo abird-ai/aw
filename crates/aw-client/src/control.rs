@@ -16,22 +16,31 @@
 //! principal; matching an Agent reference alone does not prove Store identity
 //! or caller authority.
 
+mod agent;
+pub use agent::BoundAgent;
+mod candidate;
+pub use candidate::{Candidate, Harnesses};
+mod creation;
+pub use creation::{AgentCreation, Agents};
+mod jobs;
+pub use jobs::JobWindow;
+mod run;
+pub use run::{AgentRun, RunWait};
+
 use crate::{Error, Result};
 use aw_control::{
     ActivateHarnessRequest, AddInputsRequest, AgentAccessView, AgentPage, AgentRef, AgentView,
-    Call, CancelReceipt, CancelTurnRequest, CloseAgentRequest, CreateAgentRequest,
+    Call, CancelJobRequest, CancelReceipt, CloseAgentRequest, CreateAgentRequest,
     DeleteInputsRequest, DescribeRequest, DiffHarnessRequest, DiffHarnessResult, EditAgentRequest,
-    EditInputRequest, ForkHarnessRequest, ForkHarnessResult, GetAgentRequest,
-    GetHarnessBindingRequest, GetHarnessRequest, GetJobRequest, GetOperationRequest,
-    HarnessActivationReceipt, HarnessBindingLookup, HarnessPage, HarnessPrepareReceipt,
-    HarnessRevision, HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission,
-    InputText, JobLookup, ListAgentAccessRequest, ListAgentsRequest, ListHarnessesRequest,
-    ListInputsRequest, ListSandboxesRequest, ObservationOutcome, OperationKey, OperationLookup,
-    OperationReceipt, OperationRef, OperationView, Outcome, PrepareHarnessRequest, ProjectRef,
-    ReadInputRequest, ReadObservationRequest, Request, RequestId, Response, ResultValue,
-    SandboxPage, SendInputsRequest, SendTextRequest, SetAgentAccessRequest,
-    SetAgentAdmissionRequest, SystemDescription, TurnHarnessLookup, TurnRef,
-    WatchObservationRequest, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    EditInputRequest, GetAgentRequest, GetHarnessRequest, GetJobRequest, GetOperationRequest,
+    HarnessActivationReceipt, HarnessPage, HarnessPrepareReceipt, HarnessRevision,
+    HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission, InputText,
+    JobSnapshot, ListAgentAccessRequest, ListAgentsRequest, ListChildrenRequest,
+    ListHarnessesRequest, ListInputsRequest, ListSandboxesRequest, OperationKey, OperationLookup,
+    OperationReceipt, OperationRef, OperationView, Outcome, ProjectRef, ReadInputRequest, Request,
+    RequestId, Response, ResultValue, SandboxPage, SendInputsRequest, SendTextRequest,
+    SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnChildren,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -348,13 +357,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     pub async fn harnesses_prepare(
         &mut self,
         operation_key: OperationKey,
-        request: PrepareHarnessRequest,
+        request: impl Into<aw_control::HarnessSpec>,
     ) -> Result<HarnessPrepareReceipt> {
         match self
-            .call(
-                Call::HarnessesPrepare(Box::new(request)),
-                Some(operation_key),
-            )
+            .call(Call::from(request.into()), Some(operation_key))
             .await?
         {
             ResultValue::HarnessesPrepare(receipt) => Ok(receipt),
@@ -390,17 +396,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
-    /// Return an editable definition without creating a persistent draft.
-    pub async fn harnesses_fork(
-        &mut self,
-        request: ForkHarnessRequest,
-    ) -> Result<ForkHarnessResult> {
-        match self.call(Call::HarnessesFork(request), None).await? {
-            ResultValue::HarnessesFork(definition) => Ok(*definition),
-            _ => self.unexpected_result(),
-        }
-    }
-
     /// Compare two exact candidates without changing either revision.
     pub async fn harnesses_diff(
         &mut self,
@@ -408,45 +403,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     ) -> Result<DiffHarnessResult> {
         match self.call(Call::HarnessesDiff(request), None).await? {
             ResultValue::HarnessesDiff(diff) => Ok(diff),
-            _ => self.unexpected_result(),
-        }
-    }
-
-    /// Read the Agent's exact selected harness binding, if one exists.
-    /// This selection is independent of any already active Turn.
-    pub async fn harnesses_binding(
-        &mut self,
-        agent_ref: &AgentRef,
-    ) -> Result<HarnessBindingLookup> {
-        match self
-            .call(
-                Call::HarnessesBinding(GetHarnessBindingRequest {
-                    agent_ref: agent_ref.clone(),
-                }),
-                None,
-            )
-            .await?
-        {
-            ResultValue::HarnessesBinding(binding) => Ok(binding),
-            _ => self.unexpected_result(),
-        }
-    }
-
-    /// Inspect the binding recorded at admission, not the Agent's current selection.
-    pub async fn harnesses_for_turn(
-        &mut self,
-        execution_ref: &TurnRef,
-    ) -> Result<TurnHarnessLookup> {
-        match self
-            .call(
-                Call::HarnessesForTurn(GetJobRequest {
-                    execution_ref: execution_ref.clone(),
-                }),
-                None,
-            )
-            .await?
-        {
-            ResultValue::HarnessesForTurn(value) => Ok(value),
             _ => self.unexpected_result(),
         }
     }
@@ -469,35 +425,56 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
-    /// Observe an exact Turn through its original owner and current authority.
-    ///
-    /// Execution outcome, history attachment, and unresolved effects are separate
-    /// facts. A retained public result survives pending or conflicted attachment.
-    /// A null observation is absence at this read instant, not permission to retry.
-    /// This method performs one bounded read; it never polls or resumes execution.
-    /// Finite Job references are not supported by this contract.
-    pub async fn job(&mut self, execution_ref: &TurnRef) -> Result<JobLookup> {
-        match self
-            .call(
-                Call::JobsGet(GetJobRequest {
-                    execution_ref: execution_ref.clone(),
-                }),
-                None,
-            )
-            .await?
-        {
-            ResultValue::JobsGet(job) => Ok(job),
+    /// Register a one-shot alarm. Its issued Job can be read or cancelled.
+    pub async fn alarm(
+        &mut self,
+        key: OperationKey,
+        request: aw_control::sources::AlarmRequest,
+    ) -> Result<aw_control::sources::SourceJobRegistration> {
+        match self.call(Call::Alarm(request), Some(key)).await? {
+            ResultValue::Alarm(job) => Ok(job),
             _ => self.unexpected_result(),
         }
     }
 
-    /// Request cancellation of exactly the canonical Turn in `request`.
+    /// Register a file predicate or a directory change stream under the bound read grant.
+    /// For a stream, pass the receipt’s subject and initial checkpoint to `events_read`.
+    pub async fn fs_watch(
+        &mut self,
+        key: OperationKey,
+        request: aw_control::sources::WatchFileRequest,
+    ) -> Result<aw_control::sources::SourceJobRegistration> {
+        match self.call(Call::FsWatch(request), Some(key)).await? {
+            ResultValue::FsWatch(job) => Ok(job),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Read one page of direct published Jobs under an exact Turn. An empty
+    /// page can still carry a continuation. Finish when `next_cursor` is None.
+    pub async fn jobs_list(&mut self, request: ListChildrenRequest) -> Result<TurnChildren> {
+        match self.call(Call::JobsList(request), None).await? {
+            ResultValue::JobsList(page) => Ok(page),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Read an Agent, Turn or durable source Job, or compare it with a prior snapshot.
+    /// A bounded wait may coalesce intermediate changes. Use events_read for history.
+    pub async fn jobs_get(&mut self, request: impl Into<GetJobRequest>) -> Result<JobSnapshot> {
+        match self.call(Call::JobsGet(request.into()), None).await? {
+            ResultValue::JobsGet(snapshot) => Ok(snapshot),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Request cancellation of an exact Turn or a durable source job.
     ///
     /// Applied acknowledges a control request; it is not proof of terminal work.
-    pub async fn cancel(
+    pub async fn jobs_cancel(
         &mut self,
         operation_key: OperationKey,
-        request: CancelTurnRequest,
+        request: CancelJobRequest,
     ) -> Result<CancelReceipt> {
         match self
             .call(Call::JobsCancel(request), Some(operation_key))
@@ -541,6 +518,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
+    /// Bind a caller-selected key to this connection's origin without contacting the host.
+    /// Record the ref before a write to support recovery if its reply is lost.
+    pub fn operation_ref(&self, key: &OperationKey) -> OperationRef {
+        OperationRef {
+            origin_agent_ref: self.description.origin_agent_ref.clone(),
+            operation_key: key.clone(),
+        }
+    }
+
     /// Read the original domain receipt using exactly one `operations.get`, never a mutation.
     /// A ref is portable only back to the same authenticated host and stable principal;
     /// this client checks the bound origin, not the identity of the supplied pipes.
@@ -557,32 +543,38 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             .map_err(|_| Error::Protocol("invalid original operation receipt"))
     }
 
-    /// Read a bounded public Agent or Turn snapshot, optionally comparing an
-    /// opaque owner cursor. Reads never consume cursors or replay work.
-    ///
-    /// A stale cursor requires a fresh read without `after`. It says nothing
-    /// about whether prior execution had effects.
-    pub async fn observations_read(
+    /// Read a bounded page of Event markers. Retry a lost page from the saved checkpoint.
+    /// Persist its successor together with the local changes made from the page.
+    pub async fn events_read(
         &mut self,
-        request: ReadObservationRequest,
-    ) -> Result<ObservationOutcome> {
-        match self.call(Call::ObservationsRead(request), None).await? {
-            ResultValue::ObservationsRead(observation) => Ok(observation),
+        request: aw_control::events::ReadEventsRequest,
+    ) -> Result<aw_control::events::EventReadResult> {
+        match self.call(Call::EventsRead(request), None).await? {
+            ResultValue::EventsRead(page) => Ok(page),
             _ => self.unexpected_result(),
         }
     }
 
-    /// Wait up to `wait_ms` for a current snapshot to differ from `after`.
-    /// Intermediate changes may coalesce. This does not consume the cursor.
-    ///
-    /// The transport allows the requested server wait plus its ordinary timeout.
-    /// Cancelling the future closes the connection; no observation is retried.
-    pub async fn observations_watch(
+    /// Configure future Event delivery. Recover an uncertain reply using its original key.
+    pub async fn events_subscribe(
         &mut self,
-        request: WatchObservationRequest,
-    ) -> Result<ObservationOutcome> {
-        match self.call(Call::ObservationsWatch(request), None).await? {
-            ResultValue::ObservationsWatch(observation) => Ok(observation),
+        key: OperationKey,
+        request: aw_control::events::SubscribeEventsRequest,
+    ) -> Result<OperationReceipt<aw_control::events::SubscriptionUpdate>> {
+        match self.call(Call::EventsSubscribe(request), Some(key)).await? {
+            ResultValue::EventsSubscribe(receipt) => Ok(*receipt),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Publish a custom marker under the target Agent's current authority.
+    pub async fn events_publish(
+        &mut self,
+        key: OperationKey,
+        request: aw_control::events::PublishEventRequest,
+    ) -> Result<OperationReceipt<aw_control::events::EventPublication>> {
+        match self.call(Call::EventsPublish(request), Some(key)).await? {
+            ResultValue::EventsPublish(receipt) => Ok(*receipt),
             _ => self.unexpected_result(),
         }
     }
@@ -618,7 +610,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             .ok_or(Error::Protocol("control request sequence exhausted"))?;
         let request = request(id, call, operation_key)?;
         let timeout = match &request.call {
-            Call::ObservationsWatch(watch) => {
+            Call::EventsRead(read) => {
+                REQUEST_TIMEOUT + Duration::from_millis(u64::from(read.wait_ms))
+            }
+            Call::JobsGet(watch) => {
                 REQUEST_TIMEOUT + Duration::from_millis(u64::from(watch.wait_ms))
             }
             _ => REQUEST_TIMEOUT,
@@ -649,6 +644,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         // can read another authorized Agent's revision; a prepare receipt cannot.
         let origin = &self.description.origin_agent_ref;
         let scope_matches = match (&request.call, &response.outcome) {
+            (_, Outcome::Result(ResultValue::EventsSubscribe(receipt))) => {
+                &receipt.operation_ref.origin_agent_ref == origin
+            }
+            (_, Outcome::Result(ResultValue::EventsPublish(receipt))) => {
+                &receipt.operation_ref.origin_agent_ref == origin
+            }
             (_, Outcome::Result(ResultValue::SandboxesList(page)))
                 if page.project.as_str() != origin.project_ref() =>
             {

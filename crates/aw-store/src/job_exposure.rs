@@ -8,8 +8,8 @@
 
 mod pager;
 pub use pager::{
-    JobRootPager, PreparedRootPage, PreparedTurnTimeline, TurnPageDecision, TurnTimelineItem,
-    TurnTimelinePage,
+    HostTurnListing, JobRootPager, PreparedRootPage, PreparedTurnTimeline, TurnPageDecision,
+    TurnTimelineItem, TurnTimelinePage,
 };
 
 use crate::store_scope::StorePos;
@@ -1141,6 +1141,55 @@ impl SessionStore {
         })
     }
 
+    /// Publish the result and settlement of one exposed finite root, observed by its
+    /// original runtime. Both names belong to the same terminal transition.
+    pub fn finite_job_events_settled(
+        &self,
+        actor: &PrincipalId,
+        binding: &AgentBindingInfo,
+        generation: &str,
+        canonical_ref: &str,
+    ) -> Result<()> {
+        validate_generation(generation)?;
+        validate_ref(binding, canonical_ref)?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let actual = authoritative_binding(&tx, actor, binding)?;
+        let writer =
+            workspace_writer::require_workspace_writer_for_session(&tx, &actual.session_id)?;
+        let exposure = latest(&tx, generation, canonical_ref)?
+            .ok_or(Error::Denied("finite Event source is unavailable"))?;
+        if exposure.state != FiniteExposureState::Published
+            || exposure.session_id != actual.session_id
+            || exposure.branch_id != actual.branch_id
+            || exposure.writer_epoch != writer.writer_epoch
+        {
+            return Err(Error::Denied(
+                "finite Event source is not a current publication",
+            ));
+        }
+        let provenance = reservation_provenance(&tx, generation, canonical_ref)?;
+        if provenance.initiating_actor != actor.as_str() {
+            return Err(Error::Denied("finite Event publication actor changed"));
+        }
+
+        // These are the only system Events on a finite root. The existing
+        // source counter records the one terminal transition across replay,
+        // including causal-budget suppression and projection retention.
+        if crate::event_source::next_event_revision(&tx, canonical_ref)? == 1 {
+            use crate::event_source::{emit_system_events, SystemEvent};
+            emit_system_events(
+                &tx,
+                canonical_ref,
+                actor,
+                Some(provenance.original_turn),
+                &[SystemEvent::new("result"), SystemEvent::new("settled")],
+                Some(1),
+            )?;
+        }
+        db(tx.commit())
+    }
+
     pub fn finite_job_exposure_release_unpublished(
         &self,
         actor: &PrincipalId,
@@ -1311,6 +1360,88 @@ mod tests {
             model_hint: "model".into(),
             destination_fingerprint: "0".repeat(64),
         }
+    }
+
+    #[test]
+    fn finite_settlement_replays_one_public_event_pair_and_delivers_only_to_other_agents() {
+        let store = SessionStore::in_memory().unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let make_agent = |name| {
+            let (session, branch) = store.create(&actor, name, binding()).unwrap();
+            store
+                .agent_binding(&actor, &session.id, &branch.id)
+                .unwrap()
+        };
+        let source = make_agent("source");
+        let source_ref = root_ref(&source);
+        let recipient = root_ref(&make_agent("recipient"));
+        let job = format!("{source_ref}/t:1/j:fast");
+        let subject = aw_tools::event_subject::EventSubject::from_resource_ref(&job, "settled")
+            .unwrap()
+            .into_string();
+        for target in [&recipient, &source_ref] {
+            store
+                .events_subscribe(&actor, &subject, target, true)
+                .unwrap();
+        }
+        store
+            .finite_job_exposure_reserve_new(&actor, &source, "host", &job, 8)
+            .unwrap();
+        let settle = || store.finite_job_events_settled(&actor, &source, "host", &job);
+        assert!(settle().is_err());
+        store
+            .finite_job_exposure_publish(&actor, &source, "host", &job)
+            .unwrap();
+        settle().unwrap();
+        settle().unwrap();
+        assert!(store
+            .finite_job_events_settled(&actor, &source, "other-host", &job)
+            .is_err());
+
+        let delivered = store
+            .event_subscription_deliver(&recipient, &subject, 16)
+            .unwrap();
+        assert_eq!(delivered.ready_inputs.len(), 1);
+        let rule = store
+            .events_subscriptions_list(&actor, &recipient, None, 1)
+            .unwrap()
+            .remove(0);
+        let (ready, _) = store.pending_event_wakes(&actor, &rule, 0, 1).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].delivery_id, delivered.ready_inputs[0]);
+        let body: serde_json::Value = serde_json::from_str(&ready[0].payload).unwrap();
+        assert_eq!(body["source_ref"], job);
+        assert_eq!(body["subject"], subject);
+        assert_eq!(
+            store
+                .event_subscription_deliver(&recipient, &subject, 16)
+                .unwrap()
+                .accepted,
+            0
+        );
+        let own = store
+            .event_subscription_deliver(&source_ref, &subject, 16)
+            .unwrap();
+        assert_eq!((own.accepted, own.skipped), (0, 1));
+
+        let connection = store.connection().unwrap();
+        let mut projection = connection.prepare(
+            "SELECT subject,event_rev FROM event_projection_index WHERE source_ref=?1 ORDER BY commit_position"
+        ).unwrap();
+        let rows = projection
+            .query_map([&job], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (subject.replace(".e:settled", ".e:result"), 1),
+                (subject, 1)
+            ]
+        );
     }
 
     #[test]

@@ -30,18 +30,14 @@ pub(crate) fn known_control_failure(error: &Error) -> Option<ToolOutput> {
     }
 }
 
-pub(crate) fn finish_control_output_full(
+pub(crate) fn finish_control_output(
     runtime: &JobRuntime,
     key: [u8; 32],
     canonical_ref: Option<&str>,
-    recipient_ref: Option<&str>,
-    recipient_authority_ref: Option<&str>,
     output: ToolOutput,
 ) -> ToolOutput {
     let receipt = ControlReplayReceipt {
         canonical_ref: canonical_ref.map(str::to_owned),
-        recipient_ref: recipient_ref.map(str::to_owned),
-        recipient_authority_ref: recipient_authority_ref.map(str::to_owned),
         output: output.clone(),
     };
     if runtime.finish_control_replay(key, receipt).is_err() {
@@ -50,15 +46,6 @@ pub(crate) fn finish_control_output_full(
     } else {
         output
     }
-}
-
-pub(crate) fn finish_control_output(
-    runtime: &JobRuntime,
-    key: [u8; 32],
-    canonical_ref: Option<&str>,
-    output: ToolOutput,
-) -> ToolOutput {
-    finish_control_output_full(runtime, key, canonical_ref, None, None, output)
 }
 
 pub(crate) fn finish_control_error(

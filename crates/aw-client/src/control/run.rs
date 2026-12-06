@@ -1,0 +1,223 @@
+//! One keyed submission and bounded reads of its original Queue and Turn.
+use super::BoundAgent;
+use crate::{Error, Result};
+use aw_control::{
+    AgentRef, InputSubmission, JobLookup, JobSnapshot, JobSnapshotValue, Method, OperationKey,
+    OperationRef, OperationView, QueueState, MAX_JOB_WAIT_MS,
+};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+/// Local observation budget. One operation lookup or exact Turn read spends one read.
+/// The default allows 40 reads at 250 ms intervals. Time spent in transport
+/// is additional and is bounded per exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunWait {
+    /// Maximum reads after sending, or including the initial lookup when resuming.
+    pub max_reads: u8,
+    /// Delay between consecutive Queue lookups, up to 30 seconds. Zero takes one
+    /// immediate lookup. An observed settlement can still trigger the exact Turn read.
+    pub poll_interval_ms: u32,
+}
+
+impl Default for RunWait {
+    fn default() -> Self {
+        Self {
+            max_reads: 40,
+            poll_interval_ms: 250,
+        }
+    }
+}
+
+impl RunWait {
+    fn validate(self) -> Result<()> {
+        if self.poll_interval_ms > MAX_JOB_WAIT_MS {
+            return Err(Error::Protocol(
+                "run poll interval exceeds 30000 milliseconds",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The latest observed facts about a direct send or a child's initial Input. Queue settlement and Turn outcome
+/// are distinct. The exact Turn observation retains its original status, attachment,
+/// reconciliation flags and bounded result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRun {
+    /// Canonical target that received the Input. It can differ from the connection origin.
+    pub agent_ref: AgentRef,
+    /// Retain this ref to resume against the same host, principal and origin.
+    pub operation_ref: OperationRef,
+    /// Original Queue receipt. A claimed or accepted coordinate is still provisional.
+    pub submission: InputSubmission,
+    /// Present after an exact Turn read. Its observation can itself be absent.
+    pub turn: Option<JobLookup>,
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
+    /// Submit once with the caller's key and follow the original Input within `wait`.
+    /// A zero read budget returns the send receipt immediately. Keep the key and
+    /// connection origin before submitting, so a lost reply can be recovered through
+    /// [`Self::resume_run`]. A later read error retains the acknowledged receipt in
+    /// [`Error::RunObservation`]. Dropping observation leaves admitted work with its owner.
+    ///
+    /// ```no_run
+    /// use aw_client::{contracts::{AgentRef, OperationKey}, AgentRun, Error,
+    ///                 RunWait, StdioClient};
+    /// use tokio::io::{AsyncRead, AsyncWrite};
+    ///
+    /// async fn review<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    ///     client: &mut StdioClient<R, W>, reattached: &mut StdioClient<R, W>,
+    ///     target: &AgentRef, key: OperationKey,
+    /// ) -> aw_client::Result<Option<AgentRun>> {
+    ///     let operation = client.operation_ref(&key);
+    ///     // Persist the operation and target before submitting if recovery must survive a restart.
+    ///     let wait = RunWait::default();
+    ///     match client.agent(target).run("Review this change", &operation.operation_key, wait).await {
+    ///         Ok(run) => Ok(Some(run)),
+    ///         Err(Error::Io(_) | Error::Closed | Error::Timeout) => {
+    ///             // The application authenticated this second connection to the same host and caller.
+    ///             reattached.agent(target).resume_run(&operation, wait).await
+    ///         }
+    ///         Err(error) => Err(error),
+    ///     }
+    /// }
+    /// ```
+    pub async fn run(
+        &mut self,
+        text: impl Into<String>,
+        key: &OperationKey,
+        wait: RunWait,
+    ) -> Result<AgentRun> {
+        wait.validate()?;
+        let description = self.client.description();
+        if wait.max_reads > 0
+            && ![Method::OperationsGet, Method::JobsGet]
+                .into_iter()
+                .all(|m| description.capabilities.supports(m))
+        {
+            return Err(Error::Protocol("owner lacks run observation capabilities"));
+        }
+        let operation_ref = self.client.operation_ref(key);
+        let submission = self.send(text, key.clone()).await?;
+        self.observe_run(operation_ref, (Method::AgentsSend, submission), wait, false)
+            .await
+    }
+
+    /// Observe an earlier send or the initial Input of this Agent's creation using its
+    /// original operation ref. Requires at least one read. Returns `None` when
+    /// the lookup has no visible submission (including a taskless creation).
+    pub async fn resume_run(
+        &mut self,
+        operation_ref: &OperationRef,
+        mut wait: RunWait,
+    ) -> Result<Option<AgentRun>> {
+        wait.validate()?;
+        wait.max_reads = wait.max_reads.checked_sub(1).ok_or(Error::Protocol(
+            "resuming a run requires an operation lookup",
+        ))?;
+        let Some(submission) = self.lookup_submission(operation_ref).await? else {
+            return Ok(None);
+        };
+        self.observe_run(operation_ref.clone(), submission, wait, true)
+            .await
+            .map(Some)
+    }
+
+    async fn lookup_submission(
+        &mut self,
+        operation: &OperationRef,
+    ) -> Result<Option<(Method, InputSubmission)>> {
+        let Some(receipt) = self.client.operation_receipt(operation).await? else {
+            return Ok(None);
+        };
+        match receipt.value {
+            Some(OperationView::AgentsSend(send)) if &send.agent_ref == self.reference => {
+                Ok(Some((Method::AgentsSend, send.receipt)))
+            }
+            Some(OperationView::AgentsCreate(create)) => match create.agent_ref.as_ref() {
+                Some(target) if target == self.reference => Ok(create
+                    .initial_input
+                    .map(|input| (Method::AgentsCreate, input))),
+                None => Ok(None),
+                _ => Err(Error::Protocol("creation belongs to a different Agent")),
+            },
+            _ => Err(Error::Protocol(
+                "operation is not an Input for the selected Agent",
+            )),
+        }
+    }
+
+    async fn observe_run(
+        &mut self,
+        operation_ref: OperationRef,
+        (method, submission): (Method, InputSubmission),
+        wait: RunWait,
+        just_polled: bool,
+    ) -> Result<AgentRun> {
+        let mut run = AgentRun {
+            agent_ref: self.reference.clone(),
+            operation_ref,
+            submission,
+            turn: None,
+        };
+        if let Err(source) = self.read_outcome(&mut run, method, wait, just_polled).await {
+            return Err(Error::RunObservation {
+                run: Box::new(run),
+                source: Box::new(source),
+            });
+        }
+        Ok(run)
+    }
+
+    async fn read_outcome(
+        &mut self,
+        run: &mut AgentRun,
+        method: Method,
+        wait: RunWait,
+        mut just_polled: bool,
+    ) -> Result<()> {
+        for _ in 0..wait.max_reads {
+            if let Some(reference) = run
+                .submission
+                .settled_turn(self.reference)
+                .map_err(|_| Error::Protocol("invalid original Turn allocation"))?
+            {
+                // Only the original Queue settlement confirms this Input's exact Turn.
+                let snapshot = self.client.jobs_get(reference).await?;
+                let JobSnapshot::Snapshot {
+                    value: JobSnapshotValue::Turn { job, .. },
+                    ..
+                } = snapshot
+                else {
+                    return Err(Error::Protocol("expected an exact Turn snapshot"));
+                };
+                run.turn = Some(job);
+                break;
+            }
+            if matches!(
+                run.submission.state,
+                QueueState::Deleted | QueueState::Inspected
+            ) {
+                break;
+            }
+            if just_polled {
+                if wait.poll_interval_ms == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(u64::from(wait.poll_interval_ms))).await;
+            }
+            let (observed_method, latest) = self
+                .lookup_submission(&run.operation_ref)
+                .await?
+                .ok_or(Error::Protocol("original submission is no longer visible"))?;
+            if observed_method != method || latest.request_id != run.submission.request_id {
+                return Err(Error::Protocol("original submission identity changed"));
+            }
+            run.submission = latest;
+            just_polled = true;
+        }
+        Ok(())
+    }
+}

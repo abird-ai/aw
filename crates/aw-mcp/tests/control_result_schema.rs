@@ -92,6 +92,39 @@ fn definition() -> NormalizedHarness {
 }
 
 #[test]
+fn harness_prepare_accepts_one_constructor_shape_and_one_method() {
+    let method = Method::HarnessesPrepare;
+    let validator = jsonschema::draft202012::new(&method.params_schema()).unwrap();
+    let full = json!({"definition": definition().into_definition()});
+    let derived = json!({"from":"r1","changes":{"append_instruction":"Cite the source."}});
+    assert!(!validator.is_valid(&json!({"from":"r1","changes":{}})));
+    for params in [&full, &derived] {
+        assert!(validator.is_valid(params));
+        let raw = serde_json::value::to_raw_value(params).unwrap();
+        let call = Call::decode_params(method, &raw).unwrap();
+        let request = Request::new(
+            RequestId::new("try").unwrap(),
+            call,
+            Some(OperationKey::new("try").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(to_value(&request).unwrap()["params"], *params);
+        assert_eq!(request.method(), method);
+    }
+    for params in [
+        json!({"definition":full["definition"],"from":"r1"}),
+        json!({"changes":derived["changes"]}),
+        json!({"definition":full["definition"],"from":"r1","changes":derived["changes"]}),
+    ] {
+        assert!(!validator.is_valid(&params));
+        assert!(
+            Call::decode_params(method, &serde_json::value::to_raw_value(&params).unwrap())
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn every_method_selects_its_serialized_success_payload() {
     let definition = definition();
     let digest = definition.digest().unwrap();
@@ -102,11 +135,19 @@ fn every_method_selects_its_serialized_success_payload() {
     let view = json!({"agent_ref":AGENT,"title":"test","revision":REV,"lifecycle":"open","admission":"held","permissions":permissions});
     let binding = json!({"agent_ref":AGENT,"revision":"r1","digest":digest,"binding_revision":REV});
     let job = json!({"execution_ref":TURN,"observation":null});
+    let watch_ref = format!("{TURN}/j:src_{}", "a".repeat(32));
+    let changed =
+        aw_control::events::EventSubject::from_resource_ref(&watch_ref, "changed").unwrap();
     for method in Method::ALL {
         use Method::*;
         let value = match method {
             SystemDescribe => {
-                to_value(SystemDescription::baseline(AgentRef::new(AGENT).unwrap())).unwrap()
+                let mut description = SystemDescription::baseline(AgentRef::new(AGENT).unwrap());
+                description
+                    .capabilities
+                    .methods
+                    .push(Alarm.as_str().to_owned());
+                to_value(description).unwrap()
             }
             SandboxesList => {
                 json!({"project":PROJECT,"items":[{"ref":format!("{PROJECT}/s:s"),"project":PROJECT,"rev":REV,"lifecycle":"open","parent":null,"source_count":0}],"next_cursor":null})
@@ -127,14 +168,44 @@ fn every_method_selects_its_serialized_success_payload() {
             AgentsSend => {
                 json!({"request_id":"r.1","state":"claimed","revision":REV,"turn_id":REV})
             }
-            JobsGet => job.clone(),
-            JobsCancel => json!({"request_id":"cancel","turn_id":REV,"state":"inspected"}),
-            OperationsGet => json!({"operation_key":"key","operation":null}),
-            ObservationsRead => {
-                json!({"status":"snapshot","cursor":"one","value":{"kind":"turn","value":job}})
+            JobsList => {
+                json!({"turn":TURN,"after":"prior","limit":2,"children":[format!("{TURN}/j:batch")],"next_cursor":"more"})
             }
-            ObservationsWatch => {
-                json!({"status":"snapshot","cursor":"two","value":{"kind":"agent","value":view}})
+            JobsGet => {
+                json!({"status":"snapshot","version":"one","value":{"kind":"turn","job":job,"activity":null,"admitted_harness":{"status":"unbound"}}})
+            }
+            JobsCancel => json!({"request_id":"cancel","ref":TURN,"state":"inspected"}),
+            OperationsGet => json!({"operation_key":"key","operation":null}),
+            Alarm | FsWatch => {
+                if method == FsWatch {
+                    let mut watch = json!({
+                        "turn":TURN, "ref":watch_ref,
+                        "condition":{"kind":"changes","path":"src","on":["create"]},
+                        "stream":{"subject":changed,"after":"ec1_start"}
+                    });
+                    success(FsWatch, watch.clone());
+                    watch.as_object_mut().unwrap().remove("stream");
+                    rejects(FsWatch, &watch);
+                }
+                let registration = json!({
+                    "turn": TURN, "ref":watch_ref,
+                    "condition": if method == Alarm {json!({"kind":"alarm","at":"10"})}
+                        else {json!({"kind":"file","path":"out","until":"present"})}
+                });
+                rejects(if method == Alarm { FsWatch } else { Alarm }, &registration);
+                registration
+            }
+            EventsRead => json!({"status":"page","next":"ec1_original","events":[{
+                "id":"event-1","subject":changed,"event_rev":"1",
+                "data":{"kind":"create","path":"parser.rs"}
+            }]}),
+            EventsSubscribe => {
+                json!({"operation_ref":{"origin_agent_ref":AGENT,"operation_key":"key"},
+                "disposition":"applied","value":{"subscription":{"recipient_ref":AGENT,"subject":"d:d.i:i.p:p.a:a.e:#ready","enabled":true},"changed":true,"generation":"1"}})
+            }
+            EventsPublish => {
+                json!({"operation_ref":{"origin_agent_ref":AGENT,"operation_key":"key"},
+                "disposition":"applied","value":{"subject":"d:d.i:i.p:p.a:a.e:#ready","event_rev":"1","outcome":"published"}})
             }
             InputsList => {
                 json!({"agent_ref":AGENT,"revision":REV,"items":[{"id":"q","intent":{"kind":"followup"}}]})
@@ -155,29 +226,18 @@ fn every_method_selects_its_serialized_success_payload() {
             HarnessesGet => {
                 json!({"revision":"r1","scope_agent_ref":AGENT,"digest":digest,"definition":definition.as_definition()})
             }
-            HarnessesFork => json!({"revision":"r1","definition":definition.as_definition()}),
             HarnessesDiff => {
                 json!({"before":"r1","after":"r2","diff":{"fields":["definition_schema","hooks"],"settings":["s"],"components":[{"role":"source_driver","owner":"fixture","id":"s"}]}})
             }
-            HarnessesBinding => json!({"agent_ref":AGENT,"binding":null}),
-            HarnessesForTurn => json!({"execution_ref":TURN,"binding":binding}),
             HarnessesActivate => json!({"request_id":"activate","binding":binding}),
         };
-        let mut payload = success(method, value);
-        if method == HarnessesFork {
-            // Defaulted on decode, but the authoring DTO always serializes settings.
-            payload["definition"]
-                .as_object_mut()
-                .unwrap()
-                .remove("settings");
-            rejects(method, &payload);
-        }
+        let payload = success(method, value);
         // The retained send/cancel projections wrap the original receipt with
         // its target. Creation retains publication custody, not the AgentView.
         if method.requires_operation_key() {
             let retained = match method {
+                EventsPublish | EventsSubscribe => payload["value"].clone(),
                 AgentsSend => json!({"agent_ref":AGENT,"receipt":payload}),
-                JobsCancel => json!({"execution_ref":TURN,"receipt":payload}),
                 AgentsCreate => json!({"request_id":"r","state":"applied","agent_ref":AGENT}),
                 _ => payload,
             };
@@ -196,21 +256,6 @@ fn nullable_members_are_present_but_unallocated_submission_ids_are_omitted() {
             Method::OperationsGet,
             json!({"operation_key":"key","operation":null}),
             "operation",
-        ),
-        (
-            Method::JobsGet,
-            json!({"execution_ref":TURN,"observation":null}),
-            "observation",
-        ),
-        (
-            Method::HarnessesForTurn,
-            json!({"execution_ref":TURN,"binding":null}),
-            "binding",
-        ),
-        (
-            Method::HarnessesBinding,
-            json!({"agent_ref":AGENT,"binding":null}),
-            "binding",
         ),
         (
             Method::AgentsList,
@@ -239,6 +284,41 @@ fn nullable_members_are_present_but_unallocated_submission_ids_are_omitted() {
         pending["turn_id"] = invalid;
         rejects(Method::AgentsSend, &pending);
     }
+}
+
+#[test]
+fn jobs_list_schema_bounds_the_page_and_requires_nullable_cursors() {
+    use Method::JobsList;
+    let empty = success(
+        JobsList,
+        json!({"turn":TURN,"after":null,"limit":1,"children":[],"next_cursor":null}),
+    );
+    for cursor in ["after", "next_cursor"] {
+        let mut page = empty.clone();
+        page.as_object_mut().unwrap().remove(cursor);
+        rejects(JobsList, &page);
+        for invalid in ["".to_owned(), "x".repeat(513), "é".to_owned()] {
+            page[cursor] = invalid.into();
+            rejects(JobsList, &page);
+        }
+    }
+    let mut page = empty;
+    page["limit"] = 64.into();
+    page["after"] = "a".repeat(512).into();
+    page["next_cursor"] = "b".repeat(512).into();
+    let children: Vec<_> = (0..64).map(|n| format!("{TURN}/j:job{n}")).collect();
+    page["children"] = json!(children);
+    success(JobsList, page.clone());
+    for limit in [0, 65] {
+        page["limit"] = limit.into();
+        rejects(JobsList, &page);
+    }
+    page["limit"] = 64.into();
+    page["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(format!("{TURN}/j:extra").into());
+    rejects(JobsList, &page);
 }
 
 #[test]
@@ -277,27 +357,26 @@ fn applied_write_and_original_read_receipts_are_not_interchangeable() {
 #[test]
 fn observation_variants_and_portable_bounds_match_the_wire() {
     use Method::*;
-    success(
-        ObservationsWatch,
-        json!({"status":"unchanged","cursor":"same"}),
-    );
-    success(ObservationsWatch, json!({"status":"stale"}));
+    success(JobsGet, json!({"status":"unchanged","version":"same"}));
+    success(JobsGet, json!({"status":"stale"}));
+    rejects(JobsGet, &json!({"status":"stale","version":"same"}));
     rejects(
-        ObservationsWatch,
-        &json!({"status":"stale","cursor":"same"}),
+        JobsGet,
+        &json!({"status":"unchanged","version":"a".repeat(MAX_JOB_VERSION_BYTES + 1)}),
     );
-    rejects(
-        ObservationsWatch,
-        &json!({"status":"unchanged","cursor":"a".repeat(MAX_OBSERVATION_CURSOR_BYTES + 1)}),
-    );
+    let snapshot = |job: &Value| {
+        json!({"status":"snapshot","version":"one","value":{
+            "kind":"turn","job":job,"activity":{"state":"settled","outcome":"incomplete"},"admitted_harness":{"status":"unbound"}
+        }})
+    };
     let mut job = json!({"execution_ref":TURN,"observation":{"status":"interrupted","attachment":"conflict","provider_dispatch_unknown":true,"result":null}});
-    success(JobsGet, job.clone());
+    success(JobsGet, snapshot(&job));
     job["observation"].as_object_mut().unwrap().remove("result");
-    rejects(JobsGet, &job);
+    rejects(JobsGet, &snapshot(&job));
     job["observation"]["result"] = json!({"answer":"a".repeat(MAX_ANSWER_BYTES),"answer_truncated":true,"needs_reconciliation":true});
-    success(JobsGet, job.clone());
+    success(JobsGet, snapshot(&job));
     job["observation"]["result"]["answer"] = "a".repeat(MAX_ANSWER_BYTES + 1).into();
-    rejects(JobsGet, &job);
+    rejects(JobsGet, &snapshot(&job));
 
     let mut receipt = input_receipt(InputOperation::Add);
     receipt["request_id"] = "r".repeat(129).into();

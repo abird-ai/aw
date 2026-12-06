@@ -2179,15 +2179,34 @@ impl Service {
                 "legacy-compatible EventInput requires one queue-mode delivery identity",
             ));
         }
+        self.enqueue_event_input(
+            &wake.delivery_id,
+            &wake.source_ref,
+            &format!(
+                "job event source={} rev={}",
+                wake.source_ref, wake.event_rev
+            ),
+        )
+    }
+
+    pub(crate) fn admit_ready_event_input(
+        &self,
+        input: &aw_store::EventReadyInput,
+    ) -> Result<(ActorQueueView, bool)> {
+        self.enqueue_event_input(&input.delivery_id, &input.source_ref, &input.payload)
+    }
+
+    fn enqueue_event_input(
+        &self,
+        delivery_id: &str,
+        source_ref: &str,
+        payload: &str,
+    ) -> Result<(ActorQueueView, bool)> {
         self.verify_rpc_state()?;
-        let payload = format!(
-            "job event source={} rev={}",
-            wake.source_ref, wake.event_rev
-        );
         let payload_sha256 = format!("{:x}", Sha256::digest(payload.as_bytes()));
-        if let Ok(existing) =
-            self.store
-                .actor_queue_fact(&self.owner, &self.session, &wake.delivery_id)
+        if let Ok(existing) = self
+            .store
+            .actor_queue_fact(&self.owner, &self.session, delivery_id)
         {
             if existing.request.branch_id != self.branch
                 || existing.payload_sha256 != payload_sha256
@@ -2199,14 +2218,11 @@ impl Service {
             return Ok(((&existing).into(), false));
         }
 
-        let sender = format!(
-            "event-input:{:x}",
-            Sha256::digest(wake.source_ref.as_bytes())
-        );
+        let sender = format!("event-input:{:x}", Sha256::digest(source_ref.as_bytes()));
         let fact = self.store.actor_queue_enqueue_minted(
             &self.owner,
             ActorQueueRequest {
-                request_id: wake.delivery_id.clone(),
+                request_id: delivery_id.to_owned(),
                 session_id: self.session.clone(),
                 branch_id: self.branch.clone(),
                 recipient_site: self.site.clone(),
@@ -2216,7 +2232,7 @@ impl Service {
                 target: QueueTarget::Auto,
                 priority: 0,
             },
-            &payload,
+            payload,
         )?;
         Ok(((&fact).into(), true))
     }
@@ -2904,6 +2920,59 @@ impl Service {
     /// crash anywhere after the claim leaves it non-replayable, even if the
     /// original Agent's paid attempt has not yet written a completion receipt.
     pub fn admit_next_queued(&self, agent: &Agent) -> Result<Option<ActorQueueFact>> {
+        use aw_store::QueueAdmission;
+        let admitted = self.admit_queued_with(agent, |scope| {
+            Ok(
+                match self.store.actor_queue_claim_next_for_agent(
+                    agent,
+                    scope,
+                    &self.site,
+                    &label(self.actor),
+                    self.epoch.get(),
+                    self.source_execution.as_ref(),
+                )? {
+                    Some(claim) => QueueAdmission::Claimed((claim, ())),
+                    None => QueueAdmission::Idle,
+                },
+            )
+        })?;
+        match admitted {
+            QueueAdmission::Claimed((fact, ())) => Ok(Some(fact)),
+            QueueAdmission::Idle => Ok(None),
+            QueueAdmission::StoreBusy(error) => Err(error),
+            QueueAdmission::Deferred(_) => {
+                Err(Error::Storage("unreserved queue admission deferred"))
+            }
+        }
+    }
+
+    pub(crate) fn admit_next_for_driver(
+        &self,
+        agent: &Agent,
+        identity: &aw_agent_core::InvocationIdentity,
+    ) -> Result<aw_store::QueueAdmission<aw_store::QueueExecutionPermit>> {
+        self.admit_queued_with(agent, |scope| {
+            self.store.actor_queue_claim_next_for_driver(
+                agent,
+                scope,
+                &self.site,
+                &label(self.actor),
+                self.epoch.get(),
+                self.source_execution.as_ref(),
+                identity,
+            )
+        })?
+        .try_map(|(_, permit)| Ok(permit))
+    }
+
+    fn admit_queued_with<R>(
+        &self,
+        agent: &Agent,
+        claim: impl FnOnce(
+            &aw_agent_core::InvocationScope,
+        )
+            -> Result<aw_store::QueueAdmission<(aw_store::ClaimedQueueInput, R)>>,
+    ) -> Result<aw_store::QueueAdmission<(ActorQueueFact, R)>> {
         let _queue_admission = self
             .queue_admission
             .lock()
@@ -2920,46 +2989,48 @@ impl Service {
             }
             state.claiming = true;
         }
-        let result = (|| {
+        let scope = (|| {
             self.verify_rpc_agent(agent)?;
             let scope = agent
                 .journal_scope()?
                 .ok_or(Error::Denied("queue requires journal"))?;
             if scope.session_id != self.session
                 || scope.branch_id != self.branch
-                || agent.next_turn_id() != self.store.session(&self.owner, &self.session)?.next_turn
                 || self.controller.pending()? != 0
             {
                 return Err(Error::Conflict(
                     "queue receiver branch/Turn/mailbox is not ready",
                 ));
             }
-            self.store.actor_queue_claim_next_for_agent(
-                agent,
-                &scope,
-                &self.site,
-                &label(self.actor),
-                self.epoch.get(),
-                self.source_execution.as_ref(),
-            )
+            Ok(scope)
         })();
-        let claimed = match result {
-            Ok(Some(claim)) => claim,
-            Ok(None) => {
-                self.state
-                    .lock()
-                    .map_err(|_| Error::Storage("Actor owner lock poisoned"))?
-                    .claiming = false;
-                return Ok(None);
-            }
-            Err(error) => {
-                self.state
-                    .lock()
-                    .map_err(|_| Error::Storage("Actor owner lock poisoned"))?
-                    .claiming = false;
-                return Err(error);
-            }
+        let result = match scope {
+            Err(error) => aw_store::QueueAdmission::preclaim_error(error),
+            Ok(scope) => claim(&scope).and_then(|claim| {
+                claim.try_map(|(claimed, reservation)| {
+                    let accepted = self.accept_queue_claim(agent, claimed);
+                    if accepted.is_err() {
+                        self.state
+                            .lock()
+                            .map_err(|_| Error::Storage("Actor owner lock poisoned"))?
+                            .poisoned = true;
+                    }
+                    accepted.map(|fact| (fact, reservation))
+                })
+            }),
         };
+        self.state
+            .lock()
+            .map_err(|_| Error::Storage("Actor owner lock poisoned"))?
+            .claiming = false;
+        result
+    }
+
+    fn accept_queue_claim(
+        &self,
+        agent: &Agent,
+        claimed: aw_store::ClaimedQueueInput,
+    ) -> Result<ActorQueueFact> {
         let fact = &claimed.fact;
         let receipt = fact
             .claim
@@ -3005,16 +3076,7 @@ impl Service {
             }
             admitted
         });
-        let result = accepted.and_then(|_| self.store.actor_queue_ack(&self.owner, fact));
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Error::Storage("Actor owner lock poisoned"))?;
-        state.claiming = false;
-        if result.is_err() {
-            state.poisoned = true;
-        }
-        result.map(Some)
+        accepted.and_then(|_| self.store.actor_queue_ack(&self.owner, fact))
     }
 
     /// Direct host text admission through this original encrypted Actor queue.

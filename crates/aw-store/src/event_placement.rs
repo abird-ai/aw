@@ -387,7 +387,7 @@ mod tests {
         {
             EventReadOutcome::Page(page) => {
                 assert!(page.events.is_empty());
-                page.cursor
+                page.next
             }
             other => panic!("unexpected broad Event cursor outcome: {other:?}"),
         };
@@ -431,7 +431,7 @@ mod tests {
             .events_read_page(
                 &actor,
                 pattern,
-                EventReadAfter::Cursor(read_cursor.clone()),
+                EventReadAfter::Checkpoint(read_cursor.clone()),
                 16,
             )
             .unwrap()
@@ -498,7 +498,7 @@ mod tests {
                 .events_read_page(
                     &actor,
                     pattern,
-                    EventReadAfter::Cursor(read_cursor.clone()),
+                    EventReadAfter::Checkpoint(read_cursor.clone()),
                     16,
                 )
                 .unwrap(),
@@ -531,9 +531,9 @@ mod tests {
 
         assert_eq!(
             store
-                .events_read_page(&actor, pattern, EventReadAfter::Cursor(read_cursor), 16,)
+                .events_read_page(&actor, pattern, EventReadAfter::Checkpoint(read_cursor), 16,)
                 .unwrap(),
-            EventReadOutcome::CursorStale
+            EventReadOutcome::CheckpointStale
         );
         assert!(
             store

@@ -467,6 +467,9 @@ pub(crate) enum ScheduleCommand {
         delay_seconds: u64,
         #[arg(long, value_enum, default_value = "serial")]
         overlap: ScheduleOverlapArg,
+        /// Publish one occurrence marker to the visibility scope of this exact Agent.
+        #[arg(long)]
+        event_agent: Option<String>,
         #[arg(value_name="INPUT",num_args=0..)]
         input: Vec<String>,
         #[command(flatten)]
@@ -518,12 +521,13 @@ pub(crate) fn schedule(command: ScheduleCommand) -> Result<u8> {
             every_seconds,
             delay_seconds,
             overlap,
+            event_agent,
             input,
             store: o,
         } => {
             let (store, actor) = store_and_actor(&o)?;
             print(
-                &store.schedule_define(
+                &store.schedule_define_with_events(
                     &actor,
                     &name,
                     &binding,
@@ -531,6 +535,7 @@ pub(crate) fn schedule(command: ScheduleCommand) -> Result<u8> {
                     every_seconds,
                     overlap.into(),
                     delay_seconds,
+                    event_agent.as_deref(),
                 )?,
                 o.json,
             )?;

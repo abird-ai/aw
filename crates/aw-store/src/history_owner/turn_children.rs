@@ -11,7 +11,7 @@ pub(super) enum MemberOrigin {
 
 pub(super) struct TurnMember {
     pub(super) origin: MemberOrigin,
-    scope: [u8; 32],
+    pub(super) scope: [u8; 32],
 }
 
 impl TurnMember {

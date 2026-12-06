@@ -4,10 +4,10 @@
 use aw::{actor_owner, agent_jobs, headless};
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
-    Agent, AgentEvent, AgentOptions, CancellationToken, Error, Message, PrincipalId, Result, Turn,
+    Agent, AgentOptions, CancellationToken, Error, Message, PrincipalId, Result, Turn,
 };
 use aw_control::{
-    AgentAdmission, AgentPermissions, AgentRef, Call, CancelTurnRequest, ControlState,
+    AgentAdmission, AgentPermissions, AgentRef, Call, CancelJobRequest, ControlState,
     DescribeRequest, EditAgentRequest, EffectState, ErrorCode, GetAgentRequest, GetJobRequest,
     GetOperationRequest, ListAgentAccessRequest, ListAgentsRequest, OperationKey, OperationView,
     Outcome, PrincipalKind, PrincipalRef, ProjectRef, Request, RequestId, Response, ResultValue,
@@ -70,34 +70,50 @@ impl Provider for WaitingProvider {
     }
 }
 
-struct Driver(Arc<Control<agent_jobs::Router>>);
-impl headless::Driver for Driver {
-    fn prompt(
-        &mut self,
-        _: String,
-        _: CancellationToken,
-        _: &mut (dyn FnMut(&AgentEvent) -> Result<()> + Send),
-    ) -> Result<Turn> {
-        Err(Error::Denied("fixture exposes typed control only"))
-    }
-    fn state(&self) -> headless::State {
-        headless::State {
-            profile: "fixture".into(),
-            model: None,
-            session: None,
-            next_turn: 1,
-            turn_count: 0,
-            needs_reconciliation: false,
-            tool_names: vec![],
-        }
-    }
-    fn turns(&self) -> &[Turn] {
-        &[]
-    }
-    fn control_port(&self) -> Option<Arc<dyn headless::ControlPort>> {
-        Some(self.0.clone())
-    }
+#[path = "host_control/model_surface.rs"]
+mod model_surface;
+
+#[path = "host_control/state_coexistence.rs"]
+mod state_coexistence;
+
+#[cfg(feature = "mcp-server")]
+#[path = "host_control/tasks.rs"]
+mod tasks;
+
+/// Real journaled receiver; only the test owning `agent` can advance its Turn.
+fn waiting_owner(
+    store: &SessionStore,
+    caller: &PrincipalId,
+    session: &str,
+    branch: &str,
+    canonical: &str,
+) -> (Agent, actor_owner::Service, Arc<Notify>) {
+    let entered = Arc::new(Notify::new());
+    let mut agent = Agent::builder(
+        Arc::new(WaitingProvider(entered.clone())),
+        AgentOptions::new("fixture", "model"),
+    )
+    .build()
+    .unwrap();
+    let (view, journal) = store.activate(caller, session, branch).unwrap();
+    agent
+        .load_history(view.history, Some(Arc::new(journal)))
+        .unwrap();
+    agent
+        .bind_execution_owner(store.agent_execution_binding(caller, canonical).unwrap())
+        .unwrap();
+    let owner =
+        actor_owner::Service::attach_for_agent(store.clone(), session, branch, &agent).unwrap();
+    (agent, owner, entered)
 }
+
+#[path = "support/attached_control.rs"]
+mod attached_control;
+#[cfg(feature = "client")]
+use attached_control::attach;
+#[cfg(feature = "mcp-server")]
+use attached_control::mcp_call;
+use attached_control::Driver;
 
 fn request(id: &str, call: Call, key: Option<&str>) -> Request {
     Request::new(
@@ -141,26 +157,6 @@ fn result(response: &Response) -> &ResultValue {
         Outcome::Result(value) => value,
         Outcome::Error(error) => panic!("unexpected control error: {error}"),
     }
-}
-
-#[cfg(feature = "mcp-server")]
-async fn mcp_call(
-    client: &rmcp::Peer<rmcp::RoleClient>,
-    name: &'static str,
-    arguments: serde_json::Value,
-) -> serde_json::Value {
-    let serde_json::Value::Object(arguments) = arguments else {
-        panic!("expected MCP tool arguments")
-    };
-    let response = client
-        .call_tool_once(rmcp::model::CallToolRequestParams::new(name).with_arguments(arguments))
-        .await
-        .unwrap();
-    let rmcp::model::CallToolResponse::Complete(result) = response else {
-        panic!("expected completed {name}")
-    };
-    assert_eq!(result.is_error, Some(false), "{name}: {result:?}");
-    result.structured_content.unwrap()
 }
 
 fn harness_definition() -> aw_control::HarnessDefinition {
@@ -225,10 +221,8 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         fixed_creation_components, HostAgentActivation, HostAgentClose, HostAgentCreator,
         RootAgentClose,
     };
-    use aw_control::{
-        ActivateHarnessRequest, CreateAgentRequest, HarnessActivationBoundary,
-        PrepareHarnessRequest,
-    };
+    use aw_client::{ActivationRequest, AgentSpec};
+    use aw_control::{CreateAgentRequest, Method, PrepareHarnessRequest};
     use rmcp::ServiceExt;
     use serde_json::json;
     struct Probe(
@@ -486,31 +480,176 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
             .unwrap(),
     );
 
-    let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    socket.set_nonblocking(true).unwrap();
-    let port = control.clone();
-    let stdio = std::thread::spawn(move || {
-        headless::serve_stdio(&mut Driver(port), peer.try_clone().unwrap(), peer, false).unwrap()
-    });
-    let (r, w) = tokio::io::split(tokio::net::UnixStream::from_std(socket).unwrap());
-    let mut attached = aw_client::StdioClient::attach_to(r, w, &root)
-        .await
+    let (mut attached, stdio) = attach(control.clone(), &root).await;
+    let connect = |profile| {
+        let control = control.clone();
+        async move {
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let (r, w) = tokio::io::split(server_io);
+            let serving = tokio::spawn(
+                aw_mcp::server::ControlServer::with_profile(control, profile)
+                    .unwrap()
+                    .serve(r, w),
+            );
+            let mcp = rmcp::model::ClientConfig::new(
+                Default::default(),
+                rmcp::model::Implementation::new("aw-create", "1"),
+            )
+            .serve(client_io)
+            .await
+            .unwrap();
+            (mcp, serving)
+        }
+    };
+    let (mcp, serving) = connect(aw_mcp::server::ExportProfile::Authoring).await;
+    let (inspect, inspecting) = connect(aw_mcp::server::ExportProfile::Inspect).await;
+    async fn read_binding(client: &rmcp::Peer<rmcp::RoleClient>) -> aw_control::HarnessBinding {
+        use rmcp::model::{ReadResourceRequestParams, ResourceContents};
+        let r = client
+            .read_resource(ReadResourceRequestParams::new("aw://origin/job"))
+            .await
+            .unwrap();
+        let [ResourceContents::TextResourceContents { text, .. }] = &r.contents[..] else {
+            panic!("expected origin binding")
+        };
+        match serde_json::from_str::<aw_control::JobSnapshot>(text).unwrap() {
+            aw_control::JobSnapshot::Snapshot {
+                value:
+                    aw_control::JobSnapshotValue::Agent {
+                        selected_harness: aw_control::HarnessSelection::Bound(binding),
+                        ..
+                    },
+                ..
+            } => binding,
+            _ => panic!("expected selected harness in the origin job snapshot"),
+        }
+    }
+    // Both transports share replayable checkpoints, keyed Event mutation and immutable candidate.
+    {
+        use aw_control::events::*;
+        let capabilities = &attached.description().capabilities;
+        for method in [
+            Method::EventsRead,
+            Method::EventsSubscribe,
+            Method::EventsPublish,
+        ] {
+            assert!(capabilities.supports(method));
+        }
+        let inspect_tools = inspect.peer().list_all_tools().await.unwrap();
+        assert!(inspect_tools
+            .iter()
+            .any(|tool| tool.name == "aw_events_read"));
+        assert!(inspect_tools.iter().all(|tool| !matches!(
+            tool.name.as_ref(),
+            "aw_events_subscribe" | "aw_events_publish"
+        )));
+        let subject = EventSubject::from_resource_ref(root.as_str(), "#review").unwrap();
+        let pattern = EventPattern::parse_absolute(subject.as_str()).unwrap();
+        let mut read = ReadEventsRequest {
+            subject: pattern.clone(),
+            after: ReadAfter::Now,
+            limit: 8,
+            wait_ms: 0,
+        };
+        let EventReadResult::Page { next, events } =
+            attached.events_read(read.clone()).await.unwrap()
+        else {
+            panic!("expected initial Event cursor")
+        };
+        assert!(events.is_empty());
+        let subscription = SubscribeEventsRequest {
+            subject: pattern,
+            recipient_ref: root.clone(),
+            enabled: true,
+            once: true,
+        };
+        let subscribed = attached
+            .events_subscribe(
+                OperationKey::new("portable-watch").unwrap(),
+                subscription.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(subscribed.value.unwrap().subscription, subscription);
+        let published: aw_control::OperationReceipt<EventPublication> = serde_json::from_value(
+            mcp_call(
+                mcp.peer(),
+                "aw_events_publish",
+                json!({"operation_key":"portable-publish","subject":subject}),
+            )
+            .await,
+        )
         .unwrap();
-    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-    let (r, w) = tokio::io::split(server_io);
-    let serving = tokio::spawn(
-        aw_mcp::server::ControlServer::new(control)
-            .unwrap()
-            .serve(r, w),
-    );
-    let mcp = rmcp::model::ClientConfig::new(
-        Default::default(),
-        rmcp::model::Implementation::new("aw-create", "1"),
-    )
-    .serve(client_io)
-    .await
-    .unwrap();
+        let key = OperationKey::new("portable-publish").unwrap();
+        let replay = attached
+            .events_publish(key.clone(), PublishEventRequest { subject })
+            .await
+            .unwrap();
+        assert_eq!(replay, published);
+        assert_eq!(
+            attached.operation(&key).await.unwrap().operation,
+            published.value.clone().map(OperationView::EventsPublish)
+        );
+        read.after = ReadAfter::Checkpoint(next);
+        let page: EventReadResult = serde_json::from_value(
+            mcp_call(
+                mcp.peer(),
+                "aw_events_read",
+                serde_json::to_value(&read).unwrap(),
+            )
+            .await,
+        )
+        .unwrap();
+        let EventReadResult::Page { events, .. } = page else {
+            panic!("expected published Event")
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_rev, published.value.unwrap().event_rev);
+        let disable_args = json!({
+            "operation_key": "portable-unwatch",
+            "recipient_ref": root,
+            "enabled": false,
+            "subject": subscription.subject
+        });
+        let removed = mcp_call(mcp.peer(), "aw_events_subscribe", disable_args).await;
+        let removed: aw_control::OperationReceipt<SubscriptionUpdate> =
+            serde_json::from_value(removed).unwrap();
+        assert!(removed.value.unwrap().changed);
+        let changes = aw_control::HarnessChanges {
+            name: Some("derived fixture".into()),
+            ..Default::default()
+        };
+        let prepare_args = json!({
+            "operation_key": "derive-portable",
+            "from": default.revision,
+            "changes": changes
+        });
+        let candidate = attached
+            .harnesses()
+            .prepare(
+                &OperationKey::new("derive-portable").unwrap(),
+                aw_control::DeriveHarnessRequest {
+                    from: default.revision.clone(),
+                    changes,
+                },
+            )
+            .await
+            .unwrap();
+        let replay: aw_control::HarnessPrepareReceipt = serde_json::from_value(
+            mcp_call(mcp.peer(), "aw_harnesses_prepare", prepare_args).await,
+        )
+        .unwrap();
+        assert_eq!(candidate.receipt, replay);
+    }
+    let original = read_binding(inspect.peer()).await;
+    assert_eq!(original.agent_ref, root);
+    assert_eq!(original.revision, default.revision);
+    assert_eq!(original.binding_revision.get(), 1);
     let key = |s: &str| OperationKey::new(s).unwrap();
+    let operation = |s: &str| aw_control::OperationRef {
+        origin_agent_ref: root.clone(),
+        operation_key: key(s),
+    };
     let mut variant = base.clone();
     variant.instructions = vec!["Custom instructions".into()];
     let custom: aw_control::HarnessPrepareReceipt = serde_json::from_value(
@@ -522,40 +661,70 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         .await,
     )
     .unwrap();
+    let candidate = attached
+        .harnesses()
+        .recover_prepare(&operation("variant"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.operation_ref, operation("variant"));
+    assert_eq!(candidate.receipt, custom);
     assert_eq!(
-        attached
-            .harnesses_get(&custom.revision)
-            .await
-            .unwrap()
-            .digest,
+        candidate.get(&mut attached).await.unwrap().digest,
         custom.digest
     );
-    let activate = |target: AgentRef| ActivateHarnessRequest {
-        agent_ref: target,
-        revision: custom.revision.clone(),
-        expected_binding: 1.into(),
-        boundary: HarnessActivationBoundary::NextTurn,
-    };
-    attached
-        .harnesses_activate(key("root-variant"), activate(root.clone()))
+    let activate =
+        |target: AgentRef| ActivationRequest::next_turn(target, custom.revision.clone(), 1.into());
+    let activated = attached
+        .agent(&root)
+        .use_harness(custom.revision.clone(), 1.into(), key("root-variant"))
         .await
         .unwrap();
+    assert_eq!(read_binding(inspect.peer()).await, activated.binding);
+    assert_eq!(
+        attached.agent(&root).harness().await.unwrap(),
+        Some(activated.binding.clone())
+    );
+    inspect.cancel().await.unwrap();
+    inspecting.await.unwrap().unwrap();
 
     // Default does not inherit the root's new revision. Only a fresh Send wakes
     // this task-less child. The other child already has a committed initial task.
-    let first = attached
-        .create(key("new-default"), CreateAgentRequest::default())
+    let first: aw_control::AgentView = serde_json::from_value(
+        mcp_call(
+            mcp.peer(),
+            "aw_agents_create",
+            json!({"operation_key":"new-default","title":"Default reviewer"}),
+        )
+        .await,
+    )
+    .unwrap();
+    let recovered = attached
+        .agents()
+        .recover_create(&operation("new-default"))
         .await
+        .unwrap()
         .unwrap();
+    assert_eq!(recovered.operation_ref, operation("new-default"));
+    assert!(recovered.view.is_none());
+    assert_eq!(recovered.receipt.agent_ref.as_ref(), Some(&first.agent_ref));
+    assert!(recovered.receipt.initial_input.is_none());
     assert!(router
         .host_live_owner(first.agent_ref.as_str())
         .unwrap()
         .queue_list()
         .unwrap()
         .is_empty());
-    let args = json!({"operation_key":"new-custom","task":"park custom","harness_revision":custom.revision});
-    let second: aw_control::AgentView =
-        serde_json::from_value(mcp_call(mcp.peer(), "aw_agents_create", args).await).unwrap();
+    let mut replay = AgentSpec::new("Reviewer").harness(candidate.revision().clone());
+    replay.task = Some("park custom".into());
+    let creation = attached
+        .agents()
+        .create(&key("new-custom"), replay.clone())
+        .await
+        .unwrap();
+    assert_eq!(creation.operation_ref, operation("new-custom"));
+    let second = creation.view.as_ref().unwrap();
+    assert_eq!(creation.receipt.agent_ref.as_ref(), Some(&second.agent_ref));
     assert_ne!(first.agent_ref, second.agent_ref);
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), entered.recv())
@@ -564,27 +733,36 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
             .unwrap(),
         ("Custom instructions".into(), "park custom".into())
     );
-    let replay = CreateAgentRequest {
-        task: Some("park custom".into()),
-        harness_revision: Some(custom.revision.clone()),
-        ..Default::default()
-    };
+    // The custom child is inside the provider. The other child shares its physical
+    // root and must retain this keyed Input until execution can start.
+    let contender_key = key("contending-default");
+    let contender_operation = attached.operation_ref(&contender_key);
+    let contender = attached
+        .agent(&first.agent_ref)
+        .send("contending default", contender_key)
+        .await
+        .unwrap();
+    let contender_turn = TurnRef::new(format!("{}/t:1", first.agent_ref)).unwrap();
     // An incapable host may refuse this attempt. The original keyed fact stays
     // available through operations.get without running either creation route.
     let fact = attached.operation(&key("new-custom")).await.unwrap();
-    assert!(
-        matches!(&fact.operation, Some(OperationView::AgentsCreate(r)) if r.agent_ref.as_ref() == Some(&second.agent_ref))
+    let Some(OperationView::AgentsCreate(publication)) = fact.operation.as_ref() else {
+        panic!("expected original child publication");
+    };
+    let initial_id = &creation.receipt.initial_input.as_ref().unwrap().request_id;
+    assert_eq!(publication.request_id, creation.receipt.request_id);
+    assert_eq!(publication.agent_ref.as_ref(), Some(&second.agent_ref));
+    assert_eq!(
+        &publication.initial_input.as_ref().unwrap().request_id,
+        initial_id
     );
     refuse("new-custom", replay.clone());
     assert_eq!(attached.operation(&key("new-custom")).await.unwrap(), fact);
-    assert_eq!(
-        attached
-            .create(key("new-custom"), replay.clone())
-            .await
-            .unwrap()
-            .agent_ref,
-        second.agent_ref
-    );
+    let args = json!({"operation_key":"new-custom","title":"Reviewer","task":"park custom","harness_revision":custom.revision});
+    let replayed: aw_control::AgentView =
+        serde_json::from_value(mcp_call(mcp.peer(), "aw_agents_create", args).await).unwrap();
+    assert_eq!(replayed.agent_ref, second.agent_ref);
+    assert_eq!(rows().len(), original_rows.len() + 2);
     assert!(attached
         .create(
             key("new-custom"),
@@ -595,11 +773,29 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         )
         .await
         .is_err());
-    // Both share the original physical-root execution fence. Settle the initial
-    // task before sending the other child its first Input.
-    for (child, revision) in [
-        (&second.agent_ref, &custom.revision),
-        (&first.agent_ref, &default.revision),
+    let parked = attached
+        .agent(&first.agent_ref)
+        .resume_run(
+            &contender_operation,
+            aw_client::RunWait {
+                max_reads: 2,
+                poll_interval_ms: 50,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parked.submission.request_id, contender.request_id);
+    assert_eq!(parked.submission.state, aw_control::QueueState::Pending);
+    assert!(parked.submission.turn_id.is_none());
+    assert!(service
+        .jobs()
+        .get(&context, contender_turn.as_str())
+        .unwrap()
+        .is_none());
+    for (child, revision, number) in [
+        (&second.agent_ref, &custom.revision, 1),
+        (&first.agent_ref, &default.revision, 2),
     ] {
         if child == &first.agent_ref {
             attached
@@ -621,23 +817,20 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
                 ("Default instructions".into(), "park default".into())
             );
         }
-        let turn = TurnRef::new(format!("{}/t:1", child.as_str())).unwrap();
-        assert_eq!(
-            attached
-                .job(&turn)
-                .await
-                .unwrap()
-                .observation
-                .unwrap()
-                .status,
-            TurnStatus::Running
-        );
-        let pin = attached
-            .harnesses_for_turn(&turn)
-            .await
-            .unwrap()
-            .binding
-            .unwrap();
+        let turn = TurnRef::new(format!("{child}/t:{number}")).unwrap();
+        let aw_control::JobSnapshot::Snapshot {
+            value:
+                aw_control::JobSnapshotValue::Turn {
+                    job,
+                    admitted_harness: aw_control::HarnessSelection::Bound(pin),
+                    ..
+                },
+            ..
+        } = attached.jobs_get(turn.clone()).await.unwrap()
+        else {
+            panic!("expected running Turn and its admission")
+        };
+        assert_eq!(job.observation.unwrap().status, TurnStatus::Running);
         assert_eq!(&pin.revision, revision);
         assert_eq!(pin.binding_revision.get(), 1);
         if child == &second.agent_ref {
@@ -646,7 +839,7 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
             let cancelled = mcp_call(
                 mcp.peer(),
                 "aw_jobs_cancel",
-                json!({"operation_key":"cancel-default","execution_ref":turn}),
+                json!({"operation_key":"cancel-default","ref":turn}),
             )
             .await;
             assert_eq!(cancelled["state"], "applied");
@@ -655,8 +848,8 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let queue = child_owner.queue_list().unwrap();
-                assert_eq!(queue.len(), 1);
-                if queue[0].state == QueueState::Settled {
+                assert_eq!(queue.len(), number);
+                if queue.iter().all(|input| input.state == QueueState::Settled) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -664,7 +857,13 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         })
         .await
         .unwrap();
-        let lookup = attached.job(&turn).await.unwrap();
+        let aw_control::JobSnapshot::Snapshot {
+            value: aw_control::JobSnapshotValue::Turn { job: lookup, .. },
+            ..
+        } = attached.jobs_get(turn.clone()).await.unwrap()
+        else {
+            panic!("expected Turn snapshot")
+        };
         let observed = lookup.observation.as_ref().unwrap();
         if child == &second.agent_ref {
             assert_eq!(lookup.execution_ref, turn);
@@ -692,11 +891,125 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
                 result.needs_reconciliation
             );
 
-            let mcp_lookup: aw_control::JobLookup = serde_json::from_value(
-                mcp_call(mcp.peer(), "aw_jobs_get", json!({"execution_ref": turn})).await,
+            let mcp_lookup: aw_control::JobSnapshot = serde_json::from_value(
+                mcp_call(mcp.peer(), "aw_jobs_get", json!({"ref": turn})).await,
             )
             .unwrap();
-            assert_eq!(mcp_lookup, lookup);
+            assert!(
+                matches!(mcp_lookup, aw_control::JobSnapshot::Snapshot {value:aw_control::JobSnapshotValue::Turn {job, ..}, ..} if job == lookup)
+            );
+
+            // The original send wakes without a client resubmission and completes
+            // on the default child's first Turn with one provider invocation.
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), entered.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ("Default instructions".into(), "contending default".into())
+            );
+            release.notify_one();
+            let resumed = attached
+                .agent(&first.agent_ref)
+                .resume_run(&contender_operation, aw_client::RunWait::default())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resumed.submission.request_id, contender.request_id);
+            assert_eq!(resumed.submission.state, aw_control::QueueState::Settled);
+            let settled = resumed.turn.unwrap();
+            assert_eq!(settled.execution_ref, contender_turn);
+            assert_eq!(settled.observation.unwrap().status, TurnStatus::Completed);
+            for (target, prompt) in [
+                (&second.agent_ref, "park custom"),
+                (&first.agent_ref, "contending default"),
+            ] {
+                let binding = store
+                    .agent_execution_binding(&caller, target.as_str())
+                    .unwrap();
+                let history = store
+                    .read_branch_view(&child_actor, binding.session_id(), binding.branch_id())
+                    .unwrap()
+                    .history;
+                let [original] = history.turns.as_slice() else {
+                    panic!("expected one original Turn for {target}");
+                };
+                assert_eq!(original.prompt, prompt);
+                assert_eq!(original.invocations.len(), 1);
+            }
+
+            // The origin owns the key for a run on its child.
+            release.notify_one();
+            let run = creation
+                .bind(&mut attached)
+                .unwrap()
+                .unwrap()
+                .run(
+                    "next review",
+                    &key("review-next"),
+                    aw_client::RunWait::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(run.operation_ref.origin_agent_ref, root);
+            assert_eq!(run.operation_ref.operation_key, key("review-next"));
+            let job = run.turn.unwrap();
+            assert_eq!(
+                job.execution_ref,
+                TurnRef::new(format!("{}/t:2", child.as_str())).unwrap()
+            );
+            let finished = job.observation.unwrap();
+            assert_eq!(finished.status, TurnStatus::Completed);
+            assert_eq!(finished.result.unwrap().answer, "custom result");
+            assert_eq!(
+                entered.try_recv().unwrap(),
+                ("Custom instructions".into(), "next review".into())
+            );
+            // A new attachment knows only the creation key. Resume the initial task
+            // after a later Turn has finished on this very same child.
+            let (mut fresh, fresh_server) = attach(control.clone(), &root).await;
+            let original = fresh.operation_ref(&key("new-custom"));
+            let restored = fresh
+                .agents()
+                .recover_create(&original)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.receipt.agent_ref.as_ref(), Some(child));
+            let initial_run = restored
+                .bind(&mut fresh)
+                .unwrap()
+                .unwrap()
+                .resume_run(
+                    &original,
+                    aw_client::RunWait {
+                        max_reads: 2,
+                        poll_interval_ms: 0,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&initial_run.submission.request_id, initial_id);
+            assert_eq!(initial_run.turn.as_ref(), Some(&lookup));
+            let receipt = fresh.operation_receipt(&original).await.unwrap().unwrap();
+            assert_eq!(receipt.execution_ref.unwrap().canonical(), turn.as_str());
+            let mcp_receipt: aw_control::OperationLookup = serde_json::from_value(
+                mcp_call(
+                    mcp.peer(),
+                    "aw_operations_get",
+                    json!({"operation_key":"new-custom"}),
+                )
+                .await,
+            )
+            .unwrap();
+            assert_eq!(
+                mcp_receipt.operation,
+                Some(OperationView::AgentsCreate(restored.receipt))
+            );
+            drop(fresh);
+            fresh_server.join().unwrap();
+            assert_eq!(child_owner.queue_list().unwrap().len(), 2);
         } else {
             assert_eq!(observed.status, TurnStatus::Cancelled);
         }
@@ -723,7 +1036,7 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     assert!(entered.try_recv().is_err());
 
     let closed = attached
-        .create(key("new-default"), CreateAgentRequest::default())
+        .create(key("new-default"), AgentSpec::new("Default reviewer"))
         .await
         .unwrap();
     assert_eq!(closed.lifecycle, aw_control::AgentLifecycle::Closed);
@@ -762,6 +1075,9 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         panic!("missing original publication")
     };
     assert_eq!(fact.state, aw_control::AgentCreateState::Applied);
+    let held_input = fact.initial_input.unwrap();
+    assert_eq!(held_input.state, aw_control::QueueState::Pending);
+    assert!(held_input.turn_id.is_none());
     let held = fact.agent_ref.unwrap();
     assert!(!router.has_live_owner(held.as_str()).unwrap());
     let held_binding = store
@@ -771,6 +1087,7 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         .agent_created_initial_task(&caller, held.as_str())
         .unwrap()
         .unwrap();
+    assert_eq!(held_input.request_id, initial);
     assert_eq!(
         store
             .actor_queue_fact(&child_actor, held_binding.session_id(), &initial)
@@ -780,20 +1097,30 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     );
     assert_eq!(
         attached
-            .harnesses_binding(&held)
+            .agent(&held)
+            .harness()
             .await
             .unwrap()
-            .binding
             .unwrap()
             .revision,
         absent.revision
     );
-    assert!(attached
-        .job(&TurnRef::new(format!("{}/t:1", held.as_str())).unwrap())
-        .await
-        .unwrap()
-        .observation
-        .is_none());
+    assert!(matches!(
+        attached
+            .jobs_get(TurnRef::new(format!("{}/t:1", held.as_str())).unwrap())
+            .await
+            .unwrap(),
+        aw_control::JobSnapshot::Snapshot {
+            value: aw_control::JobSnapshotValue::Turn {
+                job: aw_control::JobLookup {
+                    observation: None,
+                    ..
+                },
+                ..
+            },
+            ..
+        }
+    ));
     // A nonexistent/private revision cannot publish even the child or its initial
     // binding. Task custody has its original rejection, never a task-less fallback.
     let denied = CreateAgentRequest {
@@ -803,11 +1130,14 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     assert!(
         matches!(attached.create(key("denied"), denied.clone()).await, Err(aw_client::Error::Control(e)) if e.code == ErrorCode::PermissionDenied)
     );
-    let Some(OperationView::AgentsCreate(fact)) =
-        attached.operation(&key("denied")).await.unwrap().operation
-    else {
-        panic!()
-    };
+    let denied_creation = attached
+        .agents()
+        .recover_create(&operation("denied"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(denied_creation.bind(&mut attached).unwrap().is_none());
+    let fact = denied_creation.receipt;
     assert_eq!(fact.state, aw_control::AgentCreateState::Rejected);
     assert!(fact.agent_ref.is_none());
     // Rejected custody is terminal. Neither an identical retry nor removing
@@ -858,23 +1188,8 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     let canonical = format!("{project}/a:{}", binding.agent_handle);
     let agent_ref = AgentRef::new(canonical.clone()).unwrap();
     let turn_ref = TurnRef::new(format!("{canonical}/t:1")).unwrap();
-    let entered = Arc::new(Notify::new());
-    let mut agent = Agent::builder(
-        Arc::new(WaitingProvider(entered.clone())),
-        AgentOptions::new("fixture", "model"),
-    )
-    .build()
-    .unwrap();
-    let (view, journal) = store.activate(&caller, &session.id, &branch.id).unwrap();
-    agent
-        .load_history(view.history, Some(Arc::new(journal)))
-        .unwrap();
-    agent
-        .bind_execution_owner(store.agent_execution_binding(&caller, &canonical).unwrap())
-        .unwrap();
-    let owner =
-        actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
-            .unwrap();
+    let (mut agent, owner, entered) =
+        waiting_owner(&store, &caller, &session.id, &branch.id, &canonical);
     let router = Arc::new(agent_jobs::Router::new(store.clone(), caller.clone(), 8).unwrap());
     router
         .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
@@ -1143,6 +1458,32 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert_eq!(observed.receipt.request_id, accepted.request_id);
     assert_eq!(observed.receipt.state, aw_control::QueueState::Pending);
     assert_eq!(observed.receipt.turn_id, None);
+    #[cfg(feature = "client")]
+    let lost_send = aw_control::OperationRef {
+        origin_agent_ref: agent_ref.clone(),
+        operation_key: pending.operation_key.clone(),
+    };
+    #[cfg(feature = "client")]
+    {
+        let (mut client, server) = attach(control.clone(), &agent_ref).await;
+        let run = client
+            .agent(&agent_ref)
+            .resume_run(
+                &lost_send,
+                aw_client::RunWait {
+                    max_reads: 1,
+                    poll_interval_ms: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.operation_ref, lost_send);
+        assert_eq!(run.submission, observed.receipt);
+        assert!(run.turn.is_none());
+        drop(client);
+        server.join().unwrap();
+    }
     assert_eq!(owner.queue_list().unwrap().len(), 1);
     assert!(owner.controls().unwrap().is_empty());
 
@@ -1155,14 +1496,18 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         .is_none());
     let unallocated_request = request(
         "observe-unallocated-turn",
-        Call::JobsGet(GetJobRequest {
-            execution_ref: turn_ref.clone(),
-        }),
+        Call::JobsGet(turn_ref.clone().into()),
         None,
     );
     let unallocated = serve(&mut driver, std::slice::from_ref(&unallocated_request));
     unallocated[0].validate_for(&unallocated_request).unwrap();
-    let ResultValue::JobsGet(unallocated) = result(&unallocated[0]) else {
+    let ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot {
+        value: aw_control::JobSnapshotValue::Turn {
+            job: unallocated, ..
+        },
+        ..
+    }) = result(&unallocated[0])
+    else {
         panic!()
     };
     assert_eq!(unallocated.execution_ref, turn_ref);
@@ -1199,16 +1544,22 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert!(native_running.result.is_none());
     let running_request = request(
         "observe-running-turn",
-        Call::JobsGet(GetJobRequest {
-            execution_ref: turn_ref.clone(),
-        }),
+        Call::JobsGet(turn_ref.clone().into()),
         None,
     );
     let running_observation = serve(&mut driver, std::slice::from_ref(&running_request));
     running_observation[0]
         .validate_for(&running_request)
         .unwrap();
-    let ResultValue::JobsGet(running_observation) = result(&running_observation[0]) else {
+    let ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot {
+        value:
+            aw_control::JobSnapshotValue::Turn {
+                job: running_observation,
+                ..
+            },
+        ..
+    }) = result(&running_observation[0])
+    else {
         panic!()
     };
     assert_eq!(running_observation.execution_ref, turn_ref);
@@ -1490,8 +1841,8 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert_eq!(owner.queue_list().unwrap().len(), 1);
     assert!(owner.controls().unwrap().is_empty());
 
-    let cancel = CancelTurnRequest {
-        execution_ref: turn_ref.clone(),
+    let cancel = CancelJobRequest {
+        target: turn_ref.clone().into(),
         expected_revision: None,
     };
     #[cfg(feature = "mcp-server")]
@@ -1499,7 +1850,11 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         use rmcp::{ClientLifecycleMode, ClientServiceExt};
         let (client_io, server_io) = tokio::io::duplex(256 * 1024);
         let (reader, writer) = tokio::io::split(server_io);
-        let server = aw_mcp::server::ControlServer::new(control.clone()).unwrap();
+        let server = aw_mcp::server::ControlServer::with_profile(
+            control.clone(),
+            aw_mcp::server::ExportProfile::Authoring,
+        )
+        .unwrap();
         let serving = tokio::spawn(server.serve(reader, writer));
         let client = rmcp::model::ClientConfig::new(
             Default::default(),
@@ -1555,7 +1910,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     #[cfg(feature = "mcp-server")]
     assert_eq!(cancelled, &mcp_cancel);
     assert_eq!(cancelled.state, ControlState::Applied);
-    assert_eq!(cancelled.turn_id.get(), 1);
+    assert_eq!(cancelled.target.as_str(), turn_ref.as_str());
     let turn = tokio::time::timeout(Duration::from_secs(3), running)
         .await
         .unwrap()
@@ -1796,17 +2151,10 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             after = page.next_after;
         }
         for (name, params) in [
-            (
-                "aw_harnesses_binding",
-                serde_json::json!({"agent_ref": agent_ref}),
-            ),
+            ("aw_jobs_get", serde_json::json!({"ref": agent_ref})),
             (
                 "aw_harnesses_get",
                 serde_json::json!({"revision": candidate_receipt.revision}),
-            ),
-            (
-                "aw_harnesses_fork",
-                serde_json::json!({"revision": candidate_receipt.revision, "proposed_name": "MCP local copy"}),
             ),
             (
                 "aw_harnesses_diff",
@@ -1815,22 +2163,14 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         ] {
             let value = mcp_call(client.peer(), name, params).await;
             match name {
-                "aw_harnesses_binding" => {
-                    let binding: aw_control::HarnessBindingLookup =
-                        serde_json::from_value(value).unwrap();
-                    assert_eq!(binding.agent_ref, agent_ref);
-                    assert!(binding.binding.is_none());
+                "aw_jobs_get" => {
+                    assert_eq!(value["value"]["agent"]["agent_ref"], agent_ref.as_str());
+                    assert_eq!(value["value"]["selected_harness"]["status"], "unbound");
                 }
                 "aw_harnesses_get" => {
                     let revision: aw_control::HarnessRevision =
                         serde_json::from_value(value).unwrap();
                     assert_eq!(revision, candidate_view);
-                }
-                "aw_harnesses_fork" => {
-                    let fork: aw_control::ForkHarnessResult =
-                        serde_json::from_value(value).unwrap();
-                    assert_eq!(fork.definition.name, "MCP local copy");
-                    assert_eq!(fork.revision, candidate_receipt.revision);
                 }
                 _ => {
                     let diff: aw_control::DiffHarnessResult =
@@ -1964,10 +2304,10 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         panic!()
     };
     assert_eq!(
-        cancel_observation.execution_ref.as_str(),
+        cancel_observation.target.as_str(),
         format!("{canonical}/t:1")
     );
-    assert_eq!(&cancel_observation.receipt, cancelled);
+    assert_eq!(cancel_observation, cancelled);
     let native_cancel = service
         .operations()
         .get(&context, "durable-cancel")
@@ -1982,7 +2322,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     };
     assert_eq!(observed_ref, canonical);
     assert_eq!(native_cancel.request_id, cancelled.request_id);
-    assert_eq!(native_cancel.turn_id, cancelled.turn_id.get());
+    assert_eq!(native_cancel.turn_id, turn_ref.turn_id());
     assert_eq!(native_cancel.state, aw_store::ActorControlState::Applied);
     let ResultValue::OperationsGet(absent) = result(&observed[2]) else {
         panic!()
@@ -2022,16 +2362,12 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     let turn_requests = [
         request(
             "observe-cancelled-turn",
-            Call::JobsGet(GetJobRequest {
-                execution_ref: turn_ref.clone(),
-            }),
+            Call::JobsGet(turn_ref.clone().into()),
             None,
         ),
         request(
             "observe-missing-turn",
-            Call::JobsGet(GetJobRequest {
-                execution_ref: missing_turn.clone(),
-            }),
+            Call::JobsGet(missing_turn.clone().into()),
             None,
         ),
     ];
@@ -2039,23 +2375,33 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     for (reply, request) in turn_replies.iter().zip(&turn_requests) {
         reply.validate_for(request).unwrap();
     }
-    let ResultValue::JobsGet(cancelled_turn) = result(&turn_replies[0]) else {
+    let ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot {
+        value:
+            aw_control::JobSnapshotValue::Turn {
+                job: cancelled_turn,
+                ..
+            },
+        ..
+    }) = result(&turn_replies[0])
+    else {
         panic!()
     };
     #[cfg(feature = "mcp-server")]
     {
         let before = credits.available_permits();
-        let lookup: aw_control::JobLookup = serde_json::from_value(
+        let lookup: aw_control::JobSnapshot = serde_json::from_value(
             mcp_call(
                 client.peer(),
                 "aw_jobs_get",
-                serde_json::json!({"execution_ref": turn_ref}),
+                serde_json::json!({"ref": turn_ref}),
             )
             .await,
         )
         .unwrap();
         assert_eq!(credits.available_permits(), before - 1);
-        assert_eq!(lookup, *cancelled_turn);
+        assert!(
+            matches!(lookup, aw_control::JobSnapshot::Snapshot {value: aw_control::JobSnapshotValue::Turn {job, ..}, ..} if &job == cancelled_turn)
+        );
         // Candidate preparation is refused before custody, even over MCP.
         let held = credits
             .try_acquire_many(credits.available_permits() as u32)
@@ -2103,7 +2449,11 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         cancelled_result.needs_reconciliation,
         native_result.needs_reconciliation
     );
-    let ResultValue::JobsGet(missing) = result(&turn_replies[1]) else {
+    let ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot {
+        value: aw_control::JobSnapshotValue::Turn { job: missing, .. },
+        ..
+    }) = result(&turn_replies[1])
+    else {
         panic!()
     };
     assert_eq!(missing.execution_ref, missing_turn);
@@ -2118,21 +2468,24 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
 
     // Snapshot observation is repeatable and needs no live owner. The same
     // cursor sees the same change after a lost reply, and a watch only waits.
-    let observation_read = aw_control::ReadObservationRequest {
-        target: aw_control::ObservationTarget::Turn(turn_ref.clone()),
+    let observation_read = aw_control::GetJobRequest {
+        target: aw_control::JobTarget::Turn(turn_ref.clone()),
         after: None,
+        wait_ms: 0,
     };
     let baseline = exchange(
         &mut driver,
         "observation-baseline",
-        Call::ObservationsRead(observation_read.clone()),
+        Call::JobsGet(observation_read.clone()),
     );
-    let ResultValue::ObservationsRead(aw_control::ObservationOutcome::Snapshot { cursor, value }) =
-        result(&baseline)
+    let ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot {
+        version: cursor,
+        value,
+    }) = result(&baseline)
     else {
         panic!("expected exact Turn snapshot")
     };
-    let aw_control::ObservationValue::Turn(value) = value else {
+    let aw_control::JobSnapshotValue::Turn { job: value, .. } = value else {
         panic!("expected Turn projection")
     };
     assert_eq!(
@@ -2143,37 +2496,44 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     let watched = exchange(
         &mut driver,
         "observation-watch",
-        Call::ObservationsWatch(aw_control::WatchObservationRequest {
+        Call::JobsGet(aw_control::GetJobRequest {
             target: observation_read.target.clone(),
-            after: cursor.clone(),
+            after: Some(cursor.clone()),
             wait_ms: 1,
         }),
     );
     assert!(matches!(
         result(&watched),
-        ResultValue::ObservationsWatch(aw_control::ObservationOutcome::Unchanged { cursor: same })
+        ResultValue::JobsGet(aw_control::JobSnapshot::Unchanged { version: same })
             if same == &cursor
     ));
     let native_observation = service
-        .observations()
-        .read(&context, turn_ref.as_str(), Some(cursor.as_str()))
+        .jobs()
+        .snapshot(
+            &context,
+            &GetJobRequest {
+                target: turn_ref.clone().into(),
+                after: Some(cursor.clone()),
+                wait_ms: 0,
+            },
+        )
+        .await
         .unwrap();
     assert!(matches!(native_observation,
-        aw_host::service::ObservationOutcome::Unchanged { cursor: same }
-            if same == cursor.as_str()
+        aw_control::JobSnapshot::Unchanged { version: same } if same == cursor
     ));
 
     let agent_baseline = exchange(
         &mut driver,
         "agent-observation-baseline",
-        Call::ObservationsRead(aw_control::ReadObservationRequest {
-            target: aw_control::ObservationTarget::Agent(agent_ref.clone()),
+        Call::JobsGet(aw_control::GetJobRequest {
+            target: aw_control::JobTarget::Agent(agent_ref.clone()),
             after: None,
+            wait_ms: 0,
         }),
     );
-    let ResultValue::ObservationsRead(aw_control::ObservationOutcome::Snapshot {
-        cursor: before,
-        ..
+    let ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot {
+        version: before, ..
     }) = result(&agent_baseline)
     else {
         panic!("expected Agent snapshot")
@@ -2183,24 +2543,21 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         .agents()
         .edit(&context, &canonical, current.rev, "observed edit")
         .unwrap();
-    let changed_read = aw_control::ReadObservationRequest {
-        target: aw_control::ObservationTarget::Agent(agent_ref.clone()),
+    let changed_read = aw_control::GetJobRequest {
+        target: aw_control::JobTarget::Agent(agent_ref.clone()),
         after: Some(before.clone()),
+        wait_ms: 0,
     };
     let changed_once = exchange(
         &mut driver,
         "changed-once",
-        Call::ObservationsRead(changed_read.clone()),
+        Call::JobsGet(changed_read.clone()),
     );
-    let changed_again = exchange(
-        &mut driver,
-        "changed-again",
-        Call::ObservationsRead(changed_read),
-    );
+    let changed_again = exchange(&mut driver, "changed-again", Call::JobsGet(changed_read));
     assert_eq!(result(&changed_once), result(&changed_again));
     assert!(matches!(result(&changed_once),
-        ResultValue::ObservationsRead(aw_control::ObservationOutcome::Snapshot {
-            value: aw_control::ObservationValue::Agent(value), ..
+        ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot {
+            value: aw_control::JobSnapshotValue::Agent { agent: value, .. }, ..
         }) if value.title == "observed edit"
     ));
 
@@ -2285,61 +2642,55 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
     assert_eq!(closed.admission, aw_store::AgentAdmission::Held);
     #[cfg(feature = "client")]
     {
-        // Real attached SDK over the existing stdio adapter, no fake owner.
-        let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        socket.set_nonblocking(true).unwrap();
-        let attached_control = control.clone();
-        let server = std::thread::spawn(move || {
-            let input = peer.try_clone().unwrap();
-            let mut output = peer;
-            headless::serve_stdio(&mut Driver(attached_control), input, &mut output, false)
-                .unwrap();
-        });
-        let transport = tokio::net::UnixStream::from_std(socket).unwrap();
-        let (reader, writer) = tokio::io::split(transport);
-        let mut client = aw_client::StdioClient::attach_to(reader, writer, &agent_ref)
+        let (mut client, server) = attach(control.clone(), &agent_ref).await;
+        let run = client
+            .agent(&agent_ref)
+            .resume_run(&lost_send, aw_client::RunWait::default())
             .await
+            .unwrap()
             .unwrap();
+        assert_eq!(run.operation_ref, lost_send);
+        assert_eq!(run.submission.request_id, accepted.request_id);
+        let original = run.turn.unwrap();
+        assert_eq!(original.execution_ref, turn_ref);
+        assert_eq!(original.observation.as_ref(), Some(cancelled_turn));
         // No live route: replay returns the original Control receipt.
         // Only the journaled Turn establishes the outcome.
         assert_eq!(
             client
-                .cancel(OperationKey::new("durable-cancel").unwrap(), cancel)
+                .jobs_cancel(OperationKey::new("durable-cancel").unwrap(), cancel)
                 .await
                 .unwrap(),
             *cancelled
         );
-        assert_eq!(
-            client.job(&turn_ref).await.unwrap().observation.as_ref(),
-            Some(cancelled_turn)
+        assert!(
+            matches!(client.jobs_get(turn_ref.clone()).await.unwrap(), aw_control::JobSnapshot::Snapshot {
+            value: aw_control::JobSnapshotValue::Turn {job, ..}, ..
+        } if job.observation.as_ref() == Some(cancelled_turn))
         );
-        let observed = client
-            .observations_read(observation_read.clone())
-            .await
+        // The window pulls from this same authorized owner; exhaustion is local.
+        let before = credits.available_permits();
+        let mut window = client
+            .watch_job(observation_read.target.clone(), 2, 1)
             .unwrap();
-        let aw_control::ObservationOutcome::Snapshot {
-            cursor: attached_cursor,
+        let observed = window.next().await.unwrap().unwrap();
+        let aw_control::JobSnapshot::Snapshot {
+            version: attached_cursor,
             value,
         } = observed
         else {
             panic!("expected attached snapshot")
         };
         assert_eq!(attached_cursor, cursor);
-        assert!(matches!(value, aw_control::ObservationValue::Turn(_)));
-        let before = credits.available_permits();
-        let unchanged = client
-            .observations_watch(aw_control::WatchObservationRequest {
-                target: observation_read.target.clone(),
-                after: attached_cursor,
-                wait_ms: 1,
+        assert!(matches!(value, aw_control::JobSnapshotValue::Turn { .. }));
+        assert_eq!(
+            window.next().await.unwrap(),
+            Some(aw_control::JobSnapshot::Unchanged {
+                version: attached_cursor
             })
-            .await
-            .unwrap();
-        assert!(matches!(
-            unchanged,
-            aw_control::ObservationOutcome::Unchanged { .. }
-        ));
-        assert_eq!(credits.available_permits(), before - 1);
+        );
+        assert!(window.next().await.unwrap().is_none());
+        assert_eq!(credits.available_permits(), before - 2);
         let plan = client.inputs_list(&agent_ref).await.unwrap();
         assert!(plan.items.is_empty());
         let replay = client
@@ -2367,15 +2718,17 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .expect("discover inactive candidate without its revision");
         let stored_candidate = client.harnesses_get(&summary.revision).await.unwrap();
         assert_eq!(stored_candidate, candidate_view);
-        let binding = client.harnesses_binding(&agent_ref).await.unwrap();
-        assert_eq!(binding.agent_ref, agent_ref);
-        assert!(binding.binding.is_none());
-        assert!(client
-            .harnesses_for_turn(&turn_ref)
-            .await
-            .unwrap()
-            .binding
-            .is_none());
+        assert!(client.agent(&agent_ref).harness().await.unwrap().is_none());
+        assert!(matches!(
+            client.jobs_get(turn_ref.clone()).await.unwrap(),
+            aw_control::JobSnapshot::Snapshot {
+                value: aw_control::JobSnapshotValue::Turn {
+                    admitted_harness: aw_control::HarnessSelection::Unbound,
+                    ..
+                },
+                ..
+            }
+        ));
         let replayed_candidate = client
             .harnesses_prepare(
                 OperationKey::new("harness-candidate").unwrap(),
@@ -2384,23 +2737,16 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .await
             .unwrap();
         assert_eq!(replayed_candidate, candidate_receipt);
-        let mut local_copy = client
-            .harnesses_fork(aw_control::ForkHarnessRequest {
-                revision: candidate_receipt.revision.clone(),
-                proposed_name: Some("SDK local copy".into()),
-            })
-            .await
-            .unwrap();
-        assert_eq!(local_copy.definition.name, "SDK local copy");
+        let mut local_copy = stored_candidate.definition.clone();
+        local_copy.name = "SDK local copy".into();
         local_copy
-            .definition
             .repin_component(&stored_candidate.definition.route, "sdk-route-v2")
             .unwrap();
         let edited = client
             .harnesses_prepare(
                 OperationKey::new("sdk-route-edit").unwrap(),
                 aw_control::PrepareHarnessRequest {
-                    definition: local_copy.definition,
+                    definition: local_copy,
                 },
             )
             .await
@@ -2432,18 +2778,17 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
             .unwrap();
         assert_eq!(repeated.lifecycle, aw_control::AgentLifecycle::Closed);
         assert_eq!(repeated.revision.get(), closed.rev);
-        let aw_control::ObservationOutcome::Snapshot { cursor, .. } = client
-            .observations_read(observation_read.clone())
-            .await
-            .unwrap()
+        let aw_control::JobSnapshot::Snapshot {
+            version: cursor, ..
+        } = client.jobs_get(observation_read.clone()).await.unwrap()
         else {
             panic!("expected baseline")
         };
         let watch = request(
             "stop-watch",
-            Call::ObservationsWatch(aw_control::WatchObservationRequest {
+            Call::JobsGet(aw_control::GetJobRequest {
                 target: observation_read.target,
-                after: cursor,
+                after: Some(cursor),
                 wait_ms: 30_000,
             }),
             None,

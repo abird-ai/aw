@@ -137,7 +137,19 @@ fn bounded_codec_and_projection_preserve_original_facts() {
                 }),
             }),
         };
-        let response = Response::success(internal_id(), ResultValue::JobsGet(observation));
+        let response = Response::success(
+            internal_id(),
+            ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot {
+                version: aw_control::JobVersion::new("original").unwrap(),
+                value: aw_control::JobSnapshotValue::Turn {
+                    job: observation,
+                    activity: Some(aw_control::TurnJobActivity::Settled {
+                        outcome: aw_control::SettledTurnOutcome::Completed,
+                    }),
+                    admitted_harness: aw_control::HarnessSelection::Unbound,
+                },
+            }),
+        );
         response.validate().unwrap();
         let CallToolResponse::Complete(projected) = project_response(Method::JobsGet, response)
         else {
@@ -150,7 +162,7 @@ fn bounded_codec_and_projection_preserve_original_facts() {
     let fitted = project_answer(&answer);
     assert_eq!(fitted.is_error, Some(false));
     assert_eq!(
-        fitted.structured_content.unwrap()["observation"]["result"]["answer"],
+        fitted.structured_content.unwrap()["value"]["job"]["observation"]["result"]["answer"],
         answer
     );
 

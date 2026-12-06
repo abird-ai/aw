@@ -1,0 +1,384 @@
+//! Native file conditions use the same durable source Job as clock alarms.
+use super::*;
+use aw_control::sources::{FileChanges, FileWatch, SourceCondition, SourceJobRegistration};
+
+impl Router {
+    pub fn file_watch_available(&self, caller: &PrincipalId, origin: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.file_grant(caller, origin)
+                .is_ok_and(|(live, grant)| live.file_watches.supported(&grant))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (caller, origin);
+            false
+        }
+    }
+
+    pub(crate) fn with_file_event_binding(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        read: &mut dyn FnMut(&[u8; 32]) -> Result<()>,
+    ) -> Result<bool> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (caller, origin, read);
+            Ok(false)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(host) = self
+                .live_owner_optional(origin)?
+                .and_then(|live| live.list_host)
+            else {
+                return Ok(false);
+            };
+            let mut entered = false;
+            match linux::current_grant(&self.store, &host, caller).and_then(|grant| {
+                grant.with_authority(|| {
+                    entered = true;
+                    read(grant.digest())
+                })
+            }) {
+                Ok(()) => Ok(true),
+                Err(Error::Denied(_)) if !entered => Ok(false),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    pub fn register_file_changes(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        key: &str,
+        parent: &str,
+        watch: &FileChanges,
+        wake_authority: Option<&str>,
+    ) -> Result<SourceJobRegistration> {
+        watch
+            .validate()
+            .map_err(|_| Error::Denied("invalid directory watch"))?;
+        self.register_file_source(
+            caller,
+            origin,
+            key,
+            parent,
+            SourceCondition::Changes(watch.clone()),
+            wake_authority,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_file_watch(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        key: &str,
+        parent: &str,
+        watch: &FileWatch,
+        wake_authority: Option<&str>,
+    ) -> Result<SourceJobRegistration> {
+        watch
+            .validate()
+            .map_err(|_| Error::Denied("invalid scoped file watch"))?;
+        self.register_file_source(
+            caller,
+            origin,
+            key,
+            parent,
+            SourceCondition::File(watch.clone()),
+            wake_authority,
+        )
+    }
+
+    fn register_file_source(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        key: &str,
+        parent: &str,
+        condition: SourceCondition,
+        wake_authority: Option<&str>,
+    ) -> Result<SourceJobRegistration> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (caller, origin, key, parent, condition, wake_authority);
+            Err(Error::Denied("native filesystem notifications unavailable"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (live, grant) = self.file_grant(caller, origin)?;
+            // Check kernel support and path access before accepting new work.
+            // A lost receipt is recovered even when its old path has since changed.
+            let initial = if self
+                .store
+                .host_operation_get(caller, origin, key)?
+                .is_none()
+            {
+                match &condition {
+                    SourceCondition::File(watch) => {
+                        grant.arm(watch)?;
+                        grant.satisfied(watch)?;
+                        None
+                    }
+                    SourceCondition::Changes(watch) => Some(grant.arm_changes(watch)?),
+                    SourceCondition::Alarm { .. } => {
+                        return Err(Error::Protocol("unexpected alarm in file driver"))
+                    }
+                }
+            } else {
+                None
+            };
+            let handle = live.native_sources.driver()?;
+            let (registered, created) = grant.with_authority(|| {
+                self.store.source_job_register_with_status(
+                    caller,
+                    origin,
+                    key,
+                    parent,
+                    &condition,
+                    wake_authority,
+                    Some(grant.digest()),
+                )
+            })?;
+            let row = self
+                .store
+                .source_job_get(caller, origin, &registered.job_ref)?
+                .ok_or(Error::Storage("registered file source is missing"))?;
+            if row.state == aw_store::SourceJobState::Waiting {
+                live.file_watches.start(
+                    &handle,
+                    &self.store,
+                    live.list_host
+                        .as_ref()
+                        .ok_or(Error::Denied("file source host unavailable"))?,
+                    row,
+                    // A concurrent same-key call may have won before we armed.
+                    // Only its original queue proves coverage since acceptance.
+                    if created { initial } else { None },
+                )?;
+            }
+            Ok(registered)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use linux::FileWatchWorkers;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    mod stream;
+    use super::*;
+    use aw_platform::scoped_fs::DirectoryWatch;
+    use aw_tools_adapter::job_runtime::FileWatchGrant;
+    use tokio::{io::unix::AsyncFd, runtime::Handle, task::JoinHandle};
+
+    #[derive(Default)]
+    pub(in crate::agent_jobs) struct FileWatchWorkers {
+        tasks: Mutex<HashMap<String, JoinHandle<()>>>,
+        kernel: std::sync::OnceLock<()>,
+    }
+
+    impl Drop for FileWatchWorkers {
+        fn drop(&mut self) {
+            let jobs = self.tasks.get_mut().unwrap_or_else(|err| err.into_inner());
+            for (_, task) in jobs.drain() {
+                task.abort();
+            }
+        }
+    }
+
+    impl FileWatchWorkers {
+        pub(super) fn supported(&self, grant: &FileWatchGrant) -> bool {
+            if self.kernel.get().is_some() {
+                return true;
+            }
+            if grant.probe().is_err() {
+                return false;
+            }
+            let _ = self.kernel.set(());
+            true
+        }
+
+        pub(super) fn start(
+            &self,
+            handle: &Handle,
+            store: &SessionStore,
+            host: &AgentListHost,
+            job: aw_store::SourceJob,
+            initial: Option<DirectoryWatch>,
+        ) -> Result<()> {
+            let mut tasks = self
+                .tasks
+                .lock()
+                .map_err(|_| Error::Storage("file source worker registry poisoned"))?;
+            tasks.retain(|_, task| !task.is_finished());
+            if !tasks.contains_key(&job.job_ref) {
+                let reference = job.job_ref.clone();
+                let store = store.clone();
+                let host = host.clone();
+                let task = match job.condition {
+                    SourceCondition::Changes(_) => {
+                        handle.spawn(stream::drive(store, host, job, initial))
+                    }
+                    _ => handle.spawn(drive(store, host, job)),
+                };
+                tasks.insert(reference, task);
+            }
+            Ok(())
+        }
+    }
+
+    impl Router {
+        pub(super) fn file_grant(
+            &self,
+            caller: &PrincipalId,
+            origin: &str,
+        ) -> Result<(LiveOwner, FileWatchGrant)> {
+            let live = self.live_owner(origin)?;
+            let host = live.list_host.as_ref().ok_or(Error::Denied(
+                "no native filesystem registered for this Agent",
+            ))?;
+            let grant = current_grant(&self.store, host, caller)?;
+            Ok((live, grant))
+        }
+
+        pub(in crate::agent_jobs) fn restore_file_watches(&self, origin: &str, live: &LiveOwner) {
+            let Some(host) = &live.list_host else {
+                return;
+            };
+            let mut after = None;
+            loop {
+                let page = match self.store.pending_file_source_jobs(
+                    &self.actor,
+                    origin,
+                    after.as_deref(),
+                    32,
+                ) {
+                    Ok(page) => page,
+                    Err(_) => return,
+                };
+                let more = page.len() == 32;
+                after = page.last().map(|job| job.job_ref.clone());
+                if page.is_empty() {
+                    return;
+                }
+                let Ok(handle) = live.native_sources.driver() else {
+                    return;
+                };
+                for job in page {
+                    let _ = live
+                        .file_watches
+                        .start(&handle, &self.store, host, job, None);
+                }
+                if !more {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) fn current_grant(
+        store: &SessionStore,
+        host: &AgentListHost,
+        caller: &PrincipalId,
+    ) -> Result<FileWatchGrant> {
+        let access = store.authorize_agent_access_ref(
+            caller,
+            host.binding().canonical_ref(),
+            aw_store::SessionParticipationAction::Control,
+        )?;
+        host.file_watch_grant(
+            caller,
+            &access.access_generation,
+            store.source_state_directory()?,
+        )
+    }
+
+    fn permanent(error: &Error) -> bool {
+        match error {
+            Error::Denied(_) | Error::Limit(_) | Error::Protocol(_) => true,
+            Error::Io(error) => !matches!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::OutOfMemory
+                    | std::io::ErrorKind::TimedOut
+            ),
+            _ => false,
+        }
+    }
+
+    enum FileProgress {
+        Waiting(AsyncFd<std::fs::File>),
+        Settled,
+        Stop,
+    }
+
+    async fn drive(store: SessionStore, host: AgentListHost, job: aw_store::SourceJob) {
+        let Ok(caller) = PrincipalId::new(&job.created_by) else {
+            return;
+        };
+        let (Some(binding), aw_store::SourceCondition::File(ref watch)) =
+            (job.source_binding, &job.condition)
+        else {
+            return;
+        };
+        let origin = host.binding().canonical_ref();
+        loop {
+            // Periodic reconciliation also releases cancelled Jobs and recovers from
+            // resource pressure, mount changes or dropped filesystem notifications.
+            let attempt = (|| -> Result<FileProgress> {
+                let Some(current) = store.source_job_get(&caller, origin, &job.job_ref)? else {
+                    return Ok(FileProgress::Stop);
+                };
+                if current.state != aw_store::SourceJobState::Waiting {
+                    return Ok(FileProgress::Stop);
+                }
+                let grant = current_grant(&store, &host, &caller)?;
+                if grant.digest() != &binding {
+                    return Err(Error::Denied("file source grant changed"));
+                }
+                // Arm first, then test. An intervening change already marks the fd readable.
+                let hint = AsyncFd::new(grant.arm(watch)?)?;
+                if grant.satisfied(watch)? {
+                    grant.with_authority(|| {
+                        store.complete_file_source_job(&caller, origin, &job.job_ref, &binding)
+                    })?;
+                    return Ok(FileProgress::Settled);
+                }
+                Ok(FileProgress::Waiting(hint))
+            })();
+            match attempt {
+                Ok(FileProgress::Stop) => return,
+                Ok(FileProgress::Settled) => {
+                    let _ = host.notify_file_events().await;
+                    return;
+                }
+                Ok(FileProgress::Waiting(hint)) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(60), hint.readable()).await;
+                }
+                Err(_) if matches!(host.with_file_owner(|| Ok(())), Err(Error::Denied(_))) => {
+                    return
+                }
+                Err(err) if permanent(&err) => {
+                    if host
+                        .with_file_owner(|| {
+                            store.fail_file_source_job(&caller, origin, &job.job_ref, &binding)
+                        })
+                        .is_ok()
+                    {
+                        let _ = host.notify_file_events().await;
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+            }
+        }
+    }
+}

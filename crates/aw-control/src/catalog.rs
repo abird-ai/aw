@@ -3,9 +3,7 @@
 //! cannot be invoked through this module. No provider, Store or runtime dependency.
 use crate::job_contracts::payload::*;
 use crate::wire::schema::{input_schema, output_schema};
-use crate::{
-    context::*, environments::*, events::*, experiments::*, extensions::*, inference::*, *,
-};
+use crate::{context::*, environments::*, experiments::*, extensions::*, inference::*, *};
 use serde_json::Value;
 
 /// Parameters and success values, excluding transport envelopes and error frames.
@@ -30,7 +28,6 @@ macro_rules! families {
     };
 }
 families! {
-    "jobs.list" => ListChildrenRequest, TurnChildren;
     "jobs.read" => ReadNodeRequest, StreamPage;
     "jobs.send" => SendJobRequest, OperationReceipt<SendReceipt>;
     "jobs.ack" => AckNodeRequest, OperationReceipt<AckReceipt>;
@@ -42,9 +39,6 @@ families! {
     "extensions.get" => GetExtensionRequest, ExtensionRecord;
     "extensions.reload" => ChangeExtensionRequest, OperationReceipt<ExtensionRecord>;
     "extensions.withdraw" => ChangeExtensionRequest, OperationReceipt<ExtensionRecord>;
-    "events.read" => ReadEventsRequest, EventReadResult;
-    "events.subscribe" => SubscribeEventsRequest, OperationReceipt<SubscriptionUpdate>;
-    "events.publish" => PublishEventRequest, OperationReceipt<EventPublication>;
     "context.inspect" => GetAgentRequest, ContextHead;
     "context.prepare" => PrepareContextRequest, OperationReceipt<PreparedContextPlan>;
     "context.apply" => ApplyContextRequest, OperationReceipt<AppliedContext>;
@@ -58,7 +52,7 @@ families! {
 }
 
 /// Inspect one declared or implemented v2 contract, without opening any host
-/// connection. Existing `jobs.get` and `jobs.cancel` are exact-Turn contracts;
+/// connection. `jobs.get` observes Agents, Turns and durable sources; cancellation targets Turns and sources.
 /// the broader admitted Jobs Tool grammar remains distinct.
 pub fn lookup(name: &str) -> Option<MethodSchemas> {
     if let Some(m) = Method::ALL.into_iter().find(|m| m.as_str() == name) {

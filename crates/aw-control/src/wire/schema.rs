@@ -24,6 +24,53 @@ pub(crate) fn output_schema<T: JsonSchema>() -> Value {
         .to_value()
 }
 
+impl JsonSchema for HarnessSpec {
+    fn schema_name() -> Cow<'static, str> {
+        "HarnessSpec".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "definition": generator.subschema_for::<HarnessDefinition>(),
+                "from": generator.subschema_for::<HarnessRevisionRef>(),
+                "changes": {"allOf": [generator.subschema_for::<HarnessChanges>()], "minProperties": 1}
+            },
+            "oneOf": [{"required": ["definition"]}, {"required": ["from", "changes"]}],
+            "dependentRequired": {"from": ["changes"], "changes": ["from"]}
+        })
+    }
+}
+
+// Keep the top-level object flat so an adapter can add its operation key
+// and bind the issuing Turn without rewriting either source alternative.
+impl JsonSchema for WatchFileRequest {
+    fn schema_name() -> Cow<'static, str> {
+        "WatchFileRequest".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        use crate::sources::{FileChangeKind, FileCondition};
+        schemars::json_schema!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["turn", "path"],
+            "properties": {
+                "turn": generator.subschema_for::<TurnRef>(),
+                "path": {"type":"string","minLength":1,"maxLength":4096},
+                "until": generator.subschema_for::<FileCondition>(),
+                "on": {"type":"array","items":generator.subschema_for::<FileChangeKind>(),"minItems":1,"maxItems":4,"uniqueItems":true},
+                "recursive": {"type":"boolean","default":false},
+                "wake": {"type":"boolean","default":false}
+            },
+            "oneOf": [{"required":["until"]}, {"required":["on"]}],
+            "dependentRequired": {"recursive":["on"]}
+        })
+    }
+}
+
 impl Method {
     /// JSON Schema 2020-12 for this method's original parameters.
     ///
@@ -33,6 +80,11 @@ impl Method {
     /// enforce checked values and cross-field rules before dispatch.
     pub fn params_schema(self) -> Value {
         match self {
+            Self::Alarm => input_schema::<AlarmRequest>(),
+            Self::FsWatch => input_schema::<WatchFileRequest>(),
+            Self::EventsRead => input_schema::<ReadEventsRequest>(),
+            Self::EventsSubscribe => input_schema::<SubscribeEventsRequest>(),
+            Self::EventsPublish => input_schema::<PublishEventRequest>(),
             Self::SystemDescribe => input_schema::<DescribeRequest>(),
             Self::SandboxesList => input_schema::<ListSandboxesRequest>(),
             Self::AgentsGet => input_schema::<GetAgentRequest>(),
@@ -44,23 +96,20 @@ impl Method {
             Self::AgentsAccessList => input_schema::<ListAgentAccessRequest>(),
             Self::AgentsAccessSet => input_schema::<SetAgentAccessRequest>(),
             Self::AgentsSend => input_schema::<SendTextRequest>(),
-            Self::JobsGet | Self::HarnessesForTurn => input_schema::<GetJobRequest>(),
-            Self::JobsCancel => input_schema::<CancelTurnRequest>(),
+            Self::JobsList => input_schema::<ListChildrenRequest>(),
+            Self::JobsGet => input_schema::<GetJobRequest>(),
+            Self::JobsCancel => input_schema::<CancelJobRequest>(),
             Self::OperationsGet => input_schema::<GetOperationRequest>(),
-            Self::ObservationsRead => input_schema::<ReadObservationRequest>(),
-            Self::ObservationsWatch => input_schema::<WatchObservationRequest>(),
             Self::InputsList => input_schema::<ListInputsRequest>(),
             Self::InputsRead => input_schema::<ReadInputRequest>(),
             Self::InputsAdd => input_schema::<AddInputsRequest>(),
             Self::InputsEdit => input_schema::<EditInputRequest>(),
             Self::InputsDelete => input_schema::<DeleteInputsRequest>(),
             Self::InputsSend => input_schema::<SendInputsRequest>(),
-            Self::HarnessesPrepare => input_schema::<PrepareHarnessRequest>(),
+            Self::HarnessesPrepare => input_schema::<HarnessSpec>(),
             Self::HarnessesList => input_schema::<ListHarnessesRequest>(),
             Self::HarnessesGet => input_schema::<GetHarnessRequest>(),
-            Self::HarnessesFork => input_schema::<ForkHarnessRequest>(),
             Self::HarnessesDiff => input_schema::<DiffHarnessRequest>(),
-            Self::HarnessesBinding => input_schema::<GetHarnessBindingRequest>(),
             Self::HarnessesActivate => input_schema::<ActivateHarnessRequest>(),
         }
     }
@@ -75,6 +124,11 @@ impl Method {
     /// target, selection, revision and continuation/observation cursors).
     pub fn result_schema(self) -> Value {
         match self {
+            Self::Alarm => source_registration_schema(SourceJobKind::Alarm),
+            Self::FsWatch => source_registration_schema(SourceJobKind::File),
+            Self::EventsRead => output_schema::<EventReadResult>(),
+            Self::EventsSubscribe => applied_event_schema::<SubscriptionUpdate>(),
+            Self::EventsPublish => applied_event_schema::<EventPublication>(),
             Self::SystemDescribe => output_schema::<SystemDescription>(),
             Self::SandboxesList => output_schema::<SandboxPage>(),
             Self::AgentsGet
@@ -91,12 +145,10 @@ impl Method {
             Self::AgentsList => output_schema::<AgentPage>(),
             Self::AgentsAccessList => output_schema::<AgentAccessView>(),
             Self::AgentsSend => output_schema::<InputSubmission>(),
-            Self::JobsGet => output_schema::<JobLookup>(),
+            Self::JobsList => output_schema::<TurnChildren>(),
+            Self::JobsGet => output_schema::<JobSnapshot>(),
             Self::JobsCancel => output_schema::<CancelReceipt>(),
             Self::OperationsGet => output_schema::<OperationLookup>(),
-            Self::ObservationsRead | Self::ObservationsWatch => {
-                output_schema::<ObservationOutcome>()
-            }
             Self::InputsList => output_schema::<InputPlanView>(),
             Self::InputsRead => output_schema::<InputText>(),
             Self::InputsAdd => applied_input_schema(InputOperation::Add),
@@ -106,13 +158,32 @@ impl Method {
             Self::HarnessesPrepare => output_schema::<HarnessPrepareReceipt>(),
             Self::HarnessesList => output_schema::<HarnessPage>(),
             Self::HarnessesGet => output_schema::<HarnessRevision>(),
-            Self::HarnessesFork => output_schema::<ForkHarnessResult>(),
             Self::HarnessesDiff => output_schema::<DiffHarnessResult>(),
-            Self::HarnessesBinding => output_schema::<HarnessBindingLookup>(),
-            Self::HarnessesForTurn => output_schema::<TurnHarnessLookup>(),
             Self::HarnessesActivate => output_schema::<HarnessActivationReceipt>(),
         }
     }
+}
+
+fn source_registration_schema(kind: SourceJobKind) -> Value {
+    let mut schema = output_schema::<SourceJobRegistration>();
+    schema["properties"]["condition"]["properties"] = match kind {
+        SourceJobKind::Alarm => serde_json::json!({"kind":{"const":"alarm"}}),
+        SourceJobKind::File => serde_json::json!({"kind":{"enum":["file","changes"]}}),
+    };
+    schema
+}
+
+fn applied_event_schema<T: JsonSchema>() -> Value {
+    let mut schema = output_schema::<OperationReceipt<T>>();
+    schema["properties"]["disposition"] = serde_json::json!({"const":"applied"});
+    let properties = schema["properties"].as_object_mut().unwrap();
+    properties.remove("execution_ref");
+    properties.remove("observation");
+    schema["required"]
+        .as_array_mut()
+        .unwrap()
+        .push("value".into());
+    schema
 }
 
 // Only direct write successes require applied custody. The same Serde DTO
@@ -226,14 +297,18 @@ string_schema!(RequestId, identifier_schema(64));
 string_schema!(HarnessRevisionRef, identifier_schema(128));
 string_schema!(InputId, identifier_schema(MAX_INPUT_ID_BYTES));
 string_schema!(OperationKey, identifier_schema(MAX_OPERATION_KEY_BYTES));
-string_schema!(
-    ObservationCursor,
-    identifier_schema(MAX_OBSERVATION_CURSOR_BYTES)
-);
+string_schema!(JobVersion, identifier_schema(MAX_JOB_VERSION_BYTES));
 string_schema!(AgentRef, scope_schema(&["d:", "i:", "p:", "a:"], ""));
 string_schema!(ProjectRef, scope_schema(&["d:", "i:", "p:"], ""));
 string_schema!(PrincipalRef, scope_schema(&["d:", "i:"], ""));
 string_schema!(SandboxRef, scope_schema(&["d:", "i:", "p:", "s:"], ""));
+string_schema!(
+    SourceJobRef,
+    scope_schema(
+        &["d:", "i:", "p:", "a:"],
+        "/t:[1-9][0-9]{0,19}/j:src_[0-9a-f]{32}"
+    )
+);
 string_schema!(TurnRef, {
     let mut schema = scope_schema(&["d:", "i:", "p:", "a:"], "/t:[1-9][0-9]{0,19}");
     schema.insert(

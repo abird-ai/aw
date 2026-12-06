@@ -68,6 +68,10 @@ impl ScopedCall<'_> {
         self
     }
 
+    pub(super) fn cancellation(&self) -> Option<&CancellationToken> {
+        self.cancellation
+    }
+
     pub(super) fn check(&self) -> Result<()> {
         if self
             .cancellation

@@ -76,7 +76,7 @@ impl Tool {
         })
     }
 
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Ls => "ls",
             Self::Find => "find",

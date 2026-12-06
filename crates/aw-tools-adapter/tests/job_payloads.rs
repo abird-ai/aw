@@ -63,6 +63,14 @@ fn child_page_and_raw_range_bind_exact_owner_selector_and_limit() {
         wrong[key] = value;
         assert!(!check(JobMethod::List, &wrong, None, &result));
     }
+    let mut retired = children.clone();
+    retired.children.clear();
+    assert!(check(
+        JobMethod::List,
+        &args,
+        None,
+        &JobPayload::List(retired)
+    ));
     let mut bad = children.clone();
     bad.next_cursor = bad.after.clone();
     assert!(!check(JobMethod::List, &args, None, &JobPayload::List(bad)));

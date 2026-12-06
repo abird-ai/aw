@@ -581,7 +581,7 @@ pub(super) fn validate_harness_name(value: &str) -> Result<(), ValidationError> 
     Ok(())
 }
 
-fn text(value: &str, max: usize) -> Result<(), ValidationError> {
+pub(super) fn text(value: &str, max: usize) -> Result<(), ValidationError> {
     if value.len() > max
         || value
             .chars()

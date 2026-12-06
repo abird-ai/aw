@@ -104,6 +104,21 @@ pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<Acto
         .map(|s| crate::decode::<ActorControlFact>(s))
         .collect()
 }
+pub(crate) fn owner_controls_in(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    session: &str,
+) -> Result<Vec<ActorControlFact>> {
+    if !principal_is_session_owner(c, session, actor)? {
+        return Err(Error::Denied("Control audit belongs to Session owner"));
+    }
+    let mut by_id = BTreeMap::new();
+    for fact in events(c, session)? {
+        by_id.insert(fact.admission.request_id.clone(), fact);
+    }
+    Ok(by_id.into_values().collect())
+}
+
 fn latest(events: &[ActorControlFact], id: &str) -> Option<ActorControlFact> {
     events
         .iter()
@@ -218,6 +233,7 @@ impl SessionStore {
             || admission.session_id != prepared.session_id()
             || admission.branch_id != prepared.branch_id()
             || admission.turn_id != prepared.turn_id()
+            || !prepared.matches_input(&admission.input_request_id)
             || admission.action != ActorControlAction::CancelTurn
         {
             return Err(Error::Denied(
@@ -238,9 +254,7 @@ impl SessionStore {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         if let Some(host) = host {
-            host.operation
-                .authorize_in(&tx, crate::AgentPermission::View)?;
-            if let Some(receipt) = host.operation.control_replay_in(&tx, host.turn_id())? {
+            if let Some(receipt) = host.replay_in(&tx)? {
                 db(tx.commit())?;
                 return Ok(crate::HostControlStart::Replay(receipt));
             }
@@ -435,14 +449,7 @@ impl SessionStore {
         session: &str,
     ) -> Result<Vec<ActorControlFact>> {
         let c = self.connection()?;
-        if !principal_is_session_owner(&c, session, actor)? {
-            return Err(Error::Denied("Control audit belongs to Session owner"));
-        }
-        let mut by_id = BTreeMap::new();
-        for fact in events(&c, session)? {
-            by_id.insert(fact.admission.request_id.clone(), fact);
-        }
-        Ok(by_id.into_values().collect())
+        owner_controls_in(&c, actor, session)
     }
     /// A crashed/stale control never resumes its effect. Explicit inspection
     /// records a new fact, while *independent* paid/effect hazards remain.

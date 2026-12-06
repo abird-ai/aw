@@ -35,6 +35,7 @@ pub(crate) fn admit_subscription_candidate(
     candidate: &EventCandidate,
     preliminary_source: &EventSourceEvidence,
     preliminary_envelope: &EventEnvelope,
+    native_only: bool,
 ) -> Result<EventInputAdmission> {
     admit_subscription_candidate_inner(
         connection,
@@ -42,7 +43,11 @@ pub(crate) fn admit_subscription_candidate(
         candidate,
         preliminary_source,
         preliminary_envelope,
-        LegacyAdmission::Automatic,
+        if native_only {
+            LegacyAdmission::Native
+        } else {
+            LegacyAdmission::Automatic
+        },
     )
 }
 
@@ -95,6 +100,7 @@ pub(crate) fn has_legacy_shadow(
 
 #[derive(Clone, Copy)]
 enum LegacyAdmission {
+    Native,
     Automatic,
     Forced { allow_pre_cutover: bool },
 }
@@ -140,8 +146,13 @@ fn admit_subscription_candidate_inner(
         return Ok(EventInputAdmission::PlacementStale);
     }
 
-    let legacy = legacy_compat(connection, &current.recipient_ref, &current.subject)?;
+    let legacy = if matches!(legacy_admission, LegacyAdmission::Native) {
+        None
+    } else {
+        legacy_compat(connection, &current.recipient_ref, &current.subject)?
+    };
     let (use_legacy, allow_pre_cutover_legacy) = match legacy_admission {
+        LegacyAdmission::Native => (false, false),
         LegacyAdmission::Automatic => (
             legacy
                 .as_ref()
@@ -244,7 +255,24 @@ fn admit_subscription_candidate_inner(
         EventAuthorization::Deny => return Ok(EventInputAdmission::ProvenDenied),
         EventAuthorization::Unknown => return Ok(EventInputAdmission::AuthorizationUnavailable),
     };
-    if source_evidence.agent_ref == current.recipient_ref {
+    if source_evidence.agent_ref == current.recipient_ref
+        && !crate::source_wake_matches_in(
+            connection,
+            &candidate.source.reference,
+            &current.recipient_ref,
+            &candidate.subject,
+            &current.subject,
+            current.generation,
+        )?
+        && !crate::host_operation::sources::file_change_subscription_in(
+            connection,
+            &creator,
+            &current.recipient_ref,
+            &candidate.source.reference,
+            &candidate.subject,
+            &current.subject,
+        )?
+    {
         return Ok(EventInputAdmission::ProvenDenied);
     }
     let compare_preliminary = !use_legacy

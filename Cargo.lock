@@ -528,10 +528,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aw-mcp-tasks-example"
+version = "0.15.0"
+dependencies = [
+ "aw-control",
+ "clap",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "aw-owner-client-example"
 version = "0.15.0"
 dependencies = [
  "aw-client",
+ "rusqlite",
  "serde_json",
  "tokio",
 ]

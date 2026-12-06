@@ -415,7 +415,21 @@ pub fn terminate_child_tree(child: &mut Child) -> io::Result<()> {
 }
 
 pub fn validate_private_dir(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+    validate_private_dir_metadata(&fs::symlink_metadata(path)?)
+}
+
+/// Pin a private directory's identity without requiring permission to list it.
+#[cfg(target_os = "linux")]
+pub fn pin_private_directory(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    validate_private_dir_metadata(&file.metadata()?)?;
+    Ok(file)
+}
+
+fn validate_private_dir_metadata(meta: &fs::Metadata) -> io::Result<()> {
     // SAFETY: geteuid has no arguments.
     let uid = unsafe { libc::geteuid() };
     if !meta.is_dir()

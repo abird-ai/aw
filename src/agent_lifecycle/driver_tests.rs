@@ -238,7 +238,7 @@ async fn control_result(
 async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_work() {
     use aw_control::{
         ActivateHarnessRequest, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
-        HarnessActivationBoundary, ObservationOutcome, ObservationValue,
+        HarnessActivationBoundary, JobSnapshot, JobSnapshotValue,
     };
     use aw_host::HarnessResolver;
     let actor = PrincipalId::new("internal:fixture:root-driver").unwrap();
@@ -674,7 +674,11 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     );
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let (reader, writer) = tokio::io::split(server_io);
-    let server = aw_mcp::server::ControlServer::new(control.clone()).unwrap();
+    let server = aw_mcp::server::ControlServer::with_profile(
+        control.clone(),
+        aw_mcp::server::ExportProfile::Authoring,
+    )
+    .unwrap();
     let serving = tokio::spawn(server.serve(reader, writer));
     let client = ClientConfig::new(
         Default::default(),
@@ -695,50 +699,47 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert!(!tools.iter().any(|tool| tool.name == "aw_agents_close"));
     for name in [
         "aw_harnesses_prepare",
-        "aw_harnesses_binding",
         "aw_harnesses_activate",
-        "aw_observations_read",
-        "aw_observations_watch",
+        "aw_jobs_get",
     ] {
         assert!(tools.iter().any(|tool| tool.name == name));
     }
     {
-        let initial: ObservationOutcome = serde_json::from_value(
+        let initial: JobSnapshot = serde_json::from_value(
             control_result(
                 client.peer(),
-                "aw_observations_read",
-                serde_json::json!({"target": canonical, "after": null}),
+                "aw_jobs_get",
+                serde_json::json!({"ref": canonical, "after": null}),
             )
             .await,
         )
         .unwrap();
-        let ObservationOutcome::Snapshot {
-            cursor,
-            value: ObservationValue::Agent(initial),
+        let JobSnapshot::Snapshot {
+            version: cursor,
+            value: JobSnapshotValue::Agent { agent: initial, .. },
         } = initial
         else {
             panic!("the first Agent observation must be a snapshot");
         };
         assert_eq!(initial.agent_ref.as_str(), canonical);
-        for method in ["aw_observations_read", "aw_observations_watch"] {
-            let mut arguments = serde_json::json!({"target": canonical, "after": cursor.as_str()});
-            if method == "aw_observations_watch" {
-                arguments["wait_ms"] = serde_json::json!(1);
-            }
-            let unchanged: ObservationOutcome =
-                serde_json::from_value(control_result(client.peer(), method, arguments).await)
-                    .unwrap();
+        for wait_ms in [0, 1] {
+            let arguments =
+                serde_json::json!({"ref": canonical, "after": cursor.as_str(), "wait_ms": wait_ms});
+            let unchanged: JobSnapshot = serde_json::from_value(
+                control_result(client.peer(), "aw_jobs_get", arguments).await,
+            )
+            .unwrap();
             assert_eq!(
                 unchanged,
-                ObservationOutcome::Unchanged {
-                    cursor: cursor.clone()
+                JobSnapshot::Unchanged {
+                    version: cursor.clone()
                 }
             );
         }
         let watch = control_result(
             client.peer(),
-            "aw_observations_watch",
-            serde_json::json!({"target": canonical, "after": cursor.as_str(), "wait_ms": 100}),
+            "aw_jobs_get",
+            serde_json::json!({"ref": canonical, "after": cursor.as_str(), "wait_ms": 100}),
         );
         tokio::pin!(watch);
         assert!(tokio::time::timeout(Duration::from_millis(20), &mut watch)
@@ -754,15 +755,15 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
             }),
         )
         .await;
-        let changed: ObservationOutcome = serde_json::from_value(
+        let changed: JobSnapshot = serde_json::from_value(
             tokio::time::timeout(Duration::from_secs(3), &mut watch)
                 .await
                 .unwrap(),
         )
         .unwrap();
-        let ObservationOutcome::Snapshot {
-            cursor: changed_cursor,
-            value: ObservationValue::Agent(changed),
+        let JobSnapshot::Snapshot {
+            version: changed_cursor,
+            value: JobSnapshotValue::Agent { agent: changed, .. },
         } = changed
         else {
             panic!("the final durable read must observe an edit even without a wake hint");
@@ -818,16 +819,26 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .await,
     )
     .unwrap();
-    let current: aw_control::HarnessBindingLookup = serde_json::from_value(
+    let current: JobSnapshot = serde_json::from_value(
         control_result(
             client.peer(),
-            "aw_harnesses_binding",
-            serde_json::json!({"agent_ref": canonical}),
+            "aw_jobs_get",
+            serde_json::json!({"ref":canonical}),
         )
         .await,
     )
     .unwrap();
-    let current = current.binding.expect("R1 remains selected");
+    let JobSnapshot::Snapshot {
+        value:
+            JobSnapshotValue::Agent {
+                selected_harness: aw_control::HarnessSelection::Bound(current),
+                ..
+            },
+        ..
+    } = current
+    else {
+        panic!("R1 remains selected")
+    };
     assert_eq!(current.agent_ref.as_str(), canonical);
     assert_eq!(current.revision, original_harness.revision);
     assert_eq!(current.digest, original_harness.digest);
@@ -981,18 +992,20 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         1
     );
     let first_turn_ref = format!("{canonical}/t:1");
-    let first_running: ObservationOutcome = serde_json::from_value(
+    let first_running: JobSnapshot = serde_json::from_value(
         control_result(
             client.peer(),
-            "aw_observations_read",
-            serde_json::json!({"target": first_turn_ref}),
+            "aw_jobs_get",
+            serde_json::json!({"ref": first_turn_ref}),
         )
         .await,
     )
     .unwrap();
-    let ObservationOutcome::Snapshot {
-        cursor: first_running_cursor,
-        value: ObservationValue::Turn(first_running),
+    let JobSnapshot::Snapshot {
+        version: first_running_cursor,
+        value: JobSnapshotValue::Turn {
+            job: first_running, ..
+        },
     } = first_running
     else {
         panic!("expected original running Turn");
@@ -1001,14 +1014,65 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         first_running.observation.unwrap().status,
         aw_control::TurnStatus::Running
     );
+    // The provider is parked. The existing driver must settle an alarm Job in
+    // this same Turn, without waiting for another model call or queue claim.
+    let calls_before_alarm = calls.load(Ordering::SeqCst);
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 80;
+    let args = serde_json::json!({"turn": first_turn_ref, "operation_key":"alarm-test", "at":at.to_string()});
+    let timer = control_result(client.peer(), "aw_alarm", args.clone()).await;
+    assert_eq!(control_result(client.peer(), "aw_alarm", args).await, timer);
+    assert_eq!(
+        timer["condition"],
+        serde_json::json!({"kind":"alarm","at":at.to_string()})
+    );
+    let reference = timer["ref"].as_str().unwrap();
+    let subject =
+        aw_control::events::EventSubject::from_resource_ref(reference, "settled").unwrap();
+    let baseline = control_result(
+        client.peer(),
+        "aw_events_read",
+        serde_json::json!({"subject":subject,"after":"earliest"}),
+    )
+    .await;
+    let read = serde_json::json!({"subject":subject,"after":baseline["next"],"wait_ms":3000});
+    let settled = control_result(client.peer(), "aw_events_read", read.clone()).await;
+    assert_eq!(settled["events"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        control_result(client.peer(), "aw_events_read", read).await["events"],
+        settled["events"]
+    );
+    let snapshot = control_result(
+        client.peer(),
+        "aw_jobs_get",
+        serde_json::json!({"ref":reference}),
+    )
+    .await;
+    assert_eq!(
+        snapshot["value"]["job"]["observation"]["state"],
+        "completed"
+    );
+    assert_eq!(snapshot["value"]["job"]["observation"]["kind"], "alarm");
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_alarm);
+    let recovered = control_result(
+        client.peer(),
+        "aw_operations_get",
+        serde_json::json!({"operation_key":"alarm-test"}),
+    )
+    .await;
+    assert_eq!(recovered["operation"]["method"], "alarm");
+    assert_eq!(recovered["operation"]["value"], timer);
     let first_peer = client.peer().clone();
     let first_watch_ref = first_turn_ref.clone();
     let mut completed_watch = tokio::spawn(async move {
         control_result(
             &first_peer,
-            "aw_observations_watch",
+            "aw_jobs_get",
             serde_json::json!({
-                "target": first_watch_ref, "after": first_running_cursor, "wait_ms": 3000,
+                "ref": first_watch_ref, "after": first_running_cursor, "wait_ms": 3000,
             }),
         )
         .await
@@ -1043,15 +1107,18 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert!(owner
         .resolve_hook(deferred_token, HookFlow::Next(Some(deferred_event.clone())))
         .is_err());
-    let completed_change: ObservationOutcome = serde_json::from_value(
+    let completed_change: JobSnapshot = serde_json::from_value(
         tokio::time::timeout(Duration::from_secs(3), completed_watch)
             .await
             .unwrap()
             .unwrap(),
     )
     .unwrap();
-    let ObservationOutcome::Snapshot {
-        value: ObservationValue::Turn(completed_change),
+    let JobSnapshot::Snapshot {
+        value: JobSnapshotValue::Turn {
+            job: completed_change,
+            ..
+        },
         ..
     } = completed_change
     else {
@@ -1063,17 +1130,17 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         aw_control::TurnStatus::Completed
     );
     let completed_ref = format!("{canonical}/t:1");
-    let completed: ObservationOutcome = serde_json::from_value(
+    let completed: JobSnapshot = serde_json::from_value(
         control_result(
             client.peer(),
-            "aw_observations_read",
-            serde_json::json!({"target": completed_ref, "after": null}),
+            "aw_jobs_get",
+            serde_json::json!({"ref": completed_ref, "after": null}),
         )
         .await,
     )
     .unwrap();
-    let ObservationOutcome::Snapshot {
-        value: ObservationValue::Turn(completed),
+    let JobSnapshot::Snapshot {
+        value: JobSnapshotValue::Turn { job: completed, .. },
         ..
     } = completed
     else {
@@ -1169,10 +1236,20 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .expect("native preparation must release admission")
         .unwrap();
         let historical = attached
-            .harnesses_for_turn(&completed.execution_ref)
+            .jobs_get(completed.execution_ref.clone())
             .await
             .unwrap();
-        let admitted = historical.binding.unwrap();
+        let JobSnapshot::Snapshot {
+            value:
+                JobSnapshotValue::Turn {
+                    admitted_harness: aw_control::HarnessSelection::Bound(admitted),
+                    ..
+                },
+            ..
+        } = historical
+        else {
+            panic!("missing admission")
+        };
         assert_eq!(admitted.revision, original_harness.revision);
         assert_eq!(admitted.digest, first_pin.digest);
         assert_eq!(admitted.binding_revision.get(), 1);
@@ -1383,11 +1460,11 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .await
         .unwrap();
     let fourth_ref = format!("{canonical}/t:4");
-    let observed: aw_control::TurnHarnessLookup = serde_json::from_value(
+    let observed: JobSnapshot = serde_json::from_value(
         control_result(
             client.peer(),
-            "aw_harnesses_for_turn",
-            serde_json::json!({"execution_ref": fourth_ref}),
+            "aw_jobs_get",
+            serde_json::json!({"ref": fourth_ref}),
         )
         .await,
     )
@@ -1398,8 +1475,19 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .expect("the next original Turn admits the selected native R2");
     assert_eq!(fourth_pin.revision, published.revision.as_str());
     assert_eq!(fourth_pin.binding_revision, 9);
-    assert_eq!(observed.execution_ref.as_str(), fourth_ref);
-    let admitted = observed.binding.unwrap();
+    let JobSnapshot::Snapshot {
+        value:
+            JobSnapshotValue::Turn {
+                job,
+                admitted_harness: aw_control::HarnessSelection::Bound(admitted),
+                ..
+            },
+        ..
+    } = observed
+    else {
+        panic!("missing fourth admission")
+    };
+    assert_eq!(job.execution_ref.as_str(), fourth_ref);
     assert_eq!(admitted.revision, published.revision);
     assert_eq!(admitted.binding_revision.get(), fourth_pin.binding_revision);
     assert_eq!(
@@ -1461,28 +1549,32 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         Err(Error::Conflict(_))
     ));
     let active_ref = format!("{canonical}/t:4");
-    let active: ObservationOutcome = serde_json::from_value(
+    let active: JobSnapshot = serde_json::from_value(
         control_result(
             client.peer(),
-            "aw_observations_read",
-            serde_json::json!({"target": active_ref, "after": null}),
+            "aw_jobs_get",
+            serde_json::json!({"ref": active_ref, "after": null}),
         )
         .await,
     )
     .unwrap();
-    let ObservationOutcome::Snapshot { cursor, .. } = active else {
+    let JobSnapshot::Snapshot {
+        version: cursor, ..
+    } = active
+    else {
         panic!("active Turn must be observable");
     };
     let peer = client.peer().clone();
-    let mut disconnected_watch = tokio::spawn(async move {
-        peer.call_tool_once(
-            CallToolRequestParams::new("aw_observations_watch").with_arguments(
-                serde_json::json!({"target": active_ref, "after": cursor.as_str(), "wait_ms": 3000})
+    let mut disconnected_watch =
+        tokio::spawn(async move {
+            peer.call_tool_once(
+            CallToolRequestParams::new("aw_jobs_get").with_arguments(
+                serde_json::json!({"ref": active_ref, "after": cursor.as_str(), "wait_ms": 3000})
                     .as_object().unwrap().clone(),
             ),
         )
         .await
-    });
+        });
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut disconnected_watch)
             .await
@@ -1597,7 +1689,11 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     );
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let (reader, writer) = tokio::io::split(server_io);
-    let server = aw_mcp::server::ControlServer::new(control).unwrap();
+    let server = aw_mcp::server::ControlServer::with_profile(
+        control,
+        aw_mcp::server::ExportProfile::Authoring,
+    )
+    .unwrap();
     let mut close_serving = tokio::spawn(server.serve(reader, writer));
     let client = ClientConfig::new(
         Default::default(),

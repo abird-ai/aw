@@ -9,3 +9,7 @@ license = "MIT"
 aw-client = { path = "../../crates/aw-client", version = "=0.15.0" }
 serde_json = { workspace = true }
 tokio = { version = "=1.48.0", features = ["rt", "macros"] }
+
+[dev-dependencies]
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
+tokio = { version = "=1.48.0", features = ["process", "signal", "time"] }

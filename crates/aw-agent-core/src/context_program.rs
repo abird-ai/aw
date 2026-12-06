@@ -5,7 +5,10 @@
 //! View, history or paid-work port. Native code remains trusted; this contract
 //! does not promise effect-freedom. The original Agent owns admission and limits.
 
-use crate::{ContextBlock, Error, InvocationIdentity, NativeToolInspection, Result, ToolSelection};
+use crate::{
+    validate_evidence_ref, ContextBlock, Error, EvidenceRef, InvocationIdentity,
+    NativeToolInspection, Result, ToolSelection,
+};
 use futures_util::FutureExt;
 use std::{future::Future, panic::AssertUnwindSafe, pin::Pin};
 
@@ -231,6 +234,71 @@ pub trait ContextProgram: Send + Sync {
         None
     }
     fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a>;
+}
+
+/// Prefer whole pending attachments from one exact ordered evidence list (e.g.
+/// a prepared plan's dependencies). A pin is a filter, never a disclosure grant.
+///
+/// Work backwards in the owner's capture order, skipping nonmatches and blocks
+/// whose complete UTF-8 text no longer fits. Emit the retained occurrences in
+/// capture order, including repeats. All others are **discarded at admission**,
+/// not deferred. An empty selection is valid. There is no clock or history scan.
+///
+/// The budget is for attachment bodies only. Labels, conversation, instructions
+/// and the final message budget remain the original Agent's responsibility.
+///
+/// ```
+/// # use aw_agent_core::{AgentBuilder, EvidenceRef, Result};
+/// use aw_agent_core::context_program::RecentPinnedContext;
+/// # fn configure(builder: AgentBuilder, reviewed_dependencies: Vec<EvidenceRef>) -> Result<AgentBuilder> {
+/// let notes = RecentPinnedContext::new(reviewed_dependencies, 4096)?;
+/// Ok(builder.context_program(notes))
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct RecentPinnedContext {
+    sources: Vec<EvidenceRef>,
+    max_text_bytes: usize,
+}
+
+impl RecentPinnedContext {
+    pub fn new(sources: Vec<EvidenceRef>, max_text_bytes: usize) -> Result<Self> {
+        if sources.is_empty() || sources.len() > crate::context::MAX_EVIDENCE_REFS {
+            return Err(Error::Limit(
+                "context recipe requires a bounded evidence pin",
+            ));
+        }
+        for source in &sources {
+            validate_evidence_ref(source)?;
+        }
+        if !(1..=crate::limits::MAX_CONTEXT_BYTES).contains(&max_text_bytes) {
+            return Err(Error::Limit("invalid pending context text budget"));
+        }
+        Ok(Self {
+            sources,
+            max_text_bytes,
+        })
+    }
+}
+
+impl ContextProgram for RecentPinnedContext {
+    fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
+        Box::pin(async move {
+            let mut remaining = self.max_text_bytes;
+            let (mut selected, mut discarded) = (Vec::new(), Vec::new());
+            for block in input.blocks().iter().rev() {
+                if block.sources == self.sources && block.text.len() <= remaining {
+                    remaining -= block.text.len();
+                    selected.push(block.node_id.clone());
+                } else {
+                    discarded.push(block.node_id.clone());
+                }
+            }
+            selected.reverse();
+            discarded.reverse();
+            ContextProjection::with_discarded(selected, discarded)
+        })
+    }
 }
 
 fn tool_scope(program: &dyn ContextProgram) -> Result<Option<&ToolSelection>> {

@@ -4,6 +4,11 @@
 //! but cannot supply identity, change the origin, or create a runtime. Transport
 //! IDs remain response correlation; operation keys reach original Store custody.
 
+#[cfg(feature = "model-tools")]
+pub mod model;
+#[cfg(feature = "harness")]
+mod paired;
+
 use super::{
     AgentCloseRuntime, AgentCreator, AgentExecutionOwner, Agents, CallContext, InputRuntime,
     ScopedCall, Service,
@@ -14,6 +19,12 @@ use aw_control::{
     InputSubmission, Request, Response, ResultValue, SystemDescription,
 };
 use std::{future::Future, pin::Pin, sync::Arc};
+
+const EVENT_METHODS: [aw_control::Method; 3] = [
+    aw_control::Method::EventsRead,
+    aw_control::Method::EventsSubscribe,
+    aw_control::Method::EventsPublish,
+];
 
 /// Trusted native installation capability bound to an existing caller and origin.
 ///
@@ -82,6 +93,7 @@ pub struct Control<R: ?Sized> {
     origin_agent_ref: AgentRef,
     origin_project_ref: String,
     runtime: Arc<R>,
+    job_listing: Option<Arc<dyn super::execution::TurnChildrenRuntime>>,
     creator: Option<Arc<dyn AgentCreator>>,
     harness_activator: Option<Arc<dyn HarnessActivator>>,
     closer: Option<Arc<dyn BoundAgentCloser>>,
@@ -97,6 +109,7 @@ impl<R: ?Sized> Clone for Control<R> {
             origin_agent_ref: self.origin_agent_ref.clone(),
             origin_project_ref: self.origin_project_ref.clone(),
             runtime: self.runtime.clone(),
+            job_listing: self.job_listing.clone(),
             creator: self.creator.clone(),
             harness_activator: self.harness_activator.clone(),
             closer: self.closer.clone(),
@@ -130,12 +143,14 @@ where
             &origin_project_ref,
         )?;
         service.agents().get(&context, ".")?;
+        let job_listing = runtime.clone().bind_job_listing(&service.store, &caller);
         Ok(Self {
             service,
             caller,
             origin_agent_ref,
             origin_project_ref,
             runtime,
+            job_listing,
             creator: None,
             harness_activator: None,
             closer: None,
@@ -161,6 +176,12 @@ where
             charge,
         });
         Ok(self)
+    }
+
+    /// Detach live finite Job listing from this endpoint and its future clones.
+    pub fn without_job_listing(mut self) -> Self {
+        self.job_listing = None;
+        self
     }
 
     /// Expose logical Sandbox listing through this Control's original Store.
@@ -232,6 +253,69 @@ where
         self.origin_agent_ref.as_str()
     }
 
+    /// Whether this endpoint is backed by the original persistent Store.
+    /// This is a capability check, not a grant to observe any receipt.
+    pub fn has_persistent_store(&self) -> bool {
+        self.service.store.directory().is_some()
+    }
+
+    /// Project one already settled trial in a single authorized Store snapshot.
+    /// Charges one read, not another submission. Case/arm and scorer release
+    /// belong to the trusted experiment host, not the holder of a Turn ref.
+    #[cfg(feature = "harness")]
+    pub fn settled_trial(
+        &self,
+        key: &aw_control::OperationKey,
+        execution: &aw_control::TurnRef,
+        model: &aw_control::inference::InferenceTargetRef,
+        expected_input: &str,
+    ) -> Result<crate::harness::evaluation::paired::SettledTrialProjection> {
+        self.scoped_context().read(|ctx| {
+            let facts = self.service.store.host_settled_trial(
+                ctx.caller,
+                ctx.current_agent_ref,
+                key,
+                execution,
+                model,
+                expected_input,
+            )?;
+            paired::project(key.clone(), execution, facts)
+        })
+    }
+
+    /// Read an original direct send and its Queue audit metadata in the bound
+    /// caller/origin namespace. An expected submission key also checks correlation
+    /// before publishing a handle. This read never resolves a live owner.
+    pub fn send_receipt_by_id(
+        &self,
+        request_id: &str,
+        expected_key: Option<&aw_control::OperationKey>,
+    ) -> std::result::Result<
+        Option<(aw_control::SendOperation, super::SendReceiptMetadata)>,
+        ControlError,
+    > {
+        self.scoped_context()
+            .read(|context| {
+                self.service
+                    .store
+                    .host_send_receipt_by_id(
+                        context.caller,
+                        context.current_agent_ref,
+                        request_id,
+                        expected_key,
+                    )?
+                    .map(|(agent_ref, receipt, metadata)| {
+                        let send = send_operation(agent_ref, receipt)?;
+                        send.receipt
+                            .validate()
+                            .map_err(|_| Error::Storage("invalid original direct send receipt"))?;
+                        Ok((send, metadata))
+                    })
+                    .transpose()
+            })
+            .map_err(|error| host_error(error, EffectState::NotStarted))
+    }
+
     /// Dispatch one already-decoded request through the original native APIs.
     ///
     /// Wire decoders must use the closed `aw_control` request schema and its
@@ -263,7 +347,7 @@ where
     pub async fn dispatch_async(&self, request: Request) -> Response {
         if !matches!(
             &request.call,
-            Call::ObservationsWatch(_) | Call::AgentsClose(_)
+            Call::JobsGet(_) | Call::EventsRead(_) | Call::AgentsClose(_)
         ) {
             return self.dispatch(request);
         }
@@ -272,18 +356,19 @@ where
             Err(error) => return Response::error(request.id, error),
         };
         let result = match &request.call {
-            Call::ObservationsWatch(params) => self
+            Call::EventsRead(params) => self
                 .service
-                .observations()
-                .watch(
-                    context,
-                    params.target.as_str(),
-                    params.after.as_str(),
-                    u64::from(params.wait_ms),
-                )
+                .events_with_runtime(self.runtime.event_runtime())
+                .read(context, params)
                 .await
-                .and_then(observation_outcome)
-                .map(ResultValue::ObservationsWatch)
+                .map(ResultValue::EventsRead)
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::JobsGet(params) => self
+                .service
+                .jobs()
+                .snapshot(context, params)
+                .await
+                .map(ResultValue::JobsGet)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::AgentsClose(params) => match &self.closer {
                 Some(closer) => closer
@@ -310,15 +395,26 @@ where
 
     fn enter(&self, request: &Request) -> std::result::Result<ScopedCall<'_>, ControlError> {
         request.validate().map_err(|_| invalid_request())?;
+        if EVENT_METHODS.contains(&request.method()) && !self.has_persistent_store() {
+            return Err(control_error(
+                ErrorCode::Unsupported,
+                "Portable Events require a persistent Store.",
+                EffectState::NotStarted,
+            ));
+        }
+        self.scoped_context()
+            .enter()
+            .map_err(|error| host_error(error, EffectState::NotStarted))
+    }
+
+    fn scoped_context(&self) -> ScopedCall<'_> {
         let origin = self.context();
-        let call = match &self.request_limits {
+        match &self.request_limits {
             Some(limits) => {
                 origin.for_request(&limits.stop, limits.deadline, limits.charge.as_ref())
             }
             None => ScopedCall::from(&origin),
-        };
-        call.enter()
-            .map_err(|error| host_error(error, EffectState::NotStarted))
+        }
     }
 
     fn finish(
@@ -372,6 +468,57 @@ where
         context: ScopedCall<'_>,
     ) -> std::result::Result<ResultValue, ControlError> {
         let agents = self.service.agents();
+        let prepare = |spec: aw_control::HarnessSpec| {
+            let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+            self.service
+                .harnesses()
+                .prepare(context, key.as_str(), spec)
+                .map(ResultValue::HarnessesPrepare)
+                .map_err(|error| host_error(error, EffectState::Unknown))
+        };
+        let register = |parent: &aw_control::TurnRef,
+                        condition: aw_control::sources::SourceCondition,
+                        wake| {
+            let handler = self
+                .runtime
+                .source_runtime()
+                .filter(|handler| {
+                    self.has_persistent_store()
+                        && handler.available(
+                            &self.caller,
+                            self.origin_agent_ref.as_str(),
+                            request.method(),
+                        )
+                })
+                .ok_or_else(|| {
+                    control_error(
+                        ErrorCode::Unsupported,
+                        "This host has no matching source driver.",
+                        EffectState::NotStarted,
+                    )
+                })?;
+            if parent.agent_ref() != self.origin_agent_ref.as_str() {
+                return Err(control_error(
+                    ErrorCode::InvalidArgument,
+                    "Source Turn differs from the bound Agent.",
+                    EffectState::NotStarted,
+                ));
+            }
+            let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+            context
+                .admit_port()
+                .map_err(|e| host_error(e, EffectState::NotStarted))?;
+            handler
+                .register(
+                    &self.caller,
+                    self.origin_agent_ref.as_str(),
+                    key,
+                    parent,
+                    &condition,
+                    wake,
+                )
+                .map_err(|e| host_error(e, EffectState::Unknown))
+        };
         let harness_available = self.service.harnesses().is_available();
         if !harness_available && needs_harness_store(request.method().as_str()) {
             return Err(control_error(
@@ -386,11 +533,37 @@ where
                     .get(context, ".")
                     .map_err(|error| host_error(error, EffectState::NotStarted))?;
                 let mut description = SystemDescription::baseline(self.origin_agent_ref.clone());
+                if self.has_persistent_store() {
+                    description
+                        .capabilities
+                        .methods
+                        .extend(EVENT_METHODS.map(|m| m.as_str().to_owned()));
+                }
+                if let Some(runtime) = self
+                    .runtime
+                    .source_runtime()
+                    .filter(|_| self.has_persistent_store())
+                {
+                    for method in [aw_control::Method::Alarm, aw_control::Method::FsWatch] {
+                        if runtime.available(&self.caller, self.origin_agent_ref.as_str(), method) {
+                            description
+                                .capabilities
+                                .methods
+                                .push(method.as_str().into());
+                        }
+                    }
+                }
                 if !harness_available {
                     description
                         .capabilities
                         .methods
                         .retain(|method| !needs_harness_store(method));
+                }
+                if self.job_listing.is_some() {
+                    description
+                        .capabilities
+                        .methods
+                        .push(aw_control::Method::JobsList.as_str().into());
                 }
                 if self.sandbox_list {
                     description
@@ -670,14 +843,8 @@ where
                     .map(ResultValue::HarnessesActivate)
                     .map_err(|error| host_error(error, EffectState::Unknown))
             }
-            Call::HarnessesPrepare(params) => {
-                let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
-                self.service
-                    .harnesses()
-                    .prepare(context, key.as_str(), params.definition.clone())
-                    .map(ResultValue::HarnessesPrepare)
-                    .map_err(|error| host_error(error, EffectState::Unknown))
-            }
+            Call::HarnessesPrepare(params) => prepare((**params).clone().into()),
+            Call::HarnessesPrepareDerived(params) => prepare((**params).clone().into()),
             Call::HarnessesList(params) => self
                 .service
                 .harnesses()
@@ -689,47 +856,6 @@ where
                 .harnesses()
                 .get(context, params.revision.as_str())
                 .map(|revision| ResultValue::HarnessesGet(Box::new(revision)))
-                .map_err(|error| host_error(error, EffectState::NotStarted)),
-            Call::HarnessesFork(params) => self
-                .service
-                .harnesses()
-                .fork(
-                    context,
-                    params.revision.as_str(),
-                    params.proposed_name.as_deref(),
-                )
-                .map(|definition| {
-                    ResultValue::HarnessesFork(Box::new(aw_control::ForkHarnessResult {
-                        revision: params.revision.clone(),
-                        definition,
-                    }))
-                })
-                .map_err(|error| host_error(error, EffectState::NotStarted)),
-            Call::HarnessesBinding(params) => self
-                .service
-                .harnesses()
-                .binding(context, params.agent_ref.as_str())
-                .and_then(|binding| {
-                    Ok(ResultValue::HarnessesBinding(
-                        aw_control::HarnessBindingLookup {
-                            agent_ref: params.agent_ref.clone(),
-                            binding: binding.map(harness_binding).transpose()?,
-                        },
-                    ))
-                })
-                .map_err(|error| host_error(error, EffectState::NotStarted)),
-            Call::HarnessesForTurn(params) => self
-                .service
-                .harnesses()
-                .for_turn(context, params.execution_ref.as_str())
-                .and_then(|binding| {
-                    Ok(ResultValue::HarnessesForTurn(
-                        aw_control::TurnHarnessLookup {
-                            execution_ref: params.execution_ref.clone(),
-                            binding: binding.map(harness_binding).transpose()?,
-                        },
-                    ))
-                })
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::HarnessesDiff(params) => self
                 .service
@@ -743,32 +869,66 @@ where
                     })
                 })
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
-            Call::JobsGet(params) => {
-                let observation = self
-                    .service
+            Call::JobsList(params) => {
+                let listing = self.job_listing.as_deref().ok_or_else(|| {
+                    control_error(
+                        ErrorCode::Unsupported,
+                        "This host has no bound finite Job listing owner.",
+                        EffectState::NotStarted,
+                    )
+                })?;
+                self.service
                     .jobs()
-                    .get(context, params.execution_ref.as_str())
-                    .and_then(|view| job_lookup(&params.execution_ref, view))
-                    .map_err(|error| host_error(error, EffectState::NotStarted))?;
-                Ok(ResultValue::JobsGet(observation))
+                    .list(context, params, listing)
+                    .map(ResultValue::JobsList)
+                    .map_err(|error| host_error(error, EffectState::NotStarted))
             }
-            Call::ObservationsRead(params) => self
-                .service
-                .observations()
-                .read(
-                    context,
-                    params.target.as_str(),
-                    params
-                        .after
-                        .as_ref()
-                        .map(aw_control::ObservationCursor::as_str),
-                )
-                .and_then(observation_outcome)
-                .map(ResultValue::ObservationsRead)
-                .map_err(|error| host_error(error, EffectState::NotStarted)),
-            Call::ObservationsWatch(_) => Err(control_error(
+            Call::JobsGet(params) if params.wait_ms > 0 => Err(control_error(
                 ErrorCode::Unsupported,
-                "Bounded observation waits require asynchronous dispatch.",
+                "Bounded job waits require asynchronous dispatch.",
+                EffectState::NotStarted,
+            )),
+            Call::JobsGet(params) => self
+                .service
+                .jobs()
+                .snapshot_now(context, params, aw_store::SnapshotContent::Full)
+                .map(ResultValue::JobsGet)
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::Alarm(params) => register(
+                &params.turn,
+                aw_control::sources::SourceCondition::Alarm {
+                    at: params.at.get(),
+                },
+                params.wake,
+            )
+            .map(ResultValue::Alarm),
+            Call::FsWatch(params) => {
+                register(&params.turn, params.watch.clone().into(), params.wake)
+                    .map(ResultValue::FsWatch)
+            }
+            Call::EventsSubscribe(params) => self
+                .service
+                .events_with_runtime(self.runtime.event_runtime())
+                .subscribe(
+                    context,
+                    request.operation_key.as_ref().ok_or_else(invalid_request)?,
+                    params,
+                )
+                .map(|receipt| ResultValue::EventsSubscribe(Box::new(receipt)))
+                .map_err(|e| host_error(e, EffectState::Unknown)),
+            Call::EventsPublish(params) => self
+                .service
+                .events_with_runtime(self.runtime.event_runtime())
+                .publish(
+                    context,
+                    request.operation_key.as_ref().ok_or_else(invalid_request)?,
+                    params,
+                )
+                .map(|receipt| ResultValue::EventsPublish(Box::new(receipt)))
+                .map_err(|e| host_error(e, EffectState::Unknown)),
+            Call::EventsRead(_) => Err(control_error(
+                ErrorCode::Unsupported,
+                "Event reads require asynchronous dispatch.",
                 EffectState::NotStarted,
             )),
             Call::OperationsGet(params) => {
@@ -797,24 +957,29 @@ where
                         params.expected_revision.map(DecimalU64::get),
                         self.runtime.as_ref(),
                     )
-                    .map(input_submission)
+                    .map(InputSubmission::from)
                     .map(ResultValue::AgentsSend)
                     .map_err(|error| host_error(error, EffectState::Unknown))
             }
             Call::JobsCancel(params) => {
                 let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
-                self.service
-                    .jobs()
-                    .cancel(
-                        context,
-                        key.as_str(),
-                        params.execution_ref.as_str(),
-                        params.expected_revision.map(DecimalU64::get),
-                        self.runtime.as_ref(),
-                    )
-                    .map(cancel_receipt)
-                    .map(ResultValue::JobsCancel)
-                    .map_err(|error| host_error(error, EffectState::Unknown))
+                let jobs = self.service.jobs();
+                match &params.target {
+                    aw_control::CancellableJobRef::Turn(turn) => jobs
+                        .cancel(
+                            context,
+                            key.as_str(),
+                            turn.as_str(),
+                            params.expected_revision.map(DecimalU64::get),
+                            self.runtime.as_ref(),
+                        )
+                        .and_then(|receipt| cancel_receipt(turn.agent_ref(), receipt)),
+                    aw_control::CancellableJobRef::Source(job) => {
+                        jobs.cancel_source(context, key.as_str(), job, params.expected_revision)
+                    }
+                }
+                .map(ResultValue::JobsCancel)
+                .map_err(|error| host_error(error, EffectState::Unknown))
             }
         }
     }
@@ -942,43 +1107,49 @@ fn job_lookup(
     })
 }
 
-fn observation_outcome(
+pub(super) fn job_snapshot(
     outcome: aw_store::ObservationOutcome,
-) -> Result<aw_control::ObservationOutcome> {
-    let cursor = |value| {
-        aw_control::ObservationCursor::new(value)
-            .map_err(|_| Error::Storage("original observation has an invalid cursor"))
-    };
+) -> Result<aw_control::JobSnapshot> {
+    use aw_control::{JobSnapshot, JobSnapshotValue, JobVersion};
+    let version =
+        |value| JobVersion::new(value).map_err(|_| Error::Storage("invalid stored job version"));
     Ok(match outcome {
-        aw_store::ObservationOutcome::Snapshot {
-            cursor: token,
-            value,
-        } => {
+        aw_store::ObservationOutcome::Snapshot { cursor, value } => {
             let value = match value {
-                aw_store::ObservationValue::Agent(snapshot) => {
-                    aw_control::ObservationValue::Agent(agent_view(snapshot)?)
-                }
+                aw_store::ObservationValue::Source(job) => JobSnapshotValue::Source { job },
+                aw_store::ObservationValue::Agent {
+                    agent,
+                    activity,
+                    selected_harness,
+                } => JobSnapshotValue::Agent {
+                    agent: agent_view(agent)?,
+                    activity,
+                    selected_harness,
+                },
                 aw_store::ObservationValue::Turn {
                     execution_ref,
                     observation,
+                    activity,
+                    admitted_harness,
                 } => {
-                    let reference = aw_control::TurnRef::new(execution_ref).map_err(|_| {
-                        Error::Storage("original observation has an invalid Turn ref")
-                    })?;
-                    aw_control::ObservationValue::Turn(job_lookup(&reference, observation)?)
+                    let reference = aw_control::TurnRef::new(execution_ref)
+                        .map_err(|_| Error::Storage("invalid stored Turn ref"))?;
+                    JobSnapshotValue::Turn {
+                        job: job_lookup(&reference, observation)?,
+                        activity,
+                        admitted_harness,
+                    }
                 }
             };
-            aw_control::ObservationOutcome::Snapshot {
-                cursor: cursor(token)?,
+            JobSnapshot::Snapshot {
+                version: version(cursor)?,
                 value,
             }
         }
-        aw_store::ObservationOutcome::Unchanged { cursor: token } => {
-            aw_control::ObservationOutcome::Unchanged {
-                cursor: cursor(token)?,
-            }
-        }
-        aw_store::ObservationOutcome::Stale => aw_control::ObservationOutcome::Stale,
+        aw_store::ObservationOutcome::Unchanged { cursor } => JobSnapshot::Unchanged {
+            version: version(cursor)?,
+        },
+        aw_store::ObservationOutcome::Stale => JobSnapshot::Stale,
     })
 }
 
@@ -1079,40 +1250,42 @@ fn needs_harness_store(method: &str) -> bool {
     method.starts_with("harnesses.")
 }
 
-fn harness_binding(binding: aw_store::HarnessBinding) -> Result<aw_control::HarnessBinding> {
-    let binding = aw_control::HarnessBinding {
-        agent_ref: AgentRef::new(binding.agent_ref)
-            .map_err(|_| Error::Storage("invalid stored harness Agent"))?,
-        revision: aw_control::HarnessRevisionRef::new(binding.revision)
-            .map_err(|_| Error::Storage("invalid stored harness revision"))?,
-        digest: binding.digest,
-        binding_revision: DecimalU64::new(binding.binding_revision),
-    };
-    binding
-        .validate()
-        .map_err(|_| Error::Storage("invalid stored harness binding"))?;
-    Ok(binding)
+fn send_operation(
+    agent_ref: String,
+    receipt: aw_store::ActorQueueView,
+) -> Result<aw_control::SendOperation> {
+    Ok(aw_control::SendOperation {
+        agent_ref: AgentRef::new(agent_ref)
+            .map_err(|_| Error::Storage("original operation has an invalid Agent ref"))?,
+        receipt: receipt.into(),
+    })
 }
 
 fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control::OperationView> {
     match receipt {
-        aw_store::HostOperationReceipt::Send { agent_ref, receipt } => Ok(
-            aw_control::OperationView::AgentsSend(aw_control::SendOperation {
-                agent_ref: AgentRef::new(agent_ref)
-                    .map_err(|_| Error::Storage("original operation has an invalid Agent ref"))?,
-                receipt: input_submission(receipt),
-            }),
-        ),
+        aw_store::HostOperationReceipt::Send { agent_ref, receipt } => {
+            send_operation(agent_ref, receipt).map(aw_control::OperationView::AgentsSend)
+        }
         aw_store::HostOperationReceipt::Cancel { agent_ref, receipt } => {
-            let execution_ref =
-                aw_control::TurnRef::new(format!("{}/t:{}", agent_ref, receipt.turn_id))
-                    .map_err(|_| Error::Storage("original operation has an invalid Turn ref"))?;
-            Ok(aw_control::OperationView::JobsCancel(
-                aw_control::CancelOperation {
-                    execution_ref,
-                    receipt: cancel_receipt(receipt),
-                },
-            ))
+            cancel_receipt(&agent_ref, receipt).map(aw_control::OperationView::JobsCancel)
+        }
+        aw_store::HostOperationReceipt::SourceCancel { request_id, job } => {
+            source_cancel_receipt(request_id, job).map(aw_control::OperationView::JobsCancel)
+        }
+        aw_store::HostOperationReceipt::SourceRegister(job) => Ok(match &job.condition {
+            aw_control::sources::SourceCondition::Alarm { .. } => {
+                aw_control::OperationView::Alarm(job)
+            }
+            aw_control::sources::SourceCondition::File(_)
+            | aw_control::sources::SourceCondition::Changes(_) => {
+                aw_control::OperationView::FsWatch(job)
+            }
+        }),
+        aw_store::HostOperationReceipt::EventsSubscribe(update) => {
+            Ok(aw_control::OperationView::EventsSubscribe(update))
+        }
+        aw_store::HostOperationReceipt::EventsPublish(publication) => {
+            Ok(aw_control::OperationView::EventsPublish(publication))
         }
         aw_store::HostOperationReceipt::HarnessPrepare(receipt) => {
             Ok(aw_control::OperationView::HarnessesPrepare(receipt))
@@ -1134,6 +1307,7 @@ fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control:
         aw_store::HostOperationReceipt::Create(receipt) => Ok(
             aw_control::OperationView::AgentsCreate(aw_control::CreateAgentReceipt {
                 request_id: receipt.request_id,
+                initial_input: receipt.initial_input,
                 state: match receipt.state {
                     aw_store::AgentCreateState::Prepared => aw_control::AgentCreateState::Prepared,
                     aw_store::AgentCreateState::Applied => aw_control::AgentCreateState::Applied,
@@ -1185,26 +1359,13 @@ fn create_request(request: &aw_control::CreateAgentRequest) -> aw_store::AgentCr
     }
 }
 
-fn input_submission(receipt: aw_store::ActorQueueView) -> InputSubmission {
-    InputSubmission {
+fn cancel_receipt(agent_ref: &str, receipt: aw_store::AgentCancelReceipt) -> Result<CancelReceipt> {
+    let target = aw_control::TurnRef::new(format!("{agent_ref}/t:{}", receipt.turn_id))
+        .map_err(|_| Error::Storage("invalid stored cancellation target"))?
+        .into();
+    Ok(CancelReceipt {
         request_id: receipt.request_id,
-        state: match receipt.state {
-            aw_store::QueueState::Pending => aw_control::QueueState::Pending,
-            aw_store::QueueState::Claimed => aw_control::QueueState::Claimed,
-            aw_store::QueueState::Accepted => aw_control::QueueState::Accepted,
-            aw_store::QueueState::Settled => aw_control::QueueState::Settled,
-            aw_store::QueueState::Deleted => aw_control::QueueState::Deleted,
-            aw_store::QueueState::Inspected => aw_control::QueueState::Inspected,
-        },
-        revision: receipt.revision.into(),
-        turn_id: receipt.turn_id.map(Into::into),
-    }
-}
-
-fn cancel_receipt(receipt: aw_store::AgentCancelReceipt) -> CancelReceipt {
-    CancelReceipt {
-        request_id: receipt.request_id,
-        turn_id: receipt.turn_id.into(),
+        target,
         state: match receipt.state {
             aw_store::ActorControlState::Prepared => aw_control::ControlState::Prepared,
             aw_store::ActorControlState::Applied => aw_control::ControlState::Applied,
@@ -1212,7 +1373,30 @@ fn cancel_receipt(receipt: aw_store::AgentCancelReceipt) -> CancelReceipt {
             aw_store::ActorControlState::Unknown => aw_control::ControlState::Unknown,
             aw_store::ActorControlState::Inspected => aw_control::ControlState::Inspected,
         },
-    }
+    })
+}
+
+pub(super) fn source_cancel_receipt(
+    request_id: String,
+    job: aw_store::SourceJob,
+) -> Result<CancelReceipt> {
+    let target = aw_control::SourceJobRef::new(job.job_ref)
+        .map_err(|_| Error::Storage("invalid stored source job target"))?
+        .into();
+    let state = match job.state {
+        aw_store::SourceJobState::Cancelled => aw_control::ControlState::Applied,
+        aw_store::SourceJobState::Completed | aw_store::SourceJobState::Failed => {
+            aw_control::ControlState::Rejected
+        }
+        aw_store::SourceJobState::Waiting => {
+            return Err(Error::Storage("unsettled source cancellation receipt"))
+        }
+    };
+    Ok(CancelReceipt {
+        target,
+        request_id,
+        state,
+    })
 }
 
 fn control_error(

@@ -11,14 +11,58 @@ With the root product's `mcp-server` feature enabled (included in `full`):
 
 ```sh
 aw mcp serve --stdio --mcp-profile authoring
+aw mcp serve --stdio --mcp-profile inspect --session-id SESSION_ID
+aw mcp serve --stdio --mcp-profile tasks --session-id SESSION_ID
 ```
 
 The command accepts AW's existing provider and local target options and requires
-durable SQLite state. `--stdio` is explicit; `authoring` is the current default
-profile. Stdout carries MCP messages and diagnostics use stderr. Existing
+durable SQLite state. `--stdio` is explicit; `work` is the default profile. It selects discovery, Agent get/send, Jobs list/get/cancel, Events and receipt lookup.
+Select `--mcp-profile harness` to add the available harness tools, or `--mcp-profile authoring` for every supported Control method. Stdout carries MCP messages and diagnostics use stderr. Existing
 MCP-client inspection commands remain separate.
 
-The CLI moves its already-built, journaled root Agent into a bound Queue driver.
+`inspect` exports only the following reads, and only when the bound Control
+supports them:
+
+- `system.describe`, `agents.get`, `agents.list`, `agents.access.list`, `sandboxes.list`
+- `inputs.list`, `inputs.read`, `jobs.list`, `jobs.get`, `operations.get`, `events.read`
+- `harnesses.list`, `harnesses.get`, `harnesses.diff`
+
+`tools/list` is the tool catalog for this connection. `aw_system_describe` intentionally
+returns the original Control description, **not** the filtered MCP catalog; a
+method named there may be unavailable over MCP. Calling an unlisted tool, even
+by its correct name, is refused before its AW arguments are decoded. Current
+Store permissions still apply to every listed read.
+
+### Inspect the bound origin as a resource
+
+On an `inspect` connection, `resources/list` advertises fixed addresses, not Agent
+titles, IDs or contents. Read an advertised URI with `resources/read`:
+
+| URI | JSON text returned under current authority |
+|---|---|
+| `aw://origin/agent` | The same `AgentView` as `agents.get` on the bound origin. |
+| `aw://origin/job` | The bound Agent’s `jobs.get` snapshot, including its visible harness selection. |
+
+For example, `resources/read` with `{"uri":"aw://origin/agent"}` returns one
+`application/json` text entry. Parse `contents[0].text` as JSON. No arguments
+select a caller or another Agent. Each read goes back to the owner. A URI
+from an earlier listing is not a grant; after loss of View the read returns
+an error with no contents. MCP 2026 responses use `ttlMs: 0` and
+`cacheScope: "private"`; older clients must issue a new read for current state.
+There are no URI templates, subscriptions or resource writes. The `work`, `harness` and `authoring` profiles expose tools.
+
+`inspect` makes the **MCP calls** read-only, not the CLI's durable host
+initialization. Startup opens the ordinary SQLite owner and, without
+`--session-id` or `--session-resume`, creates a Session. Selecting an existing
+Session avoids that creation but is not a write-free database open: owner
+registration can, for example, reconcile retained legacy event inputs into
+the Queue. Standalone `aw mcp serve --stdio --mcp-profile inspect` opens the Store
+without a live finite Job manager, so its catalog omits `aw_jobs_list`. An embedded
+`inspect` connection to a live Control can list a Turn's published finite Jobs.
+Inspect installs no root Queue driver, wake or harness activator;
+it does not claim or execute pending root work.
+
+With `work`, `harness`, `authoring` or `tasks`, the CLI moves its already-built, journaled root Agent into a bound Queue driver.
 It retains the original owner, tools, journal and provider selection. Startup
 attaches the driver without an automatic wake. A fresh send or explicit native
 Router wake signals it through the existing owner route. A same-key send replay
@@ -30,6 +74,42 @@ harness candidate authoring. Candidates can be prepared, inspected, forked and
 compared while the host runs. Hosts can explicitly adopt a frozen native candidate and expose its binding.
 A host with an adopted Agent and bound native activator can also offer live replacement.
 Remote HTTP serving, Tasks, resources and prompts are outside this profile.
+
+### Submission Tasks (local stdio, MCP 2026-07-28 only)
+
+[Runnable external Rust client: submit, poll and recover a lost reply](../../examples/sdk-mcp-tasks/README.md).
+
+`--mcp-profile tasks` exports four tools: `aw_agents_send`, `aw_operations_get`,
+`aw_jobs_get` and `aw_jobs_cancel`. Like authoring, the CLI starts the original
+Queue driver. Use this profile only to submit/control real work. It requires a
+persistent Store; it does not expose harness authoring or inspect resources.
+
+Use `server/discover` and declare `extensions: {"io.modelcontextprotocol/tasks": {}}`
+in the **current request's** client capabilities. A negotiated `aw_agents_send`
+submits once under the supplied `operation_key`, then reads its original durable
+receipt before returning `resultType: "task"`. Without the extension, the same
+tool returns the ordinary submission receipt. The 2025 initialize protocol is
+not supported by this profile; it remains supported by authoring and inspect.
+
+- Poll `tasks/get` using the returned opaque `taskId`. Reconnect to the **same
+  Store, caller and origin**. Every read rechecks access; the ID is not a grant.
+  After a lost reply use `aw_operations_get` with the original key. An exact
+  replay can recover the same handle; do not choose a new key to recover work.
+- Pending, claimed and accepted Queue entries are `working`. Settled or
+  inspected entries are `completed` with the original tool's **submission
+  receipt**, not a Turn answer. Inspected is not proof of success or zero usage.
+  A deleted pending entry is `cancelled`. Use `aw_jobs_get` on the exact Turn for
+  execution status, answer, attachment and uncertainty.
+- `tasks/cancel` is cooperative. With an allocated, unsettled Turn it requests
+  cancellation through the original `jobs.cancel` owner, using the same
+  cancellation key on retries (the 64 hex digits after `ho_` in the Queue
+  request ID). No Turn yet, or already terminal: acknowledgement only. No
+  deferred cancellation. Neither acknowledgement nor disconnect proves termination.
+- No in-task input requests. `tasks/update` acknowledges a known accessible
+  task but ignores unmatched responses; it cannot send Input. No task list,
+  notifications, saved results or background polling. Times come from Queue
+  audit facts. No separate Task expiry (`ttlMs: null`); original custody and
+  current permissions are still required.
 
 ## Embed the server
 
@@ -55,7 +135,10 @@ where
 For supplied asynchronous streams, use
 `ControlServer::new(control)?.serve(reader, writer).await`. The reader and
 writer implement Tokio's `AsyncRead` / `AsyncWrite`, respectively, plus
-`Send + Unpin + 'static`.
+`Send + Unpin + 'static`. `ControlServer::new` and `serve_stdio` default to
+`work`. For explicit inspection use `ControlServer::with_profile(control,
+ExportProfile::Inspect)` or `serve_stdio_with_profile(control, ExportProfile::Inspect)`
+from `aw_mcp::server`.
 
 Construction checks discovery and opens no transport or Agent. The adapter uses
 the Control's trusted caller and Agent origin. Every operation passes through
@@ -79,12 +162,15 @@ driver requests stop but does not join it.
 Discovery selects the supported methods from the shared typed catalog. Creation
 and close appear only when the host supplies the corresponding trusted capability.
 Harness discovery and authoring require a persistent Store.
+The authoring profile exposes `aw_alarm` when the bound owner advertises it.
+Its returned Job ref is accepted by `aw_jobs_get` and `aw_jobs_cancel`.
 
 | MCP tool | AW method | Write identity |
 |---|---|---|
 | `aw_system_describe` | `system.describe` | Read |
 | `aw_agents_get` | `agents.get` | Read |
 | `aw_agents_list` | `agents.list` | Read |
+| `aw_sandboxes_list` | `sandboxes.list` | Read logical metadata; requires the bound list capability |
 | `aw_agents_create` | `agents.create` | Required operation key |
 | `aw_agents_close` | `agents.close` | Required expected revision |
 | `aw_agents_edit` | `agents.edit` | Required expected revision |
@@ -98,19 +184,20 @@ Harness discovery and authoring require a persistent Store.
 | `aw_inputs_edit` | `inputs.edit` | Operation key and expected plan revision |
 | `aw_inputs_delete` | `inputs.delete` | Operation key and expected plan revision |
 | `aw_inputs_send` | `inputs.send` | Operation key and expected plan revision |
+| `aw_alarm` | `alarm` | Register a one-shot deadline with an operation key, issuing Turn and `at` in UTC Unix milliseconds (decimal string). Requires a clock driver. |
+| `aw_fs_watch` | `fs.watch` | Register a scoped file condition with `until`, or a directory change stream with `on` and optional `recursive`. The stream receipt supplies the Event subject and starting checkpoint. |
+| `aw_events_read` | `events.read` | Read retained facts from a caller-owned checkpoint, including authorized file changes |
+| `aw_events_subscribe` | `events.subscribe` | Keyed future delivery to an authorized recipient Agent |
+| `aw_events_publish` | `events.publish` | Keyed custom marker publication from an authorized Agent |
 | `aw_harnesses_prepare` | `harnesses.prepare` | Required operation key |
 | `aw_harnesses_list` | `harnesses.list` | Read a page of private candidate metadata |
 | `aw_harnesses_get` | `harnesses.get` | Read immutable candidate |
-| `aw_harnesses_fork` | `harnesses.fork` | Read editable definition value |
 | `aw_harnesses_diff` | `harnesses.diff` | Read semantic difference |
-| `aw_harnesses_binding` | `harnesses.binding` | Read exact Agent selection or explicit null |
-| `aw_harnesses_for_turn` | `harnesses.for_turn` | Read the binding recorded at admission for an exact local Turn |
 | `aw_harnesses_activate` | `harnesses.activate` | Operation key and expected binding; requires a bound activator |
+| `aw_jobs_list` | `jobs.list` | Read direct published finite Jobs of an exact Turn. Supply `ref`, `limit` (1–64) and an optional continuation `cursor`. |
 | `aw_jobs_get` | `jobs.get` | Read |
 | `aw_jobs_cancel` | `jobs.cancel` | Required operation key |
 | `aw_operations_get` | `operations.get` | Lookup by original operation key |
-| `aw_observations_read` | `observations.read` | Repeatable snapshot |
-| `aw_observations_watch` | `observations.watch` | Bounded observation wait |
 
 Tool arguments are flat original method parameters. For example, the arguments
 to `aw_agents_send` are:
@@ -163,9 +250,15 @@ Applied, Rejected or Unknown original custody. An uncertain control is inspected
 before any further action. Same-key Send replay never resolves or wakes a live
 runtime; accepted publication does not establish Turn completion.
 
+## Follow durable Events
+
+Use `aw_events_read` with an absolute subject selector and `after: "now"` for future markers or `after: "earliest"` for retained history. Each start returns an immediate empty page with a concrete `next` checkpoint. Save it before requesting a page. Pass it directly as `after` and optionally supply a bounded `wait_ms`. Persist each returned `next` with the page’s local effects. A lost response can be retried from the saved checkpoint under current authority. Stale or expired checkpoints require an explicit new baseline and reconciliation.
+
+`aw_events_subscribe` takes `recipient_ref`, an absolute subject selector, `enabled`, and a stable `operation_key`. Optional `once: true` releases the subscription when the recipient durably accepts its first matching EventInput. Replaying the same key returns the original receipt. A fresh key can rearm the subscription for future events. `aw_events_publish` takes an exact custom Agent subject such as `d:local.i:alice.p:repo.a:root.e:#ready` and its own `operation_key`. This host profile publishes payload-free markers. Recover either mutation with `aw_operations_get` on the original key.
+
 ## Compose durable harness candidates
 
-`aw_harnesses_prepare` accepts a bounded `definition` and an `operation_key`.
+`aw_harnesses_prepare` accepts a stable `operation_key` and either a complete bounded `definition` or an exact base revision and typed edits, for example `{"operation_key":"review-v2","from":"<revision>","changes":{"append_instruction":"Cite the source."}}`. Edits can also change the name or limits, or repin a declared component revision.
 It returns the original `request_id`, opaque `revision`, canonical `digest`
 and `scope_agent_ref`. The definition uses exact component references, ordered
 instructions, typed settings and existing Budget limits. Schema and semantic
@@ -178,10 +271,7 @@ for the bound Agent, including inactive revisions. Optionally select one authori
 `digest`. To continue, pass `next_after` as `after` with the same scope; null
 means no more candidates. The page limit is 1–128.
 
-`aw_harnesses_get` reads an immutable revision. `aw_harnesses_fork` accepts
-a revision and optional `proposed_name`, returning a local editable definition
-without creating a draft. `aw_harnesses_diff` compares exact `before` and
-`after` revisions and returns changed fields, setting keys and components.
+`aw_harnesses_get` reads an immutable revision. `aw_harnesses_prepare` with `from` and `changes` derives a new revision. `aw_harnesses_diff` compares exact revisions and returns changed fields, setting keys and components.
 
 Candidates are private to their stable owner in the verified Project. Current
 Project membership and access to both the bound Agent and original Agent are
@@ -191,19 +281,14 @@ prepare replay and `aw_operations_get` recover the original compact receipt
 without running code or requiring payload decryption.
 
 Definitions are bounded at 128 KiB. The same MCP result budget includes response
-overhead, so a near-ceiling get/fork may return LimitExceeded; use the original
+overhead, so a near-ceiling get may return LimitExceeded; use the original
 control/attached SDK path for complete inspection. Results are never truncated.
 Reopening restores durable metadata without starting execution. If a host has
 explicitly adopted a candidate, its exact native preparation must be restored
 before further Turns.
 
-`aw_harnesses_binding` accepts `agent_ref` and returns that Agent plus a required
-`binding` field: null for unbound Agents, otherwise the exact Agent, candidate
-revision, digest and positive decimal-string binding revision. Current candidate
-privacy and Agent access apply. This is a selection read; it neither activates
-code nor asserts executable readiness. For historical inspection, pass an exact
-`execution_ref` to `aw_harnesses_for_turn`. Its required `binding` field is null
-if no selection was recorded, never a fallback to the Agent’s current binding.
+`aw_jobs_get` returns the Agent’s selected revision or the Turn’s admission-time revision. The selection reports `unavailable` when the caller lacks candidate visibility.
+
 Initial adoption belongs to the native host through `Service::harnesses().bind_native`.
 
 ## Close through the original lifecycle owner
@@ -217,7 +302,7 @@ already binds its original `HostAgentClose`.
 `closing` or `closed`. Current-Agent close waits for the original Turn and
 finite work to settle and retires pending input; routed close can return
 `closing` while its original controller finishes. Use `aw_agents_get` or
-observation read/watch to inspect progress.
+`aw_jobs_get` with the previous version to inspect progress.
 
 Close is a CAS write with no operation key. After a lost reply, inspect state
 and choose an observed revision for any explicit further close. An entered
@@ -228,20 +313,7 @@ an entered close future through settlement.
 
 ## Read and watch current state
 
-`aw_observations_read` accepts a canonical Agent or exact Turn as `target`.
-Omit `after` for the current snapshot and an opaque cursor. To observe a
-difference, pass that cursor as `after`; `aw_observations_watch` additionally
-requires `wait_ms` in 0..30000.
-
-Both tools return `snapshot`, `unchanged` or `stale`. A snapshot's value is
-the same public Agent or exact-Turn projection used by the existing get tools.
-A stale cursor requires a deliberate fresh read without `after`.
-
-Cursors validate previously observed state and never consume events. Retrying
-the same read after a lost reply does not skip the change. Each call rechecks
-current origin, target and source authority; the cursor grants none. Intermediate
-states may coalesce. Existing Store wake hints accelerate waiting, with a final
-durable read covering missed hints at the deadline.
+`aw_jobs_get` accepts a canonical `ref`. Omit `after` for the current snapshot and its opaque `version`. Send that version as `after` to compare. Add `wait_ms` (up to 30000) to wait for a change. The response has `status` of `snapshot`, `unchanged` or `stale`. A stale version calls for a fresh baseline. The owner rechecks current authority and reads the public value and its visible binding in one transaction. Intermediate changes may coalesce.
 
 At most eight watches run concurrently. They use async waiting and release their
 slots on cancellation or disconnect. Detaching a watch does not cancel a Turn,
@@ -269,13 +341,13 @@ expected revision.
 ## Protocol and lifecycle bounds
 
 The server uses the official rmcp 3.5.0 SDK and supports MCP **2026-07-28** and
-**2025-11-25**, advertising tools only.
+**2025-11-25** (Tasks profile: 2026 only). Authoring advertises tools only; inspect also advertises resources when a bound-origin read is available.
 
 | Boundary | Limit |
 |---|---|
 | Incoming MCP frame | 200 KiB |
 | Original AW control request | 192 KiB |
-| Serialized complete tool result | 128 KiB |
+| Serialized complete tool or resource read result | 128 KiB |
 | Concurrent native calls, including entered async close | 16 |
 | Concurrent observation watches | 8 |
 | Outstanding transport request IDs | 16 |
@@ -290,7 +362,7 @@ Duplicate live IDs or a full window close the connection. Reconnect and keep
 original operation keys when inspecting previously accepted work. The separate
 native-call bound continues to hold after an MCP waiter is cancelled.
 
-EOF detaches observation watches and drains entered Control calls, including close. The CLI then stops
+EOF detaches observation watches and drains entered Control calls, including close. The authoring CLI then stops
 new root Queue claims, lets the already-admitted Turn finish through its original
 owner, joins the root driver and withdraws only that owner's live route. Driver
 stop is not Agent close: remaining Pending input stays durable and an open Agent

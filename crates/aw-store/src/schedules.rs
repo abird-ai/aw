@@ -45,6 +45,8 @@ pub struct PipelineScheduleInfo {
     pub generation: u64,
     pub next_due_at: i64,
     pub next_occurrence_no: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_subject: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +62,8 @@ pub struct PipelineScheduleOccurrenceInfo {
     pub request_id: String,
     pub pipeline_run_id: Option<String>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_status: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +164,20 @@ fn schedule_row(c: &Connection, user: &str, selector: &str) -> Result<PipelineSc
     };
     let input = String::from_utf8(input)
         .map_err(|_| Error::Storage("stored schedule input is not UTF-8"))?;
+    let route: Option<String> = db(c
+        .query_row(
+            "SELECT agent_ref FROM pipeline_schedule_event_routes WHERE schedule_id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional())?;
+    let event_subject = route
+        .map(|agent| {
+            aw_control::events::EventSubject::from_resource_ref(&agent, &id)
+                .map(|subject| subject.as_str().to_owned())
+                .map_err(|_| Error::Storage("invalid schedule Event route"))
+        })
+        .transpose()?;
     Ok(PipelineScheduleInfo {
         id,
         name,
@@ -173,6 +191,7 @@ fn schedule_row(c: &Connection, user: &str, selector: &str) -> Result<PipelineSc
         generation: generation as u64,
         next_due_at,
         next_occurrence_no: next_occurrence_no as u64,
+        event_subject,
     })
 }
 
@@ -222,6 +241,13 @@ fn occurrence_row(c: &Connection, id: &str) -> Result<PipelineScheduleOccurrence
         request_id,
         pipeline_run_id,
         reason,
+        event_status: db(c
+            .query_row(
+                "SELECT status FROM pipeline_schedule_event_facts WHERE occurrence_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional())?,
     })
 }
 
@@ -315,6 +341,78 @@ fn schedule_has_active_occurrence(c: &Connection, schedule_id: &str) -> Result<b
     }
 }
 
+// Bind recurring publication to the selected Agent and its exact current authority.
+fn schedule_event_authority(
+    c: &Connection,
+    actor: &PrincipalId,
+    agent_ref: &str,
+) -> Result<([u8; 32], u64, u64)> {
+    let (session, branch) = agent_owner::key_for_ref(c, agent_ref)?;
+    let key = agent_owner::AgentKey::new(&session, &branch);
+    if agent_owner::canonical_ref(c, key)? != agent_ref
+        || agent_owner::lifecycle(c, key)?.0 != "open"
+    {
+        return Err(Error::Denied(
+            "schedule requires an open canonical Event Agent",
+        ));
+    }
+    let permission =
+        agent_owner::authorize_permission(c, actor, key, agent_owner::AgentPermission::Control)?;
+    let generation = store_scope::StoreScope::load(c)?.restore_generation();
+    let writer = workspace_writer::require_workspace_writer_for_session(c, &session)?.writer_epoch;
+    Ok((permission.access_generation, generation, writer))
+}
+
+fn emit_occurrence(
+    c: &Connection,
+    actor: &PrincipalId,
+    schedule: &PipelineScheduleInfo,
+    occurrence: &str,
+    skipped: bool,
+) -> Result<bool> {
+    let Some(subject) = &schedule.event_subject else {
+        return Ok(false);
+    };
+    let event = aw_control::events::EventSubject::parse(subject)
+        .map_err(|_| Error::Storage("invalid schedule Event"))?;
+    let saved: ([u8;32],u64,u64) = db(c.query_row(
+        "SELECT access_generation,restore_generation,writer_epoch FROM pipeline_schedule_event_routes WHERE schedule_id=?1", [&schedule.id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+    ))?;
+    let allowed = match schedule_event_authority(c, actor, event.source_ref()) {
+        Ok(current) => current == saved,
+        Err(Error::Denied(_) | Error::Conflict(_)) => false,
+        Err(error) => return Err(error),
+    };
+    let status = if allowed {
+        let data = serde_json::json!({"occurrence":schedule.next_occurrence_no.to_string(),"skipped":skipped});
+        let revision = event_source::emit_system_events(
+            c,
+            event.source_ref(),
+            actor,
+            None,
+            &[event_source::SystemEvent {
+                name: event.event_name(),
+                data: Some(&data),
+            }],
+            None,
+        )?
+        .ok_or(Error::Storage("schedule Event owner unavailable"))?;
+        agent_job_events::advance_legacy_revision_without_delivery_in(
+            c,
+            event.source_ref(),
+            revision,
+        )?;
+        "published"
+    } else {
+        "withheld"
+    };
+    db(c.execute(
+        "INSERT INTO pipeline_schedule_event_facts(occurrence_id,status) VALUES(?1,?2)",
+        params![occurrence, status],
+    ))?;
+    Ok(allowed)
+}
+
 impl SessionStore {
     pub fn schedule_define(
         &self,
@@ -325,6 +423,30 @@ impl SessionStore {
         interval_seconds: u64,
         overlap_policy: ScheduleOverlapPolicy,
         delay_seconds: u64,
+    ) -> Result<PipelineScheduleInfo> {
+        self.schedule_define_with_events(
+            actor,
+            name,
+            binding_id,
+            input,
+            interval_seconds,
+            overlap_policy,
+            delay_seconds,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_define_with_events(
+        &self,
+        actor: &PrincipalId,
+        name: &str,
+        binding_id: &str,
+        input: &str,
+        interval_seconds: u64,
+        overlap_policy: ScheduleOverlapPolicy,
+        delay_seconds: u64,
+        event_agent: Option<&str>,
     ) -> Result<PipelineScheduleInfo> {
         validate_schedule_name(name)?;
         if !(60..=2_592_000).contains(&interval_seconds) {
@@ -414,6 +536,10 @@ impl SessionStore {
                 at
             ],
         ))?;
+        if let Some(agent) = event_agent {
+            let (access, restore, writer) = schedule_event_authority(&tx, actor, agent)?;
+            db(tx.execute("INSERT INTO pipeline_schedule_event_routes(schedule_id,agent_ref,access_generation,restore_generation,writer_epoch) VALUES(?1,?2,?3,?4,?5)",params![id,agent,access,restore,writer]))?;
+        }
         let out = schedule_row(&tx, &stable_actor_user(&tx, actor)?, &id)?;
         db(tx.commit())?;
         Ok(out)
@@ -566,6 +692,7 @@ impl SessionStore {
             .map_err(|_| Error::Storage("cannot scan due schedules"))?;
         drop(q);
 
+        let mut published = false;
         for schedule_id in ids.into_iter().take(MAX_DUE_SCAN) {
             let schedule = schedule_row(&tx, &user, &schedule_id)?;
             let active = schedule_has_active_occurrence(&tx, &schedule.id)?;
@@ -605,6 +732,7 @@ impl SessionStore {
                     "UPDATE pipeline_schedules SET next_due_at=?1,                     next_occurrence_no=next_occurrence_no+1,updated_at=?2 WHERE id=?3",
                     params![next_due_at, updated, schedule.id],
                 ))?;
+                published |= emit_occurrence(&tx, actor, &schedule, &occurrence_id, true)?;
                 continue;
             }
 
@@ -633,9 +761,13 @@ impl SessionStore {
                 "UPDATE pipeline_schedules SET next_due_at=?1,                 next_occurrence_no=next_occurrence_no+1,updated_at=?2 WHERE id=?3",
                 params![next_due_at, updated, schedule.id],
             ))?;
+            published |= emit_occurrence(&tx, actor, &schedule, &occurrence_id, false)?;
             let updated_schedule = schedule_row(&tx, &user, &schedule.id)?;
             let occurrence = occurrence_row(&tx, &occurrence_id)?;
             db(tx.commit())?;
+            if published {
+                self.signal_event_wake();
+            }
             return Ok(Some(PipelineScheduleClaim {
                 schedule: updated_schedule,
                 occurrence,
@@ -643,6 +775,9 @@ impl SessionStore {
         }
 
         db(tx.commit())?;
+        if published {
+            self.signal_event_wake();
+        }
         Ok(None)
     }
 
@@ -865,6 +1000,70 @@ mod tests {
             )
             .unwrap();
         (store, actor, binding)
+    }
+
+    #[test]
+    fn schedule_occurrence_commits_one_replayable_marker_under_the_selected_agent() {
+        let (store, actor, binding) = setup();
+        let (session, branch) = store
+            .create(
+                &actor,
+                "schedule events",
+                SessionBinding {
+                    working_directory: "/workspace".into(),
+                    tool_root: "/workspace".into(),
+                    system_prompt: "system".into(),
+                    profile_hint: "fixture".into(),
+                    model_hint: "fixture".into(),
+                    destination_fingerprint: "0".repeat(64),
+                },
+            )
+            .unwrap();
+        let agent = {
+            let c = store.connection().unwrap();
+            agent_owner::canonical_ref(&c, agent_owner::AgentKey::new(&session.id, &branch.id))
+                .unwrap()
+        };
+        let schedule = store
+            .schedule_define_with_events(
+                &actor,
+                "ticks",
+                &binding.id,
+                "input",
+                60,
+                ScheduleOverlapPolicy::Serial,
+                0,
+                Some(&agent),
+            )
+            .unwrap();
+        let subject = schedule.event_subject.unwrap();
+        let page = |after| match store.events_read_page(&actor, &subject, after, 8).unwrap() {
+            EventReadOutcome::Page(page) => page,
+            other => panic!("unexpected {other:?}"),
+        };
+        let cursor = page(EventReadAfter::Now).next;
+        let claim = store
+            .schedule_claim_due(&actor, "test-client", schedule.next_due_at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.occurrence.event_status.as_deref(), Some("published"));
+        let recovered = store
+            .schedule_claim_due(&actor, "test-client", schedule.next_due_at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.occurrence.id, recovered.occurrence.id);
+        let events = page(EventReadAfter::Checkpoint(cursor.clone()));
+        assert_eq!(events.events.len(), 1);
+        assert_eq!(events.events[0].subject, subject);
+        assert_eq!(
+            events.events[0].data,
+            Some(serde_json::json!({"occurrence":"1","skipped":false}))
+        );
+        let replay = page(EventReadAfter::Checkpoint(cursor));
+        assert_eq!(replay.events, events.events);
+        for next in [events.next, replay.next] {
+            assert!(page(EventReadAfter::Checkpoint(next)).events.is_empty());
+        }
     }
 
     #[test]

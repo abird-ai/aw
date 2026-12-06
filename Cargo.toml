@@ -9,7 +9,7 @@ members = [
     "crates/aw-editor", "crates/aw-ui-extension", "crates/aw-collab", "crates/aw-pipeline", "crates/aw-routing",
     "crates/aw-platform", "crates/aw-platform-unix", "crates/aw-platform-win", "crates/aw-process",
     "crates/aw-store-api", "crates/aw-store-jsonl", "crates/aw-session-format",
-    "examples/sdk-context", "examples/sdk-rpc-client",
+    "examples/sdk-context", "examples/sdk-rpc-client", "examples/sdk-mcp-tasks",
     "crates/aw-identity", "examples/sdk-identity",
     "crates/aw-inference", "examples/sdk-inference",
     "crates/aw-client", "examples/sdk-client",
@@ -51,7 +51,7 @@ minimal = ["jsonl"]
 # coordination, multi-user and distributed-resource commands require its full
 # capability set. Session-only JSONL is a separate lightweight backend.
 sqlite = ["dep:aw-store", "aw-host/source-effects"]
-durable = ["sqlite", "aw-host/service", "aw-host/harness", "dep:aw-store-api", "dep:sha2", "dep:zeroize", "dep:getrandom", "dep:base64"]
+durable = ["sqlite", "aw-host/model-tools", "aw-host/harness", "dep:aw-store-api", "dep:sha2", "dep:zeroize", "dep:getrandom", "dep:base64"]
 jsonl = ["dep:aw-store-jsonl", "dep:aw-store-api", "session-interop"]
 session-interop = ["dep:aw-session-format"]
 

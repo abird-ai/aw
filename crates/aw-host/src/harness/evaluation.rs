@@ -1,7 +1,9 @@
-//! Native scoring and policy inputs for the contract-only comparison profile.
+//! Read-only native scoring, paired reports and policy inputs.
 //! The trusted host owns case release, current disclosure, cancellation and
 //! trial admission under the original budget. Nothing here starts, retries or
 //! commits work. A candidate cannot select its judge by declaring a dependency.
+
+pub mod paired;
 
 use super::{invalid_definition, SnapshotResolver};
 pub use aw_agent_core::extension_registry::evaluation::{

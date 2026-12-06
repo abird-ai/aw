@@ -1,15 +1,16 @@
 //! Bounded control and original-operation/Turn observation. No transport or authority owner.
 mod candidates;
+mod harness_spec;
+pub use harness_spec::{ComponentRepin, DeriveHarnessRequest, HarnessChanges, HarnessSpec};
 pub mod harness;
 pub use candidates::{
-    ActivateHarnessRequest, DiffHarnessRequest, DiffHarnessResult, ForkHarnessRequest,
-    ForkHarnessResult, GetHarnessBindingRequest, GetHarnessRequest, HarnessActivationBoundary,
-    HarnessActivationReceipt, HarnessBinding, HarnessBindingLookup, HarnessPage,
+    ActivateHarnessRequest, DiffHarnessRequest, DiffHarnessResult, GetHarnessRequest,
+    HarnessActivationBoundary, HarnessActivationReceipt, HarnessBinding, HarnessPage,
     HarnessPrepareReceipt, HarnessRevision, HarnessSummary, ListHarnessesRequest,
     PreparationSummary, PrepareHarnessRequest, TurnHarnessLookup, MAX_HARNESS_LIST,
 };
 mod inputs;
-mod observation;
+mod job_snapshot;
 mod sandboxes;
 pub use sandboxes::{
     ListSandboxesRequest, SandboxLifecycle, SandboxPage, SandboxSummary, MAX_SANDBOX_LIST,
@@ -31,15 +32,23 @@ pub use inputs::{
     InputText, ListInputsRequest, ReadInputRequest, SendInputsRequest, MAX_INPUT_ID_BYTES,
     MAX_INPUT_ITEMS, MAX_INPUT_READ_BYTES, MIN_INPUT_READ_BYTES,
 };
-pub use observation::{
-    ObservationOutcome, ObservationTarget, ObservationValue, ReadObservationRequest,
-    WatchObservationRequest, MAX_OBSERVATION_CURSOR_BYTES, MAX_OBSERVATION_WAIT_MS,
+pub use job_snapshot::{
+    AgentJobActivity, AgentJobState, CancellableJobRef, GetJobRequest, HarnessSelection,
+    JobSnapshot, JobSnapshotValue, JobTarget, SettledTurnOutcome, SourceJobKind, SourceJobState,
+    SourceJobStatus, SourceJobView, TurnJobActivity, MAX_JOB_VERSION_BYTES, MAX_JOB_WAIT_MS,
 };
 pub use values::{
-    AgentRef, DecimalU64, HarnessRevisionRef, InputId, ObservationCursor, OperationKey,
-    PrincipalRef, ProjectRef, RequestId, SandboxRef, TurnRef, ValidationError,
+    AgentRef, DecimalU64, HarnessRevisionRef, InputId, JobVersion, OperationKey, PrincipalRef,
+    ProjectRef, RequestId, SandboxRef, SourceJobRef, TurnRef, ValidationError,
 };
 
+use crate::events::{
+    EventPublication, EventReadResult, PublishEventRequest, ReadEventsRequest,
+    SubscribeEventsRequest, SubscriptionUpdate,
+};
+pub use crate::job_contracts::payload::{FiniteRef, ListChildrenRequest, TurnChildren};
+use crate::sources::{AlarmRequest, SourceCondition, SourceJobRegistration, WatchFileRequest};
+use crate::OperationReceipt;
 use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
@@ -55,6 +64,16 @@ pub const MAX_AGENT_ACCESS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Method {
+    #[serde(rename = "alarm")]
+    Alarm,
+    #[serde(rename = "fs.watch")]
+    FsWatch,
+    #[serde(rename = "events.read")]
+    EventsRead,
+    #[serde(rename = "events.subscribe")]
+    EventsSubscribe,
+    #[serde(rename = "events.publish")]
+    EventsPublish,
     #[serde(rename = "system.describe")]
     SystemDescribe,
     #[serde(rename = "sandboxes.list")]
@@ -77,16 +96,14 @@ pub enum Method {
     AgentsAccessSet,
     #[serde(rename = "agents.send")]
     AgentsSend,
+    #[serde(rename = "jobs.list")]
+    JobsList,
     #[serde(rename = "jobs.get")]
     JobsGet,
     #[serde(rename = "jobs.cancel")]
     JobsCancel,
     #[serde(rename = "operations.get")]
     OperationsGet,
-    #[serde(rename = "observations.read")]
-    ObservationsRead,
-    #[serde(rename = "observations.watch")]
-    ObservationsWatch,
     #[serde(rename = "inputs.list")]
     InputsList,
     #[serde(rename = "inputs.read")]
@@ -105,20 +122,19 @@ pub enum Method {
     HarnessesList,
     #[serde(rename = "harnesses.get")]
     HarnessesGet,
-    #[serde(rename = "harnesses.fork")]
-    HarnessesFork,
     #[serde(rename = "harnesses.diff")]
     HarnessesDiff,
-    #[serde(rename = "harnesses.binding")]
-    HarnessesBinding,
-    #[serde(rename = "harnesses.for_turn")]
-    HarnessesForTurn,
     #[serde(rename = "harnesses.activate")]
     HarnessesActivate,
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
+        Self::Alarm,
+        Self::FsWatch,
+        Self::EventsRead,
+        Self::EventsSubscribe,
+        Self::EventsPublish,
         Self::SystemDescribe,
         Self::SandboxesList,
         Self::AgentsGet,
@@ -130,11 +146,10 @@ impl Method {
         Self::AgentsAccessList,
         Self::AgentsAccessSet,
         Self::AgentsSend,
+        Self::JobsList,
         Self::JobsGet,
         Self::JobsCancel,
         Self::OperationsGet,
-        Self::ObservationsRead,
-        Self::ObservationsWatch,
         Self::InputsList,
         Self::InputsRead,
         Self::InputsAdd,
@@ -144,15 +159,17 @@ impl Method {
         Self::HarnessesPrepare,
         Self::HarnessesList,
         Self::HarnessesGet,
-        Self::HarnessesFork,
         Self::HarnessesDiff,
-        Self::HarnessesBinding,
-        Self::HarnessesForTurn,
         Self::HarnessesActivate,
     ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::EventsRead => "events.read",
+            Self::EventsSubscribe => "events.subscribe",
+            Self::Alarm => "alarm",
+            Self::FsWatch => "fs.watch",
+            Self::EventsPublish => "events.publish",
             Self::SystemDescribe => "system.describe",
             Self::SandboxesList => "sandboxes.list",
             Self::AgentsGet => "agents.get",
@@ -164,11 +181,10 @@ impl Method {
             Self::AgentsAccessList => "agents.access.list",
             Self::AgentsAccessSet => "agents.access.set",
             Self::AgentsSend => "agents.send",
+            Self::JobsList => "jobs.list",
             Self::JobsGet => "jobs.get",
             Self::JobsCancel => "jobs.cancel",
             Self::OperationsGet => "operations.get",
-            Self::ObservationsRead => "observations.read",
-            Self::ObservationsWatch => "observations.watch",
             Self::InputsList => "inputs.list",
             Self::InputsRead => "inputs.read",
             Self::InputsAdd => "inputs.add",
@@ -178,10 +194,7 @@ impl Method {
             Self::HarnessesPrepare => "harnesses.prepare",
             Self::HarnessesList => "harnesses.list",
             Self::HarnessesGet => "harnesses.get",
-            Self::HarnessesFork => "harnesses.fork",
             Self::HarnessesDiff => "harnesses.diff",
-            Self::HarnessesBinding => "harnesses.binding",
-            Self::HarnessesForTurn => "harnesses.for_turn",
             Self::HarnessesActivate => "harnesses.activate",
         }
     }
@@ -191,6 +204,10 @@ impl Method {
             Self::AgentsSend
                 | Self::AgentsCreate
                 | Self::JobsCancel
+                | Self::EventsSubscribe
+                | Self::EventsPublish
+                | Self::Alarm
+                | Self::FsWatch
                 | Self::AgentsEdit
                 | Self::AgentsAdmission
                 | Self::AgentsClose
@@ -210,6 +227,10 @@ impl Method {
             Self::AgentsSend
                 | Self::AgentsCreate
                 | Self::JobsCancel
+                | Self::EventsSubscribe
+                | Self::EventsPublish
+                | Self::Alarm
+                | Self::FsWatch
                 | Self::InputsAdd
                 | Self::InputsEdit
                 | Self::InputsDelete
@@ -343,7 +364,27 @@ pub struct CreateAgentRequest {
     #[serde(default)]
     pub sandbox: AgentSandboxSelection,
 }
+/// SDK name for the same canonical `harnesses.activate` parameters.
+pub use ActivateHarnessRequest as ActivationRequest;
+/// SDK name for the same canonical `agents.create` parameters.
+pub use CreateAgentRequest as AgentSpec;
+
 impl CreateAgentRequest {
+    /// Name a private Agent; leave its Project, Sandbox and harness at owner defaults.
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: Some(title.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Select the exact initial revision. No preparation, grant or activation.
+    #[must_use]
+    pub fn harness(mut self, revision: HarnessRevisionRef) -> Self {
+        self.harness_revision = Some(revision);
+        self
+    }
+
     /// Explicit or source-derived destination; None selects the bound origin's Project.
     pub fn destination_project(&self) -> Option<&str> {
         self.project_ref
@@ -457,20 +498,12 @@ pub struct SendTextRequest {
     pub expected_revision: Option<DecimalU64>,
 }
 
-/// Observe exactly one retained Turn. Finite Jobs are not supported by this
-/// contract, and observation never starts, resumes, or retries execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct GetJobRequest {
-    pub execution_ref: TurnRef,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct CancelTurnRequest {
-    pub execution_ref: TurnRef,
+pub struct CancelJobRequest {
+    #[serde(rename = "ref")]
+    pub target: CancellableJobRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<DecimalU64>,
 }
@@ -486,6 +519,11 @@ pub struct GetOperationRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
+    Alarm(AlarmRequest),
+    FsWatch(WatchFileRequest),
+    EventsRead(ReadEventsRequest),
+    EventsSubscribe(SubscribeEventsRequest),
+    EventsPublish(PublishEventRequest),
     SystemDescribe(DescribeRequest),
     SandboxesList(ListSandboxesRequest),
     AgentsGet(GetAgentRequest),
@@ -497,11 +535,10 @@ pub enum Call {
     AgentsAccessList(ListAgentAccessRequest),
     AgentsAccessSet(SetAgentAccessRequest),
     AgentsSend(SendTextRequest),
+    JobsList(ListChildrenRequest),
     JobsGet(GetJobRequest),
-    JobsCancel(CancelTurnRequest),
+    JobsCancel(CancelJobRequest),
     OperationsGet(GetOperationRequest),
-    ObservationsRead(ReadObservationRequest),
-    ObservationsWatch(WatchObservationRequest),
     InputsList(ListInputsRequest),
     InputsRead(ReadInputRequest),
     InputsAdd(AddInputsRequest),
@@ -509,12 +546,10 @@ pub enum Call {
     InputsDelete(DeleteInputsRequest),
     InputsSend(SendInputsRequest),
     HarnessesPrepare(Box<PrepareHarnessRequest>),
+    HarnessesPrepareDerived(Box<DeriveHarnessRequest>),
     HarnessesList(ListHarnessesRequest),
     HarnessesGet(GetHarnessRequest),
-    HarnessesFork(ForkHarnessRequest),
     HarnessesDiff(DiffHarnessRequest),
-    HarnessesBinding(GetHarnessBindingRequest),
-    HarnessesForTurn(GetJobRequest),
     HarnessesActivate(ActivateHarnessRequest),
 }
 impl Call {
@@ -527,6 +562,11 @@ impl Call {
     ) -> Result<Self, serde_json::Error> {
         let params = params.get();
         Ok(match method {
+            Method::EventsRead => Self::EventsRead(serde_json::from_str(params)?),
+            Method::EventsSubscribe => Self::EventsSubscribe(serde_json::from_str(params)?),
+            Method::Alarm => Self::Alarm(serde_json::from_str(params)?),
+            Method::FsWatch => Self::FsWatch(serde_json::from_str(params)?),
+            Method::EventsPublish => Self::EventsPublish(serde_json::from_str(params)?),
             Method::SystemDescribe => Self::SystemDescribe(serde_json::from_str(params)?),
             Method::SandboxesList => Self::SandboxesList(serde_json::from_str(params)?),
             Method::AgentsGet => Self::AgentsGet(serde_json::from_str(params)?),
@@ -538,24 +578,20 @@ impl Call {
             Method::AgentsAccessList => Self::AgentsAccessList(serde_json::from_str(params)?),
             Method::AgentsAccessSet => Self::AgentsAccessSet(serde_json::from_str(params)?),
             Method::AgentsSend => Self::AgentsSend(serde_json::from_str(params)?),
+            Method::JobsList => Self::JobsList(serde_json::from_str(params)?),
             Method::JobsGet => Self::JobsGet(serde_json::from_str(params)?),
             Method::JobsCancel => Self::JobsCancel(serde_json::from_str(params)?),
             Method::OperationsGet => Self::OperationsGet(serde_json::from_str(params)?),
-            Method::ObservationsRead => Self::ObservationsRead(serde_json::from_str(params)?),
-            Method::ObservationsWatch => Self::ObservationsWatch(serde_json::from_str(params)?),
             Method::InputsList => Self::InputsList(serde_json::from_str(params)?),
             Method::InputsRead => Self::InputsRead(serde_json::from_str(params)?),
             Method::InputsAdd => Self::InputsAdd(serde_json::from_str(params)?),
             Method::InputsEdit => Self::InputsEdit(serde_json::from_str(params)?),
             Method::InputsDelete => Self::InputsDelete(serde_json::from_str(params)?),
             Method::InputsSend => Self::InputsSend(serde_json::from_str(params)?),
-            Method::HarnessesPrepare => Self::HarnessesPrepare(serde_json::from_str(params)?),
+            Method::HarnessesPrepare => serde_json::from_str::<HarnessSpec>(params)?.into(),
             Method::HarnessesList => Self::HarnessesList(serde_json::from_str(params)?),
             Method::HarnessesGet => Self::HarnessesGet(serde_json::from_str(params)?),
-            Method::HarnessesFork => Self::HarnessesFork(serde_json::from_str(params)?),
             Method::HarnessesDiff => Self::HarnessesDiff(serde_json::from_str(params)?),
-            Method::HarnessesBinding => Self::HarnessesBinding(serde_json::from_str(params)?),
-            Method::HarnessesForTurn => Self::HarnessesForTurn(serde_json::from_str(params)?),
             Method::HarnessesActivate => Self::HarnessesActivate(serde_json::from_str(params)?),
         })
     }
@@ -572,24 +608,27 @@ impl Call {
             Self::AgentsAccessList(_) => Method::AgentsAccessList,
             Self::AgentsAccessSet(_) => Method::AgentsAccessSet,
             Self::AgentsSend(_) => Method::AgentsSend,
+            Self::JobsList(_) => Method::JobsList,
             Self::JobsGet(_) => Method::JobsGet,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
-            Self::ObservationsRead(_) => Method::ObservationsRead,
-            Self::ObservationsWatch(_) => Method::ObservationsWatch,
             Self::InputsList(_) => Method::InputsList,
             Self::InputsRead(_) => Method::InputsRead,
             Self::InputsAdd(_) => Method::InputsAdd,
             Self::InputsEdit(_) => Method::InputsEdit,
             Self::InputsDelete(_) => Method::InputsDelete,
             Self::InputsSend(_) => Method::InputsSend,
-            Self::HarnessesPrepare(_) => Method::HarnessesPrepare,
+            Self::EventsRead(_) => Method::EventsRead,
+            Self::EventsSubscribe(_) => Method::EventsSubscribe,
+            Self::Alarm(_) => Method::Alarm,
+            Self::FsWatch(_) => Method::FsWatch,
+            Self::EventsPublish(_) => Method::EventsPublish,
+            Self::HarnessesPrepare(_) | Self::HarnessesPrepareDerived(_) => {
+                Method::HarnessesPrepare
+            }
             Self::HarnessesList(_) => Method::HarnessesList,
             Self::HarnessesGet(_) => Method::HarnessesGet,
-            Self::HarnessesFork(_) => Method::HarnessesFork,
             Self::HarnessesDiff(_) => Method::HarnessesDiff,
-            Self::HarnessesBinding(_) => Method::HarnessesBinding,
-            Self::HarnessesForTurn(_) => Method::HarnessesForTurn,
             Self::HarnessesActivate(_) => Method::HarnessesActivate,
             Self::SandboxesList(_) => Method::SandboxesList,
         }
@@ -599,9 +638,13 @@ impl Call {
             Self::SandboxesList(request) => request.validate(),
             Self::AgentsCreate(request) => request.validate(),
             Self::HarnessesPrepare(request) => request.validate(),
+            Self::HarnessesPrepareDerived(request) => request.changes.validate(),
+            Self::EventsRead(request) => request.validate(),
+            Self::Alarm(request) => request.validate(),
+            Self::FsWatch(request) => request.watch.validate(),
+            Self::EventsPublish(request) => request.validate(),
             Self::HarnessesList(request) => request.validate(),
             Self::HarnessesActivate(request) => request.validate(),
-            Self::HarnessesFork(request) => request.validate(),
             Self::AgentsList(request) => {
                 if request.limit == 0
                     || request.limit as usize > MAX_AGENT_LIST
@@ -641,7 +684,8 @@ impl Call {
                 positive_optional(request.expected_revision)
             }
             Self::JobsCancel(request) => positive_optional(request.expected_revision),
-            Self::ObservationsWatch(request) => request.validate(),
+            Self::JobsList(request) => request.params().map(|_| ()),
+            Self::JobsGet(request) => request.validate(),
             Self::InputsRead(request) => request.validate(),
             Self::InputsAdd(request) => request.validate(),
             Self::InputsEdit(request) => request.validate(),
@@ -698,6 +742,11 @@ impl Serialize for Request {
         }
         output.serialize_field("method", &self.method())?;
         match &self.call {
+            Call::EventsRead(params) => output.serialize_field("params", params)?,
+            Call::EventsSubscribe(params) => output.serialize_field("params", params)?,
+            Call::Alarm(params) => output.serialize_field("params", params)?,
+            Call::FsWatch(params) => output.serialize_field("params", params)?,
+            Call::EventsPublish(params) => output.serialize_field("params", params)?,
             Call::SystemDescribe(params) => output.serialize_field("params", params)?,
             Call::SandboxesList(params) => output.serialize_field("params", params)?,
             Call::AgentsGet(params) => output.serialize_field("params", params)?,
@@ -709,13 +758,10 @@ impl Serialize for Request {
             Call::AgentsAccessList(params) => output.serialize_field("params", params)?,
             Call::AgentsAccessSet(params) => output.serialize_field("params", params)?,
             Call::AgentsSend(params) => output.serialize_field("params", params)?,
-            Call::JobsGet(params) | Call::HarnessesForTurn(params) => {
-                output.serialize_field("params", params)?
-            }
+            Call::JobsList(params) => output.serialize_field("params", params)?,
+            Call::JobsGet(params) => output.serialize_field("params", params)?,
             Call::JobsCancel(params) => output.serialize_field("params", params)?,
             Call::OperationsGet(params) => output.serialize_field("params", params)?,
-            Call::ObservationsRead(params) => output.serialize_field("params", params)?,
-            Call::ObservationsWatch(params) => output.serialize_field("params", params)?,
             Call::InputsList(params) => output.serialize_field("params", params)?,
             Call::InputsRead(params) => output.serialize_field("params", params)?,
             Call::InputsAdd(params) => output.serialize_field("params", params)?,
@@ -723,11 +769,10 @@ impl Serialize for Request {
             Call::InputsDelete(params) => output.serialize_field("params", params)?,
             Call::InputsSend(params) => output.serialize_field("params", params)?,
             Call::HarnessesPrepare(params) => output.serialize_field("params", params)?,
+            Call::HarnessesPrepareDerived(params) => output.serialize_field("params", params)?,
             Call::HarnessesList(params) => output.serialize_field("params", params)?,
             Call::HarnessesGet(params) => output.serialize_field("params", params)?,
-            Call::HarnessesFork(params) => output.serialize_field("params", params)?,
             Call::HarnessesDiff(params) => output.serialize_field("params", params)?,
-            Call::HarnessesBinding(params) => output.serialize_field("params", params)?,
             Call::HarnessesActivate(params) => output.serialize_field("params", params)?,
         }
         output.end()
@@ -778,7 +823,6 @@ impl From<ValidationError> for IncomingError {
 
 fn valid_method_name(s: &str) -> bool {
     s.len() <= 128
-        && s.contains('.')
         && s.split('.').all(|part| {
             part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
                 && part
@@ -850,7 +894,7 @@ pub struct Capabilities {
     /// Additive discovery metadata; unknown methods confer no client behavior.
     #[cfg_attr(feature = "schema", schemars(
         length(min = 1, max = 64),
-        inner(length(max = 128), regex(pattern = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")),
+        inner(length(max = 128), regex(pattern = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")),
         extend("uniqueItems" = true, "contains" = {"const": Method::SystemDescribe})
     ))]
     pub methods: Vec<String>,
@@ -871,8 +915,6 @@ impl Capabilities {
                 Method::JobsGet,
                 Method::JobsCancel,
                 Method::OperationsGet,
-                Method::ObservationsRead,
-                Method::ObservationsWatch,
                 Method::InputsList,
                 Method::InputsRead,
                 Method::InputsAdd,
@@ -882,10 +924,7 @@ impl Capabilities {
                 Method::HarnessesPrepare,
                 Method::HarnessesList,
                 Method::HarnessesGet,
-                Method::HarnessesFork,
                 Method::HarnessesDiff,
-                Method::HarnessesBinding,
-                Method::HarnessesForTurn,
             ]
             .into_iter()
             .map(|method| method.as_str().to_owned())
@@ -1155,6 +1194,18 @@ pub struct InputSubmission {
     pub turn_id: Option<DecimalU64>,
 }
 impl InputSubmission {
+    /// Resolve the original Turn after Queue settlement. A claimed or accepted
+    /// Input can carry a prospective Turn number before an execution is proven.
+    pub fn settled_turn(&self, agent: &AgentRef) -> Result<Option<TurnRef>, ValidationError> {
+        if self.state != QueueState::Settled {
+            return Ok(None);
+        }
+        let id = self
+            .turn_id
+            .ok_or(ValidationError("settled queue lacks original Turn"))?;
+        TurnRef::new(format!("{agent}/t:{id}")).map(Some)
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         values::identifier(&self.request_id, 128)?;
         positive(self.revision)?;
@@ -1191,14 +1242,13 @@ pub struct CancelReceipt {
         schemars(schema_with = "schema::receipt_id_schema")
     )]
     pub request_id: String,
-    #[cfg_attr(feature = "schema", schemars(regex(pattern = schema::POSITIVE_DECIMAL)))]
-    pub turn_id: DecimalU64,
+    #[serde(rename = "ref")]
+    pub target: CancellableJobRef,
     pub state: ControlState,
 }
 impl CancelReceipt {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        values::identifier(&self.request_id, 128)?;
-        positive(self.turn_id)
+        values::identifier(&self.request_id, 128)
     }
 }
 
@@ -1333,6 +1383,9 @@ pub struct CreateAgentReceipt {
         schemars(with = "schema::RequiredNullable<AgentRef>")
     )]
     pub agent_ref: Option<AgentRef>,
+    /// Current receipt of the original initial task when published and visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_input: Option<InputSubmission>,
 }
 impl CreateAgentReceipt {
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -1341,6 +1394,12 @@ impl CreateAgentReceipt {
             return Err(ValidationError(
                 "creation target must identify only an applied publication",
             ));
+        }
+        if let Some(input) = &self.initial_input {
+            if self.agent_ref.is_none() {
+                return Err(ValidationError("initial Input requires a published Agent"));
+            }
+            input.validate()?;
         }
         Ok(())
     }
@@ -1355,27 +1414,26 @@ pub struct SendOperation {
     pub receipt: InputSubmission,
 }
 
-/// Read projection of an original exact-Turn cancellation receipt.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct CancelOperation {
-    pub execution_ref: TurnRef,
-    pub receipt: CancelReceipt,
-}
-
 /// Original custody only. Construction, Queue and Control retain their factual states;
 /// observing a receipt neither wakes work nor delivers a control.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "value", deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum OperationView {
+    #[serde(rename = "alarm")]
+    Alarm(SourceJobRegistration),
+    #[serde(rename = "fs.watch")]
+    FsWatch(SourceJobRegistration),
+    #[serde(rename = "events.subscribe")]
+    EventsSubscribe(SubscriptionUpdate),
+    #[serde(rename = "events.publish")]
+    EventsPublish(EventPublication),
     #[serde(rename = "agents.create")]
     AgentsCreate(CreateAgentReceipt),
     #[serde(rename = "agents.send")]
     AgentsSend(SendOperation),
     #[serde(rename = "jobs.cancel")]
-    JobsCancel(CancelOperation),
+    JobsCancel(CancelReceipt),
     #[serde(rename = "inputs.add")]
     InputsAdd(InputMutationReceipt),
     #[serde(rename = "inputs.edit")]
@@ -1392,6 +1450,10 @@ pub enum OperationView {
 impl OperationView {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
+            Self::EventsSubscribe(value) => value.validate_for(&value.subscription),
+            Self::Alarm(job) => job.validate_alarm(),
+            Self::FsWatch(job) => job.validate_file(),
+            Self::EventsPublish(value) => value.validate(),
             Self::AgentsCreate(value) => value.validate(),
             Self::HarnessesPrepare(value) => value.validate(),
             Self::HarnessesActivate(value) => value.validate(),
@@ -1400,15 +1462,7 @@ impl OperationView {
             Self::InputsEdit(value) => value.validate_operation(InputOperation::Edit),
             Self::InputsDelete(value) => value.validate_operation(InputOperation::Delete),
             Self::InputsSend(value) => value.validate_operation(InputOperation::Send),
-            Self::JobsCancel(value) => {
-                value.receipt.validate()?;
-                if value.execution_ref.turn_id() != value.receipt.turn_id.get() {
-                    return Err(ValidationError(
-                        "operation cancellation target differs from its original Turn",
-                    ));
-                }
-                Ok(())
-            }
+            Self::JobsCancel(value) => value.validate(),
         }
     }
 }
@@ -1512,6 +1566,16 @@ impl std::error::Error for ControlError {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "value", deny_unknown_fields)]
 pub enum ResultValue {
+    #[serde(rename = "alarm")]
+    Alarm(SourceJobRegistration),
+    #[serde(rename = "fs.watch")]
+    FsWatch(SourceJobRegistration),
+    #[serde(rename = "events.read")]
+    EventsRead(EventReadResult),
+    #[serde(rename = "events.subscribe")]
+    EventsSubscribe(Box<OperationReceipt<SubscriptionUpdate>>),
+    #[serde(rename = "events.publish")]
+    EventsPublish(Box<OperationReceipt<EventPublication>>),
     #[serde(rename = "system.describe")]
     SystemDescribe(SystemDescription),
     #[serde(rename = "sandboxes.list")]
@@ -1534,16 +1598,14 @@ pub enum ResultValue {
     AgentsAccessSet(AgentView),
     #[serde(rename = "agents.send")]
     AgentsSend(InputSubmission),
+    #[serde(rename = "jobs.list")]
+    JobsList(TurnChildren),
     #[serde(rename = "jobs.get")]
-    JobsGet(JobLookup),
+    JobsGet(JobSnapshot),
     #[serde(rename = "jobs.cancel")]
     JobsCancel(CancelReceipt),
     #[serde(rename = "operations.get")]
     OperationsGet(OperationLookup),
-    #[serde(rename = "observations.read")]
-    ObservationsRead(ObservationOutcome),
-    #[serde(rename = "observations.watch")]
-    ObservationsWatch(ObservationOutcome),
     #[serde(rename = "inputs.list")]
     InputsList(InputPlanView),
     #[serde(rename = "inputs.read")]
@@ -1562,14 +1624,8 @@ pub enum ResultValue {
     HarnessesList(HarnessPage),
     #[serde(rename = "harnesses.get")]
     HarnessesGet(Box<HarnessRevision>),
-    #[serde(rename = "harnesses.fork")]
-    HarnessesFork(Box<ForkHarnessResult>),
     #[serde(rename = "harnesses.diff")]
     HarnessesDiff(DiffHarnessResult),
-    #[serde(rename = "harnesses.binding")]
-    HarnessesBinding(HarnessBindingLookup),
-    #[serde(rename = "harnesses.for_turn")]
-    HarnessesForTurn(TurnHarnessLookup),
     #[serde(rename = "harnesses.activate")]
     HarnessesActivate(HarnessActivationReceipt),
 }
@@ -1587,24 +1643,25 @@ impl ResultValue {
             Self::AgentsAccessList(_) => Method::AgentsAccessList,
             Self::AgentsAccessSet(_) => Method::AgentsAccessSet,
             Self::AgentsSend(_) => Method::AgentsSend,
+            Self::JobsList(_) => Method::JobsList,
             Self::JobsGet(_) => Method::JobsGet,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
-            Self::ObservationsRead(_) => Method::ObservationsRead,
-            Self::ObservationsWatch(_) => Method::ObservationsWatch,
             Self::InputsList(_) => Method::InputsList,
             Self::InputsRead(_) => Method::InputsRead,
             Self::InputsAdd(_) => Method::InputsAdd,
             Self::InputsEdit(_) => Method::InputsEdit,
             Self::InputsDelete(_) => Method::InputsDelete,
             Self::InputsSend(_) => Method::InputsSend,
+            Self::EventsRead(_) => Method::EventsRead,
+            Self::EventsSubscribe(_) => Method::EventsSubscribe,
+            Self::Alarm(_) => Method::Alarm,
+            Self::FsWatch(_) => Method::FsWatch,
+            Self::EventsPublish(_) => Method::EventsPublish,
             Self::HarnessesPrepare(_) => Method::HarnessesPrepare,
             Self::HarnessesList(_) => Method::HarnessesList,
             Self::HarnessesGet(_) => Method::HarnessesGet,
-            Self::HarnessesFork(_) => Method::HarnessesFork,
             Self::HarnessesDiff(_) => Method::HarnessesDiff,
-            Self::HarnessesBinding(_) => Method::HarnessesBinding,
-            Self::HarnessesForTurn(_) => Method::HarnessesForTurn,
             Self::HarnessesActivate(_) => Method::HarnessesActivate,
         }
     }
@@ -1632,10 +1689,18 @@ impl ResultValue {
             Self::AgentsList(value) => value.validate(),
             Self::AgentsAccessList(value) => value.validate(),
             Self::AgentsSend(value) => value.validate(),
+            Self::JobsList(value) => value.validate(),
             Self::JobsGet(value) => value.validate(),
             Self::JobsCancel(value) => value.validate(),
+            Self::EventsRead(value) => value.validate(),
+            Self::EventsSubscribe(receipt) => {
+                let value = crate::events::applied_value(receipt)?;
+                value.validate_for(&value.subscription)
+            }
+            Self::Alarm(job) => job.validate_alarm(),
+            Self::FsWatch(job) => job.validate_file(),
+            Self::EventsPublish(receipt) => crate::events::applied_value(receipt)?.validate(),
             Self::OperationsGet(value) => value.validate(),
-            Self::ObservationsRead(value) | Self::ObservationsWatch(value) => value.validate(),
             Self::InputsList(value) => value.validate(),
             Self::InputsRead(value) => value.validate(),
             Self::InputsAdd(value) => value.validate_applied(InputOperation::Add),
@@ -1645,10 +1710,7 @@ impl ResultValue {
             Self::HarnessesPrepare(value) => value.validate(),
             Self::HarnessesList(value) => value.validate(),
             Self::HarnessesGet(value) => value.validate(),
-            Self::HarnessesFork(value) => value.validate(),
             Self::HarnessesDiff(value) => value.validate(),
-            Self::HarnessesBinding(value) => value.validate(),
-            Self::HarnessesForTurn(value) => value.validate(),
             Self::HarnessesActivate(value) => value.validate(),
         }
     }
@@ -1694,19 +1756,28 @@ impl Response {
                 ));
             }
             match (&request.call, result) {
-                (Call::HarnessesBinding(request), ResultValue::HarnessesBinding(value))
-                    if value.agent_ref != request.agent_ref =>
-                {
-                    return Err(ValidationError(
-                        "harness binding differs from requested Agent",
-                    ));
+                (Call::EventsRead(req), ResultValue::EventsRead(value)) => {
+                    value.validate_for(req)?
                 }
-                (Call::HarnessesForTurn(request), ResultValue::HarnessesForTurn(value))
-                    if value.execution_ref != request.execution_ref =>
-                {
-                    return Err(ValidationError(
-                        "harness lookup differs from requested Turn",
-                    ));
+                (Call::EventsSubscribe(req), ResultValue::EventsSubscribe(receipt)) => {
+                    if Some(&receipt.operation_ref.operation_key) != request.operation_key.as_ref()
+                    {
+                        return Err(ValidationError("Event subscription receipt has wrong key"));
+                    }
+                    crate::events::applied_value(receipt)?.validate_for(req)?;
+                }
+                (Call::Alarm(req), ResultValue::Alarm(job)) => {
+                    job.validate_for(&req.turn, &SourceCondition::Alarm { at: req.at.get() })?
+                }
+                (Call::FsWatch(req), ResultValue::FsWatch(job)) => {
+                    job.validate_for(&req.turn, &req.watch.clone().into())?
+                }
+                (Call::EventsPublish(req), ResultValue::EventsPublish(receipt)) => {
+                    if Some(&receipt.operation_ref.operation_key) != request.operation_key.as_ref()
+                    {
+                        return Err(ValidationError("Event publication receipt has wrong key"));
+                    }
+                    crate::events::applied_value(receipt)?.validate_for(req)?;
                 }
                 (Call::HarnessesActivate(request), ResultValue::HarnessesActivate(value)) => {
                     value.validate_for(request)?;
@@ -1726,9 +1797,6 @@ impl Response {
                     return Err(ValidationError(
                         "harness result differs from requested revision",
                     ));
-                }
-                (Call::HarnessesFork(request), ResultValue::HarnessesFork(value)) => {
-                    value.validate_for(request)?;
                 }
                 (Call::HarnessesDiff(request), ResultValue::HarnessesDiff(value))
                     if value.before != request.before || value.after != request.after =>
@@ -1773,12 +1841,6 @@ impl Response {
                         request.expected_revision,
                         request.ids.as_deref(),
                     )?;
-                }
-                (Call::ObservationsRead(request), ResultValue::ObservationsRead(value)) => {
-                    value.validate_for(&request.target, request.after.as_ref())?;
-                }
-                (Call::ObservationsWatch(request), ResultValue::ObservationsWatch(value)) => {
-                    value.validate_for(&request.target, Some(&request.after))?;
                 }
                 (Call::OperationsGet(request), ResultValue::OperationsGet(value))
                     if value.operation_key != request.operation_key =>
@@ -1856,15 +1918,18 @@ impl Response {
                         "control Agent access result differs from requested target",
                     ));
                 }
-                (Call::JobsGet(request), ResultValue::JobsGet(value))
-                    if value.execution_ref != request.execution_ref =>
-                {
-                    return Err(ValidationError(
-                        "control job result differs from requested Turn",
-                    ));
+                (Call::JobsList(request), ResultValue::JobsList(value)) => {
+                    value.validate_range(
+                        request.turn.as_str(),
+                        request.cursor.as_deref(),
+                        usize::from(request.limit),
+                    )?;
+                }
+                (Call::JobsGet(request), ResultValue::JobsGet(value)) => {
+                    value.validate_for(request)?;
                 }
                 (Call::JobsCancel(request), ResultValue::JobsCancel(value))
-                    if value.turn_id.get() != request.execution_ref.turn_id() =>
+                    if value.target != request.target =>
                 {
                     return Err(ValidationError(
                         "control cancellation result differs from requested Turn",
@@ -2210,8 +2275,10 @@ mod tests {
         assert!(wrong_agent.validate_for(&get).is_err());
         let cancel = Request::new(
             RequestId::new("cancel").unwrap(),
-            Call::JobsCancel(CancelTurnRequest {
-                execution_ref: TurnRef::new("/d:local/i:alice/p:repo/a:root/t:7").unwrap(),
+            Call::JobsCancel(CancelJobRequest {
+                target: TurnRef::new("/d:local/i:alice/p:repo/a:root/t:7")
+                    .unwrap()
+                    .into(),
                 expected_revision: None,
             }),
             Some(OperationKey::new("cancel-7").unwrap()),
@@ -2221,7 +2288,9 @@ mod tests {
             cancel.id.clone(),
             ResultValue::JobsCancel(CancelReceipt {
                 request_id: "ho_cancel".into(),
-                turn_id: DecimalU64::new(8),
+                target: TurnRef::new("/d:local/i:alice/p:repo/a:root/t:8")
+                    .unwrap()
+                    .into(),
                 state: ControlState::Applied,
             }),
         );
@@ -2245,13 +2314,12 @@ mod tests {
             lookup.id.clone(),
             ResultValue::OperationsGet(OperationLookup {
                 operation_key: key.clone(),
-                operation: Some(OperationView::JobsCancel(CancelOperation {
-                    execution_ref: TurnRef::new("/d:local/i:alice/p:repo/a:root/t:7").unwrap(),
-                    receipt: CancelReceipt {
-                        request_id: "ho_cancel".into(),
-                        turn_id: DecimalU64::new(7),
-                        state: ControlState::Unknown,
-                    },
+                operation: Some(OperationView::JobsCancel(CancelReceipt {
+                    target: TurnRef::new("/d:local/i:alice/p:repo/a:root/t:7")
+                        .unwrap()
+                        .into(),
+                    request_id: "ho_cancel".into(),
+                    state: ControlState::Unknown,
                 })),
             }),
         );
@@ -2263,13 +2331,6 @@ mod tests {
             value.operation_key = OperationKey::new("another-intent").unwrap();
         }
         assert!(wrong_key.validate_for(&lookup).is_err());
-        let mut wrong_target = found;
-        if let Outcome::Result(ResultValue::OperationsGet(value)) = &mut wrong_target.outcome {
-            if let Some(OperationView::JobsCancel(operation)) = &mut value.operation {
-                operation.receipt.turn_id = DecimalU64::new(8);
-            }
-        }
-        assert!(wrong_target.validate().is_err());
         let absent = Response::success(
             lookup.id.clone(),
             ResultValue::OperationsGet(OperationLookup {
@@ -2296,7 +2357,9 @@ mod tests {
         let job = Request::new(
             RequestId::new("job").unwrap(),
             Call::JobsGet(GetJobRequest {
-                execution_ref: execution_ref.clone(),
+                target: execution_ref.clone().into(),
+                after: None,
+                wait_ms: 0,
             }),
             None,
         )
@@ -2311,9 +2374,19 @@ mod tests {
             Some(OperationKey::new("not-a-mutation").unwrap())
         )
         .is_err());
+        let snapshot = |job| {
+            ResultValue::JobsGet(JobSnapshot::Snapshot {
+                version: JobVersion::new("test-version").unwrap(),
+                value: JobSnapshotValue::Turn {
+                    job,
+                    activity: None,
+                    admitted_harness: HarnessSelection::Unbound,
+                },
+            })
+        };
         let completed = Response::success(
             job.id.clone(),
-            ResultValue::JobsGet(JobLookup {
+            snapshot(JobLookup {
                 execution_ref: execution_ref.clone(),
                 observation: Some(TurnObservation {
                     status: TurnStatus::Completed,
@@ -2331,7 +2404,11 @@ mod tests {
         decoded.validate_for(&job).unwrap();
         assert_eq!(decoded, completed);
         let mut wrong_job = completed;
-        if let Outcome::Result(ResultValue::JobsGet(value)) = &mut wrong_job.outcome {
+        if let Outcome::Result(ResultValue::JobsGet(JobSnapshot::Snapshot {
+            value: JobSnapshotValue::Turn { job: value, .. },
+            ..
+        })) = &mut wrong_job.outcome
+        {
             // Correlate the entire reference, including the owning Agent.
             value.execution_ref =
                 TurnRef::new(format!("/d:local/i:alice/p:repo/a:other/t:{}", u64::MAX)).unwrap();
@@ -2339,7 +2416,7 @@ mod tests {
         assert!(wrong_job.validate_for(&job).is_err());
         let absent_job = Response::success(
             job.id.clone(),
-            ResultValue::JobsGet(JobLookup {
+            snapshot(JobLookup {
                 execution_ref,
                 observation: None,
             }),
@@ -2637,10 +2714,23 @@ mod tests {
             let receipt = CreateAgentReceipt {
                 request_id: "construction-original".into(),
                 state,
+                initial_input: None,
                 agent_ref: (state == AgentCreateState::Applied)
                     .then(|| AgentRef::new("/d:local/i:alice/p:repo/a:helper").unwrap()),
             };
             receipt.validate().unwrap();
+            let sparse = serde_json::to_value(&receipt).unwrap();
+            assert!(sparse.get("initial_input").is_none());
+            if state != AgentCreateState::Applied {
+                let mut unpublished = receipt.clone();
+                unpublished.initial_input = Some(InputSubmission {
+                    request_id: "initial-task".into(),
+                    state: QueueState::Pending,
+                    revision: 1.into(),
+                    turn_id: None,
+                });
+                assert!(unpublished.validate().is_err());
+            }
             let original = Response::success(
                 RequestId::new("lookup-create").unwrap(),
                 ResultValue::OperationsGet(OperationLookup {
@@ -2657,6 +2747,7 @@ mod tests {
             request_id: "construction-original".into(),
             state: AgentCreateState::Applied,
             agent_ref: None,
+            initial_input: None,
         }
         .validate()
         .is_err());

@@ -85,7 +85,21 @@ fn queue_receipt_is_not_turn_status_and_uses_allocated_target_not_origin() {
             None,
         ),
     ] {
-        check(send(state, turn), disposition, execution);
+        let submission = send(state, turn);
+        check(submission.clone(), disposition, execution);
+        let OperationView::AgentsSend(send) = submission else {
+            unreachable!()
+        };
+        check(
+            OperationView::AgentsCreate(CreateAgentReceipt {
+                request_id: "creation:original".into(),
+                state: AgentCreateState::Applied,
+                agent_ref: Some(send.agent_ref),
+                initial_input: Some(send.receipt),
+            }),
+            Disposition::Applied,
+            execution,
+        );
     }
     let r = reference();
     for invalid in [
@@ -107,13 +121,10 @@ fn control_target_is_preserved_but_never_a_spawn_or_terminal_execution() {
         (ControlState::Unknown, Disposition::Unknown),
         (ControlState::Inspected, Disposition::Unknown),
     ] {
-        let op = OperationView::JobsCancel(CancelOperation {
-            execution_ref: TurnRef::new(format!("{TARGET}/t:{TURN}")).unwrap(),
-            receipt: CancelReceipt {
-                request_id: "control:original".into(),
-                turn_id: TURN.into(),
-                state,
-            },
+        let op = OperationView::JobsCancel(CancelReceipt {
+            target: TurnRef::new(format!("{TARGET}/t:{TURN}")).unwrap().into(),
+            request_id: "control:original".into(),
+            state,
         });
         check(op, disposition, None);
     }
@@ -130,6 +141,7 @@ fn construction_input_and_binding_dispositions_preserve_domain_facts() {
     ] {
         check(
             OperationView::AgentsCreate(CreateAgentReceipt {
+                initial_input: None,
                 request_id: "owner:id".into(),
                 state,
                 agent_ref: (state == AgentCreateState::Applied).then(|| target.clone()),
@@ -250,7 +262,7 @@ fn absence_is_not_a_receipt_and_projection_rejects_miscorrelation_or_invented_me
         ..receipt.clone()
     });
     invalid(OperationReceipt {
-        observation: Some(ObservationCursor::new("made:up").unwrap()),
+        observation: Some(JobVersion::new("made:up").unwrap()),
         ..receipt.clone()
     });
     invalid(OperationReceipt {
@@ -275,10 +287,7 @@ fn closed_bounded_shape_omits_absent_members_and_rejects_unbound_refs() {
         ("value", json!(null)),
         ("execution_ref", json!("t:7")),
         ("execution_ref", json!(format!("{ORIGIN}/n:4"))),
-        (
-            "observation",
-            json!("x".repeat(MAX_OBSERVATION_CURSOR_BYTES + 1)),
-        ),
+        ("observation", json!("x".repeat(MAX_JOB_VERSION_BYTES + 1))),
     ] {
         let mut bad = base.clone();
         bad[field] = val;
@@ -353,7 +362,7 @@ fn only_declared_keyed_results_use_receipt_schemas() {
     );
     assert_eq!(
         schema["properties"]["observation"]["maxLength"],
-        MAX_OBSERVATION_CURSOR_BYTES
+        MAX_JOB_VERSION_BYTES
     );
     assert_eq!(
         schema["properties"]["execution_ref"]["$ref"],

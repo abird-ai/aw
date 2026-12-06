@@ -8,16 +8,30 @@
 
 use crate::{Error, Result};
 use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
+use aw_control::OperationKey;
 use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
 
-pub const EVENTS_PUBLISH: &str = "events_publish";
-pub const EVENTS_SUBSCRIBE: &str = "events_subscribe";
+pub const EVENTS_PUBLISH: &str = aw_tools::OperationId::EventsPublish.model_name();
+pub const EVENTS_SUBSCRIBE: &str = aw_tools::OperationId::EventsSubscribe.model_name();
 pub const EVENT_TOOL_NAMES: &[&str] = &[EVENTS_PUBLISH, EVENTS_SUBSCRIBE];
 
 pub trait EventRouter: Send + Sync {
-    fn publish(&self, ctx: &ToolContext, event: &str, data: Option<&Value>) -> Result<Value>;
-    fn subscribe(&self, ctx: &ToolContext, subject: &str, enabled: bool) -> Result<Value>;
+    fn publish(
+        &self,
+        ctx: &ToolContext,
+        event: &str,
+        data: Option<&Value>,
+        key: Option<&OperationKey>,
+    ) -> Result<Value>;
+    fn subscribe(
+        &self,
+        ctx: &ToolContext,
+        subject: &str,
+        enabled: bool,
+        once: bool,
+        key: Option<&OperationKey>,
+    ) -> Result<Value>;
 }
 
 /// Stable host-composition slot. Installing/replacing the router grants
@@ -113,6 +127,18 @@ impl EventTool {
         Ok(object)
     }
 
+    fn operation_key(arguments: &Value) -> Result<Option<OperationKey>> {
+        arguments
+            .get("operation_key")
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(|key| OperationKey::new(key).ok())
+                    .ok_or(Error::Denied("invalid Event operation key"))
+            })
+            .transpose()
+    }
+
     fn event(arguments: &Value) -> Result<&str> {
         arguments
             .get("event")
@@ -159,12 +185,12 @@ impl EventTool {
             ))
     }
 
-    fn enabled(arguments: &Value) -> Result<bool> {
-        match arguments.get("enabled") {
-            None => Ok(true),
+    fn flag(arguments: &Value, name: &str, default: bool) -> Result<bool> {
+        match arguments.get(name) {
+            None => Ok(default),
             Some(value) => value
                 .as_bool()
-                .ok_or(Error::Denied("events_subscribe enabled must be boolean")),
+                .ok_or(Error::Denied("events_subscribe flags must be boolean")),
         }
     }
 }
@@ -187,6 +213,7 @@ impl Tool for EventTool {
                 parameters: json!({
                     "type":"object",
                     "properties":{
+                        "operation_key":{"type":"string","minLength":1,"maxLength":aw_control::MAX_OPERATION_KEY_BYTES,"pattern":"^[A-Za-z0-9._:-]+$","description":"Omit to use the journaled call key"},
                         "event":{"type":"string","description":"Custom event token beginning with #"},
                         "data":{"type":"object","description":"Optional small JSON metadata"}
                     },
@@ -203,8 +230,10 @@ impl Tool for EventTool {
                 parameters: json!({
                     "type":"object",
                     "properties":{
+                        "operation_key":{"type":"string","minLength":1,"maxLength":aw_control::MAX_OPERATION_KEY_BYTES,"pattern":"^[A-Za-z0-9._:-]+$","description":"Omit to use the journaled call key"},
                         "subject":{"type":"string","description":"Current-Agent or current-Project Event pattern"},
-                        "enabled":{"type":"boolean","default":true}
+                        "enabled":{"type":"boolean","default":true},
+                        "once":{"type":"boolean","default":false,"description":"Finish after the first durable input admission"}
                     },
                     "required":["subject"],
                     "additionalProperties":false
@@ -219,16 +248,18 @@ impl Tool for EventTool {
     }
 
     fn validate(&self, arguments: &Value) -> Result<()> {
+        Self::operation_key(arguments)?;
         match self.kind {
             EventToolKind::Publish => {
-                Self::object(arguments, &["event", "data"])?;
+                Self::object(arguments, &["event", "data", "operation_key"])?;
                 let _ = Self::event(arguments)?;
                 let _ = Self::data(arguments)?;
             }
             EventToolKind::Subscribe => {
-                Self::object(arguments, &["subject", "enabled"])?;
+                Self::object(arguments, &["subject", "enabled", "once", "operation_key"])?;
                 let _ = Self::subject(arguments)?;
-                let _ = Self::enabled(arguments)?;
+                let _ = Self::flag(arguments, "enabled", true)?;
+                let _ = Self::flag(arguments, "once", false)?;
             }
         }
         Ok(())
@@ -238,13 +269,21 @@ impl Tool for EventTool {
         Box::pin(async move {
             self.validate(arguments)?;
             let router = self.router.current()?;
+            let key = Self::operation_key(arguments)?;
             let value = match self.kind {
-                EventToolKind::Publish => {
-                    router.publish(&ctx, Self::event(arguments)?, Self::data(arguments)?)?
-                }
-                EventToolKind::Subscribe => {
-                    router.subscribe(&ctx, Self::subject(arguments)?, Self::enabled(arguments)?)?
-                }
+                EventToolKind::Publish => router.publish(
+                    &ctx,
+                    Self::event(arguments)?,
+                    Self::data(arguments)?,
+                    key.as_ref(),
+                )?,
+                EventToolKind::Subscribe => router.subscribe(
+                    &ctx,
+                    Self::subject(arguments)?,
+                    Self::flag(arguments, "enabled", true)?,
+                    Self::flag(arguments, "once", false)?,
+                    key.as_ref(),
+                )?,
             };
             let encoded = serde_json::to_string(&value)
                 .map_err(|_| Error::Protocol("cannot encode Event tool result"))?;

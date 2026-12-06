@@ -133,12 +133,11 @@ async fn prepared_hook_width() -> Result<()> {
     let cycle = [1, 2, 3, 0, 2, 1, 3, 2, 0, 3, 1, 0];
     for (turn, i) in (1..=6 * cycle.len()).zip(cycle.into_iter().cycle()) {
         let before = calls.load(Ordering::Relaxed);
-        let request = ActivateHarnessRequest {
-            agent_ref: AgentRef::new(target.clone())?,
-            revision: candidates[i].revision.clone(),
-            expected_binding: selected.binding_revision.into(),
-            boundary: HarnessActivationBoundary::NextTurn,
-        };
+        let request = ActivationRequest::next_turn(
+            AgentRef::new(target.clone())?,
+            candidates[i].revision.clone(),
+            selected.binding_revision.into(),
+        );
         let key = format!("publish-{turn}");
         let now = Instant::now();
         let HarnessActivationStart::Prepared(change) =

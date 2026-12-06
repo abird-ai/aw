@@ -1874,6 +1874,7 @@ fn selected_job_surface_without_explicit_producer_fails_closed() {
     let provider = Arc::new(ProviderFixture);
     for selection in [
         vec!["batch".into()],
+        vec!["jobs_get".into()],
         vec!["job_start".into()],
         vec!["job_list".into()],
         vec!["job_list".into(), "read".into()],
@@ -1883,6 +1884,17 @@ fn selected_job_surface_without_explicit_producer_fails_closed() {
         options.selected_tools = selection;
         assert!(configure(builder, actor.clone(), &options).is_err());
     }
+
+    let builder = Agent::builder(provider.clone(), AgentOptions::new("test", "model"));
+    let mut controls = LocalToolOptions::new(tree.path("no-filesystem"), ToolMode::Off);
+    controls.selected_tools = vec!["jobs_get".into()];
+    controls.durable_jobs = true;
+    let configured = configure_with_runtime(builder, actor.clone(), &controls).unwrap();
+    assert!(configured.job_runtime.is_some());
+    let agent = configured.builder.build().unwrap();
+    assert_eq!(agent.tool_specs().len(), 1);
+    assert_eq!(agent.tool_specs()[0].name, "jobs_get");
+    assert!(!controls.root.exists());
 
     let builder = Agent::builder(provider, AgentOptions::new("test", "model"));
     let mut options = LocalToolOptions::new(&tree.0, ToolMode::ReadOnly);
@@ -1933,11 +1945,11 @@ fn selecting_shell_implicitly_includes_only_required_job_controls() {
         "jobs_ack",
         "jobs_send",
         "jobs_cancel",
-        "jobs_subscribe",
     ] {
         assert!(names.contains(name), "missing required Job control {name}");
     }
     assert!(!names.contains("batch"));
+    assert!(!names.contains("jobs_subscribe"));
     assert!(!names.contains("job_start"));
     assert!(!names.contains("job_restart"));
 }
@@ -2055,9 +2067,16 @@ async fn event_tools_are_exact_host_grants_and_route_only_current_context() {
         calls: Mutex<Vec<Value>>,
     }
     impl crate::events::EventRouter for Router {
-        fn publish(&self, ctx: &ToolContext, event: &str, data: Option<&Value>) -> Result<Value> {
+        fn publish(
+            &self,
+            ctx: &ToolContext,
+            event: &str,
+            data: Option<&Value>,
+            key: Option<&aw_control::OperationKey>,
+        ) -> Result<Value> {
             self.calls.lock().unwrap().push(json!({
                 "kind":"publish",
+                "operation_key":key,
                 "actor":ctx.actor.as_str(),
                 "turn":ctx.turn_id,
                 "agent":ctx.execution_owner.as_ref().map(|owner| owner.canonical_ref()),
@@ -2067,14 +2086,23 @@ async fn event_tools_are_exact_host_grants_and_route_only_current_context() {
             Ok(json!({"status":"published"}))
         }
 
-        fn subscribe(&self, ctx: &ToolContext, subject: &str, enabled: bool) -> Result<Value> {
+        fn subscribe(
+            &self,
+            ctx: &ToolContext,
+            subject: &str,
+            enabled: bool,
+            once: bool,
+            key: Option<&aw_control::OperationKey>,
+        ) -> Result<Value> {
             self.calls.lock().unwrap().push(json!({
                 "kind":"subscribe",
+                "operation_key":key,
                 "actor":ctx.actor.as_str(),
                 "turn":ctx.turn_id,
                 "agent":ctx.execution_owner.as_ref().map(|owner| owner.canonical_ref()),
                 "subject":subject,
-                "enabled":enabled
+                "enabled":enabled,
+                "once":once
             }));
             Ok(json!({"status":"subscribed"}))
         }
@@ -2135,7 +2163,13 @@ async fn event_tools_are_exact_host_grants_and_route_only_current_context() {
         .iter()
         .find(|tool| tool.spec().name == crate::events::EVENTS_SUBSCRIBE)
         .unwrap();
-    let subscribe_args = json!({"subject":"e:#ready","enabled":false});
+    assert!(subscribe
+        .validate(&json!({"subject":"e:#ready","once":"true"}))
+        .is_err());
+    assert!(subscribe
+        .validate(&json!({"subject":"e:#ready","operation_key":"invalid key"}))
+        .is_err());
+    let subscribe_args = json!({"subject":"e:#ready","once":true,"operation_key":"ready-once"});
     let subscribe_output = subscribe.execute(context(), &subscribe_args).await.unwrap();
     assert!(!subscribe_output.is_error);
 
@@ -2144,7 +2178,9 @@ async fn event_tools_are_exact_host_grants_and_route_only_current_context() {
     assert_eq!(calls[0]["agent"], "/d:0/i:0/p:0/a:0");
     assert_eq!(calls[0]["turn"], 1);
     assert_eq!(calls[1]["agent"], "/d:0/i:0/p:0/a:0");
-    assert_eq!(calls[1]["enabled"], false);
+    assert_eq!(calls[1]["enabled"], true);
+    assert_eq!(calls[1]["once"], true);
+    assert_eq!(calls[1]["operation_key"], "ready-once");
 
     let builder = aw_agent_core::Agent::builder(
         Arc::new(ProviderFixture),
@@ -2192,11 +2228,11 @@ fn canonical_job_surface_uses_flat_jobs_without_start_or_restart() {
         "jobs_ack",
         "jobs_send",
         "jobs_cancel",
-        "jobs_subscribe",
     ] {
         assert!(names.contains(name), "missing canonical Job tool {name}");
     }
     for legacy in [
+        "jobs_subscribe",
         "job_start",
         "job_list",
         "job_get",
@@ -3582,7 +3618,7 @@ fn final_unix_local_catalog_schema_footprint_is_measured() {
         bytes.div_ceil(4),
         names
     );
-    assert_eq!(specs.len(), 22, "unexpected Unix local catalog: {names:?}");
+    assert_eq!(specs.len(), 21, "unexpected Unix local catalog: {names:?}");
     for expected in [
         "ls",
         "find",
@@ -3605,11 +3641,11 @@ fn final_unix_local_catalog_schema_footprint_is_measured() {
         "jobs_ack",
         "jobs_send",
         "jobs_cancel",
-        "jobs_subscribe",
     ] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
     for removed in [
+        "jobs_subscribe",
         "subagent",
         "team",
         "plan",

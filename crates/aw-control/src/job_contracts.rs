@@ -1,6 +1,6 @@
 //! The six Jobs operations, using the admitted `jobs_*` argument grammar. These
-//! values install no Tool, host route or control-v2 method. In particular the
-//! existing control-v2 `jobs.get`/`jobs.cancel` exact-Turn schemas are unchanged.
+//! values install no Tool or host route. Portable `jobs.get` accepts canonical
+//! Agent, Turn, and durable source targets. Host-local Process and Graph selectors stay native.
 //!
 //! A ref, cursor, operation key or rendered receipt is not authority. The host
 //! supplies the caller, original execution/Actor binding, grants, cancellation
@@ -212,6 +212,8 @@ pub enum JobParams<'a> {
         reference: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         rev: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after: Option<&'a str>,
         wait_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         tail: Option<usize>,
@@ -257,6 +259,25 @@ pub enum JobParams<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         rev: Option<u64>,
     },
+}
+
+/// Select the status protocol from the requested resource shape. Resolution and
+/// disclosure still belong to the captured Agent or finite Job owner.
+pub fn uses_job_snapshot(reference: &str) -> Result<bool, &'static str> {
+    use crate::execution_ref::{ExecutionRef, ExecutionSegment};
+    let parsed = ExecutionRef::parse(reference).map_err(|_| "invalid Job status reference")?;
+    match parsed.suffix() {
+        [] | [ExecutionSegment::Turn(_)] => Ok(true),
+        [ExecutionSegment::Job(h)] | [ExecutionSegment::Turn(_), ExecutionSegment::Job(h)] => {
+            Ok(crate::SourceJobRef::is_source_handle(h.as_str()))
+        }
+        [.., ExecutionSegment::Job(h), ExecutionSegment::Node(_)]
+            if !crate::SourceJobRef::is_source_handle(h.as_str()) =>
+        {
+            Ok(false)
+        }
+        _ => Err("invalid Job status reference"),
+    }
 }
 
 impl JobParams<'_> {
@@ -357,7 +378,7 @@ impl JobMethod {
                 json!({"ref":reference,"scope":{"type":"string","enum":["children","tree","turns"],"description":"turns lists the selected Agent Turn timeline, newest admission first. children is the default for an explicit ref. tree visits each visible work subtree before the next sibling, excluding the anchor and all Turns. With tree or turns alone the anchor is the current Agent."}, "cursor":cursor, "limit":range(1,limits.list_items as u64)})
             }
             Self::Get => {
-                json!({"ref":reference,"rev":rev,"wait_ms":range(0, limits.get_wait_ms),"tail":range(0,limits.tail_bytes as u64)})
+                json!({"ref":reference,"rev":rev,"after":{"type":["string","null"],"minLength":1,"maxLength":crate::MAX_JOB_VERSION_BYTES,"description":"Agent, Turn or durable source snapshot version returned by jobs_get. Required for a positive snapshot wait."},"wait_ms":range(0, limits.get_wait_ms),"tail":range(0,limits.tail_bytes as u64)})
             }
             Self::Read => {
                 json!({"ref":reference,"view":{"type":["string","null"],"enum":["result","stdout","stderr","messages","tool_calls","tool_outputs","trace",null]},
@@ -404,7 +425,7 @@ impl JobMethod {
         limits.validate()?;
         let keys: &[&str] = match self {
             Self::List => &["ref", "scope", "cursor", "limit"],
-            Self::Get => &["ref", "rev", "wait_ms", "tail"],
+            Self::Get => &["ref", "rev", "after", "wait_ms", "tail"],
             Self::Read => &[
                 "ref", "view", "filter", "cursor", "offset", "limit", "encoding", "wait_ms",
             ],
@@ -446,12 +467,39 @@ impl JobMethod {
                     limit: limit(limits.list_items)?,
                 }
             }
-            Self::Get => JobParams::Get {
-                reference: reference.unwrap_or("."),
-                rev,
-                wait_ms: wait(limits.get_wait_ms)?,
-                tail: bounded(optional(args, "tail")?, 0, limits.tail_bytes)?,
-            },
+            Self::Get => {
+                let after: Option<&str> = optional(args, "after")?;
+                let tail = bounded(optional(args, "tail")?, 0, limits.tail_bytes)?;
+                let reference = reference.unwrap_or(".");
+                let wait_ms = wait(limits.get_wait_ms)?;
+                if uses_job_snapshot(reference).map_err(ValidationError)? {
+                    if rev.is_some() || tail.is_some() {
+                        return Err(ValidationError(
+                            "snapshot targets use after; rev and tail require a Process or Graph",
+                        ));
+                    }
+                    if wait_ms > 0 && after.is_none() {
+                        return Err(ValidationError("waiting for a snapshot requires after"));
+                    }
+                    if wait_ms > u64::from(crate::MAX_JOB_WAIT_MS) {
+                        return Err(ValidationError("snapshot wait exceeds its bound"));
+                    }
+                    if let Some(version) = after {
+                        crate::JobVersion::new(version)?;
+                    }
+                } else if after.is_some() {
+                    return Err(ValidationError(
+                        "after requires an Agent, Turn or durable source Job",
+                    ));
+                }
+                JobParams::Get {
+                    reference,
+                    rev,
+                    after,
+                    wait_ms,
+                    tail,
+                }
+            }
             Self::Read => {
                 let view = keyword(args, "view")?;
                 let filter = args.get("filter").filter(|f| !f.is_null());

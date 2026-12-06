@@ -2558,6 +2558,7 @@ mod tests {
             panic!("creation lookup returned another method")
         };
         assert_eq!(metadata_receipt.state, crate::AgentCreateState::Applied);
+        assert!(metadata_receipt.initial_input.is_none());
         assert_eq!(
             metadata_receipt.agent_ref.as_deref(),
             Some(metadata.canonical_ref.as_str())
@@ -2626,8 +2627,45 @@ mod tests {
         {
             let connection = store.connection().unwrap();
             let (session, _) = key_for_ref_in(&connection, &keyed_task.canonical_ref).unwrap();
-            assert_eq!(actor_queue::events(&connection, &session).unwrap().len(), 1);
+            let facts = actor_queue::events(&connection, &session).unwrap();
+            assert_eq!(facts.len(), 1);
+            assert_eq!(
+                task_receipt.initial_input,
+                Some(crate::ActorQueueView::from(&facts[0]).into())
+            );
         }
+
+        // Viewing both Agents does not disclose another principal's original task.
+        let viewer = PrincipalId::new("internal:fixture:creation-viewer").unwrap();
+        let group = store
+            .create_principal_group(
+                &actor,
+                Some(&root_binding.domain_handle),
+                "Creation viewers",
+                std::slice::from_ref(&viewer),
+            )
+            .unwrap();
+        for reference in [&root_ref, &keyed_task.canonical_ref] {
+            let rev = store.agent_get(&actor, reference).unwrap().rev;
+            store
+                .agent_access_set_ref(
+                    &actor,
+                    reference,
+                    &group.reference,
+                    Some(AgentPermissions::VIEW_ONLY),
+                    rev,
+                )
+                .unwrap();
+            assert!(store.agent_get(&viewer, reference).is_ok());
+        }
+        assert!(store
+            .host_operation_get(&viewer, &root_ref, "task-key")
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            store.agent_created_initial_task(&viewer, &keyed_task.canonical_ref),
+            Err(Error::Denied(_))
+        ));
 
         // Exercise the real pre-effect claim boundary. An unpublished candidate
         // is observable through its original receipt, never as an addressable Agent.
@@ -2711,6 +2749,7 @@ mod tests {
             panic!("prepared creation lookup returned another method")
         };
         assert_eq!(pending.state, crate::AgentCreateState::Prepared);
+        assert!(pending.initial_input.is_none());
         assert!(pending.agent_ref.is_none());
         assert!(matches!(
             store.host_agent_create(
@@ -2740,6 +2779,7 @@ mod tests {
             panic!("unknown creation lookup returned another method")
         };
         assert_eq!(unknown.state, crate::AgentCreateState::Unknown);
+        assert!(unknown.initial_input.is_none());
         assert!(unknown.agent_ref.is_none());
         assert!(matches!(
             store.host_agent_create(&actor, &root_ref, "pending-key", &context, pending_request),

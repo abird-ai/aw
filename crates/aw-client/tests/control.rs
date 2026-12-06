@@ -9,6 +9,11 @@ use tokio::io::{
 };
 use tokio::sync::oneshot;
 
+#[path = "control/creation.rs"]
+mod creation;
+#[path = "control/run.rs"]
+mod run;
+
 const ORIGIN: &str = "/d:personal/i:alice/p:project/a:main";
 const OTHER: &str = "/d:personal/i:alice/p:project/a:other";
 const LARGE: u64 = 9_007_199_254_740_993;
@@ -71,6 +76,47 @@ async fn handshake_with_methods(
 }
 
 #[tokio::test]
+async fn advertised_alarm_round_trips_the_key_deadline_and_source_job() {
+    let turn = TurnRef::new(format!("{ORIGIN}/t:1")).unwrap();
+    let job = format!("{turn}/j:src_{}", "a".repeat(32));
+    let registration =
+        json!({"turn":turn,"ref":job,"condition":{"kind":"alarm","at":LARGE.to_string()}});
+    let (client, server) = duplex(4096);
+    let peer = tokio::spawn(async move {
+        let mut reader = handshake_with_methods(server, &[Method::Alarm]).await;
+        let request = next_request(&mut reader).await;
+        assert_eq!(request.method().as_str(), "alarm");
+        assert_eq!(request.operation_key.unwrap().as_str(), "deadline");
+        assert!(matches!(request.call, Call::Alarm(p) if p.at.get() == LARGE && p.wake));
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                request.id,
+                ResultValue::Alarm(serde_json::from_value(registration).unwrap()),
+            ),
+        )
+        .await;
+    });
+    let (read, write) = split(client);
+    let mut client = StdioClient::attach_to(read, write, &origin())
+        .await
+        .unwrap();
+    let receipt = client
+        .alarm(
+            OperationKey::new("deadline").unwrap(),
+            sources::AlarmRequest {
+                turn,
+                at: DecimalU64::new(LARGE),
+                wake: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.reference().unwrap().as_str(), job);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn receipt_ref_checks_origin_before_the_only_keyed_lookup() {
     let reference = OperationRef {
         origin_agent_ref: origin(),
@@ -90,13 +136,10 @@ async fn receipt_ref_checks_origin_before_the_only_keyed_lookup() {
                 get.id,
                 ResultValue::OperationsGet(OperationLookup {
                     operation_key: key,
-                    operation: Some(OperationView::JobsCancel(CancelOperation {
-                        execution_ref: TurnRef::new(format!("{OTHER}/t:7")).unwrap(),
-                        receipt: CancelReceipt {
-                            request_id: "owner:cancel".into(),
-                            state: ControlState::Inspected,
-                            turn_id: 7.into(),
-                        },
+                    operation: Some(OperationView::JobsCancel(CancelReceipt {
+                        target: TurnRef::new(format!("{OTHER}/t:7")).unwrap().into(),
+                        request_id: "owner:cancel".into(),
+                        state: ControlState::Inspected,
                     })),
                 }),
             ),
@@ -123,7 +166,7 @@ async fn receipt_ref_checks_origin_before_the_only_keyed_lookup() {
     assert_eq!(receipt.disposition, Disposition::Unknown);
     assert!(receipt.execution_ref.is_none());
     assert!(
-        matches!(receipt.value, Some(OperationView::JobsCancel(op)) if op.receipt.request_id == "owner:cancel")
+        matches!(receipt.value, Some(OperationView::JobsCancel(op)) if op.request_id == "owner:cancel")
     );
     drop(client);
     peer.await.unwrap();
@@ -242,14 +285,14 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
             "cancel:one"
         );
         assert!(matches!(&cancel.call, Call::JobsCancel(value)
-            if value.execution_ref.as_str() == format!("{ORIGIN}/t:{LARGE}")));
+            if value.target.as_str() == format!("{ORIGIN}/t:{LARGE}")));
         write_json(
             reader.get_mut(),
             &Response::success(
                 cancel.id,
                 ResultValue::JobsCancel(CancelReceipt {
                     request_id: "host:cancel".into(),
-                    turn_id: DecimalU64::new(LARGE),
+                    target: TurnRef::new(format!("{ORIGIN}/t:{LARGE}")).unwrap().into(),
                     state: ControlState::Applied,
                 }),
             ),
@@ -266,13 +309,10 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
                 observation.id,
                 ResultValue::OperationsGet(OperationLookup {
                     operation_key: OperationKey::new("cancel:one").unwrap(),
-                    operation: Some(OperationView::JobsCancel(CancelOperation {
-                        execution_ref: TurnRef::new(format!("{ORIGIN}/t:{LARGE}")).unwrap(),
-                        receipt: CancelReceipt {
-                            request_id: "host:cancel".into(),
-                            turn_id: DecimalU64::new(LARGE),
-                            state: ControlState::Inspected,
-                        },
+                    operation: Some(OperationView::JobsCancel(CancelReceipt {
+                        target: TurnRef::new(format!("{ORIGIN}/t:{LARGE}")).unwrap().into(),
+                        request_id: "host:cancel".into(),
+                        state: ControlState::Inspected,
                     })),
                 }),
             ),
@@ -299,14 +339,23 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
             let execution_ref = TurnRef::new(format!("{ORIGIN}/t:{turn_id}")).unwrap();
             assert!(job.operation_key.is_none());
             assert!(matches!(&job.call, Call::JobsGet(value)
-                if value.execution_ref == execution_ref));
+                if value.target.as_str() == execution_ref.as_str()));
             write_json(
                 reader.get_mut(),
                 &Response::success(
                     job.id,
-                    ResultValue::JobsGet(JobLookup {
-                        execution_ref,
-                        observation,
+                    ResultValue::JobsGet(JobSnapshot::Snapshot {
+                        version: JobVersion::new("v").unwrap(),
+                        value: JobSnapshotValue::Turn {
+                            activity: observation.as_ref().map(|_| TurnJobActivity::Settled {
+                                outcome: SettledTurnOutcome::Completed,
+                            }),
+                            job: JobLookup {
+                                execution_ref,
+                                observation,
+                            },
+                            admitted_harness: HarnessSelection::Unbound,
+                        },
                     }),
                 ),
             )
@@ -529,6 +578,7 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
                 ResultValue::OperationsGet(OperationLookup {
                     operation_key: OperationKey::new("create:helper").unwrap(),
                     operation: Some(OperationView::AgentsCreate(CreateAgentReceipt {
+                        initial_input: None,
                         request_id: "construction-original".into(),
                         state: AgentCreateState::Applied,
                         agent_ref: Some(AgentRef::new(OTHER).unwrap()),
@@ -656,16 +706,16 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
     assert_eq!(receipt.request_id, "host:original");
     assert_eq!(receipt.turn_id.unwrap().get(), LARGE);
     let cancel = client
-        .cancel(
+        .jobs_cancel(
             OperationKey::new("cancel:one").unwrap(),
-            CancelTurnRequest {
-                execution_ref: TurnRef::new(format!("{ORIGIN}/t:{LARGE}")).unwrap(),
+            CancelJobRequest {
+                target: TurnRef::new(format!("{ORIGIN}/t:{LARGE}")).unwrap().into(),
                 expected_revision: None,
             },
         )
         .await
         .unwrap();
-    assert_eq!(cancel.turn_id.get(), LARGE);
+    assert_eq!(cancel.target.as_str(), format!("{ORIGIN}/t:{LARGE}"));
     assert_eq!(cancel.state, ControlState::Applied);
     let lookup = client
         .operation(&OperationKey::new("cancel:one").unwrap())
@@ -674,10 +724,16 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
     let Some(OperationView::JobsCancel(original)) = lookup.operation else {
         panic!("expected original cancellation custody");
     };
-    assert_eq!(original.execution_ref.turn_id(), LARGE);
-    assert_eq!(original.receipt.state, ControlState::Inspected);
-    let job = client.job(&original.execution_ref).await.unwrap();
-    assert_eq!(job.execution_ref, original.execution_ref);
+    assert_eq!(original.target.as_str(), format!("{ORIGIN}/t:{LARGE}"));
+    assert_eq!(original.state, ControlState::Inspected);
+    let JobSnapshot::Snapshot {
+        value: JobSnapshotValue::Turn { job, .. },
+        ..
+    } = client.jobs_get(original.target.clone()).await.unwrap()
+    else {
+        panic!("expected Turn snapshot")
+    };
+    assert_eq!(job.execution_ref.as_str(), original.target.as_str());
     let observation = job.observation.unwrap();
     assert_eq!(observation.status, TurnStatus::Completed);
     assert_eq!(observation.attachment, TurnAttachment::Conflict);
@@ -686,12 +742,22 @@ async fn typed_control_preserves_keys_numeric_precision_errors_and_bound_origin(
     assert_eq!(result.answer, "Preserved paid result.");
     assert!(!result.answer_truncated);
     assert!(result.needs_reconciliation);
-    assert!(client
-        .job(&TurnRef::new(format!("{ORIGIN}/t:{}", LARGE + 1)).unwrap())
-        .await
-        .unwrap()
-        .observation
-        .is_none());
+    assert!(matches!(
+        client
+            .jobs_get(TurnRef::new(format!("{ORIGIN}/t:{}", LARGE + 1)).unwrap())
+            .await
+            .unwrap(),
+        JobSnapshot::Snapshot {
+            value: JobSnapshotValue::Turn {
+                job: JobLookup {
+                    observation: None,
+                    ..
+                },
+                ..
+            },
+            ..
+        }
+    ));
     let page = client
         .list(ListAgentsRequest {
             project_ref: ProjectRef::new(origin().project_ref()).unwrap(),
@@ -847,6 +913,131 @@ async fn cancelling_an_inflight_mutation_closes_both_pipes_without_replay() {
 }
 
 #[tokio::test]
+async fn observation_window_tracks_exact_comparisons_and_never_rebaselines_or_retries() {
+    for deny in [false, true] {
+        let (client, server) = duplex(4096);
+        let turn = TurnRef::new(format!("{OTHER}/t:{LARGE}")).unwrap();
+        let target = JobTarget::from(turn.clone());
+        let expected = target.clone();
+        let peer = tokio::spawn(async move {
+            let mut reader = handshake(server).await;
+            for i in 0..4 {
+                let request = next_request(&mut reader).await;
+                assert!(request.operation_key.is_none());
+                assert_eq!(request.id.as_str(), format!("control-{}", i + 2));
+                let snapshot = |s: &str| JobSnapshot::Snapshot {
+                    version: JobVersion::new(s).unwrap(),
+                    value: JobSnapshotValue::Turn {
+                        activity: None,
+                        job: JobLookup {
+                            execution_ref: turn.clone(),
+                            observation: None,
+                        },
+                        admitted_harness: HarnessSelection::Unbound,
+                    },
+                };
+                let value = if i == 0 {
+                    assert!(matches!(request.call, Call::JobsGet(r)
+                        if r.target == expected && r.after.is_none()));
+                    ResultValue::JobsGet(snapshot("obs.a"))
+                } else {
+                    let after = if i <= 2 { "obs.a" } else { "obs.b" };
+                    assert!(matches!(request.call, Call::JobsGet(r)
+                        if r.target == expected && r.after.as_ref().unwrap().as_str() == after && r.wait_ms == 0));
+                    if i == 3 && deny {
+                        write_json(
+                            reader.get_mut(),
+                            &Response::error(
+                                request.id,
+                                ControlError::new(
+                                    ErrorCode::PermissionDenied,
+                                    "revoked",
+                                    EffectState::NotStarted,
+                                )
+                                .unwrap(),
+                            ),
+                        )
+                        .await;
+                        break;
+                    }
+                    ResultValue::JobsGet(match i {
+                        1 => JobSnapshot::Unchanged {
+                            version: JobVersion::new("obs.a").unwrap(),
+                        },
+                        2 => snapshot("obs.b"),
+                        _ => JobSnapshot::Stale,
+                    })
+                };
+                write_json(reader.get_mut(), &Response::success(request.id, value)).await;
+            }
+            assert_eq!(reader.read_line(&mut String::new()).await.unwrap(), 0);
+        });
+        let (read, write) = split(client);
+        let mut client = StdioClient::attach(read, write).await.unwrap();
+        assert!(client
+            .watch_job(target.clone(), 1, MAX_JOB_WAIT_MS + 1)
+            .is_err());
+        assert!(client
+            .watch_job(target.clone(), 0, 0)
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .is_none());
+        let mut window = client.watch_job(target, 5, 0).unwrap();
+        assert!(
+            matches!(window.next().await.unwrap(), Some(JobSnapshot::Snapshot { version: cursor, .. }) if cursor.as_str() == "obs.a")
+        );
+        assert!(
+            matches!(window.next().await.unwrap(), Some(JobSnapshot::Unchanged { version: cursor }) if cursor.as_str() == "obs.a")
+        );
+        assert!(
+            matches!(window.next().await.unwrap(), Some(JobSnapshot::Snapshot { version: cursor, .. }) if cursor.as_str() == "obs.b")
+        );
+        if deny {
+            assert!(
+                matches!(window.next().await, Err(Error::Control(e)) if e.code == ErrorCode::PermissionDenied)
+            );
+        } else {
+            assert_eq!(window.next().await.unwrap(), Some(JobSnapshot::Stale));
+        }
+        assert!(window.next().await.unwrap().is_none());
+        assert!(client.is_connected());
+        drop(client);
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn dropping_an_inflight_window_pull_detaches_without_another_call() {
+    let (client, server) = duplex(4096);
+    let (accepted, observed) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut reader = handshake(server).await;
+        let request = next_request(&mut reader).await;
+        assert!(
+            matches!(request.call, Call::JobsGet(r) if r.target.as_str() == ORIGIN && r.after.is_none())
+        );
+        accepted.send(()).unwrap();
+        assert_eq!(reader.read_line(&mut String::new()).await.unwrap(), 0);
+    });
+    let (read, write) = split(client);
+    let mut client = StdioClient::attach(read, write).await.unwrap();
+    let mut window = client.watch_job(origin(), 4, 0).unwrap();
+    {
+        let pull = window.next();
+        tokio::pin!(pull);
+        tokio::select! {
+            result = &mut pull => panic!("unexpected completed read: {result:?}"),
+            result = observed => result.unwrap(),
+        }
+    }
+    assert!(window.next().await.unwrap().is_none());
+    assert!(!client.is_connected());
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn observation_watch_checks_bounds_before_io_and_cancellation_closes_the_stream() {
     let (client, server) = duplex(4096);
     let (accepted, observed) = oneshot::channel();
@@ -854,10 +1045,10 @@ async fn observation_watch_checks_bounds_before_io_and_cancellation_closes_the_s
         let mut reader = handshake(server).await;
         let request = next_request(&mut reader).await;
         assert!(request.operation_key.is_none());
-        assert!(matches!(&request.call, Call::ObservationsWatch(watch)
+        assert!(matches!(&request.call, Call::JobsGet(watch)
             if watch.target.as_str() == ORIGIN
-                && watch.after.as_str() == "obs1.original"
-                && watch.wait_ms == MAX_OBSERVATION_WAIT_MS));
+                && watch.after.as_ref().unwrap().as_str() == "obs1.original"
+                && watch.wait_ms == MAX_JOB_WAIT_MS));
         accepted.send(()).unwrap();
         let mut remaining = Vec::new();
         reader.read_to_end(&mut remaining).await.unwrap();
@@ -865,19 +1056,19 @@ async fn observation_watch_checks_bounds_before_io_and_cancellation_closes_the_s
     });
     let (read, write) = split(client);
     let mut client = StdioClient::attach(read, write).await.unwrap();
-    let mut request = WatchObservationRequest {
+    let mut request = GetJobRequest {
         target: origin().into(),
-        after: ObservationCursor::new("obs1.original").unwrap(),
-        wait_ms: MAX_OBSERVATION_WAIT_MS + 1,
+        after: Some(JobVersion::new("obs1.original").unwrap()),
+        wait_ms: MAX_JOB_WAIT_MS + 1,
     };
     assert!(matches!(
-        client.observations_watch(request.clone()).await,
+        client.jobs_get(request.clone()).await,
         Err(Error::Protocol(_))
     ));
     assert!(client.is_connected());
-    request.wait_ms = MAX_OBSERVATION_WAIT_MS;
+    request.wait_ms = MAX_JOB_WAIT_MS;
     {
-        let watch = client.observations_watch(request);
+        let watch = client.jobs_get(request);
         tokio::pin!(watch);
         tokio::select! {
             result = &mut watch => panic!("unexpected completed watch: {result:?}"),
@@ -1172,23 +1363,8 @@ async fn harness_candidates_and_activation_share_original_receipt_recovery() {
             ),
         )
         .await;
-        let fork = next_request(&mut reader).await;
-        assert!(fork.operation_key.is_none());
-        assert!(matches!(&fork.call, Call::HarnessesFork(request)
-            if request.revision == peer_receipt.revision && request.proposed_name.as_deref() == Some("variant")));
         let mut variant = peer_definition.as_definition().clone();
         variant.name = "variant".into();
-        write_json(
-            reader.get_mut(),
-            &Response::success(
-                fork.id,
-                ResultValue::HarnessesFork(Box::new(ForkHarnessResult {
-                    revision: peer_receipt.revision.clone(),
-                    definition: variant.clone(),
-                })),
-            ),
-        )
-        .await;
         let diff = next_request(&mut reader).await;
         assert!(diff.operation_key.is_none());
         let Call::HarnessesDiff(request) = diff.call else {
@@ -1211,7 +1387,7 @@ async fn harness_candidates_and_activation_share_original_receipt_recovery() {
         for bound in [false, true] {
             let binding = next_request(&mut reader).await;
             assert!(binding.operation_key.is_none());
-            let Call::HarnessesBinding(request) = binding.call else {
+            let Call::JobsGet(request) = binding.call else {
                 panic!("expected binding lookup");
             };
             let agent_ref = if bound {
@@ -1219,19 +1395,42 @@ async fn harness_candidates_and_activation_share_original_receipt_recovery() {
             } else {
                 origin()
             };
-            assert_eq!(request.agent_ref, agent_ref);
+            assert_eq!(request.target.as_str(), agent_ref.as_str());
             write_json(
                 reader.get_mut(),
                 &Response::success(
                     binding.id,
-                    ResultValue::HarnessesBinding(HarnessBindingLookup {
-                        agent_ref: agent_ref.clone(),
-                        binding: bound.then(|| HarnessBinding {
-                            agent_ref,
-                            revision: peer_receipt.revision.clone(),
-                            digest: peer_receipt.digest.clone(),
-                            binding_revision: DecimalU64::new(LARGE),
-                        }),
+                    ResultValue::JobsGet(JobSnapshot::Snapshot {
+                        version: JobVersion::new("selection").unwrap(),
+                        value: JobSnapshotValue::Agent {
+                            agent: AgentView {
+                                agent_ref: agent_ref.clone(),
+                                title: "Agent".into(),
+                                revision: 1.into(),
+                                lifecycle: AgentLifecycle::Open,
+                                admission: AgentAdmission::Open,
+                                active_turn: None,
+                                permissions: AgentPermissions {
+                                    view: true,
+                                    ..Default::default()
+                                },
+                            },
+                            activity: Some(AgentJobActivity {
+                                state: AgentJobState::Idle,
+                                queued: 0.into(),
+                                current_turn: 1.into(),
+                            }),
+                            selected_harness: if bound {
+                                HarnessSelection::Bound(HarnessBinding {
+                                    agent_ref,
+                                    revision: peer_receipt.revision.clone(),
+                                    digest: peer_receipt.digest.clone(),
+                                    binding_revision: DecimalU64::new(LARGE),
+                                })
+                            } else {
+                                HarnessSelection::Unbound
+                            },
+                        },
                     }),
                 ),
             )
@@ -1315,34 +1514,33 @@ async fn harness_candidates_and_activation_share_original_receipt_recovery() {
     let request = PrepareHarnessRequest {
         definition: definition.as_definition().clone(),
     };
+    let original = client.operation_ref(&key);
     let Error::Control(error) = client
-        .harnesses_prepare(key.clone(), request.clone())
+        .harnesses()
+        .prepare(&key, request.clone())
         .await
         .unwrap_err()
     else {
         panic!("expected uncertain preparation");
     };
     assert_eq!(error.effect_state, EffectState::Unknown);
-    let lookup = client.operation(&key).await.unwrap();
-    assert_eq!(
-        lookup.operation,
-        Some(OperationView::HarnessesPrepare(receipt.clone()))
-    );
+    let candidate = client
+        .harnesses()
+        .recover_prepare(&original)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.operation_ref, original);
+    assert_eq!(candidate.receipt, receipt);
     assert_eq!(
         client.harnesses_prepare(key, request).await.unwrap(),
         receipt
     );
-    let candidate = client.harnesses_get(&receipt.revision).await.unwrap();
-    assert_eq!(candidate.definition, *definition.as_definition());
-    let forked = client
-        .harnesses_fork(ForkHarnessRequest {
-            revision: receipt.revision.clone(),
-            proposed_name: Some("variant".into()),
-        })
-        .await
-        .unwrap();
-    assert_eq!(forked.definition.name, "variant");
-    assert_eq!(forked.revision, receipt.revision);
+    let mut other_origin = candidate.clone();
+    other_origin.operation_ref.origin_agent_ref = AgentRef::new(OTHER).unwrap();
+    assert!(other_origin.get(&mut client).await.is_err());
+    let revision = candidate.get(&mut client).await.unwrap();
+    assert_eq!(revision.definition, *definition.as_definition());
     let diff = client
         .harnesses_diff(DiffHarnessRequest {
             before: receipt.revision,
@@ -1352,25 +1550,16 @@ async fn harness_candidates_and_activation_share_original_receipt_recovery() {
         .unwrap();
     assert_eq!(diff.diff.fields, vec![HarnessField::Name]);
     assert!(diff.diff.components.is_empty());
-    assert_eq!(
-        client.harnesses_binding(&origin()).await.unwrap(),
-        HarnessBindingLookup {
-            agent_ref: origin(),
-            binding: None,
-        }
-    );
+    assert!(client.agent(&origin()).harness().await.unwrap().is_none());
     let target = AgentRef::new(OTHER).unwrap();
     assert_eq!(
-        client.harnesses_binding(&target).await.unwrap(),
-        HarnessBindingLookup {
+        client.agent(&target).harness().await.unwrap(),
+        Some(HarnessBinding {
             agent_ref: target.clone(),
-            binding: Some(HarnessBinding {
-                agent_ref: target,
-                revision: HarnessRevisionRef::new("hrev_original").unwrap(),
-                digest: definition.digest().unwrap(),
-                binding_revision: DecimalU64::new(LARGE),
-            }),
-        }
+            revision: HarnessRevisionRef::new("hrev_original").unwrap(),
+            digest: definition.digest().unwrap(),
+            binding_revision: DecimalU64::new(LARGE),
+        })
     );
     let activation_key = OperationKey::new("activate:one").unwrap();
     let activation = ActivateHarnessRequest {

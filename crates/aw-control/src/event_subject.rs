@@ -208,6 +208,14 @@ pub struct EventPattern {
     raw: String,
 }
 
+impl From<EventSubject> for EventPattern {
+    fn from(subject: EventSubject) -> Self {
+        Self {
+            raw: subject.into_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EventAgentUniverse {
     domain: Option<String>,

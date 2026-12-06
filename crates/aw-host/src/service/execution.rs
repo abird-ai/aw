@@ -24,6 +24,18 @@ pub trait AgentExecutionOwner: InputOwner {
     fn cancel(&self, request: PreparedAgentCancel) -> Result<AgentCancelReceipt>;
 }
 
+/// The host's original, live finite Job publication owner. Each request must
+/// authorize the bound origin and selected Turn and recheck visibility before return.
+pub trait TurnChildrenRuntime: Send + Sync {
+    fn list_turn_children(
+        &self,
+        store: &SessionStore,
+        context: super::CallContext<'_>,
+        request: &aw_control::ListChildrenRequest,
+        stop: &aw_agent_core::CancellationToken,
+    ) -> Result<aw_control::TurnChildren>;
+}
+
 impl Agents<'_> {
     /// Queue text directly through the original host Input owner.
     ///
@@ -50,14 +62,27 @@ impl Agents<'_> {
         let call = context.into().enter()?;
         let context = call.origin;
         let canonical = context.resolve_agent(reference)?;
-        let prepared = match self.store.agent_send_prepare(
+        let start = self.store.agent_send_prepare(
             context.caller,
             context.current_agent_ref,
             canonical,
             operation_key,
             text,
             expected_rev,
-        )? {
+        )?;
+        Self::finish_send(call, canonical, runtime, start)
+    }
+
+    pub(super) fn finish_send<R: InputRuntime + ?Sized>(
+        call: ScopedCall<'_>,
+        canonical: &str,
+        runtime: &R,
+        start: AgentSendStart,
+    ) -> Result<ActorQueueView>
+    where
+        R::Owner: AgentExecutionOwner,
+    {
+        let prepared = match start {
             AgentSendStart::Replay(receipt) => return Ok(receipt),
             AgentSendStart::Prepared(prepared) => prepared,
         };
@@ -92,6 +117,101 @@ impl Service {
 }
 
 impl Jobs<'_> {
+    /// Published finite Jobs directly under one exact Turn, on their current owner.
+    pub fn list<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &aw_control::ListChildrenRequest,
+        runtime: &dyn TurnChildrenRuntime,
+    ) -> Result<aw_control::TurnChildren> {
+        let call = context.into();
+        call.read(|origin| {
+            request
+                .params()
+                .map_err(|_| aw_agent_core::Error::Protocol("invalid Turn children request"))?;
+            let fallback;
+            let stop = match call.cancellation() {
+                Some(stop) => stop,
+                None => {
+                    fallback = aw_agent_core::CancellationToken::new();
+                    &fallback
+                }
+            };
+            runtime.list_turn_children(self.store, origin, request, stop)
+        })
+    }
+
+    /// Current Agent, Turn or durable source state, optionally compared to a previous version.
+    /// Waiting consumes no events and checks disclosure again on every wake.
+    pub async fn snapshot<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &aw_control::GetJobRequest,
+    ) -> Result<aw_control::JobSnapshot> {
+        self.snapshot_with(context.into(), request, aw_store::SnapshotContent::Full)
+            .await
+    }
+
+    /// Status-only projection for a tool whose grant excludes reading Turn results.
+    pub async fn status_snapshot<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &aw_control::GetJobRequest,
+    ) -> Result<aw_control::JobSnapshot> {
+        self.snapshot_with(context.into(), request, aw_store::SnapshotContent::Status)
+            .await
+    }
+
+    async fn snapshot_with(
+        &self,
+        call: ScopedCall<'_>,
+        request: &aw_control::GetJobRequest,
+        content: aw_store::SnapshotContent,
+    ) -> Result<aw_control::JobSnapshot> {
+        if request.wait_ms == 0 {
+            return self.snapshot_now(call, request, content);
+        }
+        request
+            .validate()
+            .map_err(|_| aw_agent_core::Error::Protocol("invalid job snapshot request"))?;
+        let after = request
+            .after
+            .as_ref()
+            .ok_or(aw_agent_core::Error::Protocol(
+                "job wait requires a version",
+            ))?;
+        let outcome = call
+            .watch(self.store.observation_watch(
+                content,
+                call.origin.caller,
+                call.origin.current_agent_ref,
+                request.target.as_str(),
+                after.as_str(),
+                u64::from(request.wait_ms),
+            ))
+            .await?;
+        super::control::job_snapshot(outcome)
+    }
+
+    pub(super) fn snapshot_now(
+        &self,
+        call: ScopedCall<'_>,
+        request: &aw_control::GetJobRequest,
+        content: aw_store::SnapshotContent,
+    ) -> Result<aw_control::JobSnapshot> {
+        call.read(|context| {
+            self.store
+                .observation_read(
+                    content,
+                    context.caller,
+                    context.current_agent_ref,
+                    request.target.as_str(),
+                    request.after.as_ref().map(aw_control::JobVersion::as_str),
+                )
+                .and_then(super::control::job_snapshot)
+        })
+    }
+
     /// Observe one fully canonical, exact Agent Turn in the original journal.
     ///
     /// The Store rechecks origin, target and source access in one read snapshot.
@@ -111,6 +231,25 @@ impl Jobs<'_> {
                 canonical_turn_ref,
             )
         })
+    }
+
+    /// Cancel a finite source through its durable owner. A completed source stays completed.
+    pub fn cancel_source<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        operation_key: &str,
+        reference: &aw_control::SourceJobRef,
+        expected_revision: Option<aw_control::DecimalU64>,
+    ) -> Result<aw_control::CancelReceipt> {
+        let context = context.into().enter()?.origin;
+        let (request_id, job) = self.store.source_job_cancel(
+            context.caller,
+            context.current_agent_ref,
+            reference.as_str(),
+            operation_key,
+            expected_revision.map(aw_control::DecimalU64::get),
+        )?;
+        super::control::source_cancel_receipt(request_id, job)
     }
 
     /// Request cancellation of one fully canonical, exact Agent Turn.
@@ -136,13 +275,25 @@ impl Jobs<'_> {
     {
         let call = context.into().enter()?;
         let context = call.origin;
-        let prepared = match self.store.agent_cancel_prepare(
+        let start = self.store.agent_cancel_prepare(
             context.caller,
             context.current_agent_ref,
             canonical_turn_ref,
             operation_key,
             expected_rev,
-        )? {
+        )?;
+        Self::finish_cancel(call, runtime, start)
+    }
+
+    pub(super) fn finish_cancel<R: InputRuntime + ?Sized>(
+        call: ScopedCall<'_>,
+        runtime: &R,
+        start: AgentCancelStart,
+    ) -> Result<AgentCancelReceipt>
+    where
+        R::Owner: AgentExecutionOwner,
+    {
+        let prepared = match start {
             AgentCancelStart::Replay(receipt) => return Ok(receipt),
             AgentCancelStart::Prepared(prepared) => prepared,
         };

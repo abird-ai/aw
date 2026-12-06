@@ -1,10 +1,8 @@
 # CURRENT HANDOFF — AW live programmable harness + DL-200 R6
 
-Canonical comprehensive handoff (after AGENTS.md and plan index):
-[AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-03.md](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-03.md).
+Start here after AGENTS.md and the plan index: [comprehensive handoff through published `d906d5d`, 2026-12-04](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-04.md). It includes the [copy-ready next-agent prompt](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-04.md#starting-prompt), full commit index and outstanding foundation gates.
 
-Copy-ready next-agent prompt:
-[AW-LIVE-HARNESS-NEXT-AGENT-2026-12-03.md](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-03.md).
+The entries below and the [December 3 volume](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-03.md) are historical checkpoints; their “next” and “uncommitted” descriptions are dated.
 
 ## Shared Control — 2026-12-03
 

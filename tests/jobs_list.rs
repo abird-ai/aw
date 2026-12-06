@@ -8,8 +8,8 @@ use aw_store_api::{AgentBindingInfo, SessionBackend as _};
 use aw_tools::filesystem::job_manager::OutputStream;
 use aw_tools_adapter::agent_jobs::{HistoryView, JobsHistoryRead};
 use aw_tools_adapter::{
-    configure_with_runtime, finite_job_subscribe::FiniteJobSubscribe, job_host::JobHost,
-    job_runtime::JobRuntime, jobs_list::JobsList, LocalToolOptions, ToolMode,
+    configure_with_runtime, job_host::JobHost, job_runtime::JobRuntime, jobs_list::JobsList,
+    LocalToolOptions, ToolMode,
 };
 use serde_json::{json, Value};
 use std::{
@@ -335,6 +335,36 @@ impl Tool for NativeList {
             assert!(!turn_page.is_error && !turn_page.truncated);
             let (row, turn_cursor) = turn_page.content.split_once("\nmore cursor=").unwrap();
             assert_eq!(row, rows[1]); // newest Job, no payload or unrelated root
+            let mut request = aw_control::job_contracts::payload::ListChildrenRequest {
+                turn: aw_control::TurnRef::new(format!("{running}/{constructor}")).unwrap(),
+                cursor: None,
+                limit: 1,
+            };
+            let typed_first = self.runtime.list_turn_children_page(&ctx, &request).await?;
+            assert_eq!(
+                typed_first.children[0].as_str(),
+                format!("{}/{}", request.turn, newer)
+            );
+            // Independently sealed cursors can have different bytes. Each projection
+            // must resume the other at the same original owner's position.
+            let typed_cursor = typed_first.next_cursor.as_deref().unwrap();
+            assert_eq!(
+                turn_children(&constructor, Some(typed_cursor))?,
+                turn_children(&constructor, Some(turn_cursor))?
+            );
+            request.cursor = Some(turn_cursor.to_owned());
+            let typed_last = self.runtime.list_turn_children_page(&ctx, &request).await?;
+            assert_eq!(
+                typed_last.children[0].as_str(),
+                format!("{}/{}", request.turn, older)
+            );
+            assert!(typed_last.next_cursor.is_none());
+            request.cursor = Some(root_cursor.to_owned());
+            assert!(self
+                .runtime
+                .list_turn_children_page(&ctx, &request)
+                .await
+                .is_err());
             assert_eq!(
                 turn_children(&format!("t:{}", ctx.turn_id), None)?,
                 ToolOutput::text("")
@@ -480,38 +510,6 @@ impl Tool for NativeList {
     }
 }
 
-struct Subscribe(Arc<JobRuntime>);
-impl Tool for Subscribe {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "native_subscribe".into(),
-            description: "Subscribe to the listed finite Job".into(),
-            parameters: json!({"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"],"additionalProperties":false}),
-            effect: ToolEffect::Control,
-        }
-    }
-    fn validate(&self, args: &Value) -> Result<()> {
-        args["ref"]
-            .as_str()
-            .map(|_| ())
-            .ok_or(Error::Denied("expected a Job ref"))
-    }
-    fn execute<'a>(&'a self, ctx: ToolContext, args: &'a Value) -> ToolFuture<'a> {
-        use aw_tools::job_event::{EventRule, JobEventKind, JobWakeMode};
-        Box::pin(async move {
-            self.0
-                .subscribe_finite(
-                    &ctx,
-                    FiniteJobSubscribe {
-                        reference: args["ref"].as_str().unwrap(),
-                        revision: None,
-                        rules: &[EventRule::new(JobEventKind::Result, JobWakeMode::Auto)],
-                    },
-                )
-                .await
-        })
-    }
-}
 struct FixtureWake;
 impl agent_jobs::LiveAgentWake for FixtureWake {
     fn wake(&self) -> Result<()> {
@@ -625,7 +623,6 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
     let runtime = configured.job_runtime.unwrap();
     let mut agent = configured
         .builder
-        .tool(Subscribe(runtime.clone()))
         .tool(NativeList {
             runtime,
             router: router.clone(),
@@ -730,7 +727,10 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
         .unwrap()
         .validate_with_limit(1024)
         .unwrap();
-    // Use the listed finite root in a separate journaled Control Turn.
+    // Use the listed finite root in a separate journaled Event subscription.
+    options.events.replace(router.clone()).unwrap();
+    let [_, subscribe] = aw_tools_adapter::events::model_tools(options.events.clone());
+    agent.register_host_tool(subscribe).unwrap();
     let owner =
         aw::actor_owner::Service::attach_for_agent(store.clone(), &session.id, &branch.id, &agent)
             .unwrap();
@@ -742,13 +742,11 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
             agent.tool_binding_authority(),
         )
         .unwrap();
-    agent
-        .permit_registered_host_tool(actor.clone(), "native_subscribe")
-        .unwrap();
-    script.then(
-        "native_subscribe",
-        json!({"ref":script.finite.lock().unwrap()[0]}),
-    );
+    let listed = script.finite.lock().unwrap()[0].clone();
+    let canonical = format!("{first_ref}/t:{}/{listed}", admitted.id);
+    let subject =
+        aw_control::events::EventSubject::from_resource_ref(&canonical, "result").unwrap();
+    script.then("events_subscribe", json!({"subject":subject,"once":true}));
     let turn = agent
         .prompt("subscribe to future results only", pending::<()>(), |_| {
             Ok(())
@@ -760,15 +758,14 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
         .read_branch_view(&actor, &session.id, &branch.id)
         .unwrap();
     let record = &restored.history.turns.last().unwrap().tool_records[0];
-    assert_eq!(record.call.name, "native_subscribe");
+    assert_eq!(record.call.name, "events_subscribe");
     assert_eq!(record.effect, ToolEffect::Control);
     assert_eq!(record.status, ToolStatus::Succeeded);
-    assert!(record
-        .output
-        .as_ref()
-        .unwrap()
-        .content
-        .ends_with(" subscription=active generation=1"));
+    let update: Value = serde_json::from_str(&record.output.as_ref().unwrap().content).unwrap();
+    assert_eq!(update["subject"], subject.as_str());
+    assert_eq!(update["once"], true);
+    assert_eq!(update["changed"], true);
+    assert_eq!(update["generation"], 1);
 }
 
 struct ControlledCaller {
@@ -1063,6 +1060,15 @@ impl JournalAgent {
         Self::output(name, &turn)
     }
 
+    async fn job_snapshot(&mut self, reference: &str) -> Value {
+        let output = self.observe("jobs_get", json!({"ref": reference})).await;
+        assert!(!output.is_error && !output.truncated, "{}", output.content);
+        let response: Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(response["status"], "snapshot");
+        assert!(response["version"].as_str().is_some_and(|v| !v.is_empty()));
+        response["value"].clone()
+    }
+
     fn attach_owner(&self, store: &SessionStore) -> Service {
         Service::attach_for_agent(
             store.clone(),
@@ -1344,8 +1350,9 @@ async fn journaled_agent_tree_descends_registered_child_then_returns_to_parent_g
         .agent
         .permit_registered_host_tool(actor, "jobs_get")
         .unwrap();
-    let status = child.observe("jobs_get", json!({"ref":"^"})).await;
-    assert!(status.content.starts_with(&format!("{parent_ref} agent ")));
+    let status = child.job_snapshot("^").await;
+    assert_eq!(status["kind"], "agent");
+    assert_eq!(status["agent"]["agent_ref"], parent_ref);
 }
 
 #[tokio::test]
@@ -1464,23 +1471,18 @@ async fn jobs_get_observes_a_settled_turn_during_the_next_prompt() {
         .permit_registered_host_tool(actor, "jobs_get")
         .unwrap();
     let agent = agent_ref(&caller.binding);
-    // Turn 1 completed; Turn 2 fails because it asks for an unadmitted Turn.
+    // The first Turn completed. The second requests the absent parent of a root Agent.
     caller
-        .expect_denied(
-            "jobs_get",
-            json!({"ref":format!("{agent}/t:99")}),
-            "Turn is unavailable or not yet admitted",
-        )
+        .expect_denied("jobs_get", json!({"ref":"^"}), "unavailable parent/context")
         .await;
-    for (turn, expected) in [(1, "ok"), (2, "fail")] {
+    for (turn, expected) in [(1, "completed"), (2, "failed")] {
         let reference = format!("{agent}/t:{turn}");
-        let status = caller.observe("jobs_get", json!({"ref":reference})).await;
-        let (prefix, outcome) = status.content.split_once(" outcome=").unwrap();
-        let rev = prefix
-            .strip_prefix(&format!("{reference} turn settled rev="))
-            .unwrap();
-        assert!(rev.parse::<u64>().unwrap() > 0);
-        assert_eq!(outcome, expected);
+        let status = caller.job_snapshot(&reference).await;
+        assert_eq!(status["kind"], "turn");
+        assert_eq!(status["job"]["execution_ref"], reference);
+        assert_eq!(status["activity"]["state"], "settled");
+        assert_eq!(status["activity"]["outcome"], expected);
+        assert!(status["job"]["observation"].get("result").is_none());
     }
 }
 
@@ -1537,13 +1539,18 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
                     port.targets().collect::<Vec<_>>(),
                     ["jobs_read", "jobs_get"]
                 );
-                let request = aw_tools_adapter::JobsGet {
-                    tail: Some(0), // Metadata only, even on a host with a default Process tail.
-                    ..aw_tools_adapter::JobsGet::new(reference)
-                };
+                let request = aw_tools_adapter::JobsGet::new(reference);
                 let status = port.call_typed(request).await?;
-                if !status.output.as_ref().is_some_and(|output| {
-                    !output.is_error && !output.truncated && output.content.contains("turn settled")
+                let snapshot = status
+                    .output
+                    .as_ref()
+                    .filter(|output| !output.is_error && !output.truncated)
+                    .and_then(|output| serde_json::from_str::<Value>(&output.content).ok());
+                if !snapshot.is_some_and(|response| {
+                    response["status"] == "snapshot"
+                        && response["value"]["kind"] == "turn"
+                        && response["value"]["job"]["execution_ref"] == reference
+                        && response["value"]["activity"]["state"] == "settled"
                 }) {
                     return Err(Error::Denied("expected settled Turn"));
                 }
@@ -1689,10 +1696,7 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
     );
     assert_eq!(child.status, ToolStatus::Succeeded);
     assert_eq!(status.call.name, "jobs_get");
-    assert_eq!(
-        status.call.arguments,
-        json!({"ref": target_turn, "tail": 0})
-    );
+    assert_eq!(status.call.arguments, json!({"ref": target_turn}));
     assert_eq!(status.status, ToolStatus::Succeeded);
     assert_ne!(child.call.id, status.call.id);
     assert_eq!(child.authored, status.authored);
@@ -1916,27 +1920,29 @@ async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {
             .unwrap();
         assert!(row.ends_with(&format!(" queued={count}")), "{row}");
     }
-    const UNAVAILABLE: &str = "Turn is unavailable or not yet admitted";
-    caller
-        .expect_denied("jobs_get", json!({"ref":turn_ref}), UNAVAILABLE)
-        .await;
+    let absent = async |caller: &mut JournalAgent| {
+        let status = caller.job_snapshot(&turn_ref).await;
+        assert_eq!(status["kind"], "turn");
+        assert_eq!(status["job"]["execution_ref"], turn_ref);
+        assert_eq!(status.get("activity"), Some(&Value::Null));
+        assert_eq!(status["job"].get("observation"), Some(&Value::Null));
+    };
+    absent(&mut caller).await;
     enqueue(&main.id, "later-exact", QueueTarget::Exact(s.next_turn + 1));
-    let status = caller.observe("jobs_get", json!({"ref":main_ref})).await;
-    assert!(status.content.ends_with(" queued=1"), "{}", status.content);
-    caller
-        .expect_denied("jobs_get", json!({"ref":turn_ref}), UNAVAILABLE)
-        .await;
+    let status = caller.job_snapshot(&main_ref).await;
+    assert_eq!(status["kind"], "agent");
+    assert_eq!(status["agent"]["agent_ref"], main_ref);
+    assert_eq!(status["activity"]["queued"], "1");
+    assert_eq!(status["activity"]["current_turn"], s.next_turn.to_string());
+    absent(&mut caller).await;
     enqueue(&main.id, "matching-exact", QueueTarget::Exact(s.next_turn));
     for agent in [&main_ref, &sibling_ref] {
         let turn = format!("{agent}/t:{}", s.next_turn);
-        let status = caller.observe("jobs_get", json!({"ref":turn})).await;
-        assert!(
-            status
-                .content
-                .starts_with(&format!("{turn} turn waiting rev=")),
-            "{}",
-            status.content
-        );
+        let status = caller.job_snapshot(&turn).await;
+        assert_eq!(status["kind"], "turn");
+        assert_eq!(status["job"]["execution_ref"], turn);
+        assert_eq!(status["activity"]["state"], "waiting");
+        assert_eq!(status["job"].get("observation"), Some(&Value::Null));
     }
     let queue = store.actor_queue_list(&actor, &s.id).unwrap();
     assert_eq!(queue.len(), 3);
@@ -1958,12 +1964,10 @@ async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {
         .unwrap();
     assert_eq!(claimed.fact.state, QueueState::Claimed);
     drop(claimed);
-    let status = caller.observe("jobs_get", json!({"ref":main_ref})).await;
-    assert!(
-        status.content.contains(" agent blocked ") && status.content.ends_with(" queued=2"),
-        "{}",
-        status.content
-    );
+    let status = caller.job_snapshot(&main_ref).await;
+    assert_eq!(status["agent"]["agent_ref"], main_ref);
+    assert_eq!(status["activity"]["state"], "blocked");
+    assert_eq!(status["activity"]["queued"], "2");
 }
 
 #[tokio::test]
@@ -2405,6 +2409,163 @@ async fn admitted_native_list_pages_children_of_the_original_foreign_live_agent(
     };
     target.runtime.replace_scope(Some(&scope), None).unwrap();
     assert_eq!(caller.children(&other_graph, None).await, unavailable);
+}
+
+#[cfg(all(unix, feature = "client", feature = "mcp-server"))]
+#[path = "support/attached_control.rs"]
+mod attached_control;
+
+#[cfg(all(unix, feature = "client", feature = "mcp-server"))]
+#[tokio::test]
+async fn attached_client_and_mcp_resume_the_same_finite_turn_page() {
+    use aw_control::{
+        AgentRef, Call, DescribeRequest, EffectState, ErrorCode, ListChildrenRequest, Method,
+        Outcome, Request, RequestId, ResultValue, TurnChildren, TurnRef,
+    };
+    use aw_mcp::server::{ControlServer, ExportProfile};
+    use rmcp::{ServerHandler, ServiceExt};
+
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let caller = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), caller.clone(), 8).unwrap());
+    let target = JournalAgent::start(
+        &root,
+        &store,
+        &caller,
+        router.clone(),
+        Script::new(2, "payload.txt"),
+    )
+    .await;
+    let target_ref = agent_ref(&target.binding);
+    let owner = target.attach_owner(&store);
+    let register = || {
+        router
+            .register_live_owner_with_jobs(
+                &target_ref,
+                owner.clone(),
+                None,
+                target.agent.tool_binding_authority(),
+                Some(&target.runtime),
+            )
+            .unwrap()
+    };
+    register();
+
+    // An attached caller can inspect a visible target from a separate Agent.
+    let (session, branch) = store.create(&caller, "reader", root.binding()).unwrap();
+    let origin = agent_ref(
+        &store
+            .agent_binding(&caller, &session.id, &branch.id)
+            .unwrap(),
+    );
+    let project = origin.rsplit_once("/a:").unwrap().0.to_owned();
+    let control = Arc::new(
+        aw_host::Control::new(
+            aw_host::Service::from_store(store),
+            caller,
+            origin.clone(),
+            project,
+            router.clone(),
+        )
+        .unwrap(),
+    );
+    let (mut sdk, stdio) =
+        attached_control::attach(control.clone(), &AgentRef::new(origin).unwrap()).await;
+    assert!(sdk
+        .describe()
+        .await
+        .unwrap()
+        .capabilities
+        .supports(Method::JobsList));
+    let turn = TurnRef::new(format!("{target_ref}/t:1")).unwrap();
+    let request = |cursor| ListChildrenRequest {
+        turn: turn.clone(),
+        cursor,
+        limit: 1,
+    };
+    // An endpoint can omit the listing port even when its shared router serves the target.
+    let detached = (*control).clone().without_job_listing();
+    let dispatch = |call| {
+        let request = Request::new(RequestId::new("detached").unwrap(), call, None).unwrap();
+        detached.dispatch(request).outcome
+    };
+    let Outcome::Result(ResultValue::SystemDescribe(description)) =
+        dispatch(Call::SystemDescribe(DescribeRequest {}))
+    else {
+        panic!("expected detached Control description");
+    };
+    assert!(!description.capabilities.supports(Method::JobsList));
+    assert!(matches!(
+        dispatch(Call::JobsList(request(None))),
+        Outcome::Error(error) if error.code == ErrorCode::Unsupported
+            && error.effect_state == EffectState::NotStarted
+    ));
+    let inspect = ControlServer::with_profile(control.clone(), ExportProfile::Inspect).unwrap();
+    assert!(inspect.get_tool("aw_jobs_list").is_some());
+
+    let page = sdk.jobs_list(request(None)).await.unwrap();
+    assert_eq!(page.children.len(), 1);
+    assert_eq!(
+        page.children[0].as_str(),
+        format!("{turn}/j:{}", target.jobs[1])
+    );
+    let cursor = page.next_cursor.unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let (reader, writer) = tokio::io::split(server_io);
+    let serving = tokio::spawn(ControlServer::new(control).unwrap().serve(reader, writer));
+    let mcp = rmcp::model::ClientConfig::new(
+        Default::default(),
+        rmcp::model::Implementation::new("aw-jobs-list", "1"),
+    )
+    .serve(client_io)
+    .await
+    .unwrap();
+    let page: TurnChildren = serde_json::from_value(
+        attached_control::mcp_call(
+            mcp.peer(),
+            "aw_jobs_list",
+            json!({"ref":turn,"cursor":cursor,"limit":1}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(page.after.as_deref(), Some(cursor.as_str()));
+    assert!(page.next_cursor.is_none());
+    assert_eq!(page.children.len(), 1);
+    assert_eq!(
+        page.children[0].as_str(),
+        format!("{turn}/j:{}", target.jobs[0])
+    );
+    for job in &target.jobs {
+        assert_no_output_credit(&target.host, job);
+    }
+
+    // A replacement registration, even for the same manager, invalidates its old cursor.
+    router.clear_live_owner(&target_ref).unwrap();
+    assert!(sdk.jobs_list(request(None)).await.is_err());
+    register();
+    assert!(sdk.jobs_list(request(Some(cursor))).await.is_err());
+
+    // A retired publication still occupies a position in this page.
+    target
+        .host
+        .manager()
+        .expire_terminal(&target.jobs[1])
+        .unwrap();
+    let skipped = sdk.jobs_list(request(None)).await.unwrap();
+    assert!(skipped.children.is_empty());
+    let remaining = sdk
+        .jobs_list(request(Some(skipped.next_cursor.unwrap())))
+        .await
+        .unwrap();
+    assert_eq!(remaining.children, page.children);
+    assert!(remaining.next_cursor.is_none());
+    mcp.cancel().await.unwrap();
+    serving.await.unwrap().unwrap();
+    drop(sdk);
+    stdio.join().unwrap();
 }
 
 #[tokio::test]

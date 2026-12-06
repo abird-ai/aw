@@ -7,11 +7,8 @@ use aw_agent_core::{
     AccountDescriptor, Agent, AgentOptions, ContextFuture, ContextInput, ContextProgram,
     ContextProjection, ExtensionRegistry, LoopStrategy, Outcome, PrincipalId, ToolPolicy,
 };
-use aw_control::{
-    ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole,
-    HarnessActivationBoundary, HarnessDefinition, HarnessLimits,
-};
-use aw_host::{CallContext, FrozenComponents, Service};
+use aw_control::{AgentRef, ComponentBinding, ComponentRef, ComponentRole, HarnessLimits};
+use aw_host::{ActivationRequest, CallContext, FrozenComponents, HarnessDefinition, Service};
 use aw_store::{SessionBinding, SessionStore};
 use aw_store_api::SessionBackend as _;
 use fixture::LocalFixture;
@@ -201,12 +198,11 @@ async fn main() -> Result<()> {
 
     let custom = harnesses.prepare_native(&ctx, "custom", custom, &installed)?;
     let candidate = custom.summary().receipt();
-    let request = ActivateHarnessRequest {
-        agent_ref: AgentRef::new(target.clone())?,
-        revision: candidate.revision.clone(),
-        expected_binding: first.binding_revision.into(),
-        boundary: HarnessActivationBoundary::NextTurn,
-    };
+    let request = ActivationRequest::next_turn(
+        AgentRef::new(target.clone())?,
+        candidate.revision.clone(),
+        first.binding_revision.into(),
+    );
     let activated = harnesses.activate_native(
         &ctx,
         "switch-route",

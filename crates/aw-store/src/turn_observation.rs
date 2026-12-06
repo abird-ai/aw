@@ -213,7 +213,7 @@ pub(crate) struct TurnMetadata {
     pub status: TurnStatus,
     pub attachment: TurnAttachment,
     pub provider_dispatch_unknown: bool,
-    disclosure_node: String,
+    pub(crate) disclosure_node: String,
     has_result: bool,
 }
 
@@ -276,6 +276,7 @@ pub(crate) fn turn_in(
     authority: &ReadAuthority,
     canonical_turn_ref: &str,
     turn_id: u64,
+    content: crate::SnapshotContent,
 ) -> Result<(Option<AgentTurnView>, Option<String>)> {
     let Some(metadata) = metadata_in(connection, caller, authority, turn_id)? else {
         return Ok((None, None));
@@ -285,7 +286,7 @@ pub(crate) fn turn_in(
         status: metadata.status,
         attachment: metadata.attachment,
         provider_dispatch_unknown: metadata.provider_dispatch_unknown,
-        result: if metadata.has_result {
+        result: if metadata.has_result && content == crate::SnapshotContent::Full {
             Some(result_in(
                 connection,
                 &authority.session,
@@ -299,6 +300,30 @@ pub(crate) fn turn_in(
     Ok((Some(observation), Some(metadata.disclosure_node)))
 }
 
+/// Branch-local run ownership and the Session allocator. Callers prove tree
+/// access and Agent View in this transaction before projecting either value.
+pub(crate) fn branch_activity_in(
+    c: &Connection,
+    session: &str,
+    branch: &str,
+) -> Result<AgentBranchActivity> {
+    let (next_turn, run): (u64, Option<String>) = db(c
+        .query_row(
+            "SELECT s.next_turn,b.active_run FROM branches b JOIN sessions s ON s.id=b.session_id
+                 WHERE b.id=?1 AND b.session_id=?2",
+            params![branch, session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional())?
+    .ok_or(Error::Denied("Agent branch is unavailable"))?;
+    let active_turn = running_turn_in(c, session, branch, run.as_deref())?;
+    Ok(AgentBranchActivity {
+        next_turn,
+        has_active_run: run.is_some(),
+        active_turn,
+    })
+}
+
 impl SessionStore {
     /// Read one exact branch's activity under both the Session tree and Agent View gates.
     pub fn agent_branch_activity(
@@ -310,12 +335,11 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
         context::authorize_tree(&tx, session, actor)?;
-        let (next_turn, run): (u64, Option<String>) = db(tx
+        db(tx
             .query_row(
-                "SELECT s.next_turn,b.active_run FROM branches b JOIN sessions s ON s.id=b.session_id
-                 WHERE b.id=?1 AND b.session_id=?2",
-                params![branch, session],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                "SELECT 1 FROM branches WHERE session_id=?1 AND id=?2",
+                params![session, branch],
+                |_| Ok(()),
             )
             .optional())?
         .ok_or(Error::Denied("Agent branch is unavailable"))?;
@@ -325,13 +349,9 @@ impl SessionStore {
             agent_owner::AgentKey::new(session, branch),
             AgentPermission::View,
         )?;
-        let active_turn = running_turn_in(&tx, session, branch, run.as_deref())?;
+        let activity = branch_activity_in(&tx, session, branch)?;
         db(tx.commit())?;
-        Ok(AgentBranchActivity {
-            next_turn,
-            has_active_run: run.is_some(),
-            active_turn,
-        })
+        Ok(activity)
     }
 
     /// Observe an exact canonical Turn using fresh origin, target and original
@@ -357,6 +377,7 @@ impl SessionStore {
             &authority,
             canonical_turn_ref,
             turn_id,
+            crate::SnapshotContent::Full,
         )?;
         db(transaction.commit())?;
         Ok(observation)

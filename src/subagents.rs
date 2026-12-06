@@ -143,6 +143,7 @@ pub struct ServiceConfig {
     child_tool_limits: LocalToolLimits,
     budget: BudgetConfig,
     child_routing: Option<ChildRoutingConfig>,
+    select_harness: bool,
     state_dir: PathBuf,
     trusted_git: Option<PathBuf>,
     child_actors: Option<crate::child_actors::Service>,
@@ -160,10 +161,16 @@ impl ServiceConfig {
             child_tool_limits: LocalToolLimits::default(),
             budget,
             child_routing: None,
+            select_harness: false,
             state_dir,
             trusted_git,
             child_actors: None,
         }
+    }
+
+    pub fn with_harness_selection(mut self, enabled: bool) -> Self {
+        self.select_harness = enabled;
+        self
     }
 
     pub fn with_child_routing(mut self, child_routing: Option<ChildRoutingConfig>) -> Self {
@@ -205,6 +212,7 @@ struct Inner {
     store: SessionStore,
     accounts: ProviderAccounts,
     settings: Settings,
+    select_harness: bool,
     child_tool_mode: ToolMode,
     child_tool_concurrency: LocalToolConcurrency,
     child_tool_limits: LocalToolLimits,
@@ -547,6 +555,8 @@ struct AgentSpawnArgs {
     background: bool,
     #[serde(default)]
     from: Option<String>,
+    #[serde(default)]
+    harness_revision: Option<aw_control::HarnessRevisionRef>,
 }
 
 #[derive(Clone)]
@@ -567,6 +577,7 @@ struct PrepareRequest {
     attach_legacy_child_actor: bool,
     constructor_fingerprint: Option<String>,
     history_from: Option<String>,
+    harness_revision: Option<aw_control::HarnessRevisionRef>,
     tool_mode_override: Option<ToolMode>,
     allow_recursive_tools: bool,
     policy_gate: Option<PolicyGateSpec>,
@@ -641,7 +652,8 @@ fn delegated_operation_effect(operation: OperationId) -> Result<ToolEffect> {
         | OperationId::JobsAck
         | OperationId::JobsSend
         | OperationId::JobsCancel
-        | OperationId::JobsSubscribe => ToolEffect::Control,
+        | OperationId::EventsSubscribe
+        | OperationId::EventsPublish => ToolEffect::Control,
     })
 }
 
@@ -1732,6 +1744,7 @@ impl DelegateAgentPort for PolicyDelegatePort {
                         attach_legacy_child_actor: true,
                         constructor_fingerprint: None,
                         history_from: None,
+                        harness_revision: None,
                         tool_mode_override: Some(ToolMode::Off),
                         allow_recursive_tools: false,
                         policy_gate: Some(gate_spec),
@@ -1807,6 +1820,7 @@ impl Service {
             child_tool_limits,
             budget,
             child_routing,
+            select_harness,
             state_dir: _state_dir,
             trusted_git: _trusted_git,
             child_actors,
@@ -1860,6 +1874,7 @@ impl Service {
                 store,
                 accounts,
                 settings,
+                select_harness,
                 child_tool_mode,
                 child_tool_concurrency,
                 child_tool_limits,
@@ -2328,12 +2343,18 @@ impl Service {
         }
     }
 
-    fn validate_agent_args(arguments: &Value) -> Result<AgentSpawnArgs> {
-        let args: AgentSpawnArgs = serde_json::from_value(arguments.clone()).map_err(|_| {
-            Error::Denied(
-                "agent arguments must contain task and may contain title, background, from",
-            )
-        })?;
+    fn permits_harness_selection(&self) -> bool {
+        self.inner.select_harness && self.lineage.is_none()
+    }
+
+    fn validate_agent_args(&self, arguments: &Value) -> Result<AgentSpawnArgs> {
+        if arguments.get("harness_revision").is_some() && !self.permits_harness_selection() {
+            return Err(Error::Denied(
+                "Agent creation with a selected harness is not enabled",
+            ));
+        }
+        let args: AgentSpawnArgs = serde_json::from_value(arguments.clone())
+            .map_err(|_| Error::Denied("invalid agent constructor arguments"))?;
         if args.task.trim().is_empty()
             || args.task.len() > aw::config::MAX_PROMPT_BYTES
             || args.task.contains('\0')
@@ -2368,7 +2389,7 @@ impl Service {
         let scope = ctx.scope.as_ref().ok_or(Error::Denied(
             "agent constructor requires a durable parent scope",
         ))?;
-        let request = if let Some(canonical_from) = canonical_from {
+        let mut request = if let Some(canonical_from) = canonical_from {
             json!({
                 "task": args.task,
                 "title": args.title,
@@ -2402,6 +2423,9 @@ impl Service {
                 "identity": ctx.identity,
             })
         };
+        if let Some(revision) = &args.harness_revision {
+            request["harness_revision"] = json!(revision);
+        }
         let encoded = serde_json::to_vec(&request)
             .map_err(|_| Error::Protocol("cannot encode Agent constructor fingerprint"))?;
         let mut hash = Sha256::new();
@@ -2436,6 +2460,7 @@ impl Service {
                     attach_legacy_child_actor: false,
                     constructor_fingerprint: Some(constructor_fingerprint.to_owned()),
                     history_from: canonical_from,
+                    harness_revision: args.harness_revision,
                     tool_mode_override: None,
                     allow_recursive_tools: true,
                     policy_gate: None,
@@ -2601,6 +2626,7 @@ impl Service {
             attach_legacy_child_actor,
             constructor_fingerprint,
             history_from,
+            harness_revision,
             tool_mode_override,
             allow_recursive_tools,
             policy_gate,
@@ -2727,7 +2753,10 @@ impl Service {
                 mode,
                 &ctx.call_id,
                 fingerprint,
-                history_from.as_deref(),
+                aw_store::DelegatedAgentSelection {
+                    history_from: history_from.as_deref(),
+                    harness_revision: harness_revision.as_ref(),
+                },
             )
         } else if participant_policy_delegate {
             inner.store.create_participant_policy_delegate_session(
@@ -2868,13 +2897,7 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                     ToolMode::Trusted => unreachable!("child mode validated"),
                 };
                 if visible_subscribe {
-                    child_tools.selected_tools.push("jobs_subscribe".into());
-                    child_tools.allow_wake = true;
-                    let router_slot =
-                        Arc::new(aw_tools_adapter::agent_jobs::AgentJobRouterSlot::default());
                     let router = self.agent_jobs_router()?;
-                    router_slot.replace(router.clone())?;
-                    child_tools.agent_jobs = router_slot;
                     let event_slot =
                         Arc::new(aw_tools_adapter::events::EventRouterSlot::default());
                     event_slot.replace(router)?;
@@ -2898,17 +2921,18 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                 builder = configured.builder;
                 job_runtime = configured.job_runtime;
             }
+            let ceiling = builder.tool_policy_snapshot();
             let mut agent = builder.build()?;
             if let Some(scope) = execution_scope.as_ref() {
                 agent.bind_execution_scope(scope.clone())?;
             }
             if stable_agent {
                 // Wake authority is host-owned and does not require the model
-                // provider to support ToolCalls. Tool-capable providers may
-                // additionally receive the visible jobs_subscribe surface.
+                // provider to support ToolCalls. The private grant is scoped to
+                // constructor continuations for this stable Agent.
                 agent.permit_host_capability(
                     ctx.actor.clone(),
-                    "jobs_subscribe",
+                    aw_tools_adapter::agent_jobs::CONSTRUCTOR_WAKE_CAPABILITY,
                     &ToolEffect::Control,
                 )?;
             }
@@ -2956,6 +2980,12 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                 execution.session_id,
                 execution.branch_id,
             )?)?;
+            if harness_revision.is_some() {
+                aw::agent_lifecycle::install_creation_harness(
+                    &inner.store, &resource_owner, &selected, harness_revision.as_ref(),
+                    &ceiling, &mut agent,
+                )?;
+            }
             Ok((agent, job_runtime))
         })();
         let (agent, job_runtime) = match setup {
@@ -3633,7 +3663,7 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
 
 impl Tool for AgentConstructor {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
+        let mut spec = ToolSpec {
             name: "agent".into(),
             description: "Create one long-lived bounded Agent with an initial Turn. Optional from forks the exact committed history of a visible Agent or settled Turn; mutable runtime/Sandbox state is never inherited. The Agent remains addressable after that Turn and continues only through jobs_send. background changes only response disposition; it never creates a second Agent.".into(),
             parameters: json!({
@@ -3648,16 +3678,23 @@ impl Tool for AgentConstructor {
                 "additionalProperties":false
             }),
             effect: ToolEffect::Process,
+        };
+        if self.service.permits_harness_selection() {
+            spec.parameters["properties"]["harness_revision"] = json!({
+                "type":["string","null"], "minLength":1, "maxLength":128, "pattern":"^[A-Za-z0-9._:-]+$",
+                "description":"Exact authorized harness revision to install before the first Turn."
+            });
         }
+        spec
     }
 
     fn validate(&self, arguments: &Value) -> Result<()> {
-        Service::validate_agent_args(arguments).map(|_| ())
+        self.service.validate_agent_args(arguments).map(|_| ())
     }
 
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
-            let args = Service::validate_agent_args(arguments)?;
+            let args = self.service.validate_agent_args(arguments)?;
             self.service.exact_selection(&ctx)?;
             let canonical_from = args
                 .from
@@ -3671,6 +3708,23 @@ impl Tool for AgentConstructor {
                     .replay_agent_constructor(&ctx, &args, &fingerprint)?
             {
                 return Ok(replay);
+            }
+            if let Some(revision) = &args.harness_revision {
+                // Reject unknown or incompatible candidates before routing or allocating a child.
+                let owner = ctx.execution_owner.as_ref().ok_or(Error::Denied(
+                    "selected harness requires a bound parent Agent",
+                ))?;
+                let candidate = self.service.inner.store.host_harness_get(
+                    &ctx.actor,
+                    owner.canonical_ref(),
+                    revision.as_str(),
+                )?;
+                aw::agent_lifecycle::prepare_fixed_creation_harness(
+                    candidate.definition,
+                    &aw_agent_core::ToolPolicy::default(),
+                    self.service.inner.settings.max_output_bytes,
+                    (),
+                )?;
             }
             // Reserve the live-worker slot before creating any child Session.
             // A constructor that cannot retain the Agent must fail pre-effect.
@@ -4272,7 +4326,7 @@ mod tests {
                             .iter()
                             .map(|tool| tool.name.as_str())
                             .collect::<Vec<_>>(),
-                        vec!["events_publish", "events_subscribe", "jobs_subscribe"],
+                        vec!["events_publish", "events_subscribe"],
                         "stable model-only child exposes only bounded Agent/Event controls"
                     );
                     sink("model-first child answer")?;
@@ -4496,7 +4550,14 @@ mod tests {
             ),
         )
         .unwrap();
-        let spec = service.agent_tool().spec();
+        let constructor = service.agent_tool();
+        let spec = constructor.spec();
+        assert!(spec.parameters["properties"]
+            .get("harness_revision")
+            .is_none());
+        assert!(constructor
+            .validate(&json!({"task":"review","harness_revision":"private"}))
+            .is_err());
         let bytes = serde_json::to_vec(&spec).unwrap().len();
         println!(
             "final-agent-schema tools=1 bytes={} approx_tokens={} name={}",
@@ -4856,6 +4917,9 @@ mod tests {
                 assert!(messages
                     .iter()
                     .any(|message| message.content == "fork child task"));
+                assert!(messages
+                    .iter()
+                    .any(|message| message.content.contains("Selected child instructions")));
                 assert!(!messages
                     .iter()
                     .any(|message| message.content == "active parent turn"));
@@ -5097,7 +5161,7 @@ mod tests {
                 {
                     assert_eq!(
                         names,
-                        vec!["events_publish", "events_subscribe", "jobs_subscribe"]
+                        vec!["events_publish", "events_subscribe"]
                     );
                     self.calls.fetch_add(1, Ordering::SeqCst);
                     sink("level2 answer")?;
@@ -5114,12 +5178,7 @@ mod tests {
                 }
                 assert_eq!(
                     names,
-                    vec![
-                        "agent",
-                        "events_publish",
-                        "events_subscribe",
-                        "jobs_subscribe"
-                    ]
+                    vec!["agent", "events_publish", "events_subscribe"]
                 );
                 assert!(messages
                     .iter()
@@ -5213,7 +5272,6 @@ mod tests {
                         "edit",
                         "events_publish",
                         "events_subscribe",
-                        "jobs_subscribe",
                         "read",
                         "write"
                     ]
@@ -5295,7 +5353,6 @@ mod tests {
                     vec![
                         "events_publish",
                         "events_subscribe",
-                        "jobs_subscribe",
                         "read"
                     ]
                 );
@@ -6638,6 +6695,12 @@ mod tests {
 
     #[tokio::test]
     async fn model_agent_from_current_inherits_only_committed_history_and_replays_canonically() {
+        let directory = std::env::temp_dir().join(format!(
+            "aw-fork-harness-{}-{}",
+            std::process::id(),
+            unix_micros()
+        ));
+        aw_platform::ensure_private_dir(&directory).unwrap();
         let actor = PrincipalId::new("local:fork-model-agent").unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let accounts = ProviderAccounts::new("local").unwrap();
@@ -6659,7 +6722,7 @@ mod tests {
             .unwrap()
             .identity()
             .clone();
-        let store = SessionStore::in_memory().unwrap();
+        let store = SessionStore::open(&directory).unwrap();
         let (parent, branch) = store.create(&actor, "Parent", binding()).unwrap();
         let (_, parent_handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
         parent_handle
@@ -6711,6 +6774,33 @@ mod tests {
             parent_binding.branch_id.clone(),
         )
         .unwrap();
+        let components = aw::agent_lifecycle::fixed_creation_components();
+        let candidate = store
+            .host_harness_prepare(
+                &actor,
+                &parent_canonical,
+                "fork-revision",
+                aw_control::HarnessDefinition {
+                    definition_schema: 1,
+                    name: "fork".into(),
+                    instructions: vec!["Selected child instructions".into()],
+                    context: components[0].component.clone(),
+                    strategy: components[1].component.clone(),
+                    route: components[2].component.clone(),
+                    toolset: components[3].component.clone(),
+                    components: components.into(),
+                    hooks: None,
+                    settings: Default::default(),
+                    limits: aw_control::HarnessLimits {
+                        max_model_rounds: 1,
+                        max_tool_calls: 0,
+                        max_children: 64,
+                        max_depth: 8,
+                        max_output_bytes: 4096,
+                    },
+                },
+            )
+            .unwrap();
         let service = Service::new(
             store.clone(),
             accounts,
@@ -6720,7 +6810,8 @@ mod tests {
                 BudgetConfig::default(),
                 PathBuf::from("/tmp"),
                 None,
-            ),
+            )
+            .with_harness_selection(true),
         )
         .unwrap();
         service
@@ -6734,6 +6825,9 @@ mod tests {
             ))
             .unwrap();
         let constructor = service.agent_tool();
+        assert!(constructor.spec().parameters["properties"]
+            .get("harness_revision")
+            .is_some());
         let ctx = ToolContext {
             actor: actor.clone(),
             turn_id: 2,
@@ -6756,6 +6850,7 @@ mod tests {
             "task":"fork child task",
             "title":"Forked child",
             "background":false,
+            "harness_revision":candidate.revision,
             "from":"."
         });
         let output = constructor.execute(ctx.clone(), &args).await.unwrap();
@@ -6787,12 +6882,37 @@ mod tests {
             "task":"fork child task",
             "title":"Forked child",
             "background":false,
-            "from":parent_canonical
+            "from":parent_canonical,
+            "harness_revision":candidate.revision,
         });
+        let turn_ref = format!(
+            "/d:{}/i:{}/p:{}/a:{}/t:2",
+            child_binding.domain_handle,
+            child_binding.identity_handle,
+            child_binding.project_handle,
+            child_binding.agent_handle
+        );
+        assert_eq!(
+            store
+                .host_harness_for_turn(&actor, &parent_canonical, &turn_ref)
+                .unwrap()
+                .unwrap()
+                .revision,
+            candidate.revision.as_str()
+        );
+        let mut wrong = replay_args.clone();
+        wrong["harness_revision"] = json!("different");
+        assert!(matches!(
+            constructor.execute(ctx.clone(), &wrong).await,
+            Err(Error::Denied(_))
+        ));
         let replay = constructor.execute(ctx, &replay_args).await.unwrap();
         assert!(!replay.is_error, "{}", replay.content);
         assert!(replay.content.contains(" unchanged"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(service);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]
@@ -7091,7 +7211,7 @@ mod tests {
             &child_wake_ctx,
         )
         .unwrap()
-        .expect("stable child must expose bounded jobs_subscribe wake authority");
+        .expect("stable child must expose bounded creator wake authority");
         assert_eq!(event_recipient.canonical_ref, canonical);
         let event_source = format!("{}/t:1/j:event-source", parent_owner.canonical_ref());
         for (event, mode) in [
@@ -7205,7 +7325,7 @@ mod tests {
             .events_read_page(
                 &actor,
                 &subject,
-                aw_store::EventReadAfter::Cursor(source_before.cursor),
+                aw_store::EventReadAfter::Checkpoint(source_before.next),
                 16,
             )
             .unwrap()
@@ -7255,7 +7375,7 @@ mod tests {
             .events_read_page(
                 &actor,
                 &child_result,
-                aw_store::EventReadAfter::Cursor(before.cursor),
+                aw_store::EventReadAfter::Checkpoint(before.next),
                 16,
             )
             .unwrap()
@@ -7354,7 +7474,7 @@ mod tests {
             .events_read_page(
                 &actor,
                 &child_result,
-                aw_store::EventReadAfter::Cursor(after.cursor),
+                aw_store::EventReadAfter::Checkpoint(after.next),
                 16,
             )
             .unwrap()

@@ -19,7 +19,6 @@ pub mod finite_job_get;
 pub use finite_job_get::JobsGet;
 pub mod finite_job_read;
 pub mod finite_job_send;
-pub mod finite_job_subscribe;
 mod job_control;
 pub mod job_host;
 pub mod job_payloads;
@@ -839,6 +838,9 @@ pub struct LocalToolOptions {
     /// Advertise constructor wake metadata only when this exact Agent has a
     /// bounded live wake owner and an installed Agent jobs router.
     pub allow_wake: bool,
+    /// Attach the Job runtime to the durable Agent owner, independently of any
+    /// model-facing finite constructor. Tool grants still follow the allowlist.
+    pub durable_jobs: bool,
     /// Existing AW private state root used only for crash-safe internal tool
     /// records. None preserves explicit memory-only/direct SDK semantics.
     pub private_state_dir: Option<PathBuf>,
@@ -867,6 +869,7 @@ impl LocalToolOptions {
             graph_host_tools: Arc::new(operation_router::GraphHostToolSlot::default()),
             allow_agent_graph: false,
             allow_wake: false,
+            durable_jobs: false,
             private_state_dir: None,
             selected_tools: Vec::new(),
             concurrency: LocalToolConcurrency::default(),
@@ -1338,6 +1341,16 @@ fn configure_fixed_sources(
     })
 }
 
+/// Job controls selectable independently when a durable Agent owner is attached.
+pub const JOB_CONTROL_NAMES: &[&str] = &[
+    "jobs_list",
+    "jobs_get",
+    "jobs_read",
+    "jobs_ack",
+    "jobs_send",
+    "jobs_cancel",
+];
+
 fn configure_inner(
     mut builder: AgentBuilder,
     actor: PrincipalId,
@@ -1351,25 +1364,14 @@ fn configure_inner(
                 job_runtime: None,
             });
         }
-        let host_backed_only = options.selected_tools.iter().all(|name| {
-            matches!(
-                name.as_str(),
-                "jobs_subscribe" | events::EVENTS_PUBLISH | events::EVENTS_SUBSCRIBE
-            )
+        let events_installed = options.events.is_installed()?;
+        let host_controls = options.selected_tools.iter().all(|name| {
+            (events_installed && events::EVENT_TOOL_NAMES.contains(&name.as_str()))
+                || (options.durable_jobs && JOB_CONTROL_NAMES.contains(&name.as_str()))
         });
-        let jobs_ready = !options
-            .selected_tools
-            .iter()
-            .any(|name| name == "jobs_subscribe")
-            || options.agent_jobs.is_installed()?;
-        let events_ready = !options
-            .selected_tools
-            .iter()
-            .any(|name| events::EVENT_TOOL_NAMES.contains(&name.as_str()))
-            || options.events.is_installed()?;
-        if !(host_backed_only && jobs_ready && events_ready) {
+        if !host_controls {
             return Err(Error::Denied(
-                "ToolMode::Off permits only installed host-backed Agent/Event controls",
+                "ToolMode::Off permits only host-backed Event and Job controls",
             ));
         }
     }
@@ -1381,34 +1383,12 @@ fn configure_inner(
         // advertises the sealed DL-150 pwsh identity on Windows.
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    // One live Job runtime is shared by batch, direct Process constructors,
-    // and every jobs_* projection. There is no job_start/job_restart route.
-    const JOB_TOOL_NAMES: &[&str] = &[
-        "batch",
-        "jobs_list",
-        "jobs_get",
-        "jobs_read",
-        "jobs_ack",
-        "jobs_send",
-        "jobs_cancel",
-        "jobs_subscribe",
-    ];
     let constructor_selected = selected
         .iter()
         .any(|name| matches!(*name, "batch" | "bash" | "pwsh" | "powershell"));
-    let control_selected = selected.iter().any(|name| {
-        matches!(
-            *name,
-            "jobs_list"
-                | "jobs_get"
-                | "jobs_read"
-                | "jobs_ack"
-                | "jobs_send"
-                | "jobs_cancel"
-                | "jobs_subscribe"
-        )
-    });
-    let wants_jobs = selected.is_empty() || constructor_selected || control_selected;
+    let control_selected = selected.iter().any(|name| JOB_CONTROL_NAMES.contains(name));
+    let wants_jobs =
+        selected.is_empty() || constructor_selected || control_selected || options.durable_jobs;
     let active_tools = aw_tools::filesystem::schema::Tool::ALL
         .into_iter()
         .filter(|tool| catalog.is_none_or(|catalog| catalog.tools().contains(tool)))
@@ -1465,11 +1445,17 @@ fn configure_inner(
     builder = builder.tool_policy_lifecycle(Arc::new(ParallelismCeiling {
         ceiling: effective_concurrency.parallelism,
     }));
-    let root = Arc::new(private_artifacts::open_root(
-        &options.root,
-        options.private_state_dir.as_deref(),
-    )?);
-    let durable_remove = root.private_artifacts().is_durable();
+    let root = if options.mode == ToolMode::Off {
+        None
+    } else {
+        Some(Arc::new(private_artifacts::open_root(
+            &options.root,
+            options.private_state_dir.as_deref(),
+        )?))
+    };
+    let durable_remove = root
+        .as_ref()
+        .is_some_and(|root| root.private_artifacts().is_durable());
     let mut available = BTreeSet::new();
     let multi_node_constructor = selected.is_empty() || selected.contains("batch");
     let max_graph_nodes = if multi_node_constructor {
@@ -1485,16 +1471,10 @@ fn configure_inner(
         .filter(|tool| selected.is_empty() || selected.contains(tool.name()))
         .collect::<Vec<_>>();
     let graph_shell_available = shell_enabled;
-    if !selected.is_empty() && control_selected && !constructor_selected {
-        let agent_router_control_only = options.agent_jobs.is_installed()?
-            && selected
-                .iter()
-                .all(|name| !JOB_TOOL_NAMES.contains(name) || *name == "jobs_subscribe");
-        if !agent_router_control_only {
-            return Err(Error::Denied(
-                "selected finite Job controls require batch/shell; Agent-only jobs_subscribe requires an installed Agent router",
-            ));
-        }
+    if control_selected && !constructor_selected && !options.durable_jobs {
+        return Err(Error::Denied(
+            "selected finite Job controls require batch/shell",
+        ));
     }
     if !selected.is_empty()
         && constructor_selected
@@ -1557,7 +1537,6 @@ fn configure_inner(
             jobs_tools::JobsKind::Ack,
             jobs_tools::JobsKind::Send,
             jobs_tools::JobsKind::Cancel,
-            jobs_tools::JobsKind::Subscribe,
         ] {
             builder = offer_required(
                 builder,
@@ -1568,25 +1547,28 @@ fn configure_inner(
         }
         Some(runtime)
     } else {
+        offered.available.insert("batch".into());
         offered
             .available
-            .extend(JOB_TOOL_NAMES.iter().map(|name| (*name).to_owned()));
+            .extend(JOB_CONTROL_NAMES.iter().map(|name| (*name).to_owned()));
         None
     };
-    for core in aw_tools::filesystem::schema::Tool::ALL {
-        if catalog.is_some_and(|catalog| !catalog.tools().contains(&core))
-            || !options.mode.access().permits(core.action())
-        {
-            continue;
+    if let Some(root) = &root {
+        for core in aw_tools::filesystem::schema::Tool::ALL {
+            if catalog.is_some_and(|catalog| !catalog.tools().contains(&core))
+                || !options.mode.access().permits(core.action())
+            {
+                continue;
+            }
+            if core == aw_tools::filesystem::schema::Tool::Remove && !durable_remove {
+                continue;
+            }
+            builder = offer_shared(
+                builder,
+                Arc::new(CanonicalFilesystemTool::new(root.clone(), core, limits)),
+                &mut offered,
+            )?;
         }
-        if core == aw_tools::filesystem::schema::Tool::Remove && !durable_remove {
-            continue;
-        }
-        builder = offer_shared(
-            builder,
-            Arc::new(CanonicalFilesystemTool::new(root.clone(), core, limits)),
-            &mut offered,
-        )?;
     }
     if options
         .mode

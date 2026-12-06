@@ -13,6 +13,8 @@ pub mod environments;
 pub mod event_subject;
 #[cfg(feature = "wire")]
 pub mod events;
+#[cfg(feature = "wire")]
+pub mod sources;
 pub mod execution_ref;
 #[cfg(feature = "wire")]
 pub mod experiments;
@@ -29,6 +31,8 @@ pub use operation_receipt::{Disposition, OperationReceipt, OperationRef};
 #[cfg(feature = "wire")]
 pub mod process_extension;
 
+#[cfg(feature = "wire")]
+pub mod tool_arguments;
 #[cfg(feature = "wire")]
 pub mod wire;
 #[cfg(feature = "wire")]

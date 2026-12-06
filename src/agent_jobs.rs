@@ -4,6 +4,9 @@
 //! remains the only live queue/control owner. This router is a thin resolver and
 //! sanitizer; it stores no duplicate Agent lifecycle or transcript state.
 
+#[cfg(all(test, target_os = "linux"))]
+mod file_change_tests;
+mod file_watches;
 mod history;
 mod mixed_roots;
 mod turn_timeline;
@@ -17,13 +20,13 @@ use aw_store::SessionStore;
 use aw_store_api::{AgentBindingInfo, SessionBackend, SessionView};
 use aw_tools::{
     execution_ref::{AgentRef, ExecutionRef, ExecutionSegment},
-    job_event::{JobEventDelivery, JobEventKind, JobWakeMode},
+    job_event::JobEventDelivery,
 };
 use aw_tools_adapter::agent_jobs::{
     AgentChildrenPage, AgentEventFuture, AgentJobCancel, AgentJobFuture, AgentJobGet,
     AgentJobListFuture, AgentJobListRequest, AgentJobRead, AgentJobRouter, AgentJobSend,
-    AgentJobSubscribe, AgentSendInput, AgentSendMode, AgentWakeRecipient, FiniteExposureOwner,
-    HistoryCursors,
+    AgentSendInput, AgentSendMode, AgentWakeRecipient, FiniteExposureOwner, HistoryCursors,
+    CONSTRUCTOR_WAKE_CAPABILITY,
 };
 use aw_tools_adapter::job_host::FiniteJobProvenance;
 use aw_tools_adapter::job_runtime::{AgentListHost, JobRuntime};
@@ -39,6 +42,10 @@ const REGISTRY_POISONED: Error = Error::Storage("Agent jobs owner registry poiso
 const FOREIGN_UNAVAILABLE: Error = Error::Denied("foreign Agent child anchor unavailable");
 
 pub trait LiveAgentWake: Send + Sync {
+    fn drives_source_jobs(&self) -> bool {
+        false
+    }
+    fn source_job_changed(&self) {}
     fn wake(&self) -> Result<()>;
     fn close(&self) -> Result<()> {
         Err(Error::Denied(
@@ -57,6 +64,9 @@ struct LiveOwner {
     wake_authority: ToolBindingAuthority,
     registration: Arc<()>,
     list_host: Option<AgentListHost>,
+    #[cfg(target_os = "linux")]
+    file_watches: Arc<file_watches::FileWatchWorkers>,
+    native_sources: Arc<native_sources::NativeSources>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +156,9 @@ struct WakeAdmission {
     access_generation: [u8; 32],
     authority: WakeAuthority,
 }
+
+mod event_wakes;
+mod native_sources;
 
 #[derive(Clone)]
 pub struct Router {
@@ -475,6 +488,9 @@ impl Router {
             wake_authority,
             registration: registration.clone(),
             list_host,
+            #[cfg(target_os = "linux")]
+            file_watches: Default::default(),
+            native_sources: Default::default(),
         };
         let mut owners = self.owners.lock().map_err(|_| REGISTRY_POISONED)?;
         if if_absent && owners.contains_key(canonical) {
@@ -483,6 +499,9 @@ impl Router {
         // Fence captured handles before the replacement can be observed.
         if let Some(host) = owners.get(canonical).and_then(|l| l.list_host.as_ref()) {
             host.retire_registration();
+        }
+        if let Some(prior) = owners.get(canonical) {
+            prior.native_sources.retire_clock();
         }
         let replaced = owners.insert(canonical.into(), live.clone());
         drop(owners);
@@ -496,6 +515,16 @@ impl Router {
             })?;
             return Err(error);
         }
+        if live.wake.is_some() {
+            // An explicit native driver attachment owns startup scheduling.
+            let _ = self.reconcile_model_event_subscriptions(
+                canonical,
+                &live,
+                mode != OwnerInstall::DriverIfAbsent,
+            );
+        }
+        #[cfg(target_os = "linux")]
+        self.restore_file_watches(canonical, &live);
         Ok(true)
     }
 
@@ -577,8 +606,20 @@ impl Router {
             live.list_host = Some(host);
         }
         if let Some(wake) = wake {
+            if wake.drives_source_jobs() {
+                live.native_sources.retire_clock();
+            }
             live.wake = Some(wake);
         }
+        let attached = live.clone();
+        drop(owners);
+        if attached.wake.is_some() {
+            // The driver is already the published recipient. A blocked prior
+            // generation is retried independently and cannot undo attachment.
+            let _ = self.reconcile_model_event_subscriptions(canonical, &attached, false);
+        }
+        #[cfg(target_os = "linux")]
+        self.restore_file_watches(canonical, &attached);
         Ok(())
     }
 
@@ -617,6 +658,9 @@ impl Router {
         if let Some(host) = current.and_then(|l| l.list_host.as_ref()) {
             host.retire_registration();
         }
+        if let Some(live) = current {
+            live.native_sources.retire_clock();
+        }
         let removed = owners.remove(canonical);
         admissions.retain(|_, admission| admission.recipient_ref != canonical);
         let sender = watchers.remove(canonical);
@@ -641,6 +685,76 @@ impl Router {
             ));
         }
         Ok(resolved.agent_ref().canonical())
+    }
+
+    /// Install the source-only clock pump for an original stdio host that owns its model loop.
+    pub fn attach_stdio_clock(&self, origin: &str, owner: &actor_owner::Service) -> Result<()> {
+        let owners = self.owners.lock().map_err(|_| REGISTRY_POISONED)?;
+        let live = owners
+            .get(origin)
+            .filter(|live| live.owner.same_instance(owner))
+            .ok_or(Error::Conflict(
+                "stdio clock requires the registered original owner",
+            ))?;
+        if live.wake.is_some() {
+            return Err(Error::Conflict(
+                "stdio clock requires its own original owner",
+            ));
+        }
+        live.native_sources
+            .install_clock(&self.store, &self.actor, origin)
+    }
+
+    pub(crate) fn clock_available(&self, caller: &PrincipalId, origin: &str) -> bool {
+        self.actor == *caller
+            && self
+                .live_owner_optional(origin)
+                .ok()
+                .flatten()
+                .is_some_and(|live| {
+                    live.wake
+                        .as_ref()
+                        .is_some_and(|wake| wake.drives_source_jobs() && !wake.is_closing())
+                        || live.native_sources.clock_attached()
+                })
+    }
+
+    pub(crate) fn register_clock(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        key: &str,
+        turn: &str,
+        unix_ms: u64,
+        wake_authority: Option<&str>,
+    ) -> Result<aw_control::sources::SourceJobRegistration> {
+        if self.actor != *caller {
+            return Err(Error::Denied(
+                "clock source caller differs from bound router",
+            ));
+        }
+        let live = self.live_owner(origin)?;
+        let register = || {
+            self.store.source_job_register(
+                caller,
+                origin,
+                key,
+                turn,
+                &aw_control::sources::SourceCondition::Alarm { at: unix_ms },
+                wake_authority,
+                None,
+            )
+        };
+        if let Some(driver) = live
+            .wake
+            .filter(|wake| wake.drives_source_jobs() && !wake.is_closing())
+        {
+            let registration = register()?;
+            driver.source_job_changed();
+            return Ok(registration);
+        }
+        live.native_sources
+            .register_clock(&self.store, caller, origin, register)
     }
 
     fn live_owner_optional(&self, canonical_agent_ref: &str) -> Result<Option<LiveOwner>> {
@@ -1219,6 +1333,14 @@ impl Router {
         Ok(owner)
     }
 
+    pub(crate) fn supports_host_job_listing(
+        &self,
+        store: &SessionStore,
+        caller: &PrincipalId,
+    ) -> bool {
+        self.store.shares_owner(store) && caller == &self.actor
+    }
+
     fn registered_list_host(&self, canonical: &str) -> Result<AgentListHost> {
         self.owners
             .lock()
@@ -1427,7 +1549,13 @@ impl Router {
             recipient_ref.as_bytes(),
             actor.as_str().as_bytes(),
             session_id.as_bytes(),
-            authority.name().as_bytes(),
+            // Preserve the v3 digest of issued constructor grants across the
+            // private capability rename in migration 73. No tool uses this label.
+            if authority.visible() {
+                authority.name().as_bytes()
+            } else {
+                b"jobs_subscribe"
+            },
             source.kind_label().as_bytes(),
             source.id.as_bytes(),
             authority.execution_site().as_bytes(),
@@ -1452,7 +1580,10 @@ impl Router {
         format!("jwa_{:x}", hash.finalize())
     }
 
-    fn mint_wake_recipient(&self, ctx: &ToolContext) -> Result<Option<AgentWakeRecipient>> {
+    pub(crate) fn mint_wake_recipient(
+        &self,
+        ctx: &ToolContext,
+    ) -> Result<Option<AgentWakeRecipient>> {
         if ctx.identity.actor != ctx.actor {
             return Err(Error::Denied(
                 "wake recipient identity differs from authenticated caller",
@@ -1463,11 +1594,93 @@ impl Router {
             .as_ref()
             .ok_or(Error::Denied("wake recipient requires a bound Agent"))?;
         let canonical = Self::current_agent(ctx)?.canonical();
+        self.admit_subscription_wake(
+            &ctx.actor,
+            &canonical,
+            execution.session_id(),
+            execution.branch_id(),
+            true,
+        )
+    }
+
+    /// Resolve automatic work for a model or portable Event subscription from
+    /// the same live recipient, principal and currently granted visible tool.
+    fn source_reference(
+        ctx: &ToolContext,
+        requested: &str,
+    ) -> Result<Option<aw_control::SourceJobRef>> {
+        if !requested
+            .rsplit('/')
+            .next()
+            .and_then(|segment| segment.strip_prefix("j:"))
+            .is_some_and(aw_control::SourceJobRef::is_source_handle)
+        {
+            return Ok(None);
+        }
+        let reference = if requested.starts_with("j:") {
+            format!(
+                "{}/t:{}/{}",
+                Self::current_agent(ctx)?.canonical(),
+                ctx.turn_id,
+                requested
+            )
+        } else if requested.starts_with('/') {
+            requested.to_owned()
+        } else {
+            let current = Self::current_agent(ctx)?;
+            ExecutionRef::parse(requested)
+                .and_then(|r| r.resolve(Some(&current), None))
+                .map_err(|_| Error::Denied("invalid source Job reference"))?
+                .canonical()
+        };
+        Ok(Some(aw_control::SourceJobRef::new(reference).map_err(
+            |_| Error::Denied("invalid source Job reference"),
+        )?))
+    }
+
+    pub(crate) fn source_constructor_wake(
+        &self,
+        actor: &PrincipalId,
+        origin: &str,
+    ) -> Result<String> {
+        let live = self.live_owner(origin)?;
+        let (_, session, branch, _, _) = live.owner.bound_peer_scope();
+        self.admit_subscription_wake(actor, origin, session, branch, true)?
+            .map(|admission| admission.authority_ref)
+            .ok_or(Error::Denied(
+                "creator wake requires a current bounded wake capability",
+            ))
+    }
+
+    pub(crate) fn event_subscription_wake(
+        &self,
+        actor: &PrincipalId,
+        canonical: &str,
+    ) -> Result<Option<String>> {
+        let Some(live) = self.live_owner_optional(canonical)? else {
+            return Ok(None);
+        };
+        let (_, session, branch, _, _) = live.owner.bound_peer_scope();
+        match self.admit_subscription_wake(actor, canonical, session, branch, false) {
+            Ok(wake) => Ok(wake.map(|recipient| recipient.authority_ref)),
+            Err(Error::Denied(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn admit_subscription_wake(
+        &self,
+        actor: &PrincipalId,
+        canonical: &str,
+        session: &str,
+        branch: &str,
+        constructor: bool,
+    ) -> Result<Option<AgentWakeRecipient>> {
         let live = self
             .owners
             .lock()
             .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?
-            .get(&canonical)
+            .get(canonical)
             .cloned();
         let Some(live) = live else {
             return Ok(None);
@@ -1476,38 +1689,32 @@ impl Router {
             return Ok(None);
         }
         let access = self.store.authorize_agent_access(
-            &ctx.actor,
-            execution.session_id(),
-            execution.branch_id(),
+            actor,
+            session,
+            branch,
             aw_store::SessionParticipationAction::Control,
         )?;
         let authority = match live
             .wake_authority
-            .permitted_binding(&ctx.actor, "jobs_subscribe")
+            .permitted_binding(actor, aw_tools_adapter::events::EVENTS_SUBSCRIBE)
         {
             Ok(binding) => WakeAuthority::Visible(binding),
+            Err(_) if !constructor => return Ok(None),
             Err(_) => WakeAuthority::Hidden(live.wake_authority.permitted_capability_binding(
-                &ctx.actor,
-                "jobs_subscribe",
+                actor,
+                CONSTRUCTOR_WAKE_CAPABILITY,
                 &ToolSource::trusted_host(),
                 &ToolEffect::Control,
             )?),
         };
         if authority.effect() != &ToolEffect::Control {
-            return Err(Error::Denied(
-                "jobs_subscribe recipient authority is not Control",
-            ));
+            return Err(Error::Denied("event wake authority is not Control"));
         }
-        let authority_ref = Self::wake_authority_ref(
-            &canonical,
-            &ctx.actor,
-            execution.session_id(),
-            &access,
-            &authority,
-        );
+        let authority_ref =
+            Self::wake_authority_ref(canonical, actor, session, &access, &authority);
         let admission = WakeAdmission {
-            recipient_ref: canonical.clone(),
-            actor: ctx.actor.clone(),
+            recipient_ref: canonical.to_owned(),
+            actor: actor.clone(),
             membership_epoch: access.grant_revision,
             audience_epoch: access.acl_revision,
             owner: access.owner,
@@ -1517,10 +1724,10 @@ impl Router {
         let source = admission.authority.source();
         self.store
             .store_agent_job_wake_admission(aw_store::AgentJobWakeAdmission {
-                recipient_ref: canonical.clone(),
-                actor: ctx.actor.as_str().to_owned(),
+                recipient_ref: canonical.to_owned(),
+                actor: actor.as_str().to_owned(),
                 authority_ref: authority_ref.clone(),
-                session_id: execution.session_id().to_owned(),
+                session_id: session.to_owned(),
                 membership_epoch: access.grant_revision,
                 audience_epoch: access.acl_revision,
                 owner: access.owner,
@@ -1549,7 +1756,7 @@ impl Router {
         }
         admissions.insert(authority_ref.clone(), admission);
         Ok(Some(AgentWakeRecipient {
-            canonical_ref: canonical,
+            canonical_ref: canonical.to_owned(),
             authority_ref,
         }))
     }
@@ -1614,7 +1821,8 @@ impl Router {
                         .permitted_binding(&actor, &receipt.tool_name)?,
                 )
             } else {
-                if receipt.source_kind != "host"
+                if receipt.tool_name != CONSTRUCTOR_WAKE_CAPABILITY
+                    || receipt.source_kind != "host"
                     || receipt.source_id != ToolSource::trusted_host().id
                     || receipt.source_epoch != ToolSource::trusted_host().epoch
                     || receipt.effect != "control"
@@ -1629,9 +1837,7 @@ impl Router {
                 )?)
             };
             if !authority.matches_receipt(&receipt) {
-                return Err(Error::Denied(
-                    "jobs_subscribe grant changed after wake registration",
-                ));
+                return Err(Error::Denied("event grant changed after wake registration"));
             }
             let expected_ref = Self::wake_authority_ref(
                 &receipt.recipient_ref,
@@ -1700,11 +1906,9 @@ impl Router {
             WakeAuthority::Visible(binding) => {
                 let current = live
                     .wake_authority
-                    .permitted_binding(&admission.actor, "jobs_subscribe")?;
+                    .permitted_binding(&admission.actor, admission.authority.name())?;
                 if &current != binding {
-                    return Err(Error::Denied(
-                        "jobs_subscribe grant changed after wake registration",
-                    ));
+                    return Err(Error::Denied("event grant changed after wake registration"));
                 }
             }
             WakeAuthority::Hidden(binding) => live
@@ -1763,6 +1967,72 @@ impl Router {
     }
 }
 
+impl aw_host::service::execution::TurnChildrenRuntime for Router {
+    fn list_turn_children(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        request: &aw_control::ListChildrenRequest,
+        stop: &aw_agent_core::CancellationToken,
+    ) -> Result<aw_control::TurnChildren> {
+        if !self.supports_host_job_listing(store, context.caller()) {
+            return Err(FOREIGN_UNAVAILABLE);
+        }
+        let (host, owner, authority) = self
+            .owners
+            .lock()
+            .map_err(|_| REGISTRY_POISONED)?
+            .get(request.turn.agent_ref())
+            .and_then(|entry| {
+                Some((
+                    entry.list_host.clone()?,
+                    entry.owner.clone(),
+                    entry.wake_authority.clone(),
+                ))
+            })
+            .ok_or(FOREIGN_UNAVAILABLE)?;
+        let private = |e| match e {
+            Error::Cancelled => Error::Cancelled,
+            _ => FOREIGN_UNAVAILABLE,
+        };
+        host.check().map_err(private)?;
+        owner.verify_rpc_state().map_err(private)?;
+        let listing = aw_store::HostTurnListing {
+            origin_ref: context.current_agent_ref(),
+            target: host.binding(),
+            route: host.id(),
+            writer_epoch: owner.bound_peer_scope().4,
+        };
+        let page = self
+            .root_pages
+            .host_turn_children_page(store, context.caller(), listing, request, stop)
+            .map_err(private)?;
+        host.project_turn_children_page(&authority, request, &page, stop, |jobs| {
+            for job in jobs {
+                Self::check_finite_parent(host.binding(), job)?;
+                if job.original_turn != request.turn.turn_id() {
+                    return Err(FOREIGN_UNAVAILABLE);
+                }
+            }
+            owner.verify_rpc_state()?;
+            self.root_pages.verify_host_turn_children(
+                store,
+                context.caller(),
+                listing,
+                &request.turn,
+                page.proof,
+                jobs.iter().map(|job| {
+                    (
+                        job.canonical_job_ref.as_str(),
+                        job.initiating_actor.as_str(),
+                    )
+                }),
+                stop,
+            )
+        })
+    }
+}
+
 impl AgentJobRouter for Router {
     fn resolve_control_ref(&self, ctx: &ToolContext, reference: &str) -> Result<Option<String>> {
         Ok(self.resolve(ctx, reference)?.map(|target| match target {
@@ -1781,7 +2051,7 @@ impl AgentJobRouter for Router {
     ) -> Result<()> {
         let canonical = Self::current_agent(ctx)?.canonical();
         if canonical != recipient.canonical_ref {
-            return Err(Error::Denied("jobs_subscribe replay recipient changed"));
+            return Err(Error::Denied("event wake recipient changed"));
         }
         self.revalidate_wake_admission(recipient, Some(&ctx.actor))
             .map(|_| ())
@@ -1812,6 +2082,18 @@ impl AgentJobRouter for Router {
             self.root_pages.generation(),
             canonical_ref,
         )?;
+        Ok(())
+    }
+
+    fn settle_finite(&self, owner: &FiniteExposureOwner, canonical_ref: &str) -> Result<()> {
+        let binding = self.finite_binding(owner)?;
+        self.store.finite_job_events_settled(
+            &self.actor,
+            &binding,
+            self.root_pages.generation(),
+            canonical_ref,
+        )?;
+        self.notify_event_subscribers();
         Ok(())
     }
 
@@ -2271,6 +2553,134 @@ impl AgentJobRouter for Router {
         })
     }
 
+    fn source_leaf_version(&self, ctx: &ToolContext, reference: &str) -> Result<String> {
+        let owner = ctx
+            .execution_owner
+            .as_ref()
+            .ok_or(Error::Denied("missing Job origin"))?;
+        let scope = ctx
+            .scope
+            .as_ref()
+            .ok_or(Error::Denied("missing Job invocation scope"))?;
+        if ctx.actor != self.actor
+            || ctx.identity.actor != ctx.actor
+            || scope.session_id != owner.session_id()
+            || scope.branch_id != owner.branch_id()
+            || ctx.source != ToolSource::trusted_host()
+            || ctx.effect != ToolEffect::Read
+        {
+            return Err(Error::Denied(
+                "source Job differs from trusted list binding",
+            ));
+        }
+        let source = Self::source_reference(ctx, reference)?
+            .ok_or(Error::Denied("invalid source Job ref"))?;
+        let outcome = self.store.observation_read(
+            aw_store::SnapshotContent::Status,
+            &ctx.actor,
+            owner.canonical_ref(),
+            source.as_str(),
+            None,
+        )?;
+        match outcome {
+            aw_store::ObservationOutcome::Snapshot {
+                cursor,
+                value:
+                    aw_store::ObservationValue::Source(aw_control::SourceJobView {
+                        observation: Some(_),
+                        ..
+                    }),
+            } => Ok(cursor),
+            _ => Err(Error::Denied("source Job is unavailable")),
+        }
+    }
+
+    fn get_snapshot<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        reference: &'a str,
+        after: Option<&'a str>,
+        wait_ms: u64,
+    ) -> AgentJobFuture<'a> {
+        Box::pin(async move {
+            let owner = ctx
+                .execution_owner
+                .as_ref()
+                .ok_or(Error::Denied("missing Job origin"))?;
+            let scope = ctx
+                .scope
+                .as_ref()
+                .ok_or(Error::Denied("missing Job invocation scope"))?;
+            if ctx.actor != self.actor
+                || ctx.identity.actor != ctx.actor
+                || scope.session_id != owner.session_id()
+                || scope.branch_id != owner.branch_id()
+                || ctx.source != ToolSource::trusted_host()
+                || ctx.effect != ToolEffect::Read
+            {
+                return Err(Error::Denied(
+                    "Job snapshot differs from its trusted binding",
+                ));
+            }
+            let target = if let Some(source) = Self::source_reference(ctx, reference)? {
+                aw_control::JobTarget::Source(source)
+            } else {
+                match self.resolve(ctx, reference)? {
+                    Some(Target::Agent { canonical, .. }) => {
+                        aw_control::AgentRef::new(canonical).map(aw_control::JobTarget::Agent)
+                    }
+                    Some(Target::Turn { canonical, .. }) => {
+                        aw_control::TurnRef::new(canonical).map(aw_control::JobTarget::Turn)
+                    }
+                    None => return Ok(None),
+                }
+                .map_err(|_| Error::Protocol("invalid resolved Job reference"))?
+            };
+            let origin = Self::current_agent(ctx)?.canonical();
+            let origin = aw_control::AgentRef::new(origin)
+                .map_err(|_| Error::Denied("invalid Job origin"))?;
+            let context = aw_host::CallContext::from_trusted_host(
+                &ctx.actor,
+                origin.as_str(),
+                origin.project_ref(),
+            )?;
+            let request = aw_control::GetJobRequest {
+                target,
+                after: after
+                    .map(aw_control::JobVersion::new)
+                    .transpose()
+                    .map_err(|_| Error::Denied("invalid Job version"))?,
+                wait_ms: u32::try_from(wait_ms).map_err(|_| Error::Limit("invalid Job wait"))?,
+            };
+            let service = aw_host::Service::from_store(self.store.clone());
+            let jobs = service.jobs();
+            let snapshot = tokio::select! {
+                biased;
+                _ = ctx.cancelled() => return Err(Error::Cancelled),
+                result = jobs.status_snapshot(&context, &request) => result?,
+            };
+            // The status grant covers metadata. Reading a Turn answer requires jobs_read.
+            let mut value = serde_json::to_value(snapshot)
+                .map_err(|_| Error::Protocol("cannot render Job snapshot"))?;
+            if let Some(status) = value
+                .pointer_mut("/value/job/observation")
+                .and_then(|v| v.as_object_mut())
+            {
+                status.remove("result");
+            }
+            ctx.check_cancellation()?;
+            let content = value.to_string();
+            if content.len()
+                > ctx
+                    .result_budget_bytes
+                    .min(aw_agent_core::tool::MAX_TOOL_RESULT_BYTES)
+            {
+                return Err(Error::Limit("Job snapshot exceeds Tool result budget"));
+            }
+            Ok(Some(ToolOutput::text(content)))
+        })
+    }
+
     fn get<'a>(&'a self, ctx: &'a ToolContext, request: AgentJobGet) -> AgentJobFuture<'a> {
         Box::pin(async move {
             let Some(target) = self.resolve(ctx, &request.reference)? else {
@@ -2303,12 +2713,46 @@ impl AgentJobRouter for Router {
                 )?;
                 snapshot = self.snapshot(ctx, &target)?;
             }
+            // The target decides which selection is factual. Keep candidate
+            // disclosure independent of basic Job visibility.
+            let origin = ctx
+                .execution_owner
+                .as_ref()
+                .ok_or(Error::Denied("missing Jobs origin"))?;
+            let selection = match &target {
+                Target::Agent { canonical, .. } => {
+                    self.store
+                        .host_harness_binding(&ctx.actor, origin.canonical_ref(), canonical)
+                }
+                Target::Turn { canonical, .. } => {
+                    self.store
+                        .host_harness_for_turn(&ctx.actor, origin.canonical_ref(), canonical)
+                }
+            };
+            match selection {
+                Ok(Some(binding)) => {
+                    use std::fmt::Write;
+                    write!(
+                        snapshot.1,
+                        " harness_revision={} binding_revision={}",
+                        binding.revision, binding.binding_revision
+                    )
+                    .expect("writing to String");
+                }
+                Ok(None) | Err(Error::Denied(_)) => {}
+                Err(error) => return Err(error),
+            }
             Ok(Some(self.bounded_text(ctx, &snapshot.1)?))
         })
     }
 
     fn read<'a>(&'a self, ctx: &'a ToolContext, request: AgentJobRead) -> AgentJobFuture<'a> {
         Box::pin(async move {
+            if Self::source_reference(ctx, &request.reference)?.is_some() {
+                return Err(Error::Denied(
+                    "durable clock and file jobs have no output stream; use jobs_get for state",
+                ));
+            }
             let Some(target) = self.resolve(ctx, &request.reference)? else {
                 return Ok(None);
             };
@@ -2458,66 +2902,6 @@ impl AgentJobRouter for Router {
         })
     }
 
-    fn subscribe<'a>(
-        &'a self,
-        ctx: &'a ToolContext,
-        request: AgentJobSubscribe,
-    ) -> AgentJobFuture<'a> {
-        Box::pin(async move {
-            let Some(target) = self.resolve(ctx, &request.reference)? else {
-                return Ok(None);
-            };
-            self.revalidate_wake_admission(&request.recipient, Some(&ctx.actor))?;
-
-            for rule in request.rules.as_slice() {
-                match rule.event {
-                    JobEventKind::Attention => return Err(Error::Denied(
-                        "Agent attention subscriptions require an attention-capable source owner",
-                    )),
-                    JobEventKind::Result | JobEventKind::Settled => {
-                        if !matches!(rule.mode, JobWakeMode::Auto | JobWakeMode::Queue) {
-                            return Err(Error::Denied(
-                                "Agent result/settled wake supports only auto or queue",
-                            ));
-                        }
-                    }
-                }
-            }
-
-            let (canonical, binding, turn) = match target {
-                Target::Agent { canonical, binding } => (canonical, binding, None),
-                Target::Turn {
-                    canonical,
-                    binding,
-                    turn,
-                } => (canonical, binding, Some(turn)),
-            };
-            if Self::canonical(&binding) == request.recipient.canonical_ref {
-                return Err(Error::Denied(
-                    "Agent event source cannot subscribe its own Agent",
-                ));
-            }
-            let (source, update) = self.store.replace_agent_job_subscription(
-                &ctx.actor,
-                &binding.session_id,
-                &binding.branch_id,
-                turn,
-                request.revision,
-                &request.recipient.canonical_ref,
-                &request.recipient.authority_ref,
-                request.rules,
-                self.finite_capacity.clamp(64, 8_192),
-            )?;
-            if source != canonical {
-                return Err(Error::Storage(
-                    "Agent Job subscription source canonicalization changed",
-                ));
-            }
-            self.publish_revision(&binding)?;
-            Ok(Some(ToolOutput::text(format!("{canonical} {update}"))))
-        })
-    }
-
     fn deliver_source_events<'a>(&'a self, canonical_agent_ref: &'a str) -> AgentEventFuture<'a> {
         Box::pin(async move {
             let parsed = ExecutionRef::parse(canonical_agent_ref)
@@ -2535,6 +2919,7 @@ impl AgentJobRouter for Router {
             // durable before ActorQueue projection. Reconcile the current live
             // Agent on every factual source wake without inventing a worker.
             self.reconcile_legacy_event_inputs(canonical_agent_ref, true)?;
+            self.notify_event_subscribers();
 
             let pending = self.store.pending_agent_job_events(
                 &self.actor,
@@ -2575,6 +2960,63 @@ impl AgentJobRouter for Router {
             }
             self.publish_revision(&binding)?;
             Ok(())
+        })
+    }
+
+    fn cancel_source<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        reference: &'a str,
+        rev: Option<u64>,
+    ) -> AgentJobFuture<'a> {
+        Box::pin(async move {
+            let Some(source) = Self::source_reference(ctx, reference)? else {
+                return Ok(None);
+            };
+            let owner = ctx
+                .execution_owner
+                .as_ref()
+                .ok_or(Error::Denied("missing Job origin"))?;
+            let scope = ctx
+                .scope
+                .as_ref()
+                .ok_or(Error::Denied("missing Job invocation scope"))?;
+            if ctx.actor != self.actor
+                || scope.session_id != owner.session_id()
+                || scope.branch_id != owner.branch_id()
+                || ctx.actor != ctx.identity.actor
+                || ctx.source != ToolSource::trusted_host()
+                || ctx.effect != ToolEffect::Control
+                || ctx.call_id.is_empty()
+            {
+                return Err(Error::Denied(
+                    "Job cancellation differs from its trusted binding",
+                ));
+            }
+            let origin = aw_control::AgentRef::new(owner.canonical_ref())
+                .map_err(|_| Error::Denied("invalid Job origin"))?;
+            let context = aw_host::CallContext::from_trusted_host(
+                &ctx.actor,
+                origin.as_str(),
+                origin.project_ref(),
+            )?;
+            let key = aw_control::tool_arguments::invocation_key(
+                aw_control::Method::JobsCancel,
+                ctx.turn_id,
+                &ctx.call_id,
+            );
+            ctx.check_cancellation()?;
+            let receipt = aw_host::Service::from_store(self.store.clone())
+                .jobs()
+                .cancel_source(&context, key.as_str(), &source, rev.map(Into::into))?;
+            let mut value = serde_json::to_value(receipt)
+                .map_err(|_| Error::Protocol("invalid cancellation receipt"))?;
+            value["operation_key"] = key.as_str().into();
+            let content = value.to_string();
+            if content.len() > ctx.result_budget_bytes {
+                return Err(Error::Limit("source cancellation receipt exceeds budget"));
+            }
+            Ok(Some(ToolOutput::text(content)))
         })
     }
 
@@ -2677,6 +3119,7 @@ impl AgentJobRouter for Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod event_delivery;
     use aw_agent_core::{
         AccountOwner, Agent, AgentOptions, BillingOwner, CompletionFuture, CompletionMeta,
         CredentialCustody, DeltaSink, InvocationIdentity, InvocationScope, Message, Provider, Tool,
@@ -2767,11 +3210,117 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn durable_source_navigation_requires_the_bound_caller_and_has_no_stream() {
+        let store = SessionStore::in_memory().unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let (s, b) = store
+            .create(&actor, "source navigation", binding())
+            .unwrap();
+        let agent = store.agent_binding(&actor, &s.id, &b.id).unwrap();
+        let origin = Router::canonical(&agent);
+        let router = Arc::new(Router::new(store.clone(), actor.clone(), 8).unwrap());
+        let ctx = context(&actor, &agent, ToolEffect::Read);
+        let (view, journal) = store.activate(&actor, &s.id, &b.id).unwrap();
+        let journal = Arc::new(journal);
+        aw_agent_core::TurnJournal::begin(
+            &*journal,
+            aw_agent_core::TurnStart {
+                turn_id: 1,
+                prompt: "issuing turn".into(),
+                identity: ctx.identity.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let job = store
+            .source_job_register(
+                &actor,
+                &origin,
+                "watch",
+                &format!("{origin}/t:1"),
+                &aw_control::sources::SourceCondition::Alarm {
+                    at: 4_102_444_800_000,
+                },
+                None,
+                None,
+            )
+            .unwrap()
+            .job_ref;
+        let leaf = router.source_leaf_version(&ctx, &job).unwrap();
+        let relative = job.rsplit('/').next().unwrap();
+        assert_eq!(router.source_leaf_version(&ctx, relative).unwrap(), leaf);
+        let mut options = aw_tools_adapter::LocalToolOptions::new(
+            std::env::temp_dir(),
+            aw_tools_adapter::ToolMode::ReadOnly,
+        );
+        options.selected_tools = vec!["read".into(), "batch".into(), "jobs_list".into()];
+        options.agent_jobs.replace(router.clone()).unwrap();
+        let configured = aw_tools_adapter::configure_with_runtime(
+            Agent::builder(
+                Arc::new(HistoryProvider),
+                AgentOptions::new("fixture", "model"),
+            ),
+            actor.clone(),
+            &options,
+        )
+        .unwrap();
+        let jobs = configured.job_runtime.unwrap();
+        let mut live_agent = configured.builder.build().unwrap();
+        live_agent
+            .load_history(view.history, Some(journal.clone()))
+            .unwrap();
+        live_agent
+            .bind_execution_owner(store.agent_execution_binding(&actor, &origin).unwrap())
+            .unwrap();
+        let children = jobs
+            .list_finite_children_routed(&ctx, &job, Default::default())
+            .await
+            .unwrap();
+        assert!(children.content.is_empty());
+        let tree = jobs
+            .list_finite_tree(&ctx, relative, Default::default())
+            .await
+            .unwrap();
+        assert!(tree.content.is_empty());
+        let cursor = aw_tools_adapter::jobs_list::JobsList {
+            cursor: Some("foreign"),
+            limit: Some(1),
+        };
+        assert!(jobs.list_finite_tree(&ctx, &job, cursor).await.is_err());
+        let read = AgentJobRead {
+            reference: job.clone(),
+            view: None,
+            filter: None,
+            cursor: None,
+            limit: 1,
+            wait_ms: 0,
+        };
+        assert!(
+            matches!(router.read(&ctx,read).await,Err(Error::Denied(reason)) if reason.contains("no output stream"))
+        );
+        let mut forged = ctx.clone();
+        forged.actor = PrincipalId::new("other").unwrap();
+        forged.identity.actor = forged.actor.clone();
+        assert!(router.source_leaf_version(&forged, &job).is_err());
+        assert!(router.get_snapshot(&forged, &job, None, 0).await.is_err());
+        forged.effect = ToolEffect::Control;
+        assert!(router.cancel_source(&forged, &job, None).await.is_err());
+        assert_eq!(
+            store
+                .source_job_get(&actor, &origin, &job)
+                .unwrap()
+                .unwrap()
+                .state,
+            aw_store::SourceJobState::Waiting
+        );
+    }
+
     struct SubscribeTool;
     impl Tool for SubscribeTool {
         fn spec(&self) -> ToolSpec {
             ToolSpec {
-                name: "jobs_subscribe".into(),
+                name: aw_tools_adapter::events::EVENTS_SUBSCRIBE.into(),
                 description: "fixture subscription control".into(),
                 parameters: json!({
                     "type":"object",
@@ -2798,7 +3347,7 @@ mod tests {
         fn execute<'a>(&'a self, _ctx: ToolContext, _arguments: &'a Value) -> ToolFuture<'a> {
             Box::pin(async {
                 Err(Error::Protocol(
-                    "fixture jobs_subscribe executor must not be called directly",
+                    "fixture events_subscribe executor must not be called directly",
                 ))
             })
         }
@@ -2921,6 +3470,111 @@ mod tests {
         assert!(observed.content.contains(&format!("rev={current}")));
     }
 
+    #[test]
+    fn fulfilled_subscription_restarts_with_one_queue_input_and_its_original_grant() {
+        use aw_control::events::{
+            EventPattern, EventSubject, PublishEventRequest, SubscribeEventsRequest,
+        };
+        let actor = PrincipalId::new("local").unwrap();
+        let dir = std::env::temp_dir().join(format!("aw-durable-input-{}", std::process::id()));
+        aw_platform::ensure_private_dir(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        let (source_s, source_b) = store.create(&actor, "source", binding()).unwrap();
+        let source = Router::canonical(
+            &store
+                .agent_binding(&actor, &source_s.id, &source_b.id)
+                .unwrap(),
+        );
+        let (s, b) = store.create(&actor, "recipient", binding()).unwrap();
+        let recipient = Router::canonical(&store.agent_binding(&actor, &s.id, &b.id).unwrap());
+        let (view, journal) = store.activate(&actor, &s.id, &b.id).unwrap();
+        let mut agent = Agent::builder(
+            Arc::new(HistoryProvider),
+            AgentOptions::new("fixture", "model"),
+        )
+        .build()
+        .unwrap();
+        agent
+            .load_history(view.history, Some(Arc::new(journal)))
+            .unwrap();
+        agent
+            .bind_execution_owner(store.agent_execution_binding(&actor, &recipient).unwrap())
+            .unwrap();
+        agent.register_host_tool(Arc::new(SubscribeTool)).unwrap();
+        agent
+            .permit_registered_host_tool(actor.clone(), aw_tools_adapter::events::EVENTS_SUBSCRIBE)
+            .unwrap();
+        let service =
+            actor_owner::Service::attach_for_agent(store.clone(), &s.id, &b.id, &agent).unwrap();
+        let wake = Arc::new(CountingWake::default());
+        let attach = || {
+            let router = Router::new(store.clone(), actor.clone(), 8).unwrap();
+            router
+                .register_live_owner_with_wake(
+                    &recipient,
+                    service.clone(),
+                    Some(wake.clone()),
+                    agent.tool_binding_authority(),
+                )
+                .unwrap();
+            router
+        };
+        let router = attach();
+        let subject = EventSubject::from_resource_ref(&source, "#ready").unwrap();
+        let req = SubscribeEventsRequest {
+            recipient_ref: aw_control::AgentRef::new(&recipient).unwrap(),
+            subject: EventPattern::parse_absolute(subject.as_str()).unwrap(),
+            enabled: true,
+            once: true,
+        };
+        let grant = router
+            .event_subscription_wake(&actor, &recipient)
+            .unwrap()
+            .unwrap();
+        store
+            .host_events_subscribe_with_wake(&actor, &recipient, "first", &req, Some(&grant))
+            .unwrap();
+        drop(router);
+        for key in ["ready-1", "ready-2"] {
+            store
+                .host_events_publish(
+                    &actor,
+                    &source,
+                    key,
+                    &PublishEventRequest {
+                        subject: subject.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        let accepted = store
+            .event_subscription_deliver(&recipient, subject.as_str(), 32)
+            .unwrap();
+        assert_eq!(accepted.accepted, 1);
+        assert!(store.actor_queue_list(&actor, &s.id).unwrap().is_empty());
+        store
+            .host_events_subscribe_with_wake(&actor, &recipient, "rearm", &req, Some(&grant))
+            .unwrap();
+        let restarted = attach();
+        restarted
+            .reconcile_model_event_subscriptions(
+                &recipient,
+                &restarted.live_owner(&recipient).unwrap(),
+                true,
+            )
+            .unwrap();
+        assert!(wake.calls.load(Ordering::SeqCst) > 0);
+        restarted.notify_event_subscribers();
+        let queued = store.actor_queue_list(&actor, &s.id).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].request.request_id, accepted.ready_inputs[0]);
+        drop(restarted);
+        drop(service);
+        drop(agent);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn group_membership_change_fences_wake_and_history_without_agent_rev_fanout() {
         use aw_tools::job_event::{
@@ -3002,7 +3656,7 @@ mod tests {
 
         agent.register_host_tool(Arc::new(SubscribeTool)).unwrap();
         agent
-            .permit_registered_host_tool(bob.clone(), "jobs_subscribe")
+            .permit_registered_host_tool(bob.clone(), aw_tools_adapter::events::EVENTS_SUBSCRIBE)
             .unwrap();
 
         let owner = crate::actor_owner::Service::attach_for_agent(
@@ -3189,6 +3843,251 @@ mod tests {
     }
 
     #[test]
+    fn stdio_clock_settles_while_the_callers_runtime_is_parked() {
+        let store = SessionStore::in_memory().unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let (s, b) = store.create(&actor, "stdio clock", binding()).unwrap();
+        let origin = Router::canonical(&store.agent_binding(&actor, &s.id, &b.id).unwrap());
+        let router = Router::new(store.clone(), actor.clone(), 8).unwrap();
+        let mut agent = Agent::builder(
+            Arc::new(HistoryProvider),
+            AgentOptions::new("fixture", "model"),
+        )
+        .build()
+        .unwrap();
+        let (view, journal) = store.activate(&actor, &s.id, &b.id).unwrap();
+        let journal = Arc::new(journal);
+        agent
+            .load_history(view.history, Some(journal.clone()))
+            .unwrap();
+        agent
+            .bind_execution_owner(store.agent_execution_binding(&actor, &origin).unwrap())
+            .unwrap();
+        let owner =
+            actor_owner::Service::attach_for_agent(store.clone(), &s.id, &b.id, &agent).unwrap();
+        let setup = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        setup
+            .block_on(aw_agent_core::TurnJournal::begin(
+                &*journal,
+                aw_agent_core::TurnStart {
+                    turn_id: 1,
+                    prompt: "issuing turn".into(),
+                    identity: agent.default_identity().unwrap(),
+                },
+            ))
+            .unwrap();
+        drop(setup);
+        let attach = || {
+            router
+                .register_live_owner(&origin, owner.clone(), agent.tool_binding_authority())
+                .unwrap();
+            assert!(!router.clock_available(&actor, &origin));
+            router.attach_stdio_clock(&origin, &owner).unwrap();
+            assert!(router.clock_available(&actor, &origin));
+        };
+        attach();
+        let parent = format!("{origin}/t:1");
+        let state = |reference: &str| {
+            store
+                .source_job_get(&actor, &origin, reference)
+                .unwrap()
+                .unwrap()
+                .state
+        };
+        let wait = |reference: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while state(reference) == aw_store::SourceJobState::Waiting {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "parked stdio clock did not settle its Job"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(state(reference), aw_store::SourceJobState::Completed);
+        };
+        let receipt = router
+            .register_clock(&actor, &origin, "stdio-timer", &parent, 0, None)
+            .unwrap();
+        wait(&receipt.job_ref);
+        router.clear_live_owner_if(&origin, &owner).unwrap();
+        assert!(!router.clock_available(&actor, &origin));
+        // Simulate a previously accepted alarm found overdue at the next attachment.
+        let pending = store
+            .source_job_register(
+                &actor,
+                &origin,
+                "overdue",
+                &parent,
+                &aw_store::SourceCondition::Alarm { at: 0 },
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(state(&pending.job_ref), aw_store::SourceJobState::Waiting);
+        attach();
+        wait(&pending.job_ref);
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        router.clear_live_owner_if(&origin, &owner).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_source_watches_real_changes_and_rearms_on_attachment() {
+        use aw_control::sources::{FileCondition, FileWatch};
+        let base = crate::test_support::temp_dir("scoped-file-watch");
+        let dir = base.join("files");
+        std::fs::create_dir(&dir).unwrap();
+        let store = SessionStore::open(&base.join("state")).unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let (s, b) = store.create(&actor, "fs source", binding()).unwrap();
+        let origin = Router::canonical(&store.agent_binding(&actor, &s.id, &b.id).unwrap());
+        let router = Arc::new(Router::new(store.clone(), actor.clone(), 8).unwrap());
+        let mut opts =
+            aw_tools_adapter::LocalToolOptions::new(&dir, aw_tools_adapter::ToolMode::ReadOnly);
+        opts.selected_tools = vec!["read".into()];
+        opts.durable_jobs = true;
+        opts.agent_jobs.replace(router.clone()).unwrap();
+        let cfg = aw_tools_adapter::configure_with_runtime(
+            Agent::builder(
+                Arc::new(HistoryProvider),
+                AgentOptions::new("fixture", "model"),
+            ),
+            actor.clone(),
+            &opts,
+        )
+        .unwrap();
+        let jobs = cfg.job_runtime.unwrap();
+        let mut agent = cfg.builder.build().unwrap();
+        let (view, journal) = store.activate(&actor, &s.id, &b.id).unwrap();
+        let journal = Arc::new(journal);
+        agent
+            .load_history(view.history, Some(journal.clone()))
+            .unwrap();
+        agent
+            .bind_execution_owner(store.agent_execution_binding(&actor, &origin).unwrap())
+            .unwrap();
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let service =
+            actor_owner::Service::attach_for_agent(store.clone(), &s.id, &b.id, &agent).unwrap();
+        let attach = || {
+            router
+                .register_live_owner_with_jobs(
+                    &origin,
+                    service.clone(),
+                    None,
+                    agent.tool_binding_authority(),
+                    Some(&jobs),
+                )
+                .unwrap()
+        };
+        attach();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(aw_agent_core::TurnJournal::begin(
+                &*journal,
+                aw_agent_core::TurnStart {
+                    turn_id: 1,
+                    prompt: "issuing turn".into(),
+                    identity: agent.default_identity().unwrap(),
+                },
+            ))
+            .unwrap();
+        assert!(router.file_watch_available(&actor, &origin));
+        let parent = format!("{origin}/t:1");
+        let path = "nested/status.txt";
+        let register = |key, condition| {
+            router
+                .register_file_watch(
+                    &actor,
+                    &origin,
+                    key,
+                    &parent,
+                    &FileWatch {
+                        path: path.into(),
+                        until: condition,
+                    },
+                    None,
+                )
+                .unwrap()
+                .job_ref
+        };
+        let finished = |job: String| {
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let current = store
+                    .source_job_get(&actor, &origin, &job)
+                    .unwrap()
+                    .unwrap();
+                if current.state == aw_store::SourceJobState::Completed {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "file change did not settle {job}"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        let appeared = register("appears", FileCondition::Present);
+        let subject =
+            aw_control::events::EventSubject::from_resource_ref(&appeared, "settled").unwrap();
+        let page = |after| {
+            let aw_store::EventReadOutcome::Page(page) = store
+                .events_read_page(&actor, subject.as_str(), after, 1)
+                .unwrap()
+            else {
+                panic!("expected the issuing Agent's file Job Event page");
+            };
+            page
+        };
+        let before = page(aw_store::EventReadAfter::Now).next;
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join(path), "one").unwrap();
+        finished(appeared);
+        let settled = page(aw_store::EventReadAfter::Checkpoint(before.clone()));
+        assert_eq!(settled.events.len(), 1);
+        assert_eq!(settled.events[0].subject, subject.as_str());
+        assert_eq!(
+            page(aw_store::EventReadAfter::Checkpoint(before)).events,
+            settled.events
+        );
+        finished(register("already-present", FileCondition::Present));
+        let changed = register(
+            "differs",
+            FileCondition::DiffersFrom(format!("{:x}", Sha256::digest(b"one")).try_into().unwrap()),
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(dir.join(path), "two").unwrap();
+        finished(changed);
+        let removed = register("absent", FileCondition::Absent);
+        router.clear_live_owner(&origin).unwrap();
+        std::fs::remove_file(dir.join(path)).unwrap();
+        attach();
+        finished(removed);
+        let rejected = FileWatch {
+            path: "../outside".into(),
+            until: FileCondition::Present,
+        };
+        assert!(router
+            .register_file_watch(&actor, &origin, "outside", &parent, &rejected, None)
+            .is_err());
+        let model_context = context(
+            &actor,
+            &store.agent_binding(&actor, &s.id, &b.id).unwrap(),
+            ToolEffect::Control,
+        );
+        super::file_change_tests::exercise(&dir, model_context, &store, &router, attach);
+        router.clear_live_owner(&origin).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn finite_route_requires_exact_store_service_tools_and_registration() {
         let actor = PrincipalId::new("local").unwrap();
         let store = SessionStore::in_memory().unwrap();
@@ -3206,9 +4105,9 @@ mod tests {
         let router = Arc::new(Router::new(store.clone(), actor.clone(), 8).unwrap());
         let mut tools = aw_tools_adapter::LocalToolOptions::new(
             std::env::temp_dir(),
-            aw_tools_adapter::ToolMode::Off,
+            aw_tools_adapter::ToolMode::ReadOnly,
         );
-        tools.selected_tools = vec!["jobs_subscribe".into()];
+        tools.selected_tools = vec!["read".into(), "batch".into()];
         tools.agent_jobs.replace(router.clone()).unwrap();
         let configure = || {
             aw_tools_adapter::configure_with_runtime(

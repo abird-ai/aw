@@ -16,14 +16,12 @@ use aw_tools::filesystem::{
 };
 use std::sync::Arc;
 
-/// Status on the original jobs_get route. Agent/Turn status has no Process
-/// tails; finite payload still requires its own authority.
+/// A typed jobs_get baseline, with optional Process/Graph status selectors.
+/// Agent, Turn and durable source references use a baseline with no finite selectors.
 #[derive(Clone, Copy, Debug)]
 pub struct JobsGet<'a> {
     pub reference: &'a str,
-    /// Agent/Turn revision, or compatibility input for finite Jobs.
-    /// Finite waits end on settlement or deadline,
-    /// not on a revision change or the arrival of output.
+    /// Process/Graph status revision. A finite wait ends on settlement or deadline.
     pub revision: Option<u64>,
     pub wait_ms: u64,
     /// Combined raw stdout/stderr bytes. None uses the host default; zero

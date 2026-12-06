@@ -7,7 +7,8 @@ use crate::{
 use aw_agent_core::{Error, PrincipalId, Result};
 use aw_control::{
     AgentRef, HarnessDefinition, HarnessDiff, HarnessPage, HarnessPrepareReceipt, HarnessRevision,
-    HarnessRevisionRef, HarnessSummary, ListHarnessesRequest, MAX_HARNESS_DEFINITION_BYTES,
+    HarnessRevisionRef, HarnessSpec, HarnessSummary, ListHarnessesRequest,
+    MAX_HARNESS_DEFINITION_BYTES,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
@@ -136,6 +137,15 @@ pub(super) fn candidate_in(
     scope: &Scope,
     revision: &str,
 ) -> Result<Candidate> {
+    Ok(candidate_with_authority_in(connection, caller, scope, revision)?.0)
+}
+
+pub(super) fn candidate_with_authority_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    scope: &Scope,
+    revision: &str,
+) -> Result<(Candidate, crate::AgentAccessEvidence)> {
     candidate_for_owner_project_in(
         connection,
         caller,
@@ -155,13 +165,14 @@ pub(super) fn creation_candidate_in(
 ) -> Result<Candidate> {
     let user = user_for_principal(connection, caller)?
         .ok_or(Error::Denied("harness caller is unavailable"))?;
-    candidate_for_owner_project_in(
+    Ok(candidate_for_owner_project_in(
         connection,
         caller,
         &user,
         &project.canonical(),
         revision.as_str(),
-    )
+    )?
+    .0)
 }
 
 fn candidate_for_owner_project_in(
@@ -170,7 +181,7 @@ fn candidate_for_owner_project_in(
     user: &str,
     project: &str,
     revision: &str,
-) -> Result<Candidate> {
+) -> Result<(Candidate, crate::AgentAccessEvidence)> {
     HarnessRevisionRef::new(revision)
         .map_err(|_| Error::Protocol("invalid harness revision reference"))?;
     let candidate = db(connection
@@ -194,7 +205,7 @@ fn candidate_for_owner_project_in(
     .ok_or(Error::Denied(
         "harness revision is unavailable or not permitted",
     ))?;
-    agent_owner::authorize_permission(
+    let authority = agent_owner::authorize_permission(
         connection,
         caller,
         agent_owner::AgentKey::new(&candidate.session, &candidate.branch),
@@ -209,7 +220,7 @@ fn candidate_for_owner_project_in(
             "harness Project differs from its original scope",
         ));
     }
-    Ok(candidate)
+    Ok((candidate, authority))
 }
 
 fn reference_in(connection: &Connection, candidate: &Candidate) -> Result<AgentRef> {
@@ -317,6 +328,21 @@ fn secret_ref() -> Result<String> {
     ))
 }
 
+enum PrepareInput {
+    Encoded(Zeroizing<Vec<u8>>),
+    Derived(aw_control::DeriveHarnessRequest),
+}
+
+fn encode_definition(definition: HarnessDefinition) -> Result<(Zeroizing<Vec<u8>>, String)> {
+    let normalized = definition
+        .normalize()
+        .map_err(|_| Error::Protocol("invalid harness definition"))?;
+    let (bytes, digest) = normalized
+        .canonical_json_with_digest()
+        .map_err(|_| Error::Protocol("invalid harness definition encoding"))?;
+    Ok((Zeroizing::new(bytes), digest))
+}
+
 impl SessionStore {
     /// Publish private immutable metadata. No component is resolved or executed.
     /// Exact replay precedes encrypted payload access and fresh mutation checks.
@@ -325,15 +351,28 @@ impl SessionStore {
         caller: &PrincipalId,
         origin_ref: &str,
         operation_key: &str,
-        definition: HarnessDefinition,
+        spec: impl Into<HarnessSpec>,
     ) -> Result<HarnessPrepareReceipt> {
-        let normalized = definition
-            .normalize()
-            .map_err(|_| Error::Protocol("invalid harness definition"))?;
-        let (encoded, digest) = normalized
-            .canonical_json_with_digest()
-            .map_err(|_| Error::Protocol("invalid harness definition encoding"))?;
-        let encoded = Zeroizing::new(encoded);
+        let (input, fingerprint) = match spec.into() {
+            HarnessSpec::Definition(request) => {
+                let (bytes, digest) = encode_definition(request.definition)?;
+                (PrepareInput::Encoded(bytes), digest)
+            }
+            HarnessSpec::Derived(request) => {
+                request
+                    .changes
+                    .validate()
+                    .map_err(|_| Error::Protocol("invalid harness changes"))?;
+                // Fingerprint the exact edit intent before touching the base or vault.
+                // Its resulting candidate still uses the normal complete-definition digest.
+                let bytes = Zeroizing::new(
+                    serde_json::to_vec(&request)
+                        .map_err(|_| Error::Protocol("invalid harness edit encoding"))?,
+                );
+                let fingerprint = host_operation::hash_parts(b"aw.harness.derive.v1\0", &[&bytes]);
+                (PrepareInput::Derived(request), fingerprint)
+            }
+        };
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let operation = host_operation::HostHarnessOperation::prepare(
@@ -341,13 +380,25 @@ impl SessionStore {
             caller,
             origin_ref,
             operation_key,
-            digest.clone(),
+            fingerprint.clone(),
+            matches!(input, PrepareInput::Derived(_)),
         )?;
         if let Some(receipt) = operation.replay_in(&transaction)? {
             db(transaction.commit())?;
             return Ok(receipt);
         }
         let scope = authorize_origin(&transaction, caller, origin_ref, true)?;
+        let (encoded, digest) = match input {
+            PrepareInput::Encoded(bytes) => (bytes, fingerprint),
+            PrepareInput::Derived(request) => {
+                let base = candidate_in(&transaction, caller, &scope, request.from.as_str())?;
+                let definition = request
+                    .changes
+                    .apply(read_definition(self, &base)?)
+                    .map_err(|_| Error::Protocol("changes do not apply to this harness"))?;
+                encode_definition(definition)?
+            }
+        };
         let existing: Option<String> = db(transaction
             .query_row(
                 "SELECT revision FROM harness_candidates
@@ -357,7 +408,7 @@ impl SessionStore {
             )
             .optional())?;
         if let Some(revision) = existing {
-            let receipt = operation.record_in(&transaction, &revision)?;
+            let receipt = operation.record_in(&transaction, &revision, &digest)?;
             db(transaction.commit())?;
             return Ok(receipt);
         }
@@ -403,7 +454,7 @@ impl SessionStore {
                     now()
                 ],
             ))?;
-            operation.record_in(&transaction, &revision)
+            operation.record_in(&transaction, &revision, &digest)
         })();
         let receipt = match publication {
             Ok(receipt) => receipt,
@@ -753,6 +804,26 @@ mod tests {
         let forked = store
             .host_harness_prepare(&owner, &origin, "prepare-fork", fork)
             .unwrap();
+        // The compact constructor and the local full edit converge on one revision.
+        let derive = aw_control::DeriveHarnessRequest {
+            from: receipt.revision.clone(),
+            changes: aw_control::HarnessChanges {
+                name: Some("forked".into()),
+                ..Default::default()
+            },
+        };
+        let derived = store
+            .host_harness_prepare(&owner, &origin, "from-base", derive.clone())
+            .unwrap();
+        assert_eq!(derived.revision, forked.revision);
+        assert_eq!(derived.digest, forked.digest);
+        assert_ne!(derived.request_id, forked.request_id);
+        let mut changed_intent = derive.clone();
+        changed_intent.from = forked.revision.clone();
+        assert!(matches!(
+            store.host_harness_prepare(&owner, &origin, "from-base", changed_intent),
+            Err(Error::Conflict(_))
+        ));
         let diff = store
             .host_harness_diff(
                 &owner,
@@ -808,6 +879,18 @@ mod tests {
                 .host_operation_get(&owner, &origin, "prepare-1")
                 .unwrap(),
             Some(crate::HostOperationReceipt::HarnessPrepare(receipt.clone()))
+        );
+        assert_eq!(
+            store
+                .host_harness_prepare(&owner, &origin, "from-base", derive.clone())
+                .unwrap(),
+            derived
+        );
+        assert_eq!(
+            store
+                .host_operation_get(&owner, &origin, "from-base")
+                .unwrap(),
+            Some(crate::HostOperationReceipt::HarnessPrepare(derived))
         );
         let first = store.host_harness_list(&owner, &origin, &one).unwrap();
         assert_eq!(first.scope_agent_ref.as_str(), origin);
@@ -879,6 +962,10 @@ mod tests {
             ).unwrap();
         }
         store.agent_get(&collaborator, &origin).unwrap();
+        assert!(matches!(
+            store.host_harness_prepare(&collaborator, &origin, "private-base", derive),
+            Err(Error::Denied(_))
+        ));
         assert!(store
             .host_harness_get(&collaborator, &origin, receipt.revision.as_str())
             .is_err());

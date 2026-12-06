@@ -21,6 +21,22 @@ pub enum SubagentMode {
     Background,
 }
 
+/// Independent selections for an Agent built inside a delegation allocation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DelegatedAgentSelection<'a> {
+    pub history_from: Option<&'a str>,
+    pub harness_revision: Option<&'a aw_control::HarnessRevisionRef>,
+}
+
+impl<'a> From<Option<&'a str>> for DelegatedAgentSelection<'a> {
+    fn from(history_from: Option<&'a str>) -> Self {
+        Self {
+            history_from,
+            harness_revision: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChildIdentityAuthority {
     Owner,
@@ -2090,7 +2106,7 @@ impl SessionStore {
             mode,
             ChildIdentityAuthority::Owner,
             None,
-            None,
+            DelegatedAgentSelection::default(),
         )
     }
 
@@ -2127,12 +2143,12 @@ impl SessionStore {
             mode,
             ChildIdentityAuthority::ParticipantSubmit,
             None,
-            None,
+            DelegatedAgentSelection::default(),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn create_agent_job_session(
+    pub fn create_agent_job_session<'a>(
         &self,
         actor: &PrincipalId,
         parent_session: &str,
@@ -2149,7 +2165,7 @@ impl SessionStore {
         mode: SubagentMode,
         constructor_call_id: &str,
         constructor_fingerprint: &str,
-        history_source: Option<&str>,
+        selection: impl Into<DelegatedAgentSelection<'a>>,
     ) -> Result<(SubagentInfo, SessionInfo, crate::BranchInfo)> {
         if constructor_call_id.is_empty()
             || constructor_call_id.len() > 256
@@ -2174,7 +2190,7 @@ impl SessionStore {
             mode,
             ChildIdentityAuthority::Owner,
             Some((constructor_call_id, constructor_fingerprint)),
-            history_source,
+            selection.into(),
         )
     }
 
@@ -2196,16 +2212,16 @@ impl SessionStore {
         mode: SubagentMode,
         identity_authority: ChildIdentityAuthority,
         constructor_replay: Option<(&str, &str)>,
-        history_source: Option<&str>,
+        selection: DelegatedAgentSelection<'_>,
     ) -> Result<(SubagentInfo, SessionInfo, crate::BranchInfo)> {
         label(title, 160)?;
         validate_sha256(task_sha256)?;
         validate_tool_mode(tool_mode)?;
-        if history_source.is_some()
+        if (selection.history_from.is_some() || selection.harness_revision.is_some())
             && (identity_authority != ChildIdentityAuthority::Owner || constructor_replay.is_none())
         {
             return Err(Error::Denied(
-                "exact-history source is allowed only for the durable Agent constructor",
+                "history and harness selection require the durable Agent constructor",
             ));
         }
         if matches!(tool_mode, "trusted" | "full") {
@@ -2493,15 +2509,28 @@ impl SessionStore {
                 destination_fingerprint: child_destination_fingerprint.clone(),
             }
         };
-        let (child, child_branch) = resources::create_in_workspace_tx(
+        let parent_agent = crate::agent_owner::AgentKey::new(parent_session, &branch.id);
+        let harness = selection
+            .harness_revision
+            .map(|revision| {
+                let scope = crate::harness::authorize_agent(&tx, actor, parent_agent)?;
+                crate::harness::candidate_in(&tx, actor, &scope, revision.as_str())
+            })
+            .transpose()?;
+        let (child, child_branch) = resources::create_in_workspace_with_ids_and_sandbox_tx(
             &tx,
             actor,
             title,
             &binding,
             &parent.workspace_id,
             Some(target),
+            resources::AgentAllocation {
+                ids: resources::mint_session_candidate_ids()?,
+                harness,
+            },
+            None,
         )?;
-        if let Some(history_source) = history_source {
+        if let Some(history_source) = selection.history_from {
             crate::history_owner::attach_canonical_history_to_existing_agent_in(
                 &tx,
                 actor,
@@ -2607,13 +2636,19 @@ impl SessionStore {
                 "depth": depth,
             }),
         )?;
-        let parent_agent = crate::agent_owner::AgentKey::new(parent_session, &branch.id);
+        let child_agent = crate::agent_owner::AgentKey::new(&child.id, &child_branch.id);
+        if selection.harness_revision.is_some() {
+            let canonical = crate::agent_owner::canonical_ref(&tx, child_agent)?;
+            crate::harness::authorize_origin(&tx, actor, &canonical, true)?;
+            crate::agent_owner::authorize_permission(
+                &tx,
+                actor,
+                child_agent,
+                crate::AgentPermission::Manage,
+            )?;
+        }
         crate::agent_owner::changed(&tx, parent_agent)?;
-        crate::agent_owner::created(
-            &tx,
-            crate::agent_owner::AgentKey::new(&child.id, &child_branch.id),
-            Some(parent_agent),
-        )?;
+        crate::agent_owner::created(&tx, child_agent, Some(parent_agent))?;
         db(tx.commit())?;
         let info = row(&c, &subagent_id)?;
         Ok((info, child, child_branch))

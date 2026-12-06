@@ -10,7 +10,7 @@ use aw_control::{
 use serde_json::json;
 
 #[test]
-fn six_jobs_use_original_arguments_without_expanding_control_discovery() {
+fn native_jobs_and_portable_control_use_their_own_selectors() {
     let limits = JobLimits {
         list_items: 10,
         tail_bytes: 12,
@@ -29,6 +29,7 @@ fn six_jobs_use_original_arguments_without_expanding_control_discovery() {
         JobParams::Get {
             reference: "j:shell",
             rev: Some(3),
+            after: None,
             wait_ms: 2000,
             tail: Some(0),
         },
@@ -94,16 +95,9 @@ fn six_jobs_use_original_arguments_without_expanding_control_discovery() {
             ..
         }
     ));
-    // No new v2 methods, and original v2 get/cancel do not accept JobsTool selectors.
-    assert_eq!(
-        Method::ALL
-            .iter()
-            .filter(|m| m.as_str().starts_with("jobs."))
-            .count(),
-        2
-    );
+    // Portable Jobs methods require canonical references.
     let params = serde_json::value::to_raw_value(&json!({"ref":"j:shell"})).unwrap();
-    for method in [Method::JobsGet, Method::JobsCancel] {
+    for method in [Method::JobsList, Method::JobsGet, Method::JobsCancel] {
         assert!(Call::decode_params(method, &params).is_err());
     }
 }
@@ -252,4 +246,85 @@ fn portable_domain_requests_preserve_original_targets_and_wide_counters() {
     assert!(
         matches!(stdin.params().unwrap(), JobParams::Send{reference:r,mode:SendMode::Auto,input:JobInput::Eof,..} if r==node)
     );
+}
+
+#[test]
+fn status_selectors_belong_to_their_resource_owner() {
+    let source = "j:src_00112233445566778899aabbccddeeff";
+    let canonical = format!("/d:0/i:0/p:0/a:0/t:1/{source}");
+    let parse = |args: serde_json::Value| JobMethod::Get.parse(&args, JobLimits::MAX).is_ok();
+    for reference in [
+        ".",
+        "^",
+        "a:child",
+        "t:3",
+        "/d:0/i:0/p:0/a:0/t:1",
+        source,
+        canonical.as_str(),
+    ] {
+        assert!(parse(json!({"ref":reference})));
+        assert!(parse(json!({"ref":reference,"after":"job1.v","wait_ms":1})));
+        for field in [json!({"rev":1}), json!({"tail":0}), json!({"wait_ms":1})] {
+            let mut bad = field;
+            bad["ref"] = json!(reference);
+            assert!(!parse(bad), "{reference}");
+        }
+    }
+    for reference in [
+        "j:shell",
+        "j:graph/n:1",
+        "t:1/j:shell",
+        "/d:0/i:0/p:0/a:0/t:1/j:graph/n:1",
+    ] {
+        assert!(parse(json!({"ref":reference,"rev":1,"tail":0,"wait_ms":1})));
+        assert!(parse(json!({"ref":reference,"wait_ms":1})));
+        assert!(!parse(json!({"ref":reference,"after":"job1.v"})));
+    }
+    assert!(!parse(json!({"ref":format!("{source}/n:1")})));
+}
+
+#[test]
+fn jobs_list_response_binds_turn_range_and_original_continuation() {
+    use aw_control::{decode_request, decode_response, Capabilities};
+
+    let turn = "/d:d/i:i/p:p/a:a/t:1";
+    let frame = json!({"v":2,"id":"page","method":"jobs.list","params":{"ref":turn,"cursor":"start","limit":2}});
+    let request = decode_request(&serde_json::to_vec(&frame).unwrap()).unwrap();
+    assert!(!Capabilities::baseline().supports(Method::JobsList));
+    assert!(matches!(request.call, Call::JobsList(_)));
+    let check = |page: serde_json::Value| {
+        let bytes = serde_json::to_vec(
+            &json!({"v":2,"id":"page","result":{"method":"jobs.list","value":page}}),
+        )
+        .unwrap();
+        decode_response(&bytes).and_then(|response| response.validate_for(&request))
+    };
+    let page = json!({"turn":turn,"after":"start","limit":2,"children":[],"next_cursor":"more"});
+    assert!(check(page.clone()).is_ok());
+    let job = format!("{turn}/j:batch");
+    let mut complete = page.clone();
+    complete["children"] = json!([job]);
+    complete["next_cursor"] = json!(null);
+    assert!(check(complete).is_ok());
+
+    for (field, value) in [
+        ("turn", json!("/d:d/i:i/p:p/a:a/t:2")),
+        ("after", json!("another")),
+        ("limit", json!(1)),
+        ("next_cursor", json!("start")),
+        ("children", json!([job, job])),
+        ("children", json!([format!("{job}/n:1")])),
+        (
+            "children",
+            json!([format!("{turn}/j:src_00112233445566778899aabbccddeeff")]),
+        ),
+        ("children", json!(["/d:d/i:i/p:p/a:a/t:2/j:batch"])),
+    ] {
+        let mut mismatch = page.clone();
+        mismatch[field] = value;
+        assert!(check(mismatch).is_err(), "{field}");
+    }
+    let mut missing = page;
+    missing.as_object_mut().unwrap().remove("next_cursor");
+    assert!(check(missing).is_err());
 }

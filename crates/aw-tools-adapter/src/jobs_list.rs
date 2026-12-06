@@ -4,6 +4,7 @@ mod agent_tree;
 mod finite_children;
 mod mixed_roots;
 mod routed;
+mod turn_page;
 mod turn_timeline;
 mod turn_tree;
 
@@ -13,14 +14,14 @@ use crate::{
         AgentJobRouter,
     },
     finite_job_ack::append_provenance_value,
-    job_host::{FiniteJobProvenance, JobHost},
+    job_host::{FiniteJobProvenance, FiniteProjection, JobHost},
     job_runtime::{AgentListHost, JobListRead, JobRuntime},
     Error, Result,
 };
 use aw_agent_core::{ToolContext, ToolOutput};
 use aw_tools::{
     execution_ref::{ExecutionRef, ExecutionSegment, JobRef},
-    filesystem::job_manager::Snapshot,
+    filesystem::job_manager::{JobManager, Snapshot},
 };
 use std::{collections::HashSet, sync::Arc};
 
@@ -318,6 +319,51 @@ fn render_finite_row(
     }
 }
 
+enum Child<'a, T> {
+    Agent(&'a crate::agent_jobs::AgentChildStatus),
+    Finite(&'a T, &'a FiniteJobProvenance),
+}
+
+// Both projections consume only rows inspected by the original publication owner.
+// Their result and even their sizing errors remain private until final disclosure.
+trait ChildRows {
+    type Page;
+    type Finite;
+    const PROJECT_FINITE: FiniteProjection<Self::Finite>;
+    fn consume_child(
+        &mut self,
+        host: &JobHost,
+        child: Option<Child<'_, Self::Finite>>,
+        after: &str,
+    ) -> Result<bool>;
+    fn finish_children(self, more: bool) -> Result<Self::Page>;
+}
+
+impl ChildRows for ListOutput {
+    type Page = ToolOutput;
+    type Finite = Snapshot;
+    const PROJECT_FINITE: FiniteProjection<Snapshot> = JobManager::get;
+
+    fn consume_child(
+        &mut self,
+        host: &JobHost,
+        child: Option<Child<'_, Self::Finite>>,
+        after: &str,
+    ) -> Result<bool> {
+        let row = match child {
+            Some(Child::Agent(agent)) => agent_status(agent),
+            Some(Child::Finite(snapshot, provenance)) => {
+                render_finite_row(host, snapshot, provenance, self.budget, false)?
+            }
+            None => ListRow::Retired,
+        };
+        Ok(self.consume(row, after))
+    }
+    fn finish_children(self, more: bool) -> Result<Self::Page> {
+        self.finish(more)
+    }
+}
+
 struct OwnerListing<'a> {
     runtime: &'a JobRuntime,
     ctx: &'a ToolContext,
@@ -363,7 +409,7 @@ struct ChildPagePlan {
 
 // Keep even projection errors private until the actual anchor, observer and
 // publication owners pass. Sync and async callers differ only in scheduling.
-struct ChildDraft {
+struct ChildDraft<P> {
     observer: routed::ListObserver,
     route: Option<AgentListHost>,
     turn: Option<u64>,
@@ -371,24 +417,24 @@ struct ChildDraft {
     agents: Vec<String>,
     jobs: Vec<FiniteJobProvenance>,
     more: bool,
-    output: Result<ListOutput>,
+    output: Result<P>,
 }
 
 impl ChildPagePlan {
-    fn agents<'a>(&self, result: &'a AgentChildrenPage) -> Result<Vec<&'a str>> {
+    fn agents<'a>(
+        result: &'a AgentChildrenPage,
+        target: &str,
+        is_turn: bool,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<&'a str>> {
         let AgentChildrenPage {
             page,
             statuses,
             lookahead_agent,
             ..
         } = result;
-        let mut agents = validate_child_page(
-            page,
-            &self.target,
-            self.turn.is_some(),
-            self.query.cursor.as_deref(),
-            self.query.limit,
-        )?;
+        let mut agents = validate_child_page(page, target, is_turn, cursor, limit)?;
         if statuses.len() != agents.len()
             || statuses
                 .iter()
@@ -398,9 +444,9 @@ impl ChildPagePlan {
             return Err(Error::Protocol("invalid child Agent statuses"));
         }
         if let Some(extra) = lookahead_agent.as_deref() {
-            if self.turn.is_some()
+            if is_turn
                 || page.next_cursor.is_none()
-                || extra == self.target
+                || extra == target
                 || agents.contains(&extra)
                 || !canonical_agent(extra)
             {
@@ -411,15 +457,16 @@ impl ChildPagePlan {
         Ok(agents)
     }
 
-    fn project(
-        &self,
-        ctx: &ToolContext,
+    fn project<P: ChildRows>(
+        turn: Option<&str>,
+        check: impl Fn() -> Result<()>,
         result: &AgentChildrenPage,
         host: &JobHost,
         route: Option<&AgentListHost>,
-        mut record: impl FnMut(FiniteJobProvenance) -> Result<()>,
-    ) -> Result<ListOutput> {
-        check_scan(ctx)?;
+        mut output: P,
+        jobs: &mut Vec<FiniteJobProvenance>,
+    ) -> Result<P> {
+        check()?;
         let AgentChildrenPage {
             page,
             statuses,
@@ -434,7 +481,7 @@ impl ChildPagePlan {
         {
             return Err(Error::Protocol("invalid child lookahead"));
         }
-        if self.turn.is_some() && extra.is_some_and(|r| !turn_job(&self.target, r)) {
+        if turn.zip(extra).is_some_and(|(turn, r)| !turn_job(turn, r)) {
             return Err(Error::Protocol("invalid Turn child lookahead"));
         }
         if let Some(route) = route {
@@ -444,49 +491,57 @@ impl ChildPagePlan {
                 .map(|i| i.reference.as_str())
                 .filter(|r| !canonical_agent(r))
             {
-                check_scan(ctx)?;
+                check()?;
                 route.check_publication(r)?;
             }
         }
         if let Some(r) = extra {
-            check_scan(ctx)?;
+            check()?;
             match route {
                 Some(route) => route.check_lookahead(r)?,
                 None => host.check_list_lookahead(r, None)?,
             }
         }
         let mut statuses = statuses.iter().peekable();
-        let mut output = ListOutput::new(self.budget);
         for item in &page.items {
-            check_scan(ctx)?;
-            let row = if let Some(s) = statuses.next_if(|s| s.canonical_ref == item.reference) {
-                agent_status(s)
+            check()?;
+            let keep_going = if let Some(agent) =
+                statuses.next_if(|s| s.canonical_ref == item.reference)
+            {
+                output.consume_child(host, Some(Child::Agent(agent)), &item.after_cursor)?
             } else {
-                match host.list_published_job_snapshot(&item.reference)? {
-                    None => ListRow::Retired,
-                    Some(snapshot) => finite_row(host, &snapshot, self.budget, |p| {
-                        if p.canonical_job_ref != item.reference {
+                match host.list_published_finite(&item.reference, P::PROJECT_FINITE)? {
+                    Some((finite, provenance)) => {
+                        if provenance.canonical_job_ref != item.reference {
                             return Err(Error::Denied("finite child differs from original Task"));
                         }
-                        record(p)
-                    })?,
+                        let row = output.consume_child(
+                            host,
+                            Some(Child::Finite(&finite, &provenance)),
+                            &item.after_cursor,
+                        );
+                        jobs.push(provenance);
+                        row?
+                    }
+                    _ => output.consume_child(host, None, &item.after_cursor)?,
                 }
             };
-            if !output.consume(row, &item.after_cursor) {
+            if !keep_going {
                 break;
             }
         }
         Ok(output)
     }
 
-    fn prepare(
+    fn prepare<P: ChildRows>(
         &self,
         router: &dyn AgentJobRouter,
         ctx: &ToolContext,
         host: &JobHost,
         binding: &aw_agent_core::tool::ToolBindingSnapshot,
         foreign: Option<&str>,
-    ) -> Result<ChildDraft> {
+        output: P,
+    ) -> Result<ChildDraft<P>> {
         let mut query = self.query.clone();
         let grant = query.authority_fingerprint;
         let observer = if self.turn.is_some() && foreign.is_some() {
@@ -517,17 +572,23 @@ impl ChildPagePlan {
         let target = route.as_ref().map(AgentListHost::host).transpose()?;
         let mut agents = Vec::new();
         let mut jobs = Vec::new();
-        let output = self.agents(&page).and_then(|refs| {
+        let output = Self::agents(
+            &page,
+            &self.target,
+            self.turn.is_some(),
+            self.query.cursor.as_deref(),
+            self.query.limit,
+        )
+        .and_then(|refs| {
             agents.extend(refs.into_iter().map(str::to_owned));
-            self.project(
-                ctx,
+            Self::project(
+                self.turn.map(|_| self.target.as_str()),
+                || check_scan(ctx),
                 &page,
                 target.as_deref().unwrap_or(host),
                 route.as_ref(),
-                |p| {
-                    jobs.push(p);
-                    Ok(())
-                },
+                output,
+                &mut jobs,
             )
         });
         Ok(ChildDraft {
@@ -543,7 +604,7 @@ impl ChildPagePlan {
     }
 }
 
-impl ChildDraft {
+impl<P> ChildDraft<P> {
     fn verify(self, router: &dyn AgentJobRouter, ctx: &ToolContext) -> Result<Self> {
         let grant = self.observer.grant;
         let writer = self.observer.writer();
@@ -576,7 +637,7 @@ impl ChildDraft {
 }
 
 impl OwnerListing<'_> {
-    fn disclose(&self, draft: ChildDraft) -> Result<ToolOutput> {
+    fn disclose<P: ChildRows>(&self, draft: ChildDraft<P>) -> Result<P::Page> {
         if let Some(r) = draft.route {
             r.check()?;
         }
@@ -589,7 +650,7 @@ impl OwnerListing<'_> {
             return Err(Error::Denied("child listing authority changed"));
         }
         self.read.check_current()?;
-        draft.output?.finish(draft.more)
+        draft.output?.finish_children(draft.more)
     }
 
     fn list_local_turn(&self) -> Result<ToolOutput> {
@@ -603,6 +664,7 @@ impl OwnerListing<'_> {
                 self.host,
                 self.read.binding(),
                 None,
+                ListOutput::new(self.plan.budget),
             )
             .map_err(private)?;
         self.read.check()?;
@@ -613,7 +675,7 @@ impl OwnerListing<'_> {
         )
     }
 
-    async fn list_children(&self) -> Result<ToolOutput> {
+    async fn list_children<P: ChildRows + Send + 'static>(&self, rows: P) -> Result<P::Page> {
         let is_turn = self.plan.turn.is_some();
         let private = |e| private_proof(e, child_unavailable(is_turn));
         let (plan, target, host, binding) = (
@@ -625,7 +687,7 @@ impl OwnerListing<'_> {
         let draft = self
             .read
             .observe(on_store_worker(&self.router, self.ctx, move |r, ctx| {
-                plan.prepare(r, ctx, &host, &binding, target.as_deref())
+                plan.prepare(r, ctx, &host, &binding, target.as_deref(), rows)
             }))
             .await
             .map_err(private)?;
@@ -745,7 +807,10 @@ impl JobRuntime {
         let listing = self
             .owner_listing(ctx, host, anchor, request)
             .map_err(private)?;
-        listing.list_children().await.map_err(private)
+        listing
+            .list_children(ListOutput::new(listing.plan.budget))
+            .await
+            .map_err(private)
     }
 
     fn owner_listing<'a>(

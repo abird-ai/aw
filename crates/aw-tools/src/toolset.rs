@@ -602,7 +602,8 @@ impl Toolset {
                 OperationId::JobsAck
                 | OperationId::JobsSend
                 | OperationId::JobsCancel
-                | OperationId::JobsSubscribe
+                | OperationId::EventsSubscribe
+                | OperationId::EventsPublish
                 | OperationId::Batch => ToolEffect::Control,
                 OperationId::Bash
                 | OperationId::Pwsh
@@ -729,7 +730,8 @@ pub const fn operation_title(op: OperationId) -> &'static str {
         OperationId::JobsAck => "Release Job output",
         OperationId::JobsSend => "Send Job input",
         OperationId::JobsCancel => "Cancel Job",
-        OperationId::JobsSubscribe => "Subscribe to Job events",
+        OperationId::EventsSubscribe => "Subscribe to Events",
+        OperationId::EventsPublish => "Publish an Event",
     }
 }
 
@@ -1310,8 +1312,7 @@ mod tests {
             .exclude(OperationId::JobsRead)
             .exclude(OperationId::JobsAck)
             .exclude(OperationId::JobsSend)
-            .exclude(OperationId::JobsCancel)
-            .exclude(OperationId::JobsSubscribe);
+            .exclude(OperationId::JobsCancel);
         assert!(no_jobs.is_empty());
         assert!(Toolset::builder()
             .receipts(ReceiptProfile {

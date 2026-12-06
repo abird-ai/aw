@@ -28,6 +28,24 @@ impl HarnessBinding {
     }
 }
 
+impl TryFrom<HarnessBinding> for aw_control::HarnessBinding {
+    type Error = Error;
+    fn try_from(binding: HarnessBinding) -> Result<Self> {
+        let projection = Self {
+            agent_ref: aw_control::AgentRef::new(binding.agent_ref)
+                .map_err(|_| Error::Storage("invalid stored harness Agent"))?,
+            revision: aw_control::HarnessRevisionRef::new(binding.revision)
+                .map_err(|_| Error::Storage("invalid stored harness revision"))?,
+            digest: binding.digest,
+            binding_revision: binding.binding_revision.into(),
+        };
+        projection
+            .validate()
+            .map_err(|_| Error::Storage("invalid stored harness binding"))?;
+        Ok(projection)
+    }
+}
+
 // At most one dispatch per Session. Missing after drop or restart.
 pub(crate) struct LiveInput {
     pub request: String,
@@ -514,6 +532,59 @@ fn current_pin_in(
     selected_revision_in(connection, &scope.session, &scope.branch)?
         .map(|selected| resolve_pin_in(connection, caller, scope, selected))
         .transpose()
+}
+
+fn turn_selection_in(
+    connection: &Connection,
+    authority: &turn_observation::ReadAuthority,
+    turn_id: u64,
+) -> Result<Option<(String, u64)>> {
+    db(connection
+            .query_row(
+                "SELECT h.revision,h.binding_revision FROM runs r
+                 JOIN run_harness h ON h.run_id=r.id
+                 WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3 AND h.revision IS NOT NULL",
+                params![authority.session, authority.branch, turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional())
+}
+
+/// Called after the original Agent/Turn disclosure check, in the same transaction.
+/// A private candidate may be inaccessible to a caller who can still view the job.
+pub(crate) fn job_harness_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    agent_ref: &str,
+    authority: &turn_observation::ReadAuthority,
+    turn_id: Option<u64>,
+    missing_turn: bool,
+) -> Result<(aw_control::HarnessSelection, Option<[u8; 32]>)> {
+    let read = || {
+        harness::authorize_origin(connection, caller, origin_ref, false)?;
+        let scope = harness::authorize_origin(connection, caller, agent_ref, false)?;
+        let selection = match turn_id {
+            Some(_) if missing_turn => None,
+            Some(turn) => turn_selection_in(connection, authority, turn)?,
+            None => selected_revision_in(connection, &scope.session, &scope.branch)?,
+        };
+        let Some((revision, binding_revision)) = selection else {
+            return Ok((aw_control::HarnessSelection::Unbound, None));
+        };
+        let (candidate, source) =
+            harness::candidate_with_authority_in(connection, caller, &scope, &revision)?;
+        let pin = candidate.execution_pin(binding_revision)?;
+        let binding = HarnessBinding::from_pin(agent_ref.to_owned(), pin).try_into()?;
+        Ok((
+            aw_control::HarnessSelection::Bound(binding),
+            Some(source.access_generation),
+        ))
+    };
+    match read() {
+        Err(Error::Denied(_)) => Ok((aw_control::HarnessSelection::Unavailable, None)),
+        result => result,
+    }
 }
 
 /// The original operation owner, rather than a caller-provided pin, selects this
@@ -1225,15 +1296,7 @@ impl SessionStore {
             db(transaction.commit())?;
             return Ok(None);
         }
-        let stored: Option<(String, u64)> = db(transaction
-            .query_row(
-                "SELECT h.revision,h.binding_revision FROM runs r
-                 JOIN run_harness h ON h.run_id=r.id
-                 WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3 AND h.revision IS NOT NULL",
-                params![authority.session, authority.branch, turn_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional())?;
+        let stored = turn_selection_in(&transaction, &authority, turn_id)?;
         let result = stored
             .map(|selected| resolve_pin_in(&transaction, caller, &scope, selected))
             .transpose()?
@@ -1501,9 +1564,35 @@ pub(crate) mod tests {
             ).unwrap();
         }
 
+        let baseline = match store
+            .observation_read(
+                crate::SnapshotContent::Full,
+                &owner,
+                &reference,
+                &reference,
+                None,
+            )
+            .unwrap()
+        {
+            crate::ObservationOutcome::Snapshot {
+                cursor,
+                value:
+                    crate::ObservationValue::Agent {
+                        selected_harness: aw_control::HarnessSelection::Unbound,
+                        ..
+                    },
+                ..
+            } => cursor,
+            other => panic!("expected unbound baseline, got {other:?}"),
+        };
         let binding = store
             .host_harness_bind_native(&owner, &reference, &reference, &pin.revision, &pin.digest)
             .unwrap();
+        assert!(matches!(
+            store.observation_read(crate::SnapshotContent::Full,&owner, &reference, &reference, Some(&baseline)).unwrap(),
+            crate::ObservationOutcome::Snapshot { value: crate::ObservationValue::Agent { selected_harness: aw_control::HarnessSelection::Bound(ref selected), .. }, .. }
+                if selected.revision == candidate.revision && selected.binding_revision.get() == 1
+        ));
         assert_eq!(binding.binding_revision, 1);
         let agent_revision = store.agent_get(&owner, &reference).unwrap().rev;
         assert_eq!(
@@ -1626,6 +1715,24 @@ pub(crate) mod tests {
         assert!(store
             .host_harness_binding(&collaborator, &reference, &reference)
             .is_err());
+        assert!(matches!(
+            store
+                .observation_read(
+                    crate::SnapshotContent::Full,
+                    &collaborator,
+                    &reference,
+                    &reference,
+                    None
+                )
+                .unwrap(),
+            crate::ObservationOutcome::Snapshot {
+                value: crate::ObservationValue::Agent {
+                    selected_harness: aw_control::HarnessSelection::Unavailable,
+                    ..
+                },
+                ..
+            }
+        ));
         let collaborator_start = turn_start(&collaborator);
         assert!(handle
             .validate_harness(
@@ -1681,6 +1788,11 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let turn_ref = format!("{reference}/t:1");
+        assert!(matches!(
+            store.observation_read(crate::SnapshotContent::Full,&owner, &reference, &turn_ref, None).unwrap(),
+            crate::ObservationOutcome::Snapshot { value: crate::ObservationValue::Turn { admitted_harness: aw_control::HarnessSelection::Bound(ref admitted), .. }, .. }
+                if admitted.revision == candidate.revision && admitted.binding_revision.get() == 1
+        ));
         assert_eq!(
             store
                 .host_harness_for_turn(&owner, &reference, &turn_ref)

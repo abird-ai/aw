@@ -10,9 +10,9 @@ use crate::{
     SessionParticipationAction, SessionStore,
 };
 use aw_store_api::AgentBindingInfo;
-use aw_tools::job_event::{
-    EventRuleSet, JobEventDelivery, JobEventKind, SourceEventBook, SubscriptionUpdate,
-};
+use aw_tools::job_event::{JobEventDelivery, JobEventKind, SourceEventBook};
+#[cfg(test)]
+use aw_tools::job_event::{EventRuleSet, SubscriptionUpdate};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::collections::BTreeSet;
 
@@ -96,6 +96,7 @@ fn source_ref(binding: &AgentBindingInfo, turn: Option<u64>) -> String {
     turn.map_or(root.clone(), |turn| format!("{root}/t:{turn}"))
 }
 
+#[cfg(test)]
 fn latest_attached_turn(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u64> {
     db(c.query_row(
         "SELECT COALESCE(MAX(turn_id),0) FROM runs
@@ -106,6 +107,7 @@ fn latest_attached_turn(c: &rusqlite::Connection, session: &str, branch: &str) -
     ))
 }
 
+#[cfg(test)]
 fn turn_is_attached(
     c: &rusqlite::Connection,
     session: &str,
@@ -311,6 +313,7 @@ pub(crate) fn retire_recipient_in(c: &rusqlite::Connection, recipient_ref: &str)
     Ok(changed_sources)
 }
 
+#[cfg(test)]
 fn agent_is_settled(c: &rusqlite::Connection, session: &str) -> Result<bool> {
     let state: Option<String> = db(c
         .query_row(
@@ -324,6 +327,7 @@ fn agent_is_settled(c: &rusqlite::Connection, session: &str) -> Result<bool> {
     Ok(state.is_some_and(|state| state != "running"))
 }
 
+#[cfg(test)]
 fn initial_state(
     c: &rusqlite::Connection,
     binding: &AgentBindingInfo,
@@ -603,8 +607,10 @@ impl SessionStore {
         wake_admission_in(&connection, authority_ref)
     }
 
+    // Constructs historical source books for cutover and migration fixtures.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn replace_agent_job_subscription(
+    fn replace_agent_job_subscription(
         &self,
         actor: &PrincipalId,
         session: &str,
@@ -1067,7 +1073,7 @@ mod tests {
         {
             crate::EventReadOutcome::Page(page) => {
                 assert!(page.events.is_empty());
-                page.cursor
+                page.next
             }
             other => panic!("unexpected Project Event cursor outcome: {other:?}"),
         };
@@ -1077,7 +1083,7 @@ mod tests {
         {
             crate::EventReadOutcome::Page(page) => {
                 assert!(page.events.is_empty());
-                page.cursor
+                page.next
             }
             other => panic!("unexpected owner Event cursor outcome: {other:?}"),
         };
@@ -1091,7 +1097,7 @@ mod tests {
                     .events_read(
                         &actor,
                         &read_pattern,
-                        crate::EventReadAfter::Cursor(cursor),
+                        crate::EventReadAfter::Checkpoint(cursor),
                         16,
                         5_000,
                     )
@@ -1140,7 +1146,7 @@ mod tests {
         {
             crate::EventReadOutcome::Page(page) => {
                 assert!(page.events.is_empty());
-                page.cursor
+                page.next
             }
             other => panic!("unexpected observer Event cursor outcome: {other:?}"),
         };
@@ -1255,7 +1261,7 @@ mod tests {
             .events_read_page(
                 &actor,
                 &project_pattern,
-                crate::EventReadAfter::Cursor(owner_project_cursor),
+                crate::EventReadAfter::Checkpoint(owner_project_cursor),
                 16,
             )
             .unwrap()
@@ -1276,7 +1282,11 @@ mod tests {
                 .map(|event| event.subject.as_str())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(owner_page.cursor, owner_cursor);
+        // A lost wait response leaves the input checkpoint reusable, even from another caller task.
+        let replayed = store.events_read_page(&actor, &read_pattern,
+            crate::EventReadAfter::Checkpoint(owner_cursor), 16).unwrap();
+        let crate::EventReadOutcome::Page(replayed) = replayed else { panic!("expected replayed page") };
+        assert_eq!(replayed.events, owner_page.events);
         assert_eq!(owner_page.events.len(), 3);
         assert!(owner_page.events.iter().all(|event| event.event_rev == 1));
         assert!(owner_page
@@ -1305,7 +1315,7 @@ mod tests {
             .events_read(
                 &actor,
                 &read_pattern,
-                crate::EventReadAfter::Cursor(owner_page.cursor.clone()),
+                crate::EventReadAfter::Checkpoint(owner_page.next.clone()),
                 16,
                 1,
             )
@@ -1446,7 +1456,7 @@ mod tests {
         {
             crate::EventReadOutcome::Page(page) => {
                 assert!(page.events.is_empty());
-                page.cursor
+                page.next
             }
             other => panic!("unexpected target Event cursor outcome: {other:?}"),
         };
@@ -1560,7 +1570,7 @@ mod tests {
             .events_read_page(
                 &actor,
                 &target_pattern,
-                crate::EventReadAfter::Cursor(target_cursor),
+                crate::EventReadAfter::Checkpoint(target_cursor),
                 16,
             )
             .unwrap()
@@ -1732,7 +1742,7 @@ mod tests {
             .events_read_page(
                 &observer,
                 &read_pattern,
-                crate::EventReadAfter::Cursor(observer_cursor.clone()),
+                crate::EventReadAfter::Checkpoint(observer_cursor.clone()),
                 16,
             )
             .unwrap()
@@ -1758,7 +1768,7 @@ mod tests {
             .events_read_page(
                 &observer,
                 &read_pattern,
-                crate::EventReadAfter::Cursor(hidden_page.cursor),
+                crate::EventReadAfter::Checkpoint(hidden_page.next),
                 16,
             )
             .unwrap()
@@ -1841,6 +1851,7 @@ mod tests {
                  DROP TABLE legacy_event_input_compat;
                  DROP TABLE event_legacy_input_compat;
                  DROP TABLE event_legacy_subscription_compat;
+                 DROP TABLE event_one_shot_subscriptions;
                  DROP TABLE event_handler_receipts_current;
                  DROP TABLE event_handler_cursors_current;
                  DROP TABLE event_custom_turn_counts;
@@ -1853,7 +1864,7 @@ mod tests {
                  DROP TABLE agent_event_inputs;
                  DROP TABLE event_causal_roots_current;
                  DROP TABLE event_subscriptions_current;
-                 DROP TABLE event_read_cursors_current;
+                 DROP TABLE IF EXISTS event_read_cursors_current;
                  DROP TABLE event_sources_current;
                  UPDATE store_meta SET value='44' WHERE key='schema_epoch';
                  UPDATE schema_meta

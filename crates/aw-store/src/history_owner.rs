@@ -20,6 +20,7 @@ mod turn_children;
 mod turn_fact;
 pub(crate) mod turn_order;
 pub(crate) use turn_children::turn_children_origin;
+pub(crate) use turn_fact::inherited_outcome_in;
 pub use turn_fact::CommittedTurnFact;
 
 const MANIFEST_FANOUT: usize = 64;

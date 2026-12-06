@@ -443,7 +443,8 @@ pub(crate) struct ToolCliArgs {
 
     #[arg(long = "tools-parallel-bash-limit", value_parser = clap::value_parser!(u32).range(1..=128))]
     tools_parallel_bash_limit: Option<u32>,
-    /// Exact subset of already permitted tool names.
+    /// Exact local tools, including opt-in durable model tools such as harness,
+    /// operations_get, and events_read.
 
     #[arg(long = "tools-allow", value_delimiter = ',')]
     tool_allow: Vec<String>,
@@ -1121,7 +1122,8 @@ pub(crate) struct RunArgs {
     print: bool,
     output: aw::headless::Output,
     rpc_stdio: bool,
-    mcp_stdio: bool,
+    #[cfg(feature = "mcp-server")]
+    mcp_profile: Option<aw_mcp::server::ExportProfile>,
     rpc_actor_owner: bool,
     #[cfg(feature = "workspace")]
     rpc_native_source: Option<native_source_root::Selection>,
@@ -1269,7 +1271,8 @@ impl RunArgs {
             print,
             output: aw::headless::Output::Text,
             rpc_stdio: false,
-            mcp_stdio: false,
+            #[cfg(feature = "mcp-server")]
+            mcp_profile: None,
             rpc_actor_owner: false,
             #[cfg(feature = "workspace")]
             rpc_native_source: None,
@@ -1938,7 +1941,11 @@ fn run_agent_with_shell_containment(
     args: RunArgs,
     local_shell_containment: aw_tools_adapter::process::ContainmentRequirement,
 ) -> Result<u8> {
-    if (args.rpc_stdio || args.mcp_stdio || args.output == aw::headless::Output::Jsonl)
+    #[cfg(feature = "mcp-server")]
+    let mcp_stdio = args.mcp_profile.is_some();
+    #[cfg(not(feature = "mcp-server"))]
+    let mcp_stdio = false;
+    if (args.rpc_stdio || mcp_stdio || args.output == aw::headless::Output::Jsonl)
         && (args.web
             || args.agent_mode
             || args.open_workspace_ui
@@ -2465,7 +2472,7 @@ fn run_agent_with_shell_containment(
 
     let should_onboard = profile.model.is_none()
         && !args.rpc_stdio
-        && !args.mcp_stdio
+        && !mcp_stdio
         && !wants_host
         && !args.print
         && args.prompt.is_empty()
@@ -2649,6 +2656,7 @@ fn run_agent_with_shell_containment(
         graph_host_tools: Default::default(),
         allow_agent_graph: args.subagents,
         allow_wake: false,
+        durable_jobs: false,
         concurrency: aw::LocalToolConcurrency {
             graph_width: args.parallel_graph_limit as usize,
             parallelism: aw_agent_core::ToolParallelism {
@@ -3369,8 +3377,8 @@ fn run_agent_with_shell_containment(
         return Ok(0);
     }
     #[cfg(feature = "mcp-server")]
-    if args.mcp_stdio {
-        return host.serve_mcp();
+    if let Some(profile) = args.mcp_profile {
+        return host.serve_mcp(profile);
     }
     if args.rpc_stdio {
         #[cfg(feature = "workspace")]
@@ -5072,6 +5080,13 @@ impl aw::headless::AgentClosePort for StdioAgentClosePort {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentHostMode {
+    Foreground,
+    QueueDriver,
+    Inspect,
+}
+
 impl Host {
     /// Build a fresh Runtime/Actor Envelope from the *verified* current
     /// Unix-local owning SQLite Session and selected Agent. A raw RPC frame
@@ -5372,20 +5387,30 @@ impl Host {
     }
 
     #[cfg(feature = "mcp-server")]
-    fn serve_mcp(mut self) -> Result<u8> {
-        self.ensure(false, "MCP harness")?;
+    fn serve_mcp(mut self, profile: aw_mcp::server::ExportProfile) -> Result<u8> {
+        let mode = if profile == aw_mcp::server::ExportProfile::Inspect {
+            AgentHostMode::Inspect
+        } else {
+            AgentHostMode::QueueDriver
+        };
+        self.ensure_for(false, "MCP harness", mode)?;
         let control = self
             .control_port
             .clone()
             .ok_or(Error::Denied("MCP serving requires a bound local harness"))?;
-        let lifecycle = self.agent_close_owner.clone().ok_or(Error::Denied(
-            "MCP serving requires the original Agent owner",
-        ))?;
-        let selection = self.current_provider_selection()?;
         let transport = match self.runtime.take() {
             Some(existing) => existing,
             None => runtime()?,
         };
+        if profile == aw_mcp::server::ExportProfile::Inspect {
+            // These tools read original state. Do not install a wake, driver or activator.
+            transport.block_on(aw_mcp::server::serve_stdio_with_profile(control, profile))?;
+            return Ok(0);
+        }
+        let lifecycle = self.agent_close_owner.clone().ok_or(Error::Denied(
+            "MCP serving requires the original Agent owner",
+        ))?;
+        let selection = self.current_provider_selection()?;
         let agent = self.agent.take().ok_or(Error::Storage("agent missing"))?;
         let driver = lifecycle.start_driver(agent, selection)?;
         let control = match driver.harness_activator() {
@@ -5393,7 +5418,7 @@ impl Host {
             None => control,
         };
         let (served, shutdown) = transport.block_on(async move {
-            let served = aw_mcp::server::serve_stdio(control).await;
+            let served = aw_mcp::server::serve_stdio_with_profile(control, profile).await;
             let shutdown = match tokio::task::spawn_blocking(move || driver.shutdown()).await {
                 Ok(result) => result,
                 Err(_) => Err(Error::Storage("MCP driver shutdown task failed")),
@@ -5833,6 +5858,10 @@ impl Host {
     }
 
     fn ensure(&mut self, web: bool, title: &str) -> Result<()> {
+        self.ensure_for(web, title, AgentHostMode::Foreground)
+    }
+
+    fn ensure_for(&mut self, web: bool, title: &str, mode: AgentHostMode) -> Result<()> {
         if self.agent.is_some() {
             return Ok(());
         }
@@ -5840,6 +5869,54 @@ impl Host {
         // Agent's router, and capturing the root must see its final slot epoch.
         let mut build_tools = self.tools.clone();
         build_tools.agent_jobs = Default::default();
+        let selected = &self.tools.selected_tools;
+        let control_names: Vec<String> = selected
+            .iter()
+            .filter(|name| aw_host::service::control::model::selectable(name))
+            .cloned()
+            .collect();
+        let is_event = |name: &str| aw_tools_adapter::events::EVENT_TOOL_NAMES.contains(&name);
+        let selected_events = selected.iter().any(|name| is_event(name));
+        let file_watch = control_names.iter().any(|name| name == "fs_watch");
+        let job_controls = selected
+            .iter()
+            .any(|name| aw_tools_adapter::JOB_CONTROL_NAMES.contains(&name.as_str()));
+        if !control_names.is_empty() || selected_events || job_controls {
+            let local_owner = !web
+                && self.state_dir.is_some()
+                && self.store_backend == resources_cli::SessionStoreBackendArg::Sqlite
+                && self.mcp.execution_site_binding()?.is_none();
+            if (!control_names.is_empty() || selected_events) && !local_owner {
+                return Err(Error::Denied(
+                    "selected model controls require a local durable Agent",
+                ));
+            }
+            if selected
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != selected.len()
+            {
+                return Err(Error::Config("duplicate model tool selection".into()));
+            }
+            if file_watch
+                && (build_tools.mode == aw::ToolMode::Off
+                    || !selected.iter().any(|name| name == "read"))
+            {
+                return Err(Error::Denied(
+                    "file watches require the selected native read tool",
+                ));
+            }
+            build_tools.durable_jobs = local_owner && (file_watch || job_controls);
+            // These tools bind to the durable Agent after local tools are built.
+            build_tools.selected_tools.retain(|name| {
+                !aw_host::service::control::model::selectable(name) && !is_event(name)
+            });
+            // An empty local allowlist normally selects every tool in the mode.
+            if build_tools.selected_tools.is_empty() {
+                build_tools.mode = aw::ToolMode::Off;
+            }
+        }
         let configured = if self.settings.profile.oauth_connector.is_some() {
             #[cfg(feature = "oidc")]
             {
@@ -6050,6 +6127,12 @@ impl Host {
                 trusted_git,
             )
             .with_child_routing(child_routing)
+            .with_harness_selection(
+                self.tools
+                    .selected_tools
+                    .iter()
+                    .any(|name| name == "harness"),
+            )
             .with_child_tool_runtime(self.tools.concurrency, self.tools.limits)?;
             let service = subagents::Service::new(
                 persistent.store.clone(),
@@ -6077,6 +6160,25 @@ impl Host {
                 self.tools.limits.jobs.max_retained_jobs,
             )?);
             build_tools.agent_jobs.replace(router.clone())?;
+            if local_event_controls && (self.tools.mode != aw::ToolMode::Off || selected_events) {
+                self.tools.events.replace(router.clone())?;
+                let registered = agent
+                    .tool_specs()
+                    .into_iter()
+                    .map(|spec| spec.name)
+                    .collect::<std::collections::BTreeSet<_>>();
+                for tool in aw_tools_adapter::events::model_tools(self.tools.events.clone()) {
+                    let name = tool.spec().name;
+                    if !registered.contains(&name)
+                        && (self.tools.selected_tools.is_empty()
+                            || self.tools.selected_tools.contains(&name))
+                    {
+                        agent.register_host_tool(tool)?;
+                    }
+                }
+            } else {
+                self.tools.events.clear()?;
+            }
             if let Some(service) = stable_agent_service.as_ref() {
                 service.bind_agent_jobs_router(router.clone())?;
                 let agent_tool = service.agent_tool();
@@ -6130,13 +6232,6 @@ impl Host {
                 None => self.tools.operation_router.clear()?,
             }
             if !web {
-                let branch = persistent.handle.branch()?.id;
-                let owner = aw::actor_owner::Service::attach_for_agent(
-                    persistent.store.clone(),
-                    persistent.handle.session_id(),
-                    &branch,
-                    &agent,
-                )?;
                 let canonical = agent
                     .execution_binding()
                     .ok_or(Error::Storage(
@@ -6144,13 +6239,6 @@ impl Host {
                     ))?
                     .canonical_ref()
                     .to_owned();
-                router.register_live_owner_with_jobs(
-                    &canonical,
-                    owner.clone(),
-                    None,
-                    agent.tool_binding_authority(),
-                    job_runtime.as_ref(),
-                )?;
                 let current_project_ref = canonical
                     .rsplit_once("/a:")
                     .map(|(project, _)| project.to_owned())
@@ -6164,6 +6252,40 @@ impl Host {
                     current_project_ref.clone(),
                     router.clone(),
                 )?;
+                let branch = persistent.handle.branch()?.id;
+                let owner = aw::actor_owner::Service::attach_for_agent(
+                    persistent.store.clone(),
+                    persistent.handle.session_id(),
+                    &branch,
+                    &agent,
+                )?;
+                let (control, jobs) = if mode == AgentHostMode::Inspect {
+                    (control.without_job_listing(), None)
+                } else {
+                    (control, job_runtime.as_ref())
+                };
+                router.register_live_owner_with_jobs(
+                    &canonical,
+                    owner.clone(),
+                    None,
+                    agent.tool_binding_authority(),
+                    jobs,
+                )?;
+                if mode == AgentHostMode::Foreground {
+                    router.attach_stdio_clock(&canonical, &owner)?;
+                }
+                if !control_names.is_empty() {
+                    let control = Arc::new(control.clone());
+                    let names = control_names.iter().map(String::as_str).collect::<Vec<_>>();
+                    let tools = if mode == AgentHostMode::QueueDriver {
+                        control.model_tools_for_driver(&names)?
+                    } else {
+                        control.model_tools(&names)?
+                    };
+                    for tool in tools {
+                        agent.register_host_tool(tool)?;
+                    }
+                }
                 self.agent_state_port = Some(Arc::new(StdioAgentStatePort {
                     store: persistent.store.clone(),
                     caller: persistent.actor.clone(),
@@ -6222,21 +6344,6 @@ impl Host {
                 self.agent_inputs_owner = None;
                 self.control_port = None;
                 self.sandbox_owner = None;
-            }
-            if local_event_controls && self.tools.mode != aw::ToolMode::Off {
-                self.tools.events.replace(router.clone())?;
-                let registered = agent
-                    .tool_specs()
-                    .into_iter()
-                    .map(|spec| spec.name)
-                    .collect::<std::collections::BTreeSet<_>>();
-                for tool in aw_tools_adapter::events::model_tools(self.tools.events.clone()) {
-                    if !registered.contains(&tool.spec().name) {
-                        agent.register_host_tool(tool)?;
-                    }
-                }
-            } else {
-                self.tools.events.clear()?;
             }
         } else {
             // Never leave a router/owner for a previously active SQLite Agent
@@ -8700,6 +8807,155 @@ mod phase54_cli_tests {
             .unwrap()
     }
 
+    struct SelectionRoot(PathBuf);
+    impl Drop for SelectionRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn model_selection_host(
+        root: &Path,
+        mode: aw::ToolMode,
+        selected: &[&str],
+        subagents: bool,
+    ) -> Host {
+        let mut profile = config::builtins().remove("llama").unwrap();
+        profile.model = Some("fixture".into());
+        profile.base_url = "http://127.0.0.1:1/v1".into();
+        let settings = Settings {
+            profile_name: "fixture".into(),
+            profile,
+            system_prompt: "fixture".into(),
+            request_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(2),
+            max_output_bytes: config::MAX_OUTPUT_BYTES,
+        };
+        let context = ExecutionContext::capture(root).unwrap();
+        let mut tools = aw::LocalToolOptions::new(root, mode);
+        tools.selected_tools = selected.iter().map(|s| (*s).to_owned()).collect();
+        Host::new(
+            settings,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            None,
+            context,
+            tools,
+            subagents,
+            aw::ToolMode::Off,
+            1,
+            1,
+            1,
+            1,
+            60,
+            None,
+            None,
+            Some(root.join("state")),
+            resources_cli::SessionStoreBackendArg::Sqlite,
+            None,
+            #[cfg(feature = "jsonl")]
+            None,
+            #[cfg(feature = "jsonl")]
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn durable_model_allowlist_grants_exactly_the_selected_tools() {
+        let temp = SelectionRoot(crate::test_support::temp_dir("model-control-selection"));
+        let selected = [
+            "events_read",
+            "events_subscribe",
+            "harness",
+            "operations_get",
+        ];
+        let mut host = model_selection_host(&temp.0, aw::ToolMode::Off, &selected, true);
+        host.ensure(false, "selected tools").unwrap();
+        let specs = host.agent.as_ref().unwrap().tool_specs();
+        let names = specs
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names, selected.into_iter().chain(["agent"]).collect());
+        let agent = specs.iter().find(|spec| spec.name == "agent").unwrap();
+        assert!(agent.parameters["properties"]
+            .get("harness_revision")
+            .is_some());
+    }
+
+    #[test]
+    fn durable_job_allowlist_needs_no_filesystem_or_finite_constructor() {
+        for selected in [&["alarm", "jobs_get"][..], &["jobs_get", "jobs_cancel"][..]] {
+            let temp = SelectionRoot(crate::test_support::temp_dir("durable-job-selection"));
+            let mut host = model_selection_host(&temp.0, aw::ToolMode::Off, selected, false);
+            host.ensure(false, "durable job selection").unwrap();
+            let names = host
+                .agent
+                .as_ref()
+                .unwrap()
+                .tool_specs()
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(names, selected.iter().map(|s| (*s).to_owned()).collect());
+            let response = host.control_port.as_ref().unwrap().dispatch(
+                aw_control::Request::new(
+                    aw_control::RequestId::new("describe").unwrap(),
+                    aw_control::Call::SystemDescribe(aw_control::DescribeRequest {}),
+                    None,
+                )
+                .unwrap(),
+            );
+            let aw_control::Outcome::Result(aw_control::ResultValue::SystemDescribe(description)) =
+                response.outcome
+            else {
+                panic!("missing control capabilities");
+            };
+            assert!(!description
+                .capabilities
+                .supports(aw_control::Method::FsWatch));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_watch_allowlist_requires_read_and_no_other_constructor() {
+        for selected in [
+            &["read", "fs_watch"][..],
+            &["read", "fs_watch", "jobs_get", "jobs_cancel", "events_read"][..],
+            &["read"][..],
+            &["fs_watch"][..],
+        ] {
+            let temp = SelectionRoot(crate::test_support::temp_dir("file-watch-selection"));
+            let mut host = model_selection_host(&temp.0, aw::ToolMode::ReadOnly, selected, false);
+            let setup = host.ensure(false, "file watch selection");
+            if !selected.contains(&"read") {
+                assert!(matches!(
+                    setup,
+                    Err(Error::Denied(
+                        "file watches require the selected native read tool"
+                    ))
+                ));
+                continue;
+            }
+            setup.unwrap();
+            let names = host
+                .agent
+                .as_ref()
+                .unwrap()
+                .tool_specs()
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(names, selected.iter().map(|s| (*s).to_owned()).collect());
+        }
+    }
+
     #[test]
     fn stdio_agent_state_shares_native_service_and_public_projection() {
         use aw::headless::AgentStatePort;
@@ -9998,17 +10254,29 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             assert!(cli.command.is_none());
             assert!(cli.run.print);
             #[cfg(feature = "mcp-server")]
-            {
-                let cli = cli_taxonomy::parse::<Cli>([
-                    "aw",
-                    "mcp",
-                    "serve",
-                    "--stdio",
-                    "--mcp-profile",
-                    "authoring",
-                    "--session-id",
-                    "fixture-session",
-                ]);
+            for (flags, expected) in [
+                (&[][..], aw_mcp::server::ExportProfile::Work),
+                (
+                    &["--mcp-profile", "authoring"][..],
+                    aw_mcp::server::ExportProfile::Authoring,
+                ),
+                (
+                    &["--mcp-profile", "inspect"][..],
+                    aw_mcp::server::ExportProfile::Inspect,
+                ),
+            ] {
+                let cli = cli_taxonomy::parse::<Cli>(
+                    [
+                        "aw",
+                        "mcp",
+                        "serve",
+                        "--stdio",
+                        "--session-id",
+                        "fixture-session",
+                    ]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+                );
                 let Some(TopCommand::Mcp {
                     action: Some(mcp_cli::Action::Serve(args)),
                     ..
@@ -10017,7 +10285,7 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
                     panic!("MCP serving must use the explicit server command");
                 };
                 let run = args.into_run().unwrap();
-                assert!(run.mcp_stdio);
+                assert_eq!(run.mcp_profile, Some(expected));
                 assert!(!run.rpc_stdio);
                 assert_eq!(run.tools, aw::ToolMode::Off);
                 assert_eq!(run.session.as_deref(), Some("fixture-session"));

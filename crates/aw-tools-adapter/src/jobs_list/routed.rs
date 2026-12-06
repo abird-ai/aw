@@ -4,7 +4,7 @@ use crate::{job_host::FiniteJobProvenance, Error, Result};
 use aw_agent_core::{
     control::PeerToolObservation, tool::ToolBindingSnapshot, ToolContext, ToolOutput,
 };
-use aw_tools::filesystem::job_manager::Snapshot;
+use aw_tools::filesystem::job_manager::{JobManager, Snapshot};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -91,13 +91,7 @@ impl FiniteListHost {
         &self,
         reference: &str,
     ) -> Result<Option<(Snapshot, FiniteJobProvenance)>> {
-        let Some(snapshot) = self.host.list_published_job_snapshot(reference)? else {
-            return Ok(None);
-        };
-        Ok(self
-            .host
-            .list_job_provenance(&snapshot.id)?
-            .map(|p| (snapshot, p)))
+        self.host.list_published_finite(reference, JobManager::get)
     }
 }
 

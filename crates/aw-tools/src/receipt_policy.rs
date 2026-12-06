@@ -12,6 +12,7 @@ pub enum ReceiptCategory {
     Batch,
     Jobs,
     Agent,
+    Events,
 }
 
 impl ReceiptCategory {
@@ -22,6 +23,7 @@ impl ReceiptCategory {
             Self::Batch => 2,
             Self::Jobs => 3,
             Self::Agent => 4,
+            Self::Events => 5,
         }
     }
 }
@@ -34,12 +36,13 @@ pub struct ReceiptScope {
 }
 
 impl ReceiptScope {
-    const ALL_CATEGORIES: u8 = (1 << 5) - 1;
+    const ALL_CATEGORIES: u8 = (1 << 6) - 1;
     const FILESYSTEM_OPERATIONS: u64 = (1 << 13) - 1;
     const PROCESS_OPERATIONS: u64 = (1 << 13) | (1 << 14) | (1 << 15);
     const BATCH_OPERATIONS: u64 = 1 << 16;
     const AGENT_OPERATIONS: u64 = 1 << 17;
-    const JOB_OPERATIONS: u64 = ((1 << 7) - 1) << 18;
+    const JOB_OPERATIONS: u64 = ((1 << 6) - 1) << 18;
+    const EVENT_OPERATIONS: u64 = (1 << 25) | (1 << 26);
 
     pub const fn none() -> Self {
         Self {
@@ -100,6 +103,9 @@ impl ReceiptScope {
         if self.categories & ReceiptCategory::Agent.bit() != 0 {
             selected |= Self::AGENT_OPERATIONS;
         }
+        if self.categories & ReceiptCategory::Events.bit() != 0 {
+            selected |= Self::EVENT_OPERATIONS;
+        }
         selected & !self.exclude
     }
 }
@@ -142,8 +148,8 @@ const fn operation_category(operation: OperationId) -> ReceiptCategory {
         | OperationId::JobsRead
         | OperationId::JobsAck
         | OperationId::JobsSend
-        | OperationId::JobsCancel
-        | OperationId::JobsSubscribe => ReceiptCategory::Jobs,
+        | OperationId::JobsCancel => ReceiptCategory::Jobs,
+        OperationId::EventsPublish | OperationId::EventsSubscribe => ReceiptCategory::Events,
     }
 }
 
@@ -173,7 +179,9 @@ const fn operation_bit(operation: OperationId) -> u64 {
         OperationId::JobsAck => 21,
         OperationId::JobsSend => 22,
         OperationId::JobsCancel => 23,
-        OperationId::JobsSubscribe => 24,
+        // Bit 24 used to identify the retired Jobs subscription.
+        OperationId::EventsPublish => 25,
+        OperationId::EventsSubscribe => 26,
     };
     1u64 << index
 }
@@ -206,8 +214,7 @@ mod tests {
             .exclude(OperationId::JobsRead)
             .exclude(OperationId::JobsAck)
             .exclude(OperationId::JobsSend)
-            .exclude(OperationId::JobsCancel)
-            .exclude(OperationId::JobsSubscribe);
+            .exclude(OperationId::JobsCancel);
         assert!(no_jobs.is_empty());
     }
 }

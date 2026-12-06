@@ -1,0 +1,686 @@
+//! Clock and filesystem source Jobs are owned by their issuing Turn.
+//! Registration, operation lookup and optional one-shot delivery share a transaction.
+mod changes;
+pub(crate) use changes::file_change_subscription_in;
+mod condition;
+use super::*;
+use crate::{
+    event_source::{emit_system_events, SystemEvent},
+    turn_observation, SourceCondition, SourceJobRegistration,
+};
+use aw_control::sources::ChangeStream;
+use rusqlite::{OptionalExtension, TransactionBehavior};
+
+pub use aw_control::SourceJobState;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceJob {
+    pub job_ref: String,
+    pub parent_turn_ref: String,
+    pub condition: SourceCondition,
+    pub version: u64,
+    pub state: SourceJobState,
+    pub created_by: String,
+    /// Host-only evidence for the original file root and read grant.
+    pub source_binding: Option<[u8; 32]>,
+    pub stream: Option<ChangeStream>,
+}
+
+impl SourceJob {
+    fn registration(&self) -> SourceJobRegistration {
+        SourceJobRegistration {
+            job_ref: self.job_ref.clone(),
+            parent_turn_ref: self.parent_turn_ref.clone(),
+            condition: self.condition.clone(),
+            stream: self.stream.clone(),
+        }
+    }
+}
+
+pub(crate) fn source_wake_matches_in(
+    c: &Connection,
+    job: &str,
+    recipient: &str,
+    concrete: &str,
+    selector: &str,
+    generation: u64,
+) -> Result<bool> {
+    if concrete != selector || !concrete.ends_with(".e:settled") || !job.contains("/j:src_") {
+        return Ok(false);
+    }
+    db(c.query_row("SELECT EXISTS(SELECT 1 FROM durable_source_jobs WHERE job_ref=?1 AND origin_ref=?2 AND wake_generation=?3 AND state!='waiting')",
+        params![job,recipient,generation],|r|r.get(0)))
+}
+
+fn row_in(c: &Connection, job_ref: &str) -> Result<Option<SourceJob>> {
+    type StoredJob = (
+        String,
+        String,
+        String,
+        String,
+        u64,
+        Option<[u8; 32]>,
+        Option<String>,
+    );
+    let row: Option<StoredJob> = db(c
+        .query_row(
+            "SELECT parent_turn_ref, condition_json, created_by, state, version, source_binding, start_checkpoint
+         FROM durable_source_jobs WHERE job_ref=?1",
+            [job_ref],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional())?;
+    row.map(
+        |(parent_turn_ref, encoded, created_by, state, version, source_binding, checkpoint)| {
+            let state = match state.as_str() {
+                "waiting" => SourceJobState::Waiting,
+                "completed" => SourceJobState::Completed,
+                "cancelled" => SourceJobState::Cancelled,
+                "failed" => SourceJobState::Failed,
+                _ => return Err(Error::Storage("invalid source Job state")),
+            };
+            Ok(SourceJob {
+                job_ref: job_ref.to_owned(),
+                parent_turn_ref,
+                condition: condition::decode(&encoded)?,
+                created_by,
+                state,
+                version,
+                source_binding,
+                stream: checkpoint
+                    .map(|token| changes::stream(job_ref, token))
+                    .transpose()?,
+            })
+        },
+    )
+    .transpose()
+}
+
+fn authorize_parent(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+    parent: &str,
+    write: bool,
+) -> Result<(String, String, u64)> {
+    let (agent, turn) = canonical_target(parent, true)?;
+    let turn = turn.ok_or(Error::Protocol("source needs an issued parent Turn"))?;
+    if write && agent != origin {
+        return Err(Error::Denied("source requires the issuing Agent origin"));
+    }
+    let authority = turn_observation::authorize_read_in(c, caller, origin, &agent)?;
+    if turn_observation::metadata_in(c, caller, &authority, turn)?.is_none() {
+        return Err(Error::Denied("source parent Turn is unavailable"));
+    }
+    if write {
+        let owner = agent_owner::AgentKey::new(&authority.session, &authority.branch);
+        agent_owner::authorize_permission(c, caller, owner, AgentPermission::Control)?;
+        crate::workspace_writer::require_workspace_writer_for_session(c, &authority.session)?;
+        if agent_owner::lifecycle(c, owner)?.0 != "open" {
+            return Err(Error::Conflict("source requires an open Agent"));
+        }
+    }
+    Ok((authority.session, authority.branch, turn))
+}
+
+/// A grant that was revoked and reissued cannot settle work authorized by the prior grant.
+fn authorize_settlement(
+    c: &Connection,
+    creator: &PrincipalId,
+    origin: &str,
+    row: &SourceJob,
+) -> Result<()> {
+    let (session, branch, _) = authorize_parent(c, creator, origin, &row.parent_turn_ref, true)?;
+    let current = agent_owner::authorize_permission(
+        c,
+        creator,
+        agent_owner::AgentKey::new(&session, &branch),
+        AgentPermission::Control,
+    )?
+    .access_generation;
+    let epoch =
+        crate::workspace_writer::require_workspace_writer_for_session(c, &session)?.writer_epoch;
+    let original: ([u8; 32], u64) = db(c.query_row(
+        "SELECT access_generation,writer_epoch FROM durable_source_jobs WHERE job_ref=?1",
+        [&row.job_ref],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ))?;
+    if original != (current, epoch) {
+        return Err(Error::Denied("original source authority changed"));
+    }
+    Ok(())
+}
+
+pub(crate) fn source_job_read_in(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+    job_ref: &str,
+) -> Result<Option<SourceJob>> {
+    let reference = aw_control::SourceJobRef::new(job_ref)
+        .map_err(|_| Error::Protocol("expected an exact source Job ref"))?;
+    authorize_parent(c, caller, origin, reference.parent_turn_ref(), false)?;
+    let row = row_in(c, job_ref)?;
+    if row
+        .as_ref()
+        .is_some_and(|r| r.created_by != caller.as_str() && r.source_binding.is_some())
+    {
+        return Err(Error::Denied(
+            "file source Job requires its original caller",
+        ));
+    }
+    Ok(row)
+}
+
+fn make_locator(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+    key: &str,
+    kind: HostOperationKind,
+    fingerprint: String,
+) -> Result<Locator> {
+    let (session, branch, user) = authorized_origin_in(c, caller, origin)?;
+    Ok(Locator {
+        version: 1,
+        request_id: operation_request_id(&user, &session, &branch, key)?,
+        caller_user: user,
+        origin_branch: branch.clone(),
+        fingerprint,
+        kind,
+        target_session: session,
+        target_branch: branch,
+        creation: None,
+    })
+}
+
+fn registration_fingerprint(
+    parent: &str,
+    encoded: &str,
+    wake: bool,
+    binding: Option<&[u8; 32]>,
+) -> String {
+    hash_parts(
+        b"aw-source-register-v1",
+        &[
+            parent.as_bytes(),
+            encoded.as_bytes(),
+            &[u8::from(wake)],
+            binding.map_or(&[], |v| v.as_slice()),
+        ],
+    )
+}
+
+pub(super) fn receipt_in(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+    locator: &Locator,
+) -> Result<HostOperationReceipt> {
+    let query = if locator.kind == HostOperationKind::SourceRegister {
+        "SELECT job_ref FROM durable_source_jobs WHERE create_request=?1"
+    } else {
+        "SELECT job_ref FROM durable_source_cancellations WHERE request_id=?1"
+    };
+    let reference: String = db(c.query_row(query, [&locator.request_id], |r| r.get(0)))?;
+    let row = source_job_read_in(c, caller, origin, &reference)?
+        .ok_or(Error::Storage("original source Job is missing"))?;
+    if locator.kind == HostOperationKind::SourceRegister {
+        Ok(HostOperationReceipt::SourceRegister(row.registration()))
+    } else {
+        Ok(HostOperationReceipt::SourceCancel {
+            request_id: locator.request_id.clone(),
+            job: row,
+        })
+    }
+}
+
+fn existing(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+    locator: &Locator,
+) -> Result<Option<HostOperationReceipt>> {
+    let Some(prior) = locator_in(c, &locator.target_session, &locator.request_id)? else {
+        return Ok(None);
+    };
+    if prior != *locator {
+        return Err(Error::Conflict(
+            "host operation key was reused with changed semantics",
+        ));
+    }
+    receipt_in(c, caller, origin, locator).map(Some)
+}
+
+fn settle(
+    c: &Connection,
+    job: &mut SourceJob,
+    actor: &PrincipalId,
+    terminal: SourceJobState,
+) -> Result<()> {
+    if job.state != SourceJobState::Waiting {
+        return Ok(());
+    }
+    let state = match terminal {
+        SourceJobState::Completed => "completed",
+        SourceJobState::Cancelled => "cancelled",
+        SourceJobState::Failed => "failed",
+        _ => return Err(Error::Storage("invalid source transition")),
+    };
+    let (_, turn) = canonical_target(&job.parent_turn_ref, true)?;
+    let changed = db(c.execute(
+        "UPDATE durable_source_jobs SET state=?1,version=2 WHERE job_ref=?2 AND state='waiting'",
+        params![state, job.job_ref],
+    ))?;
+    if changed != 1 {
+        return Err(Error::Conflict("source Job changed before settlement"));
+    }
+    emit_system_events(
+        c,
+        &job.job_ref,
+        actor,
+        turn,
+        &[SystemEvent::new("result"), SystemEvent::new("settled")],
+        job.stream.is_none().then_some(1),
+    )?;
+    job.version = 2;
+    job.state = terminal;
+    Ok(())
+}
+
+impl SessionStore {
+    /// An already-committed constructor explicitly requested automatic delivery.
+    /// Recover its exact, terminal one-shot when the bound driver attaches again.
+    pub fn source_wake_pending(
+        &self,
+        caller: &PrincipalId,
+        recipient: &str,
+        subject: &str,
+        generation: u64,
+    ) -> Result<bool> {
+        if !subject.contains(".j:src_") || !subject.ends_with(".e:settled") {
+            return Ok(false);
+        }
+        let event = aw_control::events::EventSubject::parse(subject)
+            .map_err(|_| Error::Storage("invalid stored source subscription"))?;
+        let c = self.connection()?;
+        let (s, b, _) = authorized_origin_in(&c, caller, recipient)?;
+        crate::event_subscription::authorize_management(
+            &c,
+            caller,
+            agent_owner::AgentKey::new(&s, &b),
+        )?;
+        source_wake_matches_in(
+            &c,
+            event.source_ref(),
+            recipient,
+            subject,
+            subject,
+            generation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn source_job_register(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        key: &str,
+        parent: &str,
+        condition: &SourceCondition,
+        wake_authority: Option<&str>,
+        source_binding: Option<&[u8; 32]>,
+    ) -> Result<SourceJobRegistration> {
+        self.source_job_register_with_status(
+            caller,
+            origin,
+            key,
+            parent,
+            condition,
+            wake_authority,
+            source_binding,
+        )
+        .map(|(registration, _)| registration)
+    }
+
+    /// Reports whether this transaction created the source. Only the creator's
+    /// prearmed native monitor covers the event sequence from registration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn source_job_register_with_status(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        key: &str,
+        parent: &str,
+        condition: &SourceCondition,
+        wake_authority: Option<&str>,
+        source_binding: Option<&[u8; 32]>,
+    ) -> Result<(SourceJobRegistration, bool)> {
+        let due = match condition {
+            SourceCondition::Alarm { at } if source_binding.is_none() => Some(
+                i64::try_from(*at)
+                    .map_err(|_| Error::Limit("alarm deadline exceeds supported range"))?,
+            ),
+            SourceCondition::File(watch) if source_binding.is_some() => {
+                watch
+                    .validate()
+                    .map_err(|_| Error::Protocol("invalid file watch"))?;
+                None
+            }
+            SourceCondition::Changes(watch) if source_binding.is_some() => {
+                watch
+                    .validate()
+                    .map_err(|_| Error::Protocol("invalid continuous file watch"))?;
+                None
+            }
+            _ => return Err(Error::Denied("source binding differs from its condition")),
+        };
+        let encoded = condition::encode(condition)?;
+        let fp =
+            registration_fingerprint(parent, &encoded, wake_authority.is_some(), source_binding);
+        let mut c = self.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let locator = make_locator(
+            &tx,
+            caller,
+            origin,
+            key,
+            HostOperationKind::SourceRegister,
+            fp,
+        )?;
+        if let Some(receipt) = existing(&tx, caller, origin, &locator)? {
+            let HostOperationReceipt::SourceRegister(r) = receipt else {
+                return Err(Error::Storage("invalid source registration receipt"));
+            };
+            return Ok((r, false));
+        }
+        let (session, branch, turn) = authorize_parent(&tx, caller, origin, parent, true)?;
+        let owner_key = agent_owner::AgentKey::new(&session, &branch);
+        let registration_access =
+            agent_owner::authorize_permission(&tx, caller, owner_key, AgentPermission::Control)?
+                .access_generation;
+        let writer_epoch =
+            crate::workspace_writer::require_workspace_writer_for_session(&tx, &session)?
+                .writer_epoch;
+        let count: usize = db(tx.query_row(
+            "SELECT count(*) FROM durable_source_jobs WHERE origin_ref=?1 AND state='waiting'",
+            [origin],
+            |r| r.get(0),
+        ))?;
+        if count >= 1024 {
+            return Err(Error::Limit("pending source Job capacity exhausted"));
+        }
+        let job_ref = format!("{parent}/j:{}", crate::id("src")?);
+        let registration = SourceJobRegistration {
+            job_ref: job_ref.clone(),
+            parent_turn_ref: parent.to_owned(),
+            condition: condition.clone(),
+            stream: if matches!(condition, SourceCondition::Changes(_)) {
+                Some(changes::start_stream(&tx, caller, origin, &job_ref)?)
+            } else {
+                None
+            },
+        };
+        let generation = if let Some(authority) = wake_authority {
+            Some(
+                Self::subscribe_source_wake_in(&tx, caller, &job_ref, origin, authority)?
+                    .generation
+                    .ok_or(Error::Storage("missing one-shot subscription generation"))?,
+            )
+        } else {
+            None
+        };
+        db(tx.execute(
+            "INSERT INTO durable_source_jobs(
+                 job_ref,parent_turn_ref,origin_ref,owner_session,owner_branch,turn_id,
+                 created_by,create_request,condition_json,next_check_ms,source_binding,wake_generation,
+                 access_generation,writer_epoch,start_checkpoint,state,version
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'waiting',1)",
+            params![
+                job_ref,
+                parent,
+                origin,
+                session,
+                branch,
+                turn,
+                caller.as_str(),
+                locator.request_id,
+                encoded,
+                due,
+                source_binding.map(|v| v.as_slice()),
+                generation,
+                registration_access.as_slice(),
+                writer_epoch,
+                registration.stream.as_ref().map(|s| s.after.as_str()),
+            ],
+        ))?;
+        record_locator_in(&tx, &session, caller, &locator)?;
+        db(tx.commit())?;
+        self.signal_event_wake();
+        Ok((registration, true))
+    }
+
+    pub fn source_job_get(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        reference: &str,
+    ) -> Result<Option<SourceJob>> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        source_job_read_in(&tx, caller, origin, reference)
+    }
+
+    pub fn source_job_cancel(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        reference: &str,
+        key: &str,
+        expected: Option<u64>,
+    ) -> Result<(String, SourceJob)> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let fp = hash_parts(
+            b"aw-source-cancel-v1",
+            &[
+                reference.as_bytes(),
+                expected
+                    .map(u64::to_be_bytes)
+                    .as_ref()
+                    .map_or(&[][..], |v| v.as_slice()),
+            ],
+        );
+        let locator = make_locator(
+            &tx,
+            caller,
+            origin,
+            key,
+            HostOperationKind::SourceCancel,
+            fp,
+        )?;
+        if let Some(receipt) = existing(&tx, caller, origin, &locator)? {
+            let HostOperationReceipt::SourceCancel { request_id, job } = receipt else {
+                return Err(Error::Storage("invalid source cancellation receipt"));
+            };
+            return Ok((request_id, job));
+        }
+        let mut row = source_job_read_in(&tx, caller, origin, reference)?
+            .ok_or(Error::Denied("source unavailable"))?;
+        authorize_parent(&tx, caller, origin, &row.parent_turn_ref, true)?;
+        if expected.is_some_and(|v| v != row.version) {
+            return Err(Error::Conflict("source Job version changed"));
+        }
+        settle(&tx, &mut row, caller, SourceJobState::Cancelled)?;
+        db(tx.execute(
+            "INSERT INTO durable_source_cancellations(request_id,job_ref) VALUES(?1,?2)",
+            params![locator.request_id, reference],
+        ))?;
+        record_locator_in(&tx, &locator.target_session, caller, &locator)?;
+        db(tx.commit())?;
+        self.signal_event_wake();
+        Ok((locator.request_id, row))
+    }
+
+    /// Earliest due time for the installed owner. Querying it never executes an Agent or changes a Job.
+    pub fn source_clock_delay(
+        &self,
+        owner: &PrincipalId,
+        origin: &str,
+    ) -> Result<Option<std::time::Duration>> {
+        let c = self.connection()?;
+        let (s, b, _) = authorized_origin_in(&c, owner, origin)?;
+        agent_owner::authorize_permission(
+            &c,
+            owner,
+            agent_owner::AgentKey::new(&s, &b),
+            AgentPermission::Control,
+        )?;
+        let due: Option<i64> = db(c.query_row(
+            "SELECT MIN(next_check_ms) FROM durable_source_jobs
+             WHERE origin_ref=?1 AND state='waiting' AND next_check_ms IS NOT NULL",
+            [origin],
+            |r| r.get(0),
+        ))?;
+        Ok(due.map(|t| {
+            std::time::Duration::from_millis(t.saturating_sub(crate::now() / 1000).max(0) as u64)
+        }))
+    }
+
+    /// Original owner sweep. The trusted host supplies its identity; time is read at the Store.
+    pub fn source_jobs_tick(
+        &self,
+        owner: &PrincipalId,
+        origin: &str,
+        limit: usize,
+    ) -> Result<usize> {
+        if !(1..=128).contains(&limit) {
+            return Err(Error::Limit("source sweep requires 1..128 jobs"));
+        }
+        let mut c = self.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let (s, b, _) = authorized_origin_in(&tx, owner, origin)?;
+        agent_owner::authorize_permission(
+            &tx,
+            owner,
+            agent_owner::AgentKey::new(&s, &b),
+            AgentPermission::Control,
+        )?;
+        crate::workspace_writer::require_workspace_writer_for_session(&tx, &s)?;
+        let refs = {
+            let mut q = db(tx.prepare(
+                "SELECT job_ref FROM durable_source_jobs
+                 WHERE origin_ref=?1 AND state='waiting' AND next_check_ms<=?2 ORDER BY next_check_ms,job_ref LIMIT ?3"
+            ))?;
+            let rows = db(
+                q.query_map(params![origin, crate::now() / 1000, limit], |r| {
+                    r.get::<_, String>(0)
+                }),
+            )?;
+            db(rows.collect::<rusqlite::Result<Vec<_>>>())?
+        };
+        let mut count = 0;
+        for reference in refs {
+            let mut row = row_in(&tx, &reference)?.ok_or(Error::Storage("source Job missing"))?;
+            let creator = PrincipalId::new(&row.created_by)?;
+            let terminal = match authorize_settlement(&tx, &creator, origin, &row) {
+                Ok(()) => SourceJobState::Completed,
+                Err(Error::Denied(_)) => SourceJobState::Cancelled,
+                Err(Error::Conflict(_) | Error::Unavailable(_)) => {
+                    // An inconclusive source retains its original deadline and
+                    // authority. Move only its next evaluation out of this batch.
+                    let retry_at = (crate::now() / 1000).saturating_add(30_000);
+                    db(tx.execute(
+                        "UPDATE durable_source_jobs SET next_check_ms=?1
+                         WHERE job_ref=?2 AND state='waiting'",
+                        params![retry_at, reference],
+                    ))?;
+                    continue;
+                }
+                Err(other) => return Err(other),
+            };
+            let actor = if terminal == SourceJobState::Cancelled {
+                owner
+            } else {
+                &creator
+            };
+            settle(&tx, &mut row, actor, terminal)?;
+            count += 1;
+        }
+        db(tx.commit())?;
+        if count > 0 {
+            self.signal_event_wake()
+        }
+        Ok(count)
+    }
+
+    /// Scheduler custody. These host-only rows include original grant evidence.
+    pub fn pending_file_source_jobs(
+        &self,
+        owner: &PrincipalId,
+        origin: &str,
+        after_ref: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SourceJob>> {
+        if !(1..=128).contains(&limit) {
+            return Err(Error::Limit("source sweep requires 1..128 jobs"));
+        }
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let (s, b, _) = authorized_origin_in(&tx, owner, origin)?;
+        agent_owner::authorize_permission(
+            &tx,
+            owner,
+            agent_owner::AgentKey::new(&s, &b),
+            AgentPermission::Control,
+        )?;
+        let mut q = db(tx.prepare(
+            "SELECT job_ref FROM durable_source_jobs WHERE origin_ref=?1 AND state='waiting'
+             AND source_binding IS NOT NULL AND job_ref>?2 ORDER BY job_ref LIMIT ?3",
+        ))?;
+        let refs = db(
+            q.query_map(params![origin, after_ref.unwrap_or(""), limit], |r| {
+                r.get::<_, String>(0)
+            }),
+        )?;
+        refs.map(|r| row_in(&tx, &db(r)?)?.ok_or(Error::Storage("source Job missing")))
+            .collect()
+    }
+
+    pub fn complete_file_source_job(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        reference: &str,
+        binding: &[u8; 32],
+    ) -> Result<SourceJob> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let mut row = source_job_read_in(&tx, caller, origin, reference)?
+            .ok_or(Error::Denied("file source unavailable"))?;
+        if row.created_by != caller.as_str() || row.source_binding.as_ref() != Some(binding) {
+            return Err(Error::Denied("file source grant differs from registration"));
+        }
+        if !matches!(&row.condition, SourceCondition::File(_)) {
+            return Err(Error::Denied("expected a one-shot file source"));
+        }
+        authorize_settlement(&tx, caller, origin, &row)?;
+        settle(&tx, &mut row, caller, SourceJobState::Completed)?;
+        db(tx.commit())?;
+        self.signal_event_wake();
+        Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod tests;

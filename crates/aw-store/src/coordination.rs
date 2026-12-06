@@ -6,6 +6,24 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const MAX_SCOPE_BYTES: usize = 512;
+const QUEUE_ROOT_PREFIX: &str = "queue-execution:";
+pub(crate) const ORDINARY_ACCESS_SCOPE: &str = "store:ordinary-access";
+const LIVE_LEASE_HELD: &str = "local coordination lease is held by another live process";
+const ORDINARY_MAINTENANCE: &str =
+    "store migration/maintenance is active; ordinary access is temporarily fenced";
+const ADMISSION_MAINTENANCE: &str =
+    "store maintenance lease is active; local write/effect admission is fenced";
+
+/// Temporary contention for an observation or an original Queue admission
+/// known to be before claim. This classification supplies no replay authority.
+pub(crate) fn queue_store_contention(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Conflict(
+            super::SQLITE_BUSY | LIVE_LEASE_HELD | ORDINARY_MAINTENANCE | ADMISSION_MAINTENANCE
+        )
+    )
+}
 pub(crate) const SOURCE_MUTATION_SCOPE_PREFIX: &str = "source-mutation:";
 const MIN_LEASE_MICROS: i64 = 10_000;
 const MAX_LEASE_MICROS: i64 = 6 * 60 * 60 * 1_000_000;
@@ -106,6 +124,11 @@ fn validate_scope(scope_key: &str) -> Result<()> {
 // renewed, settled or reconciled via the raw host lease APIs.
 fn validate_general_scope(scope_key: &str) -> Result<()> {
     validate_scope(scope_key)?;
+    if scope_key.starts_with(QUEUE_ROOT_PREFIX) {
+        return Err(Error::Denied(
+            "queue root scope requires its original Input",
+        ));
+    }
     if scope_key.starts_with(SOURCE_MUTATION_SCOPE_PREFIX) {
         return Err(Error::Denied(
             "source mutation scope requires its typed owner barrier",
@@ -192,9 +215,7 @@ pub(crate) fn validate_ordinary_access(c: &Connection) -> Result<()> {
         |r| r.get(0),
     ))?;
     if blocked {
-        return Err(Error::Conflict(
-            "store migration/maintenance is active; ordinary access is temporarily fenced",
-        ));
+        return Err(Error::Conflict(ORDINARY_MAINTENANCE));
     }
     Ok(())
 }
@@ -430,9 +451,7 @@ fn admit_scope_leases_in(c: &Connection, process: &ProcessIdentity, at: i64) -> 
         |r| r.get(0),
     ))?;
     if maintenance {
-        return Err(Error::Conflict(
-            "store maintenance lease is active; local write/effect admission is fenced",
-        ));
+        return Err(Error::Conflict(ADMISSION_MAINTENANCE));
     }
     Ok(())
 }
@@ -502,9 +521,7 @@ fn acquire_scope_lease_at_in(
             });
         }
         Some((_, state, _, _, _, _)) if state == "active" => {
-            return Err(Error::Conflict(
-                "local coordination lease is held by another live process",
-            ));
+            return Err(Error::Conflict(LIVE_LEASE_HELD));
         }
         Some((_, state, _, _, _, _)) if state == "hazard" => {
             return Err(Error::Conflict(
@@ -558,6 +575,78 @@ fn acquire_scope_lease_at_in(
         run_id: run_id.map(str::to_owned),
         expires_at,
     })
+}
+
+/// Only an unexpired claim from a live process can protect a root. A stale
+/// Write reservation has no effect authority and never becomes a hazard.
+pub(crate) fn active_queue_lease_in(
+    c: &Connection,
+    root: &str,
+) -> Result<Option<LocalCoordinationLease>> {
+    active_write_lease_in(c, &format!("{QUEUE_ROOT_PREFIX}{root}"))
+}
+
+pub(crate) fn peer_holds_ordinary_access_in(
+    c: &Connection,
+    process: &ProcessIdentity,
+) -> Result<bool> {
+    Ok(
+        active_write_lease_in(c, ORDINARY_ACCESS_SCOPE)?.is_some_and(|lease| {
+            lease.holder_process_id != process.process_id
+                || lease.store_generation != process.store_generation
+        }),
+    )
+}
+
+fn active_write_lease_in(c: &Connection, scope: &str) -> Result<Option<LocalCoordinationLease>> {
+    db(c.query_row(
+        "SELECT l.holder_process_id,l.store_generation,l.generation,l.run_id,l.expires_at
+         FROM local_coordination_leases l JOIN local_process_incarnations p
+           ON p.process_id=l.holder_process_id AND p.store_generation=l.store_generation
+         WHERE l.scope_kind='write' AND l.scope_key=?1 AND l.state='active' AND l.expires_at>?2
+           AND p.state='active' AND (p.lease_expires_at IS NULL OR p.lease_expires_at>?2)",
+        params![scope, now()],
+        |row| {
+            Ok(LocalCoordinationLease {
+                kind: LocalLeaseKind::Write,
+                scope_key: scope.into(),
+                holder_process_id: row.get(0)?,
+                store_generation: row.get(1)?,
+                generation: row.get(2)?,
+                state: "active".into(),
+                run_id: row.get(3)?,
+                expires_at: row.get(4)?,
+            })
+        },
+    )
+    .optional())
+}
+
+pub(crate) fn reserve_queue_root_in(
+    tx: &Transaction<'_>,
+    process: &ProcessIdentity,
+    root: &str,
+    request: &str,
+) -> Result<Option<LocalCoordinationLease>> {
+    // Siblings in one Store share a process. Even the exact same request
+    // must never use general lease renewal to acquire another live claim.
+    if active_queue_lease_in(tx, root)?.is_some() {
+        return Ok(None);
+    }
+    let at = now();
+    admit_scope_leases_in(tx, process, at)?;
+    acquire_scope_lease_at_in(
+        tx,
+        process,
+        LocalLeaseKind::Write,
+        &format!("{QUEUE_ROOT_PREFIX}{root}"),
+        Some(request),
+        at,
+        // If cleanup cannot write, a live but abandoned pre-Run claim still
+        // expires. The original Run consumes this lease before provider I/O.
+        at.saturating_add(MAX_LEASE_MICROS),
+    )
+    .map(Some)
 }
 
 /// A Store-local source fence is an owner-lifetime execution claim, not a
@@ -781,7 +870,7 @@ pub(crate) fn acquire_execution_lease_in(
     )
 }
 
-fn settle_scope_lease_in(
+pub(crate) fn settle_scope_lease_in(
     c: &Connection,
     process: &ProcessIdentity,
     lease: &LocalCoordinationLease,

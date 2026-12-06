@@ -17,10 +17,13 @@ use getrandom::fill;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
+};
 use zeroize::Zeroizing;
 
-const ACTION: &str = "actor.queue";
+pub(super) const ACTION: &str = "actor.queue";
 const EXECUTION_SCOPE_ACTION: &str = "actor.queue.execution_scope";
 const MAX_EVENTS: usize = 8192;
 const MAX_PENDING_PER_RECIPIENT: usize = 32;
@@ -286,6 +289,53 @@ impl From<&ActorQueueFact> for ActorQueueView {
         }
     }
 }
+impl From<ActorQueueView> for aw_control::InputSubmission {
+    fn from(receipt: ActorQueueView) -> Self {
+        Self {
+            request_id: receipt.request_id,
+            state: match receipt.state {
+                QueueState::Pending => aw_control::QueueState::Pending,
+                QueueState::Claimed => aw_control::QueueState::Claimed,
+                QueueState::Accepted => aw_control::QueueState::Accepted,
+                QueueState::Settled => aw_control::QueueState::Settled,
+                QueueState::Deleted => aw_control::QueueState::Deleted,
+                QueueState::Inspected => aw_control::QueueState::Inspected,
+            },
+            revision: receipt.revision.into(),
+            turn_id: receipt.turn_id.map(Into::into),
+        }
+    }
+}
+
+/// Native queue admission. Root and Store contention retain an unclaimed Input.
+pub enum QueueAdmission<T> {
+    Idle,
+    Deferred(crate::QueueRootWait),
+    /// Temporary Store acquisition failure before any queue claim was written.
+    StoreBusy(Error),
+    Claimed(T),
+}
+
+impl<T> QueueAdmission<T> {
+    /// Classify only a read or acquisition performed before the durable Queue claim.
+    pub fn preclaim_error(error: Error) -> Result<Self> {
+        if crate::queue_store_contention(&error) {
+            Ok(Self::StoreBusy(error))
+        } else {
+            Err(error)
+        }
+    }
+
+    pub fn try_map<U>(self, admit: impl FnOnce(T) -> Result<U>) -> Result<QueueAdmission<U>> {
+        Ok(match self {
+            Self::Idle => QueueAdmission::Idle,
+            Self::Deferred(wait) => QueueAdmission::Deferred(wait),
+            Self::StoreBusy(error) => QueueAdmission::StoreBusy(error),
+            Self::Claimed(claim) => QueueAdmission::Claimed(admit(claim)?),
+        })
+    }
+}
+
 /// A private, guarded payload for precisely one claimed receipt; deliberately
 /// not Serialize/Debug so a query/CLI cannot accidentally export its body.
 pub struct ClaimedQueueInput {
@@ -345,6 +395,19 @@ pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<Acto
         .map(|value| crate::decode::<ActorQueueFact>(&value))
         .collect()
 }
+pub(crate) fn owner_queue_in(
+    c: &rusqlite::Connection,
+    owner: &PrincipalId,
+    session: &str,
+) -> Result<Vec<ActorQueueFact>> {
+    if !principal_is_session_owner(c, session, owner)? {
+        return Err(Error::Denied(
+            "Actor queue metadata belongs to Session owner",
+        ));
+    }
+    Ok(latest(&events(c, session)?).into_values().collect())
+}
+
 fn latest(items: &[ActorQueueFact]) -> BTreeMap<String, ActorQueueFact> {
     let mut state = BTreeMap::new();
     for item in items {
@@ -355,7 +418,7 @@ fn latest(items: &[ActorQueueFact]) -> BTreeMap<String, ActorQueueFact> {
 /// Reserve the remaining immutable facts for every already-accepted item.
 /// A future claim, native acceptance and factual closure must never fail
 /// solely because subsequent new queue requests filled an audit limit.
-fn future_facts(all: &[ActorQueueFact]) -> usize {
+pub(super) fn future_facts(all: &[ActorQueueFact]) -> usize {
     latest(all)
         .values()
         .map(|fact| match fact.state {
@@ -1479,12 +1542,7 @@ impl SessionStore {
         session: &str,
     ) -> Result<Vec<ActorQueueFact>> {
         let conn = self.connection()?;
-        if !principal_is_session_owner(&conn, session, owner)? {
-            return Err(Error::Denied(
-                "Actor queue metadata belongs to Session owner",
-            ));
-        }
-        Ok(latest(&events(&conn, session)?).into_values().collect())
+        owner_queue_in(&conn, owner, session)
     }
     pub fn actor_queue_fact(
         &self,
@@ -1610,7 +1668,7 @@ impl SessionStore {
         recipient_actor: &str,
         writer_epoch: u64,
     ) -> Result<Option<ClaimedQueueInput>> {
-        self.actor_queue_claim_next_in(
+        self.actor_queue_claim_unreserved(
             owner,
             session,
             branch,
@@ -1628,7 +1686,7 @@ impl SessionStore {
         site: &str,
         recipient_actor: &str,
     ) -> Result<Option<ClaimedQueueInput>> {
-        self.actor_queue_claim_next_in(
+        self.actor_queue_claim_unreserved(
             source.actor(),
             source.agent().session_id(),
             source.agent().branch_id(),
@@ -1651,25 +1709,7 @@ impl SessionStore {
         writer_epoch: u64,
         source: Option<&crate::SandboxExecution>,
     ) -> Result<Option<ClaimedQueueInput>> {
-        let prepared = agent.harness_execution_pin();
-        if prepared.is_some()
-            && !agent.execution_binding().is_some_and(|binding| {
-                binding.session_id() == scope.session_id && binding.branch_id() == scope.branch_id
-            })
-        {
-            return Err(Error::Denied(
-                "native harness belongs to a different queue receiver",
-            ));
-        }
-        if source.is_some_and(|s| {
-            agent.execution_binding() != Some(s.agent())
-                || !s.matches_tools(&agent.tool_binding_authority())
-        }) {
-            return Err(Error::Denied(
-                "native source queue requires its original Agent and registry",
-            ));
-        }
-        self.actor_queue_claim_next_in(
+        self.actor_queue_claim_unreserved(
             agent.actor(),
             &scope.session_id,
             &scope.branch_id,
@@ -1681,8 +1721,52 @@ impl SessionStore {
         )
     }
 
+    /// Reserve the execution root in the same transaction as the original queue claim.
     #[allow(clippy::too_many_arguments)]
-    fn actor_queue_claim_next_in(
+    pub fn actor_queue_claim_next_for_driver(
+        &self,
+        agent: &aw_agent_core::Agent,
+        scope: &aw_agent_core::InvocationScope,
+        site: &str,
+        recipient_actor: &str,
+        writer_epoch: u64,
+        source: Option<&crate::SandboxExecution>,
+        identity: &InvocationIdentity,
+    ) -> Result<QueueAdmission<(ClaimedQueueInput, crate::QueueExecutionPermit)>> {
+        self.actor_queue_claim_next_in(
+            agent.actor(),
+            &scope.session_id,
+            &scope.branch_id,
+            site,
+            recipient_actor,
+            writer_epoch,
+            source,
+            Some(agent),
+            |tx, process, turn, selected| {
+                let reservation = crate::queue_execution::reserve_in(
+                    tx,
+                    process,
+                    scope,
+                    turn,
+                    &selected.request.request_id,
+                    &selected.payload_sha256,
+                    identity,
+                )?;
+                Ok(match reservation {
+                    Some(reservation) => ControlFlow::Continue(reservation),
+                    None => ControlFlow::Break(crate::QueueRootWait::new(
+                        self,
+                        &scope.session_id,
+                        identity,
+                    )),
+                })
+            },
+        )?
+        .try_map(|(claim, reservation)| Ok((claim, reservation.permit(self))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn actor_queue_claim_unreserved(
         &self,
         owner: &PrincipalId,
         session: &str,
@@ -1693,6 +1777,62 @@ impl SessionStore {
         source: Option<&crate::SandboxExecution>,
         receiver: Option<&aw_agent_core::Agent>,
     ) -> Result<Option<ClaimedQueueInput>> {
+        match self.actor_queue_claim_next_in(
+            owner,
+            session,
+            branch,
+            site,
+            recipient_actor,
+            writer_epoch,
+            source,
+            receiver,
+            |_, _, _, _| Ok(ControlFlow::Continue(())),
+        )? {
+            QueueAdmission::Claimed((claim, ())) => Ok(Some(claim)),
+            QueueAdmission::Idle => Ok(None),
+            QueueAdmission::StoreBusy(error) => Err(error),
+            QueueAdmission::Deferred(_) => Err(Error::Storage("unreserved queue claim deferred")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn actor_queue_claim_next_in<R>(
+        &self,
+        owner: &PrincipalId,
+        session: &str,
+        branch: &str,
+        site: &str,
+        recipient_actor: &str,
+        writer_epoch: u64,
+        source: Option<&crate::SandboxExecution>,
+        receiver: Option<&aw_agent_core::Agent>,
+        reserve: impl FnOnce(
+            &rusqlite::Transaction<'_>,
+            &crate::coordination::ProcessIdentity,
+            u64,
+            &ActorQueueFact,
+        ) -> Result<ControlFlow<crate::QueueRootWait, R>>,
+    ) -> Result<QueueAdmission<(ClaimedQueueInput, R)>> {
+        if let Some(agent) = receiver {
+            let prepared = agent.harness_execution_pin();
+            if prepared.is_some()
+                && !agent.execution_binding().is_some_and(|binding| {
+                    binding.session_id() == session && binding.branch_id() == branch
+                })
+            {
+                return Err(Error::Denied(
+                    "native harness belongs to a different queue receiver",
+                ));
+            }
+            if source.is_some_and(|s| {
+                agent.execution_binding() != Some(s.agent())
+                    || !s.matches_tools(&agent.tool_binding_authority())
+            }) {
+                return Err(Error::Denied(
+                    "native source queue requires its original Agent and registry",
+                ));
+            }
+        }
         if source.is_some_and(|s| site != s.execution_site()) {
             return Err(Error::Denied(
                 "native source queue site differs from the approved route",
@@ -1703,9 +1843,15 @@ impl SessionStore {
         }
         let prepared = receiver.and_then(aw_agent_core::Agent::harness_execution_pin);
         let incarnation = receiver.and_then(aw_agent_core::Agent::journal_owner_incarnation);
-        let vault = self.local_secret_store()?;
-        let guard = crate::sandbox_owner::execution::read(source, self)?;
-        let mut conn = self.connection()?;
+        let access = (|| {
+            let vault = self.local_secret_store()?;
+            let guard = crate::sandbox_owner::execution::read(source, self)?;
+            Ok((vault, guard, self.connection()?))
+        })();
+        let (vault, guard, mut conn) = match access {
+            Ok(access) => access,
+            Err(error) => return QueueAdmission::preclaim_error(error),
+        };
         let process = conn
             .process
             .as_ref()
@@ -1713,9 +1859,13 @@ impl SessionStore {
         if prepared.is_some() || incarnation.is_some() {
             crate::coordination::require_journal_owner(Some(process), incarnation)?;
         }
-        let tx = db(conn
+        let tx = match db(conn
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate))?;
+            .transaction_with_behavior(TransactionBehavior::Immediate))
+        {
+            Ok(tx) => tx,
+            Err(error) => return QueueAdmission::preclaim_error(error),
+        };
         writer(&tx, owner, session, writer_epoch)?;
         // Model-origin future Agent pause is checked inside the ORIGINAL
         // queue Claim transaction, before custody/ref decryption or claim
@@ -1729,6 +1879,11 @@ impl SessionStore {
         )?;
         crate::model_agent_pause::require_future_admission(&tx, session, branch)?;
         let turn = safe_to_claim(&tx, session, branch)?;
+        if receiver.is_some_and(|agent| agent.next_turn_id() != turn) {
+            return Err(Error::Conflict(
+                "queue receiver branch/Turn/mailbox is not ready",
+            ));
+        }
         let all = events(&tx, session)?;
         let state = latest(&all);
         if state
@@ -1744,7 +1899,7 @@ impl SessionStore {
             .filter(|f| same_recipient(f, branch, site) && f.state == QueueState::Pending)
             .collect();
         if pending.is_empty() {
-            return Ok(None);
+            return Ok(QueueAdmission::Idle);
         }
         // Find original enqueue sequence from immutable audit, never from
         // lexical client ID or a mutable timestamps field.
@@ -1763,7 +1918,7 @@ impl SessionStore {
         }
         pending.retain(|f| f.request.target.matches_next(turn));
         if pending.is_empty() {
-            return Ok(None);
+            return Ok(QueueAdmission::Idle);
         }
         let last_claims: Vec<_> = all
             .iter()
@@ -1790,6 +1945,11 @@ impl SessionStore {
         // A claim is non-replayable. Fence the receiver before opening the payload.
         crate::harness_binding::current_constraint_in(&tx, owner, session, branch)?
             .require_prepared(prepared)?;
+        let reservation = match reserve(&tx, process, turn, &selected) {
+            Ok(ControlFlow::Continue(reservation)) => reservation,
+            Ok(ControlFlow::Break(wait)) => return Ok(QueueAdmission::Deferred(wait)),
+            Err(error) => return QueueAdmission::preclaim_error(error),
+        };
         let bytes = vault.get(&selected.payload_ref)?;
         if hash_payload(bytes.as_slice()) != selected.payload_sha256 {
             return Err(Error::Denied("queued private payload digest mismatch"));
@@ -1817,7 +1977,10 @@ impl SessionStore {
         };
         audit_fact(&tx, owner, &fact)?;
         db(tx.commit())?;
-        Ok(Some(ClaimedQueueInput { fact, payload }))
+        Ok(QueueAdmission::Claimed((
+            ClaimedQueueInput { fact, payload },
+            reservation,
+        )))
     }
 
     /// Confirm only a real 9A Accepted original Actor Input at the same

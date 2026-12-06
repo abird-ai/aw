@@ -2,6 +2,39 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn export_profiles_preserve_authoring_and_keep_inspection_read_only() {
+    assert_eq!(ExportProfile::default(), ExportProfile::Work);
+    for profile in [
+        ExportProfile::Work,
+        ExportProfile::Harness,
+        ExportProfile::Inspect,
+        ExportProfile::Tasks,
+    ] {
+        assert!(!profile.exports(Method::Alarm));
+    }
+    for profile in [
+        ExportProfile::Work,
+        ExportProfile::Harness,
+        ExportProfile::Inspect,
+    ] {
+        assert!(profile.exports(Method::JobsList));
+    }
+    assert!(!ExportProfile::Tasks.exports(Method::JobsList));
+    assert!(ExportProfile::Work.exports(Method::JobsGet));
+    assert!(!ExportProfile::Work.exports(Method::HarnessesPrepare));
+    assert!(!ExportProfile::Work.exports(Method::AgentsAccessSet));
+    assert!(ExportProfile::Harness.exports(Method::HarnessesPrepare));
+    assert!(ExportProfile::Harness.exports(Method::JobsGet));
+    assert!(!ExportProfile::Harness.exports(Method::AgentsAccessSet));
+    for method in Method::ALL {
+        assert!(ExportProfile::Authoring.exports(method), "{method}");
+        if ExportProfile::Inspect.exports(method) {
+            assert!(!method.is_mutating(), "inspection must not export {method}");
+        }
+    }
+}
+
+#[test]
 fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     // Exercise the exported catalog through AW's existing MCP client schema
     // admission, including nested definitions and the protocol's object shape.
@@ -19,6 +52,42 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     };
     let decode =
         |method, value: &Value| decode_arguments(method, value.as_object().unwrap().clone());
+
+    assert_eq!(tool_name(Method::Alarm), "aw_alarm");
+    assert!(Method::ALL.iter().all(|m| tool_name(*m) != "aw_clock_at"));
+    let mut alarm = json!({
+        "turn": "/d:local/i:alice/p:repo/a:root/t:1",
+        "at": "9007199254740993",
+        "operation_key": "wakeup"
+    });
+    assert!(validator(Method::Alarm).is_valid(&alarm));
+    let registration = decode(Method::Alarm, &alarm).unwrap();
+    assert_eq!(registration.operation_key.unwrap().as_str(), "wakeup");
+    assert!(
+        matches!(registration.call, Call::Alarm(p) if p.at.get() == 9_007_199_254_740_993 && !p.wake)
+    );
+    alarm.as_object_mut().unwrap().remove("operation_key");
+    assert!(!validator(Method::Alarm).is_valid(&alarm));
+    assert!(decode(Method::Alarm, &alarm).is_err());
+
+    let mut changes = json!({
+        "turn":"/d:local/i:alice/p:repo/a:root/t:1", "operation_key":"index-src",
+        "path":"src", "on":["create","rename"], "recursive":true
+    });
+    assert!(validator(Method::FsWatch).is_valid(&changes));
+    assert!(decode(Method::FsWatch, &changes).is_ok());
+    changes["until"] = json!("present");
+    assert!(!validator(Method::FsWatch).is_valid(&changes));
+    assert!(decode(Method::FsWatch, &changes).is_err());
+
+    for after in [json!("now"), json!("earliest"), json!("ec1_checkpoint")] {
+        let args = json!({"subject": "d:d.i:i.p:p.a:a.e:#ready", "after":after});
+        assert!(validator(Method::EventsRead).is_valid(&args));
+        assert!(decode(Method::EventsRead, &args).is_ok());
+    }
+    let retired = json!({"subject":"d:d.i:i.p:p.a:a.e:#ready", "after":{"kind":"cursor","cursor":"evc_old"}, "limit":1,"wait_ms":0});
+    assert!(!validator(Method::EventsRead).is_valid(&retired));
+    assert!(decode(Method::EventsRead, &retired).is_err());
 
     let mut revoke = json!({
         "agent_ref": "/d:local/i:alice/p:repo/a:root",
@@ -162,29 +231,29 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     };
     assert_eq!(params.operation_key.as_str(), "create-helper");
 
-    let read = json!({"target": "/d:local/i:alice/p:repo/a:root", "after": null});
-    assert!(validator(Method::ObservationsRead).is_valid(&read));
+    let read = json!({"ref": "/d:local/i:alice/p:repo/a:root", "after": null});
+    assert!(validator(Method::JobsGet).is_valid(&read));
     assert!(matches!(
-        decode(Method::ObservationsRead, &read).unwrap().call,
-        Call::ObservationsRead(_)
+        decode(Method::JobsGet, &read).unwrap().call,
+        Call::JobsGet(_)
     ));
     let mut watch = json!({
-        "target": "/d:local/i:alice/p:repo/a:root/t:7",
+        "ref": "/d:local/i:alice/p:repo/a:root/t:7",
         "after": "opaque-cursor",
-        "wait_ms": aw_control::MAX_OBSERVATION_WAIT_MS,
+        "wait_ms": aw_control::MAX_JOB_WAIT_MS,
     });
-    assert!(validator(Method::ObservationsWatch).is_valid(&watch));
-    assert!(decode(Method::ObservationsWatch, &watch)
+    assert!(validator(Method::JobsGet).is_valid(&watch));
+    assert!(decode(Method::JobsGet, &watch)
         .unwrap()
         .operation_key
         .is_none());
-    watch["wait_ms"] = json!(aw_control::MAX_OBSERVATION_WAIT_MS + 1);
-    assert!(!validator(Method::ObservationsWatch).is_valid(&watch));
-    assert!(decode(Method::ObservationsWatch, &watch).is_err());
-    watch["wait_ms"] = json!(0);
+    watch["wait_ms"] = json!(aw_control::MAX_JOB_WAIT_MS + 1);
+    assert!(!validator(Method::JobsGet).is_valid(&watch));
+    assert!(decode(Method::JobsGet, &watch).is_err());
+    watch["wait_ms"] = json!(1);
     watch["after"] = Value::Null;
-    assert!(!validator(Method::ObservationsWatch).is_valid(&watch));
-    assert!(decode(Method::ObservationsWatch, &watch).is_err());
+    assert!(!validator(Method::JobsGet).is_valid(&watch));
+    assert!(decode(Method::JobsGet, &watch).is_err());
 
     let mut create = serde_json::to_value(aw_control::CreateAgentRequest {
         from: Some(aw_control::AgentHistorySource::Turn(

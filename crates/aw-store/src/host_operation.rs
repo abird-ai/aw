@@ -7,15 +7,24 @@
 //! all outcomes.
 
 mod create;
+mod events;
 mod harness;
 mod harness_activation;
 mod inputs;
+mod paired;
+mod send_receipt;
+mod settled_trial;
+pub(crate) mod sources;
 pub(crate) use create::HostCreateOperation;
 pub use create::{AgentCreateReceipt, AgentCreateState};
 pub(crate) use harness::HostHarnessOperation;
 pub(crate) use harness_activation::HostHarnessActivationOperation;
 pub(crate) use inputs::HostInputOperation;
+pub use paired::PairedMember;
+pub use send_receipt::SendReceiptMetadata;
+pub use settled_trial::SettledTrialFacts;
 
+use crate::store_scope::StoreScope;
 use crate::{
     actor_control, actor_queue, agent_owner, audit_with_security_metadata, db, user_for_principal,
     ActorControlFact, ActorControlState, ActorQueueView, AgentPermission, SessionStore,
@@ -42,6 +51,10 @@ pub(crate) enum HostOperationKind {
     InputsSend,
     HarnessPrepare,
     HarnessActivate,
+    EventsSubscribe,
+    EventsPublish,
+    SourceRegister,
+    SourceCancel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +72,14 @@ struct Locator {
     creation: Option<create::CreateCustody>,
 }
 
+impl Locator {
+    fn matches_queue(&self, fact: &crate::ActorQueueFact) -> bool {
+        fact.request.request_id == self.request_id
+            && fact.request.session_id == self.target_session
+            && fact.request.branch_id == self.target_branch
+    }
+}
+
 /// Factual original custody, read without admitting or redelivering work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostOperationReceipt {
@@ -74,6 +95,10 @@ pub enum HostOperationReceipt {
     Inputs(crate::AgentInputMutationReceipt),
     HarnessPrepare(aw_control::HarnessPrepareReceipt),
     HarnessActivate(aw_control::HarnessActivationReceipt),
+    EventsSubscribe(aw_control::events::SubscriptionUpdate),
+    EventsPublish(aw_control::events::EventPublication),
+    SourceRegister(aw_control::sources::SourceJobRegistration),
+    SourceCancel { request_id: String, job: crate::SourceJob },
 }
 
 pub(crate) struct HostOperation {
@@ -82,6 +107,7 @@ pub(crate) struct HostOperation {
     origin_session: String,
     agent_ref: String,
     expected_rev: Option<u64>,
+    paired: Option<Box<paired::PreparedMembership>>,
     locator: Locator,
 }
 
@@ -144,9 +170,39 @@ pub enum AgentCancelStart {
 pub struct PreparedAgentCancel {
     pub(crate) operation: HostOperation,
     turn_id: u64,
+    input_guard: Option<CancelInputGuard>,
+}
+
+struct CancelInputGuard {
+    scope: StoreScope,
+    expected_input_request_id: String,
+}
+
+fn require_cancel_scope_in(connection: &Connection, expected: &StoreScope) -> Result<()> {
+    if &StoreScope::load(connection)? != expected {
+        return Err(Error::Conflict("host cancellation Store scope changed"));
+    }
+    Ok(())
 }
 
 impl PreparedAgentCancel {
+    // Both the read-only recheck and the IMMEDIATE control transaction must
+    // fence a restore before trusting even an exact-key factual replay.
+    pub(crate) fn replay_in(&self, connection: &Connection) -> Result<Option<AgentCancelReceipt>> {
+        if let Some(guard) = &self.input_guard {
+            require_cancel_scope_in(connection, &guard.scope)?;
+        }
+        self.operation
+            .authorize_in(connection, AgentPermission::View)?;
+        self.operation.control_replay_in(connection, self.turn_id)
+    }
+
+    pub(crate) fn matches_input(&self, input_request_id: &str) -> bool {
+        self.input_guard
+            .as_ref()
+            .is_none_or(|guard| guard.expected_input_request_id == input_request_id)
+    }
+
     pub fn agent_ref(&self) -> &str {
         &self.operation.agent_ref
     }
@@ -199,7 +255,7 @@ pub(crate) fn canonical_target(reference: &str, turn: bool) -> Result<(String, O
     Ok((resolved.agent_ref().canonical(), turn_id))
 }
 
-fn hash_parts(domain: &[u8], parts: &[&[u8]]) -> String {
+pub(super) fn hash_parts(domain: &[u8], parts: &[&[u8]]) -> String {
     let mut hash = Sha256::new();
     hash.update(domain);
     for part in parts {
@@ -287,9 +343,7 @@ fn queue_receipt_in(connection: &Connection, locator: &Locator) -> Result<ActorQ
         .ok_or(Error::Storage(
             "host operation lost its original queue custody",
         ))?;
-    if fact.request.session_id != locator.target_session
-        || fact.request.branch_id != locator.target_branch
-    {
+    if !locator.matches_queue(&fact) {
         return Err(Error::Storage(
             "host queue custody target differs from its origin locator",
         ));
@@ -339,7 +393,11 @@ impl HostOperation {
         let method = match kind {
             HostOperationKind::Send => "agents.send",
             HostOperationKind::Cancel => "jobs.cancel",
-            HostOperationKind::Create
+            HostOperationKind::EventsSubscribe
+            | HostOperationKind::EventsPublish
+            | HostOperationKind::SourceRegister
+            | HostOperationKind::SourceCancel
+            | HostOperationKind::Create
             | HostOperationKind::InputsAdd
             | HostOperationKind::InputsEdit
             | HostOperationKind::InputsDelete
@@ -369,6 +427,7 @@ impl HostOperation {
             origin_session,
             agent_ref,
             expected_rev,
+            paired: None,
             locator: Locator {
                 version: 1,
                 caller_user,
@@ -461,6 +520,9 @@ impl HostOperation {
         &self,
         connection: &Connection,
     ) -> Result<Option<ActorQueueView>> {
+        if let Some(paired) = &self.paired {
+            return paired.replay_in(connection, self);
+        }
         if !self.exists_in(connection)? {
             return Ok(None);
         }
@@ -501,7 +563,11 @@ impl HostOperation {
             &self.origin_session,
             &self.caller,
             &self.locator,
-        )
+        )?;
+        if let Some(paired) = &self.paired {
+            paired.record_in(connection, self)?;
+        }
+        Ok(())
     }
 }
 
@@ -538,6 +604,23 @@ fn record_locator_in(
     )
 }
 
+pub(crate) fn authorized_origin_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+) -> Result<(String, String, String)> {
+    let (session, branch) = agent_owner::key_for_ref(connection, origin_ref)?;
+    agent_owner::authorize_permission(
+        connection,
+        caller,
+        agent_owner::AgentKey::new(&session, &branch),
+        AgentPermission::View,
+    )?;
+    let user = user_for_principal(connection, caller)?
+        .ok_or(Error::Denied("host operation caller is unavailable"))?;
+    Ok((session, branch, user))
+}
+
 fn authorized_target_ref(
     connection: &Connection,
     caller: &PrincipalId,
@@ -561,15 +644,8 @@ impl SessionStore {
         canonical_target(origin_ref, false)?;
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction())?;
-        let (origin_session, origin_branch) = agent_owner::key_for_ref(&transaction, origin_ref)?;
-        agent_owner::authorize_permission(
-            &transaction,
-            caller,
-            agent_owner::AgentKey::new(&origin_session, &origin_branch),
-            AgentPermission::View,
-        )?;
-        let caller_user = user_for_principal(&transaction, caller)?
-            .ok_or(Error::Denied("host operation caller is unavailable"))?;
+        let (origin_session, origin_branch, caller_user) =
+            authorized_origin_in(&transaction, caller, origin_ref)?;
         let request_id =
             operation_request_id(&caller_user, &origin_session, &origin_branch, operation_key)?;
         let Some(locator) = locator_in(&transaction, &origin_session, &request_id)? else {
@@ -602,6 +678,12 @@ impl SessionStore {
             HostOperationKind::HarnessActivate => HostOperationReceipt::HarnessActivate(
                 harness_activation::receipt_in(&transaction, caller, &origin_session, &locator)?,
             ),
+            HostOperationKind::EventsSubscribe | HostOperationKind::EventsPublish => {
+                events::receipt_in(&transaction, caller, &origin_session, &locator)?
+            }
+            HostOperationKind::SourceRegister | HostOperationKind::SourceCancel => {
+                sources::receipt_in(&transaction, caller, origin_ref, &locator)?
+            }
             HostOperationKind::InputsAdd
             | HostOperationKind::InputsEdit
             | HostOperationKind::InputsDelete
@@ -628,6 +710,28 @@ impl SessionStore {
         text: &str,
         expected_rev: Option<u64>,
     ) -> Result<AgentSendStart> {
+        self.send_prepare(
+            caller,
+            origin_ref,
+            agent_ref,
+            operation_key,
+            text,
+            expected_rev,
+            |_| Ok(None),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_prepare(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        agent_ref: &str,
+        operation_key: &str,
+        text: &str,
+        expected_rev: Option<u64>,
+        paired: impl FnOnce(&Connection) -> Result<Option<Box<paired::PreparedMembership>>>,
+    ) -> Result<AgentSendStart> {
         if text.is_empty()
             || text.len() > 64 * 1024
             || text
@@ -637,10 +741,11 @@ impl SessionStore {
             return Err(Error::Limit("Agent text must contain 1..65536 safe bytes"));
         }
         let (canonical, _) = canonical_target(agent_ref, false)?;
-        let connection = self.connection()?;
-        let operation = HostOperation::prepare(
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let mut operation = HostOperation::prepare(
             self,
-            &connection,
+            &tx,
             caller,
             origin_ref,
             canonical,
@@ -650,12 +755,15 @@ impl SessionStore {
             expected_rev,
             HostOperationKind::Send,
         )?;
-        if let Some(receipt) = operation.queue_replay_in(&connection)? {
+        operation.paired = paired(&tx)?;
+        if let Some(receipt) = operation.queue_replay_in(&tx)? {
+            db(tx.commit())?;
             return Ok(AgentSendStart::Replay(receipt));
         }
-        operation.authorize_in(&connection, AgentPermission::Submit)?;
-        operation.require_revision_in(&connection)?;
-        operation.require_capacity_in(&connection)?;
+        operation.authorize_in(&tx, AgentPermission::Submit)?;
+        operation.require_revision_in(&tx)?;
+        operation.require_capacity_in(&tx)?;
+        db(tx.commit())?;
         Ok(AgentSendStart::Prepared(PreparedAgentSend {
             operation,
             text: Zeroizing::new(text.to_owned()),
@@ -670,30 +778,95 @@ impl SessionStore {
         operation_key: &str,
         expected_rev: Option<u64>,
     ) -> Result<AgentCancelStart> {
+        self.agent_cancel_prepare_inner(
+            caller,
+            origin_ref,
+            canonical_turn_ref,
+            operation_key,
+            expected_rev,
+            None,
+        )
+    }
+
+    /// Read-only preflight for one queue request and exact Turn. The member supplies
+    /// only the Store scope of the caller's membership read, not membership or Control
+    /// authority. Exact terminal replay needs View; fresh admission rechecks Control,
+    /// the same Store scope and the queue-derived Input before authorizing delivery.
+    pub fn agent_cancel_prepare_for_input_at_member_scope(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        canonical_turn_ref: &str,
+        operation_key: &str,
+        queue_request_id: &str,
+        member: &PairedMember,
+    ) -> Result<AgentCancelStart> {
+        if !queue_request_id.strip_prefix("ho_").is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
+            return Err(Error::Protocol("invalid host queue request ID"));
+        }
+        self.agent_cancel_prepare_inner(
+            caller,
+            origin_ref,
+            canonical_turn_ref,
+            operation_key,
+            None,
+            Some((queue_request_id, &member.scope)),
+        )
+    }
+
+    fn agent_cancel_prepare_inner(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        canonical_turn_ref: &str,
+        operation_key: &str,
+        expected_rev: Option<u64>,
+        input: Option<(&str, &StoreScope)>,
+    ) -> Result<AgentCancelStart> {
         let (agent_ref, turn_id) = canonical_target(canonical_turn_ref, true)?;
         let turn_id = turn_id.ok_or(Error::Protocol("host cancellation requires an exact Turn"))?;
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        if let Some((_, scope)) = input {
+            require_cancel_scope_in(&tx, scope)?;
+        }
         let operation = HostOperation::prepare(
             self,
-            &connection,
+            &tx,
             caller,
             origin_ref,
             agent_ref,
             canonical_turn_ref,
             operation_key,
-            "",
+            // The empty fingerprint part is reserved for ordinary cancellation.
+            input.map_or("", |(id, _)| id),
             expected_rev,
             HostOperationKind::Cancel,
         )?;
-        if let Some(receipt) = operation.control_replay_in(&connection, turn_id)? {
+        if let Some(receipt) = operation.control_replay_in(&tx, turn_id)? {
+            db(tx.commit())?;
             return Ok(AgentCancelStart::Replay(receipt));
         }
-        operation.authorize_in(&connection, AgentPermission::Control)?;
-        operation.require_revision_in(&connection)?;
-        operation.require_capacity_in(&connection)?;
+        operation.authorize_in(&tx, AgentPermission::Control)?;
+        operation.require_revision_in(&tx)?;
+        operation.require_capacity_in(&tx)?;
+        db(tx.commit())?;
+        let input_guard = input.map(|(id, scope)| CancelInputGuard {
+            scope: scope.clone(),
+            expected_input_request_id: actor_queue::queued_input_request_id(
+                &operation.locator.target_session,
+                id,
+            ),
+        });
         Ok(AgentCancelStart::Prepared(PreparedAgentCancel {
             operation,
             turn_id,
+            input_guard,
         }))
     }
 
@@ -704,11 +877,14 @@ impl SessionStore {
         prepared: &PreparedAgentSend,
     ) -> Result<Option<ActorQueueView>> {
         prepared.operation.require_store(self)?;
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
         prepared
             .operation
-            .authorize_in(&connection, AgentPermission::View)?;
-        prepared.operation.queue_replay_in(&connection)
+            .authorize_in(&tx, AgentPermission::View)?;
+        let receipt = prepared.operation.queue_replay_in(&tx)?;
+        db(tx.commit())?;
+        Ok(receipt)
     }
 
     /// Recheck factual replay before touching a live owner, including under its
@@ -718,13 +894,11 @@ impl SessionStore {
         prepared: &PreparedAgentCancel,
     ) -> Result<Option<AgentCancelReceipt>> {
         prepared.operation.require_store(self)?;
-        let connection = self.connection()?;
-        prepared
-            .operation
-            .authorize_in(&connection, AgentPermission::View)?;
-        prepared
-            .operation
-            .control_replay_in(&connection, prepared.turn_id())
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let receipt = prepared.replay_in(&tx)?;
+        db(tx.commit())?;
+        Ok(receipt)
     }
 }
 

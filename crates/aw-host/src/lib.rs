@@ -21,6 +21,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(any(feature = "harness", feature = "service"))]
+pub use aw_control::{
+    ActivationRequest, AgentSpec, ComponentRepin, DeriveHarnessRequest, HarnessChanges,
+    HarnessDefinition, HarnessSpec,
+};
 pub use aw_policy::{
     AuthenticatedGrantPath, AuthorizedGrant, AuthorizedPolicy, Decision as PolicyDecision, Effect,
     GrantRestrictions, GrantSubject, OperationContext, Policy, PolicyContext,
@@ -49,7 +54,7 @@ pub mod service;
 #[cfg(feature = "service")]
 pub use service::{
     AgentCreator, Agents, CallContext, Control, HarnessActivator, HarnessResolver, Harnesses,
-    NativeHarnessPreparation, Observations, Operations, Service,
+    NativeHarnessPreparation, Operations, Service,
 };
 
 #[cfg(feature = "sessions")]

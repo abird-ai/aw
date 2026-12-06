@@ -67,6 +67,7 @@ impl HostInputOperation {
             origin_session,
             agent_ref: agent_ref.to_owned(),
             expected_rev: None,
+            paired: None,
             locator: Locator {
                 version: 1,
                 caller_user,

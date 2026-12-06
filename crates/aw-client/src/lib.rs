@@ -3,7 +3,11 @@
 //! stdio pipes supplied by the embedding application.
 pub mod control;
 pub use aw_control as contracts;
-pub use control::StdioClient;
+pub use aw_control::{
+    ActivationRequest, AgentSpec, ComponentRepin, DeriveHarnessRequest, HarnessChanges,
+    HarnessDefinition, HarnessSpec,
+};
+pub use control::{AgentCreation, AgentRun, Candidate, RunWait, StdioClient};
 pub mod framing;
 pub mod local;
 pub mod protocol;
@@ -25,6 +29,19 @@ pub enum Error {
     Rejected { code: u16, message: String },
     #[error(transparent)]
     Control(aw_control::ControlError),
+    /// A send receipt was observed before a later read failed. Resume by its original ref.
+    #[error("could not finish observing the original submission: {source}")]
+    RunObservation {
+        run: Box<AgentRun>,
+        source: Box<Error>,
+    },
+    /// The owner returned the created Agent before the construction receipt could be read.
+    #[error("could not confirm the original Agent creation receipt: {source}")]
+    CreateObservation {
+        operation_ref: Box<aw_control::OperationRef>,
+        agent: Box<aw_control::AgentView>,
+        source: Box<Error>,
+    },
     #[error("owner connection timed out; outcome may be unknown, do not automatically replay")]
     Timeout,
     #[error("owner connection closed; outcome may be unknown, do not automatically replay")]

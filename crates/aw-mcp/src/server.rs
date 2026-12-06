@@ -1,4 +1,4 @@
-//! Explicit MCP tools over an existing, authenticated AW control endpoint.
+//! Explicit MCP tools and origin resources over an existing, authenticated AW control endpoint.
 //! Transport IDs correlate replies; caller-supplied operation keys retain
 //! original construction, Queue and Control custody. No execution owner lives here.
 
@@ -15,8 +15,10 @@ use aw_tools::budget::{json_len, SerializedResultBytes};
 use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
-        Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-        ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+        Implementation, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+        PaginatedRequestParams, ProtocolVersion, ReadResourceRequestMethod,
+        ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::{QuitReason, RequestContext},
     RoleServer, ServerHandler, ServiceExt,
@@ -36,6 +38,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod framing;
+mod origin;
+mod tasks;
 
 #[cfg(test)]
 mod bounds_tests;
@@ -50,6 +54,75 @@ const MAX_MCP_REQUEST_BYTES: usize = aw_control::MAX_REQUEST_BYTES + 8 * 1024;
 const PROTOCOLS: [ProtocolVersion; 2] =
     [ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25];
 
+/// Select which of the bound Control's capabilities this connection exports.
+/// Profiles never grant permission to use a method or select a different owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExportProfile {
+    /// Daily Agent work, Job status and Event delivery.
+    #[default]
+    Work,
+    /// Daily work plus harness preparation, inspection and activation.
+    Harness,
+    /// Export the host's supported authoring and execution tools.
+    Authoring,
+    /// Export only snapshot and lookup tools and bound-origin read resources.
+    Inspect,
+    /// Export submission Tasks and their original operation and exact-Turn controls (2026 only).
+    Tasks,
+}
+
+impl ExportProfile {
+    fn exports(self, method: Method) -> bool {
+        match self {
+            Self::Work => matches!(
+                method,
+                Method::SystemDescribe
+                    | Method::AgentsGet
+                    | Method::AgentsSend
+                    | Method::JobsList
+                    | Method::JobsGet
+                    | Method::JobsCancel
+                    | Method::OperationsGet
+                    | Method::EventsRead
+                    | Method::EventsSubscribe
+                    | Method::EventsPublish
+            ),
+            Self::Harness => {
+                Self::Work.exports(method)
+                    || matches!(
+                        method,
+                        Method::HarnessesPrepare
+                            | Method::HarnessesGet
+                            | Method::HarnessesList
+                            | Method::HarnessesDiff
+                            | Method::HarnessesActivate
+                    )
+            }
+            Self::Authoring => true,
+            Self::Tasks => tasks::METHODS.contains(&method),
+            // Positive selection: a new Control operation never becomes an
+            // inspection tool merely because it has no keyed mutation receipt.
+            Self::Inspect => matches!(
+                method,
+                Method::SystemDescribe
+                    | Method::AgentsGet
+                    | Method::AgentsList
+                    | Method::AgentsAccessList
+                    | Method::SandboxesList
+                    | Method::InputsList
+                    | Method::InputsRead
+                    | Method::JobsList
+                    | Method::JobsGet
+                    | Method::OperationsGet
+                    | Method::HarnessesList
+                    | Method::HarnessesGet
+                    | Method::EventsRead
+                    | Method::HarnessesDiff
+            ),
+        }
+    }
+}
+
 /// Optional stdio/local adapter over the original bound control service.
 ///
 /// Constructing this adapter verifies discovery and starts no transport or
@@ -58,7 +131,9 @@ const PROTOCOLS: [ProtocolVersion; 2] =
 /// future or killing the process cannot promise delivery of their responses.
 pub struct ControlServer<R: ?Sized> {
     control: Arc<Control<R>>,
+    profile: ExportProfile,
     tools: Vec<Tool>,
+    resources: Vec<origin::Projection>,
     permits: Arc<Semaphore>,
     watches: Arc<Semaphore>,
     watch_closing: CancellationToken,
@@ -71,6 +146,13 @@ where
     R::Owner: AgentExecutionOwner,
 {
     pub fn new(control: Arc<Control<R>>) -> Result<Self> {
+        Self::with_profile(control, ExportProfile::default())
+    }
+
+    pub fn with_profile(control: Arc<Control<R>>, profile: ExportProfile) -> Result<Self> {
+        if profile == ExportProfile::Tasks && !control.has_persistent_store() {
+            return Err(Error::Denied("MCP Tasks require persistent Queue custody"));
+        }
         let request = Request::new(
             internal_id(),
             Call::SystemDescribe(DescribeRequest {}),
@@ -83,18 +165,26 @@ where
         };
         let tools = Method::ALL
             .into_iter()
-            .filter(|method| description.capabilities.supports(*method))
+            .filter(|method| profile.exports(*method) && description.capabilities.supports(*method))
             .map(tool_definition)
             .collect::<Result<Vec<_>>>()?;
+        if profile == ExportProfile::Tasks && tools.len() != tasks::METHODS.len() {
+            return Err(Error::Denied(
+                "MCP Tasks require send, receipt and exact-Turn control",
+            ));
+        }
         if json_len(&tools)
             .map_err(|_| Error::Protocol("MCP tool definitions cannot be encoded"))?
             > MAX_TOOL_RESULT_BYTES
         {
             return Err(Error::Limit("MCP tool definitions exceed their byte limit"));
         }
+        let resources = origin::Projection::catalog(profile, description.origin_agent_ref, &tools);
         Ok(Self {
             control,
+            profile,
             tools,
+            resources,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS as usize)),
             watches: Arc::new(Semaphore::new(MAX_CONCURRENT_WATCHES as usize)),
             watch_closing: CancellationToken::new(),
@@ -156,7 +246,19 @@ where
     R: InputRuntime + Send + Sync + 'static + ?Sized,
     R::Owner: AgentExecutionOwner,
 {
-    ControlServer::new(control)?
+    serve_stdio_with_profile(control, ExportProfile::default()).await
+}
+
+/// Serve process stdio with an explicit tool export profile.
+pub async fn serve_stdio_with_profile<R>(
+    control: Arc<Control<R>>,
+    profile: ExportProfile,
+) -> Result<()>
+where
+    R: InputRuntime + Send + Sync + 'static + ?Sized,
+    R::Owner: AgentExecutionOwner,
+{
+    ControlServer::with_profile(control, profile)?
         .serve(tokio::io::stdin(), tokio::io::stdout())
         .await
 }
@@ -167,18 +269,35 @@ where
     R::Owner: AgentExecutionOwner,
 {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = ServerCapabilities::builder().enable_tools();
+        let capabilities = if self.profile == ExportProfile::Tasks {
+            capabilities.enable_tasks().build()
+        } else if self.resources.is_empty() {
+            capabilities.build()
+        } else {
+            capabilities.enable_resources().build()
+        };
+        ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("aw", env!("CARGO_PKG_VERSION")))
-            .with_instructions(
-                "AW tools use the configured caller and Agent origin. Reuse an operation_key \
+            .with_instructions(match self.profile {
+                ExportProfile::Work => "Use aw_jobs_get for a snapshot or bounded wait, aw_events_read for replay, and aw_operations_get to recover a keyed receipt.",
+                ExportProfile::Harness => "Use aw_harnesses_prepare with a definition or with from and changes. Inspect selected and admitted revisions with aw_jobs_get.",
+                ExportProfile::Authoring => "AW tools use the configured caller and Agent origin. Reuse an operation_key \
                  only for the same keyed mutation intent. After a lost reply, inspect \
                  aw_operations_get with that key. CAS writes use expected_revision; inspect \
                  current state after an uncertain reply. MCP cancellation does not cancel an AW Turn.",
-            )
+                ExportProfile::Tasks => "aw_agents_send returns a Task when this request declares the Tasks extension; otherwise it returns the ordinary submission receipt. Tasks track Queue disposition, not inference success. Poll tasks/get; inspect the original key with aw_operations_get after a lost reply. tasks/cancel can signal only the allocated Turn, not pending input.",
+                ExportProfile::Inspect => "Read-only tools and resources use the configured caller and Agent origin. \
+                 Use tools/list and resources/list for this connection; aw_system_describe reports the underlying Control capabilities.",
+            })
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(&PROTOCOLS)
+        if self.profile == ExportProfile::Tasks {
+            Cow::Borrowed(&PROTOCOLS[..1])
+        } else {
+            Cow::Borrowed(&PROTOCOLS)
+        }
     }
 
     async fn list_tools(
@@ -195,6 +314,64 @@ where
         Ok(ListToolsResult::with_all_items(self.tools.clone()))
     }
 
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourcesResult, ErrorData> {
+        if self.resources.is_empty() {
+            return Ok(ListResourcesResult::default());
+        }
+        origin::only_page(request)?;
+        let mut page = ListResourcesResult::with_all_items(
+            self.resources
+                .iter()
+                .map(|r| r.descriptor.clone())
+                .collect(),
+        );
+        (page.ttl_ms, page.cache_scope) = origin::cache_policy(&context);
+        Ok(page)
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourceTemplatesResult, ErrorData> {
+        let mut page = ListResourceTemplatesResult::default();
+        if !self.resources.is_empty() {
+            origin::only_page(request)?;
+            (page.ttl_ms, page.cache_scope) = origin::cache_policy(&context);
+        }
+        Ok(page)
+    }
+
+    async fn read_resource(
+        &self,
+        params: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ReadResourceResponse, ErrorData> {
+        if self.resources.is_empty() {
+            return Err(ErrorData::method_not_found::<ReadResourceRequestMethod>());
+        }
+        let projection = self
+            .resources
+            .iter()
+            .find(|r| r.descriptor.uri == params.uri)
+            .ok_or_else(origin::missing)?;
+        if params.input_responses.is_some() || params.request_state.is_some() {
+            return Err(ErrorData::invalid_params(
+                "AW resource reads do not accept continuation state",
+                None,
+            ));
+        }
+        let response = self
+            .dispatch_owned(projection.request(), &context.ct)
+            .await
+            .map_err(origin::read_error)?;
+        Ok(projection.project(response, &context)?.into())
+    }
+
     fn get_tool(&self, name: &str) -> Option<Tool> {
         self.tools.iter().find(|tool| tool.name == name).cloned()
     }
@@ -204,6 +381,8 @@ where
         params: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
+        // A known Control method is not enough: admit only tools in this
+        // connection's filtered catalog, before decoding any AW arguments.
         let Some(method) = Method::ALL
             .into_iter()
             .find(|method| tool_name(*method) == params.name)
@@ -218,7 +397,10 @@ where
                 EffectState::NotStarted,
             )));
         }
-        let request = match decode_arguments(method, params.arguments.unwrap_or_default()) {
+        let return_task = self.profile == ExportProfile::Tasks
+            && method == Method::AgentsSend
+            && tasks::negotiated(&context)?;
+        let mut request = match decode_arguments(method, params.arguments.unwrap_or_default()) {
             Ok(request) => request,
             Err(error) => return Ok(tool_error(error)),
         };
@@ -229,20 +411,30 @@ where
                 EffectState::NotStarted,
             )));
         }
-        if method == Method::ObservationsWatch {
+        if let Call::EventsRead(read) = &mut request.call {
+            if read.limit_for_budget(MAX_TOOL_RESULT_BYTES).is_err() {
+                return Ok(tool_error(control_error(
+                    ErrorCode::LimitExceeded,
+                    "Insufficient result space for an Event page.",
+                    EffectState::NotStarted,
+                )));
+            }
+        }
+        if matches!(&request.call, Call::JobsGet(read) if read.wait_ms > 0)
+            || matches!(&request.call, Call::EventsRead(read) if read.waits())
+        {
             let Ok(_permit) = self.watches.clone().try_acquire_owned() else {
                 return Ok(tool_error(control_error(
                     ErrorCode::Unavailable,
-                    "AW MCP observation capacity is full.",
+                    "AW MCP wait capacity is full.",
                     EffectState::NotStarted,
                 )));
             };
-            // Dropping this read future releases only observation capacity.
-            // It never signals the original Agent or changes accepted work.
+            // Both bounded waits leave progress with the caller.
             let cancelled = || {
                 tool_error(control_error(
                     ErrorCode::Unavailable,
-                    "The MCP observation ended without a snapshot.",
+                    "The wait ended before a result was returned.",
                     EffectState::NotStarted,
                 ))
             };
@@ -253,22 +445,85 @@ where
                 response = self.control.dispatch_async(request) => project_response(method, response),
             });
         }
+        let task_key = request
+            .operation_key
+            .as_ref()
+            .filter(|_| return_task)
+            .cloned();
+        Ok(
+            match (self.dispatch_owned(request, &context.ct).await, task_key) {
+                (Ok(response), Some(key)) => self.seed_task(response, key, &context.ct).await,
+                (Ok(response), None) => project_response(method, response),
+                (Err(error), _) => tool_error(error),
+            },
+        )
+    }
+
+    async fn get_task(
+        &self,
+        params: rmcp::model::GetTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::GetTaskResult, ErrorData> {
+        let snapshot = self.lookup_task(&params.task_id, &context).await?;
+        snapshot.detail()
+    }
+
+    async fn update_task(
+        &self,
+        params: rmcp::model::UpdateTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<(), ErrorData> {
+        // No outstanding inputRequests; ignore unmatched keys, never submit new Input.
+        self.lookup_task(&params.task_id, &context).await?;
+        Ok(())
+    }
+
+    async fn cancel_task(
+        &self,
+        params: rmcp::model::CancelTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<(), ErrorData> {
+        let snapshot = self.lookup_task(&params.task_id, &context).await?;
+        self.signal_task(snapshot, &context.ct).await
+    }
+}
+
+impl<R> ControlServer<R>
+where
+    R: InputRuntime + Send + Sync + 'static + ?Sized,
+    R::Owner: AgentExecutionOwner,
+{
+    // Keep the permit with entered native work, even if the transport waiter detaches.
+    fn dispatch_permit(
+        &self,
+        stop: &CancellationToken,
+    ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, ControlError> {
         let Ok(permit) = self.permits.clone().try_acquire_owned() else {
-            return Ok(tool_error(control_error(
+            return Err(control_error(
                 ErrorCode::Unavailable,
                 "AW MCP dispatch capacity is full.",
                 EffectState::NotStarted,
-            )));
+            ));
         };
-        if self.closing.load(Ordering::Acquire) {
-            return Ok(tool_error(control_error(
+        if stop.is_cancelled() || self.closing.load(Ordering::Acquire) {
+            return Err(control_error(
                 ErrorCode::Unavailable,
                 "The MCP connection ended before AW dispatch.",
                 EffectState::NotStarted,
-            )));
+            ));
         }
+        Ok(permit)
+    }
+
+    async fn dispatch_owned(
+        &self,
+        request: Request,
+        stop: &CancellationToken,
+    ) -> std::result::Result<Response, ControlError> {
+        let method = request.method();
+        let permit = self.dispatch_permit(stop)?;
         let control = self.control.clone();
-        let dispatched = if method == Method::AgentsClose {
+        let dispatched = if matches!(method, Method::AgentsClose | Method::EventsRead) {
             // Close retains original lifecycle work through response loss.
             // Dropping the JoinHandle detaches only this waiter; its owned task
             // keeps the dispatch permit until the original close future ends.
@@ -284,9 +539,8 @@ where
             })
             .await
         };
-        Ok(match dispatched {
-            Ok(response) => project_response(method, response),
-            Err(_) => tool_error(control_error(
+        dispatched.map_err(|_| {
+            control_error(
                 ErrorCode::Internal,
                 "AW dispatch ended without a reliable response; inspect original state.",
                 if method.is_mutating() {
@@ -294,7 +548,7 @@ where
                 } else {
                     EffectState::NotStarted
                 },
-            )),
+            )
         })
     }
 }
@@ -305,44 +559,9 @@ fn internal_id() -> RequestId {
 
 fn decode_arguments(
     method: Method,
-    mut arguments: Map<String, Value>,
+    arguments: Map<String, Value>,
 ) -> std::result::Result<Request, ControlError> {
-    let invalid = || {
-        control_error(
-            ErrorCode::InvalidArgument,
-            "Arguments do not match the closed AW tool contract.",
-            EffectState::NotStarted,
-        )
-    };
-    let operation_key = if method.requires_operation_key() {
-        Some(
-            serde_json::from_value::<OperationKey>(
-                arguments.remove("operation_key").ok_or_else(invalid)?,
-            )
-            .map_err(|_| invalid())?,
-        )
-    } else {
-        // operations.get owns its lookup key inside the original parameters.
-        None
-    };
-    let raw = serde_json::value::to_raw_value(&arguments).map_err(|_| invalid())?;
-    if raw.get().len() > aw_control::MAX_REQUEST_BYTES {
-        return Err(control_error(
-            ErrorCode::LimitExceeded,
-            "AW tool arguments exceed their byte limit.",
-            EffectState::NotStarted,
-        ));
-    }
-    let call = Call::decode_params(method, &raw).map_err(|_| invalid())?;
-    let request = Request::new(internal_id(), call, operation_key).map_err(|_| invalid())?;
-    if json_len(&request).map_err(|_| invalid())? > aw_control::MAX_REQUEST_BYTES {
-        return Err(control_error(
-            ErrorCode::LimitExceeded,
-            "AW control request exceeds its byte limit.",
-            EffectState::NotStarted,
-        ));
-    }
-    Ok(request)
+    aw_control::tool_arguments::decode(internal_id(), method, arguments)
 }
 
 fn project_response(method: Method, response: Response) -> CallToolResponse {
@@ -353,7 +572,7 @@ fn project_response(method: Method, response: Response) -> CallToolResponse {
     };
     let mut result = match response.outcome {
         Outcome::Error(error) => return tool_error(error),
-        Outcome::Result(value) => match result_value(value)
+        Outcome::Result(value) => match aw_control::tool_arguments::result_value(value)
             .and_then(|value| serde_json::to_string(&value).map(|text| (value, text)))
         {
             Ok((value, text)) => {
@@ -389,42 +608,6 @@ fn project_response(method: Method, response: Response) -> CallToolResponse {
             "The complete AW result exceeds the MCP limit; inspect through the original control API.",
             effect_state,
         )),
-    }
-}
-
-fn result_value(value: ResultValue) -> serde_json::Result<Value> {
-    match value {
-        ResultValue::SystemDescribe(value) => serde_json::to_value(value),
-        ResultValue::AgentsGet(value)
-        | ResultValue::AgentsCreate(value)
-        | ResultValue::AgentsClose(value)
-        | ResultValue::AgentsEdit(value)
-        | ResultValue::AgentsAdmission(value)
-        | ResultValue::AgentsAccessSet(value) => serde_json::to_value(value),
-        ResultValue::AgentsList(value) => serde_json::to_value(value),
-        ResultValue::SandboxesList(value) => serde_json::to_value(value),
-        ResultValue::AgentsAccessList(value) => serde_json::to_value(value),
-        ResultValue::AgentsSend(value) => serde_json::to_value(value),
-        ResultValue::InputsList(value) => serde_json::to_value(value),
-        ResultValue::InputsRead(value) => serde_json::to_value(value),
-        ResultValue::InputsAdd(value)
-        | ResultValue::InputsEdit(value)
-        | ResultValue::InputsDelete(value)
-        | ResultValue::InputsSend(value) => serde_json::to_value(value),
-        ResultValue::HarnessesPrepare(value) => serde_json::to_value(value),
-        ResultValue::HarnessesList(value) => serde_json::to_value(value),
-        ResultValue::HarnessesGet(value) => serde_json::to_value(value),
-        ResultValue::HarnessesFork(value) => serde_json::to_value(value),
-        ResultValue::HarnessesDiff(value) => serde_json::to_value(value),
-        ResultValue::HarnessesBinding(value) => serde_json::to_value(value),
-        ResultValue::HarnessesForTurn(value) => serde_json::to_value(value),
-        ResultValue::HarnessesActivate(value) => serde_json::to_value(value),
-        ResultValue::JobsGet(value) => serde_json::to_value(value),
-        ResultValue::JobsCancel(value) => serde_json::to_value(value),
-        ResultValue::OperationsGet(value) => serde_json::to_value(value),
-        ResultValue::ObservationsRead(value) | ResultValue::ObservationsWatch(value) => {
-            serde_json::to_value(value)
-        }
     }
 }
 
@@ -478,70 +661,24 @@ fn tool_name(method: Method) -> &'static str {
         Method::HarnessesPrepare => "aw_harnesses_prepare",
         Method::HarnessesList => "aw_harnesses_list",
         Method::HarnessesGet => "aw_harnesses_get",
-        Method::HarnessesFork => "aw_harnesses_fork",
         Method::HarnessesDiff => "aw_harnesses_diff",
-        Method::HarnessesBinding => "aw_harnesses_binding",
-        Method::HarnessesForTurn => "aw_harnesses_for_turn",
         Method::HarnessesActivate => "aw_harnesses_activate",
+        Method::JobsList => "aw_jobs_list",
         Method::JobsGet => "aw_jobs_get",
         Method::JobsCancel => "aw_jobs_cancel",
+        Method::Alarm => "aw_alarm",
+        Method::FsWatch => "aw_fs_watch",
+        Method::EventsRead => "aw_events_read",
+        Method::EventsSubscribe => "aw_events_subscribe",
+        Method::EventsPublish => "aw_events_publish",
         Method::OperationsGet => "aw_operations_get",
-        Method::ObservationsRead => "aw_observations_read",
-        Method::ObservationsWatch => "aw_observations_watch",
     }
 }
 
 fn tool_definition(method: Method) -> Result<Tool> {
-    let mut schema = method.params_schema();
-    let schema = schema
-        .as_object_mut()
-        .ok_or(Error::Protocol("AW parameter schema must be an object"))?;
-    if method.requires_operation_key() {
-        schema
-            .entry("properties")
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .ok_or(Error::Protocol("AW schema properties must be an object"))?
-            .insert("operation_key".into(), OperationKey::schema());
-        schema
-            .entry("required")
-            .or_insert_with(|| Value::Array(Vec::new()))
-            .as_array_mut()
-            .ok_or(Error::Protocol("AW required properties must be an array"))?
-            .push(Value::String("operation_key".into()));
-    }
-    let description = match method {
-        Method::SystemDescribe => "Describe the bound AW origin, control capabilities and limits.",
-        Method::AgentsGet => "Read current Agent state with current authorization.",
-        Method::AgentsList => "List a bounded page of currently visible Agents in a Project.",
-        Method::SandboxesList => "List logical Sandbox metadata in the bound Project. Use next_cursor for the next page; request a smaller limit if the complete result exceeds the MCP byte limit.",
-        Method::AgentsCreate => "Create and activate an Agent through the configured host. Keep operation_key for this exact intent; inspect aw_operations_get after uncertainty.",
-        Method::AgentsClose => "Close an Agent using expected_revision through its original lifecycle owner. Closing may precede terminal settlement; inspect current state after response loss. MCP cancellation does not cancel an entered close.",
-        Method::AgentsEdit => "Set an Agent title using expected_revision. Inspect current state after an uncertain reply.",
-        Method::AgentsAdmission => "Open or hold Agent admission using expected_revision; this does not cancel an active Turn.",
-        Method::AgentsAccessList => "Read the Agent owner, explicit access grants and current permissions.",
-        Method::AgentsAccessSet => "Set an Agent access grant using expected_revision. Explicit permissions:null revokes the grant.",
-        Method::AgentsSend => "Commit input through the original Agent Queue. Keep operation_key for this exact intent; acceptance is not Turn completion.",
-        Method::InputsList => "Read the complete bounded order and intent of staged inputs without loading their text.",
-        Method::InputsRead => "Read a bounded UTF-8 text chunk from one staged input at an exact plan revision. Offsets and limits count bytes.",
-        Method::InputsAdd => "Add staged input drafts using expected_revision and operation_key. Keep the key and exact arguments after response loss.",
-        Method::InputsEdit => "Edit or reorder one staged input using expected_revision and operation_key. Keep the key and exact arguments after response loss.",
-        Method::InputsDelete => "Delete selected staged input drafts using expected_revision and operation_key. Keep the key and exact arguments after response loss.",
-        Method::InputsSend => "Commit staged inputs through their original Queue or Control owners using expected_revision and operation_key. Acceptance is not Turn completion.",
-        Method::HarnessesPrepare => "Persist a private immutable harness candidate. Keep operation_key and inspect aw_operations_get after uncertainty. This does not resolve executable code or activate an Agent.",
-        Method::HarnessesList => "List the caller's private harness revisions and digests for one Agent (default: the bound origin), including inactive candidates. Continue with next_after; use aw_harnesses_get for a definition.",
-        Method::HarnessesGet => "Read an authorized exact harness candidate and its normalized definition.",
-        Method::HarnessesFork => "Read a harness candidate as an editable local definition, optionally with a proposed name. This creates no persistent draft.",
-        Method::HarnessesDiff => "Compare two authorized exact harness candidates by semantic fields, settings and component dependencies.",
-        Method::HarnessesBinding => "Read the authorized exact native harness binding of an Agent, or explicit null for an unbound Agent. This does not activate or resolve code.",
-        Method::HarnessesForTurn => "Read the harness binding recorded when one exact local Turn was admitted. Null means no recorded binding; it does not assert the Turn ran or name the current selection.",
-        Method::HarnessesActivate => "Activate a compatible prepared candidate through this host's original native Agent owner before the next Turn. Requires idle original execution, the current expected_binding and a stable operation_key. After uncertainty inspect aw_operations_get; do not choose a new key or infer that old work changed.",
-        Method::JobsGet => "Observe one exact Turn and its original result, including unresolved or unattached outcomes.",
-        Method::JobsCancel => "Request cancellation through the original owner. Keep operation_key; applied delivery is not settled completion.",
-        Method::OperationsGet => "Look up original operation custody using the operation_key of an earlier intent.",
-        Method::ObservationsRead => "Read a repeatable, currently authorized Agent or Turn snapshot. Reuse its cursor to detect changes; this is not event history.",
-        Method::ObservationsWatch => "Wait a bounded time for an Agent or Turn snapshot to change. Cancelling this observation never cancels accepted AW work.",
-    };
-    Ok(Tool::new(tool_name(method), description, schema.clone())
+    let schema = aw_control::tool_arguments::schema(method)
+        .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
+    let description = aw_control::tool_arguments::description(method);
+    Ok(Tool::new(tool_name(method), description, schema)
         .with_annotations(ToolAnnotations::new().read_only(!method.is_mutating())))
 }

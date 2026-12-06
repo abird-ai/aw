@@ -2797,6 +2797,107 @@ async fn turn_children_page_uses_original_publications_and_exact_anchor() {
 }
 
 #[tokio::test]
+async fn host_turn_children_recheck_origin_target_and_publication_before_disclosure() {
+    use aw_control::{job_contracts::payload::ListChildrenRequest, TurnRef};
+    use aw_store_api::SessionBackend as _;
+
+    let (store, session, branch, mut agent, _) = setup();
+    agent
+        .prompt("target Turn", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let actor = agent.actor();
+    let target_binding = store.agent_binding(actor, &session.id, &branch.id).unwrap();
+    let target = turn_children_owner(&target_binding);
+    let (origin, branch) = store.create(actor, "caller", binding()).unwrap();
+    let origin = turn_children_owner(&store.agent_binding(actor, &origin.id, &branch.id).unwrap());
+    let viewer = PrincipalId::new("internal:fixture:host-child-viewer").unwrap();
+    let grant = |agent, rights| set_children_view(&store, actor, &viewer, agent, rights);
+    for agent in [&origin, &target] {
+        grant(agent, SessionParticipationPermissions::VIEW_ONLY);
+    }
+    let pager = JobRootPager::new("portable".into()).unwrap();
+    let turn = TurnRef::new(format!("{}/t:1", target.canonical_ref())).unwrap();
+    for name in ["first", "second"] {
+        let job = format!("{}/j:{name}", turn.as_str());
+        store
+            .finite_job_exposure_reserve(actor, &target_binding, pager.generation(), &job, 2)
+            .unwrap();
+        store
+            .finite_job_exposure_publish(actor, &target_binding, pager.generation(), &job)
+            .unwrap();
+    }
+    let host = HostTurnListing {
+        origin_ref: origin.canonical_ref(),
+        target: &target,
+        route: [7; 32],
+        writer_epoch: store
+            .workspace_writer(actor, None, &session.workspace_id)
+            .unwrap()
+            .writer_epoch,
+    };
+    let cancel = CancellationToken::new();
+    let page = |scope, cursor| {
+        pager.host_turn_children_page(
+            &store,
+            &viewer,
+            scope,
+            &ListChildrenRequest {
+                turn: turn.clone(),
+                cursor,
+                limit: 1,
+            },
+            &cancel,
+        )
+    };
+    // Viewing both Agents does not disclose the original history node.
+    assert!(page(host, None).is_err());
+    store
+        .grant(actor, &session.id, &viewer, Some(false))
+        .unwrap();
+    let first = page(host, None).unwrap();
+    let save = first.page.next_cursor.unwrap();
+    let job = first.page.items[0].reference.as_str();
+    assert!(job.ends_with("/j:second"));
+    let verify = |proof, producer| {
+        pager.verify_host_turn_children(
+            &store,
+            &viewer,
+            host,
+            &turn,
+            proof,
+            [(job, producer)],
+            &cancel,
+        )
+    };
+    verify(first.proof, actor.as_str()).unwrap();
+    assert!(verify(first.proof, viewer.as_str()).is_err());
+    assert!(page(
+        HostTurnListing {
+            route: [8; 32],
+            ..host
+        },
+        Some(save.clone())
+    )
+    .is_err());
+    let second = page(host, Some(save.clone())).unwrap();
+    assert!(second.page.items[0].reference.ends_with("/j:first"));
+    assert!(second.page.next_cursor.is_none());
+    // A page already prepared from an authorized read cannot be released after
+    // either endpoint loses View. Regrant starts a new continuation scope.
+    for agent in [&origin, &target] {
+        let current = page(host, None).unwrap();
+        let cursor = current.page.next_cursor.unwrap();
+        grant(agent, SessionParticipationPermissions::default());
+        assert!(verify(current.proof, actor.as_str()).is_err());
+        assert!(page(host, Some(cursor.clone())).is_err());
+        grant(agent, SessionParticipationPermissions::VIEW_ONLY);
+        assert!(page(host, Some(cursor)).is_err());
+        assert_ne!(page(host, None).unwrap().proof, current.proof);
+    }
+}
+
+#[tokio::test]
 async fn agent_children_interleave_original_publications_and_recheck_exact_views() {
     use aw_store_api::SessionBackend as _;
 
@@ -10184,6 +10285,260 @@ fn sqlite_v33_actor_input_admission_survives_owner_restart_without_replay() {
             InputAdmissionState::Prepared
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<()> {
+    use aw_control::experiments::{Arm, ExperimentRef, ExperimentSpec};
+    use aw_store_api::SessionBackend as _;
+    use InputAdmissionState::{Accepted, Dispatching, Prepared};
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let (agent, _, _) = agent();
+    let owner = agent.actor();
+    let origin_binding = create_turn_page_caller(&store, owner);
+    let origin = origin_binding.canonical_ref();
+    let (s, b) = store.create(owner, "guarded cancel", binding())?;
+    let bound = store.agent_binding(owner, &s.id, &b.id)?;
+    let reference = format!(
+        "/d:{}/i:{}/p:{}/a:{}",
+        bound.domain_handle, bound.identity_handle, bound.project_handle, bound.agent_handle
+    );
+    let caller = PrincipalId::new("internal:fixture:guarded-canceller")?;
+    let group = store.create_principal_group(
+        owner,
+        Some(&bound.domain_handle),
+        "Controllers",
+        std::slice::from_ref(&caller),
+    )?;
+    let grant = |control| {
+        let rev = store.agent_get(owner, &reference)?.rev;
+        store.agent_access_set_ref(
+            owner,
+            &reference,
+            &group.reference,
+            Some(AgentPermissions {
+                control,
+                submit: control,
+                ..AgentPermissions::VIEW_ONLY
+            }),
+            rev,
+        )
+    };
+    grant(true)?;
+    store.agent_access_set_ref(
+        owner,
+        origin,
+        &group.reference,
+        Some(AgentPermissions::VIEW_ONLY),
+        store.agent_get(owner, origin)?.rev,
+    )?;
+    let run = ExperimentRef {
+        origin: origin.parse().unwrap(),
+        key: "guarded-cancel-run".parse().unwrap(),
+    };
+    let spec: ExperimentSpec = serde_json::from_value(serde_json::json!({
+        "baseline": {"agent_ref":origin,"revision":"r1","digest":"a".repeat(64),"binding_revision":"1"},
+        "candidate":"r2", "cases":{"digest":"b".repeat(64),"partition":"held_out"},
+        "evaluator":{"role":"evaluator","owner":"independent","id":"score","revision":"one","contract_version":1},
+        "initial_evidence":"0".repeat(64), "model":{"account_id":"local","inference_executor":"here","model":"m"},
+        "case_count":1,"repetitions":1,"parallelism":1,"budget":{
+            "max_model_rounds":12,"max_tool_calls":0,"max_children":8,"max_depth":1,"max_output_bytes":256}
+    }))
+    .unwrap();
+    let AgentSendStart::Prepared(send) = store.paired_send_prepare(
+        &caller,
+        origin,
+        &reference,
+        "test input",
+        &run,
+        &spec,
+        0,
+        Arm::Candidate,
+        0,
+    )?
+    else {
+        panic!("new send unexpectedly replayed")
+    };
+    let epoch = store
+        .workspace_writer(owner, None, &s.workspace_id)?
+        .writer_epoch;
+    store.agent_send_accept(
+        owner,
+        &send,
+        ActorQueueRequest {
+            request_id: send.request_id().into(),
+            session_id: s.id.clone(),
+            branch_id: b.id.clone(),
+            recipient_site: "local".into(),
+            sender: "r9g1a1g1".into(),
+            message_id: 0,
+            writer_epoch: epoch,
+            target: QueueTarget::Auto,
+            priority: 0,
+        },
+    )?;
+    let receiver = "r9g1a2g1";
+    let queue = store
+        .actor_queue_claim_next(owner, &s.id, &b.id, "local", receiver, epoch)?
+        .unwrap();
+    let read_member = || store.paired_member(&caller, origin, &run, 0, Arm::Candidate, 0);
+    let member = read_member()?.unwrap();
+    let turn = format!(
+        "{}/t:{}",
+        member.agent_ref,
+        member.submission.turn_id.unwrap()
+    );
+    let guarded = |key: &str, id: &str| {
+        store.agent_cancel_prepare_for_input_at_member_scope(
+            &caller, origin, &turn, key, id, &member,
+        )
+    };
+    let id = member.submission.request_id.clone();
+    let other = format!("ho_{}", "0".repeat(64));
+    for malformed in [
+        "",
+        &id.replace("ho_", "qi_"),
+        &id[..66],
+        &format!("{id}0"),
+        &format!("ho_{}", "A".repeat(64)),
+        &format!("ho_{}", "g".repeat(64)),
+    ] {
+        assert!(matches!(
+            guarded("cancel", malformed),
+            Err(Error::Protocol(_))
+        ));
+    }
+    let AgentCancelStart::Prepared(wrong) = guarded("cancel", &other)? else {
+        panic!("uncommitted cancellation unexpectedly replayed")
+    };
+    let AgentCancelStart::Prepared(right) = guarded("cancel", &id)? else {
+        panic!("uncommitted cancellation unexpectedly replayed")
+    };
+    assert_eq!(wrong.request_id(), right.request_id());
+
+    // Both preflights name Turn 1; only one names its actual Input.
+    let claim = queue.fact.claim.as_ref().unwrap();
+    let input = ActorInputAdmission {
+        request_id: queued_input_request_id(&s.id, &id),
+        session_id: s.id.clone(),
+        branch_id: b.id.clone(),
+        branch_head: b.head,
+        branch_revision: b.revision,
+        writer_epoch: epoch,
+        turn_id: claim.turn_id,
+        sender: receiver.into(),
+        target: receiver.into(),
+        message_id: claim.message_id,
+        payload_sha256: queue.fact.payload_sha256.clone(),
+        priority: 0,
+        participant: None,
+    };
+    store.actor_input_prepare(owner, input.clone())?;
+    store.actor_input_transition(owner, &input, Prepared, Accepted)?;
+    store.actor_queue_ack(owner, &queue.fact)?;
+    store.actor_input_transition(owner, &input, Accepted, Dispatching)?;
+    let (_, journal) = store.activate(owner, &s.id, &b.id)?;
+    journal
+        .begin(TurnStart {
+            turn_id: input.turn_id,
+            prompt: "test input".into(),
+            identity: agent.default_identity()?,
+        })
+        .await?;
+    let control = ActorControlAdmission {
+        request_id: right.request_id().into(),
+        input_request_id: input.request_id,
+        session_id: s.id.clone(),
+        branch_id: b.id,
+        writer_epoch: epoch,
+        turn_id: input.turn_id,
+        sender: receiver.into(),
+        target: receiver.into(),
+        message_id: claim.message_id + 1,
+        action: ActorControlAction::CancelTurn,
+    };
+    assert!(matches!(
+        store.actor_control_prepare_host(owner, &wrong, control.clone()),
+        Err(Error::Denied(_))
+    ));
+    assert!(store.actor_control_list(owner, &s.id)?.is_empty());
+    assert!(store
+        .host_operation_get(&caller, origin, "cancel")?
+        .is_none());
+    assert!(store.agent_cancel_replay(&right)?.is_none());
+    let before_control = temp.0.join("before-control.db");
+    store.backup(&before_control)?;
+    assert!(matches!(
+        store.actor_control_prepare_host(owner, &right, control.clone())?,
+        HostControlStart::Prepared(_)
+    ));
+    assert!(matches!(guarded("cancel", &id), Err(Error::Conflict(_))));
+    store.actor_control_transition(
+        owner,
+        &control,
+        ActorControlState::Prepared,
+        ActorControlState::Rejected,
+    )?;
+
+    grant(false)?;
+    let AgentCancelStart::Replay(receipt) = guarded("cancel", &id)? else {
+        panic!("terminal cancellation must replay with View only")
+    };
+    assert_eq!(receipt.state, ActorControlState::Rejected);
+    assert!(matches!(
+        store.actor_control_prepare_host(owner, &right, control.clone())?,
+        HostControlStart::Replay(replayed) if replayed == receipt
+    ));
+    assert_eq!(store.agent_cancel_replay(&right)?, Some(receipt));
+    assert!(matches!(guarded("cancel", &other), Err(Error::Conflict(_))));
+    assert!(matches!(
+        store.agent_cancel_replay(&wrong),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.agent_cancel_prepare(&caller, origin, &turn, "cancel", None),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(guarded("fresh", &id), Err(Error::Denied(_))));
+
+    // Same live handle, same claimed Input and Turn, and Control is restored.
+    // Neither the old membership read nor its prepared handoff survives.
+    store.restore_backup(&before_control)?;
+    assert!(matches!(
+        store.host_settled_member(&caller, origin, &run, &spec, &member, "task"),
+        Err(Error::Conflict(
+            "trial roster belongs to another Store generation"
+        ))
+    ));
+    const STALE: &str = "host cancellation Store scope changed";
+    assert!(matches!(
+        guarded("cancel", &id),
+        Err(Error::Conflict(STALE))
+    ));
+    assert!(matches!(
+        store.agent_cancel_replay(&right),
+        Err(Error::Conflict(STALE))
+    ));
+    assert!(matches!(
+        store.actor_control_prepare_host(owner, &right, control),
+        Err(Error::Conflict(STALE))
+    ));
+    assert!(store.actor_control_list(owner, &s.id)?.is_empty());
+    assert!(store
+        .host_operation_get(&caller, origin, "cancel")?
+        .is_none());
+    let current = read_member()?.unwrap();
+    assert_eq!(current.submission.request_id, id);
+    assert!(matches!(
+        store.agent_cancel_prepare_for_input_at_member_scope(
+            &caller, origin, &turn, "cancel", &id, &current,
+        )?,
+        AgentCancelStart::Prepared(_)
+    ));
+    Ok(())
 }
 
 #[cfg(unix)]

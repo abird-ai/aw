@@ -1,14 +1,14 @@
 //! Graph Nodes share the original finite Job's publication and authority.
 use super::{
-    check_scan, on_store_worker,
+    FiniteTraversal, JobsList, ListAnchor, ListOutput, ListRow, check_scan, on_store_worker,
     routed::{ForeignRead, ListObserver},
-    turn_number, FiniteTraversal, JobsList, ListAnchor, ListOutput, ListRow,
+    turn_number,
 };
 use crate::{
+    Error, Result,
     agent_jobs::AgentJobRouter,
     job_host::{FiniteJobProvenance, JobHost},
     job_runtime::{AgentListHost, JobRuntime},
-    Error, Result,
 };
 use aw_agent_core::{ToolContext, ToolOutput};
 use aw_tools::{
@@ -362,6 +362,34 @@ impl JobRuntime {
         page.validate(self.job_list_limit())?;
         if !matches!(ListAnchor::parse(reference)?, ListAnchor::Finite(_, _)) {
             return Err(Error::Denied("expected a finite Job anchor"));
+        }
+        if reference
+            .rsplit('/')
+            .next()
+            .and_then(|segment| segment.strip_prefix("j:"))
+            .is_some_and(aw_control::SourceJobRef::is_source_handle)
+        {
+            let read = self.list_read(ctx, caller).map_err(private_anchor)?;
+            let (epoch, router) = self.list_router_slot().capture()?;
+            let router = router.ok_or(UNAVAILABLE)?;
+            let proof = || {
+                let reference = reference.to_owned();
+                on_store_worker(&router, ctx, move |r, ctx| {
+                    r.source_leaf_version(ctx, &reference)
+                })
+            };
+            let first = read.observe(proof()).await.map_err(private_anchor)?;
+            let result = if page.cursor.is_some() {
+                Err(Error::Denied("a source leaf has no continuation"))
+            } else {
+                ListOutput::new(ctx.result_budget(self.result_limit())?).finish(false)
+            };
+            let current = read.wait(proof()).await.map_err(private_anchor)?;
+            if current != first || self.list_router_slot().capture()?.0 != epoch {
+                return Err(UNAVAILABLE);
+            }
+            read.check_current().map_err(private_anchor)?;
+            return result;
         }
         let target = if JobRef::parse(reference).is_ok() {
             None

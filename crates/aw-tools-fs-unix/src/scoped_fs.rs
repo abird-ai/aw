@@ -20,6 +20,12 @@ use std::{
 };
 
 pub mod capability;
+#[cfg(target_os = "linux")]
+mod directory_watch;
+#[cfg(target_os = "linux")]
+mod watch;
+#[cfg(target_os = "linux")]
+pub use directory_watch::{DirectoryBatch, DirectoryChange, DirectoryWatch};
 mod port;
 pub use port::{MutationGuard, StagedWrite};
 
@@ -571,6 +577,10 @@ impl Root {
     }
 
     pub fn list_with_limit(&self, path: &str, max_entries: usize) -> Result<Listing> {
+        self.list_directory(path, max_entries, false)
+    }
+
+    fn list_directory(&self, path: &str, max_entries: usize, exact_paths: bool) -> Result<Listing> {
         if !path.is_empty() {
             self.ensure_public_path(path)?;
         }
@@ -679,6 +689,11 @@ impl Root {
                 format!("{path}/{name}")
             };
             if joined.len() > 4096 {
+                if exact_paths {
+                    return Err(ScopedError::Limit(
+                        "directory contains a path over the scoped path limit",
+                    ));
+                }
                 incomplete = true;
                 continue;
             }

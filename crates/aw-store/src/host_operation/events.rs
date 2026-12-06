@@ -1,0 +1,680 @@
+//! Keyed Event writes share the original publication/subscription transaction.
+use super::*;
+use crate::EventPublishOutcome;
+use aw_control::events::{
+    EventPublication, EventSubject, PublicationOutcome, PublishEventRequest,
+    SubscribeEventsRequest, SubscriptionUpdate,
+};
+use aw_control::DecimalU64;
+use rusqlite::TransactionBehavior;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct TurnInput {
+    turn: u64,
+    data_digest: String,
+}
+
+enum Change<'a> {
+    Subscribe(&'a SubscribeEventsRequest, Option<&'a str>),
+    Publish(
+        &'a EventSubject,
+        Option<(TurnInput, Option<&'a serde_json::Value>)>,
+    ),
+}
+
+fn publication_fingerprint(subject: &EventSubject, input: Option<&TurnInput>) -> String {
+    match input {
+        None => hash_parts(b"aw-events-publish-v1", &[subject.as_str().as_bytes()]),
+        Some(input) => hash_parts(
+            b"aw-turn-events-publish-v1",
+            &[
+                subject.as_str().as_bytes(),
+                &input.turn.to_be_bytes(),
+                input.data_digest.as_bytes(),
+            ],
+        ),
+    }
+}
+
+impl<'a> Change<'a> {
+    fn identity(&self) -> (HostOperationKind, &'a str, String) {
+        match self {
+            Self::Subscribe(req, _) => (
+                HostOperationKind::EventsSubscribe,
+                req.recipient_ref.as_str(),
+                hash_parts(
+                    if req.once {
+                        b"aw-events-subscribe-once-v1"
+                    } else {
+                        b"aw-events-subscribe-v1"
+                    },
+                    &[
+                        req.recipient_ref.as_str().as_bytes(),
+                        req.subject.as_str().as_bytes(),
+                        &[u8::from(req.enabled)],
+                    ],
+                ),
+            ),
+            Self::Publish(subject, input) => (
+                HostOperationKind::EventsPublish,
+                subject.source_ref(),
+                publication_fingerprint(subject, input.as_ref().map(|(i, _)| i)),
+            ),
+        }
+    }
+
+    fn apply(
+        self,
+        tx: &Connection,
+        caller: &PrincipalId,
+        target: agent_owner::AgentKey<'_>,
+    ) -> Result<Fact> {
+        match self {
+            Self::Subscribe(req, wake) => {
+                let update = match wake {
+                    Some(wake) => SessionStore::subscribe_events_with_wake_in(
+                        tx,
+                        caller,
+                        req.subject.as_str(),
+                        req.recipient_ref.as_str(),
+                        req.enabled,
+                        req.once,
+                        wake,
+                    ),
+                    None => SessionStore::subscribe_events_in(
+                        tx,
+                        caller,
+                        req.subject.as_str(),
+                        req.recipient_ref.as_str(),
+                        req.enabled,
+                        req.once,
+                    ),
+                }?;
+                Ok(Fact::Subscribe(SubscriptionUpdate {
+                    subscription: req.clone(),
+                    changed: update.changed,
+                    generation: update.generation.map(DecimalU64::new),
+                }))
+            }
+            Self::Publish(subject, input) => {
+                let (published, turn) = match input {
+                    Some((input, data)) => (
+                        SessionStore::publish_turn_event_in(
+                            tx,
+                            target,
+                            Some(caller),
+                            input.turn,
+                            subject.event_name(),
+                            data,
+                            None,
+                        )?,
+                        Some(input),
+                    ),
+                    None => (
+                        SessionStore::publish_host_event_in(
+                            tx,
+                            caller,
+                            subject.source_ref(),
+                            subject.event_name(),
+                            None,
+                            None,
+                        )?,
+                        None,
+                    ),
+                };
+                Ok(Fact::Publish(Publication {
+                    subject: subject.clone(),
+                    turn,
+                    outcome: published.0,
+                    manifest: published.1,
+                }))
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Publication {
+    subject: EventSubject,
+    turn: Option<TurnInput>,
+    outcome: EventPublishOutcome,
+    manifest: String,
+}
+impl Publication {
+    fn marker(&self) -> EventPublication {
+        let (rev, outcome) = match &self.outcome {
+            EventPublishOutcome::Published(event) => {
+                (event.event_rev, PublicationOutcome::Published)
+            }
+            EventPublishOutcome::CausalExhausted { event_rev, .. } => {
+                (*event_rev, PublicationOutcome::CausalExhausted)
+            }
+        };
+        EventPublication {
+            subject: self.subject.clone(),
+            event_rev: DecimalU64::new(rev),
+            outcome,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    rename_all = "snake_case",
+    tag = "kind",
+    content = "value",
+    deny_unknown_fields
+)]
+enum Fact {
+    Subscribe(SubscriptionUpdate),
+    Publish(Publication),
+}
+
+impl Fact {
+    fn validate(
+        &self,
+        connection: &Connection,
+        actor: &PrincipalId,
+        locator: &Locator,
+    ) -> Result<()> {
+        let target = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
+        let canonical = agent_owner::canonical_ref(connection, target)?;
+        let valid = match self {
+            Self::Subscribe(update) => {
+                crate::event_subscription::authorize_management(connection, actor, target)?;
+                let (kind, reference, fingerprint) =
+                    Change::Subscribe(&update.subscription, None).identity();
+                update.validate_for(&update.subscription).is_ok()
+                    && kind == locator.kind
+                    && reference == canonical
+                    && fingerprint == locator.fingerprint
+            }
+            Self::Publish(p) => {
+                let permission = if p.turn.is_some() {
+                    AgentPermission::View
+                } else {
+                    AgentPermission::Control
+                };
+                agent_owner::authorize_permission(connection, actor, target, permission)?;
+                if !matches!(
+                    crate::history_owner::authorize_event_manifest_reader(
+                        connection,
+                        actor,
+                        &p.manifest
+                    )?,
+                    crate::history_owner::DisclosureAuthorization::Allow { .. }
+                ) {
+                    return Err(Error::Denied(
+                        "Event publication receipt disclosure is unavailable",
+                    ));
+                }
+                let original_matches = match &p.outcome {
+                    EventPublishOutcome::Published(event) => {
+                        event.subject == p.subject.as_str()
+                            && event.turn == p.turn.as_ref().map(|i| i.turn)
+                    }
+                    EventPublishOutcome::CausalExhausted { .. } => true,
+                };
+                original_matches
+                    && p.marker()
+                        .validate_for(&PublishEventRequest {
+                            subject: p.subject.clone(),
+                        })
+                        .is_ok()
+                    && HostOperationKind::EventsPublish == locator.kind
+                    && p.subject.source_ref() == canonical
+                    && publication_fingerprint(&p.subject, p.turn.as_ref()) == locator.fingerprint
+            }
+        };
+        if !valid {
+            return Err(Error::Storage(
+                "Event receipt differs from its original operation",
+            ));
+        }
+        Ok(())
+    }
+}
+
+const APPLIED: &str = "events.host.applied";
+
+impl SessionStore {
+    pub fn host_events_subscribe(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        key: &str,
+        request: &SubscribeEventsRequest,
+    ) -> Result<SubscriptionUpdate> {
+        self.host_events_subscribe_with_wake(caller, origin_ref, key, request, None)
+    }
+
+    /// A model subscription may carry the invocation's exact, host-issued wake grant.
+    pub fn host_events_subscribe_with_wake(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        key: &str,
+        request: &SubscribeEventsRequest,
+        wake: Option<&str>,
+    ) -> Result<SubscriptionUpdate> {
+        match self.apply_event_change(caller, origin_ref, key, Change::Subscribe(request, wake))? {
+            Fact::Subscribe(update) => Ok(update),
+            _ => Err(Error::Storage("invalid Event subscription receipt")),
+        }
+    }
+
+    pub fn host_events_publish(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        key: &str,
+        request: &PublishEventRequest,
+    ) -> Result<EventPublication> {
+        request
+            .validate()
+            .map_err(|_| Error::Protocol("invalid custom Event marker"))?;
+        match self.apply_event_change(
+            caller,
+            origin_ref,
+            key,
+            Change::Publish(&request.subject, None),
+        )? {
+            Fact::Publish(publication) => Ok(publication.marker()),
+            _ => Err(Error::Storage("invalid Event publication receipt")),
+        }
+    }
+
+    /// Preserves the source Turn's original identity, causal limits, and disclosure.
+    pub fn model_events_publish(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        key: &str,
+        turn: u64,
+        event: &str,
+        data: Option<&serde_json::Value>,
+    ) -> Result<EventPublishOutcome> {
+        let subject = EventSubject::from_resource_ref(origin_ref, event)
+            .map_err(|_| Error::Protocol("invalid custom Event subject"))?;
+        PublishEventRequest {
+            subject: subject.clone(),
+        }
+        .validate()
+        .map_err(|_| Error::Protocol("invalid custom Event name"))?;
+        if let Some(data) = data {
+            crate::event_authority::validate_data(data)?;
+        }
+        let encoded =
+            serde_json::to_vec(&data).map_err(|_| Error::Protocol("invalid custom Event data"))?;
+        let input = TurnInput {
+            turn,
+            data_digest: hash_parts(b"aw-event-data-v1", &[&encoded]),
+        };
+        match self.apply_event_change(
+            caller,
+            origin_ref,
+            key,
+            Change::Publish(&subject, Some((input, data))),
+        )? {
+            Fact::Publish(publication) => Ok(publication.outcome),
+            _ => Err(Error::Storage("invalid Event publication receipt")),
+        }
+    }
+
+    fn apply_event_change(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        key: &str,
+        change: Change<'_>,
+    ) -> Result<Fact> {
+        canonical_target(origin_ref, false)?;
+        let (kind, target, fingerprint) = change.identity();
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let (origin_session, origin_branch, caller_user) =
+            authorized_origin_in(&tx, caller, origin_ref)?;
+        let request_id = operation_request_id(&caller_user, &origin_session, &origin_branch, key)?;
+        let (target_session, target_branch) = agent_owner::key_for_ref(&tx, target)?;
+        let locator = Locator {
+            version: 1,
+            caller_user,
+            origin_branch,
+            request_id,
+            fingerprint,
+            kind,
+            target_session,
+            target_branch,
+            creation: None,
+        };
+        if let Some(existing) = locator_in(&tx, &origin_session, &locator.request_id)? {
+            if existing != locator {
+                return Err(Error::Conflict(
+                    "host operation key was reused with changed semantics",
+                ));
+            }
+            let fact = read_in(&tx, caller, &origin_session, &locator)?;
+            db(tx.commit())?;
+            return Ok(fact);
+        }
+
+        let fact = change.apply(
+            &tx,
+            caller,
+            agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch),
+        )?;
+        audit_with_security_metadata(
+            &tx,
+            &origin_session,
+            caller,
+            APPLIED,
+            serde_json::json!({"request_id": locator.request_id, "fact": fact}),
+            Some(serde_json::json!({"request_id": locator.request_id})),
+        )?;
+        record_locator_in(&tx, &origin_session, caller, &locator)?;
+        db(tx.commit())?;
+        if matches!(&fact, Fact::Publish(p) if matches!(p.outcome, EventPublishOutcome::Published(_)))
+        {
+            self.signal_event_wake();
+        }
+        Ok(fact)
+    }
+}
+
+fn read_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_session: &str,
+    locator: &Locator,
+) -> Result<Fact> {
+    let mut query = db(connection.prepare("SELECT json_extract(data_json,'$.fact') FROM audit WHERE session_id=?1 AND action=?2 AND json_extract(data_json,'$.request_id')=?3 ORDER BY seq LIMIT 2"))?;
+    let mut rows = db(query.query(params![origin_session, APPLIED, locator.request_id]))?;
+    let row = db(rows.next())?.ok_or(Error::Storage("original Event receipt is missing"))?;
+    let fact: Fact = crate::decode(&db(row.get::<_, String>(0))?)?;
+    if db(rows.next())?.is_some() {
+        return Err(Error::Storage("original Event receipt is duplicated"));
+    }
+    fact.validate(connection, caller, locator)?;
+    Ok(fact)
+}
+
+pub(super) fn receipt_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_session: &str,
+    locator: &Locator,
+) -> Result<HostOperationReceipt> {
+    Ok(
+        match read_in(connection, caller, origin_session, locator)? {
+            Fact::Subscribe(update) => HostOperationReceipt::EventsSubscribe(update),
+            Fact::Publish(publication) => HostOperationReceipt::EventsPublish(publication.marker()),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aw_control::{
+        events::{EventPattern, EventSubject},
+        AgentRef,
+    };
+
+    #[test]
+    fn one_shot_admission_survives_restart_and_rearming() {
+        let dir = std::env::temp_dir().join(format!(
+            "aw-event-once-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        aw_platform::ensure_private_dir(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        let actor = PrincipalId::new("local:one-shot").unwrap();
+        let create = |title| {
+            let (s, b) = store
+                .create(
+                    &actor,
+                    title,
+                    crate::SessionBinding {
+                        working_directory: dir.clone(),
+                        tool_root: dir.clone(),
+                        system_prompt: String::new(),
+                        profile_hint: "test".into(),
+                        model_hint: "test".into(),
+                        destination_fingerprint: "0".repeat(64),
+                    },
+                )
+                .unwrap();
+            agent_owner::canonical_ref(
+                &store.connection().unwrap(),
+                agent_owner::AgentKey::new(&s.id, &b.id),
+            )
+            .unwrap()
+        };
+        let recipient = create("recipient");
+        let source = create("source");
+        let subject = EventSubject::from_resource_ref(&source, "#ready").unwrap();
+        let req = SubscribeEventsRequest {
+            recipient_ref: AgentRef::new(&recipient).unwrap(),
+            subject: EventPattern::parse_absolute(subject.as_str()).unwrap(),
+            enabled: true,
+            once: true,
+        };
+        let register = |store: &SessionStore, key| {
+            store
+                .host_events_subscribe(&actor, &recipient, key, &req)
+                .unwrap()
+        };
+        let publish = |store: &SessionStore, key| {
+            store
+                .host_events_publish(
+                    &actor,
+                    &source,
+                    key,
+                    &PublishEventRequest {
+                        subject: subject.clone(),
+                    },
+                )
+                .unwrap()
+        };
+
+        publish(&store, "before");
+        let original = register(&store, "arm");
+        assert!(original.changed);
+        assert!(!register(&store, "redundant-arm").changed);
+        assert_eq!(
+            store
+                .event_subscription_deliver(&recipient, subject.as_str(), 32)
+                .unwrap()
+                .accepted,
+            0
+        );
+        assert!(
+            store
+                .events_subscriptions_list(&actor, &recipient, None, 32)
+                .unwrap()[0]
+                .once
+        );
+        let mut repeat = req.clone();
+        repeat.once = false;
+        assert!(matches!(
+            store.host_events_subscribe(&actor, &recipient, "arm", &repeat),
+            Err(Error::Conflict(_))
+        ));
+        publish(&store, "first");
+        publish(&store, "second");
+        // Failure between inserting the immutable input and finalizing the rule
+        // must roll back both facts. Retrying still gets the original first event.
+        store.connection().unwrap().execute_batch("CREATE TEMP TRIGGER fail_once BEFORE UPDATE OF delivery_id
+            ON event_one_shot_subscriptions BEGIN SELECT RAISE(ABORT, 'simulated admission crash'); END;").unwrap();
+        assert!(store
+            .event_subscription_deliver(&recipient, subject.as_str(), 32)
+            .is_err());
+        store
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_once")
+            .unwrap();
+        let first = store
+            .event_subscription_deliver(&recipient, subject.as_str(), 32)
+            .unwrap();
+        assert_eq!(first.accepted, 1);
+        assert!(!first.more);
+        assert!(store
+            .events_subscriptions_list(&actor, &recipient, None, 32)
+            .unwrap()
+            .is_empty());
+        drop(store);
+
+        // No actor queue signal or cursor was saved by the caller.
+        let store = SessionStore::open(&dir).unwrap();
+        assert_eq!(register(&store, "arm"), original);
+        assert_eq!(
+            store
+                .event_subscription_deliver(&recipient, subject.as_str(), 32)
+                .unwrap()
+                .accepted,
+            0
+        );
+        let rearmed = register(&store, "rearm");
+        assert_eq!(rearmed.generation.unwrap().get(), 2);
+        let first_rule = store
+            .event_wake_rules(&actor, &recipient, None, 1)
+            .unwrap()
+            .remove(0);
+        assert_eq!(first_rule.state, crate::EventSubscriptionState::Fulfilled);
+        assert_eq!(first_rule.generation, 1);
+        assert!(!store.deliver_event_wake(&first_rule, 32).unwrap().more);
+        let second_rule = store
+            .event_wake_rules(
+                &actor,
+                &recipient,
+                Some((&first_rule.subject, first_rule.generation)),
+                1,
+            )
+            .unwrap()
+            .remove(0);
+        assert_eq!(second_rule.generation, 2);
+        assert_eq!(second_rule.state, crate::EventSubscriptionState::Active);
+        let (ready, _) = store
+            .pending_event_wakes(&actor, &first_rule, 0, 32)
+            .unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].delivery_id, first.ready_inputs[0]);
+        let mut wrong_grant = first_rule;
+        wrong_grant.authority_ref = "unrelated".into();
+        assert!(store
+            .pending_event_wakes(&actor, &wrong_grant, 0, 32)
+            .unwrap()
+            .0
+            .is_empty());
+        assert_eq!(
+            store
+                .event_subscription_deliver(&recipient, subject.as_str(), 32)
+                .unwrap()
+                .accepted,
+            0
+        );
+        publish(&store, "third");
+        assert_eq!(
+            store
+                .event_subscription_deliver(&recipient, subject.as_str(), 32)
+                .unwrap()
+                .accepted,
+            1
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keyed_event_replay_preserves_original_selection_and_publication() {
+        let store = SessionStore::in_memory().unwrap();
+        let caller = PrincipalId::new("local:events").unwrap();
+        let (session, branch) = store
+            .create(
+                &caller,
+                "events",
+                crate::SessionBinding {
+                    working_directory: "/tmp".into(),
+                    tool_root: "/tmp".into(),
+                    system_prompt: String::new(),
+                    profile_hint: "test".into(),
+                    model_hint: "test".into(),
+                    destination_fingerprint: "0".repeat(64),
+                },
+            )
+            .unwrap();
+        let origin = agent_owner::canonical_ref(
+            &store.connection().unwrap(),
+            agent_owner::AgentKey::new(&session.id, &branch.id),
+        )
+        .unwrap();
+        let subject = EventSubject::from_resource_ref(&origin, "#ready").unwrap();
+        let mut subscribe = SubscribeEventsRequest {
+            recipient_ref: AgentRef::new(&origin).unwrap(),
+            subject: EventPattern::parse_absolute(subject.as_str()).unwrap(),
+            enabled: true,
+            once: false,
+        };
+        let lookup = |key| {
+            store
+                .host_operation_get(&caller, &origin, key)
+                .unwrap()
+                .unwrap()
+        };
+        let original = store
+            .host_events_subscribe(&caller, &origin, "enable", &subscribe)
+            .unwrap();
+        assert!(original.changed);
+        subscribe.enabled = false;
+        assert!(
+            store
+                .host_events_subscribe(&caller, &origin, "disable", &subscribe)
+                .unwrap()
+                .changed
+        );
+        assert!(matches!(
+            store.host_events_subscribe(&caller, &origin, "enable", &subscribe),
+            Err(Error::Conflict(_))
+        ));
+        subscribe.enabled = true;
+        assert_eq!(
+            store
+                .host_events_subscribe(&caller, &origin, "enable", &subscribe)
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            lookup("enable"),
+            HostOperationReceipt::EventsSubscribe(original)
+        );
+        assert!(store
+            .events_subscriptions_list(&caller, &origin, None, 8)
+            .unwrap()
+            .is_empty());
+        let publish = PublishEventRequest { subject };
+        assert!(matches!(
+            store.host_events_publish(&caller, &origin, "enable", &publish),
+            Err(Error::Conflict(_))
+        ));
+        let first = store
+            .host_events_publish(&caller, &origin, "first", &publish)
+            .unwrap();
+        let second = store
+            .host_events_publish(&caller, &origin, "second", &publish)
+            .unwrap();
+        assert_eq!(second.event_rev.get(), first.event_rev.get() + 1);
+        assert_eq!(
+            store
+                .host_events_publish(&caller, &origin, "first", &publish)
+                .unwrap(),
+            first
+        );
+        assert_eq!(lookup("first"), HostOperationReceipt::EventsPublish(first));
+        let third = store
+            .host_events_publish(&caller, &origin, "third", &publish)
+            .unwrap();
+        assert_eq!(third.event_rev.get(), second.event_rev.get() + 1);
+    }
+}

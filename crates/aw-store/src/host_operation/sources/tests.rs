@@ -1,0 +1,501 @@
+use super::*;
+use crate::{EventReadAfter, EventReadOutcome};
+use aw_agent_core::{
+    AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, TurnJournal, TurnStart,
+};
+use aw_store_api::SessionBinding;
+use std::path::PathBuf;
+
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct SourceFixture {
+    dir: Temp,
+    store: SessionStore,
+    actor: PrincipalId,
+    session: String,
+    branch: String,
+    origin: String,
+    turn: String,
+}
+impl SourceFixture {
+    fn new() -> Self {
+        let dir = Temp(std::env::temp_dir().join(crate::id("aw-finite-source").unwrap()));
+        aw_platform::ensure_private_dir(&dir.0).unwrap();
+        let store = SessionStore::open(&dir.0).unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let (s, b) = store
+            .create(
+                &actor,
+                "source owner",
+                SessionBinding {
+                    working_directory: dir.0.clone(),
+                    tool_root: dir.0.clone(),
+                    system_prompt: String::new(),
+                    model_hint: "model".into(),
+                    profile_hint: "fixture".into(),
+                    destination_fingerprint: "0".repeat(64),
+                },
+            )
+            .unwrap();
+        let agent = agent_owner::AgentKey::new(&s.id, &b.id);
+        let origin = agent_owner::canonical_ref(&store.connection().unwrap(), agent).unwrap();
+        let turn = format!("{origin}/t:1");
+        Self {
+            dir,
+            store,
+            actor,
+            session: s.id,
+            branch: b.id,
+            origin,
+            turn,
+        }
+    }
+
+    async fn begin_turn(&self) -> crate::SessionHandle {
+        let (_, journal) = self
+            .store
+            .activate(&self.actor, &self.session, &self.branch)
+            .unwrap();
+        journal
+            .begin(TurnStart {
+                turn_id: 1,
+                prompt: "register a source Job".into(),
+                identity: InvocationIdentity {
+                    actor: self.actor.clone(),
+                    account_id: "local".into(),
+                    account_owner: AccountOwner::User(self.actor.clone()),
+                    payer: BillingOwner::User(self.actor.clone()),
+                    credential_custody: CredentialCustody::UserDevice("local".into()),
+                    credential_version: None,
+                    inference_executor: "local".into(),
+                    model: "model".into(),
+                    grant_revision: 1,
+                },
+            })
+            .await
+            .unwrap();
+        journal
+    }
+}
+
+#[tokio::test]
+async fn finite_sources_recover_after_restart_and_admit_one_prearmed_input() {
+    let fixture = SourceFixture::new();
+    let due = SourceCondition::Alarm { at: 0 };
+    assert!(fixture
+        .store
+        .source_job_register(
+            &fixture.actor,
+            &fixture.origin,
+            "timer",
+            &fixture.turn,
+            &due,
+            None,
+            None
+        )
+        .is_err());
+    let journal = fixture.begin_turn().await;
+    let SourceFixture {
+        dir,
+        store,
+        actor,
+        session,
+        branch,
+        origin,
+        turn,
+    } = fixture;
+    let access = agent_owner::authorize_permission(
+        &store.connection().unwrap(),
+        &actor,
+        agent_owner::AgentKey::new(&session, &branch),
+        AgentPermission::Control,
+    )
+    .unwrap();
+    let authority = "jwa_finite_source_test";
+    store
+        .store_agent_job_wake_admission(crate::AgentJobWakeAdmission {
+            recipient_ref: origin.clone(),
+            actor: actor.as_str().into(),
+            authority_ref: authority.into(),
+            session_id: session,
+            membership_epoch: access.grant_revision,
+            audience_epoch: access.acl_revision,
+            owner: access.owner,
+            access_generation: access.access_generation,
+            tool_name: "constructor_wake".into(),
+            source_kind: "host".into(),
+            source_id: "trusted".into(),
+            source_epoch: 1,
+            execution_site: "local".into(),
+            visible: false,
+            registry_revision: None,
+            authority_revision: 1,
+            effect: "control".into(),
+        })
+        .unwrap();
+    let reg = store
+        .source_job_register(&actor, &origin, "timer", &turn, &due, Some(authority), None)
+        .unwrap();
+    assert_eq!(
+        reg,
+        store
+            .source_job_register(&actor, &origin, "timer", &turn, &due, Some(authority), None)
+            .unwrap()
+    );
+    assert!(store
+        .source_job_register(
+            &actor,
+            &origin,
+            "timer",
+            &turn,
+            &SourceCondition::Alarm { at: 1 },
+            Some(authority),
+            None
+        )
+        .is_err());
+    assert_eq!(
+        store.host_operation_get(&actor, &origin, "timer").unwrap(),
+        Some(HostOperationReceipt::SourceRegister(reg.clone()))
+    );
+    let subject =
+        aw_control::events::EventSubject::from_resource_ref(&reg.job_ref, "settled").unwrap();
+    let EventReadOutcome::Page(baseline) = store
+        .events_read_page(&actor, subject.as_str(), EventReadAfter::Now, 8)
+        .unwrap()
+    else {
+        panic!("expected baseline")
+    };
+    drop(journal);
+    drop(store);
+    let store = SessionStore::open(&dir.0).unwrap();
+    let encoded: String = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT condition_json FROM durable_source_jobs WHERE job_ref=?1",
+            [&reg.job_ref],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(encoded, r#"{"kind":"clock_at","unix_ms":"0"}"#);
+    assert_eq!(
+        store
+            .source_job_register(&actor, &origin, "timer", &turn, &due, Some(authority), None)
+            .unwrap(),
+        reg
+    );
+    assert_eq!(store.source_jobs_tick(&actor, &origin, 8).unwrap(), 1);
+    assert_eq!(store.source_jobs_tick(&actor, &origin, 8).unwrap(), 0);
+    let done = store
+        .source_job_get(&actor, &origin, &reg.job_ref)
+        .unwrap()
+        .unwrap();
+    assert_eq!((done.state, done.version), (SourceJobState::Completed, 2));
+    let EventReadOutcome::Page(settled) = store
+        .events_read_page(
+            &actor,
+            subject.as_str(),
+            EventReadAfter::Checkpoint(baseline.next),
+            8,
+        )
+        .unwrap()
+    else {
+        panic!("expected page")
+    };
+    assert_eq!(settled.events.len(), 1);
+    let delivery = store
+        .event_subscription_deliver(&origin, subject.as_str(), 8)
+        .unwrap();
+    assert_eq!(delivery.accepted, 1);
+    assert_eq!(
+        store
+            .event_subscription_deliver(&origin, subject.as_str(), 8)
+            .unwrap()
+            .accepted,
+        0
+    );
+    let future = store
+        .source_job_register(
+            &actor,
+            &origin,
+            "later",
+            &turn,
+            &SourceCondition::Alarm {
+                at: 4_000_000_000_000,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let (request_id, cancelled) = store
+        .source_job_cancel(&actor, &origin, &future.job_ref, "cancel", Some(1))
+        .unwrap();
+    assert_eq!(
+        (cancelled.state, cancelled.version),
+        (SourceJobState::Cancelled, 2)
+    );
+    assert_eq!(
+        store.host_operation_get(&actor, &origin, "cancel").unwrap(),
+        Some(HostOperationReceipt::SourceCancel {
+            request_id,
+            job: cancelled
+        })
+    );
+    assert!(store
+        .source_job_cancel(&actor, &origin, &reg.job_ref, "cancel", None)
+        .is_err());
+}
+
+#[tokio::test]
+async fn file_changes_replay_after_restart_and_protect_detail_during_delivery() {
+    let fixture = SourceFixture::new();
+    let journal = fixture.begin_turn().await;
+    let SourceFixture {
+        dir,
+        store,
+        actor,
+        session,
+        origin,
+        turn,
+        ..
+    } = fixture;
+    // The file producer can commit an occurrence before its caller has saved the receipt.
+    use aw_control::sources::{FileChange, FileChangeKind, FileChanges};
+    let binding = [7; 32];
+    let files = SourceCondition::Changes(FileChanges::new("src", [FileChangeKind::Create]));
+    let start = std::sync::Barrier::new(2);
+    let register = || {
+        start.wait();
+        store
+            .source_job_register_with_status(
+                &actor,
+                &origin,
+                "files",
+                &turn,
+                &files,
+                None,
+                Some(&binding),
+            )
+            .unwrap()
+    };
+    let ((file, first_created), (other, second_created)) = std::thread::scope(|scope| {
+        let first = scope.spawn(register);
+        let second = register();
+        (first.join().unwrap(), second)
+    });
+    assert_eq!(file, other);
+    assert_ne!(first_created, second_created);
+    let stream = file.stream.as_ref().unwrap();
+    let changes = [
+        FileChange::Create {
+            path: "private.rs".into(),
+        },
+        FileChange::RescanRequired {},
+    ];
+    // A later filtered item rolls back earlier markers and detail in the same batch.
+    let rejected = [
+        changes[0].clone(),
+        FileChange::Modify {
+            path: "hidden".into(),
+        },
+    ];
+    assert!(store
+        .append_file_changes(&actor, &origin, &file.job_ref, &binding, &rejected)
+        .is_err());
+    store
+        .events_subscribe(&actor, stream.subject.as_str(), &origin, true)
+        .unwrap();
+    store
+        .append_file_changes(&actor, &origin, &file.job_ref, &binding, &changes)
+        .unwrap();
+    drop(journal);
+    drop(store);
+    let store = SessionStore::open(&dir.0).unwrap();
+    assert_eq!(
+        store
+            .source_job_register_with_status(
+                &actor,
+                &origin,
+                "files",
+                &turn,
+                &files,
+                None,
+                Some(&binding)
+            )
+            .unwrap(),
+        (file.clone(), false)
+    );
+    assert_eq!(
+        store.host_operation_get(&actor, &origin, "files").unwrap(),
+        Some(HostOperationReceipt::SourceRegister(file.clone()))
+    );
+    let read = || {
+        store.host_events_read(
+            &actor,
+            &origin,
+            stream.subject.as_str(),
+            EventReadAfter::Checkpoint(stream.after.as_str().into()),
+            8,
+            0,
+        )
+    };
+    let EventReadOutcome::Page(page) = read().await.unwrap() else {
+        panic!("missing file changes")
+    };
+    let EventReadOutcome::Page(replay) = read().await.unwrap() else {
+        panic!("file change replay failed")
+    };
+    assert_eq!(page.events, replay.events);
+    assert_eq!(page.events.len(), changes.len());
+    assert!(page.events.iter().all(|e| e.data.is_none()));
+    let mut facts: Vec<_> = page
+        .events
+        .into_iter()
+        .map(|e| aw_control::events::EventFact {
+            id: e.id,
+            subject: stream.subject.clone(),
+            event_rev: e.event_rev.into(),
+            data: None,
+        })
+        .collect();
+    store
+        .project_file_change_details(&actor, &origin, &[1; 32], &mut facts)
+        .unwrap();
+    assert!(facts.iter().all(|e| e.data.is_none()));
+    store
+        .project_file_change_details(&actor, &origin, &binding, &mut facts)
+        .unwrap();
+    assert_eq!(
+        facts
+            .iter()
+            .map(|e| e.data.clone().unwrap())
+            .collect::<Vec<_>>(),
+        changes
+            .clone()
+            .map(aw_control::events::EventData::FileChange)
+    );
+    let delivered = store
+        .event_subscription_deliver(&origin, stream.subject.as_str(), 8)
+        .unwrap();
+    assert_eq!(delivered.accepted, changes.len());
+    let leaked: u64 = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM agent_event_inputs WHERE source_ref=?1 AND data_json IS NOT NULL",
+            [&file.job_ref],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaked, 0);
+    store
+        .fail_file_source_job(&actor, &origin, &file.job_ref, &binding)
+        .unwrap();
+    let failed = store
+        .source_job_get(&actor, &origin, &file.job_ref)
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.state, SourceJobState::Failed);
+    assert!(store
+        .append_file_changes(&actor, &origin, &file.job_ref, &binding, &changes)
+        .is_err());
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1
+         WHERE workspace_id=(SELECT workspace_id FROM sessions WHERE id=?1)",
+            [session],
+        )
+        .unwrap();
+    store
+        .project_file_change_details(&actor, &origin, &binding, &mut facts)
+        .unwrap();
+    assert!(facts.iter().all(|e| e.data.is_none()));
+}
+
+#[test]
+fn continuous_source_schema_preserves_existing_registrations_and_cancellations() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE sessions(id TEXT PRIMARY KEY);
+         CREATE TABLE branches(id TEXT PRIMARY KEY);
+         CREATE TABLE commit_log(event_id TEXT PRIMARY KEY);
+         INSERT INTO sessions VALUES('s');
+         INSERT INTO branches VALUES('b');",
+    )
+    .unwrap();
+    db.execute_batch(include_str!(
+        "../../../migrations/074_durable_source_jobs.sql"
+    ))
+    .unwrap();
+    db.execute_batch(
+        r#"INSERT INTO durable_source_jobs VALUES(
+              'job','turn','origin','s','b',1,'caller','key','{"kind":"clock_at","unix_ms":"0"}',
+              0,NULL,zeroblob(32),1,NULL,'cancelled',2);
+           INSERT INTO durable_source_cancellations VALUES('cancel','job');"#,
+    )
+    .unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute_batch(include_str!(
+        "../../../migrations/076_continuous_file_sources.sql"
+    ))
+    .unwrap();
+    tx.commit().unwrap();
+    let row: (String, String, Option<String>) = db
+        .query_row(
+            "SELECT j.create_request,j.state,j.start_checkpoint FROM durable_source_jobs j
+         JOIN durable_source_cancellations c USING(job_ref) WHERE c.request_id='cancel'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row, ("key".into(), "cancelled".into(), None));
+    let clean: bool = db
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(clean);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn source_state_directory_exclusion_survives_rename_and_replacement() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = Temp(std::env::temp_dir().join(crate::id("aw-source-state").unwrap()));
+    aw_platform::ensure_private_dir(&dir.0).unwrap();
+    let path = dir.0.join("state");
+    aw_platform::ensure_private_dir(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let initial = aw_platform::pin_private_directory(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = SessionStore::open(&path).unwrap();
+    let original = initial.metadata().unwrap();
+    std::fs::rename(&path, dir.0.join("relocated")).unwrap();
+    aw_platform::ensure_private_dir(&path).unwrap();
+    let pinned = store
+        .source_state_directory()
+        .unwrap()
+        .unwrap()
+        .metadata()
+        .unwrap();
+    assert_eq!(
+        (pinned.dev(), pinned.ino()),
+        (original.dev(), original.ino())
+    );
+    assert_ne!(pinned.ino(), std::fs::metadata(path).unwrap().ino());
+    assert!(SessionStore::in_memory()
+        .unwrap()
+        .source_state_directory()
+        .unwrap()
+        .is_none());
+}
