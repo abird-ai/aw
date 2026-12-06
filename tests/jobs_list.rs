@@ -63,6 +63,18 @@ impl Drop for Temp {
     }
 }
 
+#[cfg(unix)]
+fn bash_executable() -> Option<PathBuf> {
+    std::env::var_os("AW_BASH")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from))
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join("bash"))
+                .find(|path| path.is_file())
+        })
+}
+
 struct Script {
     step: AtomicUsize,
     constructors: Vec<(&'static str, Value)>,
@@ -2430,6 +2442,10 @@ async fn admitted_native_list_pages_children_of_the_original_foreign_live_agent(
 mod attached_control;
 
 #[cfg(all(unix, feature = "client", feature = "mcp-server"))]
+#[path = "jobs_list/cancel.rs"]
+mod cancel;
+
+#[cfg(all(unix, feature = "client", feature = "mcp-server"))]
 #[tokio::test]
 async fn attached_client_and_mcp_resume_the_same_finite_turn_page() {
     use aw_control::{
@@ -3359,14 +3375,7 @@ async fn queued_process_settles_between_turns() {
     let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
     let mut tools = LocalToolOptions::new(&root.0, ToolMode::Trusted);
     tools.selected_tools = vec!["bash".into(), "jobs_read".into()];
-    tools.bash = std::env::var_os("AW_BASH")
-        .map(PathBuf::from)
-        .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from))
-        .or_else(|| {
-            std::env::split_paths(&std::env::var_os("PATH")?)
-                .map(|dir| dir.join("bash"))
-                .find(|path| path.is_file())
-        });
+    tools.bash = bash_executable();
     tools.agent_jobs.replace(router.clone()).unwrap();
     // Bound the command even when an assertion fails before the gate opens.
     let script = Script::with_calls(vec![(

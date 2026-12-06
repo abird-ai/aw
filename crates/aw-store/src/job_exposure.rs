@@ -7,6 +7,7 @@
 //! JobManager.
 
 mod pager;
+pub(crate) use pager::original_publication;
 pub use pager::{
     HostTurnListing, JobRootPager, PreparedRootPage, PreparedTurnTimeline, TurnPageDecision,
     TurnTimelineItem, TurnTimelinePage,

@@ -52,7 +52,7 @@ fn check_cancelled(cancel: &CancellationToken, causal: Option<&CancellationToken
 
 /// Point lookups only: the projection identifies the reservation, not when it
 /// was published. Verify the original event pair before using either position.
-fn original_publication(
+pub(crate) fn original_publication(
     tx: &rusqlite::Transaction<'_>,
     initiating_actor: &str,
     binding: &AgentBindingInfo,

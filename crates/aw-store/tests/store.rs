@@ -2901,6 +2901,79 @@ async fn host_turn_children_recheck_origin_target_and_publication_before_disclos
         assert_ne!(new_proof, current.proof);
         assert_eq!(page(host, None).unwrap().proof, new_proof);
     }
+
+    // A claim can outlive its writer. Neither the returned writer nor a replay
+    // after the interrupted effect window may send a cancellation a second time.
+    let root = aw_control::FiniteRef::try_from(job.to_owned()).unwrap();
+    let claim = |key: &str, epoch| {
+        store.finite_cancel_claim(
+            actor,
+            target.canonical_ref(),
+            key,
+            &root,
+            None,
+            epoch,
+            pager.generation(),
+        )
+    };
+    let uncertain = "lost-finite-cancel-outcome";
+    assert!(matches!(
+        store.finite_cancel_claim(
+            actor,
+            target.canonical_ref(),
+            uncertain,
+            &root,
+            Some(0),
+            host.writer_epoch,
+            pager.generation()
+        ),
+        Err(Error::Protocol(_))
+    ));
+    let FiniteCancelClaim::Fresh(held) = claim(uncertain, host.writer_epoch).unwrap() else {
+        panic!("expected a fresh finite claim")
+    };
+    assert!(held
+        .apply(|| Err(Error::Transport("lost owner outcome")))
+        .is_err());
+    let FiniteCancelClaim::Replay(recovered) = claim(uncertain, host.writer_epoch).unwrap() else {
+        panic!("uncertain native operation was readmitted")
+    };
+    assert_eq!(recovered.state, aw_control::ControlState::Unknown);
+    let key = "interrupted-finite-cancel";
+    let FiniteCancelClaim::Fresh(prepared) = claim(key, host.writer_epoch).unwrap() else {
+        panic!("expected the original claim")
+    };
+    let writer = store
+        .workspace_writer(actor, None, &session.workspace_id)
+        .unwrap();
+    let transfer = |epoch, node: &str| {
+        store
+            .failover_workspace_writer(
+                actor,
+                None,
+                &session.workspace_id,
+                epoch,
+                node,
+                "test_transfer",
+            )
+            .unwrap()
+            .writer_epoch
+    };
+    let remote = transfer(host.writer_epoch, &routed_writer_peer(&store, actor));
+    let returned = transfer(remote, &writer.writer_node_id);
+    assert!(prepared
+        .apply(|| panic!("retired writer reached the effect"))
+        .is_err());
+    let FiniteCancelClaim::Replay(receipt) = claim(key, returned).unwrap() else {
+        panic!("unresolved original effect was readmitted")
+    };
+    assert_eq!(receipt.state, aw_control::ControlState::Unknown);
+    assert_eq!(
+        store
+            .host_operation_get(actor, target.canonical_ref(), key)
+            .unwrap(),
+        Some(HostOperationReceipt::FiniteCancel(receipt))
+    );
 }
 
 #[tokio::test]

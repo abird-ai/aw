@@ -360,19 +360,64 @@ impl AgentSessionController {
     pub fn verify_current_binding(&self) -> Result<()> {
         self.verify_writer_fence()?;
         self.with_runtime(|runtime| {
-            let actor = runtime.actor(&self.principal, self.actor, self.writer_epoch)?;
-            if !matches!(
-                actor.state,
-                aw_agent_kernel::actor::ActorState::Running
-                    | aw_agent_kernel::actor::ActorState::Waiting
-            ) {
-                return Err(Error::Denied("RPC Actor generation is not an active owner"));
-            }
-            runtime.envelope(&self.principal, self.actor, self.writer_epoch)?;
+            self.active_envelope(runtime)?;
             runtime.session_binding(&self.principal, self.actor, self.writer_epoch)?;
             Ok(())
         })
     }
+    fn active_envelope<'r>(
+        &self,
+        runtime: &'r HostRuntime,
+    ) -> Result<&'r aw_agent_kernel::envelope::Envelope> {
+        let actor = runtime.actor(&self.principal, self.actor, self.writer_epoch)?;
+        if !matches!(actor.state, ActorState::Running | ActorState::Waiting) {
+            return Err(Error::Denied("RPC Actor generation is not an active owner"));
+        }
+        runtime.envelope(&self.principal, self.actor, self.writer_epoch)
+    }
+
+    /// Serialize one attached host effect with replacement or revocation of
+    /// its original Actor. The caller fences ToolPolicy and the durable writer
+    /// through the synchronous commit, which must not re-enter this controller.
+    pub fn with_bound_tool_commit<T>(
+        &self,
+        principal: &PrincipalId,
+        owner: &AgentExecutionBinding,
+        binding: &ToolBindingSnapshot,
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if principal != &self.principal
+            || self.writer_epoch.is_none()
+            || self.writer_fence.is_none()
+        {
+            return Err(Error::Denied(
+                "attached tool control requires its original writer and principal",
+            ));
+        }
+        self.verify_writer_fence()?;
+        let runtime = self.runtime.try_lock().map_err(|err| match err {
+            TryLockError::WouldBlock => Error::Conflict("Actor runtime busy"),
+            TryLockError::Poisoned(_) => Error::Storage("Actor runtime lock poisoned"),
+        })?;
+        let envelope = self.active_envelope(&runtime)?;
+        let session = runtime.session_binding(principal, self.actor, self.writer_epoch)?;
+        if session.session_id() != owner.session_id()
+            || envelope.actor() != principal.as_str()
+            || envelope.site() != binding.execution_site
+            || !crate::tool::envelope_permits_tool(
+                envelope,
+                &binding.name,
+                &binding.source,
+                &binding.effect,
+            )
+        {
+            return Err(Error::Denied(
+                "attached Actor lacks the bound tool authority",
+            ));
+        }
+        commit()
+    }
+
     /// Host-only pre-admission validation. This checks current exact Actor
     /// Envelope and real Agent journal; it never mints a Session/tool grant.
     pub fn validate_agent_binding(&self, agent: &Agent) -> Result<()> {

@@ -115,10 +115,14 @@ impl Method {
         }
     }
 
-    /// Input schema restricted to targets supported by the bound endpoint.
+    /// Input schema supported by method-level discovery. A bound exporter with
+    /// the original finite cancellation capability can offer the full cancel schema.
     pub fn params_schema_for(self, capabilities: &Capabilities) -> Value {
         let mut schema = self.params_schema();
-        if self == Self::JobsGet && !capabilities.supports(Self::JobsList) {
+        // Method discovery alone cannot attest a bound finite cancellation grant.
+        if self == Self::JobsCancel
+            || self == Self::JobsGet && !capabilities.supports(Self::JobsList)
+        {
             schema["properties"]["ref"]["not"] =
                 finite_root_ref(&mut SchemaGenerator::default()).to_value();
         }

@@ -478,9 +478,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
-    /// Request cancellation of an exact Turn or a durable source job.
+    /// Request cancellation of an exact Turn, a durable source, or a listed finite Job root.
     ///
-    /// Applied acknowledges a control request; it is not proof of terminal work.
+    /// Recover a lost response with `operation` on the same origin. Applied
+    /// acknowledges the control request. Observe settlement with `jobs_get`.
     pub async fn jobs_cancel(
         &mut self,
         operation_key: OperationKey,

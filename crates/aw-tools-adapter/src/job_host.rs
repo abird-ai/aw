@@ -287,8 +287,77 @@ impl PreparedCancelControl<'_> {
         // Subscription holds transition_gate before checking authority. Never
         // wait for it while an outer Tool/Actor authority fence is held.
         let _transition = self.host.try_transition()?;
-        let before = self
+        match self
             .host
+            .commit_cancel_intent(id, expected_revision, committed)?
+        {
+            CancelIntentOutcome::Unchanged(before) => Ok((false, before)),
+            CancelIntentOutcome::Accepted => {
+                let after = self
+                    .host
+                    .manager
+                    .get(id)
+                    .map_err(|_| Error::Transport(CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE))?;
+                Ok((true, after))
+            }
+        }
+    }
+}
+
+enum CancelIntentOutcome {
+    Unchanged(Snapshot),
+    Accepted,
+}
+
+/// One synchronous, original-manager cancellation. Only available inside the
+/// registration and control fences held by the attached host.
+pub struct FiniteCancelIntent<'a> {
+    host: &'a JobHost,
+    id: &'a str,
+    runner: Option<&'a aw_agent_core::CancellationToken>,
+}
+
+impl FiniteCancelIntent<'_> {
+    pub fn apply(self, expected_revision: Option<u64>) -> Result<bool> {
+        let outcome = self
+            .host
+            .commit_cancel_intent(self.id, expected_revision, || {
+                if let Some(runner) = self.runner {
+                    runner.cancel();
+                }
+            })?;
+        Ok(matches!(outcome, CancelIntentOutcome::Accepted))
+    }
+}
+
+impl JobHost {
+    pub(crate) fn with_cancel_intent<T>(
+        &self,
+        id: &str,
+        runner: Option<&aw_agent_core::CancellationToken>,
+        apply: impl FnOnce(FiniteCancelIntent<'_>) -> Result<T>,
+    ) -> Result<T> {
+        // Contention precedes the caller's durable claim, so the same key can retry.
+        let _control = self
+            .control_gate
+            .try_lock()
+            .map_err(|_| Error::Conflict("Job control is busy; retry cancellation"))?;
+        let _transition = self.try_transition()?;
+        apply(FiniteCancelIntent {
+            host: self,
+            id,
+            runner,
+        })
+    }
+
+    /// Called only under the original control and transition guards.
+    fn commit_cancel_intent(
+        &self,
+        id: &str,
+        expected_revision: Option<u64>,
+        committed: impl FnOnce(),
+    ) -> Result<CancelIntentOutcome> {
+        let before = self
             .manager
             .get(id)
             .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
@@ -301,30 +370,23 @@ impl PreparedCancelControl<'_> {
             ));
         }
         if before.lifecycle != aw_tools::filesystem::job::Lifecycle::Running {
-            return Ok((false, before));
+            return Ok(CancelIntentOutcome::Unchanged(before));
         }
-        self.host
-            .manager
+        self.manager
             .compare_and_bump_revision(id, expected_revision)
             .map_err(|_| Error::Conflict("stale Job revision"))?;
         // The public revision is already reserved. Every later failure must
         // preserve uncertainty rather than claim a proven no-effect refusal.
-        let sequence = self.host.transition_sequence(id).map_err(|_| {
+        let sequence = self.transition_sequence(id).map_err(|_| {
             Error::Transport("Job cancellation outcome uncertain; inspect before retry")
         })?;
-        self.host
-            .manager
+        self.manager
             .cancel(id, sequence, |_, _| Ok(()))
             .map_err(|_| {
                 Error::Transport("Job cancellation outcome uncertain; inspect before retry")
             })?;
         committed();
-        let after = self
-            .host
-            .manager
-            .get(id)
-            .map_err(|_| Error::Transport(CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE))?;
-        Ok((true, after))
+        Ok(CancelIntentOutcome::Accepted)
     }
 }
 

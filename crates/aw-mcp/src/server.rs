@@ -134,6 +134,7 @@ impl ExportProfile {
 pub struct ControlServer<R: ?Sized> {
     control: Arc<Control<R>>,
     profile: ExportProfile,
+    finite_cancel: bool,
     tools: Vec<Tool>,
     resources: Vec<origin::Projection>,
     permits: Arc<Semaphore>,
@@ -165,10 +166,14 @@ where
             Outcome::Result(ResultValue::SystemDescribe(description)) => description,
             _ => return Err(Error::Denied("MCP control discovery is not authorized")),
         };
+        let finite_cancel = matches!(
+            profile,
+            ExportProfile::Work | ExportProfile::Harness | ExportProfile::Authoring
+        ) && control.supports_finite_cancel();
         let tools = Method::ALL
             .into_iter()
             .filter(|method| profile.exports(*method) && description.capabilities.supports(*method))
-            .map(|method| tool_definition(method, &description.capabilities))
+            .map(|method| tool_definition(method, &description.capabilities, finite_cancel))
             .collect::<Result<Vec<_>>>()?;
         if profile == ExportProfile::Tasks && tools.len() != tasks::METHODS.len() {
             return Err(Error::Denied(
@@ -185,6 +190,7 @@ where
         Ok(Self {
             control,
             profile,
+            finite_cancel,
             tools,
             resources,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS as usize)),
@@ -406,6 +412,15 @@ where
             Ok(request) => request,
             Err(error) => return Ok(tool_error(error)),
         };
+        if !self.finite_cancel
+            && matches!(&request.call, Call::JobsCancel(p) if matches!(p.target, aw_control::CancellableJobRef::Finite(_)))
+        {
+            return Ok(tool_error(control_error(
+                ErrorCode::Unsupported,
+                "This MCP connection does not export finite Job cancellation.",
+                EffectState::NotStarted,
+            )));
+        }
         if context.ct.is_cancelled() || self.closing.load(Ordering::Acquire) {
             return Ok(tool_error(control_error(
                 ErrorCode::Unavailable,
@@ -678,9 +693,17 @@ fn tool_name(method: Method) -> &'static str {
     }
 }
 
-fn tool_definition(method: Method, capabilities: &Capabilities) -> Result<Tool> {
-    let schema = aw_control::tool_arguments::schema_for(method, capabilities)
-        .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
+fn tool_definition(
+    method: Method,
+    capabilities: &Capabilities,
+    finite_cancel: bool,
+) -> Result<Tool> {
+    let schema = if method == Method::JobsCancel && finite_cancel {
+        aw_control::tool_arguments::schema(method)
+    } else {
+        aw_control::tool_arguments::schema_for(method, capabilities)
+    }
+    .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
     let description = aw_control::tool_arguments::description(method);
     Ok(Tool::new(tool_name(method), description, schema)
         .with_annotations(ToolAnnotations::new().read_only(!method.is_mutating())))

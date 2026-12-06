@@ -578,6 +578,24 @@ struct RouterRegistration {
     current: Option<Arc<dyn AgentJobRouter>>,
 }
 
+impl RouterRegistration {
+    fn matches(&self, epoch: u64, router: &Arc<dyn AgentJobRouter>) -> bool {
+        self.epoch == epoch
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, router))
+    }
+
+    fn check(&self, epoch: u64, router: &Arc<dyn AgentJobRouter>) -> Result<()> {
+        if self.matches(epoch, router) {
+            Ok(())
+        } else {
+            Err(Error::Denied("Agent Job router registration changed"))
+        }
+    }
+}
+
 impl std::fmt::Debug for AgentJobRouterSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let installed = self
@@ -632,11 +650,7 @@ impl AgentJobRouterSlot {
             .inner
             .read()
             .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?;
-        Ok(state.epoch == epoch
-            && state
-                .current
-                .as_ref()
-                .is_some_and(|r| Arc::ptr_eq(r, router)))
+        Ok(state.matches(epoch, router))
     }
 
     /// Short native publication protected against clearing/replacing the router.
@@ -652,15 +666,25 @@ impl AgentJobRouterSlot {
             .inner
             .read()
             .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?;
-        if state.epoch != epoch
-            || !state
-                .current
-                .as_ref()
-                .is_some_and(|r| Arc::ptr_eq(r, router))
-        {
-            return Err(Error::Denied("Agent Job router registration changed"));
-        }
+        state.check(epoch, router)?;
         apply()
+    }
+
+    /// Fence a short native commit against clearing/replacing the router.
+    /// Never wait behind a publisher while holding another authority fence.
+    pub(crate) fn try_registration_guard(
+        &self,
+        epoch: u64,
+        router: &Arc<dyn AgentJobRouter>,
+    ) -> Result<impl Drop + '_> {
+        let state = self.inner.try_read().map_err(|err| match err {
+            std::sync::TryLockError::WouldBlock => Error::Conflict("Agent Job router is changing"),
+            std::sync::TryLockError::Poisoned(_) => {
+                Error::Protocol("Agent Job router slot poisoned")
+            }
+        })?;
+        state.check(epoch, router)?;
+        Ok(state)
     }
 
     pub(crate) fn current(&self) -> Result<Option<Arc<dyn AgentJobRouter>>> {

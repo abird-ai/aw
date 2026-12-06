@@ -263,6 +263,15 @@ where
             .is_some_and(|runtime| runtime.supports_finite_stream_read(&self.service.store, origin))
     }
 
+    /// Discover fresh finite cancellation for this bound origin. Previously
+    /// accepted operations remain readable under their original Store View.
+    pub fn supports_finite_cancel(&self) -> bool {
+        self.has_persistent_store()
+            && self.finite_jobs.as_ref().is_some_and(|runtime| {
+                runtime.supports_finite_cancel(&self.service.store, self.context())
+            })
+    }
+
     /// Whether this endpoint is backed by the original persistent Store.
     /// This is a capability check, not a grant to observe any receipt.
     pub fn has_persistent_store(&self) -> bool {
@@ -1007,7 +1016,7 @@ where
             }
             Call::JobsCancel(params) => {
                 let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
-                let jobs = self.service.jobs();
+                let jobs = self.jobs();
                 match &params.target {
                     aw_control::CancellableJobRef::Turn(turn) => jobs
                         .cancel(
@@ -1021,6 +1030,9 @@ where
                     aw_control::CancellableJobRef::Source(job) => {
                         jobs.cancel_source(context, key.as_str(), job, params.expected_revision)
                     }
+                    aw_control::CancellableJobRef::Finite(job) => jobs.cancel_finite(
+                        context, key.as_str(), job, params.expected_revision.map(DecimalU64::get),
+                    ),
                 }
                 .map(ResultValue::JobsCancel)
                 .map_err(|error| host_error(error, EffectState::Unknown))
@@ -1312,6 +1324,9 @@ fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control:
         }
         aw_store::HostOperationReceipt::Cancel { agent_ref, receipt } => {
             cancel_receipt(&agent_ref, receipt).map(aw_control::OperationView::JobsCancel)
+        }
+        aw_store::HostOperationReceipt::FiniteCancel(receipt) => {
+            Ok(aw_control::OperationView::JobsCancel(receipt))
         }
         aw_store::HostOperationReceipt::SourceCancel { request_id, job } => {
             source_cancel_receipt(request_id, job).map(aw_control::OperationView::JobsCancel)

@@ -17,6 +17,8 @@ use aw_tools::{
     filesystem::job_manager::{FiniteJobKind, Limits, Snapshot},
     job_event::EventRuleSet,
 };
+mod finite_cancel;
+pub use finite_cancel::FiniteCancelGrant;
 #[cfg(target_os = "linux")]
 mod file_watch;
 #[cfg(target_os = "linux")]
@@ -555,28 +557,35 @@ pub struct AgentListHost {
 #[derive(Default)]
 struct HostRegistration {
     retired: AtomicBool,
-    // Serialize short native file commits with replacing this exact host.
-    #[cfg(target_os = "linux")]
-    file_commits: std::sync::RwLock<()>,
+    // Serialize short native commits with replacing this exact host.
+    commits: std::sync::RwLock<()>,
 }
 
 impl HostRegistration {
     fn retire(&self) {
-        #[cfg(target_os = "linux")]
-        let _retiring = self.file_commits.write().unwrap_or_else(|p| p.into_inner());
+        let _retiring = self.commits.write().unwrap_or_else(|p| p.into_inner());
         self.retired.store(true, Ordering::Release);
     }
 
     #[cfg(target_os = "linux")]
     fn while_current<T>(&self, apply: impl FnOnce() -> Result<T>) -> Result<T> {
         let _current = self
-            .file_commits
+            .commits
             .read()
-            .map_err(|_| Error::Storage("file registration fence poisoned"))?;
+            .map_err(|_| Error::Storage("Job host registration fence poisoned"))?;
         if self.retired.load(Ordering::Acquire) {
             return Err(AgentListHost::STALE);
         }
         apply()
+    }
+
+    fn try_current(&self) -> Result<impl Drop + '_> {
+        // The only writer retires this exact registration.
+        let guard = self.commits.try_read().map_err(|_| AgentListHost::STALE)?;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(AgentListHost::STALE);
+        }
+        Ok(guard)
     }
 }
 
@@ -591,7 +600,7 @@ impl AgentListHost {
         self.id
     }
 
-    /// Fence captured file commits before removing or replacing this registration.
+    /// Fence captured commits before removing or replacing this registration.
     pub fn retire_registration(&self) {
         self.registration.retire();
     }
@@ -615,12 +624,18 @@ impl AgentListHost {
         state: &State,
         router: &Arc<dyn crate::agent_jobs::AgentJobRouter>,
     ) -> Result<()> {
+        if !runtime.agent_jobs.matches(self.epoch, router)? {
+            return Err(Self::STALE);
+        }
+        self.check_namespace(state)
+    }
+
+    fn check_namespace(&self, state: &State) -> Result<()> {
         if state.generation != self.generation
             || !self.host.ptr_eq(&Arc::downgrade(&state.host))
             || !matches!(&state.scope, LiveScope::Journal(scope)
                 if scope.session_id == self.binding.session_id()
                 && scope.branch_id == self.binding.branch_id())
-            || !runtime.agent_jobs.matches(self.epoch, router)?
             || self.registration.retired.load(Ordering::Acquire)
         {
             return Err(Self::STALE);

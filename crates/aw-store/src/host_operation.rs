@@ -8,6 +8,8 @@
 
 mod create;
 mod events;
+mod finite_cancel;
+pub use finite_cancel::{FiniteCancelClaim, PreparedFiniteCancel};
 mod harness;
 mod harness_activation;
 mod inputs;
@@ -39,11 +41,12 @@ use zeroize::Zeroizing;
 const ACTION: &str = "actor.host.operation";
 const MAX_ORIGINS_PER_SESSION: u64 = 8192;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HostOperationKind {
     Send,
     Cancel,
+    FiniteCancel(Box<FiniteCancelOrigin>),
     Create,
     InputsAdd,
     InputsEdit,
@@ -55,6 +58,14 @@ pub(crate) enum HostOperationKind {
     EventsPublish,
     SourceRegister,
     SourceCancel,
+}
+
+// Only finite locators carry this payload. Keep ordinary queue/control admissions compact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FiniteCancelOrigin {
+    target: aw_control::FiniteRef,
+    actor: PrincipalId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +102,7 @@ pub enum HostOperationReceipt {
         agent_ref: String,
         receipt: AgentCancelReceipt,
     },
+    FiniteCancel(aw_control::CancelReceipt),
     Create(AgentCreateReceipt),
     Inputs(crate::AgentInputMutationReceipt),
     HarnessPrepare(aw_control::HarnessPrepareReceipt),
@@ -98,7 +110,10 @@ pub enum HostOperationReceipt {
     EventsSubscribe(aw_control::events::SubscriptionUpdate),
     EventsPublish(aw_control::events::EventPublication),
     SourceRegister(aw_control::sources::SourceJobRegistration),
-    SourceCancel { request_id: String, job: crate::SourceJob },
+    SourceCancel {
+        request_id: String,
+        job: crate::SourceJob,
+    },
 }
 
 pub(crate) struct HostOperation {
@@ -392,7 +407,7 @@ impl HostOperation {
         let request_id = operation_request_id(&caller_user, &origin_session, &origin_branch, key)?;
         let method = match kind {
             HostOperationKind::Send => "agents.send",
-            HostOperationKind::Cancel => "jobs.cancel",
+            HostOperationKind::Cancel | HostOperationKind::FiniteCancel(_) => "jobs.cancel",
             HostOperationKind::EventsSubscribe
             | HostOperationKind::EventsPublish
             | HostOperationKind::SourceRegister
@@ -593,6 +608,10 @@ fn record_locator_in(
     locator: &Locator,
 ) -> Result<()> {
     require_capacity_in(connection, origin_session)?;
+    let kind = match &locator.kind {
+        HostOperationKind::FiniteCancel(_) => serde_json::json!("finite_cancel"),
+        kind => serde_json::json!(kind),
+    };
     audit_with_security_metadata(
         connection,
         origin_session,
@@ -600,7 +619,7 @@ fn record_locator_in(
         ACTION,
         serde_json::to_value(locator)
             .map_err(|_| Error::Storage("cannot encode host operation origin"))?,
-        Some(serde_json::json!({"request_id":locator.request_id,"kind":locator.kind})),
+        Some(serde_json::json!({"request_id":locator.request_id,"kind":kind})),
     )
 }
 
@@ -666,6 +685,9 @@ impl SessionStore {
                 agent_ref: authorized_target_ref(&transaction, caller, &locator)?,
                 receipt: control_receipt_in(&transaction, &locator)?,
             },
+            HostOperationKind::FiniteCancel(_) => HostOperationReceipt::FiniteCancel(
+                finite_cancel::receipt_in(&transaction, caller, &origin_session, &locator)?,
+            ),
             HostOperationKind::Create => HostOperationReceipt::Create(create::receipt_in(
                 &transaction,
                 caller,

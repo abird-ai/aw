@@ -17,8 +17,10 @@ use aw_control::{
 use aw_host::{CallContext, Control, Service};
 use aw_store::{HostOperationReceipt, QueueState, SessionBinding, SessionStore};
 use aw_store_api::SessionBackend as _;
+#[cfg(feature = "mcp-server")]
+use std::io;
 use std::{
-    io::{self, Cursor, Write},
+    io::Cursor,
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -29,29 +31,6 @@ struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The greeting reaches the client, but the first control reply is lost.
-#[derive(Default)]
-struct LostReply {
-    hello_complete: bool,
-    reply_attempted: bool,
-}
-impl Write for LostReply {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.hello_complete {
-            self.reply_attempted = true;
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "fixture reply lost",
-            ));
-        }
-        self.hello_complete = bytes.contains(&b'\n');
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -113,7 +92,7 @@ mod attached_control;
 use attached_control::attach;
 #[cfg(feature = "mcp-server")]
 use attached_control::mcp_call;
-use attached_control::Driver;
+use attached_control::{lose_reply, Driver};
 
 fn request(id: &str, call: Call, key: Option<&str>) -> Request {
     Request::new(
@@ -1321,13 +1300,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         Call::HarnessesPrepare(Box::new(candidate_prepare.clone())),
         Some("harness-candidate"),
     );
-    let mut candidate_bytes = serde_json::to_vec(&candidate_request).unwrap();
-    candidate_bytes.push(b'\n');
-    let mut lost_candidate_reply = LostReply::default();
-    assert!(matches!(
-        headless::serve_stdio(&mut driver, Cursor::new(candidate_bytes), &mut lost_candidate_reply, false),
-        Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe
-    ));
+    lose_reply(&mut driver, &candidate_request);
     let recovered_candidate = exchange(
         &mut driver,
         "candidate-recovery",
@@ -1409,12 +1382,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         Call::AgentsSend(send.clone()),
         Some("durable-send"),
     );
-    let mut input = serde_json::to_vec(&first_send).unwrap();
-    input.push(b'\n');
-    let mut lost_reply = LostReply::default();
-    let failed = headless::serve_stdio(&mut driver, Cursor::new(input), &mut lost_reply, false);
-    assert!(matches!(failed, Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe));
-    assert!(lost_reply.hello_complete && lost_reply.reply_attempted);
+    lose_reply(&mut driver, &first_send);
     let queued = owner.queue_list().unwrap();
     assert_eq!(queued.len(), 1);
     let accepted = aw_store::ActorQueueView::from(&queued[0]);
@@ -2209,11 +2177,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         Call::InputsSend(input_send.clone()),
         Some("input-send-key"),
     );
-    let mut input_bytes = serde_json::to_vec(&input_send_request).unwrap();
-    input_bytes.push(b'\n');
-    let mut lost = LostReply::default();
-    let failed = headless::serve_stdio(&mut driver, Cursor::new(input_bytes), &mut lost, false);
-    assert!(matches!(failed, Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe));
+    lose_reply(&mut driver, &input_send_request);
     let receipt = exchange(
         &mut driver,
         "input-receipt",
@@ -2631,12 +2595,7 @@ async fn stdio_reconnect_replays_original_queue_and_cancels_exact_running_turn()
         }),
         None,
     );
-    let mut input = serde_json::to_vec(&close_request).unwrap();
-    input.push(b'\n');
-    let mut lost_reply = LostReply::default();
-    let failed = headless::serve_stdio(&mut driver, Cursor::new(input), &mut lost_reply, false);
-    assert!(matches!(failed, Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe));
-    assert!(lost_reply.hello_complete && lost_reply.reply_attempted);
+    lose_reply(&mut driver, &close_request);
     let closed = service.agents().get(&context, &canonical).unwrap();
     assert_eq!(closed.lifecycle, aw_store::AgentLifecycle::Closed);
     assert_eq!(closed.admission, aw_store::AgentAdmission::Held);

@@ -43,7 +43,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     let mut live = Capabilities::baseline();
     live.methods.push(Method::JobsList.as_str().into());
     let catalog = Method::ALL.map(|method| {
-        let tool = tool_definition(method, &live).unwrap();
+        let tool = tool_definition(method, &live, true).unwrap();
         let (_, _, validator) = crate::offered(&tool, "aw").unwrap();
         (method, validator)
     });
@@ -262,7 +262,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         decode(Method::JobsGet, &read).unwrap().call,
         Call::JobsGet(_)
     ));
-    let stored_tool = tool_definition(Method::JobsGet, &Capabilities::baseline()).unwrap();
+    let stored_tool = tool_definition(Method::JobsGet, &Capabilities::baseline(), false).unwrap();
     let (_, _, stored) = crate::offered(&stored_tool, "aw").unwrap();
     let turn = "/d:local/i:alice/p:repo/a:root/t:7";
     let finite = json!({"ref":format!("{turn}/j:build")});
@@ -270,6 +270,22 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(validator(Method::JobsGet).is_valid(&finite));
     assert!(!stored.is_valid(&finite));
     assert!(stored.is_valid(&source));
+    let restricted_cancel = tool_definition(Method::JobsCancel, &live, false).unwrap();
+    let (_, _, restricted_cancel) = crate::offered(&restricted_cancel, "aw").unwrap();
+    for (reference, finite_allowed, restricted_allowed) in [
+        (turn.to_owned(), true, true),
+        (format!("{turn}/j:src_{}", "a".repeat(32)), true, true),
+        (format!("{turn}/j:build"), true, false),
+        (format!("{turn}/j:build/n:1"), false, false),
+    ] {
+        let args = json!({"ref": reference, "operation_key":"cancel"});
+        assert_eq!(
+            validator(Method::JobsCancel).is_valid(&args),
+            finite_allowed
+        );
+        assert_eq!(restricted_cancel.is_valid(&args), restricted_allowed);
+        assert_eq!(decode(Method::JobsCancel, &args).is_ok(), finite_allowed);
+    }
     for bad in [
         json!({"ref":format!("{turn}/j:build/n:1")}),
         json!({"ref":"j:build"}),

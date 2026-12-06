@@ -40,11 +40,16 @@ When the host also advertises `jobs.read`, pass a Process Job ref or `graph.node
 
 Retain the operation key and exact request when recovering an uncertain result. The client never reconnects or retries automatically. `attach_to` checks the server-bound origin; the embedding application must still authenticate the same host and stable principal. Matching an Agent reference alone does not establish caller authority or Store identity. Drain a spawned process's stderr independently.
 
+For a listed Process or Graph under the bound Agent's own Turn, pass the root to
+`jobs_cancel(key, CancelJobRequest { target: job_ref.into(), expected_revision: None })`.
+The host needs a persistent Store and the original Agent's finite cancellation grant. An applied receipt
+records the owner's acceptance. Use `jobs_get` to observe settlement.
+
 After explicitly reattaching to the same authenticated owner and origin, use
 `client.operation(&operation_key).await?` to observe original custody without
 resubmitting its request. The result echoes the key and contains either the
 original receipt, including supported source registrations and Event writes. Creation has a published Agent
-ref only after Applied. Sends identify their Agent and cancellations identify the exact Turn or source Job. Construction, Queue and Control states remain distinct. Unresolved
+ref only after Applied. Sends identify their Agent and cancellations identify the exact Turn, source or finite Job. Construction, Queue and Control states remain distinct. Unresolved
 construction or Control receipts can be inspected without repeating effects.
 Authorization checks current origin and any published target visibility.
 

@@ -72,13 +72,34 @@ impl From<SourceJobRef> for JobTarget {
 pub enum CancellableJobRef {
     Turn(TurnRef),
     Source(SourceJobRef),
+    Finite(
+        #[serde(deserialize_with = "finite_root")]
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "super::schema::finite_root_ref")
+        )]
+        FiniteRef,
+    ),
 }
 impl CancellableJobRef {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Turn(r) => r.as_str(),
             Self::Source(r) => r.as_str(),
+            Self::Finite(r) => r.as_str(),
         }
+    }
+
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
+        if matches!(self, Self::Finite(r) if r.is_node()) {
+            return Err(ValidationError("expected a finite Job root"));
+        }
+        Ok(())
+    }
+}
+impl From<FiniteRef> for CancellableJobRef {
+    fn from(r: FiniteRef) -> Self {
+        Self::Finite(r)
     }
 }
 impl From<TurnRef> for CancellableJobRef {
@@ -161,6 +182,7 @@ impl From<CancellableJobRef> for GetJobRequest {
         match target {
             CancellableJobRef::Turn(r) => r.into(),
             CancellableJobRef::Source(r) => r.into(),
+            CancellableJobRef::Finite(r) => r.into(),
         }
     }
 }
@@ -527,7 +549,21 @@ mod tests {
         assert!(snapshot(job).validate_for(&request).is_err());
 
         let node = FiniteRef::try_from(format!("{turn}/j:build/n:1")).unwrap();
-        assert!(GetJobRequest::from(node).validate().is_err());
+        assert!(GetJobRequest::from(node.clone()).validate().is_err());
+        let cancel = CancellableJobRef::from(node);
+        assert!(Call::JobsCancel(CancelJobRequest {
+            target: cancel.clone(),
+            expected_revision: None,
+        })
+        .validate()
+        .is_err());
+        assert!(CancelReceipt {
+            target: cancel,
+            request_id: "cancel".into(),
+            state: ControlState::Applied,
+        }
+        .validate()
+        .is_err());
         assert!(serde_json::from_value::<GetJobRequest>(
             serde_json::json!({"ref":format!("{turn}/j:src_{}", "1".repeat(32))})
         )

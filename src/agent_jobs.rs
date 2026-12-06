@@ -2150,6 +2150,84 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         ))
     }
 
+    fn supports_finite_cancel(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+    ) -> bool {
+        let origin = context.current_agent_ref();
+        let caller = context.caller();
+        let Ok((host, owner, authority)) = self.finite_host_for(store, caller, origin) else {
+            return false;
+        };
+        let (original, _, _, site, _) = owner.bound_peer_scope();
+        original == caller
+            && store
+                .authorize_agent_access_ref(
+                    caller,
+                    origin,
+                    aw_store::SessionParticipationAction::Control,
+                )
+                .is_ok()
+            && host.finite_cancel_grant(&authority, caller, site).is_ok()
+            && owner
+                .require_model_tool_grant("jobs_cancel", &ToolEffect::Control)
+                .is_ok()
+    }
+
+    fn cancel_finite_job(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        reference: &aw_control::FiniteRef,
+        expected_revision: Option<u64>,
+        operation_key: &str,
+        stop: &aw_agent_core::CancellationToken,
+    ) -> Result<aw_control::CancelReceipt> {
+        let origin = context.current_agent_ref();
+        let caller = context.caller();
+        let turn = aw_control::TurnRef::new(reference.parent_turn_ref())
+            .map_err(|_| FINITE_UNAVAILABLE)?;
+        if reference.is_node() || turn.agent_ref() != origin {
+            return Err(FINITE_UNAVAILABLE);
+        }
+        let publication = self.finite_publication(store, context, &turn, stop)?;
+        let (original, _, _, site, epoch) = publication.owner.bound_peer_scope();
+        if original != caller {
+            return Err(FINITE_UNAVAILABLE);
+        }
+        let grant = publication
+            .host
+            .finite_cancel_grant(&publication.authority, caller, site)?;
+        grant.cancel(
+            reference,
+            publication.owner.bound_tool_controller(),
+            |provenance| publication.verify(provenance).map_err(private_finite_host),
+            |intent| {
+                if stop.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                match store.finite_cancel_claim(
+                    caller,
+                    origin,
+                    operation_key,
+                    reference,
+                    expected_revision,
+                    epoch,
+                    self.root_pages.generation(),
+                )? {
+                    aw_store::FiniteCancelClaim::Replay(receipt) => Ok(receipt),
+                    aw_store::FiniteCancelClaim::Fresh(claim) => claim.apply(|| {
+                        if stop.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        intent.apply(expected_revision)
+                    }),
+                }
+            },
+        )
+    }
+
     fn supports_finite_stream_read(
         &self,
         store: &SessionStore,

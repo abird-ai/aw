@@ -2,7 +2,7 @@
 
 ## Inspect a contract without starting a host
 
-With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control version and JSON Schemas for the parameters and success payload. **This is not discovery.** Check the bound host’s `system.describe` before sending a call. Inspect the schema on the bound host for the target kinds supported by `jobs.get` and `jobs.cancel`. A valid v2 envelope for an unimplemented method receives `unsupported` / `not_started`; a malformed frame is not an executable request.
+With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control version and JSON Schemas for the parameters and success payload. Check the bound host’s `system.describe` for method availability. On MCP, `tools/list` also describes the target kinds offered by this connection. A finite mutation checks the issuing Agent's current authority at the owner. A valid v2 envelope for an unimplemented method receives `unsupported` / `not_started`.
 
 `Method::result_schema()` describes the serialized success payload. For `jobs.read`, the attached client decodes a `StreamPage` and checks its target, stream and byte range against the request.
 
@@ -37,6 +37,26 @@ Continue through an empty page if it carries `next_cursor`. With the same caller
 A finite snapshot reports the exact Job ref, its kind, state, settlement and finished/total node counts. A Job can finish with an unknown outcome. An unresolved journal transition can also report `unknown` while work is outstanding, so use `settled` to distinguish the two cases. To wait for visible status to change, pass the same ref, the returned `version` as `after`, and `wait_ms` up to 30,000. An `unchanged` response retains the version. After `stale`, request a fresh snapshot under current authority. The original manager must still serve the Job. A host restart can make the ref unavailable. Status reads preserve output delivery and acknowledgement credits.
 
 The model's `jobs_list({ref, scope: "children", limit})` uses the same publications and live Job manager under its tool grant. Native Rust tools can request a structured page with `JobRuntime::list_turn_children_page(ctx, &request)`. Resume a model cursor through that tool path using its original listing grant.
+
+## Cancel a listed Process or Graph
+
+Use the root returned by `jobs.list` for either kind. The bound origin must be the issuing Agent. Portable finite cancellation requires a persistent Store to retain the operation key across restart. A fresh request needs the original publisher, its native `jobs_cancel` grant and Actor Envelope, current Store Control and the original writer. On MCP Work, Harness or Authoring, inspect the `aw_jobs_cancel` input schema in `tools/list` for finite root support.
+
+```rust
+use aw_client::contracts::CancelJobRequest;
+
+// The application saves key, origin and job_ref before sending.
+let request = CancelJobRequest {
+    target: job_ref.clone().into(),
+    expected_revision: None,
+};
+let receipt = client.jobs_cancel(key.clone(), request).await?;
+let status = client.jobs_get(job_ref).await?;
+```
+
+`applied` records that the original owner accepted this stop request. Inspect `job.settled` in the finite snapshot for completion, using its opaque version and a bounded wait if needed. Omit `expected_revision` unless you have the native Job sequence. A stale sequence produces a `rejected` receipt. The snapshot version is a separate opaque comparison token.
+
+After a lost reply, reattach to the same authenticated Store, principal and Agent origin. Call `client.operation(&key)` or `aw_operations_get` with that key. A recorded outcome survives retirement of the live Job while the caller can still view the original Turn. An interrupted claim can return `unknown`. Repeating the key recovers the original claim without dispatching another cancellation. Changing the target or revision requires a new intent and key.
 
 ## Read retained Job output
 
@@ -92,7 +112,7 @@ Discover the capabilities of the bound host with `system.describe`. MCP defaults
 | Read current Agent, Turn, durable source or finite Job state | `jobs_get(target)` | `aw_jobs_get` | `jobs_get({ref})` |
 | Wait for that snapshot to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get({ref, after, wait_ms})` | Agent, Turn or durable source: `jobs_get({ref, after, wait_ms})`. Native finite Jobs: `jobs_get({ref, rev, wait_ms})`. |
 | Read retained Process or Graph-node output | `jobs_read(ReadStreamRequest { target, view, offset, limit })` | `aw_jobs_read({ref, view, offset, limit})` | `jobs_read({ref, view, offset, limit})` |
-| Cancel an exact Turn or durable source Job | `jobs_cancel(key, request)` | `aw_jobs_cancel` | `jobs_cancel({ref})` |
+| Cancel an exact Turn, a durable source, or a listed Process or Graph | `jobs_cancel(key, request)` | `aw_jobs_cancel` | `jobs_cancel({ref})` |
 | Read subsequent Event facts | `events_read(request)` | `aw_events_read` | `events_read({subject, after, limit, wait_ms})` |
 | Arrange future delivery | `events_subscribe(key, request)` | `aw_events_subscribe` | `events_subscribe({subject, enabled, once?})` for the calling Agent |
 | Publish a custom Event | `events_publish(key, request)` | `aw_events_publish` | `events_publish({event, data?})` within the current Turn |

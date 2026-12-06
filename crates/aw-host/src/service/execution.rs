@@ -50,6 +50,28 @@ pub trait FiniteJobsRuntime: Send + Sync {
         stop: &CancellationToken,
     ) -> Result<(JobSnapshot, Option<tokio::sync::watch::Receiver<u64>>)>;
 
+    /// Whether this origin can submit new cancellations to its finite Job owner.
+    fn supports_finite_cancel(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+    ) -> bool {
+        false
+    }
+
+    /// Submit through the native owner and persist its acceptance in Store custody.
+    fn cancel_finite_job(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+        _reference: &FiniteRef,
+        _expected_revision: Option<u64>,
+        _operation_key: &str,
+        _stop: &CancellationToken,
+    ) -> Result<aw_control::CancelReceipt> {
+        Err(Error::Unavailable("no bound finite Job cancellation owner"))
+    }
+
     /// Discover the current origin's live stream reader independently of Job status.
     fn supports_finite_stream_read(
         &self,
@@ -356,6 +378,45 @@ impl Jobs<'_> {
                 canonical_turn_ref,
             )
         })
+    }
+
+    /// Request cancellation from a listed Process or Graph's native owner. The
+    /// original keyed receipt describes acceptance; observe settlement with get.
+    pub fn cancel_finite<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        operation_key: &str,
+        reference: &FiniteRef,
+        expected_revision: Option<u64>,
+    ) -> Result<aw_control::CancelReceipt> {
+        let call = context.into().enter()?;
+        let origin = call.origin;
+        if self.store.directory().is_none() {
+            return Err(Error::Unavailable(
+                "portable finite cancellation requires a persistent Store",
+            ));
+        }
+        if let Some(receipt) = self.store.finite_cancel_replay(
+            origin.caller,
+            origin.current_agent_ref,
+            operation_key,
+            reference,
+            expected_revision,
+        )? {
+            call.check()?;
+            return Ok(receipt);
+        }
+        call.check()?;
+        let runtime = self.finite_jobs()?;
+        let stop = call.cancellation().cloned().unwrap_or_default();
+        runtime.cancel_finite_job(
+            self.store,
+            origin,
+            reference,
+            expected_revision,
+            operation_key,
+            &stop,
+        )
     }
 
     /// Cancel a finite source through its durable owner. A completed source stays completed.

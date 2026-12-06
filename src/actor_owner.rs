@@ -1685,6 +1685,11 @@ impl Service {
             .allow_tool(name, &aw_agent_core::ToolSource::trusted_host(), effect)
     }
 
+    /// Borrow this owner's original Actor Envelope for a synchronous ToolPolicy-fenced commit.
+    pub(crate) fn bound_tool_controller(&self) -> &AgentSessionController {
+        &self.controller
+    }
+
     /// Stable identity-only gate for replay lookup of an already committed
     /// jobs_* control receipt. It deliberately does not require an active Turn:
     /// new effects call verify_model_observation afterwards, while exact replay

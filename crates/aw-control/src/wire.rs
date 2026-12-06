@@ -512,6 +512,7 @@ pub struct SendTextRequest {
 pub struct CancelJobRequest {
     #[serde(rename = "ref")]
     pub target: CancellableJobRef,
+    /// For a finite Job this compares its native sequence at cancellation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<DecimalU64>,
 }
@@ -694,7 +695,10 @@ impl Call {
                 values::input_text(&request.text)?;
                 positive_optional(request.expected_revision)
             }
-            Self::JobsCancel(request) => positive_optional(request.expected_revision),
+            Self::JobsCancel(request) => {
+                request.target.validate()?;
+                positive_optional(request.expected_revision)
+            }
             Self::JobsList(request) => request.params().map(|_| ()),
             Self::JobsGet(request) => request.validate(),
             Self::JobsRead(request) => request.params().map(|_| ()),
@@ -1261,6 +1265,7 @@ pub struct CancelReceipt {
 }
 impl CancelReceipt {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        self.target.validate()?;
         values::identifier(&self.request_id, 128)
     }
 }
@@ -1952,7 +1957,7 @@ impl Response {
                     if value.target != request.target =>
                 {
                     return Err(ValidationError(
-                        "control cancellation result differs from requested Turn",
+                        "control cancellation result differs from requested Job",
                     ));
                 }
                 _ => {}

@@ -207,7 +207,7 @@ Its returned Job ref is accepted by `aw_jobs_get` and `aw_jobs_cancel`.
 | `aw_jobs_list` | `jobs.list` | Read direct published finite Jobs of an exact Turn. Supply `ref`, `limit` (1–64) and an optional continuation `cursor`. |
 | `aw_jobs_get` | `jobs.get` | Read |
 | `aw_jobs_read` | `jobs.read` | Read one exact UTF-8 page of `stdout`, `stderr` or `result` for a Process or Graph node. Supply `ref`, `view`, a decimal byte `offset` and a byte `limit` (1–16384). |
-| `aw_jobs_cancel` | `jobs.cancel` | Required operation key |
+| `aw_jobs_cancel` | `jobs.cancel` | Required operation key. Accepts a finite Process or Graph root on eligible Work, Harness and Authoring connections. |
 | `aw_operations_get` | `operations.get` | Lookup by original operation key |
 
 Tool arguments are flat original method parameters. For example, the arguments
@@ -327,6 +327,8 @@ an entered close future through settlement.
 `aw_jobs_get` accepts a canonical `ref`. Omit `after` for the current snapshot and its opaque `version`. Send that version as `after` to compare. Add `wait_ms` (up to 30000) to wait for a change. The response has `status` of `snapshot`, `unchanged` or `stale`. A stale version calls for a fresh baseline. The owner rechecks authority before returning a snapshot. For a listed Process or Graph, `value.kind` is `finite` and `value.job` carries its ref, kind, state, settlement and finished/total node counts. Intermediate changes may coalesce.
 
 For a Process, pass the published Job ref directly to `aw_jobs_read`. For a Graph, append `/n:<coordinate>` to its Job ref, with coordinates from one through `total`. Select `result` for any node or `stdout` and `stderr` for a shell node. A page returns `text` and a `next_offset` when more retained bytes follow. At the retained end, use `writer_finished` to see whether the stream can grow and `truncated` to see whether bytes were lost. A page containing invalid UTF-8, including a split character, returns an error. Reading a page leaves it available for replay while retained.
+
+To request cancellation of a listed Process or Graph, use `aw_jobs_cancel` with the canonical root and a saved `operation_key`. The connection's input schema includes finite roots when its host has a persistent Store and its bound Agent can issue native cancellations. Each fresh write rechecks control authority. Recover a lost reply with `aw_operations_get` on the original Store, principal and Agent. An `applied` receipt records the stop request. Observe the Job's `settled` field with `aw_jobs_get`.
 
 At most eight watches run concurrently. They use async waiting and release their
 slots on cancellation or disconnect. Detaching a watch does not cancel a Turn,
