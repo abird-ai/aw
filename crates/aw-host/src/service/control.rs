@@ -16,7 +16,7 @@ use super::{
 use aw_agent_core::{CancellationToken, Error, PrincipalId, Result};
 use aw_control::{
     AgentRef, AgentView, Call, CancelReceipt, ControlError, DecimalU64, EffectState, ErrorCode,
-    InputSubmission, Request, Response, ResultValue, SystemDescription,
+    InputSubmission, Request, Response, ResultValue, StreamEncoding, SystemDescription,
 };
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -263,6 +263,14 @@ where
             .is_some_and(|runtime| runtime.supports_finite_stream_read(&self.service.store, origin))
     }
 
+    /// Discover Base64 only for an authorized reader with a bound implementation.
+    pub fn supports_finite_binary_read(&self) -> bool {
+        self.finite_jobs.as_ref().is_some_and(|runtime| {
+            runtime.supports_finite_binary_read()
+                && runtime.supports_finite_stream_read(&self.service.store, self.context())
+        })
+    }
+
     /// Whether this origin can acknowledge newly delivered finite output.
     pub fn supports_finite_ack(&self) -> bool {
         self.has_persistent_store()
@@ -466,21 +474,25 @@ where
                 EffectState::NotStarted,
             ));
         }
-        if matches!(&request.call, Call::JobsReadDelivery(_)) && !self.supports_finite_ack() {
-            return Err(control_error(
-                ErrorCode::Unsupported,
-                "This origin has no bound finite output ACK capability.",
-                EffectState::NotStarted,
-            ));
-        }
-        if matches!(&request.call, Call::JobsRead(_) | Call::JobsReadDelivery(_))
-            && !self.supports_finite_stream_read(context.origin)
-        {
-            return Err(control_error(
-                ErrorCode::Unsupported,
-                "This origin has no bound finite Job stream reader.",
-                EffectState::NotStarted,
-            ));
+        if let Some((_, encoding, for_ack)) = request.call.stream_read() {
+            if for_ack && !self.supports_finite_ack() {
+                return Err(control_error(
+                    ErrorCode::Unsupported,
+                    "This origin has no bound finite output ACK capability.",
+                    EffectState::NotStarted,
+                ));
+            }
+            let supported = match encoding {
+                StreamEncoding::Text => self.supports_finite_stream_read(context.origin),
+                StreamEncoding::Base64 => self.supports_finite_binary_read(),
+            };
+            if !supported {
+                return Err(control_error(
+                    ErrorCode::Unsupported,
+                    "This origin has no finite Job reader for the requested encoding.",
+                    EffectState::NotStarted,
+                ));
+            }
         }
         Ok(context)
     }
@@ -966,7 +978,9 @@ where
                 })
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::JobsSend(_) => Err(control_error(
-                ErrorCode::Unsupported, "Process input requires asynchronous dispatch.", EffectState::NotStarted,
+                ErrorCode::Unsupported,
+                "Process input requires asynchronous dispatch.",
+                EffectState::NotStarted,
             )),
             Call::JobsList(params) => self
                 .jobs()
@@ -981,23 +995,23 @@ where
                     .map(ResultValue::JobsAck)
                     .map_err(|error| host_error(error, EffectState::Unknown))
             }
-            Call::JobsReadDelivery(params) => self
-                .jobs()
-                .read_for_ack(context, params)
-                .map(ResultValue::JobsRead)
-                .map_err(|error| host_error(error, EffectState::Unknown)),
-            Call::JobsRead(params) => self
-                .jobs()
-                .read(context, params)
-                .map(ResultValue::JobsRead)
-                .map_err(|error| match error {
-                    Error::Protocol(_) => control_error(
-                        ErrorCode::InvalidArgument,
-                        "Select a Process or Graph node, an available stream, and a retained byte range containing complete UTF-8 text.",
-                        EffectState::NotStarted,
-                    ),
-                    other => host_error(other, EffectState::NotStarted),
-                }),
+            Call::JobsRead(_) | Call::JobsReadDelivery(_) | Call::JobsReadBinary { .. } => {
+                let (params, encoding, for_ack) =
+                    request.call.stream_read().ok_or_else(invalid_request)?;
+                self.jobs().read_page(context, params, encoding, for_ack)
+                    .map(ResultValue::JobsRead)
+                    .map_err(|error| match error {
+                        Error::Protocol(_) if !for_ack => control_error(
+                            ErrorCode::InvalidArgument,
+                            match encoding {
+                                StreamEncoding::Text => "Select a Process or Graph node, an available stream, and a retained byte range containing complete UTF-8 text.",
+                                StreamEncoding::Base64 => "Select a Process or Graph node, an available stream, and a retained byte range.",
+                            },
+                            EffectState::NotStarted,
+                        ),
+                        other => host_error(other, if for_ack { EffectState::Unknown } else { EffectState::NotStarted }),
+                    })
+            }
             Call::JobsGet(params) if params.wait_ms > 0 => Err(control_error(
                 ErrorCode::Unsupported,
                 "Bounded job waits require asynchronous dispatch.",
@@ -1092,7 +1106,10 @@ where
                         jobs.cancel_source(context, key.as_str(), job, params.expected_revision)
                     }
                     aw_control::CancellableJobRef::Finite(job) => jobs.cancel_finite(
-                        context, key.as_str(), job, params.expected_revision.map(DecimalU64::get),
+                        context,
+                        key.as_str(),
+                        job,
+                        params.expected_revision.map(DecimalU64::get),
                     ),
                 }
                 .map(ResultValue::JobsCancel)

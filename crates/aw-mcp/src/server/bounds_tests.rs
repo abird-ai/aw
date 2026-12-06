@@ -74,7 +74,10 @@ fn largest_escaped_stream_page_preserves_the_complete_raw_range() {
         writer_finished: true,
     };
     let expected = serde_json::to_value(&page).unwrap();
-    let response = Response::success(internal_id(), ResultValue::JobsRead(page));
+    let response = Response::success(
+        internal_id(),
+        ResultValue::JobsRead(aw_control::StreamReadPage::Text(page)),
+    );
     response.validate().unwrap();
     let CallToolResponse::Complete(result) =
         project_response(Method::JobsRead.is_mutating(), response)

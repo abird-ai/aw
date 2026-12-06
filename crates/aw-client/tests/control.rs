@@ -95,7 +95,7 @@ async fn advertised_stream_read_preserves_raw_offsets_and_live_end() {
             reader.get_mut(),
             &Response::success(
                 request.id,
-                ResultValue::JobsRead(StreamPage {
+                ResultValue::JobsRead(StreamReadPage::Text(StreamPage {
                     target: node,
                     stream: Stream::Result,
                     offset: LARGE.into(),
@@ -106,13 +106,21 @@ async fn advertised_stream_read_preserves_raw_offsets_and_live_end() {
                     total_bytes: (LARGE + 2).into(),
                     truncated: false,
                     writer_finished: false,
-                }),
+                })),
             ),
         )
         .await;
     });
     let (read, write) = split(client);
     let mut client = StdioClient::attach(read, write).await.unwrap();
+    // A host can advertise jobs.read while supporting only the original text representation.
+    assert!(!client.supports_binary_read());
+    assert!(matches!(
+        client.jobs_read_binary(query.clone()).await,
+        Err(Error::Protocol(
+            "owner does not advertise binary stream reads"
+        ))
+    ));
     let page = client.jobs_read(query).await.unwrap();
     assert_eq!(page.text, "é");
     assert_eq!(page.offset.get(), LARGE);

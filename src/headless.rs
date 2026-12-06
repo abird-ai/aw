@@ -45,6 +45,11 @@ pub struct State {
 /// Each stdio connection is ordered: use an independent control connection for
 /// observation or cancellation while a watch or close is waiting.
 pub trait ControlPort: Send + Sync {
+    /// Whether this owner offers the base64 profile on `jobs.read` at attachment.
+    fn supports_finite_binary_read(&self) -> bool {
+        false
+    }
+
     fn dispatch(&self, request: aw_control::Request) -> aw_control::Response;
 
     fn dispatch_async(
@@ -61,6 +66,10 @@ where
     R: aw_host::service::InputRuntime + Send + Sync + ?Sized,
     R::Owner: aw_host::service::AgentExecutionOwner,
 {
+    fn supports_finite_binary_read(&self) -> bool {
+        aw_host::Control::supports_finite_binary_read(self)
+    }
+
     fn dispatch(&self, request: aw_control::Request) -> aw_control::Response {
         aw_host::Control::dispatch(self, request)
     }
@@ -1041,6 +1050,7 @@ pub fn serve_stdio<D: Driver, R: Read + Send + 'static, W: Write + Send>(
     let control = driver.control_port();
     let mut capabilities = json!({
             "control_v2":control.is_some(),
+            "jobs_read_base64":control.as_ref().is_some_and(|port| port.supports_finite_binary_read()),
             "prompt":!driver.actor_available(),"abort":true,"get_state":true,
             "get_messages":true,"available_models":true,
             "prompt_template":!driver.actor_available() && driver.can_template(),"compact":driver.can_compact(),

@@ -57,7 +57,15 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     live.methods.push(Method::JobsList.as_str().into());
     live.methods.push(Method::JobsAck.as_str().into());
     let catalog = Method::ALL.map(|method| {
-        let tool = tool_definition(method, &live, true).unwrap();
+        let tool = tool_definition(
+            method,
+            &live,
+            FiniteExports {
+                cancel: true,
+                binary_read: true,
+            },
+        )
+        .unwrap();
         let (_, _, validator) = crate::offered(&tool, "aw").unwrap();
         (method, validator)
     });
@@ -99,9 +107,34 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(delivered.call.is_mutating());
     assert_eq!(serde_json::to_value(&delivered).unwrap()["params"], credit);
 
-    let inspect = tool_definition(Method::JobsRead, &Capabilities::baseline(), false).unwrap();
+    let inspect = tool_definition(
+        Method::JobsRead,
+        &Capabilities::baseline(),
+        FiniteExports::default(),
+    )
+    .unwrap();
     let (_, _, inspect) = crate::offered(&inspect, "aw").unwrap();
     assert!(!inspect.is_valid(&credit));
+
+    let mut binary = credit.clone();
+    binary["encoding"] = json!("base64");
+    assert!(validator(Method::JobsRead).is_valid(&binary));
+    assert!(!inspect.is_valid(&binary));
+    binary.as_object_mut().unwrap().remove("for_ack");
+    assert!(!inspect.is_valid(&binary));
+    let binary_inspect = tool_definition(
+        Method::JobsRead,
+        &Capabilities::baseline(),
+        FiniteExports {
+            binary_read: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, _, binary_inspect) = crate::offered(&binary_inspect, "aw").unwrap();
+    assert!(binary_inspect.is_valid(&binary));
+    binary["for_ack"] = json!(true);
+    assert!(!binary_inspect.is_valid(&binary));
     let ack = json!({"ref":credit["ref"], "boundary":{"mode":"through","stream":"stdout","through":"8"},"operation_key":"processed"});
     assert!(validator(Method::JobsAck).is_valid(&ack));
     assert!(decode(Method::JobsAck, &ack).is_ok());
@@ -304,7 +337,12 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         decode(Method::JobsGet, &read).unwrap().call,
         Call::JobsGet(_)
     ));
-    let stored_tool = tool_definition(Method::JobsGet, &Capabilities::baseline(), false).unwrap();
+    let stored_tool = tool_definition(
+        Method::JobsGet,
+        &Capabilities::baseline(),
+        FiniteExports::default(),
+    )
+    .unwrap();
     let (_, _, stored) = crate::offered(&stored_tool, "aw").unwrap();
     let turn = "/d:local/i:alice/p:repo/a:root/t:7";
     let finite = json!({"ref":format!("{turn}/j:build")});
@@ -312,7 +350,8 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(validator(Method::JobsGet).is_valid(&finite));
     assert!(!stored.is_valid(&finite));
     assert!(stored.is_valid(&source));
-    let restricted_cancel = tool_definition(Method::JobsCancel, &live, false).unwrap();
+    let restricted_cancel =
+        tool_definition(Method::JobsCancel, &live, FiniteExports::default()).unwrap();
     let (_, _, restricted_cancel) = crate::offered(&restricted_cancel, "aw").unwrap();
     for (reference, finite_allowed, restricted_allowed) in [
         (turn.to_owned(), true, true),

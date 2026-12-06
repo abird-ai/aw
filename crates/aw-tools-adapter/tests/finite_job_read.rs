@@ -391,7 +391,8 @@ async fn admitted_native_reader_uses_original_job_authority_budget_and_credit() 
             8,
             raw,
         )
-        .unwrap(),
+        .unwrap()
+        .into(),
     );
     let args = serde_json::json!({"ref":node,"view":"result","offset":first_end,"limit":8});
     let request = JobMethod::Read.parse(&args, JobLimits::MAX).unwrap();

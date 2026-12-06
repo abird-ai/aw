@@ -3,7 +3,7 @@ use crate::job_host::{FiniteCancelIntent, FiniteJobProvenance, FiniteSendIntent}
 use aw_agent_core::{control::AgentSessionController, PrincipalId, ToolEffect, ToolSource};
 use aw_control::{
     job_contracts::payload::{AckBoundary, AckNodeRequest},
-    FiniteRef, ProcessInput, ReadStreamRequest, StreamPage,
+    FiniteRef, ProcessInput, ReadStreamRequest, StreamEncoding, StreamPage, StreamReadPage,
 };
 use aw_tools::filesystem::job_manager::{
     ConsumerOutputNode, Error as OutputError, JobManager, OutputAck, StagedOutputRange,
@@ -281,14 +281,31 @@ impl FiniteSendGrant<'_> {
 pub struct FiniteDeliveryIntent<'a> {
     manager: &'a JobManager,
     id: &'a str,
-    projected: Result<(StreamPage, StagedOutputRange)>,
+    projected: Result<(StreamReadPage, StagedOutputRange)>,
 }
 
 impl FiniteDeliveryIntent<'_> {
     pub fn deliver(self, scope: [u8; 32]) -> Result<StreamPage> {
+        self.commit(scope, |page| {
+            page.into_text()
+                .map_err(|_| Error::Protocol("expected finite text page"))
+        })
+    }
+
+    pub fn deliver_page(self, scope: [u8; 32]) -> Result<StreamReadPage> {
+        self.commit(scope, Ok)
+    }
+
+    fn commit<P>(
+        self,
+        scope: [u8; 32],
+        select: impl FnOnce(StreamReadPage) -> Result<P>,
+    ) -> Result<P> {
         let (page, range) = self.projected?;
+        let bytes = page.raw_len();
+        let page = select(page)?;
         self.manager
-            .deliver_output_to_consumer(self.id, range, scope, page.text.len())
+            .deliver_output_to_consumer(self.id, range, scope, bytes)
             .map_err(|error| match error {
                 OutputError::Capacity => Error::Limit("finite stream consumer limit reached"),
                 OutputError::InvalidOutput => {
@@ -375,13 +392,25 @@ impl FiniteAckGrant<'_> {
         verify: impl Fn(&FiniteJobProvenance) -> Result<()>,
         release: impl FnOnce(FiniteDeliveryIntent<'_>) -> Result<StreamPage>,
     ) -> Result<StreamPage> {
+        self.deliver_page(request, StreamEncoding::Text, controller, verify, release)
+    }
+
+    /// Stage the requested representation before the caller acquires its original Store fence.
+    pub fn deliver_page<P>(
+        self,
+        request: &ReadStreamRequest,
+        encoding: StreamEncoding,
+        controller: &AgentSessionController,
+        verify: impl Fn(&FiniteJobProvenance) -> Result<()>,
+        release: impl FnOnce(FiniteDeliveryIntent<'_>) -> Result<P>,
+    ) -> Result<P> {
         if !request.target.is_node() {
             return Err(Error::Protocol(
                 "credited delivery requires an exact finite node",
             ));
         }
         request
-            .params()
+            .params_with_encoding(encoding)
             .map_err(|_| Error::Limit("invalid finite stream page size"))?;
         let control = &self.0;
         let reader = control
@@ -394,7 +423,7 @@ impl FiniteAckGrant<'_> {
         self.with_output_authority(&job, controller, &producers, Some(&reader), || Ok(()))?;
         let projected = control
             .route
-            .project_stream(&job.host, &job.id, job.node, request);
+            .project_stream(&job.host, &job.id, job.node, request, encoding);
         let provenance = job
             .host
             .finite_job_provenance(&job.id)

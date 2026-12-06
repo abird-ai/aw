@@ -133,6 +133,18 @@ pub fn schema_for(
     flat_schema(method, method.params_schema_for(capabilities))
 }
 
+/// Input schema for the jobs.read representations supported by the bound finite output owner.
+#[cfg(feature = "schema")]
+pub fn read_schema(
+    for_ack: bool,
+    binary: bool,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    flat_schema(
+        Method::JobsRead,
+        crate::wire::schema::stream_read_schema(for_ack, binary),
+    )
+}
+
 #[cfg(feature = "schema")]
 fn flat_schema(
     method: Method,
@@ -194,7 +206,7 @@ pub fn description(method: Method) -> &'static str {
         Method::JobsList => "List the direct published finite Jobs of an exact Turn. Pass next_cursor as cursor to continue, including after an empty page.",
         Method::JobsSend => "Write exact text or EOF to an open Process stdin or an interactive Graph node. Save the operation key and recover an uncertain outcome with operations.get.",
         Method::JobsAck => "Acknowledge a contiguous prefix delivered to this consumer, or explicitly finish its enrolled streams on a terminal node. Save the operation key for recovery.",
-        Method::JobsRead => "Read one exact UTF-8 page from a Process ref or Graph node ref (append /n:1 through /n:total to the Graph ref). Use result for any node, stdout or stderr for shell output. Supply an absolute byte offset as a decimal string and a limit of 1 to 16384 bytes. At a null next_offset, check writer_finished to distinguish the current retained end from completion.",
+        Method::JobsRead => "Read an absolute byte range from a Process ref or Graph node ref (append /n:1 through /n:total to the Graph ref). UTF-8 text is the default. Where advertised, select base64 for arbitrary bytes. Use result for any node, stdout or stderr for shell output. Supply an absolute byte offset as a decimal string and a limit of 1 to 16384 bytes. At a null next_offset, check writer_finished to distinguish the current retained end from completion.",
         Method::JobsGet => "Read current status for a canonical ref supported by this endpoint. Supply the previous version to compare, optionally waiting up to 30000 ms.",
         Method::JobsCancel => "Request cancellation through the original owner. Keep operation_key; applied delivery is not settled completion.",
         Method::OperationsGet => "Recover the recorded outcome of a previous write using its operation_key, including any resource ref the write produced.",

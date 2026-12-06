@@ -10,7 +10,8 @@ use aw_agent_core::{CancellationToken, Error, Result};
 use aw_control::job_contracts::payload::{AckNodeRequest, AckReceipt};
 use aw_control::{
     FiniteRef, GetJobRequest, JobSnapshot, JobTarget, JobVersion, OperationKey, OperationReceipt,
-    ProcessInput, ReadStreamRequest, SendJobRequest, SendReceipt, StreamPage,
+    ProcessInput, ReadStreamRequest, SendJobRequest, SendReceipt, StreamEncoding, StreamPage,
+    StreamReadPage,
 };
 use aw_store::{
     ActorQueueView, AgentCancelReceipt, AgentCancelStart, AgentSendStart, AgentTurnView,
@@ -140,6 +141,33 @@ pub trait FiniteJobsRuntime: Send + Sync {
         false
     }
 
+    /// Whether this implementation can return raw bytes from the same authorized reader.
+    fn supports_finite_binary_read(&self) -> bool {
+        false
+    }
+
+    /// Read retained finite output. The default delegates the text profile to existing
+    /// implementations. Credited reads enroll only the caller's exact node stream.
+    fn read_finite_page(
+        &self,
+        store: &SessionStore,
+        context: super::CallContext<'_>,
+        request: &ReadStreamRequest,
+        encoding: StreamEncoding,
+        for_ack: bool,
+        stop: &CancellationToken,
+    ) -> Result<StreamReadPage> {
+        if encoding == StreamEncoding::Base64 {
+            return Err(Error::Unavailable("no bound binary finite Job reader"));
+        }
+        let page = if for_ack {
+            self.deliver_finite_stream(store, context, request, stop)?
+        } else {
+            self.read_finite_stream(store, context, request, stop)?
+        };
+        Ok(StreamReadPage::Text(page))
+    }
+
     /// Return one authorized page, rechecking the original producer and live origin.
     /// Reading leaves every consumer's retention and acknowledgment state untouched.
     fn read_finite_stream(
@@ -262,25 +290,15 @@ impl Jobs<'_> {
         })
     }
 
-    /// Read one immediate, absolute page from this origin's retained finite output.
+    /// Read one immediate, absolute UTF-8 page from this origin's retained finite output.
     pub fn read<'c>(
         &self,
         context: impl Into<ScopedCall<'c>>,
         request: &ReadStreamRequest,
     ) -> Result<StreamPage> {
-        let call = context.into();
-        call.read(|origin| {
-            request
-                .params()
-                .map_err(|_| Error::Protocol("invalid Job stream request"))?;
-            let stop = call.cancellation().cloned().unwrap_or_default();
-            let page = self
-                .finite_jobs()?
-                .read_finite_stream(self.store, origin, request, &stop)?;
-            page.validate_for(request)
-                .map_err(|_| Error::Storage("invalid original finite Job stream page"))?;
-            Ok(page)
-        })
+        self.read_page(context, request, StreamEncoding::Text, false)?
+            .into_text()
+            .map_err(|_| Error::Protocol("expected finite text page"))
     }
 
     /// Opt into a per-consumer retention lease and delivery credit on one exact Node.
@@ -289,27 +307,52 @@ impl Jobs<'_> {
         context: impl Into<ScopedCall<'c>>,
         request: &ReadStreamRequest,
     ) -> Result<StreamPage> {
+        self.read_page(context, request, StreamEncoding::Text, true)?
+            .into_text()
+            .map_err(|_| Error::Protocol("expected finite text page"))
+    }
+
+    /// Select the page representation. All positions and delivery credit count raw bytes.
+    pub fn read_page<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &ReadStreamRequest,
+        encoding: StreamEncoding,
+        for_ack: bool,
+    ) -> Result<StreamReadPage> {
         let call = context.into().enter()?;
-        if self.store.directory().is_none() {
-            return Err(Error::Unavailable(
-                "finite output delivery requires a persistent Store",
-            ));
-        }
-        if !request.target.is_node() {
-            return Err(Error::Protocol(
-                "finite output delivery requires an exact Node",
-            ));
+        if for_ack {
+            if self.store.directory().is_none() {
+                return Err(Error::Unavailable(
+                    "finite output delivery requires a persistent Store",
+                ));
+            }
+            if !request.target.is_node() {
+                return Err(Error::Protocol(
+                    "finite output delivery requires an exact Node",
+                ));
+            }
         }
         request
-            .params()
-            .map_err(|_| Error::Protocol("invalid finite output delivery request"))?;
+            .params_with_encoding(encoding)
+            .map_err(|_| Error::Protocol("invalid Job stream request"))?;
+        let runtime = self.finite_jobs()?;
+        if encoding == StreamEncoding::Base64 && !runtime.supports_finite_binary_read() {
+            return Err(Error::Unavailable("no bound binary finite Job reader"));
+        }
         let stop = call.cancellation().cloned().unwrap_or_default();
         let page =
-            self.finite_jobs()?
-                .deliver_finite_stream(self.store, call.origin, request, &stop)?;
-        page.validate_for(request).map_err(|_| {
-            Error::Transport("original finite output delivery cannot be represented")
+            runtime.read_finite_page(self.store, call.origin, request, encoding, for_ack, &stop)?;
+        page.validate_for(request, encoding).map_err(|_| {
+            if for_ack {
+                Error::Transport("original finite output delivery cannot be represented")
+            } else {
+                Error::Storage("invalid original finite Job stream page")
+            }
         })?;
+        if !for_ack {
+            call.check()?;
+        }
         Ok(page)
     }
 

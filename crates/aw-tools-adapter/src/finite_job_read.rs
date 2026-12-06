@@ -2,6 +2,7 @@
 
 use crate::{job_host::JobHost, job_runtime::JobRuntime, Error, Result};
 use aw_agent_core::{ToolContext, ToolOutput};
+use aw_control::{ReadStreamRequest, StreamEncoding, StreamPage, StreamReadPage};
 use aw_tools::{
     budget::SerializedResultBytes,
     filesystem::job_manager::{FiniteJobKind, OutputPage, Snapshot, StagedOutputRange},
@@ -64,7 +65,29 @@ impl crate::job_runtime::AgentListHost {
         site: &str,
         request: &aw_control::ReadStreamRequest,
         verify: impl Fn(&crate::job_host::FiniteJobProvenance) -> Result<()>,
-    ) -> Result<aw_control::StreamPage> {
+    ) -> Result<StreamPage> {
+        self.read_finite_page(
+            authority,
+            actor,
+            site,
+            request,
+            StreamEncoding::Text,
+            verify,
+        )?
+        .into_text()
+        .map_err(|_| Error::Protocol("expected finite text page"))
+    }
+
+    /// Inspect the same retained raw range in the requested representation.
+    pub fn read_finite_page(
+        &self,
+        authority: &aw_agent_core::tool::ToolBindingAuthority,
+        actor: &aw_agent_core::PrincipalId,
+        site: &str,
+        request: &ReadStreamRequest,
+        encoding: StreamEncoding,
+        verify: impl Fn(&crate::job_host::FiniteJobProvenance) -> Result<()>,
+    ) -> Result<StreamReadPage> {
         const UNAVAILABLE: Error = Error::Denied("finite Job is unavailable");
         let private = |error| match error {
             Error::Cancelled => error,
@@ -77,7 +100,7 @@ impl crate::job_runtime::AgentListHost {
             return Err(UNAVAILABLE);
         }
         request
-            .params()
+            .params_with_encoding(encoding)
             .map_err(|_| Error::Limit("invalid finite stream page size"))?;
         let host = self.host().map_err(private)?;
         let target = request.target.as_str();
@@ -102,21 +125,22 @@ impl crate::job_runtime::AgentListHost {
         // Keep both bytes and resource-specific failures private until the final
         // check. An invalid raw page must never earn delivery or ACK credit.
         let page = self
-            .project_stream(&host, &id, node, request)
+            .project_stream(&host, &id, node, request, encoding)
             .map(|(page, _)| page);
         check().map_err(private)?;
         page
     }
 
-    /// Stage a bounded UTF-8 page from the original retained stream. This reads
+    /// Stage a bounded page from the original retained stream. This reads
     /// no delivery watermark and gives neither the modeled owner nor a consumer credit.
     pub(crate) fn project_stream(
         &self,
         host: &JobHost,
         id: &str,
         node: Option<usize>,
-        request: &aw_control::ReadStreamRequest,
-    ) -> Result<(aw_control::StreamPage, StagedOutputRange)> {
+        request: &ReadStreamRequest,
+        encoding: StreamEncoding,
+    ) -> Result<(StreamReadPage, StagedOutputRange)> {
         const UNAVAILABLE: Error = Error::Denied("finite Job is unavailable");
         let limit = self
             .runtime()
@@ -157,10 +181,22 @@ impl crate::job_runtime::AgentListHost {
                     UNAVAILABLE
                 }
             })?;
-        let page =
-            crate::job_payloads::stream_page(request.target.clone(), stream, request.limit, raw)
-                .map_err(Error::Protocol)?;
-        page.validate_for(request)
+        let bytes = crate::job_payloads::binary_stream_page(
+            request.target.clone(),
+            stream,
+            request.limit,
+            raw,
+        )
+        .map_err(Error::Protocol)?;
+        let page = match encoding {
+            StreamEncoding::Text => StreamReadPage::Text(
+                bytes
+                    .into_text()
+                    .map_err(|_| Error::Protocol("finite text range requires complete UTF-8"))?,
+            ),
+            StreamEncoding::Base64 => StreamReadPage::Binary(bytes),
+        };
+        page.validate_for(request, encoding)
             .map_err(|_| Error::Protocol("invalid original finite stream page"))?;
         Ok((page, range))
     }

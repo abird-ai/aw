@@ -6,7 +6,7 @@ use aw_tools::{
     filesystem::job_manager::{OutputAck, OutputPage, OutputStream},
     jobs_list::{JobListItem, JobListPage},
 };
-use aw_tools_adapter::job_payloads::{ack_receipt, stream_page, turn_children};
+use aw_tools_adapter::job_payloads::{ack_receipt, binary_stream_page, stream_page, turn_children};
 use serde_json::{json, Value};
 
 const AGENT: &str = "/d:0/i:0/p:0/a:worker";
@@ -90,7 +90,7 @@ fn child_page_and_raw_range_bind_exact_owner_selector_and_limit() {
     };
     let target = FiniteRef::try_from(NODE.to_owned()).unwrap();
     let raw = stream_page(target.clone(), OutputStream::Stdout, 4, page.clone()).unwrap();
-    let result = JobPayload::Read(raw.clone());
+    let result = JobPayload::Read(raw.clone().into());
     assert!(check(JobMethod::Read, &read, None, &result));
     assert!(!check(JobMethod::List, &args, None, &result));
     for (key, value) in [
@@ -107,17 +107,23 @@ fn child_page_and_raw_range_bind_exact_owner_selector_and_limit() {
     }
     let mut bad = raw;
     bad.next_offset = Some(10.into());
-    assert!(!check(JobMethod::Read, &read, None, &JobPayload::Read(bad)));
-    assert!(stream_page(
-        target,
-        OutputStream::Stdout,
-        4,
-        OutputPage {
-            bytes: vec![0xff],
-            ..page
-        }
-    )
-    .is_err());
+    assert!(!check(
+        JobMethod::Read,
+        &read,
+        None,
+        &JobPayload::Read(bad.into())
+    ));
+    let binary = OutputPage {
+        bytes: vec![0xff, 0x00],
+        ..page
+    };
+    assert!(stream_page(target.clone(), OutputStream::Stdout, 4, binary.clone()).is_err());
+    let bytes = binary_stream_page(target, OutputStream::Stdout, 4, binary).unwrap();
+    let payload = JobPayload::Read(bytes.into());
+    let mut encoded = read.clone();
+    encoded["encoding"] = json!("base64");
+    assert!(check(JobMethod::Read, &encoded, None, &payload));
+    assert!(!check(JobMethod::Read, &read, None, &payload));
     let req = JobMethod::Read.parse(&read, JobLimits::MAX).unwrap();
     let bytes = serde_json::to_vec(&result).unwrap();
     assert!(JobPayload::decode_for(&bytes, bytes.len() - 1, &req, JobLimits::MAX, None).is_err());

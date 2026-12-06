@@ -50,7 +50,13 @@ impl ReadNodeRequest {
         if !self.node.is_node() {
             return Err(ValidationError("expected an exact Node stream"));
         }
-        stream_params(&self.node, self.view, self.offset, self.limit)
+        stream_params(
+            &self.node,
+            self.view,
+            self.offset,
+            self.limit,
+            Encoding::Text,
+        )
     }
 }
 
@@ -68,7 +74,14 @@ pub struct ReadStreamRequest {
 }
 impl ReadStreamRequest {
     pub fn params(&self) -> Result<JobParams<'_>, ValidationError> {
-        stream_params(&self.target, self.view, self.offset, self.limit)
+        self.params_with_encoding(Encoding::Text)
+    }
+
+    pub fn params_with_encoding(
+        &self,
+        encoding: Encoding,
+    ) -> Result<JobParams<'_>, ValidationError> {
+        stream_params(&self.target, self.view, self.offset, self.limit, encoding)
     }
 }
 
@@ -77,6 +90,7 @@ fn stream_params(
     view: Stream,
     offset: DecimalU64,
     limit: u16,
+    encoding: Encoding,
 ) -> Result<JobParams<'_>, ValidationError> {
     if !(1..=MAX_STREAM_BYTES).contains(&usize::from(limit)) {
         return Err(ValidationError("invalid finite stream page limit"));
@@ -88,7 +102,7 @@ fn stream_params(
         cursor: None,
         offset: Some(Offset::Absolute(offset.get())),
         limit: Some(limit.into()),
-        encoding: Encoding::Text,
+        encoding,
         wait_ms: 0,
     })
 }

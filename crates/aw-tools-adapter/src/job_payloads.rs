@@ -9,7 +9,7 @@ use aw_control::{
         AckBoundary, AckReceipt, FiniteRef, Stream, StreamPage, TurnChildren, MAX_CHILDREN,
         MAX_STREAM_BYTES,
     },
-    OperationKey, TurnRef,
+    BinaryStreamPage, OperationKey, TurnRef,
 };
 use aw_tools::{
     filesystem::job_manager::{OutputAck, OutputPage, OutputStream},
@@ -55,6 +55,20 @@ pub fn stream_page(
     limit: u16,
     page: OutputPage,
 ) -> Result<StreamPage, &'static str> {
+    binary_stream_page(target, stream, limit, page)?
+        .into_text()
+        .map_err(|_| {
+            "finite streams require UTF-8 text. Choose an offset and limit on character boundaries"
+        })
+}
+
+/// Move the retained raw bytes into the portable page without copying or encoding them.
+pub fn binary_stream_page(
+    target: FiniteRef,
+    stream: OutputStream,
+    limit: u16,
+    page: OutputPage,
+) -> Result<BinaryStreamPage, &'static str> {
     if !(1..=MAX_STREAM_BYTES).contains(&usize::from(limit))
         || page.bytes.len() > usize::from(limit)
     {
@@ -65,14 +79,12 @@ pub fn stream_page(
         OutputStream::Stderr => Stream::Stderr,
         OutputStream::Result => Stream::Result,
     };
-    Ok(StreamPage {
+    Ok(BinaryStreamPage {
         target,
         stream,
         limit,
         offset: page.offset.into(),
-        text: String::from_utf8(page.bytes).map_err(|_| {
-            "finite streams require UTF-8 text. Choose an offset and limit on character boundaries"
-        })?,
+        bytes: page.bytes,
         next_offset: page.next_offset.map(Into::into),
         retained_bytes: page.retained_bytes.into(),
         total_bytes: page.total_bytes.into(),

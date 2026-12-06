@@ -127,6 +127,12 @@ impl ExportProfile {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct FiniteExports {
+    cancel: bool,
+    binary_read: bool,
+}
+
 /// Optional stdio/local adapter over the original bound control service.
 ///
 /// Constructing this adapter verifies discovery and starts no transport or
@@ -136,7 +142,7 @@ impl ExportProfile {
 pub struct ControlServer<R: ?Sized> {
     control: Arc<Control<R>>,
     profile: ExportProfile,
-    finite_cancel: bool,
+    finite: FiniteExports,
     tools: Vec<Tool>,
     resources: Vec<origin::Projection>,
     permits: Arc<Semaphore>,
@@ -175,14 +181,19 @@ where
                 .methods
                 .retain(|name| name != Method::JobsAck.as_str());
         }
-        let finite_cancel = matches!(
-            profile,
-            ExportProfile::Work | ExportProfile::Harness | ExportProfile::Authoring
-        ) && control.supports_finite_cancel();
+        let finite = FiniteExports {
+            cancel: matches!(
+                profile,
+                ExportProfile::Work | ExportProfile::Harness | ExportProfile::Authoring
+            ) && control.supports_finite_cancel(),
+            binary_read: profile.exports(Method::JobsRead)
+                && capabilities.supports(Method::JobsRead)
+                && control.supports_finite_binary_read(),
+        };
         let tools = Method::ALL
             .into_iter()
             .filter(|method| profile.exports(*method) && capabilities.supports(*method))
-            .map(|method| tool_definition(method, &capabilities, finite_cancel))
+            .map(|method| tool_definition(method, &capabilities, finite))
             .collect::<Result<Vec<_>>>()?;
         if profile == ExportProfile::Tasks && tools.len() != tasks::METHODS.len() {
             return Err(Error::Denied(
@@ -199,7 +210,7 @@ where
         Ok(Self {
             control,
             profile,
-            finite_cancel,
+            finite,
             tools,
             resources,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS as usize)),
@@ -421,19 +432,28 @@ where
             Ok(request) => request,
             Err(error) => return Ok(tool_error(error)),
         };
-        if matches!(&request.call, Call::JobsReadDelivery(_))
-            && !self
-                .tools
-                .iter()
-                .any(|tool| tool.name == tool_name(Method::JobsAck))
-        {
-            return Ok(tool_error(control_error(
-                ErrorCode::Unsupported,
-                "This MCP connection does not export acknowledged output delivery.",
-                EffectState::NotStarted,
-            )));
+        if let Some((_, encoding, for_ack)) = request.call.stream_read() {
+            if encoding == aw_control::StreamEncoding::Base64 && !self.finite.binary_read {
+                return Ok(tool_error(control_error(
+                    ErrorCode::Unsupported,
+                    "This MCP connection does not export binary Job output.",
+                    EffectState::NotStarted,
+                )));
+            }
+            if for_ack
+                && !self
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == tool_name(Method::JobsAck))
+            {
+                return Ok(tool_error(control_error(
+                    ErrorCode::Unsupported,
+                    "This MCP connection does not export acknowledged output delivery.",
+                    EffectState::NotStarted,
+                )));
+            }
         }
-        if !self.finite_cancel
+        if !self.finite.cancel
             && matches!(&request.call, Call::JobsCancel(p) if matches!(p.target, aw_control::CancellableJobRef::Finite(_)))
         {
             return Ok(tool_error(control_error(
@@ -722,12 +742,15 @@ fn tool_name(method: Method) -> &'static str {
 fn tool_definition(
     method: Method,
     capabilities: &Capabilities,
-    finite_cancel: bool,
+    finite: FiniteExports,
 ) -> Result<Tool> {
-    let schema = if method == Method::JobsCancel && finite_cancel {
-        aw_control::tool_arguments::schema(method)
-    } else {
-        aw_control::tool_arguments::schema_for(method, capabilities)
+    let schema = match method {
+        Method::JobsRead => aw_control::tool_arguments::read_schema(
+            capabilities.supports(Method::JobsAck),
+            finite.binary_read,
+        ),
+        Method::JobsCancel if finite.cancel => aw_control::tool_arguments::schema(method),
+        _ => aw_control::tool_arguments::schema_for(method, capabilities),
     }
     .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
     let description = aw_control::tool_arguments::description(method);

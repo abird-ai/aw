@@ -313,6 +313,12 @@ fn finite_ack_correlates_the_original_node_boundary_and_read_profile() {
         read.replace(r#""for_ack":true"#, r#""for_ack":true,"for_ack":true"#),
         read.replace(r#""for_ack":true"#, r#""caller":"other","for_ack":true"#),
         read.replace(r#""for_ack":true"#, r#""for_ack":null"#),
+        read.replace(r#""for_ack":true"#, r#""encoding":null"#),
+        read.replace(r#""for_ack":true"#, r#""encoding":"unknown""#),
+        read.replace(
+            r#""for_ack":true"#,
+            r#""encoding":"base64","encoding":"base64""#,
+        ),
     ] {
         assert!(decode_request(invalid.as_bytes()).is_err());
     }
@@ -446,6 +452,69 @@ fn stream_pages_bind_the_request_and_preserve_exact_utf8_byte_offsets() {
     assert!(check(end.clone()).is_ok());
     end.as_object_mut().unwrap().remove("next_offset");
     assert!(check(end).is_ok());
+}
+
+#[test]
+fn binary_stream_pages_bind_encoding_and_count_decoded_bytes() {
+    use aw_control::{decode_request, decode_response, Outcome, ResultValue};
+
+    let node = "/d:d/i:i/p:p/a:a/t:1/j:shell/n:1";
+    let frame = json!({"v":2,"id":"page","method":"jobs.read","params":{
+        "ref":node,"view":"stdout","offset":"7","limit":2,"encoding":"base64","for_ack":true
+    }});
+    let request = decode_request(&serde_json::to_vec(&frame).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(&request).unwrap(), frame);
+    assert!(request.call.is_mutating());
+    let mut inspection = frame;
+    inspection["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("for_ack");
+    let peek = decode_request(&serde_json::to_vec(&inspection).unwrap()).unwrap();
+    assert!(!peek.call.is_mutating());
+    assert_eq!(serde_json::to_value(&peek).unwrap(), inspection);
+    inspection["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("encoding");
+    let text_request = decode_request(&serde_json::to_vec(&inspection).unwrap()).unwrap();
+
+    let value = json!({"target":node,"stream":"stdout","offset":"7","limit":2,"base64":"/wA=",
+        "next_offset":"9","retained_bytes":"10","total_bytes":"10","truncated":false,"writer_finished":true});
+    let response = |value| {
+        decode_response(
+            &serde_json::to_vec(&json!({
+                "v":2,"id":"page","result":{"method":"jobs.read","value":value}
+            }))
+            .unwrap(),
+        )
+    };
+    let good = response(value.clone()).unwrap();
+    good.validate_for(&request).unwrap();
+    good.validate_for(&peek).unwrap();
+    assert!(good.validate_for(&text_request).is_err());
+    let Outcome::Result(ResultValue::JobsRead(page)) = good.outcome else {
+        panic!("expected page")
+    };
+    assert_eq!(page.raw_len(), 2);
+    assert_eq!(serde_json::to_value(&page).unwrap(), value);
+    assert_eq!(page.into_binary().unwrap().bytes, [255, 0]);
+
+    let mut mixed = value.clone();
+    mixed["text"] = json!("ok");
+    assert!(response(mixed.clone()).is_err());
+    mixed.as_object_mut().unwrap().remove("base64");
+    assert!(response(mixed).unwrap().validate_for(&request).is_err());
+    for malformed in ["/wA", "/wA==", "/wB=", "_wA=", "AAECAw=="] {
+        let mut bad = value.clone();
+        bad["base64"] = json!(malformed);
+        assert!(
+            response(bad)
+                .and_then(|r| r.validate_for(&request))
+                .is_err(),
+            "{malformed}"
+        );
+    }
 }
 
 #[test]

@@ -6,11 +6,13 @@
 //!
 //! List: direct children of one canonical Turn, explicit limit ≤64. Read: one
 //! named stream on a canonical Process root or finite Node, explicit absolute offset and limit ≤16 KiB,
-//! immediate UTF-8 text only. Agent send: queue text; finite send: auto stdin/EOF.
+//! immediate UTF-8 text or explicitly selected binary bytes. Agent send: queue text; finite send: auto stdin/EOF.
 //! ACK: named-stream Through or all-stream Finish on one canonical Node.
 
 mod request;
+mod stream;
 pub use request::*;
+pub use stream::*;
 
 use super::{Encoding, JobInput, JobLimits, JobParams, JobView, ListScope, Offset, SendMode};
 use crate::{
@@ -164,81 +166,6 @@ impl Stream {
     }
 }
 
-/// Named stream of a single Process or finite Node. One immediate absolute, UTF-8-exact
-/// page, not a lossy rendering. `offset + text.len()` is its raw exclusive end.
-/// No more currently retained bytes need not mean the writer has finished.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct StreamPage {
-    pub target: FiniteRef,
-    pub stream: Stream,
-    pub offset: DecimalU64,
-    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 16384)))]
-    pub limit: u16,
-    #[cfg_attr(feature = "schema", schemars(length(max = 16384)))]
-    pub text: String,
-    pub next_offset: Option<DecimalU64>,
-    pub retained_bytes: DecimalU64,
-    pub total_bytes: DecimalU64,
-    pub truncated: bool,
-    pub writer_finished: bool,
-}
-
-impl StreamPage {
-    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
-        let limit = usize::from(self.limit);
-        let invalid = ValidationError("invalid finite stream page");
-        let end = self
-            .offset
-            .get()
-            .checked_add(self.text.len() as u64)
-            .ok_or(invalid)?;
-        let retained = self.retained_bytes.get();
-        if !(1..=MAX_STREAM_BYTES).contains(&limit)
-            || self.text.len() > limit
-            || end > retained
-            || retained > self.total_bytes.get()
-            || (!self.truncated && self.retained_bytes != self.total_bytes)
-            || self.next_offset.map(DecimalU64::get) != (end < retained).then_some(end)
-            || (self.next_offset.is_some() && self.text.is_empty())
-        {
-            return Err(invalid);
-        }
-        Ok(())
-    }
-
-    fn validate_range(
-        &self,
-        target: &str,
-        view: JobView,
-        offset: u64,
-        limit: usize,
-    ) -> Result<(), ValidationError> {
-        if self.target.as_str() != target
-            || self.stream.view() != view
-            || self.offset.get() != offset
-            || usize::from(self.limit) != limit
-        {
-            return Err(ValidationError(
-                "finite stream page differs from requested range",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Validate the exact returned bytes and their binding to the requested stream range.
-    pub fn validate_for(&self, request: &ReadStreamRequest) -> Result<(), ValidationError> {
-        self.validate()?;
-        self.validate_range(
-            request.target.as_str(),
-            request.view.view(),
-            request.offset.get(),
-            usize::from(request.limit),
-        )
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -379,7 +306,7 @@ pub enum JobPayload {
     #[serde(rename = "jobs.list")]
     List(TurnChildren),
     #[serde(rename = "jobs.read")]
-    Read(StreamPage),
+    Read(StreamReadPage),
     #[serde(rename = "jobs.send")]
     Send(SendReceipt),
     #[serde(rename = "jobs.ack")]
@@ -444,11 +371,11 @@ impl JobPayload {
                     cursor: None,
                     offset: Some(Offset::Absolute(start)),
                     limit: Some(limit),
-                    encoding: Encoding::Text,
+                    encoding,
                     wait_ms: 0,
                 },
             ) => {
-                if limit > limits.read_bytes {
+                if limit > limits.read_bytes || encoding != page.encoding() {
                     return Err(mismatch);
                 }
                 page.validate()?;

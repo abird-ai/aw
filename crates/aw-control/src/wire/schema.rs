@@ -90,6 +90,38 @@ fn process_send_schema() -> Value {
     schema
 }
 
+pub(crate) fn stream_read_schema(for_ack: bool, binary: bool) -> Value {
+    let mut schema = input_schema::<ReadStreamRequest>();
+    if binary {
+        schema["properties"]["encoding"] = serde_json::json!({
+            "const":"base64", "description":"Return the selected raw bytes as a standard padded Base64 string. Omit for exact UTF-8 text."
+        });
+    }
+    if for_ack {
+        schema["properties"]["for_ack"] = serde_json::json!({
+            "const":true, "description":"Credit this exact node page to the authenticated consumer for jobs.ack. Omit for inspection."
+        });
+        schema["if"] = serde_json::json!({"required":["for_ack"]});
+        schema["then"] = serde_json::json!({"properties":{"ref": finite_node_ref(&mut SchemaGenerator::default())}});
+    }
+    schema
+}
+
+// Both profiles have the same metadata. Keep it at the root for tool consumers.
+fn stream_result_schema() -> Value {
+    let mut schema = output_schema::<StreamPage>();
+    schema["title"] = "StreamReadPage".into();
+    schema["description"] = "A retained finite stream page. All offsets and limits count raw bytes in either representation.".into();
+    schema["required"]
+        .as_array_mut()
+        .expect("stream page fields")
+        .retain(|field| field != "text");
+    let mut binary = output_schema::<BinaryStreamPage>();
+    schema["properties"]["base64"] = binary["properties"]["base64"].take();
+    schema["oneOf"] = serde_json::json!([{"required":["text"]}, {"required":["base64"]}]);
+    schema
+}
+
 impl Method {
     /// JSON Schema 2020-12 for this method's original parameters.
     ///
@@ -118,15 +150,7 @@ impl Method {
             Self::JobsList => input_schema::<ListChildrenRequest>(),
             Self::JobsGet => input_schema::<GetJobRequest>(),
             Self::JobsSend => process_send_schema(),
-            Self::JobsRead => {
-                let mut schema = input_schema::<ReadStreamRequest>();
-                schema["properties"]["for_ack"] = serde_json::json!({
-                    "const":true, "description":"Credit this exact node page to the authenticated consumer for jobs.ack. Omit for inspection."
-                });
-                schema["if"] = serde_json::json!({"required":["for_ack"]});
-                schema["then"] = serde_json::json!({"properties":{"ref": finite_node_ref(&mut SchemaGenerator::default())}});
-                schema
-            }
+            Self::JobsRead => stream_read_schema(true, true),
             Self::JobsAck => input_schema::<AckNodeRequest>(),
             Self::JobsCancel => input_schema::<CancelJobRequest>(),
             Self::OperationsGet => input_schema::<GetOperationRequest>(),
@@ -147,8 +171,8 @@ impl Method {
     /// Input schema supported by method-level discovery. A bound exporter with
     /// the original finite cancellation capability can offer the full cancel schema.
     pub fn params_schema_for(self, capabilities: &Capabilities) -> Value {
-        if self == Self::JobsRead && !capabilities.supports(Self::JobsAck) {
-            return input_schema::<ReadStreamRequest>();
+        if self == Self::JobsRead {
+            return stream_read_schema(capabilities.supports(Self::JobsAck), false);
         }
         let mut schema = self.params_schema();
         // Method discovery alone cannot attest a bound finite cancellation grant.
@@ -199,7 +223,7 @@ impl Method {
                 schema["allOf"] = serde_json::json!([process_receipt_constraints()]);
                 schema
             }
-            Self::JobsRead => output_schema::<StreamPage>(),
+            Self::JobsRead => stream_result_schema(),
             Self::JobsAck => {
                 let mut schema = output_schema::<OperationReceipt<AckReceipt>>();
                 schema["allOf"] =

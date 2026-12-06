@@ -49,10 +49,11 @@ use crate::events::{
 };
 pub use crate::finite_job::{FiniteJobKind, FiniteJobState};
 pub use crate::job_contracts::payload::{
-    AckBoundary, AckNodeRequest, AckReceipt, FiniteRef, ListChildrenRequest, ProcessInput,
-    ProcessInputKind, ReadStreamRequest, SendJobRequest, SendReceipt, Stream, StreamPage,
-    TurnChildren,
+    AckBoundary, AckNodeRequest, AckReceipt, BinaryStreamPage, FiniteRef, ListChildrenRequest,
+    ProcessInput, ProcessInputKind, ReadStreamRequest, SendJobRequest, SendReceipt, Stream,
+    StreamPage, StreamReadPage, TurnChildren,
 };
+pub use crate::job_contracts::Encoding as StreamEncoding;
 use crate::sources::{AlarmRequest, SourceCondition, SourceJobRegistration, WatchFileRequest};
 use crate::OperationReceipt;
 use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
@@ -564,6 +565,11 @@ pub enum Call {
     JobsRead(ReadStreamRequest),
     /// The same jobs.read method with explicit delivery to the authenticated output consumer.
     JobsReadDelivery(ReadStreamRequest),
+    /// Exact raw bytes across either the inspection or credited delivery path.
+    JobsReadBinary {
+        request: ReadStreamRequest,
+        for_ack: bool,
+    },
     JobsAck(AckNodeRequest),
     JobsCancel(CancelJobRequest),
     OperationsGet(GetOperationRequest),
@@ -586,8 +592,18 @@ pub enum Call {
 struct StreamReadParams<T> {
     #[serde(flatten)]
     page: T,
-    #[serde(default, deserialize_with = "explicit_delivery")]
+    #[serde(
+        default,
+        deserialize_with = "explicit_delivery",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     for_ack: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::operation_receipt::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    encoding: Option<StreamEncoding>,
 }
 
 fn explicit_delivery<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -631,10 +647,18 @@ impl Call {
             Method::JobsSend => Self::JobsSend(serde_json::from_str(params)?),
             Method::JobsRead => {
                 let read: StreamReadParams<ReadStreamRequest> = serde_json::from_str(params)?;
-                if read.for_ack {
-                    Self::JobsReadDelivery(read.page)
-                } else {
-                    Self::JobsRead(read.page)
+                match read.encoding {
+                    Some(StreamEncoding::Base64) => Self::JobsReadBinary {
+                        request: read.page,
+                        for_ack: read.for_ack,
+                    },
+                    Some(StreamEncoding::Text) => {
+                        return Err(serde::de::Error::custom(
+                            "omit encoding for a UTF-8 stream page",
+                        ))
+                    }
+                    None if read.for_ack => Self::JobsReadDelivery(read.page),
+                    None => Self::JobsRead(read.page),
                 }
             }
             Method::JobsAck => Self::JobsAck(serde_json::from_str(params)?),
@@ -656,7 +680,19 @@ impl Call {
 
     /// Delivery reads enroll a consumer and record credit under the jobs.read method.
     pub fn is_mutating(&self) -> bool {
-        matches!(self, Self::JobsReadDelivery(_)) || self.method().is_mutating()
+        self.stream_read().is_some_and(|(_, _, for_ack)| for_ack) || self.method().is_mutating()
+    }
+
+    /// Page range, representation and credited-delivery selection for jobs.read.
+    pub fn stream_read(&self) -> Option<(&ReadStreamRequest, StreamEncoding, bool)> {
+        match self {
+            Self::JobsRead(request) => Some((request, StreamEncoding::Text, false)),
+            Self::JobsReadDelivery(request) => Some((request, StreamEncoding::Text, true)),
+            Self::JobsReadBinary { request, for_ack } => {
+                Some((request, StreamEncoding::Base64, *for_ack))
+            }
+            _ => None,
+        }
     }
 
     pub fn method(&self) -> Method {
@@ -674,7 +710,9 @@ impl Call {
             Self::JobsList(_) => Method::JobsList,
             Self::JobsGet(_) => Method::JobsGet,
             Self::JobsSend(_) => Method::JobsSend,
-            Self::JobsRead(_) | Self::JobsReadDelivery(_) => Method::JobsRead,
+            Self::JobsRead(_) | Self::JobsReadDelivery(_) | Self::JobsReadBinary { .. } => {
+                Method::JobsRead
+            }
             Self::JobsAck(_) => Method::JobsAck,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
@@ -700,6 +738,12 @@ impl Call {
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some((request, encoding, for_ack)) = self.stream_read() {
+            if for_ack && !request.target.is_node() {
+                return Err(ValidationError("output delivery requires an exact Node"));
+            }
+            return request.params_with_encoding(encoding).map(|_| ());
+        }
         match self {
             Self::SandboxesList(request) => request.validate(),
             Self::AgentsCreate(request) => request.validate(),
@@ -760,12 +804,6 @@ impl Call {
             }
             Self::JobsSend(SendJobRequest::Queue { .. }) => {
                 Err(ValidationError("portable jobs.send requires Process input"))
-            }
-            Self::JobsReadDelivery(request) if !request.target.is_node() => {
-                Err(ValidationError("output delivery requires an exact Node"))
-            }
-            Self::JobsRead(request) | Self::JobsReadDelivery(request) => {
-                request.params().map(|_| ())
             }
             Self::JobsAck(request) => request.params().map(|_| ()),
             Self::InputsRead(request) => request.validate(),
@@ -849,6 +887,15 @@ impl Serialize for Request {
                 &StreamReadParams {
                     page,
                     for_ack: true,
+                    encoding: None,
+                },
+            )?,
+            Call::JobsReadBinary { request, for_ack } => output.serialize_field(
+                "params",
+                &StreamReadParams {
+                    page: request,
+                    for_ack: *for_ack,
+                    encoding: Some(StreamEncoding::Base64),
                 },
             )?,
             Call::JobsAck(params) => output.serialize_field("params", params)?,
@@ -1731,7 +1778,7 @@ pub enum ResultValue {
     #[serde(rename = "jobs.get")]
     JobsGet(JobSnapshot),
     #[serde(rename = "jobs.read")]
-    JobsRead(StreamPage),
+    JobsRead(StreamReadPage),
     #[serde(rename = "jobs.send")]
     JobsSend(Box<OperationReceipt<SendReceipt>>),
     #[serde(rename = "jobs.ack")]
@@ -2071,11 +2118,11 @@ impl Response {
                 (Call::JobsAck(params), ResultValue::JobsAck(value)) => {
                     value.validate_ack_for(params, request.operation_key.as_ref())?;
                 }
-                (
-                    Call::JobsRead(request) | Call::JobsReadDelivery(request),
-                    ResultValue::JobsRead(value),
-                ) => {
-                    value.validate_for(request)?;
+                (call, ResultValue::JobsRead(value)) => {
+                    let (page, encoding, _) = call
+                        .stream_read()
+                        .ok_or(ValidationError("expected finite stream request"))?;
+                    value.validate_for(page, encoding)?;
                 }
                 (Call::JobsGet(request), ResultValue::JobsGet(value)) => {
                     value.validate_for(request)?;

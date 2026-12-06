@@ -100,9 +100,28 @@ let page = client.jobs_read(ReadStreamRequest {
 
 For standalone MCP, `aw mcp serve --stdio --tools-mode read-only --tools-root ./repo --tools-allow read,batch` lets the Agent create a Graph of file reads under `./repo`. Selecting the finite constructor `batch` also grants its standard Jobs controls, including `jobs_read`. Selecting `read` alone supplies file access. The default local tool mode is `off`. Use the usual provider and Session options.
 
-The offset and limit count raw bytes. Pages hold exact UTF-8 text, up to 16 KiB per call and subject to the owner’s configured limit. A byte range that includes invalid UTF-8 or cuts a scalar returns an error. For a split scalar, retry with a byte range ending at a character boundary.
+The offset and limit count raw bytes. The default page holds exact UTF-8 text, up to 16 KiB per call and subject to the owner’s configured limit. A byte range that includes invalid UTF-8 or cuts a scalar returns an error. For a split scalar, retry with a byte range ending at a character boundary.
 
 Use `next_offset` to continue through currently retained bytes. If it is absent and `writer_finished` is false, more output can arrive at `offset + text.len()`. Save your offset after processing the page. Retrying the same range reads retained output again, subject to current access and retention. Portable reads leave the producer’s delivery and acknowledgement credits untouched.
+
+## Read binary output
+
+For standalone RPC, bind the original SQLite Session at startup with `aw rpc --agent-stdio --state-dir STATE --session-id SESSION_ID` and the Agent’s existing tool configuration. The stdio owner offers binary reads in its greeting, and `client.supports_binary_read()` also checks the latest `jobs.read` advertisement. Reconnect if the host first enables the profile after attachment. Use `jobs_read_binary` for any retained byte range, including one that splits a UTF-8 character. Rust receives the decoded bytes directly.
+
+```rust
+use aw_client::contracts::{ReadStreamRequest, Stream};
+
+let page = client.jobs_read_binary(ReadStreamRequest {
+    target: job.job_ref.clone(), view: Stream::Stdout, offset: 0.into(), limit: 4096,
+}).await?;
+let resume_at = page.offset.get() + page.bytes.len() as u64;
+```
+
+On MCP, check the input schema of `aw_jobs_read` for `encoding`, then pass `"encoding":"base64"`. A response containing `"base64":"/wA="` carries the two bytes `ff 00`. Its raw end is `offset + 2`. The byte limit, continuation, truncation and retention fields have the same meaning for both representations.
+
+Rust embedders constructing raw Control results can use `ResultValue::JobsRead(page.into())` or `JobPayload::Read(page.into())`. To inspect a raw result, match `StreamReadPage::Text(page)` or `StreamReadPage::Binary(page)`. The typed `jobs_read` and `jobs_read_for_ack` methods still return `StreamPage`.
+
+For acknowledged delivery on an exact node, use `jobs_read_binary_for_ack` in Rust or add `"for_ack":true` on an eligible MCP connection. Text and binary reads for the same consumer and stream share one delivered prefix. The ACK boundary is the raw offset through which your application has processed output.
 
 ## Acknowledge output after processing it
 

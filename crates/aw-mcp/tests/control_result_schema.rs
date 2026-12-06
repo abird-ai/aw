@@ -244,6 +244,14 @@ fn every_method_selects_its_serialized_success_payload() {
             HarnessesActivate => json!({"request_id":"activate","binding":binding}),
         };
         let payload = success(method, value);
+        if method == JobsRead {
+            let mut binary = payload.clone();
+            binary.as_object_mut().unwrap().remove("text");
+            binary["base64"] = json!("/wA=");
+            assert_eq!(success(method, binary.clone()), binary);
+            binary["text"] = json!("é");
+            rejects(method, &binary);
+        }
         // The retained send/cancel projections wrap the original receipt with
         // its target. Creation retains publication custody, not the AgentView.
         if method.requires_operation_key() {

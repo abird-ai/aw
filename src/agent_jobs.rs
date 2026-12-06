@@ -2412,37 +2412,16 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         request: &aw_control::ReadStreamRequest,
         stop: &aw_agent_core::CancellationToken,
     ) -> Result<aw_control::StreamPage> {
-        let caller = context.caller();
-        let origin = context.current_agent_ref();
-        let turn = aw_control::TurnRef::new(request.target.parent_turn_ref())
-            .map_err(|_| FINITE_UNAVAILABLE)?;
-        let publication = self.own_finite_publication(store, context, &turn, stop)?;
-        let (_, _, _, site, epoch) = publication.owner.bound_peer_scope();
-        let authority = store.finite_output_authority(caller, origin, &request.target)?;
-        let grant = publication
-            .host
-            .finite_ack_grant(&publication.authority, caller, site)?;
-        grant.deliver(
+        self.read_finite_page(
+            store,
+            context,
             request,
-            publication.owner.bound_tool_controller(),
-            |provenance| publication.verify(provenance).map_err(private_finite_host),
-            |intent| {
-                store.with_finite_output_consumer(
-                    caller,
-                    origin,
-                    &request.target,
-                    epoch,
-                    self.root_pages.generation(),
-                    authority,
-                    |scope| {
-                        if stop.is_cancelled() {
-                            return Err(Error::Cancelled);
-                        }
-                        intent.deliver(scope)
-                    },
-                )
-            },
-        )
+            aw_control::StreamEncoding::Text,
+            true,
+            stop,
+        )?
+        .into_text()
+        .map_err(|_| Error::Protocol("expected finite text page"))
     }
 
     fn supports_finite_stream_read(
@@ -2469,6 +2448,10 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
             && owner.require_model_observer_grant("jobs_read").is_ok()
     }
 
+    fn supports_finite_binary_read(&self) -> bool {
+        true
+    }
+
     fn read_finite_stream(
         &self,
         store: &SessionStore,
@@ -2476,20 +2459,73 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         request: &aw_control::ReadStreamRequest,
         stop: &aw_agent_core::CancellationToken,
     ) -> Result<aw_control::StreamPage> {
+        self.read_finite_page(
+            store,
+            context,
+            request,
+            aw_control::StreamEncoding::Text,
+            false,
+            stop,
+        )?
+        .into_text()
+        .map_err(|_| Error::Protocol("expected finite text page"))
+    }
+
+    fn read_finite_page(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        request: &aw_control::ReadStreamRequest,
+        encoding: aw_control::StreamEncoding,
+        for_ack: bool,
+        stop: &aw_agent_core::CancellationToken,
+    ) -> Result<aw_control::StreamReadPage> {
+        let caller = context.caller();
         let turn = aw_control::TurnRef::new(request.target.parent_turn_ref())
             .map_err(|_| FINITE_UNAVAILABLE)?;
         let publication = self.own_finite_publication(store, context, &turn, stop)?;
-        let (_, _, _, site, _) = publication.owner.bound_peer_scope();
-        publication.host.read_finite_stream(
-            &publication.authority,
-            context.caller(),
-            site,
+        let (_, _, _, site, epoch) = publication.owner.bound_peer_scope();
+        if !for_ack {
+            return publication.host.read_finite_page(
+                &publication.authority,
+                caller,
+                site,
+                request,
+                encoding,
+                |provenance| {
+                    publication
+                        .owner
+                        .require_model_observer_grant("jobs_read")?;
+                    publication.verify(provenance)
+                },
+            );
+        }
+
+        let origin = context.current_agent_ref();
+        let authority = store.finite_output_authority(caller, origin, &request.target)?;
+        let grant = publication
+            .host
+            .finite_ack_grant(&publication.authority, caller, site)?;
+        grant.deliver_page(
             request,
-            |provenance| {
-                publication
-                    .owner
-                    .require_model_observer_grant("jobs_read")?;
-                publication.verify(provenance)
+            encoding,
+            publication.owner.bound_tool_controller(),
+            |provenance| publication.verify(provenance).map_err(private_finite_host),
+            |intent| {
+                store.with_finite_output_consumer(
+                    caller,
+                    origin,
+                    &request.target,
+                    epoch,
+                    self.root_pages.generation(),
+                    authority,
+                    |scope| {
+                        if stop.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        intent.deliver_page(scope)
+                    },
+                )
             },
         )
     }

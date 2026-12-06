@@ -30,17 +30,17 @@ pub use run::{AgentRun, RunWait};
 use crate::{Error, Result};
 use aw_control::{
     AckNodeRequest, AckReceipt, ActivateHarnessRequest, AddInputsRequest, AgentAccessView,
-    AgentPage, AgentRef, AgentView, Call, CancelJobRequest, CancelReceipt, CloseAgentRequest,
-    CreateAgentRequest, DeleteInputsRequest, DescribeRequest, DiffHarnessRequest,
-    DiffHarnessResult, EditAgentRequest, EditInputRequest, GetAgentRequest, GetHarnessRequest,
-    GetJobRequest, GetOperationRequest, HarnessActivationReceipt, HarnessPage,
+    AgentPage, AgentRef, AgentView, BinaryStreamPage, Call, CancelJobRequest, CancelReceipt,
+    CloseAgentRequest, CreateAgentRequest, DeleteInputsRequest, DescribeRequest,
+    DiffHarnessRequest, DiffHarnessResult, EditAgentRequest, EditInputRequest, GetAgentRequest,
+    GetHarnessRequest, GetJobRequest, GetOperationRequest, HarnessActivationReceipt, HarnessPage,
     HarnessPrepareReceipt, HarnessRevision, HarnessRevisionRef, InputMutationReceipt,
     InputPlanView, InputSubmission, InputText, JobSnapshot, ListAgentAccessRequest,
     ListAgentsRequest, ListChildrenRequest, ListHarnessesRequest, ListInputsRequest,
     ListSandboxesRequest, OperationKey, OperationLookup, OperationReceipt, OperationRef,
     OperationView, Outcome, ProcessInput, ProjectRef, ReadInputRequest, ReadStreamRequest, Request,
     RequestId, Response, ResultValue, SandboxPage, SendInputsRequest, SendJobRequest, SendReceipt,
-    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, StreamPage,
+    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, StreamPage, StreamReadPage,
     SystemDescription, TurnChildren, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
@@ -60,6 +60,7 @@ type Transport<R, W> = (BufReader<R>, W);
 pub struct StdioClient<R, W> {
     transport: Option<Transport<R, W>>,
     description: SystemDescription,
+    jobs_read_base64: bool,
     next_id: u64,
 }
 
@@ -71,7 +72,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     /// is spawned, endpoint selected, or authority inferred by this constructor.
     pub async fn attach(reader: R, writer: W) -> Result<Self> {
         let mut transport = (BufReader::new(reader), writer);
-        let description = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let (description, jobs_read_base64) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let bytes = read_line(&mut transport.0, MAX_RESPONSE_BYTES).await?;
             let greeting: Greeting = serde_json::from_slice(&bytes)
                 .map_err(|_| Error::Protocol("invalid stdio owner greeting"))?;
@@ -84,7 +85,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                     description
                         .validate()
                         .map_err(|_| Error::Protocol("invalid control description"))?;
-                    Ok(description)
+                    Ok((description, greeting.data.capabilities.jobs_read_base64))
                 }
                 _ => Err(Error::Protocol("unexpected control description result")),
             }
@@ -94,6 +95,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         Ok(Self {
             transport: Some(transport),
             description,
+            jobs_read_base64,
             next_id: 2,
         })
     }
@@ -116,6 +118,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     /// The last validated description, retaining the initially bound origin.
     pub fn description(&self) -> &SystemDescription {
         &self.description
+    }
+
+    /// Whether the attached stdio host offers base64 pages and currently advertises Jobs reads.
+    pub fn supports_binary_read(&self) -> bool {
+        self.jobs_read_base64
+            && self
+                .description
+                .capabilities
+                .supports(aw_control::Method::JobsRead)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -479,21 +490,44 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     /// Enroll this authenticated consumer on a node stream and deliver a contiguous UTF-8 page.
     /// Repeat the same absolute offset after a lost reply. Acknowledgement is explicit.
     pub async fn jobs_read_for_ack(&mut self, request: ReadStreamRequest) -> Result<StreamPage> {
-        if !self
-            .description
-            .capabilities
-            .supports(aw_control::Method::JobsAck)
-        {
-            return Err(Error::Protocol(
-                "owner does not advertise finite output ACK",
-            ));
-        }
         self.stream_page(Call::JobsReadDelivery(request)).await
     }
 
     async fn stream_page(&mut self, call: Call) -> Result<StreamPage> {
         match self.call(call, None).await? {
-            ResultValue::JobsRead(page) => Ok(page),
+            ResultValue::JobsRead(StreamReadPage::Text(page)) => Ok(page),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Read arbitrary bytes from a retained Process or Graph node stream at an absolute offset.
+    /// The wire uses base64. The returned page contains the decoded bytes.
+    pub async fn jobs_read_binary(
+        &mut self,
+        request: ReadStreamRequest,
+    ) -> Result<BinaryStreamPage> {
+        self.binary_stream_page(request, false).await
+    }
+
+    /// Deliver a contiguous range of raw bytes to this authenticated consumer on one exact node.
+    /// ACK uses the exclusive raw byte offset, independently of the wire encoding.
+    pub async fn jobs_read_binary_for_ack(
+        &mut self,
+        request: ReadStreamRequest,
+    ) -> Result<BinaryStreamPage> {
+        self.binary_stream_page(request, true).await
+    }
+
+    async fn binary_stream_page(
+        &mut self,
+        request: ReadStreamRequest,
+        for_ack: bool,
+    ) -> Result<BinaryStreamPage> {
+        match self
+            .call(Call::JobsReadBinary { request, for_ack }, None)
+            .await?
+        {
+            ResultValue::JobsRead(StreamReadPage::Binary(page)) => Ok(page),
             _ => self.unexpected_result(),
         }
     }
@@ -643,6 +677,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         call: Call,
         operation_key: Option<OperationKey>,
     ) -> Result<ResultValue> {
+        if let Some((_, encoding, for_ack)) = call.stream_read() {
+            if encoding == aw_control::StreamEncoding::Base64 && !self.supports_binary_read() {
+                return Err(Error::Protocol(
+                    "owner does not advertise binary stream reads",
+                ));
+            }
+            if for_ack
+                && !self
+                    .description
+                    .capabilities
+                    .supports(aw_control::Method::JobsAck)
+            {
+                return Err(Error::Protocol(
+                    "owner does not advertise finite output ACK",
+                ));
+            }
+        }
         if !self.description.capabilities.supports(call.method()) {
             return Err(Error::Protocol(
                 "owner does not advertise this control method",
@@ -858,6 +909,8 @@ struct GreetingData {
 struct GreetingCapabilities {
     #[serde(default)]
     control_v2: bool,
+    #[serde(default)]
+    jobs_read_base64: bool,
 }
 
 impl Greeting {
