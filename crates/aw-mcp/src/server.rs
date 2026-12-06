@@ -40,7 +40,12 @@ use tokio_util::sync::CancellationToken;
 #[cfg(target_os = "linux")]
 mod attached;
 #[cfg(target_os = "linux")]
-pub use attached::{serve_stdio_attached, serve_stdio_attached_inspect, AttachedProfile};
+pub use attached::{
+    serve_stdio_attached, serve_stdio_attached_inspect, serve_stdio_attached_with_writes,
+    AttachedProfile,
+};
+#[cfg(target_os = "linux")]
+pub use aw_client::local::FiniteJobWrites;
 mod endpoint;
 use endpoint::Endpoint;
 mod framing;
@@ -135,7 +140,7 @@ impl ExportProfile {
 
 #[derive(Clone, Copy, Default)]
 struct FiniteExports {
-    /// jobs.get accepts finite roots exclusively on the local owner socket.
+    /// The local owner restricts jobs.get and jobs.cancel to finite roots.
     roots_only: bool,
     cancel: bool,
     binary_read: bool,
@@ -333,7 +338,7 @@ impl<E: Endpoint> ServerHandler for ProjectedServer<E> {
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("aw", env!("CARGO_PKG_VERSION")))
             .with_instructions(match self.profile {
-                ExportProfile::Work if self.finite.roots_only => "Use tools/list for this owner. Where available, read output with for_ack before acknowledging the processed prefix. Recover a lost ACK with aw_operations_get and its original operation_key.",
+                ExportProfile::Work if self.finite.roots_only => "Use tools/list for this connection. Save the operation_key before each write and recover a lost reply with aw_operations_get. Observe cancellation settlement with aw_jobs_get. Where ACK is available, read with for_ack before acknowledging the processed prefix.",
                 ExportProfile::Work => "Use aw_jobs_get for a snapshot or bounded wait, aw_events_read for replay, and aw_operations_get to recover a keyed receipt.",
                 ExportProfile::Harness => "Use aw_harnesses_prepare with a definition or with from and changes. Inspect selected and admitted revisions with aw_jobs_get.",
                 ExportProfile::Authoring => "AW tools use the configured caller and Agent origin. Reuse an operation_key \
@@ -742,6 +747,9 @@ fn tool_definition(
             capabilities.supports(Method::JobsAck),
             finite.binary_read,
         ),
+        Method::JobsCancel if finite.roots_only => {
+            aw_control::tool_arguments::finite_cancel_schema()
+        }
         Method::JobsCancel if finite.cancel => aw_control::tool_arguments::schema(method),
         _ => aw_control::tool_arguments::schema_for(method, capabilities),
     }

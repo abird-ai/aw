@@ -136,7 +136,19 @@ pub fn schema_for(
 /// Flat jobs.get arguments for endpoints that can observe only finite roots.
 #[cfg(feature = "schema")]
 pub fn finite_get_schema() -> Result<Map<String, Value>, crate::ValidationError> {
-    flat_schema(Method::JobsGet, crate::wire::schema::finite_get_schema())
+    flat_schema(
+        Method::JobsGet,
+        crate::wire::schema::finite_root_schema::<crate::GetJobRequest>(),
+    )
+}
+
+/// Flat jobs.cancel arguments for endpoints that can cancel only finite roots.
+#[cfg(feature = "schema")]
+pub fn finite_cancel_schema() -> Result<Map<String, Value>, crate::ValidationError> {
+    flat_schema(
+        Method::JobsCancel,
+        crate::wire::schema::finite_root_schema::<crate::CancelJobRequest>(),
+    )
 }
 
 /// Input schema for the jobs.read representations supported by the bound finite output owner.

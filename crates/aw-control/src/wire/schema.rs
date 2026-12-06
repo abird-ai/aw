@@ -90,8 +90,8 @@ fn process_send_schema() -> Value {
     schema
 }
 
-pub(crate) fn finite_get_schema() -> Value {
-    let mut schema = input_schema::<GetJobRequest>();
+pub(crate) fn finite_root_schema<T: JsonSchema>() -> Value {
+    let mut schema = input_schema::<T>();
     schema["properties"]["ref"] = finite_ref_schema("").to_value();
     schema
 }

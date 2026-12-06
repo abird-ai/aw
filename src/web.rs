@@ -967,11 +967,36 @@ pub struct LocalOwnerOptions<'a> {
     pub control: Option<Arc<aw_host::Control<crate::agent_jobs::Router>>>,
 }
 
+/// Serve with finite observations and output acknowledgement on an enabled Control socket.
+/// Select other finite writes with [`serve_local_owner_with_writes`].
 #[cfg(target_os = "linux")]
 pub async fn serve_local_owner_with_options<C>(
     agent: Agent,
     persistence: Option<PersistentSession>,
     options: LocalOwnerOptions<'_>,
+    shutdown: C,
+) -> Result<()>
+where
+    C: Future<Output = ()> + Send + 'static,
+{
+    serve_local_owner_with_writes(
+        agent,
+        persistence,
+        options,
+        aw_client::local::FiniteJobWrites::OUTPUT_ACK,
+        shutdown,
+    )
+    .await
+}
+
+/// Serve an existing owner with the selected finite writes on its Unix socket.
+/// Each selected write still requires the original Agent's current native grants.
+#[cfg(target_os = "linux")]
+pub async fn serve_local_owner_with_writes<C>(
+    agent: Agent,
+    persistence: Option<PersistentSession>,
+    options: LocalOwnerOptions<'_>,
+    writes: aw_client::local::FiniteJobWrites,
     shutdown: C,
 ) -> Result<()>
 where
@@ -1052,7 +1077,7 @@ where
         eprintln!("EXPLICIT GRANT: pairing this browser uses the same Unix-owner principal, saved-session access and configured account authority.");
     }
     let native_app = app.clone();
-    let native = native::serve(native_app, bound);
+    let native = native::serve(native_app, bound, writes);
     let stop = app.0.shutdown.clone();
     let browser = async move {
         if let Some(listener) = listener {

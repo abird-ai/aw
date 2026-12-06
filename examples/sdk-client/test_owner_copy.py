@@ -1,4 +1,4 @@
-"""Exercise Rust, CLI and MCP consumers of one stock Linux owner and Process."""
+"""Exercise Rust, CLI and MCP consumers of interactive finite Jobs on a stock Linux owner."""
 import argparse
 import base64
 from contextlib import contextmanager, ExitStack
@@ -22,16 +22,23 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls += 1
-        if self.server.calls == 1:
-            assert "bash" in [tool["function"]["name"] for tool in request["tools"]]
-            args = {"command": "while [[ ! -f release ]]; do sleep 0.05; done; cat payload",
-                    "background": True, "timeout_secs": 60}
-            delta = {"tool_calls": [{"index": 0, "id": "call_bash", "type": "function",
-                                     "function": {"name": "bash", "arguments": json.dumps(args)}}]}
+        if self.server.calls in (1, 3):
+            if self.server.calls == 1:
+                name = "bash"
+                args = {"command": "printf ready >&2; exec 2>&-; cat >process-input && cat payload",
+                        "interactive": True, "background": True, "timeout_secs": 60}
+            else:
+                name = "batch"
+                shell = {"command": "printf ready >&2; exec 2>&-; cat && printf '<EOF>'; exec >&-; exec sleep 60",
+                         "interactive": True, "timeout_secs": 60}
+                args = {"ops": [["bash", shell]], "background": True}
+            assert name in [tool["function"]["name"] for tool in request["tools"]]
+            delta = {"tool_calls": [{"index": 0, "id": f"call_{name}", "type": "function",
+                                     "function": {"name": name, "arguments": json.dumps(args)}}]}
             finish = "tool_calls"
         else:
-            assert self.server.calls == 2
-            delta, finish = {"content": "Process started."}, "stop"
+            assert self.server.calls in (2, 4)
+            delta, finish = {"content": "Job started."}, "stop"
         chunks = [{"choices": [{"index": 0, "delta": delta}]},
                   {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}]
         body = ("".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n").encode()
@@ -108,6 +115,43 @@ def mcp_connection(argv, root, env):
                 peer.kill()
 
 
+def wait_output(rpc, target, stream, expected):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        page = rpc("jobs.read", {"ref": target, "view": stream, "offset": "0", "limit": 1024})
+        if page.get("result", {}).get("value", {}).get("text") == expected:
+            return
+        time.sleep(.02)
+    raise TimeoutError(f"missing {stream} from {target}: {expected!r}")
+
+
+def settled(rpc, job, version):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        status = rpc("jobs.get", {"ref": job, "after": version, "wait_ms": 1000})["result"]["value"]
+        if status["status"] == "snapshot" and status["value"]["job"]["settled"]:
+            return status
+        version = status["version"]
+    raise TimeoutError(f"finite Job did not settle: {job}")
+
+
+def submit_losing_reply(send, lookup, method, key, arguments):
+    send("tools/call", {"name": "aw_" + method.replace(".", "_"), "arguments": {
+        **arguments, "operation_key": key,
+    }}, lose_reply=True)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        found = lookup(key)
+        operation = found["operation"]
+        if operation:
+            assert found["operation_key"] == key and operation["method"] == method, found
+            receipt = operation["value"]
+            if receipt.get("disposition", receipt.get("state")) == "applied":
+                return receipt
+        time.sleep(.02)
+    raise TimeoutError(f"original {method} receipt did not reach applied: {key}")
+
+
 def exercise(root, aw, copy_finite, provider):
     payload = bytes(range(256)) * 128 + b"\xff\x00!"
     (root / "payload").write_bytes(payload)
@@ -121,8 +165,10 @@ def exercise(root, aw, copy_finite, provider):
     socket_path = root / "owner.sock"
     attach = [aw, "attach", "--server-socket", socket_path]
     server = [aw, "agent", "--server-control", "--server-socket", socket_path,
+              "--server-control-writes", "jobs.cancel,jobs.send,jobs.ack",
               "--state-dir", root / "state", "--workspace-directory", root, "--tools-root", root,
-              "--tools-mode", "trusted", "--tools-allow", "bash", "--provider-profile", "llama",
+              "--tools-mode", "trusted", "--tools-allow", "bash,batch", "--tools-process-input",
+              "--provider-profile", "llama",
               "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1", "--model-id", "fixture"]
 
     def run(args, data=b"", ok=True):
@@ -151,21 +197,28 @@ def exercise(root, aw, copy_finite, provider):
                 assert hello["type"] == "hello" and reply["id"] == frame["id"]
                 return reply
 
+            def lookup(key):
+                return rpc("operations.get", {"operation_key": key})["result"]["value"]
+
             description = rpc("system.describe", {})["result"]["value"]
             assert description["origin_agent_ref"] == origin
             assert set(description["capabilities"]["methods"]) == {
-                "system.describe", "jobs.list", "jobs.get", "jobs.read", "jobs.ack", "operations.get"
+                "system.describe", "jobs.list", "jobs.get", "jobs.read", "jobs.ack",
+                "jobs.cancel", "jobs.send", "operations.get",
             }
             run(attach + ["--attach-send", "Run the fixture Process."])
             snapshot = json.loads(run(attach + ["--attach-snapshot"]))
             turn, = snapshot["turns"]
             turn_ref = f"{origin}/t:{turn['id']}"
             job, = rpc("jobs.list", {"ref": turn_ref, "limit": 8})["result"]["value"]["children"]
-            denied = rpc("jobs.cancel", {"ref": job}, operation_key="outside-profile")
+            denied = rpc("jobs.cancel", {"ref": turn_ref}, operation_key="outside-profile")
             assert denied["error"]["code"] == "unsupported" and denied["error"]["effect_state"] == "not_started", denied
-            assert rpc("operations.get", {"operation_key": "outside-profile"})["result"]["value"]["operation"] is None
+            assert lookup("outside-profile")["operation"] is None
 
             inspect = [aw, "mcp", "attach", "--stdio", "--server-socket", socket_path, origin]
+            work = [*inspect, "--mcp-profile", "work"]
+            send_only = [*work, "--mcp-writes", "jobs.send"]
+            cancel_only = [*work, "--mcp-writes", "jobs.cancel"]
             mcp, send, receive = clients.enter_context(mcp_connection(inspect, root, env))
 
             def call(name, arguments):
@@ -176,9 +229,25 @@ def exercise(root, aw, copy_finite, provider):
                                     "aw_jobs_read", "aw_operations_get"}, catalog.keys()
             props = catalog["aw_jobs_read"]["inputSchema"]["properties"]
             assert props["encoding"]["const"] == "base64" and "for_ack" not in props
+
+            def verify_work(request, selected, forbidden, arguments):
+                tools = {tool["name"]: tool for tool in request("tools/list", {})["result"]["tools"]}
+                assert set(tools) == set(catalog) | {selected}, tools.keys()
+                props = tools["aw_jobs_read"]["inputSchema"]["properties"]
+                assert ("for_ack" in props) == (selected == "aw_jobs_ack"), props
+                if selected != "aw_jobs_ack":
+                    read = {"ref": job + "/n:1", "view": "stderr", "offset": "0", "limit": 5, "for_ack": True}
+                    denied = request("tools/call", {"name": "aw_jobs_read", "arguments": read})["result"]
+                    error = denied["structuredContent"]
+                    assert denied["isError"] and (error["code"], error["effect_state"]) == ("unsupported", "not_started"), denied
+                key = selected + "-outside-profile"
+                rejected = request("tools/call", {"name": forbidden, "arguments": {**arguments, "operation_key": key}})
+                assert rejected["error"]["code"] == -32602 and lookup(key)["operation"] is None
+
             root_pattern = re.compile(catalog["aw_jobs_get"]["inputSchema"]["properties"]["ref"]["pattern"])
             assert root_pattern.fullmatch(job)
             assert not root_pattern.fullmatch(origin) and not root_pattern.fullmatch(job + "/n:1")
+            wait_output(rpc, job, "stderr", "ready")
             status = rpc("jobs.get", {"ref": job})["result"]["value"]
             assert not status["value"]["job"]["settled"]
             watch = send("tools/call", {"name": "aw_jobs_get", "arguments": {
@@ -187,16 +256,20 @@ def exercise(root, aw, copy_finite, provider):
             # The lookup must return on this same MCP connection before the Process is released.
             listed = call("aw_jobs_list", {"ref": turn_ref, "limit": 1})["result"]["structuredContent"]
             assert listed["children"] == [job]
-            (root / "release").touch()
+            process_text = "one Process line λ\n"
+            input_request = {"mode": "process", "ref": job, "input": {"kind": "text", "text": process_text}}
+            with mcp_connection(send_only, root, env) as (request, send_work, _):
+                verify_work(request, "aw_jobs_send", "aw_jobs_cancel", {"ref": job})
+                receipt = submit_losing_reply(send_work, lookup, "jobs.send", "process-input", input_request)
+            assert receipt["value"]["input"] == "text" and receipt["value"]["target"] == job
+            eof = rpc("jobs.send", {"mode": "process", "ref": job, "input": {"kind": "eof"}},
+                      operation_key="process-eof")["result"]["value"]
+            assert eof["disposition"] == "applied" and eof["value"]["input"] == "eof"
             changed = receive(watch)["result"]["structuredContent"]
             assert changed["status"] == "snapshot" and changed["version"] != status["version"]
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                status = rpc("jobs.get", {"ref": job, "after": status["version"], "wait_ms": 1000})["result"]["value"]
-                if status["status"] == "snapshot" and status["value"]["job"]["settled"]:
-                    break
-            else:
-                raise TimeoutError("Process did not settle")
+            status = settled(rpc, job, status["version"])
+            assert status["value"]["job"]["state"] == "ok"
+            assert (root / "process-input").read_bytes() == process_text.encode()
 
             db = root / "copy.sqlite"
             args = [db, "fixture/local", origin, job + "/n:1", "stdout"]
@@ -208,7 +281,7 @@ def exercise(root, aw, copy_finite, provider):
 
             with sqlite3.connect(db) as sink:
                 offset, key = sink.execute("SELECT copied, ack_key FROM aw_copy").fetchone()
-            original = rpc("operations.get", {"operation_key": key})["result"]["value"]
+            original = lookup(key)
             assert original["operation"]["method"] == "jobs.ack"
             assert original["operation"]["value"]["disposition"] == "applied"
             assert call("aw_operations_get", {"operation_key": key})["result"]["structuredContent"] == original
@@ -223,16 +296,13 @@ def exercise(root, aw, copy_finite, provider):
             assert rejected["structuredContent"]["effect_state"] == "not_started"
             ack = {"ref": read["ref"], "boundary": {"mode": "through", "stream": "stdout", "through": str(end)}}
             assert call("aw_jobs_ack", {**ack, "operation_key": "inspect-ack"})["error"]["code"] == -32602
-            assert rpc("operations.get", {"operation_key": "inspect-ack"})["result"]["value"]["operation"] is None
+            assert lookup("inspect-ack")["operation"] is None
             # The real writer cannot ACK the bytes that Inspect just read.
             assert rpc("jobs.ack", ack, operation_key="uncredited")["result"]["value"]["disposition"] == "failed"
 
-            work = [*inspect, "--mcp-profile", "work"]
             work_key = "mcp-second-page"
             with mcp_connection(work, root, env) as (request, send_work, _):
-                work_catalog = {t["name"]: t for t in request("tools/list", {})["result"]["tools"]}
-                assert set(work_catalog) == set(catalog) | {"aw_jobs_ack"}
-                assert work_catalog["aw_jobs_read"]["inputSchema"]["properties"]["for_ack"]["const"] is True
+                verify_work(request, "aw_jobs_ack", "aw_jobs_send", input_request)
 
                 def deliver(**params):
                     return request("tools/call", {"name": "aw_jobs_read", "arguments": {
@@ -250,26 +320,43 @@ def exercise(root, aw, copy_finite, provider):
                     checkpoint = sink.execute("UPDATE aw_copy SET copied=?,ack_key=? WHERE copied=? AND finished=0",
                                               (end, work_key, offset))
                     assert checkpoint.rowcount == 1
-                send_work("tools/call", {"name": "aw_jobs_ack", "arguments": {
-                    **ack, "operation_key": work_key,
-                }}, lose_reply=True)
-                # The reply pipe is gone. Recover only from the original operation owner.
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    found = call("aw_operations_get", {"operation_key": work_key})["result"]["structuredContent"]
-                    operation = found["operation"]
-                    if operation and operation["value"]["disposition"] == "applied":
-                        break
-                    time.sleep(.02)
-                else:
-                    raise TimeoutError("MCP Work ACK did not reach original custody")
-                assert operation["method"] == "jobs.ack"
-                assert operation["value"]["value"]["boundary"] == ack["boundary"]
+
+                def inspect_receipt(key):
+                    return call("aw_operations_get", {"operation_key": key})["result"]["structuredContent"]
+
+                applied = submit_losing_reply(send_work, inspect_receipt, "jobs.ack", work_key, ack)
+                assert applied["value"]["boundary"] == ack["boundary"]
 
             # Ordinary Rust resume looks up the exact saved key and fails if the receipt is absent.
             run([copy_finite, *args, "--socket", socket_path])
-            fresh_work, _, _ = clients.enter_context(mcp_connection(work, root, env))
+            all_work = [*work, "--mcp-writes", "jobs.cancel,jobs.send,jobs.ack"]
+            fresh_work, _, _ = clients.enter_context(mcp_connection(all_work, root, env))
             assert run([copy_finite, "--export", db]) == payload
+            run(attach + ["--attach-send", "Start the interactive Graph."])
+            snapshot = json.loads(run(attach + ["--attach-snapshot"]))
+            graph_turn, = [row["id"] for row in snapshot["turns"] if row["id"] != turn["id"]]
+            graph, = rpc("jobs.list", {"ref": f"{origin}/t:{graph_turn}", "limit": 1})["result"]["value"]["children"]
+            graph_status = rpc("jobs.get", {"ref": graph})["result"]["value"]
+            assert graph_status["value"]["job"]["kind"] == "graph" and not graph_status["value"]["job"]["settled"]
+            node = graph + "/n:1"
+            wait_output(rpc, node, "stderr", "ready")
+            graph_text = "one Graph line λ\n"
+            graph_send = {"mode": "process", "ref": node, "input": {"kind": "text", "text": graph_text}}
+            for tool, args_ in [("aw_jobs_send", graph_send), ("aw_jobs_cancel", {"ref": graph})]:
+                assert call(tool, {**args_, "operation_key": "inspect-denied"})["error"]["code"] == -32602
+            assert lookup("inspect-denied")["operation"] is None
+            with mcp_connection(send_only, root, env) as (request, _, _):
+                for key, input_ in [("graph-input", graph_send["input"]), ("graph-eof", {"kind": "eof"})]:
+                    sent = request("tools/call", {"name": "aw_jobs_send", "arguments": {
+                        **graph_send, "input": input_, "operation_key": key,
+                    }})["result"]["structuredContent"]
+                    assert sent["disposition"] == "applied" and sent["value"]["input"] == input_["kind"]
+            wait_output(rpc, node, "stdout", graph_text + "<EOF>")
+            with mcp_connection(cancel_only, root, env) as (request, send_work, _):
+                verify_work(request, "aw_jobs_cancel", "aw_jobs_send", graph_send)
+                accepted = submit_losing_reply(send_work, lookup, "jobs.cancel", "stop-graph", {"ref": graph})
+            assert accepted["state"] == "applied" and accepted["ref"] == graph
+            assert settled(rpc, graph, graph_status["version"])["value"]["job"]["state"] == "cancelled"
             # The legacy view change must also fence an already-upgraded byte stream.
             with subprocess.Popen(bridge, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, cwd=root, env=env) as held:
@@ -288,18 +375,17 @@ def exercise(root, aw, copy_finite, provider):
                         held.wait()
             stale = call("aw_jobs_read", read)["result"]
             assert stale["isError"] and stale["structuredContent"]["code"] == "unavailable", stale
-            stale_ack = fresh_work("tools/call", {"name": "aw_jobs_ack", "arguments": {
-                **ack, "operation_key": "after-reset",
-            }})["result"]
-            assert stale_ack["isError"] and stale_ack["structuredContent"]["code"] == "unavailable", stale_ack
-            assert stale_ack["structuredContent"]["effect_state"] == "not_started", stale_ack
+            for tool, arguments in [("aw_jobs_ack", ack), ("aw_jobs_send", graph_send), ("aw_jobs_cancel", {"ref": graph})]:
+                stale = fresh_work("tools/call", {"name": tool, "arguments": {
+                    **arguments, "operation_key": tool + "-after-reset",
+                }})["result"]["structuredContent"]
+                assert (stale["code"], stale["effect_state"]) == ("unavailable", "not_started"), stale
             clients.close()
             run(inspect, ok=False)
             run(bridge, ok=False)
             assert json.loads(run(attach + ["--attach-snapshot"]))["saved"] != snapshot["saved"]
-            assert provider.calls == 2
+            assert provider.calls == 4
         finally:
-            (root / "release").touch()
             if owner.poll() is None:
                 owner.send_signal(signal.SIGINT)
                 try:
@@ -321,4 +407,4 @@ if __name__ == "__main__":
             exercise(Path(directory), args.aw.resolve(), args.copy.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock owner attachment: 32,771-byte copy verified; Rust recovered the MCP Work ACK after a lost reply")
+    print("stock owner attachment: 32,771-byte copy, interactive Process/Graph stdin, cancellation and lost replies verified")

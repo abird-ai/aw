@@ -40,7 +40,7 @@ The model's `jobs_list({ref, scope: "children", limit})` uses the same publicati
 
 ## Cancel a listed Process or Graph
 
-Use the root returned by `jobs.list` for either kind. The bound origin must be the issuing Agent. Portable finite cancellation requires a persistent Store to retain the operation key across restart. A fresh request needs the original publisher, its native `jobs_cancel` grant and Actor Envelope, current Store Control and the original writer. On MCP Work, Harness or Authoring, inspect the `aw_jobs_cancel` input schema in `tools/list` for finite root support.
+Use the root returned by `jobs.list` for either kind. The bound origin must be the issuing Agent. On the running Linux owner, include `jobs.cancel` in `--server-control-writes`. An attached MCP Work connection must also select it with `--mcp-writes`. Portable finite cancellation requires a persistent Store to retain the operation key across restart. A fresh request needs the original publisher, its native `jobs_cancel` grant and Actor Envelope, current Store Control and the original writer. On MCP Work, Harness or Authoring, inspect the `aw_jobs_cancel` input schema in `tools/list` for finite root support.
 
 ```rust
 use aw_client::contracts::CancelJobRequest;
@@ -60,7 +60,7 @@ After a lost reply, reattach to the same authenticated Store, principal and Agen
 
 ## Send text or EOF to a live Process
 
-When the bound host advertises `jobs.send`, address the listed Process root or an exact interactive shell node from a Graph. For a standalone Process, pass `{"command":"cat","background":true,"interactive":true}` to the shell constructor. For a Graph, set `background: true` on the Graph and `interactive: true` on its shell node. Each write needs the issuing Agent's live `jobs_send`, original shell and independent `process.input` grants, and a persistent Store. A Rust host opts in through `LocalToolOptions::process_input`. The full CLI exposes the same grant as `--tools-process-input`.
+When the bound host advertises `jobs.send`, address the listed Process root or an exact interactive shell node from a Graph. For a standalone Process, pass `{"command":"cat","background":true,"interactive":true}` to the shell constructor. For a Graph, set `background: true` on the Graph and `interactive: true` on its shell node. Each write needs the issuing Agent's live `jobs_send`, original shell and independent `process.input` grants, and a persistent Store. A Rust host opts in through `LocalToolOptions::process_input`. For an interactive shell on the running Linux owner, give `aw agent` its shell grant, `--tools-process-input`, `--server-control` and `--server-control-writes jobs.send`. An attached Rust client can use that socket directly. For MCP, also select `--mcp-profile work --mcp-writes jobs.send` on `aw mcp attach`. Each write list accepts any comma-separated subset of `jobs.ack,jobs.send,jobs.cancel`, or `none`. Both default to `jobs.ack`. Rust embeddings can pass the same `FiniteJobWrites` selection to `aw::web::serve_local_owner_with_writes` or `aw_mcp::server::serve_stdio_attached_with_writes`. For example, `FiniteJobWrites { send: true, ..FiniteJobWrites::NONE }` selects stdin.
 
 ```rust
 use aw_client::contracts::{Disposition, ProcessInput, SendJobRequest};

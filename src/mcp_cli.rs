@@ -23,9 +23,16 @@ pub(crate) enum Action {
         /// Private socket of the owner started with --server-control.
         #[arg(long, value_name = "PATH")]
         socket: std::path::PathBuf,
-        /// Inspect output, or select work to acknowledge delivered output.
+        /// Select Inspect for reads or Work for owner-granted finite Job controls.
         #[arg(long = "mcp-profile", value_enum, default_value_t = aw_mcp::server::AttachedProfile::default())]
         mcp_profile: aw_mcp::server::AttachedProfile,
+        /// Work writes to export from the socket. Choose jobs.ack, jobs.send, jobs.cancel, or none.
+        #[arg(
+            long = "mcp-writes",
+            value_name = "METHODS",
+            default_value = "jobs.ack"
+        )]
+        mcp_writes: aw_mcp::server::FiniteJobWrites,
         /// Exact Agent ref from aw attach --attach-control-origin.
         origin: aw_control::AgentRef,
     },

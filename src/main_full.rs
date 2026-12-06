@@ -718,6 +718,14 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control")]
     server_control: bool,
+    /// Select socket writes as a comma-separated list of jobs.ack, jobs.send, jobs.cancel, or none. Defaults to jobs.ack.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(
+        long = "server-control-writes",
+        value_name = "METHODS",
+        requires = "server_control"
+    )]
+    server_control_writes: Option<aw_client::local::FiniteJobWrites>,
     #[arg(long)]
     serve_web: bool,
     #[arg(long = "device-link")]
@@ -753,6 +761,8 @@ impl Default for OwnerCliArgs {
             socket: None,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control: false,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_writes: None,
             serve_web: false,
             device_links: Vec::new(),
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1164,6 +1174,8 @@ pub(crate) struct RunArgs {
     socket: Option<PathBuf>,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_writes: aw_client::local::FiniteJobWrites,
     serve_web: bool,
     device_links: Vec<PathBuf>,
     #[cfg(all(feature = "net", feature = "web"))]
@@ -1316,6 +1328,10 @@ impl RunArgs {
             socket: owner.socket,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control: owner.server_control,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_writes: owner
+                .server_control_writes
+                .unwrap_or(aw_client::local::FiniteJobWrites::OUTPUT_ACK),
             serve_web: owner.serve_web,
             device_links: owner.device_links,
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1868,15 +1884,17 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 stdio,
                 socket,
                 mcp_profile,
+                mcp_writes,
                 origin,
             }) => {
                 if !stdio {
                     return Err(Error::Denied("MCP attachment requires explicit --stdio"));
                 }
-                runtime()?.block_on(aw_mcp::server::serve_stdio_attached(
+                runtime()?.block_on(aw_mcp::server::serve_stdio_attached_with_writes(
                     &socket,
                     &origin,
                     mcp_profile,
+                    mcp_writes,
                 ))?;
                 Ok(0)
             }
@@ -3201,10 +3219,11 @@ fn run_agent_with_shell_containment(
                             let token = stop.clone();
                             tasks.push(tokio::spawn(async move { listener.run(token).await }));
                         }
-                        let result = aw::web::serve_local_owner_with_options(
+                        let result = aw::web::serve_local_owner_with_writes(
                             agent,
                             host.persistent,
                             owner_options,
+                            args.server_control_writes,
                             interrupt(),
                         )
                         .await;
@@ -3231,10 +3250,11 @@ fn run_agent_with_shell_containment(
                     }
                     #[cfg(not(feature = "device"))]
                     {
-                        let result = aw::web::serve_local_owner_with_options(
+                        let result = aw::web::serve_local_owner_with_writes(
                             agent,
                             host.persistent,
                             owner_options,
+                            args.server_control_writes,
                             interrupt(),
                         )
                         .await;
@@ -10389,7 +10409,7 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             let schema = cli_taxonomy::schema(cmd);
             if cfg!(feature = "full") {
                 if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1780);
+                    assert_eq!(schema.counts.flags, 1782);
                     assert_eq!(
                         schema.counts.command_paths,
                         257 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))

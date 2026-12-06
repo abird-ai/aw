@@ -354,11 +354,27 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     let restricted_cancel =
         tool_definition(Method::JobsCancel, &live, FiniteExports::default()).unwrap();
     let (_, _, restricted_cancel) = crate::offered(&restricted_cancel, "aw").unwrap();
-    for (reference, finite_allowed, restricted_allowed) in [
-        (turn.to_owned(), true, true),
-        (format!("{turn}/j:src_{}", "a".repeat(32)), true, true),
-        (format!("{turn}/j:build"), true, false),
-        (format!("{turn}/j:build/n:1"), false, false),
+    let attached_cancel = tool_definition(
+        Method::JobsCancel,
+        &live,
+        FiniteExports {
+            roots_only: true,
+            cancel: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, _, attached_cancel) = crate::offered(&attached_cancel, "aw").unwrap();
+    for (reference, finite_allowed, restricted_allowed, attached_allowed) in [
+        (turn.to_owned(), true, true, false),
+        (
+            format!("{turn}/j:src_{}", "a".repeat(32)),
+            true,
+            true,
+            false,
+        ),
+        (format!("{turn}/j:build"), true, false, true),
+        (format!("{turn}/j:build/n:1"), false, false, false),
     ] {
         let args = json!({"ref": reference, "operation_key":"cancel"});
         assert_eq!(
@@ -366,6 +382,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             finite_allowed
         );
         assert_eq!(restricted_cancel.is_valid(&args), restricted_allowed);
+        assert_eq!(attached_cancel.is_valid(&args), attached_allowed);
         assert_eq!(decode(Method::JobsCancel, &args).is_ok(), finite_allowed);
     }
     for bad in [

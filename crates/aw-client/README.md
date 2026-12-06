@@ -24,7 +24,7 @@ assert_eq!(description.origin_agent_ref, origin);
 # }
 ```
 
-Save the original `AgentRef` with a resumable operation. On reconnect, pass that saved ref to `into_control`. The client checks the private socket, peer UID and owner instance before upgrading, and verifies the agreed origin against Control discovery. The available methods depend on the original Agent’s grants. The [runnable copy](../../examples/sdk-client/README.md#copy-a-finite-output-stream) uses the same path through the CLI.
+Save the original `AgentRef` with a resumable operation. On reconnect, pass that saved ref to `into_control`. The client checks the private socket, peer UID and owner instance before upgrading, and verifies the agreed origin against Control discovery. On the stock owner, `--server-control-writes` selects the socket's writes independently of its tool grants. The default is `jobs.ack`. For stdin and cancellation, use `--server-control-writes jobs.send,jobs.cancel` and check `description.capabilities` on the attachment. `jobs_cancel` accepts a listed Process or Graph root when the issuing Agent can cancel it. `jobs_send` accepts text or EOF on a Process or interactive Graph node when the owner also grants `process.input`. Save a key for each write and use `client.operation(&key)` after a lost reply. Observe settlement on the root with `jobs_get` or `watch_job`. [Runnable output copy](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
 
 ## Typed control over existing stdio pipes
 

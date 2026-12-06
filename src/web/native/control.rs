@@ -2,18 +2,20 @@
 use super::*;
 use crate::headless::{encode_control_response, reject_control, ControlFrame, Emitter};
 use aw_control::{
-    AgentRef, Call, DescribeRequest, ErrorCode, JobTarget, Method, Outcome,
-    Request as ControlRequest, RequestId, Response as ControlResponse, ResultValue,
+    AgentRef, Call, CancellableJobRef, DescribeRequest, ErrorCode, JobTarget, Method, Outcome,
+    Request as ControlRequest, RequestId, Response as ControlResponse, ResultValue, SendJobRequest,
 };
 use std::collections::BTreeSet;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const METHODS: [Method; 6] = [
+const METHODS: [Method; 8] = [
     Method::SystemDescribe,
     Method::JobsList,
     Method::JobsGet,
     Method::JobsRead,
     Method::JobsAck,
+    Method::JobsCancel,
+    Method::JobsSend,
     Method::OperationsGet,
 ];
 
@@ -64,6 +66,7 @@ pub(super) async fn serve(
     mut socket: UnixStream,
     origin: AgentRef,
     binary: bool,
+    writes: FiniteJobWrites,
 ) -> aw_client::Result<()> {
     let mut output = Vec::new();
     Emitter::new(&mut output)
@@ -99,7 +102,9 @@ pub(super) async fn serve(
             ));
         }
         let (response, stop) = match ControlFrame::decode(&line, &mut seen) {
-            Some(ControlFrame::Request(request)) => (dispatch(app, &origin, request).await, false),
+            Some(ControlFrame::Request(request)) => {
+                (dispatch(app, &origin, request, writes).await, false)
+            }
             Some(ControlFrame::Rejected {
                 response,
                 exhausted,
@@ -125,7 +130,12 @@ async fn write_frame(
     Ok(())
 }
 
-async fn dispatch(app: &AppState, origin: &AgentRef, request: ControlRequest) -> ControlResponse {
+async fn dispatch(
+    app: &AppState,
+    origin: &AgentRef,
+    request: ControlRequest,
+    writes: FiniteJobWrites,
+) -> ControlResponse {
     // View replacement takes the matching write lock. Hold the original binding through its
     // operation, including the final disclosure check, but never while writing to the client.
     let binding = app.0.local_control.clone().read_owned().await;
@@ -139,9 +149,13 @@ async fn dispatch(app: &AppState, origin: &AgentRef, request: ControlRequest) ->
             "original local Control binding unavailable",
         );
     };
-    if !METHODS.contains(&request.method())
-        || matches!(&request.call, Call::JobsGet(get) if !matches!(get.target, JobTarget::Finite(_)))
-    {
+    let allowed = match &request.call {
+        Call::JobsGet(get) => matches!(get.target, JobTarget::Finite(_)),
+        Call::JobsCancel(cancel) => matches!(cancel.target, CancellableJobRef::Finite(_)),
+        Call::JobsSend(send) => matches!(send, SendJobRequest::Process { .. }),
+        _ => METHODS.contains(&request.method()),
+    };
+    if !allowed || !writes.allows_call(&request.call) {
         return reject_control(
             request.id,
             ErrorCode::Unsupported,
@@ -149,56 +163,71 @@ async fn dispatch(app: &AppState, origin: &AgentRef, request: ControlRequest) ->
         );
     }
     let id = request.id.clone();
-    let mut response = if matches!(&request.call, Call::JobsGet(get) if get.wait_ms > 0) {
+    if matches!(&request.call, Call::JobsGet(get) if get.wait_ms > 0) {
         // This observation is detachable; its wait never occupies a blocking worker.
-        tokio::select! {
+        return tokio::select! {
             response = control.dispatch_async(request) => response,
             _ = app.0.shutdown.cancelled() => reject_control(id, ErrorCode::Unavailable, "local owner stopped"),
-        }
-    } else {
-        let app = app.clone();
-        let mutating = request.call.is_mutating();
-        // Moving the guard into the worker keeps accepted reads/ACKs fenced even when the
-        // transport disappears. The existing connection limit bounds queued work.
-        tokio::task::spawn_blocking(move || {
+        };
+    }
+    let app = app.clone();
+    let mutating = request.call.is_mutating();
+    // The worker owns the binding through dispatch, even after a transport disconnect.
+    let worker = if matches!(request.call, Call::JobsSend(_)) {
+        tokio::spawn(async move {
             if !auth_alive(&app) {
                 return reject_control(request.id, ErrorCode::Unavailable, "local owner stopped");
             }
             binding
                 .as_ref()
                 .expect("checked binding held")
-                .dispatch(request)
+                .dispatch_async(request)
+                .await
         })
-        .await
-        .unwrap_or_else(|error| {
-            if mutating && error.is_panic() {
-                ControlResponse::error(
-                    id,
-                    aw_control::ControlError::new(
-                        ErrorCode::UnknownOutcome,
-                        "local Control worker stopped; inspect original custody",
-                        aw_control::EffectState::Unknown,
-                    )
-                    .expect("bounded static error"),
-                )
-            } else {
-                reject_control(
-                    id,
-                    ErrorCode::Unavailable,
-                    "local Control worker unavailable",
-                )
+    } else {
+        tokio::task::spawn_blocking(move || {
+            if !auth_alive(&app) {
+                return reject_control(request.id, ErrorCode::Unavailable, "local owner stopped");
             }
+            let control = binding.as_ref().expect("checked binding held");
+            let mut response = control.dispatch(request);
+            if let Outcome::Result(ResultValue::SystemDescribe(description)) = &mut response.outcome
+            {
+                // Generic get/cancel may describe Turn or Source support without a finite owner.
+                let finite_get = description.capabilities.supports(Method::JobsList);
+                let finite_cancel =
+                    writes.allows(Method::JobsCancel) && control.supports_finite_cancel();
+                description.capabilities.methods.retain(|name| {
+                    METHODS.iter().any(|method| {
+                        name == method.as_str()
+                            && match method {
+                                Method::JobsGet => finite_get,
+                                Method::JobsCancel => finite_cancel,
+                                _ => writes.allows(*method),
+                            }
+                    })
+                });
+            }
+            response
         })
     };
-    if let Outcome::Result(ResultValue::SystemDescribe(description)) = &mut response.outcome {
-        // Every bound FiniteJobsRuntime implements both list and status. A base Agent-only
-        // jobs.get does not give this projection a finite status reader.
-        let finite = description.capabilities.supports(Method::JobsList);
-        description.capabilities.methods.retain(|name| {
-            METHODS
-                .iter()
-                .any(|method| (*method != Method::JobsGet || finite) && name == method.as_str())
-        });
-    }
-    response
+    worker.await.unwrap_or_else(|_| {
+        if mutating {
+            ControlResponse::error(
+                id,
+                aw_control::ControlError::new(
+                    ErrorCode::UnknownOutcome,
+                    "local Control worker stopped; inspect original custody",
+                    aw_control::EffectState::Unknown,
+                )
+                .expect("bounded static error"),
+            )
+        } else {
+            reject_control(
+                id,
+                ErrorCode::Unavailable,
+                "local Control worker unavailable",
+            )
+        }
+    })
 }

@@ -3,7 +3,7 @@
 use super::*;
 use aw_client::{
     framing,
-    local::BoundSocket,
+    local::{BoundSocket, FiniteJobWrites},
     protocol::{self, Command, Packet, PromptInput, Request, Response},
 };
 use tokio::net::UnixStream;
@@ -14,7 +14,11 @@ const CONNECTIONS: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-pub(super) async fn serve(app: AppState, bound: BoundSocket) -> Result<()> {
+pub(super) async fn serve(
+    app: AppState,
+    bound: BoundSocket,
+    writes: FiniteJobWrites,
+) -> Result<()> {
     let uid = app
         .0
         .local_owner_uid
@@ -35,7 +39,7 @@ pub(super) async fn serve(app: AppState, bound: BoundSocket) -> Result<()> {
                 children.spawn(async move {
                     let _permit = permit;
                     // Protocol errors close only this connection, not the owner.
-                    let _ = connection(app, socket).await;
+                    let _ = connection(app, socket, writes).await;
                 });
             }
         }
@@ -99,7 +103,11 @@ fn hello(app: &AppState, has_control: bool) -> aw_client::protocol::Hello {
         inference_location: "explicit per-prompt registered accounts; personal-device custody requires an enabled authorized device link".into(),
     }
 }
-async fn connection(app: AppState, mut socket: UnixStream) -> aw_client::Result<()> {
+async fn connection(
+    app: AppState,
+    mut socket: UnixStream,
+    writes: FiniteJobWrites,
+) -> aw_client::Result<()> {
     let mut reader = framing::Reader::new();
     let first: Request = tokio::time::timeout(
         Duration::from_secs(5),
@@ -200,7 +208,7 @@ async fn connection(app: AppState, mut socket: UnixStream) -> aw_client::Result<
             let value = serde_json::to_value(&attachment)
                 .map_err(|_| aw_client::Error::Protocol("cannot encode Control binding"))?;
             send(&mut socket, request.id, Packet::Result { value }).await?;
-            return control::serve(&app, socket, attachment.origin, binary).await;
+            return control::serve(&app, socket, attachment.origin, binary, writes).await;
         }
         let result = dispatch(&app, request.command).await;
         let packet = match result {
@@ -812,7 +820,7 @@ mod tests {
     async fn transport_rejects_wrong_owner_instance_before_dispatch() {
         let (app, calls) = setup(false, true);
         let (server, mut client) = UnixStream::pair().unwrap();
-        let task = tokio::spawn(connection(app, server));
+        let task = tokio::spawn(connection(app, server, FiniteJobWrites::OUTPUT_ACK));
         let mut r = framing::Reader::new();
         framing::write(
             &mut client,

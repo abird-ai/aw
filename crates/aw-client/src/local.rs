@@ -1,7 +1,76 @@
 //! Same-user local-owner endpoint boundary. OS-specific pathname/socket
 //! validation and listener cleanup live in aw-platform-*.
 use crate::{Error, Result};
-use std::path::Path;
+use aw_control::{Call, Method};
+use std::{path::Path, str::FromStr};
+
+/// Write methods selected for a finite Jobs attachment. The original owner authorizes each call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FiniteJobWrites {
+    pub ack: bool,
+    pub send: bool,
+    pub cancel: bool,
+}
+
+impl FiniteJobWrites {
+    pub const NONE: Self = Self {
+        ack: false,
+        send: false,
+        cancel: false,
+    };
+    /// Original socket and attached Work write selection.
+    pub const OUTPUT_ACK: Self = Self {
+        ack: true,
+        ..Self::NONE
+    };
+    pub const ALL: Self = Self {
+        ack: true,
+        send: true,
+        cancel: true,
+    };
+
+    /// Narrow the endpoint's existing method list. Observational methods retain their own checks.
+    pub fn allows(self, method: Method) -> bool {
+        match method {
+            Method::JobsAck => self.ack,
+            Method::JobsSend => self.send,
+            Method::JobsCancel => self.cancel,
+            _ => !method.is_mutating(),
+        }
+    }
+
+    /// Enrolling a consumer for output delivery uses its ACK selection.
+    pub fn allows_call(self, call: &Call) -> bool {
+        if call.stream_read().is_some_and(|(_, _, for_ack)| for_ack) {
+            self.ack
+        } else {
+            self.allows(call.method())
+        }
+    }
+}
+
+impl FromStr for FiniteJobWrites {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        let mut writes = Self::NONE;
+        if value != "none" {
+            for method in value.split(',') {
+                let selected = match method {
+                    "jobs.ack" => &mut writes.ack,
+                    "jobs.send" => &mut writes.send,
+                    "jobs.cancel" => &mut writes.cancel,
+                    _ => return Err("expected jobs.ack, jobs.send, jobs.cancel or none"),
+                };
+                if *selected {
+                    return Err("duplicate finite Job write method");
+                }
+                *selected = true;
+            }
+        }
+        Ok(writes)
+    }
+}
 
 pub fn effective_uid() -> Result<u32> {
     aw_platform::effective_uid().ok_or(Error::Unsupported)

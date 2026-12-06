@@ -33,7 +33,7 @@ When the writer has finished and all bytes are copied, export the raw stream to 
 "$copy" --export "$COPY_DB" > copied.bin
 ```
 
-To exercise the stock Linux owner with its Rust, CLI and MCP clients, build the example as above and run the following with Bash and Python 3 on `PATH`. The first test starts a local fixture provider and a real `aw agent`. The copy starts over the CLI bridge. MCP Inspect reads retained output, Work acknowledges another page, and the direct Rust client recovers the lost ACK reply by its saved key and completes the same binary copy. The second exercises lost ACK replies and cold Store recovery.
+To exercise the stock Linux owner with its Rust, CLI and MCP clients, build the example as above and run the following with Bash and Python 3 on `PATH`. The first test starts a real `aw agent` with a local fixture provider. Separate MCP Work connections can send stdin, cancel a Job, or acknowledge output on that same owner. A Process and a Graph node consume UTF-8 input and EOF. The test recovers lost replies by their original keys, observes the Graph settle after cancellation, and finishes the 32,771-byte binary copy through the Rust client. The second test exercises lost ACK replies and cold Store recovery.
 
 ```sh
 scripts/aw-cargo build --locked -p aw-cli --bin aw
