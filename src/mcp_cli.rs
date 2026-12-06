@@ -14,7 +14,7 @@ pub(crate) enum Action {
     /// Serve this local harness to an MCP client.
     #[cfg(feature = "mcp-server")]
     Serve(ServeArgs),
-    /// Serve read-only MCP Inspect for an Agent on its running Linux owner.
+    /// Serve finite Job tools for an Agent on its running Linux owner.
     #[cfg(all(feature = "mcp-server", target_os = "linux"))]
     Attach {
         /// Serve MCP over stdin/stdout.
@@ -23,6 +23,9 @@ pub(crate) enum Action {
         /// Private socket of the owner started with --server-control.
         #[arg(long, value_name = "PATH")]
         socket: std::path::PathBuf,
+        /// Inspect output, or select work to acknowledge delivered output.
+        #[arg(long = "mcp-profile", value_enum, default_value_t = aw_mcp::server::AttachedProfile::default())]
+        mcp_profile: aw_mcp::server::AttachedProfile,
         /// Exact Agent ref from aw attach --attach-control-origin.
         origin: aw_control::AgentRef,
     },

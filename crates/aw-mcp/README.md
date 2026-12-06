@@ -16,7 +16,19 @@ aw mcp attach --stdio --server-socket "$SOCKET" "$origin"
 
 The adapter connects to the existing private same-user socket. The owner keeps the Store, JobManager, provider and tools. Use MCP `tools/list` to discover the permitted subset of `aw_system_describe`, `aw_jobs_list`, `aw_jobs_get`, `aw_jobs_read` and `aw_operations_get`. List the original Turn’s Jobs, pass a listed Process or Graph root to `aw_jobs_get`, and use its version for a later conditional read. For binary output, request `encoding: "base64"` when the read schema offers it.
 
-Inspect can look up an original ACK by its operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. The finite profile exposes tools only. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
+Inspect can look up an original ACK by its operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. Both attached profiles expose tools only. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
+
+### Acknowledge output with attached Work
+
+`aw mcp attach` defaults to Inspect. To receive and acknowledge output for the authenticated consumer, select Work explicitly.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work "$origin"
+```
+
+When `tools/list` includes `aw_jobs_ack`, request `"for_ack":true` on `aw_jobs_read` with the exact node ref (`/n:1` for a Process). Text and base64 pages share one raw-byte offset. Save the processed bytes, exclusive ending offset and chosen operation key together before using `aw_jobs_ack` with a `through` boundary. Ordinary reads leave credit untouched. An explicit `finish` boundary discards the unread remainder of this consumer’s enrolled streams on a terminal node.
+
+If a delivery reply is lost, reread the same retained range. If an ACK reply is lost, use `aw_operations_get` with the original key. An attached Rust client on the same owner and Agent can recover that receipt with `client.operation(&key)`. The owner’s current grants determine which tools and read parameters appear. [Worked ACK example](#read-and-watch-current-state)
 
 ## Serve AW over stdio
 
@@ -83,7 +95,7 @@ Jobs, inspect their status and read retained output under the bound Agent's gran
 Inspect installs no root Queue driver, wake or harness activator;
 it does not claim or execute pending root work.
 
-With `work`, `harness`, `authoring` or `tasks`, the CLI moves its already-built, journaled root Agent into a bound Queue driver.
+With `work`, `harness`, `authoring` or `tasks`, `aw mcp serve` moves its already-built, journaled root Agent into a bound Queue driver.
 It retains the original owner, tools, journal and provider selection. Startup
 attaches the driver without an automatic wake. A fresh send or explicit native
 Router wake signals it through the existing owner route. A same-key send replay

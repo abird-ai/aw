@@ -129,6 +129,8 @@ For acknowledged delivery on an exact node, use `jobs_read_binary_for_ack` in Ru
 
 ## Acknowledge output after processing it
 
+For MCP on a running Linux owner, use `aw mcp attach --stdio --server-socket PATH --mcp-profile work ORIGIN`. Work offers credited reads when the bound owner advertises ACK. Inspect is the default. Both profiles can recover an existing receipt with `aw_operations_get`. [MCP Work and recovery](../../crates/aw-mcp/README.md#acknowledge-output-with-attached-work)
+
 When the host advertises both `jobs.read` and `jobs.ack`, use `jobs_read_for_ack` to enroll this consumer on one node stream. Select `job.node(1)?` for a Process or the desired one-based coordinate for a Graph. Delivery starts at byte zero. A later read can overlap a previously delivered page or start at its end. A gap is refused. Ordinary `jobs_read` remains available for inspecting any retained byte range.
 
 ```rust
@@ -171,7 +173,7 @@ A trusted embedding can pass `origin.for_request(&stop, deadline, &charge)` inst
 
 ## Use the same operation from Rust, MCP or a model
 
-Discover the capabilities of the bound host with `system.describe`. MCP defaults to the `work` profile. Select `--mcp-profile harness` to add harness authoring, or `--mcp-profile authoring` for every available Control operation. The attached SDK sends typed Control calls. MCP uses flat arguments and the `aw_` prefix. A local durable Agent exposes the following additional model tools only when selected by its host. The same Store, caller and Agent authorize each operation.
+Discover the capabilities of the bound host with `system.describe`. `aw mcp attach` defaults to `inspect`. Standalone `aw mcp serve` defaults to `work` and supports additional profiles. For standalone serving, select `--mcp-profile harness` to add harness authoring, or `--mcp-profile authoring` for every available Control operation. The attached SDK sends typed Control calls. MCP uses flat arguments and the `aw_` prefix. A local durable Agent exposes the following additional model tools only when selected by its host. The same Store, caller and Agent authorize each operation.
 
 | Intent | Attached Rust client | MCP | Model |
 |---|---|---|---|

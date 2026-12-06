@@ -70,12 +70,14 @@ def mcp_connection(argv, root, env):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as peer:
         request_id = 0
 
-        def send(method, params, *, notify=False):
+        def send(method, params, *, notify=False, lose_reply=False):
             nonlocal request_id
             frame = {"jsonrpc": "2.0", "method": method, "params": params}
             if not notify:
                 request_id += 1
                 frame["id"] = request_id
+            if lose_reply:
+                peer.stdout.close()
             peer.stdin.write(json.dumps(frame).encode() + b"\n")
             peer.stdin.flush()
             return request_id
@@ -99,7 +101,8 @@ def mcp_connection(argv, root, env):
             send("notifications/initialized", {}, notify=True)
             yield request, send, receive
             peer.stdin.close()
-            assert peer.wait(timeout=5) == 0, peer.stderr.read()
+            status = peer.wait(timeout=5)
+            assert status == 0 or peer.stdout.closed, peer.stderr.read()
         finally:
             if peer.poll() is None:
                 peer.kill()
@@ -197,7 +200,7 @@ def exercise(root, aw, copy_finite, provider):
 
             db = root / "copy.sqlite"
             args = [db, "fixture/local", origin, job + "/n:1", "stdout"]
-            run([copy_finite, *args, "--socket", socket_path])
+            run([copy_finite, *args, "--", *bridge])
             assert run([copy_finite, "--export", db], ok=False) == b""
 
             observed = call("aw_jobs_get", {"ref": job})["result"]["structuredContent"]
@@ -224,7 +227,48 @@ def exercise(root, aw, copy_finite, provider):
             # The real writer cannot ACK the bytes that Inspect just read.
             assert rpc("jobs.ack", ack, operation_key="uncredited")["result"]["value"]["disposition"] == "failed"
 
-            run([copy_finite, "--pages", "2", *args, "--", *bridge])
+            work = [*inspect, "--mcp-profile", "work"]
+            work_key = "mcp-second-page"
+            with mcp_connection(work, root, env) as (request, send_work, _):
+                work_catalog = {t["name"]: t for t in request("tools/list", {})["result"]["tools"]}
+                assert set(work_catalog) == set(catalog) | {"aw_jobs_ack"}
+                assert work_catalog["aw_jobs_read"]["inputSchema"]["properties"]["for_ack"]["const"] is True
+
+                def deliver(**params):
+                    return request("tools/call", {"name": "aw_jobs_read", "arguments": {
+                        "ref": read["ref"], "view": "stdout", "for_ack": True, **params,
+                    }})["result"]["structuredContent"]
+
+                text = deliver(offset=str(offset), limit=128)
+                binary = deliver(offset=text["next_offset"], limit=129, encoding="base64")
+                received = text["text"].encode() + base64.b64decode(binary["base64"], validate=True)
+                assert received == payload[offset:end] and binary["next_offset"] == str(end)
+
+                # Hand the same application checkpoint to Rust, including the unconfirmed ACK.
+                with sqlite3.connect(db) as sink:
+                    sink.execute("INSERT INTO aw_copy_chunk(start,bytes) VALUES(?,?)", (offset, received))
+                    checkpoint = sink.execute("UPDATE aw_copy SET copied=?,ack_key=? WHERE copied=? AND finished=0",
+                                              (end, work_key, offset))
+                    assert checkpoint.rowcount == 1
+                send_work("tools/call", {"name": "aw_jobs_ack", "arguments": {
+                    **ack, "operation_key": work_key,
+                }}, lose_reply=True)
+                # The reply pipe is gone. Recover only from the original operation owner.
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    found = call("aw_operations_get", {"operation_key": work_key})["result"]["structuredContent"]
+                    operation = found["operation"]
+                    if operation and operation["value"]["disposition"] == "applied":
+                        break
+                    time.sleep(.02)
+                else:
+                    raise TimeoutError("MCP Work ACK did not reach original custody")
+                assert operation["method"] == "jobs.ack"
+                assert operation["value"]["value"]["boundary"] == ack["boundary"]
+
+            # Ordinary Rust resume looks up the exact saved key and fails if the receipt is absent.
+            run([copy_finite, *args, "--socket", socket_path])
+            fresh_work, _, _ = clients.enter_context(mcp_connection(work, root, env))
             assert run([copy_finite, "--export", db]) == payload
             # The legacy view change must also fence an already-upgraded byte stream.
             with subprocess.Popen(bridge, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -244,6 +288,11 @@ def exercise(root, aw, copy_finite, provider):
                         held.wait()
             stale = call("aw_jobs_read", read)["result"]
             assert stale["isError"] and stale["structuredContent"]["code"] == "unavailable", stale
+            stale_ack = fresh_work("tools/call", {"name": "aw_jobs_ack", "arguments": {
+                **ack, "operation_key": "after-reset",
+            }})["result"]
+            assert stale_ack["isError"] and stale_ack["structuredContent"]["code"] == "unavailable", stale_ack
+            assert stale_ack["structuredContent"]["effect_state"] == "not_started", stale_ack
             clients.close()
             run(inspect, ok=False)
             run(bridge, ok=False)
@@ -272,4 +321,4 @@ if __name__ == "__main__":
             exercise(Path(directory), args.aw.resolve(), args.copy.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock owner attachment: 32,771-byte copy verified; MCP Inspect read output and recovered the original ACK")
+    print("stock owner attachment: 32,771-byte copy verified; Rust recovered the MCP Work ACK after a lost reply")

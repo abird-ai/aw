@@ -1867,13 +1867,16 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
             Some(mcp_cli::Action::Attach {
                 stdio,
                 socket,
+                mcp_profile,
                 origin,
             }) => {
                 if !stdio {
                     return Err(Error::Denied("MCP attachment requires explicit --stdio"));
                 }
-                runtime()?.block_on(aw_mcp::server::serve_stdio_attached_inspect(
-                    &socket, &origin,
+                runtime()?.block_on(aw_mcp::server::serve_stdio_attached(
+                    &socket,
+                    &origin,
+                    mcp_profile,
                 ))?;
                 Ok(0)
             }
@@ -10386,7 +10389,7 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             let schema = cli_taxonomy::schema(cmd);
             if cfg!(feature = "full") {
                 if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1779);
+                    assert_eq!(schema.counts.flags, 1780);
                     assert_eq!(
                         schema.counts.command_paths,
                         257 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))
