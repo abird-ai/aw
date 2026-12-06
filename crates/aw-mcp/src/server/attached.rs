@@ -22,7 +22,7 @@ pub enum AttachedProfile {
     /// Inspect Job status, retained output and original operation receipts.
     #[default]
     Inspect,
-    /// Allow owner-granted finite cancellation, stdin and output acknowledgement.
+    /// Allow selected Job writes and directory watch registration under the owner's grants.
     Work,
 }
 
@@ -32,6 +32,23 @@ pub struct AttachedOptions {
     pub writes: FiniteJobWrites,
     /// Original fs.watch operation key for one existing directory change stream.
     pub watch: Option<OperationKey>,
+}
+
+/// The methods selected for a connection to the original local owner.
+#[derive(Clone, Debug, Default)]
+pub struct AttachedSelection {
+    options: AttachedOptions,
+    register_watch: bool,
+}
+
+impl AttachedOptions {
+    /// Select registration of standing directory watches on an attached Work connection.
+    pub fn with_watch_registration(self, enabled: bool) -> AttachedSelection {
+        AttachedSelection {
+            options: self,
+            register_watch: enabled,
+        }
+    }
 }
 
 impl Default for AttachedOptions {
@@ -83,7 +100,32 @@ pub async fn serve_stdio_attached_with_options(
     profile: AttachedProfile,
     options: AttachedOptions,
 ) -> Result<()> {
+    serve_stdio_attached_with_selection(
+        socket,
+        origin,
+        profile,
+        options.with_watch_registration(false),
+    )
+    .await
+}
+
+/// Serve an explicit Work or Inspect selection over a verified local owner socket.
+pub async fn serve_stdio_attached_with_selection(
+    socket: &Path,
+    origin: &AgentRef,
+    profile: AttachedProfile,
+    selection: AttachedSelection,
+) -> Result<()> {
+    let AttachedSelection {
+        options,
+        register_watch,
+    } = selection;
     let (export, writes) = match profile {
+        AttachedProfile::Inspect if register_watch => {
+            return Err(Error::Denied(
+                "directory watch registration requires MCP Work",
+            ));
+        }
         AttachedProfile::Inspect => (ExportProfile::Inspect, FiniteJobWrites::NONE),
         AttachedProfile::Work => (ExportProfile::Work, options.writes),
     };
@@ -101,6 +143,9 @@ pub async fn serve_stdio_attached_with_options(
     };
     let mut description = client.description().clone();
     description.capabilities.methods.retain(|name| {
+        if name == Method::FsWatch.as_str() {
+            return register_watch;
+        }
         if name == Method::EventsRead.as_str() {
             return watch_subject.is_some();
         }
@@ -122,12 +167,14 @@ pub async fn serve_stdio_attached_with_options(
         binary_read: client.supports_binary_read(),
         cancel: description.capabilities.supports(Method::JobsCancel),
     };
+    let register_watch = description.capabilities.supports(Method::FsWatch);
     let endpoint = Arc::new(AttachedOwner {
         socket: socket.to_owned(),
         origin: origin.clone(),
         instance,
         writes,
         watch_subject,
+        register_watch,
         idle: Mutex::new(Some(client)),
     });
     ProjectedServer::project(
@@ -135,7 +182,10 @@ pub async fn serve_stdio_attached_with_options(
         export,
         description,
         finite,
-        endpoint.watch_subject.as_ref(),
+        WatchExports {
+            subject: endpoint.watch_subject.as_ref(),
+            registration_origin: register_watch.then_some(origin),
+        },
     )?
     .serve(tokio::io::stdin(), tokio::io::stdout())
     .await
@@ -183,6 +233,7 @@ struct AttachedOwner {
     instance: String,
     writes: FiniteJobWrites,
     watch_subject: Option<EventSubject>,
+    register_watch: bool,
     // Reuse one ordered connection between calls. Concurrent reads and waits take independent
     // verified connections so a wait or its cancellation cannot stall or poison another reader.
     idle: Mutex<Option<Connection>>,
@@ -213,11 +264,20 @@ impl AttachedOwner {
                 EffectState::NotStarted,
             )
         };
-        if !self.writes.allows_call(&request.call)
-            || matches!(&request.call, Call::EventsRead(read) if self.watch_subject.as_ref().map(EventSubject::as_str) != Some(read.subject.as_str()))
-            || matches!(&request.call, Call::JobsGet(get) if !matches!(get.target, JobTarget::Finite(_)))
-            || matches!(&request.call, Call::JobsCancel(cancel) if !matches!(cancel.target, CancellableJobRef::Finite(_)))
-        {
+        let allowed = match &request.call {
+            Call::FsWatch(watch) => {
+                self.register_watch && watch.is_directory_registration_for(&self.origin)
+            }
+            Call::EventsRead(read) => {
+                self.watch_subject.as_ref().map(EventSubject::as_str) == Some(read.subject.as_str())
+            }
+            Call::JobsGet(get) => matches!(get.target, JobTarget::Finite(_)),
+            Call::JobsCancel(cancel) => {
+                self.writes.cancel && matches!(cancel.target, CancellableJobRef::Finite(_))
+            }
+            _ => self.writes.allows_call(&request.call),
+        };
+        if !allowed {
             return Response::error(id, outside_profile());
         }
         let mut client = match self.checkout().await {
@@ -228,6 +288,9 @@ impl AttachedOwner {
         let result = match (request.call, request.operation_key) {
             (Call::SystemDescribe(_), _) => {
                 client.describe().await.map(ResultValue::SystemDescribe)
+            }
+            (Call::FsWatch(watch), Some(key)) => {
+                client.fs_watch(key, watch).await.map(ResultValue::FsWatch)
             }
             (Call::EventsRead(read), _) => {
                 client.events_read(read).await.map(ResultValue::EventsRead)
@@ -295,6 +358,7 @@ fn uncertain_delivery(method: Method) -> ControlError {
     control_error(
         ErrorCode::UnknownOutcome,
         match method {
+            Method::FsWatch => "Watch registration outcome unknown. Look up the original operation_key with aw_operations_get to recover the change stream and its starting checkpoint.",
             Method::JobsRead => "Output delivery credit is uncertain. Read again at the original offset before acknowledging.",
             Method::JobsCancel => "Cancellation outcome unknown. Look up the original operation_key with aw_operations_get and observe settlement with aw_jobs_get.",
             Method::JobsSend => "Stdin write outcome unknown. Input may have been partly written. Look up the original operation_key with aw_operations_get before sending more input.",

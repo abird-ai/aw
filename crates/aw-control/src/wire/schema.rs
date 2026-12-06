@@ -449,8 +449,10 @@ pub(super) fn finite_root_ref(_: &mut SchemaGenerator) -> Schema {
     finite_ref_schema("")
 }
 
+pub(crate) const TURN_SUFFIX_PATTERN: &str = "/t:[1-9][0-9]{0,19}";
+
 string_schema!(TurnRef, {
-    let mut schema = scope_schema(&["d:", "i:", "p:", "a:"], "/t:[1-9][0-9]{0,19}");
+    let mut schema = scope_schema(&["d:", "i:", "p:", "a:"], TURN_SUFFIX_PATTERN);
     schema.insert(
         "description".into(),
         Value::String("Canonical Agent ref followed by a positive decimal u64 Turn ID.".into()),

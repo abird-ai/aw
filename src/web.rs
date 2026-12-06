@@ -989,6 +989,32 @@ impl Default for LocalControlSelection {
     }
 }
 
+/// Explicit Control socket options. Domain owners authorize every selected operation.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalControlOptions {
+    methods: LocalControlSelection,
+    register_watch: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LocalControlSelection {
+    /// Select keyed registration of directory change streams on this socket.
+    pub fn with_watch_registration(self, enabled: bool) -> LocalControlOptions {
+        LocalControlOptions {
+            methods: self,
+            register_watch: enabled,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<LocalControlSelection> for LocalControlOptions {
+    fn from(methods: LocalControlSelection) -> Self {
+        methods.with_watch_registration(false)
+    }
+}
+
 /// Serve with finite observations and output acknowledgement on an enabled Control socket.
 /// Select other finite writes with [`serve_local_owner_with_writes`].
 #[cfg(target_os = "linux")]
@@ -1044,6 +1070,21 @@ pub async fn serve_local_owner_with_control<C>(
     persistence: Option<PersistentSession>,
     options: LocalOwnerOptions<'_>,
     selection: LocalControlSelection,
+    shutdown: C,
+) -> Result<()>
+where
+    C: Future<Output = ()> + Send + 'static,
+{
+    serve_local_owner_with_selection(agent, persistence, options, selection.into(), shutdown).await
+}
+
+/// Serve the original bound owner with its selected finite writes and directory watch operations.
+#[cfg(target_os = "linux")]
+pub async fn serve_local_owner_with_selection<C>(
+    agent: Agent,
+    persistence: Option<PersistentSession>,
+    options: LocalOwnerOptions<'_>,
+    selection: LocalControlOptions,
     shutdown: C,
 ) -> Result<()>
 where
@@ -1107,7 +1148,7 @@ where
             });
         if !bound {
             return Err(Error::Denied(
-                "finite Control must belong to this Store, Unix principal and Agent",
+                "local Control must belong to this Store, Unix principal and Agent",
             ));
         }
         *app.0.local_control.write().await = Some(control);

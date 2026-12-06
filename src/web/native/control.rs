@@ -9,7 +9,7 @@ use aw_control::{
 use std::collections::BTreeSet;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const METHODS: [Method; 9] = [
+const METHODS: [Method; 10] = [
     Method::SystemDescribe,
     Method::JobsList,
     Method::JobsGet,
@@ -19,6 +19,7 @@ const METHODS: [Method; 9] = [
     Method::JobsSend,
     Method::OperationsGet,
     Method::EventsRead,
+    Method::FsWatch,
 ];
 
 pub(super) async fn binding(
@@ -68,7 +69,7 @@ pub(super) async fn serve(
     mut socket: UnixStream,
     origin: AgentRef,
     binary: bool,
-    selection: LocalControlSelection,
+    selection: LocalControlOptions,
 ) -> aw_client::Result<()> {
     let mut output = Vec::new();
     Emitter::new(&mut output)
@@ -136,7 +137,7 @@ async fn dispatch(
     app: &AppState,
     origin: &AgentRef,
     request: ControlRequest,
-    selection: LocalControlSelection,
+    selection: LocalControlOptions,
 ) -> ControlResponse {
     // View replacement takes the matching write lock. Pin the original binding for each
     // operation and release the lock before socket I/O.
@@ -152,7 +153,10 @@ async fn dispatch(
         );
     };
     if let Call::EventsRead(read) = &request.call {
-        let Some(source) = read.file_change_source().filter(|_| selection.watch_events) else {
+        let Some(source) = read
+            .file_change_source()
+            .filter(|_| selection.methods.watch_events)
+        else {
             return reject_control(
                 request.id,
                 ErrorCode::Unsupported,
@@ -203,16 +207,20 @@ async fn dispatch(
         return scope_failure().unwrap_or(response);
     }
     let allowed = match &request.call {
+        Call::FsWatch(watch) => {
+            selection.register_watch && watch.is_directory_registration_for(origin)
+        }
+        call if !selection.methods.writes.allows_call(call) => false,
         Call::JobsGet(get) => matches!(get.target, JobTarget::Finite(_)),
         Call::JobsCancel(cancel) => matches!(cancel.target, CancellableJobRef::Finite(_)),
         Call::JobsSend(send) => matches!(send, SendJobRequest::Process { .. }),
         _ => METHODS.contains(&request.method()),
     };
-    if !allowed || !selection.writes.allows_call(&request.call) {
+    if !allowed {
         return reject_control(
             request.id,
             ErrorCode::Unsupported,
-            "operation outside local finite Job profile",
+            "operation outside selected local Control profile",
         );
     }
     let id = request.id.clone();
@@ -248,10 +256,10 @@ async fn dispatch(
             {
                 // Generic get/cancel may describe Turn or Source support without a finite owner.
                 let finite_get = description.capabilities.supports(Method::JobsList);
-                let finite_cancel =
-                    selection.writes.allows(Method::JobsCancel) && control.supports_finite_cancel();
-                let watch_events =
-                    selection.watch_events && control.can_read_file_changes(None).unwrap_or(false);
+                let finite_cancel = selection.methods.writes.allows(Method::JobsCancel)
+                    && control.supports_finite_cancel();
+                let watch_events = selection.methods.watch_events
+                    && control.can_read_file_changes(None).unwrap_or(false);
                 description.capabilities.methods.retain(|name| {
                     METHODS.iter().any(|method| {
                         name == method.as_str()
@@ -259,7 +267,8 @@ async fn dispatch(
                                 Method::JobsGet => finite_get,
                                 Method::JobsCancel => finite_cancel,
                                 Method::EventsRead => watch_events,
-                                _ => selection.writes.allows(*method),
+                                Method::FsWatch => selection.register_watch,
+                                _ => selection.methods.writes.allows(*method),
                             }
                     })
                 });

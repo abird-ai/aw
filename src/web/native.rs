@@ -17,7 +17,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub(super) async fn serve(
     app: AppState,
     bound: BoundSocket,
-    selection: LocalControlSelection,
+    selection: LocalControlOptions,
 ) -> Result<()> {
     let uid = app
         .0
@@ -106,7 +106,7 @@ fn hello(app: &AppState, has_control: bool) -> aw_client::protocol::Hello {
 async fn connection(
     app: AppState,
     mut socket: UnixStream,
-    selection: LocalControlSelection,
+    selection: LocalControlOptions,
 ) -> aw_client::Result<()> {
     let mut reader = framing::Reader::new();
     let first: Request = tokio::time::timeout(
@@ -820,7 +820,7 @@ mod tests {
     async fn transport_rejects_wrong_owner_instance_before_dispatch() {
         let (app, calls) = setup(false, true);
         let (server, mut client) = UnixStream::pair().unwrap();
-        let task = tokio::spawn(connection(app, server, LocalControlSelection::default()));
+        let task = tokio::spawn(connection(app, server, LocalControlOptions::default()));
         let mut r = framing::Reader::new();
         framing::write(
             &mut client,

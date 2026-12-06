@@ -11,6 +11,7 @@ fn export_profiles_preserve_authoring_and_keep_inspection_read_only() {
         ExportProfile::Tasks,
     ] {
         assert!(!profile.exports(Method::Alarm));
+        assert!(!profile.exports(Method::FsWatch));
     }
     for profile in [
         ExportProfile::Work,
@@ -65,7 +66,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                 binary_read: true,
                 ..Default::default()
             },
-            None,
+            WatchExports::default(),
         )
         .unwrap();
         let (_, _, validator) = crate::offered(&tool, "aw").unwrap();
@@ -113,7 +114,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::JobsRead,
         &Capabilities::baseline(),
         FiniteExports::default(),
-        None,
+        WatchExports::default(),
     )
     .unwrap();
     let (_, _, inspect) = crate::offered(&inspect, "aw").unwrap();
@@ -132,7 +133,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             binary_read: true,
             ..Default::default()
         },
-        None,
+        WatchExports::default(),
     )
     .unwrap();
     let (_, _, binary_inspect) = crate::offered(&binary_inspect, "aw").unwrap();
@@ -180,6 +181,33 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     });
     assert!(validator(Method::FsWatch).is_valid(&changes));
     assert!(decode(Method::FsWatch, &changes).is_ok());
+    let origin = aw_control::AgentRef::new("/d:local/i:alice/p:repo/a:root.v2").unwrap();
+    let constructor = tool_definition(
+        Method::FsWatch,
+        &live,
+        FiniteExports::default(),
+        WatchExports {
+            registration_origin: Some(&origin),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, _, constructor) = crate::offered(&constructor, "aw").unwrap();
+    assert!(!constructor.is_valid(&changes));
+    changes["turn"] = json!(format!("{origin}/t:1"));
+    assert!(constructor.is_valid(&changes));
+    for (field, value) in [
+        ("turn", json!("/d:local/i:alice/p:repo/a:rootXv2/t:1")),
+        ("wake", json!(true)),
+        ("until", json!("present")),
+    ] {
+        let mut disallowed = changes.clone();
+        disallowed[field] = value;
+        assert!(!constructor.is_valid(&disallowed));
+    }
+    let mut missing_key = changes.clone();
+    missing_key.as_object_mut().unwrap().remove("operation_key");
+    assert!(!constructor.is_valid(&missing_key));
     changes["until"] = json!("present");
     assert!(!validator(Method::FsWatch).is_valid(&changes));
     assert!(decode(Method::FsWatch, &changes).is_err());
@@ -198,7 +226,10 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::EventsRead,
         &live,
         FiniteExports::default(),
-        Some(&subject),
+        WatchExports {
+            subject: Some(&subject),
+            ..Default::default()
+        },
     )
     .unwrap();
     let (_, _, watch) = crate::offered(&watch, "aw").unwrap();
@@ -370,7 +401,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::JobsGet,
         &Capabilities::baseline(),
         FiniteExports::default(),
-        None,
+        WatchExports::default(),
     )
     .unwrap();
     let (_, _, stored) = crate::offered(&stored_tool, "aw").unwrap();
@@ -380,8 +411,13 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(validator(Method::JobsGet).is_valid(&finite));
     assert!(!stored.is_valid(&finite));
     assert!(stored.is_valid(&source));
-    let restricted_cancel =
-        tool_definition(Method::JobsCancel, &live, FiniteExports::default(), None).unwrap();
+    let restricted_cancel = tool_definition(
+        Method::JobsCancel,
+        &live,
+        FiniteExports::default(),
+        WatchExports::default(),
+    )
+    .unwrap();
     let (_, _, restricted_cancel) = crate::offered(&restricted_cancel, "aw").unwrap();
     let attached_cancel = tool_definition(
         Method::JobsCancel,
@@ -391,7 +427,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             cancel: true,
             ..Default::default()
         },
-        None,
+        WatchExports::default(),
     )
     .unwrap();
     let (_, _, attached_cancel) = crate::offered(&attached_cancel, "aw").unwrap();

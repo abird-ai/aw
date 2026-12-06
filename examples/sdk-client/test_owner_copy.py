@@ -32,10 +32,11 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls += 1
+        self.offered = {tool["function"]["name"] for tool in request.get("tools", [])}
         tool = self.tool_call(self.server.calls)
         if tool:
             name, args = tool
-            assert name in [tool["function"]["name"] for tool in request["tools"]]
+            assert name in self.offered
             delta = {"tool_calls": [{"index": 0, "id": f"call_{name}_{self.server.calls}", "type": "function",
                                      "function": {"name": name, "arguments": json.dumps(args)}}]}
             finish = "tool_calls"
@@ -137,7 +138,8 @@ def settled(rpc, job, version):
     raise TimeoutError(f"finite Job did not settle: {job}")
 
 
-def submit_losing_reply(send, lookup, method, key, arguments):
+def submit_losing_reply(send, lookup, method, key, arguments, *,
+                        ready=lambda receipt: receipt.get("disposition", receipt.get("state")) == "applied"):
     send("tools/call", {"name": "aw_" + method.replace(".", "_"), "arguments": {
         **arguments, "operation_key": key,
     }}, lose_reply=True)
@@ -148,10 +150,10 @@ def submit_losing_reply(send, lookup, method, key, arguments):
         if operation:
             assert found["operation_key"] == key and operation["method"] == method, found
             receipt = operation["value"]
-            if receipt.get("disposition", receipt.get("state")) == "applied":
+            if ready(receipt):
                 return receipt
         time.sleep(.02)
-    raise TimeoutError(f"original {method} receipt did not reach applied: {key}")
+    raise TimeoutError(f"original {method} receipt did not become ready: {key}")
 
 
 def owner_env(root):

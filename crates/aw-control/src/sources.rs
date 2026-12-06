@@ -66,6 +66,13 @@ pub struct WatchFileRequest {
 }
 
 impl WatchFileRequest {
+    /// Attached directory registration uses the issuing Agent's Turn and leaves wake disabled.
+    pub fn is_directory_registration_for(&self, origin: &crate::AgentRef) -> bool {
+        !self.wake
+            && matches!(self.watch, FileWatchSpec::On(_))
+            && self.turn.agent_ref() == origin.as_str()
+    }
+
     pub fn new(turn: TurnRef, watch: impl Into<FileWatchSpec>) -> Self {
         Self {
             turn,

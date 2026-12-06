@@ -23,10 +23,10 @@ pub(crate) enum Action {
         /// Private socket of the owner started with --server-control.
         #[arg(long, value_name = "PATH")]
         socket: std::path::PathBuf,
-        /// Select Inspect for reads or Work for owner-granted finite Job controls.
+        /// Select Inspect for reads or Work for explicitly selected owner-granted operations.
         #[arg(long = "mcp-profile", value_enum, default_value_t = aw_mcp::server::AttachedProfile::default())]
         mcp_profile: aw_mcp::server::AttachedProfile,
-        /// Work writes to export from the socket. Choose jobs.ack, jobs.send, jobs.cancel, or none.
+        /// Finite Job writes to export from the socket. Choose jobs.ack, jobs.send, jobs.cancel, or none.
         #[arg(
             long = "mcp-writes",
             value_name = "METHODS",
@@ -36,6 +36,9 @@ pub(crate) enum Action {
         /// Export events.read for the directory watch registered with this exact operation key.
         #[arg(long = "mcp-watch", value_name = "OPERATION_KEY")]
         watch: Option<aw_control::OperationKey>,
+        /// Allow Work to register a directory change watch under an existing Turn.
+        #[arg(long = "mcp-register-watch")]
+        register_watch: bool,
         /// Exact Agent ref from aw attach --attach-control-origin.
         origin: aw_control::AgentRef,
     },

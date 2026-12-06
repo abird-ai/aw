@@ -151,6 +151,25 @@ pub fn finite_cancel_schema() -> Result<Map<String, Value>, crate::ValidationErr
     )
 }
 
+/// Flat fs.watch arguments for a non-waking directory stream under the issuing Agent.
+#[cfg(feature = "schema")]
+pub fn directory_watch_schema(
+    origin: &crate::AgentRef,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    let mut schema = crate::wire::schema::input_schema::<crate::sources::FileChanges>();
+    // Canonical handles are ASCII. Period is their only regexp metacharacter.
+    let agent = origin.as_str().replace('.', "[.]");
+    let turn = format!("^{agent}{}$", crate::wire::schema::TURN_SUFFIX_PATTERN);
+    schema["properties"]["turn"] = serde_json::json!({"type":"string","pattern":turn});
+    schema["properties"]["wake"] =
+        serde_json::json!({"type":"boolean","const":false,"default":false});
+    schema["required"]
+        .as_array_mut()
+        .expect("file change fields")
+        .push("turn".into());
+    flat_schema(Method::FsWatch, schema)
+}
+
 /// Flat events.read arguments restricted to one selected registration's exact subject.
 #[cfg(feature = "schema")]
 pub fn events_read_subject_schema(

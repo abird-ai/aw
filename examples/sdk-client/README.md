@@ -44,18 +44,22 @@ AW_COPY_FINITE_EXAMPLE="$PWD/$copy" scripts/aw-cargo test --locked -p aw-cli \
 
 ## Drain a directory watch into SQLite
 
-The `durable_changes` example drains an existing directory watch. It reads one page by default. With `--follow`, it keeps one attachment open, drains retained changes and waits for fresh Events. Ctrl-C ends observation. It uses the attached Rust SDK and a separate, application-owned SQLite database. Give it the original `fs.watch` operation key and a trusted Control v2 stdio bridge for the same host, caller, and Agent origin.
+The `durable_changes` example can register a recursive directory watch on Linux and drain its changes into SQLite. It reads one page by default. With `--follow`, it keeps one attachment open, drains retained changes and waits for fresh Events. Ctrl-C ends observation. It uses the attached Rust SDK and a separate, application-owned SQLite database. Give it the original `fs.watch` operation key and a trusted Control v2 stdio bridge for the same host, caller, and Agent origin.
 
-On a running Linux owner, start `aw agent` with `--server-control --server-control-watch-events --server-socket "$SOCKET"` and its usual Session, provider, and `--tools-mode read-only --tools-allow read,fs_watch --tools-root "$SOURCE"` options. Have the Agent register the directory watch with a key the application retains, for example `fs_watch({"operation_key":"histate:src","path":".","on":["create","modify","remove","rename"],"recursive":true})`. Set `WATCH_KEY` to `histate:src` for that registration. In a second terminal, discover the origin once and keep it with the key.
+Start `aw agent` with `--server-control --server-control-register-watch --server-control-watch-events --server-socket "$SOCKET"` and the usual Session and provider options. Select `--tools-mode read-only --tools-allow read --tools-root "$SOURCE"` for the native file grant. In another terminal, select an existing Turn belonging to that Agent. Save its canonical ref and a stable registration key before creating the watch.
 
 ```sh
 scripts/aw-cargo build --locked -p aw-owner-client-example --example durable_changes
 origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+# Use the id of an existing Turn from aw attach --server-socket "$SOCKET" --attach-snapshot.
+turn="$origin/t:$TURN_ID"
+WATCH_KEY=histate:src
+target/debug/examples/durable_changes --register "$SOCKET" "$turn" "$WATCH_KEY" .
 target/debug/examples/durable_changes "$STATE_DB" "$HOST_CALLER" "$origin" "$WATCH_KEY" -- \
   aw attach --server-socket "$SOCKET" --attach-control-stdio "$origin"
 ```
 
-Run the last command again with the same arguments to consume the next page. The owner continues recording changes while the client is disconnected. For a continuous reader add `--follow` before `"$STATE_DB"`. An MCP client can inspect the same watch by launching `aw mcp attach --stdio --server-socket "$SOCKET" --mcp-watch "$WATCH_KEY" "$origin"`. [MCP Inspect](../../crates/aw-mcp/README.md#replay-a-directory-watch-with-attached-inspect)
+`--register` prints the exact Job, condition and starting checkpoint. The drain command uses `operations.get` with the saved key, including if the registration reply was lost. It also accepts the key of a watch created by `aw_fs_watch` on MCP Work or by a model granted `fs_watch`. Run the drain command again with the same arguments to consume the next page. The owner continues recording changes while the client is disconnected. For a continuous reader add `--follow` before `"$STATE_DB"`. An MCP client can inspect the same watch by launching `aw mcp attach --stdio --server-socket "$SOCKET" --mcp-watch "$WATCH_KEY" "$origin"`. [MCP Inspect](../../crates/aw-mcp/README.md#replay-a-directory-watch-with-attached-inspect)
 
 To run the Session as a foreground stdio owner instead, use its original state directory, working directory and tool configuration.
 

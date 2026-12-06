@@ -1,4 +1,4 @@
-"""Exercise one stock Linux owner's directory change stream through Rust and MCP Inspect."""
+"""Register and replay directory watches on a stock Linux owner through Rust and MCP."""
 import argparse
 from contextlib import closing
 from http.server import HTTPServer
@@ -9,15 +9,12 @@ import subprocess
 import tempfile
 import threading
 
-from test_owner_copy import Provider, mcp_connection, owner_env, reset_view, stop_owner, wait_for_socket
+from test_owner_copy import Provider, mcp_connection, owner_env, reset_view, stop_owner, submit_losing_reply, wait_for_socket
 
 
 class WatchProvider(Provider):
     def tool_call(self, number):
-        if number in (1, 2):
-            directory = ("watched", "unselected")[number - 1]
-            return "fs_watch", {"operation_key": directory, "path": directory, "on": ["create", "rename"]}
-        assert number == 3
+        assert number == 1 and self.offered == {"read"}, self.offered
 
 
 def exercise(root, aw, consumer, provider):
@@ -29,8 +26,9 @@ def exercise(root, aw, consumer, provider):
     env = owner_env(root)
     socket_path = root / "owner.sock"
     server = [aw, "agent", "--server-socket", socket_path, "--server-control", "--server-control-watch-events",
-              "--state-dir", root / "state", "--workspace-directory", source, "--tools-root", source,
-              "--tools-mode", "read-only", "--tools-allow", "read,fs_watch", "--provider-profile", "llama",
+              "--server-control-register-watch", "--state-dir", root / "state",
+              "--workspace-directory", source, "--tools-root", source,
+              "--tools-mode", "read-only", "--tools-allow", "read", "--provider-profile", "llama",
               "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1", "--model-id", "fixture"]
     attach = [aw, "attach", "--server-socket", socket_path]
 
@@ -52,24 +50,55 @@ def exercise(root, aw, consumer, provider):
             origin = run(attach + ["--attach-control-origin"]).decode().strip()
             bridge = attach + ["--attach-control-stdio", origin]
             index = [consumer, db_path, "stock-owner", origin, "watched", "--", *bridge]
-            run(attach + ["--attach-send", "Register both directory watches."])
+            run(attach + ["--attach-send", "Start the indexing session."])
             snapshot = json.loads(run(attach + ["--attach-snapshot"]))
             turn, = snapshot["turns"]
+            parent = f"{origin}/t:{turn['id']}"
 
-            def rpc(method, params):
-                frame = {"v": 2, "id": "watch-fixture", "method": method, "params": params}
+            def rpc(method, params, **extra):
+                frame = {"v": 2, "id": "watch-fixture", "method": method, "params": params, **extra}
                 hello, reply = map(json.loads, run(bridge, json.dumps(frame).encode() + b"\n").splitlines())
                 assert hello["type"] == "hello" and reply["id"] == frame["id"]
                 return reply
 
-            def stream(key):
-                reply = rpc("operations.get", {"operation_key": key})
-                receipt = reply["result"]["value"]["operation"]
-                assert receipt and receipt["method"] == "fs.watch", reply
-                assert receipt["value"]["turn"] == f"{origin}/t:{turn['id']}"
-                return receipt["value"]["stream"]
+            def lookup(key):
+                return rpc("operations.get", {"operation_key": key})["result"]["value"]
 
-            selected, other = stream("watched"), stream("unselected")
+            register = [consumer, "--register", socket_path, parent, "unselected", "unselected"]
+            rust_registration = json.loads(run(register))
+            assert rust_registration == lookup("unselected")["operation"]["value"]
+            assert rust_registration["turn"] == parent and rust_registration["condition"]["recursive"]
+            assert json.loads(run(register)) == rust_registration
+            other = rust_registration["stream"]
+            (source / "unselected" / "rust").touch()
+            changes = rpc("events.read", {"subject": other["subject"], "after": other["after"], "wait_ms": 5000})
+            assert {"kind": "create", "path": "rust"} in [e["data"] for e in changes["result"]["value"]["events"]]
+
+            spec = {"turn": parent, "path": "watched", "on": ["create", "rename"]}
+            for key, params in [("with-wake", {**spec, "wake": True}),
+                                ("one-shot", {"turn": parent, "path": "file", "until": "present"}),
+                                ("missing-parent", {**spec, "turn": f"{origin}/t:{int(turn['id']) + 1}"})]:
+                denied = rpc("fs.watch", params, operation_key=key)
+                assert "error" in denied and lookup(key)["operation"] is None, denied
+
+            inspect = [aw, "mcp", "attach", "--stdio", "--server-socket", socket_path, origin]
+            work = [*inspect, "--mcp-profile", "work", "--mcp-writes", "none"]
+            with mcp_connection(work, root, env) as (request, _, _):
+                tools = {t["name"] for t in request("tools/list", {})["result"]["tools"]}
+                assert "aw_fs_watch" not in tools
+            with mcp_connection(work + ["--mcp-register-watch"], root, env) as (request, send, _):
+                tools = {t["name"] for t in request("tools/list", {})["result"]["tools"]}
+                assert "aw_fs_watch" in tools and "aw_events_read" not in tools
+                foreign = {**spec, "turn": f"{origin}-other/t:1", "operation_key": "foreign"}
+                refused = request("tools/call", {"name": "aw_fs_watch", "arguments": foreign})["result"]
+                assert refused["isError"] and refused["structuredContent"]["code"] == "unsupported", refused
+                assert lookup("foreign")["operation"] is None
+                lost = submit_losing_reply(send, lookup, "fs.watch", "watched", spec,
+                                          ready=lambda receipt: "stream" in receipt)
+            assert lost["turn"] == parent
+            replay = rpc("fs.watch", spec, operation_key="watched")["result"]["value"]
+            assert replay == lost  # Same source Job and registration checkpoint after a lost MCP reply.
+            selected = lost["stream"]
             assert selected["subject"] != other["subject"]
             subject = selected["subject"]
             wildcard = subject.removesuffix(".e:changed") + ".e:*"
@@ -82,7 +111,6 @@ def exercise(root, aw, consumer, provider):
             run(index)
             checkpoint, dirty = saved()
             assert dirty == {".": selected["after"]}, dirty
-            inspect = [aw, "mcp", "attach", "--stdio", "--server-socket", socket_path, origin]
 
             def read_args(subject, after, wait_ms=0):
                 return {"name": "aw_events_read", "arguments": {"subject": subject, "after": after,
@@ -90,7 +118,7 @@ def exercise(root, aw, consumer, provider):
 
             with mcp_connection(inspect, root, env) as (request, _, _):
                 tools = request("tools/list", {})["result"]["tools"]
-                assert "aw_events_read" not in [tool["name"] for tool in tools]
+                assert {"aw_fs_watch", "aw_events_read"}.isdisjoint(t["name"] for t in tools)
                 refused = request("tools/call", read_args(subject, checkpoint))
                 assert refused["error"]["code"] == -32602, refused
 
@@ -105,8 +133,8 @@ def exercise(root, aw, consumer, provider):
 
                 pending = send("tools/call", read_args(subject, checkpoint, 15000))
                 # Another request on the same MCP stream must complete before the change.
-                lookup = request("tools/call", {"name": "aw_operations_get", "arguments": {"operation_key": "watched"}})
-                assert lookup["result"]["structuredContent"]["operation"]["value"]["stream"] == selected
+                receipt = request("tools/call", {"name": "aw_operations_get", "arguments": {"operation_key": "watched"}})
+                assert receipt["result"]["structuredContent"]["operation"]["value"]["stream"] == selected
                 (watched / "entry").touch()
                 first = receive(pending)["result"]["structuredContent"]
                 event, = first["events"]
@@ -145,7 +173,7 @@ def exercise(root, aw, consumer, provider):
                 refused = request("tools/call", args)["result"]
                 assert refused["isError"] and refused["structuredContent"]["code"] == "unavailable", refused
             run(index, ok=False)
-            assert saved() == expected and provider.calls == 3
+            assert saved() == expected and provider.calls == 1
         finally:
             stop_owner(owner)
 
@@ -162,4 +190,4 @@ if __name__ == "__main__":
             exercise(Path(directory), args.aw.resolve(), args.changes.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock watch replay: SQLite resume, scoped MCP Inspect, concurrent lookup and stale attachment verified")
+    print("stock directory watches: Rust and MCP Work registration, lost-reply recovery, SQLite resume and scoped Inspect verified")

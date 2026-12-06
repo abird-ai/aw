@@ -1,4 +1,4 @@
-//! Drain an existing directory watch into a local invalidation queue, once or with --follow.
+//! Register a directory watch or drain its changes into a local invalidation queue.
 //! Each dirty path carries the checkpoint that last dirtied it. "." requests a full scan.
 use aw_client::{
     contracts::{
@@ -19,11 +19,55 @@ use tokio::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FOLLOW_WAIT_MS: u32 = 15_000;
-const USAGE: &str = "durable_changes [--follow] [--resync-expired] STATE.sqlite HOST-CALLER ORIGIN WATCH-KEY -- PROGRAM [ARG ...]";
+const USAGE: &str = "durable_changes --register SOCKET TURN WATCH-KEY DIRECTORY\n\
+    durable_changes [--follow] [--resync-expired] STATE.sqlite HOST-CALLER ORIGIN WATCH-KEY -- PROGRAM [ARG ...]";
+
+fn string(arg: Option<OsString>) -> Result<String> {
+    arg.and_then(|value| value.into_string().ok())
+        .ok_or_else(|| USAGE.into())
+}
+
+#[cfg(target_os = "linux")]
+async fn register(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    use aw_client::contracts::{
+        sources::{FileChangeKind, WatchFileRequest},
+        TurnRef,
+    };
+    let socket = args.next().ok_or(USAGE)?;
+    let turn = TurnRef::new(string(args.next())?)?;
+    let origin = AgentRef::new(turn.agent_ref())?;
+    let key = OperationKey::new(string(args.next())?)?;
+    let mut watch = FileChanges::new(
+        string(args.next())?,
+        [
+            FileChangeKind::Create,
+            FileChangeKind::Modify,
+            FileChangeKind::Remove,
+            FileChangeKind::Rename,
+        ],
+    );
+    if args.next().is_some() {
+        return Err(USAGE.into());
+    }
+    watch.recursive = true;
+    let owner = aw_client::Client::connect(Path::new(&socket)).await?;
+    let mut client = owner.into_control(&origin).await?;
+    let registration = client
+        .fs_watch(key, WatchFileRequest::new(turn, watch))
+        .await?;
+    println!("{}", serde_json::to_string(&registration)?);
+    Ok(())
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--register").is_some() {
+        #[cfg(target_os = "linux")]
+        return register(args).await;
+        #[cfg(not(target_os = "linux"))]
+        return Err("registering on a local owner socket requires Linux".into());
+    }
     let (mut follow, mut resync_expired) = (false, false);
     while let Some(flag) = args.peek().and_then(|arg| arg.to_str()) {
         match flag {
@@ -34,7 +78,6 @@ async fn main() -> Result<()> {
         args.next();
     }
     let state = args.next().ok_or(USAGE)?;
-    let string = |arg: Option<OsString>| arg.and_then(|s| s.into_string().ok()).ok_or(USAGE);
     let identity = string(args.next())?;
     let origin = AgentRef::new(string(args.next())?)?;
     let key = OperationKey::new(string(args.next())?)?;

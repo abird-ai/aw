@@ -42,7 +42,8 @@ mod attached;
 #[cfg(target_os = "linux")]
 pub use attached::{
     serve_stdio_attached, serve_stdio_attached_inspect, serve_stdio_attached_with_options,
-    serve_stdio_attached_with_writes, AttachedOptions, AttachedProfile,
+    serve_stdio_attached_with_selection, serve_stdio_attached_with_writes, AttachedOptions,
+    AttachedProfile, AttachedSelection,
 };
 #[cfg(target_os = "linux")]
 pub use aw_client::local::FiniteJobWrites;
@@ -146,6 +147,12 @@ struct FiniteExports {
     binary_read: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct WatchExports<'a> {
+    subject: Option<&'a aw_control::events::EventSubject>,
+    registration_origin: Option<&'a aw_control::AgentRef>,
+}
+
 /// Optional stdio/local adapter over the original bound control service.
 ///
 /// Constructing this adapter verifies discovery and starts no transport or
@@ -200,7 +207,13 @@ where
                 && description.capabilities.supports(Method::JobsRead)
                 && control.supports_finite_binary_read(),
         };
-        Self::project(control, profile, description, finite, None)
+        Self::project(
+            control,
+            profile,
+            description,
+            finite,
+            WatchExports::default(),
+        )
     }
 }
 
@@ -210,7 +223,7 @@ impl<E> ProjectedServer<E> {
         profile: ExportProfile,
         description: aw_control::SystemDescription,
         finite: FiniteExports,
-        watch_subject: Option<&aw_control::events::EventSubject>,
+        watch: WatchExports<'_>,
     ) -> Result<Self> {
         // Bound parameter schemas and dispatch use the same positive method list.
         let mut capabilities = description.capabilities;
@@ -221,8 +234,13 @@ impl<E> ProjectedServer<E> {
         }
         let tools = Method::ALL
             .into_iter()
-            .filter(|method| profile.exports(*method) && capabilities.supports(*method))
-            .map(|method| tool_definition(method, &capabilities, finite, watch_subject))
+            .filter(|method| {
+                let register = *method == Method::FsWatch
+                    && profile == ExportProfile::Work
+                    && watch.registration_origin.is_some();
+                (profile.exports(*method) || register) && capabilities.supports(*method)
+            })
+            .map(|method| tool_definition(method, &capabilities, finite, watch))
             .collect::<Result<Vec<_>>>()?;
         if profile == ExportProfile::Tasks && tools.len() != tasks::METHODS.len() {
             return Err(Error::Denied(
@@ -741,10 +759,14 @@ fn tool_definition(
     method: Method,
     capabilities: &Capabilities,
     finite: FiniteExports,
-    watch_subject: Option<&aw_control::events::EventSubject>,
+    watch: WatchExports<'_>,
 ) -> Result<Tool> {
     let schema = match method {
-        Method::EventsRead => match watch_subject {
+        Method::FsWatch => match watch.registration_origin {
+            Some(origin) => aw_control::tool_arguments::directory_watch_schema(origin),
+            None => aw_control::tool_arguments::schema_for(method, capabilities),
+        },
+        Method::EventsRead => match watch.subject {
             Some(subject) => aw_control::tool_arguments::events_read_subject_schema(subject),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
@@ -760,7 +782,11 @@ fn tool_definition(
         _ => aw_control::tool_arguments::schema_for(method, capabilities),
     }
     .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
-    let description = aw_control::tool_arguments::description(method);
+    let description = if method == Method::FsWatch && watch.registration_origin.is_some() {
+        "Register a directory change stream under an existing Turn of this Agent. Save operation_key before calling. Recover the original Job, subject and starting checkpoint with aw_operations_get."
+    } else {
+        aw_control::tool_arguments::description(method)
+    };
     let delivers_output = method == Method::JobsRead && capabilities.supports(Method::JobsAck);
     Ok(
         Tool::new(tool_name(method), description, schema).with_annotations(

@@ -18,6 +18,17 @@ The adapter connects to the existing private same-user socket. The owner keeps t
 
 Inspect can look up a cancellation, stdin or ACK receipt by its original operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. Both attached profiles expose tools only. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
 
+### Register a directory watch with attached Work
+
+Start the owner with `--server-control --server-control-register-watch` and its native scoped `read` grant. Select the constructor on the Work connection. Finite Job writes and replay have independent selections.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
+  --mcp-register-watch --mcp-writes none "$origin"
+```
+
+Call `aw_fs_watch` with a saved `operation_key`, the exact `turn` of this Agent, and a directory filter such as `"path":"src","on":["create","modify","remove","rename"],"recursive":true`. Omit `wake` or set it to false. A successful registration returns the Job ref, `stream.subject`, and `stream.after`. If the response is lost, reconnect and call `aw_operations_get` with the saved key. An Inspect client can use that key to select the stream when the owner also enables watch replay. [Rust consumer and owner setup](../../examples/sdk-client/README.md#drain-a-directory-watch-into-sqlite)
+
 ### Replay a directory watch with attached Inspect
 
 Start the owner with `--server-control --server-control-watch-events` and the original file read grant. Give the MCP client the operation key that registered the standing directory watch. Inspect and Work accept the same selection.

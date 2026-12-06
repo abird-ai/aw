@@ -718,7 +718,7 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control")]
     server_control: bool,
-    /// Select socket writes as a comma-separated list of jobs.ack, jobs.send, jobs.cancel, or none. Defaults to jobs.ack.
+    /// Select finite Job writes on the socket as a comma-separated list of jobs.ack, jobs.send, jobs.cancel, or none. Defaults to jobs.ack.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(
         long = "server-control-writes",
@@ -730,6 +730,10 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-watch-events", requires = "server_control")]
     server_control_watch_events: bool,
+    /// Allow keyed registration of directory change watches under the original file grant.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long = "server-control-register-watch", requires = "server_control")]
+    server_control_register_watch: bool,
     #[arg(long)]
     serve_web: bool,
     #[arg(long = "device-link")]
@@ -769,6 +773,8 @@ impl Default for OwnerCliArgs {
             server_control_writes: None,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_watch_events: false,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_register_watch: false,
             serve_web: false,
             device_links: Vec::new(),
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1184,6 +1190,8 @@ pub(crate) struct RunArgs {
     server_control_writes: aw_client::local::FiniteJobWrites,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_watch_events: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_register_watch: bool,
     serve_web: bool,
     device_links: Vec<PathBuf>,
     #[cfg(all(feature = "net", feature = "web"))]
@@ -1342,6 +1350,8 @@ impl RunArgs {
                 .unwrap_or(aw_client::local::FiniteJobWrites::OUTPUT_ACK),
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_watch_events: owner.server_control_watch_events,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_register_watch: owner.server_control_register_watch,
             serve_web: owner.serve_web,
             device_links: owner.device_links,
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1896,19 +1906,21 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 mcp_profile,
                 mcp_writes,
                 watch,
+                register_watch,
                 origin,
             }) => {
                 if !stdio {
                     return Err(Error::Denied("MCP attachment requires explicit --stdio"));
                 }
-                runtime()?.block_on(aw_mcp::server::serve_stdio_attached_with_options(
+                runtime()?.block_on(aw_mcp::server::serve_stdio_attached_with_selection(
                     &socket,
                     &origin,
                     mcp_profile,
                     aw_mcp::server::AttachedOptions {
                         writes: mcp_writes,
                         watch,
-                    },
+                    }
+                    .with_watch_registration(register_watch),
                 ))?;
                 Ok(0)
             }
@@ -3020,6 +3032,17 @@ fn run_agent_with_shell_containment(
                 args.workspace.clone(),
                 args.account.clone(),
             );
+            #[cfg(target_os = "linux")]
+            if wants_owner
+                && (args.server_control_register_watch || args.server_control_watch_events)
+            {
+                // Bind the directory driver independently of the model's fs_watch tool.
+                // With the default tool selection, the Job runtime is already constructed.
+                host.tools.durable_jobs = host.store_backend
+                    == resources_cli::SessionStoreBackendArg::Sqlite
+                    && host.tools.mode != aw::ToolMode::Off
+                    && host.tools.selected_tools.iter().any(|name| name == "read");
+            }
             host.ensure(
                 !wants_owner,
                 if wants_owner {
@@ -3121,7 +3144,8 @@ fn run_agent_with_shell_containment(
                 let control_selection = aw::web::LocalControlSelection {
                     writes: args.server_control_writes,
                     watch_events: args.server_control_watch_events,
-                };
+                }
+                .with_watch_registration(args.server_control_register_watch);
                 let owner_options = aw::web::LocalOwnerOptions {
                     workspace,
                     socket: &owner_socket,
@@ -3237,7 +3261,7 @@ fn run_agent_with_shell_containment(
                             let token = stop.clone();
                             tasks.push(tokio::spawn(async move { listener.run(token).await }));
                         }
-                        let result = aw::web::serve_local_owner_with_control(
+                        let result = aw::web::serve_local_owner_with_selection(
                             agent,
                             host.persistent,
                             owner_options,
@@ -3268,7 +3292,7 @@ fn run_agent_with_shell_containment(
                     }
                     #[cfg(not(feature = "device"))]
                     {
-                        let result = aw::web::serve_local_owner_with_control(
+                        let result = aw::web::serve_local_owner_with_selection(
                             agent,
                             host.persistent,
                             owner_options,
@@ -5993,7 +6017,8 @@ impl Host {
                     "file watches require the selected native read tool",
                 ));
             }
-            build_tools.durable_jobs = local_owner && (file_watch || job_controls);
+            build_tools.durable_jobs =
+                local_owner && (build_tools.durable_jobs || file_watch || job_controls);
             // These tools bind to the durable Agent after local tools are built.
             build_tools.selected_tools.retain(|name| {
                 !aw_host::service::control::model::selectable(name) && !is_event(name)
@@ -10427,7 +10452,7 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             let schema = cli_taxonomy::schema(cmd);
             if cfg!(feature = "full") {
                 if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1784);
+                    assert_eq!(schema.counts.flags, 1786);
                     assert_eq!(
                         schema.counts.command_paths,
                         257 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))
