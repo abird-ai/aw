@@ -1,6 +1,7 @@
 //! The six Jobs operations, using the admitted `jobs_*` argument grammar. These
 //! values install no Tool or host route. Portable `jobs.get` accepts canonical
-//! Agent, Turn, and durable source targets. Host-local Process and Graph selectors stay native.
+//! Agent, Turn, and durable source targets. A bound finite host also supports
+//! canonical Process and Graph status and immediate named-stream reads.
 //!
 //! A ref, cursor, operation key or rendered receipt is not authority. The host
 //! supplies the caller, original execution/Actor binding, grants, cancellation
@@ -15,7 +16,8 @@
 //!   bound to the original traversal, host and disclosure scope.
 //! * Read returns a fitted raw finite prefix or an authorized Agent projection.
 //!   A finite continuation is a raw offset, not the length of rendered text or
-//!   Base64. Only delivered stream bytes earn owner credit; no read ACKs.
+//!   Base64. Native delivery can earn owner credit. Portable named-stream
+//!   reads leave delivery and ACK watermarks untouched.
 //! * Send uses live Process stdin/EOF (`auto`, independent `process.input`) or
 //!   directed Agent Input. Agent roots accept text in auto/queue; steer and
 //!   interrupt target a live Turn. A reply or its loss cannot restart work.

@@ -37,10 +37,10 @@ use aw_control::{
     HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission, InputText,
     JobSnapshot, ListAgentAccessRequest, ListAgentsRequest, ListChildrenRequest,
     ListHarnessesRequest, ListInputsRequest, ListSandboxesRequest, OperationKey, OperationLookup,
-    OperationReceipt, OperationRef, OperationView, Outcome, ProjectRef, ReadInputRequest, Request,
-    RequestId, Response, ResultValue, SandboxPage, SendInputsRequest, SendTextRequest,
-    SetAgentAccessRequest, SetAgentAdmissionRequest, SystemDescription, TurnChildren,
-    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    OperationReceipt, OperationRef, OperationView, Outcome, ProjectRef, ReadInputRequest,
+    ReadStreamRequest, Request, RequestId, Response, ResultValue, SandboxPage, SendInputsRequest,
+    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, StreamPage,
+    SystemDescription, TurnChildren, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -464,6 +464,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     pub async fn jobs_get(&mut self, request: impl Into<GetJobRequest>) -> Result<JobSnapshot> {
         match self.call(Call::JobsGet(request.into()), None).await? {
             ResultValue::JobsGet(snapshot) => Ok(snapshot),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Read one UTF-8 page of a Process or a Graph node's named stream.
+    /// Offsets and limits count bytes. A null next offset reaches the retained
+    /// end; an active writer may append more. Reads do not acknowledge output.
+    pub async fn jobs_read(&mut self, request: ReadStreamRequest) -> Result<StreamPage> {
+        match self.call(Call::JobsRead(request), None).await? {
+            ResultValue::JobsRead(page) => Ok(page),
             _ => self.unexpected_result(),
         }
     }

@@ -603,7 +603,7 @@ impl AgentListHost {
 
     /// Local fence; the namespace label is immutable for this router registration.
     pub fn check(&self) -> Result<()> {
-        let runtime = self.runtime.upgrade().ok_or(Self::STALE)?;
+        let runtime = self.runtime()?;
         let router = self.router.upgrade().ok_or(Self::STALE)?;
         let state = runtime.try_state()?;
         self.check_locked(&runtime, &state, &router)
@@ -628,6 +628,10 @@ impl AgentListHost {
         Ok(())
     }
 
+    pub(crate) fn runtime(&self) -> Result<Arc<JobRuntime>> {
+        self.runtime.upgrade().ok_or(Self::STALE)
+    }
+
     pub(crate) fn require_original_tools(&self, authority: &ToolBindingAuthority) -> Result<()> {
         if self
             .runtime
@@ -641,7 +645,7 @@ impl AgentListHost {
     }
 
     pub(crate) fn host(&self) -> Result<Arc<JobHost>> {
-        let runtime = self.runtime.upgrade().ok_or(Self::STALE)?;
+        let runtime = self.runtime()?;
         let router = self.router.upgrade().ok_or(Self::STALE)?;
         let state = runtime
             .state

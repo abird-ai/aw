@@ -70,7 +70,9 @@ pub fn stream_page(
         stream,
         limit,
         offset: page.offset.into(),
-        text: String::from_utf8(page.bytes).map_err(|_| "non-UTF-8 finite page")?,
+        text: String::from_utf8(page.bytes).map_err(|_| {
+            "finite streams require UTF-8 text. Choose an offset and limit on character boundaries"
+        })?,
         next_offset: page.next_offset.map(Into::into),
         retained_bytes: page.retained_bytes.into(),
         total_bytes: page.total_bytes.into(),

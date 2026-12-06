@@ -39,12 +39,13 @@ use std::{
 
 const MAX_HISTORY_TURNS: usize = 200;
 const REGISTRY_POISONED: Error = Error::Storage("Agent jobs owner registry poisoned");
+const FINITE_UNAVAILABLE: Error = Error::Denied("finite Job is unavailable");
 const FOREIGN_UNAVAILABLE: Error = Error::Denied("foreign Agent child anchor unavailable");
 
 fn private_finite_host(error: Error) -> Error {
     match error {
         Error::Cancelled => error,
-        _ => FOREIGN_UNAVAILABLE,
+        _ => FINITE_UNAVAILABLE,
     }
 }
 
@@ -177,6 +178,54 @@ pub struct Router {
     owners: Arc<Mutex<HashMap<String, LiveOwner>>>,
     wake_admissions: Arc<Mutex<HashMap<String, WakeAdmission>>>,
     revision_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>>,
+}
+
+/// Original registered owner and the Store proof captured for one finite read.
+struct FinitePublication<'a> {
+    pager: &'a aw_store::JobRootPager,
+    store: &'a SessionStore,
+    context: aw_host::service::CallContext<'a>,
+    turn: &'a aw_control::TurnRef,
+    stop: &'a aw_agent_core::CancellationToken,
+    host: AgentListHost,
+    owner: actor_owner::Service,
+    authority: ToolBindingAuthority,
+    proof: [u8; 32],
+}
+
+impl FinitePublication<'_> {
+    fn listing<'a>(
+        origin: &'a str,
+        host: &'a AgentListHost,
+        owner: &actor_owner::Service,
+    ) -> aw_store::HostTurnListing<'a> {
+        aw_store::HostTurnListing {
+            origin_ref: origin,
+            target: host.binding(),
+            route: host.id(),
+            writer_epoch: owner.bound_peer_scope().4,
+        }
+    }
+
+    fn verify(&self, provenance: &FiniteJobProvenance) -> Result<()> {
+        Router::check_finite_parent(self.host.binding(), provenance)?;
+        if provenance.original_turn != self.turn.turn_id() {
+            return Err(FINITE_UNAVAILABLE);
+        }
+        self.owner.verify_rpc_state()?;
+        self.pager.verify_host_turn_children(
+            self.store,
+            self.context.caller(),
+            Self::listing(self.context.current_agent_ref(), &self.host, &self.owner),
+            self.turn,
+            self.proof,
+            [(
+                provenance.canonical_job_ref.as_str(),
+                provenance.initiating_actor.as_str(),
+            )],
+            self.stop,
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1375,6 +1424,34 @@ impl Router {
         Ok((host, owner, authority))
     }
 
+    fn finite_publication<'a>(
+        &'a self,
+        store: &'a SessionStore,
+        context: aw_host::service::CallContext<'a>,
+        turn: &'a aw_control::TurnRef,
+        stop: &'a aw_agent_core::CancellationToken,
+    ) -> Result<FinitePublication<'a>> {
+        let (host, owner, authority) = self
+            .finite_host_for(store, context.caller(), turn.agent_ref())
+            .map_err(private_finite_host)?;
+        let listing = FinitePublication::listing(context.current_agent_ref(), &host, &owner);
+        let proof = self
+            .root_pages
+            .host_turn_children_scope(store, context.caller(), listing, turn, stop)
+            .map_err(private_finite_host)?;
+        Ok(FinitePublication {
+            pager: &self.root_pages,
+            store,
+            context,
+            turn,
+            stop,
+            host,
+            owner,
+            authority,
+            proof,
+        })
+    }
+
     fn registered_list_host(&self, canonical: &str) -> Result<AgentListHost> {
         self.owners
             .lock()
@@ -2060,37 +2137,72 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
     )> {
         let turn = aw_control::TurnRef::new(reference.parent_turn_ref())
             .map_err(|_| FOREIGN_UNAVAILABLE)?;
-        let (host, owner, authority) =
-            self.finite_host_for(store, context.caller(), turn.agent_ref())?;
-        let listing = aw_store::HostTurnListing {
-            origin_ref: context.current_agent_ref(),
-            target: host.binding(),
-            route: host.id(),
-            writer_epoch: owner.bound_peer_scope().4,
-        };
-        let proof = self
-            .root_pages
-            .host_turn_children_scope(store, context.caller(), listing, &turn, stop)
-            .map_err(private_finite_host)?;
-        let (job, wake) = host
-            .finite_job_status(&authority, reference, subscribe, |provenance| {
-                Self::check_finite_parent(host.binding(), provenance)?;
-                if provenance.original_turn != turn.turn_id() {
-                    return Err(FOREIGN_UNAVAILABLE);
-                }
-                owner.verify_rpc_state()?;
-                self.root_pages.verify_host_turn_children(
-                    store,
-                    context.caller(),
-                    listing,
-                    &turn,
-                    proof,
-                    [(reference.as_str(), provenance.initiating_actor.as_str())],
-                    stop,
-                )
+        let publication = self.finite_publication(store, context, &turn, stop)?;
+        let (job, wake) = publication
+            .host
+            .finite_job_status(&publication.authority, reference, subscribe, |provenance| {
+                publication.verify(provenance)
             })
             .map_err(private_finite_host)?;
-        Ok((aw_store::finite_job_snapshot(proof, job, after)?, wake))
+        Ok((
+            aw_store::finite_job_snapshot(publication.proof, job, after)?,
+            wake,
+        ))
+    }
+
+    fn supports_finite_stream_read(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+    ) -> bool {
+        let origin = context.current_agent_ref();
+        let caller = context.caller();
+        let Ok((host, owner, authority)) = self.finite_host_for(store, caller, origin) else {
+            return false;
+        };
+        owner.bound_peer_scope().0 == caller
+            && store
+                .authorize_agent_access_ref(
+                    caller,
+                    origin,
+                    aw_store::SessionParticipationAction::View,
+                )
+                .is_ok()
+            && host
+                .finite_stream_grant(&authority, caller)
+                .is_ok_and(|grant| grant.execution_site == owner.bound_peer_scope().3)
+            && owner.require_model_observer_grant("jobs_read").is_ok()
+    }
+
+    fn read_finite_stream(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        request: &aw_control::ReadStreamRequest,
+        stop: &aw_agent_core::CancellationToken,
+    ) -> Result<aw_control::StreamPage> {
+        let turn = aw_control::TurnRef::new(request.target.parent_turn_ref())
+            .map_err(|_| FINITE_UNAVAILABLE)?;
+        if turn.agent_ref() != context.current_agent_ref() {
+            return Err(FINITE_UNAVAILABLE);
+        }
+        let publication = self.finite_publication(store, context, &turn, stop)?;
+        let (original, _, _, site, _) = publication.owner.bound_peer_scope();
+        if original != context.caller() {
+            return Err(FINITE_UNAVAILABLE);
+        }
+        publication.host.read_finite_stream(
+            &publication.authority,
+            context.caller(),
+            site,
+            request,
+            |provenance| {
+                publication
+                    .owner
+                    .require_model_observer_grant("jobs_read")?;
+                publication.verify(provenance)
+            },
+        )
     }
 }
 

@@ -257,6 +257,12 @@ where
         self.service.jobs_with_runtime(self.finite_jobs.as_deref())
     }
 
+    fn supports_finite_stream_read(&self, origin: CallContext<'_>) -> bool {
+        self.finite_jobs
+            .as_ref()
+            .is_some_and(|runtime| runtime.supports_finite_stream_read(&self.service.store, origin))
+    }
+
     /// Whether this endpoint is backed by the original persistent Store.
     /// This is a capability check, not a grant to observe any receipt.
     pub fn has_persistent_store(&self) -> bool {
@@ -425,6 +431,15 @@ where
                 EffectState::NotStarted,
             ));
         }
+        if matches!(&request.call, Call::JobsRead(_))
+            && !self.supports_finite_stream_read(context.origin)
+        {
+            return Err(control_error(
+                ErrorCode::Unsupported,
+                "This origin has no bound finite Job stream reader.",
+                EffectState::NotStarted,
+            ));
+        }
         Ok(context)
     }
 
@@ -585,6 +600,12 @@ where
                         .capabilities
                         .methods
                         .push(aw_control::Method::JobsList.as_str().into());
+                }
+                if self.supports_finite_stream_read(context.origin) {
+                    description
+                        .capabilities
+                        .methods
+                        .push(aw_control::Method::JobsRead.as_str().into());
                 }
                 if self.sandbox_list {
                     description
@@ -895,6 +916,18 @@ where
                 .list(context, params)
                 .map(ResultValue::JobsList)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::JobsRead(params) => self
+                .jobs()
+                .read(context, params)
+                .map(ResultValue::JobsRead)
+                .map_err(|error| match error {
+                    Error::Protocol(_) => control_error(
+                        ErrorCode::InvalidArgument,
+                        "Select a Process or Graph node, an available stream, and a retained byte range containing complete UTF-8 text.",
+                        EffectState::NotStarted,
+                    ),
+                    other => host_error(other, EffectState::NotStarted),
+                }),
             Call::JobsGet(params) if params.wait_ms > 0 => Err(control_error(
                 ErrorCode::Unsupported,
                 "Bounded job waits require asynchronous dispatch.",

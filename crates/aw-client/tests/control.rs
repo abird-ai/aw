@@ -76,6 +76,51 @@ async fn handshake_with_methods(
 }
 
 #[tokio::test]
+async fn advertised_stream_read_preserves_raw_offsets_and_live_end() {
+    let node = FiniteRef::try_from(format!("{ORIGIN}/t:1/j:build/n:2")).unwrap();
+    let query = ReadStreamRequest {
+        target: node.clone(),
+        view: Stream::Result,
+        offset: LARGE.into(),
+        limit: 2,
+    };
+    let (client, server) = duplex(4096);
+    let expected = query.clone();
+    let peer = tokio::spawn(async move {
+        let mut reader = handshake_with_methods(server, &[Method::JobsRead]).await;
+        let request = next_request(&mut reader).await;
+        assert!(request.operation_key.is_none());
+        assert_eq!(request.call, Call::JobsRead(expected));
+        write_json(
+            reader.get_mut(),
+            &Response::success(
+                request.id,
+                ResultValue::JobsRead(StreamPage {
+                    target: node,
+                    stream: Stream::Result,
+                    offset: LARGE.into(),
+                    limit: 2,
+                    text: "é".into(),
+                    next_offset: None,
+                    retained_bytes: (LARGE + 2).into(),
+                    total_bytes: (LARGE + 2).into(),
+                    truncated: false,
+                    writer_finished: false,
+                }),
+            ),
+        )
+        .await;
+    });
+    let (read, write) = split(client);
+    let mut client = StdioClient::attach(read, write).await.unwrap();
+    let page = client.jobs_read(query).await.unwrap();
+    assert_eq!(page.text, "é");
+    assert_eq!(page.offset.get(), LARGE);
+    assert!(page.next_offset.is_none() && !page.writer_finished);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn advertised_alarm_round_trips_the_key_deadline_and_source_job() {
     let turn = TurnRef::new(format!("{ORIGIN}/t:1")).unwrap();
     let job = format!("{turn}/j:src_{}", "a".repeat(32));

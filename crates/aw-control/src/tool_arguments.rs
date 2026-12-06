@@ -110,6 +110,7 @@ pub fn result_value(value: ResultValue) -> serde_json::Result<Value> {
         ResultValue::HarnessesActivate(value) => serde_json::to_value(value),
         ResultValue::JobsList(value) => serde_json::to_value(value),
         ResultValue::JobsGet(value) => serde_json::to_value(value),
+        ResultValue::JobsRead(value) => serde_json::to_value(value),
         ResultValue::JobsCancel(value) => serde_json::to_value(value),
         ResultValue::OperationsGet(value) => serde_json::to_value(value),
     }
@@ -189,6 +190,7 @@ pub fn description(method: Method) -> &'static str {
         Method::HarnessesDiff => "Compare two authorized exact harness candidates by semantic fields, settings and component dependencies.",
         Method::HarnessesActivate => "Activate a compatible prepared candidate through this host's original native Agent owner before the next Turn. Requires idle original execution, the current expected_binding and a stable operation_key. After uncertainty inspect operations.get; do not choose a new key or infer that old work changed.",
         Method::JobsList => "List the direct published finite Jobs of an exact Turn. Pass next_cursor as cursor to continue, including after an empty page.",
+        Method::JobsRead => "Read one exact UTF-8 page from a Process ref or Graph node ref (append /n:1 through /n:total to the Graph ref). Use result for any node, stdout or stderr for shell output. Supply an absolute byte offset as a decimal string and a limit of 1 to 16384 bytes. At a null next_offset, check writer_finished to distinguish the current retained end from completion.",
         Method::JobsGet => "Read current status for a canonical ref supported by this endpoint. Supply the previous version to compare, optionally waiting up to 30000 ms.",
         Method::JobsCancel => "Request cancellation through the original owner. Keep operation_key; applied delivery is not settled completion.",
         Method::OperationsGet => "Recover the recorded outcome of a previous write using its operation_key, including any resource ref the write produced.",

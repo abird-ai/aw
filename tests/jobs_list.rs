@@ -934,6 +934,28 @@ impl JournalAgent {
         options: LocalToolOptions,
         binding: AgentBindingInfo,
     ) -> Self {
+        let mut fixture = Self::publish_bound(store, actor, router, script, options, binding).await;
+        // Exercise listing after all producer and payload grants are gone.
+        let revoke = fixture
+            .agent
+            .registered_tool_names()
+            .into_iter()
+            .filter(|n| !matches!(n.as_str(), "native_children" | "jobs_list"));
+        fixture
+            .agent
+            .revoke_registered_source_tools(actor, revoke, &ToolSource::trusted_host())
+            .unwrap();
+        fixture
+    }
+
+    async fn publish_bound(
+        store: &SessionStore,
+        actor: &PrincipalId,
+        router: Arc<agent_jobs::Router>,
+        script: Arc<Script>,
+        options: LocalToolOptions,
+        binding: AgentBindingInfo,
+    ) -> Self {
         options.agent_jobs.replace(router).unwrap();
         let configured = configure_with_runtime(
             Agent::builder(script.clone(), AgentOptions::new("fixture", "model")).account(
@@ -994,14 +1016,6 @@ impl JournalAgent {
         for r in refs {
             jobs.push(settled(&host, &r).await.unwrap());
         }
-        // Listing must not rely on the Graph constructor, node or payload grants.
-        let revoke = agent
-            .registered_tool_names()
-            .into_iter()
-            .filter(|n| !matches!(n.as_str(), "native_children" | "jobs_list"));
-        agent
-            .revoke_registered_source_tools(actor, revoke, &ToolSource::trusted_host())
-            .unwrap();
         Self {
             window,
             agent,
@@ -2613,6 +2627,145 @@ async fn attached_client_and_mcp_resume_the_same_finite_turn_page() {
     stdio.join().unwrap();
 }
 
+#[cfg(all(unix, feature = "client", feature = "mcp-server"))]
+#[tokio::test]
+async fn attached_stream_pages_replay_without_credit_and_recheck_producer_access() {
+    use aw_control::job_contracts::payload::Stream;
+    use aw_control::{
+        AgentRef, JobSnapshot, JobSnapshotValue, ListChildrenRequest, Method, ReadStreamRequest,
+        StreamPage, TurnRef,
+    };
+    use aw_mcp::server::ControlServer;
+    use rmcp::ServiceExt;
+
+    let root = Temp::payload();
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let (session, branch) = store
+        .create(&actor, "output reader", root.binding())
+        .unwrap();
+    let binding = store
+        .agent_binding(&actor, &session.id, &branch.id)
+        .unwrap();
+    let origin = agent_ref(&binding);
+    let mut tools = LocalToolOptions::new(&root.0, ToolMode::ReadOnly);
+    tools.selected_tools = ["read", "batch", "jobs_list", "jobs_read"]
+        .map(String::from)
+        .to_vec();
+    let mut target = JournalAgent::publish_bound(
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(1, "payload.txt"),
+        tools,
+        binding,
+    )
+    .await;
+    router
+        .register_live_owner_with_jobs(
+            &origin,
+            target.attach_owner(&store),
+            None,
+            target.agent.tool_binding_authority(),
+            Some(&target.runtime),
+        )
+        .unwrap();
+    let control = Arc::new(
+        aw_host::Control::new(
+            aw_host::Service::from_store(store),
+            actor.clone(),
+            origin.clone(),
+            origin.rsplit_once("/a:").unwrap().0.to_owned(),
+            router,
+        )
+        .unwrap(),
+    );
+    let (mut sdk, stdio) =
+        attached_control::attach(control.clone(), &AgentRef::new(&origin).unwrap()).await;
+    assert!(sdk
+        .describe()
+        .await
+        .unwrap()
+        .capabilities
+        .supports(Method::JobsRead));
+    let mut children = sdk
+        .jobs_list(ListChildrenRequest {
+            turn: TurnRef::new(format!("{origin}/t:1")).unwrap(),
+            cursor: None,
+            limit: 1,
+        })
+        .await
+        .unwrap()
+        .children;
+    let JobSnapshot::Snapshot {
+        value: JobSnapshotValue::Finite { job },
+        ..
+    } = sdk.jobs_get(children.pop().unwrap()).await.unwrap()
+    else {
+        panic!("expected Graph");
+    };
+    let req = ReadStreamRequest {
+        target: job.node(1).unwrap(),
+        view: Stream::Result,
+        offset: 0.into(),
+        limit: 7,
+    };
+    let first = sdk.jobs_read(req.clone()).await.unwrap();
+    assert_eq!(first.text, "private");
+    let resume = first.next_offset.unwrap();
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let (reader, writer) = tokio::io::split(server_io);
+    let serving = tokio::spawn(ControlServer::new(control).unwrap().serve(reader, writer));
+    let mcp = rmcp::model::ClientConfig::new(
+        Default::default(),
+        rmcp::model::Implementation::new("stream-reader", "1"),
+    )
+    .serve(client_io)
+    .await
+    .unwrap();
+    let args = |offset| json!({"ref":req.target,"view":"result","offset":offset,"limit":7});
+    let replay: StreamPage = serde_json::from_value(
+        attached_control::mcp_call(mcp.peer(), "aw_jobs_read", args("0".to_owned())).await,
+    )
+    .unwrap();
+    assert_eq!(first, replay);
+    let next: StreamPage = serde_json::from_value(
+        attached_control::mcp_call(mcp.peer(), "aw_jobs_read", args(resume.get().to_string()))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(next.offset, resume);
+    assert_eq!(next.text, " payloa");
+    assert_no_output_credit(&target.host, &target.jobs[0]);
+
+    target
+        .agent
+        .revoke_registered_source_tool(&actor, "read", &ToolSource::trusted_host())
+        .unwrap();
+    assert!(sdk.jobs_read(req.clone()).await.is_err());
+    target
+        .agent
+        .permit_registered_host_tool(actor.clone(), "read")
+        .unwrap();
+    assert!(sdk.jobs_read(req.clone()).await.is_err());
+
+    // Removing the reader withdraws discovery even when status is still available.
+    target
+        .agent
+        .revoke_registered_source_tool(&actor, "jobs_read", &ToolSource::trusted_host())
+        .unwrap();
+    let capabilities = sdk.describe().await.unwrap().capabilities;
+    assert!(!capabilities.supports(Method::JobsRead));
+    assert!(capabilities.supports(Method::JobsGet));
+    assert!(sdk.jobs_read(req).await.is_err());
+    assert_no_output_credit(&target.host, &target.jobs[0]);
+    mcp.cancel().await.unwrap();
+    serving.await.unwrap().unwrap();
+    drop(sdk);
+    stdio.join().unwrap();
+}
+
 #[tokio::test]
 async fn controlled_foreign_graph_cursor_resumes_on_the_same_actor_across_turns() {
     let root = Temp::payload();
@@ -3205,7 +3358,7 @@ async fn queued_process_settles_between_turns() {
     .unwrap();
     let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
     let mut tools = LocalToolOptions::new(&root.0, ToolMode::Trusted);
-    tools.selected_tools = vec!["bash".into()];
+    tools.selected_tools = vec!["bash".into(), "jobs_read".into()];
     tools.bash = std::env::var_os("AW_BASH")
         .map(PathBuf::from)
         .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from))
@@ -3219,7 +3372,7 @@ async fn queued_process_settles_between_turns() {
     let script = Script::with_calls(vec![(
         "bash",
         json!({
-            "command":"while [[ ! -e release ]]; do (( SECONDS < 10 )) || exit 1; sleep 0.05; done",
+            "command":"while [[ ! -e release ]]; do (( SECONDS < 10 )) || exit 1; sleep 0.05; done; printf ready",
             "background":true
         }),
     )]);
@@ -3295,7 +3448,20 @@ async fn queued_process_settles_between_turns() {
     request.after = Some(version);
     request.wait_ms = 3_000;
     let settled = jobs.snapshot(&context, &request).await.unwrap();
+    let output = jobs
+        .read(
+            &context,
+            &aw_control::ReadStreamRequest {
+                target: process.clone(),
+                view: aw_control::Stream::Stdout,
+                offset: 0.into(),
+                limit: 64,
+            },
+        )
+        .unwrap();
     driver.close().unwrap();
+    assert_eq!(output.text, "ready");
+    assert!(output.writer_finished);
     let JobSnapshot::Snapshot {
         value: JobSnapshotValue::Finite { job },
         ..

@@ -90,12 +90,6 @@ impl JobRuntime {
                 "Graph root result is synthesized; ACK exact node output offsets",
             ));
         }
-        let view = match view {
-            None => None,
-            Some(OutputStream::Result) => Some("result"),
-            Some(OutputStream::Stdout) => Some("stdout"),
-            Some(OutputStream::Stderr) => Some("stderr"),
-        };
         let (coordinate, stream) = stream_for(host.manager(), &id, kind, node, view)?;
         let owner = host
             .manager()

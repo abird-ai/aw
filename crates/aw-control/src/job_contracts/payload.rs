@@ -5,7 +5,7 @@
 //! empty successes. Existing exact-Turn get/cancel keep their original v2 results.
 //!
 //! List: direct children of one canonical Turn, explicit limit ≤64. Read: one
-//! named stream on a canonical Node, explicit absolute offset and limit ≤16 KiB,
+//! named stream on a canonical Process root or finite Node, explicit absolute offset and limit ≤16 KiB,
 //! immediate UTF-8 text only. Agent send: queue text; finite send: auto stdin/EOF.
 //! ACK: named-stream Through or all-stream Finish on one canonical Node.
 
@@ -30,9 +30,7 @@ pub const MAX_STREAM_BYTES: usize = 16 * 1024;
 /// `j:` handles are host-local: do not correlate them across routed actors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schema", schemars(!try_from, transparent))]
-pub struct FiniteRef(#[cfg_attr(feature = "schema", schemars(length(min = 1, max = 2048)))] String);
+pub struct FiniteRef(String);
 
 impl TryFrom<String> for FiniteRef {
     type Error = ValidationError;
@@ -154,7 +152,7 @@ impl Stream {
     }
 }
 
-/// Explicit stream of an exact Node. One immediate absolute, UTF-8-exact
+/// Named stream of a single Process or finite Node. One immediate absolute, UTF-8-exact
 /// page, not a lossy rendering. `offset + text.len()` is its raw exclusive end.
 /// No more currently retained bytes need not mean the writer has finished.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +171,60 @@ pub struct StreamPage {
     pub total_bytes: DecimalU64,
     pub truncated: bool,
     pub writer_finished: bool,
+}
+
+impl StreamPage {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        let limit = usize::from(self.limit);
+        let invalid = ValidationError("invalid finite stream page");
+        let end = self
+            .offset
+            .get()
+            .checked_add(self.text.len() as u64)
+            .ok_or(invalid)?;
+        let retained = self.retained_bytes.get();
+        if !(1..=MAX_STREAM_BYTES).contains(&limit)
+            || self.text.len() > limit
+            || end > retained
+            || retained > self.total_bytes.get()
+            || (!self.truncated && self.retained_bytes != self.total_bytes)
+            || self.next_offset.map(DecimalU64::get) != (end < retained).then_some(end)
+            || (self.next_offset.is_some() && self.text.is_empty())
+        {
+            return Err(invalid);
+        }
+        Ok(())
+    }
+
+    fn validate_range(
+        &self,
+        target: &str,
+        view: JobView,
+        offset: u64,
+        limit: usize,
+    ) -> Result<(), ValidationError> {
+        if self.target.as_str() != target
+            || self.stream.view() != view
+            || self.offset.get() != offset
+            || usize::from(self.limit) != limit
+        {
+            return Err(ValidationError(
+                "finite stream page differs from requested range",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate the exact returned bytes and their binding to the requested stream range.
+    pub fn validate_for(&self, request: &ReadStreamRequest) -> Result<(), ValidationError> {
+        self.validate()?;
+        self.validate_range(
+            request.target.as_str(),
+            request.view.view(),
+            request.offset.get(),
+            usize::from(request.limit),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,23 +355,11 @@ impl JobPayload {
                     wait_ms: 0,
                 },
             ) => {
-                let end = start.checked_add(page.text.len() as u64).ok_or(mismatch)?;
-                if page.target.as_str() != reference
-                    || !page.target.is_node()
-                    || page.stream.view() != view
-                    || page.offset.get() != start
-                    || !(1..=limits.read_bytes.min(MAX_STREAM_BYTES)).contains(&limit)
-                    || usize::from(page.limit) != limit
-                    || page.text.len() > limit
-                    || end > page.retained_bytes.get()
-                    || page.retained_bytes.get() > page.total_bytes.get()
-                    || (!page.truncated && page.retained_bytes != page.total_bytes)
-                    || page.next_offset.map(DecimalU64::get)
-                        != (end < page.retained_bytes.get()).then_some(end)
-                    || (page.next_offset.is_some() && page.text.is_empty())
-                {
+                if limit > limits.read_bytes {
                     return Err(mismatch);
                 }
+                page.validate()?;
+                page.validate_range(reference, view, start, limit)?;
             }
             (
                 Self::Send(receipt),

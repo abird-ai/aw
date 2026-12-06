@@ -16,15 +16,23 @@ aw mcp serve --stdio --mcp-profile tasks --session-id SESSION_ID
 ```
 
 The command accepts AW's existing provider and local target options and requires
-durable SQLite state. `--stdio` is explicit; `work` is the default profile. It selects discovery, Agent get/send, Jobs list/get/cancel, Events and receipt lookup.
+durable SQLite state. `--stdio` is explicit; `work` is the default profile. It selects discovery, Agent get/send, Jobs list/get/read/cancel, Events and receipt lookup, subject to host capabilities.
 Select `--mcp-profile harness` to add the available harness tools, or `--mcp-profile authoring` for every supported Control method. Stdout carries MCP messages and diagnostics use stderr. Existing
 MCP-client inspection commands remain separate.
+
+To enable finite output reads in standalone Work, select the original local tools for the Agent. For example, the following command admits a Graph of file reads under `./repo` and lets the caller read its node results.
+
+```sh
+aw mcp serve --stdio --mcp-profile work --tools-mode read-only --tools-root ./repo --tools-allow read,batch
+```
+
+Local tools default to `off`. Selecting a native Job constructor such as `batch` also grants its companion Jobs controls, including `jobs_read`. MCP advertises `aw_jobs_read` when the profile exports it and the bound Agent has that reader. Each call checks publication and the original producer’s authority.
 
 `inspect` exports only the following reads, and only when the bound Control
 supports them:
 
 - `system.describe`, `agents.get`, `agents.list`, `agents.access.list`, `sandboxes.list`
-- `inputs.list`, `inputs.read`, `jobs.list`, `jobs.get`, `operations.get`, `events.read`
+- `inputs.list`, `inputs.read`, `jobs.list`, `jobs.get`, `jobs.read`, `operations.get`, `events.read`
 - `harnesses.list`, `harnesses.get`, `harnesses.diff`
 
 `tools/list` is the tool catalog for this connection. `aw_system_describe` intentionally
@@ -56,9 +64,11 @@ initialization. Startup opens the ordinary SQLite owner and, without
 `--session-id` or `--session-resume`, creates a Session. Selecting an existing
 Session avoids that creation but is not a write-free database open: owner
 registration can, for example, reconcile retained legacy event inputs into
-the Queue. Standalone `aw mcp serve --stdio --mcp-profile inspect` opens the Store
-without a live finite Job manager, so its catalog omits `aw_jobs_list`. An embedded
-`inspect` connection to a live Control can list a Turn's published finite Jobs and pass their refs to `aw_jobs_get`. Standalone Inspect supports Agent, Turn and durable source refs for `aw_jobs_get`.
+the Queue. Standalone `aw mcp serve --stdio --mcp-profile inspect` rejects local
+tool grants. It exposes Agent, Turn and durable source status through `aw_jobs_get`.
+Its catalog omits `aw_jobs_list` and `aw_jobs_read` because it has no live finite
+Job manager. An embedded `inspect` connection to a live Control can list finite
+Jobs, inspect their status and read retained output under the bound Agent's grants.
 Inspect installs no root Queue driver, wake or harness activator;
 it does not claim or execute pending root work.
 
@@ -196,6 +206,7 @@ Its returned Job ref is accepted by `aw_jobs_get` and `aw_jobs_cancel`.
 | `aw_harnesses_activate` | `harnesses.activate` | Operation key and expected binding; requires a bound activator |
 | `aw_jobs_list` | `jobs.list` | Read direct published finite Jobs of an exact Turn. Supply `ref`, `limit` (1–64) and an optional continuation `cursor`. |
 | `aw_jobs_get` | `jobs.get` | Read |
+| `aw_jobs_read` | `jobs.read` | Read one exact UTF-8 page of `stdout`, `stderr` or `result` for a Process or Graph node. Supply `ref`, `view`, a decimal byte `offset` and a byte `limit` (1–16384). |
 | `aw_jobs_cancel` | `jobs.cancel` | Required operation key |
 | `aw_operations_get` | `operations.get` | Lookup by original operation key |
 
@@ -314,6 +325,8 @@ an entered close future through settlement.
 ## Read and watch current state
 
 `aw_jobs_get` accepts a canonical `ref`. Omit `after` for the current snapshot and its opaque `version`. Send that version as `after` to compare. Add `wait_ms` (up to 30000) to wait for a change. The response has `status` of `snapshot`, `unchanged` or `stale`. A stale version calls for a fresh baseline. The owner rechecks authority before returning a snapshot. For a listed Process or Graph, `value.kind` is `finite` and `value.job` carries its ref, kind, state, settlement and finished/total node counts. Intermediate changes may coalesce.
+
+For a Process, pass the published Job ref directly to `aw_jobs_read`. For a Graph, append `/n:<coordinate>` to its Job ref, with coordinates from one through `total`. Select `result` for any node or `stdout` and `stderr` for a shell node. A page returns `text` and a `next_offset` when more retained bytes follow. At the retained end, use `writer_finished` to see whether the stream can grow and `truncated` to see whether bytes were lost. A page containing invalid UTF-8, including a split character, returns an error. Reading a page leaves it available for replay while retained.
 
 At most eight watches run concurrently. They use async waiting and release their
 slots on cancellation or disconnect. Detaching a watch does not cancel a Turn,

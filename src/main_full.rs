@@ -418,31 +418,11 @@ impl Default for ProviderCliArgs {
 
 #[derive(clap::Args, Debug, Default)]
 #[command(next_help_heading = "Tools & execution")]
-pub(crate) struct ToolCliArgs {
-    /// MCP opt-in is independent of built-in file/shell tool mode.
-    #[command(flatten)]
-    mcp: aw_mcp::Options,
-    /// Explicit opted-in external tools/hooks, separate from built-in tool mode.
-    #[command(flatten)]
-    extensions: aw_extensions::Options,
+pub(crate) struct LocalToolSelection {
     /// Current tool grant mode; history never restores this grant.
 
     #[arg(long = "tools-mode", default_value = "off")]
     tools: aw::ToolMode,
-    /// Model chooses concurrency using parallel=true (default); off forces serial.
-    #[arg(long = "tools-parallel", default_value = "model", value_parser = ["model", "off"])]
-    tools_parallel: String,
-    /// Shared bounded resource ceiling, not a model scheduling instruction.
-    #[arg(long = "tools-parallel-limit", default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=128))]
-    tools_parallel_limit: u32,
-    /// Optional stricter read cap; defaults to shared --tools-parallel-limit.
-
-    #[arg(long = "tools-parallel-read-limit", value_parser = clap::value_parser!(u32).range(1..=128))]
-    tools_parallel_read_limit: Option<u32>,
-    /// Optional stricter Bash cap; defaults to shared --tools-parallel-limit.
-
-    #[arg(long = "tools-parallel-bash-limit", value_parser = clap::value_parser!(u32).range(1..=128))]
-    tools_parallel_bash_limit: Option<u32>,
     /// Exact local tools, including opt-in durable model tools such as harness,
     /// operations_get, and events_read.
 
@@ -457,6 +437,33 @@ pub(crate) struct ToolCliArgs {
     #[cfg_attr(unix, arg(long = "tools-bash", env = "AW_BASH"))]
     #[cfg_attr(windows, arg(long = "tools-powershell", env = "AW_POWERSHELL"))]
     bash: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug, Default)]
+#[command(next_help_heading = "Tools & execution")]
+pub(crate) struct ToolCliArgs {
+    #[command(flatten)]
+    local: LocalToolSelection,
+    /// MCP opt-in is independent of built-in file/shell tool mode.
+    #[command(flatten)]
+    mcp: aw_mcp::Options,
+    /// Explicit opted-in external tools/hooks, separate from built-in tool mode.
+    #[command(flatten)]
+    extensions: aw_extensions::Options,
+    /// Model chooses concurrency using parallel=true (default); off forces serial.
+    #[arg(long = "tools-parallel", default_value = "model", value_parser = ["model", "off"])]
+    tools_parallel: String,
+    /// Shared bounded resource ceiling, not a model scheduling instruction.
+    #[arg(long = "tools-parallel-limit", default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=128))]
+    tools_parallel_limit: u32,
+    /// Optional stricter read cap; defaults to shared --tools-parallel-limit.
+
+    #[arg(long = "tools-parallel-read-limit", value_parser = clap::value_parser!(u32).range(1..=128))]
+    tools_parallel_read_limit: Option<u32>,
+    /// Optional stricter Bash cap; defaults to shared --tools-parallel-limit.
+
+    #[arg(long = "tools-parallel-bash-limit", value_parser = clap::value_parser!(u32).range(1..=128))]
+    tools_parallel_bash_limit: Option<u32>,
     /// Permit the Agent to spawn bounded durable child Sessions through the
     /// native subagent tool. This can incur additional provider usage.
     #[arg(long)]
@@ -1332,8 +1339,8 @@ impl RunArgs {
             pre_dispatch_retries: provider.pre_dispatch_retries as u8,
             config: provider.config,
             resources: provider.resources,
-            tools: tools.tools,
-            tool_allow: tools.tool_allow,
+            tools: tools.local.tools,
+            tool_allow: tools.local.tool_allow,
             parallel_graph_limit: if tools.tools_parallel == "off" {
                 1
             } else {
@@ -1354,8 +1361,8 @@ impl RunArgs {
                 .min(tools.tools_parallel_limit),
             mcp: tools.mcp,
             extensions: tools.extensions,
-            tool_root: tools.tool_root,
-            bash: tools.bash,
+            tool_root: tools.local.tool_root,
+            bash: tools.local.bash,
             subagents: tools.subagents,
             subagent_tools: tools.subagent_tools,
             subagent_max_created: tools.subagent_max_created,
@@ -10287,7 +10294,14 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             for (flags, expected) in [
                 (&[][..], aw_mcp::server::ExportProfile::Work),
                 (
-                    &["--mcp-profile", "authoring"][..],
+                    &[
+                        "--mcp-profile",
+                        "authoring",
+                        "--tools-mode",
+                        "read-only",
+                        "--tools-allow",
+                        "read,batch,jobs_read",
+                    ][..],
                     aw_mcp::server::ExportProfile::Authoring,
                 ),
                 (
@@ -10317,7 +10331,12 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
                 let run = args.into_run().unwrap();
                 assert_eq!(run.mcp_profile, Some(expected));
                 assert!(!run.rpc_stdio);
-                assert_eq!(run.tools, aw::ToolMode::Off);
+                if expected == aw_mcp::server::ExportProfile::Authoring {
+                    assert_eq!(run.tools, aw::ToolMode::ReadOnly);
+                    assert_eq!(run.tool_allow, ["read", "batch", "jobs_read"]);
+                } else {
+                    assert_eq!(run.tools, aw::ToolMode::Off);
+                }
                 assert_eq!(run.session.as_deref(), Some("fixture-session"));
                 assert_eq!(run.parallel_graph_limit, 1);
             }
@@ -10325,13 +10344,13 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             let schema = cli_taxonomy::schema(cmd);
             if cfg!(feature = "full") {
                 if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1749);
+                    assert_eq!(schema.counts.flags, 1764);
                     assert_eq!(
                         schema.counts.command_paths,
                         256 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))
                     );
                 } else {
-                    assert_eq!(schema.counts.flags, 1700);
+                    assert_eq!(schema.counts.flags, 1715);
                     assert_eq!(
                         schema.counts.command_paths,
                         247 + 5 * usize::from(cfg!(all(feature = "workspace", unix)))

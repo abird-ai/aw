@@ -28,7 +28,6 @@ macro_rules! families {
     };
 }
 families! {
-    "jobs.read" => ReadNodeRequest, StreamPage;
     "jobs.send" => SendJobRequest, OperationReceipt<SendReceipt>;
     "jobs.ack" => AckNodeRequest, OperationReceipt<AckReceipt>;
     "sandboxes.get" => GetSandboxRequest, SandboxSummary;
@@ -52,8 +51,8 @@ families! {
 }
 
 /// Inspect one declared or implemented v2 contract, without opening any host
-/// connection. `jobs.get` observes Agents, Turns and durable sources; cancellation targets Turns and sources.
-/// the broader admitted Jobs Tool grammar remains distinct.
+/// connection. Attached hosts can also expose finite Process/Graph status and
+/// retained streams. The bound endpoint advertises its available methods.
 pub fn lookup(name: &str) -> Option<MethodSchemas> {
     if let Some(m) = Method::ALL.into_iter().find(|m| m.as_str() == name) {
         return Some(MethodSchemas {

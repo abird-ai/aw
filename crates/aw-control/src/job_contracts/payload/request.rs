@@ -34,7 +34,7 @@ impl ListChildrenRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReadNodeRequest {
@@ -47,20 +47,50 @@ pub struct ReadNodeRequest {
 }
 impl ReadNodeRequest {
     pub fn params(&self) -> Result<JobParams<'_>, ValidationError> {
-        if !self.node.is_node() || !(1..=MAX_STREAM_BYTES).contains(&usize::from(self.limit)) {
-            return Err(ValidationError("expected bounded exact Node stream"));
+        if !self.node.is_node() {
+            return Err(ValidationError("expected an exact Node stream"));
         }
-        Ok(JobParams::Read {
-            reference: self.node.as_str(),
-            view: Some(self.view.view()),
-            filter: None,
-            cursor: None,
-            offset: Some(Offset::Absolute(self.offset.get())),
-            limit: Some(self.limit.into()),
-            encoding: Encoding::Text,
-            wait_ms: 0,
-        })
+        stream_params(&self.node, self.view, self.offset, self.limit)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReadStreamRequest {
+    /// Canonical Process root or exact finite Node. The owner checks the addressed stream.
+    #[serde(rename = "ref")]
+    pub target: FiniteRef,
+    pub view: Stream,
+    pub offset: DecimalU64,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 16384)))]
+    pub limit: u16,
+}
+impl ReadStreamRequest {
+    pub fn params(&self) -> Result<JobParams<'_>, ValidationError> {
+        stream_params(&self.target, self.view, self.offset, self.limit)
+    }
+}
+
+fn stream_params(
+    target: &FiniteRef,
+    view: Stream,
+    offset: DecimalU64,
+    limit: u16,
+) -> Result<JobParams<'_>, ValidationError> {
+    if !(1..=MAX_STREAM_BYTES).contains(&usize::from(limit)) {
+        return Err(ValidationError("invalid finite stream page limit"));
+    }
+    Ok(JobParams::Read {
+        reference: target.as_str(),
+        view: Some(view.view()),
+        filter: None,
+        cursor: None,
+        offset: Some(Offset::Absolute(offset.get())),
+        limit: Some(limit.into()),
+        encoding: Encoding::Text,
+        wait_ms: 0,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

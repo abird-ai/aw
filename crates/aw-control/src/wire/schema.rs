@@ -98,6 +98,7 @@ impl Method {
             Self::AgentsSend => input_schema::<SendTextRequest>(),
             Self::JobsList => input_schema::<ListChildrenRequest>(),
             Self::JobsGet => input_schema::<GetJobRequest>(),
+            Self::JobsRead => input_schema::<ReadStreamRequest>(),
             Self::JobsCancel => input_schema::<CancelJobRequest>(),
             Self::OperationsGet => input_schema::<GetOperationRequest>(),
             Self::InputsList => input_schema::<ListInputsRequest>(),
@@ -157,6 +158,7 @@ impl Method {
             Self::AgentsSend => output_schema::<InputSubmission>(),
             Self::JobsList => output_schema::<TurnChildren>(),
             Self::JobsGet => output_schema::<JobSnapshot>(),
+            Self::JobsRead => output_schema::<StreamPage>(),
             Self::JobsCancel => output_schema::<CancelReceipt>(),
             Self::OperationsGet => output_schema::<OperationLookup>(),
             Self::InputsList => output_schema::<InputPlanView>(),
@@ -323,15 +325,20 @@ string_schema!(
         "/t:[1-9][0-9]{0,19}/j:src_[0-9a-f]{32}"
     )
 );
-/// The root grammar excludes the durable source namespace for both request and response.
-pub(super) fn finite_root_ref(generator: &mut SchemaGenerator) -> Schema {
-    let suffix = format!("/t:[1-9][0-9]{{0,19}}/j:{}", handle_pattern());
-    let mut result = scope_schema(&["d:", "i:", "p:", "a:"], &suffix);
-    result.insert(
+fn finite_ref_schema(node_suffix: &str) -> Schema {
+    let suffix = format!("/t:[1-9][0-9]{{0,19}}/j:{}{node_suffix}", handle_pattern());
+    let mut schema = scope_schema(&["d:", "i:", "p:", "a:"], &suffix);
+    schema.insert(
         "not".into(),
-        SourceJobRef::json_schema(generator).to_value(),
+        serde_json::json!({"pattern": "/j:src_[0-9a-f]{32}(/|$)"}),
     );
-    result
+    schema
+}
+
+string_schema!(FiniteRef, finite_ref_schema("(/n:[1-9][0-9]{0,9})?"));
+
+pub(super) fn finite_root_ref(_: &mut SchemaGenerator) -> Schema {
+    finite_ref_schema("")
 }
 
 string_schema!(TurnRef, {

@@ -174,6 +174,12 @@ fn every_method_selects_its_serialized_success_payload() {
             JobsGet => {
                 json!({"status":"snapshot","version":"one","value":{"kind":"turn","job":job,"activity":null,"admitted_harness":{"status":"unbound"}}})
             }
+            JobsRead => json!({
+                "target":format!("{TURN}/j:batch/n:1"), "stream":"result",
+                "offset":"0", "limit":2, "text":"é", "next_offset":"2",
+                "retained_bytes":"5", "total_bytes":"5", "truncated":false,
+                "writer_finished":true
+            }),
             JobsCancel => json!({"request_id":"cancel","ref":TURN,"state":"inspected"}),
             OperationsGet => json!({"operation_key":"key","operation":null}),
             Alarm | FsWatch => {

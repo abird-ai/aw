@@ -22,7 +22,7 @@ use aw_mcp::server::ExportProfile;
 #[cfg(feature = "mcp-server")]
 #[derive(clap::Args, Debug)]
 #[command(
-    after_help = "Authoring and tasks submissions wake the selected Agent. On disconnect, its current Turn finishes; pending inputs and the Agent's admission remain unchanged. The inspect profile starts no root Queue driver."
+    after_help = "A fresh submission wakes the selected Agent. Disconnect lets the current Turn finish and preserves pending inputs and Agent admission. Standalone inspect starts without a root Queue driver and rejects local tool grants."
 )]
 pub(crate) struct ServeArgs {
     /// Serve MCP over stdin/stdout; diagnostics use stderr.
@@ -33,6 +33,8 @@ pub(crate) struct ServeArgs {
     mcp_profile: ExportProfile,
     #[command(flatten)]
     provider: crate::ProviderCliArgs,
+    #[command(flatten)]
+    local: crate::LocalToolSelection,
     #[command(flatten)]
     target: crate::TargetCliArgs,
 }
@@ -57,7 +59,15 @@ impl ServeArgs {
         {
             return Err(Error::Denied("MCP serving requires durable SQLite state"));
         }
+        if self.mcp_profile == ExportProfile::Inspect
+            && (self.local.tools != aw::ToolMode::Off || !self.local.tool_allow.is_empty())
+        {
+            return Err(Error::Denied(
+                "standalone MCP inspect has no executing Agent for local tool grants",
+            ));
+        }
         let tools = crate::ToolCliArgs {
+            local: self.local,
             tools_parallel: "off".into(),
             tools_parallel_limit: 1,
             ..Default::default()

@@ -2380,7 +2380,7 @@ impl JobHost {
     /// retained node plan must still match the current host-minted authority
     /// generation. Revocation/regrant never reopens old result bytes.
     pub fn payload_authorized(&self, actor: &PrincipalId, id: &str) -> bool {
-        let Ok(plans) = self.manager.plans(id) else {
+        let Ok(plans) = self.manager.shared_plans(id) else {
             return false;
         };
         plans

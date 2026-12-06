@@ -7,7 +7,9 @@
 
 use super::{Agents, InputOwner, InputRuntime, ScopedCall, Service};
 use aw_agent_core::{CancellationToken, Error, Result};
-use aw_control::{FiniteRef, GetJobRequest, JobSnapshot, JobTarget, JobVersion};
+use aw_control::{
+    FiniteRef, GetJobRequest, JobSnapshot, JobTarget, JobVersion, ReadStreamRequest, StreamPage,
+};
 use aw_store::{
     ActorQueueView, AgentCancelReceipt, AgentCancelStart, AgentSendStart, AgentTurnView,
     PreparedAgentCancel, PreparedAgentSend, SessionStore,
@@ -47,6 +49,27 @@ pub trait FiniteJobsRuntime: Send + Sync {
         subscribe: bool,
         stop: &CancellationToken,
     ) -> Result<(JobSnapshot, Option<tokio::sync::watch::Receiver<u64>>)>;
+
+    /// Discover the current origin's live stream reader independently of Job status.
+    fn supports_finite_stream_read(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+    ) -> bool {
+        false
+    }
+
+    /// Return one authorized page, rechecking the original producer and live origin.
+    /// Reading leaves every consumer's retention and acknowledgment state untouched.
+    fn read_finite_stream(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+        _request: &ReadStreamRequest,
+        _stop: &CancellationToken,
+    ) -> Result<StreamPage> {
+        Err(Error::Unavailable("no bound finite Job stream reader"))
+    }
 }
 
 impl Agents<'_> {
@@ -155,6 +178,27 @@ impl Jobs<'_> {
             let stop = call.cancellation().cloned().unwrap_or_default();
             self.finite_jobs()?
                 .list_turn_children(self.store, origin, request, &stop)
+        })
+    }
+
+    /// Read one immediate, absolute page from this origin's retained finite output.
+    pub fn read<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &ReadStreamRequest,
+    ) -> Result<StreamPage> {
+        let call = context.into();
+        call.read(|origin| {
+            request
+                .params()
+                .map_err(|_| Error::Protocol("invalid Job stream request"))?;
+            let stop = call.cancellation().cloned().unwrap_or_default();
+            let page = self
+                .finite_jobs()?
+                .read_finite_stream(self.store, origin, request, &stop)?;
+            page.validate_for(request)
+                .map_err(|_| Error::Storage("invalid original finite Job stream page"))?;
+            Ok(page)
         })
     }
 

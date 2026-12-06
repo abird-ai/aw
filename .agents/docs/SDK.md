@@ -4,7 +4,7 @@
 
 With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control version and JSON Schemas for the parameters and success payload. **This is not discovery.** Check the bound host’s `system.describe` before sending a call. Inspect the schema on the bound host for the target kinds supported by `jobs.get` and `jobs.cancel`. A valid v2 envelope for an unimplemented method receives `unsupported` / `not_started`; a malformed frame is not an executable request.
 
-The declared `jobs.read` profile accepts `job_contracts::payload::ReadNodeRequest`: a canonical Node ref, named stream, decimal-string absolute offset and byte limit. `request.params()?` borrows the original native Jobs arguments. The corresponding `StreamPage` describes retained bytes; decoding it does not authorize a read or earn ACK credit. Use `Method::result_schema()` for the serialized payload of an implemented method, not for an error or transport envelope.
+`Method::result_schema()` describes the serialized success payload. For `jobs.read`, the attached client decodes a `StreamPage` and checks its target, stream and byte range against the request.
 
 ## List finite Jobs created by a Turn
 
@@ -38,6 +38,28 @@ A finite snapshot reports the exact Job ref, its kind, state, settlement and fin
 
 The model's `jobs_list({ref, scope: "children", limit})` uses the same publications and live Job manager under its tool grant. Native Rust tools can request a structured page with `JobRuntime::list_turn_children_page(ctx, &request)`. Resume a model cursor through that tool path using its original listing grant.
 
+## Read retained Job output
+
+On a host advertising `jobs.read`, pass a Process ref directly or select a Graph node by its one-based coordinate. For a Process, choose `stdout`, `stderr` or `result`. A native file operation exposes `result`. The original Agent must hold the `jobs_read` grant and the original producer grants must still authorize the output. A different Agent can have permission to see the Job’s status while its output stays private.
+
+```rust
+use aw_client::contracts::{FiniteJobKind, ReadStreamRequest, Stream};
+
+let (target, view) = match job.kind {
+    FiniteJobKind::Process => (job.job_ref.clone(), Stream::Stdout),
+    FiniteJobKind::Graph => (job.node(1)?, Stream::Result),
+};
+let page = client.jobs_read(ReadStreamRequest {
+    target, view, offset: 0.into(), limit: 4096,
+}).await?;
+```
+
+For standalone MCP, `aw mcp serve --stdio --tools-mode read-only --tools-root ./repo --tools-allow read,batch` lets the Agent create a Graph of file reads under `./repo`. Selecting the finite constructor `batch` also grants its standard Jobs controls, including `jobs_read`. Selecting `read` alone supplies file access. The default local tool mode is `off`. Use the usual provider and Session options.
+
+The offset and limit count raw bytes. Pages hold exact UTF-8 text, up to 16 KiB per call and subject to the owner’s configured limit. A byte range that includes invalid UTF-8 or cuts a scalar returns an error. For a split scalar, retry with a byte range ending at a character boundary.
+
+Use `next_offset` to continue through currently retained bytes. If it is absent and `writer_finished` is false, more output can arrive at `offset + text.len()`. Save your offset after processing the page. Retrying the same range reads retained output again, subject to current access and retention. Portable reads leave the producer’s delivery and acknowledgement credits untouched.
+
 ## Prepare two native revisions from one installation
 
 Include both exact bindings in the inventory passed to `FrozenComponents::from_resolved`
@@ -69,6 +91,7 @@ Discover the capabilities of the bound host with `system.describe`. MCP defaults
 | List a Turn’s direct finite Jobs | `jobs_list(ListChildrenRequest { turn, cursor, limit })` | `aw_jobs_list({ref, cursor?, limit})` | `jobs_list({ref, scope: "children", limit})` |
 | Read current Agent, Turn, durable source or finite Job state | `jobs_get(target)` | `aw_jobs_get` | `jobs_get({ref})` |
 | Wait for that snapshot to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get({ref, after, wait_ms})` | Agent, Turn or durable source: `jobs_get({ref, after, wait_ms})`. Native finite Jobs: `jobs_get({ref, rev, wait_ms})`. |
+| Read retained Process or Graph-node output | `jobs_read(ReadStreamRequest { target, view, offset, limit })` | `aw_jobs_read({ref, view, offset, limit})` | `jobs_read({ref, view, offset, limit})` |
 | Cancel an exact Turn or durable source Job | `jobs_cancel(key, request)` | `aw_jobs_cancel` | `jobs_cancel({ref})` |
 | Read subsequent Event facts | `events_read(request)` | `aw_events_read` | `events_read({subject, after, limit, wait_ms})` |
 | Arrange future delivery | `events_subscribe(key, request)` | `aw_events_subscribe` | `events_subscribe({subject, enabled, once?})` for the calling Agent |

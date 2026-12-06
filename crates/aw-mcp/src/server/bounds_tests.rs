@@ -58,6 +58,31 @@ fn sandbox_pages_keep_exact_rows_and_cursor_or_refuse_the_complete_result() {
 }
 
 #[test]
+fn largest_escaped_stream_page_preserves_the_complete_raw_range() {
+    use aw_control::{job_contracts::payload::MAX_STREAM_BYTES, FiniteRef, Stream, StreamPage};
+    let page = StreamPage {
+        target: FiniteRef::try_from("/d:d/i:i/p:p/a:a/t:1/j:shell".to_owned()).unwrap(),
+        stream: Stream::Stdout,
+        offset: 0.into(),
+        limit: MAX_STREAM_BYTES as u16,
+        text: "\0".repeat(MAX_STREAM_BYTES),
+        next_offset: Some((MAX_STREAM_BYTES as u64).into()),
+        retained_bytes: (MAX_STREAM_BYTES as u64 + 10).into(),
+        total_bytes: (MAX_STREAM_BYTES as u64 + 10).into(),
+        truncated: false,
+        writer_finished: true,
+    };
+    let expected = serde_json::to_value(&page).unwrap();
+    let response = Response::success(internal_id(), ResultValue::JobsRead(page));
+    response.validate().unwrap();
+    let CallToolResponse::Complete(result) = project_response(Method::JobsRead, response) else {
+        panic!("expected a complete stream page");
+    };
+    assert!(aw_mcp_protocol::serialized_result_len(&result).unwrap() <= MAX_TOOL_RESULT_BYTES);
+    assert_eq!(result.structured_content, Some(expected));
+}
+
+#[test]
 fn bounded_codec_and_projection_preserve_original_facts() {
     let mut codec =
         JsonRpcMessageCodec::<ClientJsonRpcMessage>::new_with_max_length(MAX_MCP_REQUEST_BYTES);

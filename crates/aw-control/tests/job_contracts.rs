@@ -210,7 +210,7 @@ fn history_continuations_stream_offsets_and_budgets_remain_separate() {
 #[test]
 fn portable_domain_requests_preserve_original_targets_and_wide_counters() {
     use aw_control::job_contracts::payload::{
-        AckNodeRequest, ListChildrenRequest, ReadNodeRequest, SendJobRequest,
+        AckNodeRequest, ListChildrenRequest, ReadNodeRequest, ReadStreamRequest, SendJobRequest,
     };
     use serde_json::from_value;
     let agent = "/d:d/i:i/p:p/a:a";
@@ -226,13 +226,22 @@ fn portable_domain_requests_preserve_original_targets_and_wide_counters() {
     assert!(
         matches!(read.params().unwrap(),JobParams::Read{reference:r,offset:Some(Offset::Absolute(u64::MAX)),..} if r==node)
     );
+    let root = json!({"ref":format!("{turn}/j:work"),"offset":n,"view":"stdout","limit":42});
+    assert!(from_value::<ReadNodeRequest>(root.clone())
+        .unwrap()
+        .params()
+        .is_err());
+    assert!(from_value::<ReadStreamRequest>(root)
+        .unwrap()
+        .params()
+        .is_ok());
     let ack: AckNodeRequest =
         from_value(json!({"ref":node,"boundary":{"mode":"through","through":n,"stream":"stdout"}}))
             .unwrap();
     assert!(
         matches!(ack.params().unwrap(),JobParams::Ack{reference:r,offset:Some(u64::MAX),..} if r==node)
     );
-    assert!(from_value::<ReadNodeRequest>(
+    assert!(from_value::<ReadStreamRequest>(
         json!({"ref":node,"offset":u64::MAX,"view":"stdout","limit":42})
     )
     .is_err());
@@ -327,4 +336,74 @@ fn jobs_list_response_binds_turn_range_and_original_continuation() {
     let mut missing = page;
     missing.as_object_mut().unwrap().remove("next_cursor");
     assert!(check(missing).is_err());
+}
+
+#[test]
+fn stream_pages_bind_the_request_and_preserve_exact_utf8_byte_offsets() {
+    use aw_control::{decode_request, decode_response, Capabilities};
+
+    let target = "/d:d/i:i/p:p/a:a/t:1/j:shell";
+    assert!(!Capabilities::baseline().supports(Method::JobsRead));
+    let request = decode_request(
+        &serde_json::to_vec(&json!({
+            "v":2,"id":"stream","method":"jobs.read",
+            "params":{"ref":target,"view":"stdout","offset":"1","limit":2}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let check = |page: serde_json::Value| {
+        let frame = json!({"v":2,"id":"stream","result":{"method":"jobs.read","value":page}});
+        decode_response(&serde_json::to_vec(&frame).unwrap()).and_then(|r| r.validate_for(&request))
+    };
+    let page = json!({"target":target,"stream":"stdout","offset":"1","limit":2,"text":"é",
+        "next_offset":"3","retained_bytes":"5","total_bytes":"6","truncated":true,"writer_finished":false});
+    assert!(check(page.clone()).is_ok());
+    for (field, value) in [
+        ("target", json!(format!("{target}/n:1"))),
+        ("stream", json!("stderr")),
+        ("offset", json!("0")),
+        ("limit", json!(3)),
+        ("text", json!("界")),
+        ("text", json!("")),
+        ("next_offset", json!("2")),
+        ("next_offset", json!(null)),
+        ("retained_bytes", json!("2")),
+        ("total_bytes", json!("4")),
+        ("truncated", json!(false)),
+    ] {
+        let mut wrong = page.clone();
+        wrong[field] = value;
+        assert!(check(wrong).is_err(), "{field}");
+    }
+    let mut missing = page.clone();
+    missing.as_object_mut().unwrap().remove("next_offset");
+    assert!(check(missing).is_err());
+    let mut end = page;
+    end["retained_bytes"] = json!("3");
+    end["next_offset"] = json!(null);
+    assert!(check(end.clone()).is_ok());
+    end.as_object_mut().unwrap().remove("next_offset");
+    assert!(check(end).is_ok());
+}
+
+#[test]
+fn graph_snapshot_constructs_only_valid_node_coordinates() {
+    use aw_control::{FiniteJobKind, FiniteJobState, FiniteJobView, FiniteRef};
+    let root = "/d:d/i:i/p:p/a:a/t:8/j:build";
+    let mut graph = FiniteJobView {
+        job_ref: FiniteRef::try_from(root.to_owned()).unwrap(),
+        kind: FiniteJobKind::Graph,
+        state: FiniteJobState::Running,
+        settled: false,
+        finished: 0,
+        total: 2,
+    };
+    assert_eq!(graph.node(1).unwrap().as_str(), format!("{root}/n:1"));
+    assert_eq!(graph.node(2).unwrap().as_str(), format!("{root}/n:2"));
+    assert!(graph.node(0).is_err());
+    assert!(graph.node(3).is_err());
+    graph.kind = FiniteJobKind::Process;
+    graph.total = 1;
+    assert!(graph.node(1).is_err());
 }

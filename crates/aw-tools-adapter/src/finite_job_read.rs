@@ -36,6 +36,125 @@ impl<'a> FiniteJobRead<'a> {
     }
 }
 
+impl crate::job_runtime::AgentListHost {
+    /// Pin the payload Tool grant independently of Job listing and status.
+    pub fn finite_stream_grant(
+        &self,
+        authority: &aw_agent_core::tool::ToolBindingAuthority,
+        actor: &aw_agent_core::PrincipalId,
+    ) -> Result<aw_agent_core::tool::ToolBindingSnapshot> {
+        self.require_original_tools(authority)?;
+        self.check()?;
+        let grant = authority.permitted_binding(actor, "jobs_read")?;
+        if grant.effect != aw_agent_core::ToolEffect::Read
+            || grant.source != aw_agent_core::ToolSource::trusted_host()
+        {
+            return Err(Error::Denied("finite Job payload grant is unavailable"));
+        }
+        Ok(grant)
+    }
+
+    /// Read an absolute range without enrolling or crediting an output consumer.
+    /// The trusted host supplies its authenticated actor/site and checks their
+    /// live Actor grant, writer and Store publication in both calls to `verify`.
+    pub fn read_finite_stream(
+        &self,
+        authority: &aw_agent_core::tool::ToolBindingAuthority,
+        actor: &aw_agent_core::PrincipalId,
+        site: &str,
+        request: &aw_control::ReadStreamRequest,
+        verify: impl Fn(&crate::job_host::FiniteJobProvenance) -> Result<()>,
+    ) -> Result<aw_control::StreamPage> {
+        const UNAVAILABLE: Error = Error::Denied("finite Job is unavailable");
+        let private = |error| match error {
+            Error::Cancelled => error,
+            _ => UNAVAILABLE,
+        };
+        let grant = self
+            .finite_stream_grant(authority, actor)
+            .map_err(private)?;
+        if grant.execution_site != site {
+            return Err(UNAVAILABLE);
+        }
+        request
+            .params()
+            .map_err(|_| Error::Limit("invalid finite stream page size"))?;
+        let host = self.host().map_err(private)?;
+        let target = request.target.as_str();
+        let root = target.split_once("/n:").map_or(target, |(job, _)| job);
+        let (id, node) = host.resolve_job_ref(target).map_err(private)?;
+        let provenance = host.finite_job_provenance(&id).map_err(private)?;
+        if provenance.canonical_job_ref != root || provenance.initiating_actor != actor.as_str() {
+            return Err(UNAVAILABLE);
+        }
+        let check = || {
+            self.check_publication(root)?;
+            if !host.payload_authorized(actor, &id) {
+                return Err(UNAVAILABLE);
+            }
+            // Tool availability can call host code. Recheck the Store and Actor
+            // only after those calls, then verify the original registration.
+            authority.revalidate(actor, &grant)?;
+            verify(&provenance)?;
+            self.check()
+        };
+        check().map_err(private)?;
+        // Keep both bytes and resource-specific failures private until the final
+        // check. An invalid raw page must never earn delivery or ACK credit.
+        let project = || {
+            let limit = self
+                .runtime()
+                .map_err(private)?
+                .job_profile()
+                .resolve_read_page(Some(usize::from(request.limit)))
+                .map_err(|_| Error::Limit("finite stream page exceeds host limit"))?
+                .get();
+            let manager = host.manager();
+            let kind = manager.finite_kind(&id).map_err(|_| UNAVAILABLE)?;
+            if node.is_none() && kind != FiniteJobKind::Process {
+                return Err(Error::Protocol("Graph stream read requires an exact Node"));
+            }
+            let view = match request.view {
+                aw_control::Stream::Stdout => OutputStream::Stdout,
+                aw_control::Stream::Stderr => OutputStream::Stderr,
+                aw_control::Stream::Result => OutputStream::Result,
+            };
+            let plans = manager.shared_plans(&id).map_err(|_| UNAVAILABLE)?;
+            let (coordinate, stream) =
+                select_stream(&plans, kind, node, Some(view)).map_err(Error::Protocol)?;
+            let owner = manager.job_output_owner(&id).map_err(|_| UNAVAILABLE)?;
+            let raw = manager
+                .output_page_for_owner(&id, coordinate, stream, owner, request.offset.get(), limit)
+                .map_err(|error| {
+                    // InvalidOutput also covers a missing owner. Disclose a bad
+                    // offset only if this owner still holds the selected stream.
+                    if error == aw_tools::filesystem::job_manager::Error::InvalidOutput
+                        && manager
+                            .output_owner_state(&id, coordinate, stream, owner)
+                            .is_ok_and(|state| !state.released)
+                    {
+                        Error::Protocol("finite stream offset is outside the retained range")
+                    } else {
+                        UNAVAILABLE
+                    }
+                })?;
+            let page = crate::job_payloads::stream_page(
+                request.target.clone(),
+                stream,
+                request.limit,
+                raw,
+            )
+            .map_err(Error::Protocol)?;
+            page.validate_for(request)
+                .map_err(|_| Error::Protocol("invalid original finite stream page"))?;
+            Ok(page)
+        };
+        let page = project();
+        check().map_err(private)?;
+        page
+    }
+}
+
 impl JobRuntime {
     /// Read under the original admitted ToolContext or explicit trusted host
     /// operation. This checks peer authority; it does not admit an outer Tool.
@@ -95,12 +214,6 @@ impl JobRuntime {
             .manager()
             .finite_kind(&id)
             .map_err(|_| Error::Denied("Job kind is unavailable"))?;
-        let view = match view {
-            None => None,
-            Some(OutputStream::Result) => Some("result"),
-            Some(OutputStream::Stdout) => Some("stdout"),
-            Some(OutputStream::Stderr) => Some("stderr"),
-        };
         let mut delivered = None;
         let content = if kind == FiniteJobKind::Graph && node.is_none() {
             let OutputPosition::Absolute(offset) = position else {
@@ -108,7 +221,7 @@ impl JobRuntime {
                     "Graph aggregate result needs an absolute offset",
                 ));
             };
-            if view.is_some_and(|view| view != "result") {
+            if view.is_some_and(|view| view != OutputStream::Result) {
                 return Err(Error::Denied(
                     "Graph root exposes only the result view; use n:<coordinate> for streams",
                 ));
@@ -155,29 +268,30 @@ pub(crate) fn stream_for(
     id: &str,
     kind: FiniteJobKind,
     node: Option<usize>,
-    view: Option<&str>,
+    view: Option<OutputStream>,
 ) -> Result<(usize, OutputStream)> {
-    let coordinate = node.unwrap_or(1);
     let plans = manager
-        .plans(id)
+        .shared_plans(id)
         .map_err(|_| Error::Denied("Job plan is unavailable"))?;
+    select_stream(&plans, kind, node, view).map_err(Error::Denied)
+}
+
+fn select_stream(
+    plans: &[aw_tools::filesystem::job_manager::NodePlan],
+    kind: FiniteJobKind,
+    node: Option<usize>,
+    view: Option<OutputStream>,
+) -> std::result::Result<(usize, OutputStream), &'static str> {
+    let coordinate = node.unwrap_or(1);
     let plan = plans
         .get(coordinate.saturating_sub(1))
-        .ok_or(Error::Denied("Job node is out of range"))?;
-    let shell = plan.tool().is_shell();
-
+        .ok_or("Job node is out of range")?;
     let stream = match view {
-        Some("result") => OutputStream::Result,
-        Some("stdout") if shell => OutputStream::Stdout,
-        Some("stderr") if shell => OutputStream::Stderr,
-        Some("stdout" | "stderr") => {
-            return Err(Error::Denied(
-                "native Job nodes expose only the result view",
-            ))
+        Some(OutputStream::Stdout | OutputStream::Stderr) if !plan.tool().is_shell() => {
+            return Err("native Job nodes expose only the result view");
         }
-        Some(_) => return Err(Error::Denied("invalid Job view")),
-        None if node.is_some() => OutputStream::Result,
-        None if kind == FiniteJobKind::Process => OutputStream::Stdout,
+        Some(stream) => stream,
+        None if node.is_none() && kind == FiniteJobKind::Process => OutputStream::Stdout,
         None => OutputStream::Result,
     };
     Ok((coordinate, stream))

@@ -204,6 +204,18 @@ pub struct FiniteJobView {
 }
 
 impl FiniteJobView {
+    /// Address one Graph node, numbered from one through the snapshot's total.
+    /// Read a Process stream directly using its Job ref.
+    pub fn node(&self, coordinate: u32) -> Result<FiniteRef, ValidationError> {
+        use crate::execution_ref::NodeCoordinate;
+        let invalid = ValidationError("expected a coordinate within the finite Graph");
+        if self.kind != FiniteJobKind::Graph || coordinate > self.total {
+            return Err(invalid);
+        }
+        let coordinate = NodeCoordinate::new(coordinate).map_err(|_| invalid)?;
+        FiniteRef::try_from(format!("{}/n:{coordinate}", self.job_ref.as_str()))
+    }
+
     fn validate(&self) -> Result<(), ValidationError> {
         let valid_settlement = match self.state {
             FiniteJobState::Running | FiniteJobState::Cancelling | FiniteJobState::Revoking => {

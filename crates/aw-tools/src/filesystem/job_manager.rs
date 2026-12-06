@@ -1048,7 +1048,7 @@ struct AdmissionOrigin<'a> {
 
 struct ManagedJob {
     job: Job,
-    plans: Vec<NodePlan>,
+    plans: Arc<[NodePlan]>,
     projection_kind: Option<FiniteJobKind>,
     /// Public compare-and-act revision. Distinct from Job's internal journal
     /// sequence because a control effect (for example stdin input) can mutate
@@ -1293,7 +1293,7 @@ impl JobManager {
             id.to_owned(),
             ManagedJob {
                 job,
-                plans,
+                plans: plans.into(),
                 projection_kind,
                 revision: 1,
                 visibility,
@@ -1400,7 +1400,7 @@ impl JobManager {
             admission.id.to_owned(),
             ManagedJob {
                 job,
-                plans,
+                plans: plans.into(),
                 projection_kind,
                 revision: 1,
                 visibility: expected,
@@ -2258,6 +2258,12 @@ impl JobManager {
     }
 
     pub fn plans(&self, id: &str) -> Result<Vec<NodePlan>, Error> {
+        Ok(self.shared_plans(id)?.to_vec())
+    }
+
+    /// Original immutable plans. Producer checks can run outside the manager lock
+    /// without cloning Graph arguments and footprints for every payload page.
+    pub fn shared_plans(&self, id: &str) -> Result<Arc<[NodePlan]>, Error> {
         let state = self.state.lock().map_err(|_| Error::Poisoned)?;
         Ok(state.jobs.get(id).ok_or(Error::NotFound)?.plans.clone())
     }

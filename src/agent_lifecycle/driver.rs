@@ -674,9 +674,9 @@ fn drive(
                 Ok(command) => Some(command),
             };
         if command.is_none()
-            && !queue_retry
+            && queue_retry
                 .as_ref()
-                .is_some_and(|retry| retry.at <= Instant::now())
+                .is_none_or(|retry| retry.at > Instant::now())
         {
             continue;
         }

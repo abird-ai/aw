@@ -81,6 +81,7 @@ impl ExportProfile {
                     | Method::AgentsSend
                     | Method::JobsList
                     | Method::JobsGet
+                    | Method::JobsRead
                     | Method::JobsCancel
                     | Method::OperationsGet
                     | Method::EventsRead
@@ -113,6 +114,7 @@ impl ExportProfile {
                     | Method::InputsRead
                     | Method::JobsList
                     | Method::JobsGet
+                    | Method::JobsRead
                     | Method::OperationsGet
                     | Method::HarnessesList
                     | Method::HarnessesGet
@@ -665,6 +667,7 @@ fn tool_name(method: Method) -> &'static str {
         Method::HarnessesActivate => "aw_harnesses_activate",
         Method::JobsList => "aw_jobs_list",
         Method::JobsGet => "aw_jobs_get",
+        Method::JobsRead => "aw_jobs_read",
         Method::JobsCancel => "aw_jobs_cancel",
         Method::Alarm => "aw_alarm",
         Method::FsWatch => "aw_fs_watch",

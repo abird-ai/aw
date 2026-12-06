@@ -18,8 +18,10 @@ fn export_profiles_preserve_authoring_and_keep_inspection_read_only() {
         ExportProfile::Inspect,
     ] {
         assert!(profile.exports(Method::JobsList));
+        assert!(profile.exports(Method::JobsRead));
     }
     assert!(!ExportProfile::Tasks.exports(Method::JobsList));
+    assert!(!ExportProfile::Tasks.exports(Method::JobsRead));
     assert!(ExportProfile::Work.exports(Method::JobsGet));
     assert!(!ExportProfile::Work.exports(Method::HarnessesPrepare));
     assert!(!ExportProfile::Work.exports(Method::AgentsAccessSet));
@@ -54,6 +56,27 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     };
     let decode =
         |method, value: &Value| decode_arguments(method, value.as_object().unwrap().clone());
+
+    assert_eq!(tool_name(Method::JobsRead), "aw_jobs_read");
+    let root = "/d:d/i:i/p:p/a:a/t:7/j:build";
+    for target in [root.to_owned(), format!("{root}/n:2")] {
+        let args = json!({"ref":target,"view":"stderr","offset":"9007199254740993","limit":16384});
+        assert!(validator(Method::JobsRead).is_valid(&args));
+        assert!(
+            matches!(decode(Method::JobsRead, &args).unwrap().call, Call::JobsRead(read)
+            if read.target.as_str() == target && read.offset.get() == 9_007_199_254_740_993)
+        );
+    }
+    for target in [
+        "j:build",
+        "/d:d/i:i/p:p/a:a/t:7",
+        "/d:d/i:i/p:p/a:a/t:7/j:src_0123456789abcdef0123456789abcdef/n:1",
+        "/d:d/i:i/p:p/a:a/t:7/j:build/n:0",
+    ] {
+        let args = json!({"ref":target,"view":"stdout","offset":"0","limit":64});
+        assert!(!validator(Method::JobsRead).is_valid(&args));
+        assert!(decode(Method::JobsRead, &args).is_err());
+    }
 
     assert_eq!(tool_name(Method::Alarm), "aw_alarm");
     assert!(Method::ALL.iter().all(|m| tool_name(*m) != "aw_clock_at"));
