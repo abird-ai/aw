@@ -51,12 +51,12 @@ pub trait InputRuntime {
     }
 
     /// Bind this endpoint's original finite publication registry once. The
-    /// registry rechecks the caller, origin and target on each listing.
-    fn bind_job_listing(
+    /// registry rechecks the caller, origin and target on each read.
+    fn bind_finite_jobs(
         self: Arc<Self>,
         _store: &SessionStore,
         _caller: &PrincipalId,
-    ) -> Option<Arc<dyn super::execution::TurnChildrenRuntime>> {
+    ) -> Option<Arc<dyn super::execution::FiniteJobsRuntime>> {
         None
     }
 

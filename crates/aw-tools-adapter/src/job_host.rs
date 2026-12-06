@@ -1214,7 +1214,11 @@ impl JobHost {
             .transpose()
     }
 
-    fn provenance_for_task(&self, id: &str, task: &TaskIdentity) -> Result<FiniteJobProvenance> {
+    pub(crate) fn provenance_for_task(
+        &self,
+        id: &str,
+        task: &TaskIdentity,
+    ) -> Result<FiniteJobProvenance> {
         if task.turn_id == 0 {
             return Err(Error::Denied(
                 "finite Job provenance differs from bound Agent task identity",

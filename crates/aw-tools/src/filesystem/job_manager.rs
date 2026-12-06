@@ -876,11 +876,7 @@ pub struct TaskProjection {
     pub result_owner: OutputOwner,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FiniteJobKind {
-    Process,
-    Graph,
-}
+pub use aw_control::FiniteJobKind;
 
 /// Metadata for one node at a single public Job revision. No plan arguments or
 /// retained output are part of this observation.
@@ -891,6 +887,15 @@ pub struct NodeStatus {
     pub revision: u64,
     pub journal_unknown: bool,
     pub terminal: Option<ProcessTerminal>,
+}
+
+/// Metadata and optional wake from one exposed Task at one manager revision.
+#[cfg(feature = "async")]
+pub struct FiniteObservation {
+    pub snapshot: Snapshot,
+    pub task: TaskIdentity,
+    pub kind: FiniteJobKind,
+    pub changes: Option<watch::Receiver<u64>>,
 }
 
 #[derive(Clone, Debug)]
@@ -917,28 +922,33 @@ impl Snapshot {
     /// Canonical user-facing Job status. Terminal uncertainty dominates a
     /// cancellation/revocation request because intent is not proof that an
     /// already-launched external effect stopped.
-    pub fn status_label(&self) -> &'static str {
+    pub fn status(&self) -> aw_control::FiniteJobState {
+        use aw_control::FiniteJobState as State;
         if self.journal_unknown {
-            return "unknown";
+            return State::Unknown;
         }
         match self.lifecycle {
-            Lifecycle::Running => "running",
-            Lifecycle::Cancelling => "cancelling",
-            Lifecycle::Revoking => "revoking",
-            Lifecycle::Terminal => {
-                let Some((primary, _, _)) = self.summary else {
-                    return "unknown";
-                };
-                if primary == Primary::Unknown {
-                    return "unknown";
-                }
-                match self.stop_reason {
-                    Some(StopReason::Cancelled) => "cancelled",
-                    Some(StopReason::Revoked) => "revoked",
-                    None => primary.as_str(),
-                }
-            }
+            Lifecycle::Running => State::Running,
+            Lifecycle::Cancelling => State::Cancelling,
+            Lifecycle::Revoking => State::Revoking,
+            Lifecycle::Terminal => match (self.summary, self.stop_reason) {
+                (None | Some((Primary::Unknown, _, _)), _) => State::Unknown,
+                (_, Some(StopReason::Cancelled)) => State::Cancelled,
+                (_, Some(StopReason::Revoked)) => State::Revoked,
+                (Some((primary, _, _)), None) => match primary {
+                    Primary::Ok => State::Ok,
+                    Primary::Unchanged => State::Unchanged,
+                    Primary::Fail => State::Fail,
+                    Primary::Mixed => State::Mixed,
+                    Primary::Skip => State::Skip,
+                    Primary::Unknown => State::Unknown,
+                },
+            },
         }
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        self.status().as_str()
     }
 
     pub fn list_row(&self) -> String {
@@ -1982,6 +1992,20 @@ impl JobManager {
 
     pub fn get(&self, id: &str) -> Result<Snapshot, Error> {
         self.with_exposed(id, |managed| Self::snapshot(id, managed))
+    }
+
+    /// Capture identity and status from the same entry as its change receiver.
+    /// A concurrent retention expiry cannot substitute a different Task.
+    #[cfg(feature = "async")]
+    pub fn observe_finite(&self, id: &str, subscribe: bool) -> Result<FiniteObservation, Error> {
+        self.with_exposed(id, |managed| {
+            Ok(FiniteObservation {
+                task: managed.task_binding.clone().ok_or(Error::InvalidPlans)?,
+                kind: managed.projection_kind.ok_or(Error::InvalidPlans)?,
+                changes: subscribe.then(|| managed.change.subscribe()),
+                snapshot: Self::snapshot(id, managed),
+            })
+        })?
     }
 
     /// Visibility only; no status projection or output observation.

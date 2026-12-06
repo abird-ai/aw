@@ -213,8 +213,8 @@ pub use model_process::{
 pub use multiplayer::*;
 pub use oauth_connector::*;
 pub use observation::{
-    ObservationOutcome, ObservationValue, SnapshotContent, MAX_OBSERVATION_WAIT_MS,
-    OBSERVATION_CURSOR_BYTES,
+    finite_job_snapshot, ObservationOutcome, ObservationValue, SnapshotContent,
+    MAX_OBSERVATION_WAIT_MS, OBSERVATION_CURSOR_BYTES,
 };
 pub use oidc_login::*;
 #[cfg(feature = "pipelines")]

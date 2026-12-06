@@ -13,19 +13,21 @@ pub mod environments;
 pub mod event_subject;
 #[cfg(feature = "wire")]
 pub mod events;
-#[cfg(feature = "wire")]
-pub mod sources;
 pub mod execution_ref;
 #[cfg(feature = "wire")]
 pub mod experiments;
 #[cfg(feature = "wire")]
 pub mod extensions;
+mod finite_job;
 #[cfg(feature = "wire")]
 pub mod inference;
 #[cfg(feature = "wire")]
 pub mod job_contracts;
 #[cfg(feature = "wire")]
 pub mod operation_receipt;
+#[cfg(feature = "wire")]
+pub mod sources;
+pub use finite_job::{FiniteJobKind, FiniteJobState};
 #[cfg(feature = "wire")]
 pub use operation_receipt::{Disposition, OperationReceipt, OperationRef};
 #[cfg(feature = "wire")]

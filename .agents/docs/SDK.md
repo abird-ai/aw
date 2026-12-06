@@ -8,10 +8,10 @@ The declared `jobs.read` profile accepts `job_contracts::payload::ReadNodeReques
 
 ## List finite Jobs created by a Turn
 
-On a host that advertises `jobs.list`, pass the canonical Turn ref and a limit from 1 to 64. The page contains canonical refs for directly published finite Jobs. For example, a background batch contributes one Graph ref. The model's finite-Job tools can inspect the Graph and its nodes. The attached `jobs.get` currently accepts Agent, Turn and durable source Job refs.
+On a host that advertises `jobs.list`, pass the canonical Turn ref and a limit from 1 to 64. The page contains canonical refs for directly published finite Jobs. For example, a background batch contributes one Graph ref. Pass a listed ref directly to `jobs_get` for the original Process or Graph status. The model’s native Jobs tools can also inspect individual nodes.
 
 ```rust
-use aw_client::contracts::ListChildrenRequest;
+use aw_client::contracts::{JobSnapshot, JobSnapshotValue, ListChildrenRequest};
 
 let mut cursor = None;
 loop {
@@ -20,8 +20,12 @@ loop {
         cursor,
         limit: 32,
     }).await?;
-    for job in page.children {
-        println!("{}", job.as_str());
+    for reference in page.children {
+        if let JobSnapshot::Snapshot { value: JobSnapshotValue::Finite { job }, .. } =
+            client.jobs_get(reference).await?
+        {
+            println!("{} {} {}/{}", job.job_ref.as_str(), job.state.as_str(), job.finished, job.total);
+        }
     }
     let Some(next) = page.next_cursor else { break };
     cursor = Some(next);
@@ -29,6 +33,8 @@ loop {
 ```
 
 Continue through an empty page if it carries `next_cursor`. With the same caller, origin and live host, the attached Rust client and MCP can resume each other's cursors. The host checks current access to both Agents, Turn history and the original Job publication before releasing each page. If an access grant changes or the target's manager registration is replaced, restart the listing with current authority. Use `events.read` with a committed checkpoint for a crash-recoverable Histate index.
+
+A finite snapshot reports the exact Job ref, its kind, state, settlement and finished/total node counts. A Job can finish with an unknown outcome. An unresolved journal transition can also report `unknown` while work is outstanding, so use `settled` to distinguish the two cases. To wait for visible status to change, pass the same ref, the returned `version` as `after`, and `wait_ms` up to 30,000. An `unchanged` response retains the version. After `stale`, request a fresh snapshot under current authority. The original manager must still serve the Job. A host restart can make the ref unavailable. Status reads preserve output delivery and acknowledgement credits.
 
 The model's `jobs_list({ref, scope: "children", limit})` uses the same publications and live Job manager under its tool grant. Native Rust tools can request a structured page with `JobRuntime::list_turn_children_page(ctx, &request)`. Resume a model cursor through that tool path using its original listing grant.
 
@@ -61,8 +67,8 @@ Discover the capabilities of the bound host with `system.describe`. MCP defaults
 | Create work with an initial selection | `create(key, AgentSpec::new(title).harness(revision))` | `aw_agents_create` | `agent({task, harness_revision})` with subagents and harness selection enabled |
 | Recover a prior keyed write | `operation(&key)` | `aw_operations_get` | `operations_get({operation_key})` |
 | List a Turn’s direct finite Jobs | `jobs_list(ListChildrenRequest { turn, cursor, limit })` | `aw_jobs_list({ref, cursor?, limit})` | `jobs_list({ref, scope: "children", limit})` |
-| Read current Agent, Turn or durable source Job state | `jobs_get(target)` | `aw_jobs_get` | `jobs_get({ref})` |
-| Wait for that snapshot to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get` | `jobs_get({ref, after, wait_ms})` |
+| Read current Agent, Turn, durable source or finite Job state | `jobs_get(target)` | `aw_jobs_get` | `jobs_get({ref})` |
+| Wait for that snapshot to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get({ref, after, wait_ms})` | Agent, Turn or durable source: `jobs_get({ref, after, wait_ms})`. Native finite Jobs: `jobs_get({ref, rev, wait_ms})`. |
 | Cancel an exact Turn or durable source Job | `jobs_cancel(key, request)` | `aw_jobs_cancel` | `jobs_cancel({ref})` |
 | Read subsequent Event facts | `events_read(request)` | `aw_events_read` | `events_read({subject, after, limit, wait_ms})` |
 | Arrange future delivery | `events_subscribe(key, request)` | `aw_events_subscribe` | `events_subscribe({subject, enabled, once?})` for the calling Agent |

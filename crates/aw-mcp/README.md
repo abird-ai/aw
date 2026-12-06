@@ -58,7 +58,7 @@ Session avoids that creation but is not a write-free database open: owner
 registration can, for example, reconcile retained legacy event inputs into
 the Queue. Standalone `aw mcp serve --stdio --mcp-profile inspect` opens the Store
 without a live finite Job manager, so its catalog omits `aw_jobs_list`. An embedded
-`inspect` connection to a live Control can list a Turn's published finite Jobs.
+`inspect` connection to a live Control can list a Turn's published finite Jobs and pass their refs to `aw_jobs_get`. Standalone Inspect supports Agent, Turn and durable source refs for `aw_jobs_get`.
 Inspect installs no root Queue driver, wake or harness activator;
 it does not claim or execute pending root work.
 
@@ -313,7 +313,7 @@ an entered close future through settlement.
 
 ## Read and watch current state
 
-`aw_jobs_get` accepts a canonical `ref`. Omit `after` for the current snapshot and its opaque `version`. Send that version as `after` to compare. Add `wait_ms` (up to 30000) to wait for a change. The response has `status` of `snapshot`, `unchanged` or `stale`. A stale version calls for a fresh baseline. The owner rechecks current authority and reads the public value and its visible binding in one transaction. Intermediate changes may coalesce.
+`aw_jobs_get` accepts a canonical `ref`. Omit `after` for the current snapshot and its opaque `version`. Send that version as `after` to compare. Add `wait_ms` (up to 30000) to wait for a change. The response has `status` of `snapshot`, `unchanged` or `stale`. A stale version calls for a fresh baseline. The owner rechecks authority before returning a snapshot. For a listed Process or Graph, `value.kind` is `finite` and `value.job` carries its ref, kind, state, settlement and finished/total node counts. Intermediate changes may coalesce.
 
 At most eight watches run concurrently. They use async waiting and release their
 slots on cancellation or disconnect. Detaching a watch does not cancel a Turn,

@@ -1,8 +1,9 @@
-//! Non-consuming current-state snapshots for exact Agent, Turn and durable source references.
+//! Non-consuming snapshots of canonical Agent, Turn, durable source and finite Job roots.
 use super::{
     AgentRef, AgentView, DecimalU64, HarnessBinding, JobLookup, JobVersion, SourceJobRef, TurnRef,
     ValidationError,
 };
+use crate::{FiniteJobKind, FiniteJobState, FiniteRef};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_JOB_VERSION_BYTES: usize = 256;
@@ -16,6 +17,14 @@ pub enum JobTarget {
     Agent(AgentRef),
     Turn(TurnRef),
     Source(SourceJobRef),
+    Finite(
+        #[serde(deserialize_with = "finite_root")]
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "super::schema::finite_root_ref")
+        )]
+        FiniteRef,
+    ),
 }
 impl JobTarget {
     pub fn as_str(&self) -> &str {
@@ -23,7 +32,21 @@ impl JobTarget {
             Self::Agent(reference) => reference.as_str(),
             Self::Turn(reference) => reference.as_str(),
             Self::Source(reference) => reference.as_str(),
+            Self::Finite(reference) => reference.as_str(),
         }
+    }
+}
+fn finite_root<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<FiniteRef, D::Error> {
+    let reference = FiniteRef::deserialize(deserializer)?;
+    if reference.is_node() {
+        return Err(serde::de::Error::custom("expected a finite Job root"));
+    }
+    Ok(reference)
+}
+
+impl From<FiniteRef> for JobTarget {
+    fn from(reference: FiniteRef) -> Self {
+        Self::Finite(reference)
     }
 }
 impl From<AgentRef> for JobTarget {
@@ -124,27 +147,8 @@ pub struct GetJobRequest {
     pub wait_ms: u32,
 }
 
-impl From<AgentRef> for GetJobRequest {
-    fn from(target: AgentRef) -> Self {
-        Self {
-            target: target.into(),
-            after: None,
-            wait_ms: 0,
-        }
-    }
-}
-impl From<TurnRef> for GetJobRequest {
-    fn from(target: TurnRef) -> Self {
-        Self {
-            target: target.into(),
-            after: None,
-            wait_ms: 0,
-        }
-    }
-}
-
-impl From<SourceJobRef> for GetJobRequest {
-    fn from(target: SourceJobRef) -> Self {
+impl<T: Into<JobTarget>> From<T> for GetJobRequest {
+    fn from(target: T) -> Self {
         Self {
             target: target.into(),
             after: None,
@@ -167,11 +171,55 @@ fn is_zero(value: &u32) -> bool {
 
 impl GetJobRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if matches!(&self.target, JobTarget::Finite(reference) if reference.is_node()) {
+            return Err(ValidationError("expected a finite Job root"));
+        }
         if self.wait_ms > MAX_JOB_WAIT_MS {
             return Err(ValidationError("job wait exceeds 30000 milliseconds"));
         }
         if self.wait_ms != 0 && self.after.is_none() {
             return Err(ValidationError("job wait requires a previous version"));
+        }
+        Ok(())
+    }
+}
+
+/// Metadata of one exposed finite root. Uncertainty can exist before or after settlement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FiniteJobView {
+    #[serde(rename = "ref", deserialize_with = "finite_root")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "super::schema::finite_root_ref")
+    )]
+    pub job_ref: FiniteRef,
+    pub kind: FiniteJobKind,
+    pub state: FiniteJobState,
+    pub settled: bool,
+    pub finished: u32,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    pub total: u32,
+}
+
+impl FiniteJobView {
+    fn validate(&self) -> Result<(), ValidationError> {
+        let valid_settlement = match self.state {
+            FiniteJobState::Running | FiniteJobState::Cancelling | FiniteJobState::Revoking => {
+                !self.settled
+            }
+            FiniteJobState::Unknown => true,
+            _ => self.settled,
+        };
+        if self.job_ref.is_node()
+            || self.total == 0
+            || self.finished > self.total
+            || self.kind == FiniteJobKind::Process && self.total != 1
+            || self.settled && self.finished != self.total
+            || !valid_settlement
+        {
+            return Err(ValidationError("invalid finite Job status"));
         }
         Ok(())
     }
@@ -271,6 +319,9 @@ impl TurnJobActivity {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum JobSnapshotValue {
+    Finite {
+        job: FiniteJobView,
+    },
     Source {
         job: SourceJobView,
     },
@@ -298,6 +349,7 @@ pub enum JobSnapshotValue {
 impl JobSnapshotValue {
     fn validate(&self) -> Result<(), ValidationError> {
         match self {
+            Self::Finite { job } => job.validate(),
             Self::Source { job } => job
                 .observation
                 .as_ref()
@@ -341,6 +393,7 @@ impl JobSnapshotValue {
     }
     fn matches_target(&self, target: &JobTarget) -> bool {
         match (self, target) {
+            (Self::Finite { job }, JobTarget::Finite(reference)) => &job.job_ref == reference,
             (Self::Source { job }, JobTarget::Source(reference)) => &job.job_ref == reference,
             (Self::Agent { agent, .. }, JobTarget::Agent(reference)) => {
                 &agent.agent_ref == reference
@@ -434,6 +487,40 @@ impl JobSnapshot {
 #[cfg(test)]
 mod tests {
     use super::super::*;
+
+    #[test]
+    fn finite_status_binds_the_exact_root_and_preserves_unknown_settlement() {
+        let turn = "/d:local/i:alice/p:project/a:main/t:1";
+        let root = FiniteRef::try_from(format!("{turn}/j:build")).unwrap();
+        let request = GetJobRequest::from(root.clone());
+        let mut job = FiniteJobView {
+            job_ref: root,
+            kind: crate::FiniteJobKind::Graph,
+            state: crate::FiniteJobState::Unknown,
+            settled: false,
+            finished: 0,
+            total: 2,
+        };
+        let snapshot = |job| JobSnapshot::Snapshot {
+            version: JobVersion::new("version1").unwrap(),
+            value: JobSnapshotValue::Finite { job },
+        };
+        assert!(snapshot(job.clone()).validate_for(&request).is_ok());
+        assert!(snapshot(job.clone()).validate().is_ok());
+        job.settled = true;
+        assert!(snapshot(job.clone()).validate().is_err());
+        job.finished = job.total;
+        assert!(snapshot(job.clone()).validate().is_ok());
+        job.job_ref = FiniteRef::try_from(format!("{turn}/j:other")).unwrap();
+        assert!(snapshot(job).validate_for(&request).is_err());
+
+        let node = FiniteRef::try_from(format!("{turn}/j:build/n:1")).unwrap();
+        assert!(GetJobRequest::from(node).validate().is_err());
+        assert!(serde_json::from_value::<GetJobRequest>(
+            serde_json::json!({"ref":format!("{turn}/j:src_{}", "1".repeat(32))})
+        )
+        .is_ok_and(|r| matches!(r.target, JobTarget::Source(_))));
+    }
 
     #[test]
     fn source_refs_and_cancellation_require_their_exact_issued_job() {

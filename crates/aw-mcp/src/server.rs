@@ -4,8 +4,8 @@
 
 use aw_agent_core::{tool::MAX_TOOL_RESULT_BYTES, Error, Result};
 use aw_control::{
-    Call, ControlError, DescribeRequest, EffectState, ErrorCode, Method, OperationKey, Outcome,
-    Request, RequestId, Response, ResultValue,
+    Call, Capabilities, ControlError, DescribeRequest, EffectState, ErrorCode, Method,
+    OperationKey, Outcome, Request, RequestId, Response, ResultValue,
 };
 use aw_host::{
     service::{AgentExecutionOwner, InputRuntime},
@@ -166,7 +166,7 @@ where
         let tools = Method::ALL
             .into_iter()
             .filter(|method| profile.exports(*method) && description.capabilities.supports(*method))
-            .map(tool_definition)
+            .map(|method| tool_definition(method, &description.capabilities))
             .collect::<Result<Vec<_>>>()?;
         if profile == ExportProfile::Tasks && tools.len() != tasks::METHODS.len() {
             return Err(Error::Denied(
@@ -675,8 +675,8 @@ fn tool_name(method: Method) -> &'static str {
     }
 }
 
-fn tool_definition(method: Method) -> Result<Tool> {
-    let schema = aw_control::tool_arguments::schema(method)
+fn tool_definition(method: Method, capabilities: &Capabilities) -> Result<Tool> {
+    let schema = aw_control::tool_arguments::schema_for(method, capabilities)
         .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
     let description = aw_control::tool_arguments::description(method);
     Ok(Tool::new(tool_name(method), description, schema)

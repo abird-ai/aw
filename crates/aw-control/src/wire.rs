@@ -33,9 +33,10 @@ pub use inputs::{
     MAX_INPUT_ITEMS, MAX_INPUT_READ_BYTES, MIN_INPUT_READ_BYTES,
 };
 pub use job_snapshot::{
-    AgentJobActivity, AgentJobState, CancellableJobRef, GetJobRequest, HarnessSelection,
-    JobSnapshot, JobSnapshotValue, JobTarget, SettledTurnOutcome, SourceJobKind, SourceJobState,
-    SourceJobStatus, SourceJobView, TurnJobActivity, MAX_JOB_VERSION_BYTES, MAX_JOB_WAIT_MS,
+    AgentJobActivity, AgentJobState, CancellableJobRef, FiniteJobView, GetJobRequest,
+    HarnessSelection, JobSnapshot, JobSnapshotValue, JobTarget, SettledTurnOutcome, SourceJobKind,
+    SourceJobState, SourceJobStatus, SourceJobView, TurnJobActivity, MAX_JOB_VERSION_BYTES,
+    MAX_JOB_WAIT_MS,
 };
 pub use values::{
     AgentRef, DecimalU64, HarnessRevisionRef, InputId, JobVersion, OperationKey, PrincipalRef,
@@ -46,6 +47,7 @@ use crate::events::{
     EventPublication, EventReadResult, PublishEventRequest, ReadEventsRequest,
     SubscribeEventsRequest, SubscriptionUpdate,
 };
+pub use crate::finite_job::{FiniteJobKind, FiniteJobState};
 pub use crate::job_contracts::payload::{FiniteRef, ListChildrenRequest, TurnChildren};
 use crate::sources::{AlarmRequest, SourceCondition, SourceJobRegistration, WatchFileRequest};
 use crate::OperationReceipt;

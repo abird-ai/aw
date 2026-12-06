@@ -2850,12 +2850,15 @@ async fn host_turn_children_recheck_origin_target_and_publication_before_disclos
             &cancel,
         )
     };
+    let point = || pager.host_turn_children_scope(&store, &viewer, host, &turn, &cancel);
     // Viewing both Agents does not disclose the original history node.
     assert!(page(host, None).is_err());
+    assert!(point().is_err());
     store
         .grant(actor, &session.id, &viewer, Some(false))
         .unwrap();
     let first = page(host, None).unwrap();
+    assert_eq!(point().unwrap(), first.proof);
     let save = first.page.next_cursor.unwrap();
     let job = first.page.items[0].reference.as_str();
     assert!(job.ends_with("/j:second"));
@@ -2889,11 +2892,14 @@ async fn host_turn_children_recheck_origin_target_and_publication_before_disclos
         let current = page(host, None).unwrap();
         let cursor = current.page.next_cursor.unwrap();
         grant(agent, SessionParticipationPermissions::default());
+        assert!(point().is_err());
         assert!(verify(current.proof, actor.as_str()).is_err());
         assert!(page(host, Some(cursor.clone())).is_err());
         grant(agent, SessionParticipationPermissions::VIEW_ONLY);
         assert!(page(host, Some(cursor)).is_err());
-        assert_ne!(page(host, None).unwrap().proof, current.proof);
+        let new_proof = point().unwrap();
+        assert_ne!(new_proof, current.proof);
+        assert_eq!(page(host, None).unwrap().proof, new_proof);
     }
 }
 

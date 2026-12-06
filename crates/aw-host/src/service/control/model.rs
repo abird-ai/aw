@@ -84,7 +84,7 @@ where
             {
                 return Err(Error::Denied("duplicate or unsupported model Control tool"));
             }
-            let mut schema = tool_arguments::schema(method)
+            let mut schema = tool_arguments::schema_for(method, &description.capabilities)
                 .map_err(|_| Error::Protocol("invalid model Control schema"))?;
             if matches!(method, Method::Alarm | Method::FsWatch) {
                 if let Some(fields) = schema.get_mut("properties").and_then(Value::as_object_mut) {

@@ -6,7 +6,8 @@
 //! is synthesized by this facade.
 
 use super::{Agents, InputOwner, InputRuntime, ScopedCall, Service};
-use aw_agent_core::Result;
+use aw_agent_core::{CancellationToken, Error, Result};
+use aw_control::{FiniteRef, GetJobRequest, JobSnapshot, JobTarget, JobVersion};
 use aw_store::{
     ActorQueueView, AgentCancelReceipt, AgentCancelStart, AgentSendStart, AgentTurnView,
     PreparedAgentCancel, PreparedAgentSend, SessionStore,
@@ -24,9 +25,9 @@ pub trait AgentExecutionOwner: InputOwner {
     fn cancel(&self, request: PreparedAgentCancel) -> Result<AgentCancelReceipt>;
 }
 
-/// The host's original, live finite Job publication owner. Each request must
-/// authorize the bound origin and selected Turn and recheck visibility before return.
-pub trait TurnChildrenRuntime: Send + Sync {
+/// Original finite Job registry bound to this caller and Store. Every read
+/// rechecks publication, live identity and disclosure before returning a value.
+pub trait FiniteJobsRuntime: Send + Sync {
     fn list_turn_children(
         &self,
         store: &SessionStore,
@@ -34,6 +35,18 @@ pub trait TurnChildrenRuntime: Send + Sync {
         request: &aw_control::ListChildrenRequest,
         stop: &aw_agent_core::CancellationToken,
     ) -> Result<aw_control::TurnChildren>;
+
+    /// When subscribing, register the manager wake before sampling status. An
+    /// unchanged observation then carries the receiver for that exact live Job.
+    fn get_finite_job(
+        &self,
+        store: &SessionStore,
+        context: super::CallContext<'_>,
+        reference: &FiniteRef,
+        after: Option<&JobVersion>,
+        subscribe: bool,
+        stop: &CancellationToken,
+    ) -> Result<(JobSnapshot, Option<tokio::sync::watch::Receiver<u64>>)>;
 }
 
 impl Agents<'_> {
@@ -98,56 +111,61 @@ impl Agents<'_> {
     }
 }
 
-/// Borrowed exact-Turn observation and cancellation through original owners.
-///
-/// Reads use the original Store journal without requiring a live owner.
-/// Cancellation reaches the existing Control owner. This facet has no scheduler
-/// or retained runtime.
+/// Reads durable Agent, Turn and source state from the Store. Finite Job
+/// reads use the optionally bound live registry. Cancellation reaches the
+/// original execution owner.
 #[derive(Clone, Copy)]
 pub struct Jobs<'a> {
     store: &'a SessionStore,
+    runtime: Option<&'a dyn FiniteJobsRuntime>,
 }
 
 impl Service {
     /// Borrow execution operations without allocating or starting runtime work.
     #[inline]
     pub fn jobs(&self) -> Jobs<'_> {
-        Jobs { store: &self.store }
+        self.jobs_with_runtime(None)
+    }
+
+    pub fn jobs_with_runtime<'a>(&'a self, runtime: Option<&'a dyn FiniteJobsRuntime>) -> Jobs<'a> {
+        Jobs {
+            store: &self.store,
+            runtime,
+        }
     }
 }
 
 impl Jobs<'_> {
+    fn finite_jobs(&self) -> Result<&dyn FiniteJobsRuntime> {
+        self.runtime
+            .ok_or(Error::Unavailable("no live finite Job owner"))
+    }
+
     /// Published finite Jobs directly under one exact Turn, on their current owner.
     pub fn list<'c>(
         &self,
         context: impl Into<ScopedCall<'c>>,
         request: &aw_control::ListChildrenRequest,
-        runtime: &dyn TurnChildrenRuntime,
     ) -> Result<aw_control::TurnChildren> {
         let call = context.into();
         call.read(|origin| {
             request
                 .params()
                 .map_err(|_| aw_agent_core::Error::Protocol("invalid Turn children request"))?;
-            let fallback;
-            let stop = match call.cancellation() {
-                Some(stop) => stop,
-                None => {
-                    fallback = aw_agent_core::CancellationToken::new();
-                    &fallback
-                }
-            };
-            runtime.list_turn_children(self.store, origin, request, stop)
+            let stop = call.cancellation().cloned().unwrap_or_default();
+            self.finite_jobs()?
+                .list_turn_children(self.store, origin, request, &stop)
         })
     }
 
-    /// Current Agent, Turn or durable source state, optionally compared to a previous version.
+    /// Current state of a canonical Agent, Turn, source or live finite Job,
+    /// optionally compared to a previous version.
     /// Waiting consumes no events and checks disclosure again on every wake.
     pub async fn snapshot<'c>(
         &self,
         context: impl Into<ScopedCall<'c>>,
-        request: &aw_control::GetJobRequest,
-    ) -> Result<aw_control::JobSnapshot> {
+        request: &GetJobRequest,
+    ) -> Result<JobSnapshot> {
         self.snapshot_with(context.into(), request, aw_store::SnapshotContent::Full)
             .await
     }
@@ -156,8 +174,8 @@ impl Jobs<'_> {
     pub async fn status_snapshot<'c>(
         &self,
         context: impl Into<ScopedCall<'c>>,
-        request: &aw_control::GetJobRequest,
-    ) -> Result<aw_control::JobSnapshot> {
+        request: &GetJobRequest,
+    ) -> Result<JobSnapshot> {
         self.snapshot_with(context.into(), request, aw_store::SnapshotContent::Status)
             .await
     }
@@ -165,9 +183,9 @@ impl Jobs<'_> {
     async fn snapshot_with(
         &self,
         call: ScopedCall<'_>,
-        request: &aw_control::GetJobRequest,
+        request: &GetJobRequest,
         content: aw_store::SnapshotContent,
-    ) -> Result<aw_control::JobSnapshot> {
+    ) -> Result<JobSnapshot> {
         if request.wait_ms == 0 {
             return self.snapshot_now(call, request, content);
         }
@@ -180,6 +198,11 @@ impl Jobs<'_> {
             .ok_or(aw_agent_core::Error::Protocol(
                 "job wait requires a version",
             ))?;
+        if let JobTarget::Finite(reference) = &request.target {
+            return call
+                .watch(self.watch_finite(call, reference, after, request.wait_ms))
+                .await;
+        }
         let outcome = call
             .watch(self.store.observation_watch(
                 content,
@@ -193,13 +216,71 @@ impl Jobs<'_> {
         super::control::job_snapshot(outcome)
     }
 
+    async fn watch_finite(
+        &self,
+        call: ScopedCall<'_>,
+        reference: &FiniteRef,
+        after: &JobVersion,
+        wait_ms: u32,
+    ) -> Result<JobSnapshot> {
+        let runtime = self.finite_jobs()?;
+        let stop = call.cancellation().cloned().unwrap_or_default();
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms.into());
+        let read = |subscribe| {
+            call.check()?;
+            runtime.get_finite_job(
+                self.store,
+                call.origin,
+                reference,
+                Some(after),
+                subscribe,
+                &stop,
+            )
+        };
+        let (initial, receiver) = read(true)?;
+        if !matches!(initial, JobSnapshot::Unchanged { .. }) {
+            return Ok(initial);
+        }
+        let mut wake =
+            receiver.ok_or(Error::Protocol("finite Job observation missing its wake"))?;
+        loop {
+            let changed = tokio::time::timeout_at(deadline, wake.changed()).await;
+            // A wake, closed registration or timeout all require a fresh authorized read.
+            let (current, _) = read(false)?;
+            if !matches!(current, JobSnapshot::Unchanged { .. })
+                || !matches!(changed, Ok(Ok(())))
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Ok(current);
+            }
+        }
+    }
+
     pub(super) fn snapshot_now(
         &self,
         call: ScopedCall<'_>,
-        request: &aw_control::GetJobRequest,
+        request: &GetJobRequest,
         content: aw_store::SnapshotContent,
-    ) -> Result<aw_control::JobSnapshot> {
+    ) -> Result<JobSnapshot> {
         call.read(|context| {
+            request
+                .validate()
+                .map_err(|_| Error::Protocol("invalid job snapshot request"))?;
+            if let JobTarget::Finite(reference) = &request.target {
+                let stop = call.cancellation().cloned().unwrap_or_default();
+                return self
+                    .finite_jobs()?
+                    .get_finite_job(
+                        self.store,
+                        context,
+                        reference,
+                        request.after.as_ref(),
+                        false,
+                        &stop,
+                    )
+                    .map(|(snapshot, _)| snapshot);
+            }
             self.store
                 .observation_read(
                     content,

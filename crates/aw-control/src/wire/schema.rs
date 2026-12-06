@@ -114,6 +114,16 @@ impl Method {
         }
     }
 
+    /// Input schema restricted to targets supported by the bound endpoint.
+    pub fn params_schema_for(self, capabilities: &Capabilities) -> Value {
+        let mut schema = self.params_schema();
+        if self == Self::JobsGet && !capabilities.supports(Self::JobsList) {
+            schema["properties"]["ref"]["not"] =
+                finite_root_ref(&mut SchemaGenerator::default()).to_value();
+        }
+        schema
+    }
+
     /// JSON Schema 2020-12 for the serialized success payload (`result.value`),
     /// not the method tag, response envelope, error, or capability advertisement.
     /// Character limits do not measure UTF-8 bytes; decimal strings still need
@@ -280,8 +290,12 @@ fn identifier_schema(max: usize) -> Schema {
 
 // Handles use the same ASCII alphabet and 64-byte bound as the pure ref parser.
 // Keep the schema independent of host resolution and authority.
+fn handle_pattern() -> String {
+    format!("[A-Za-z0-9][A-Za-z0-9._~-]{{0,{}}}", MAX_HANDLE_BYTES - 1)
+}
+
 fn scope_schema(prefixes: &[&str], suffix: &str) -> Schema {
-    let handle = format!("[A-Za-z0-9][A-Za-z0-9._~-]{{0,{}}}", MAX_HANDLE_BYTES - 1);
+    let handle = handle_pattern();
     let mut pattern = String::from("^");
     for prefix in prefixes {
         pattern.push('/');
@@ -309,6 +323,17 @@ string_schema!(
         "/t:[1-9][0-9]{0,19}/j:src_[0-9a-f]{32}"
     )
 );
+/// The root grammar excludes the durable source namespace for both request and response.
+pub(super) fn finite_root_ref(generator: &mut SchemaGenerator) -> Schema {
+    let suffix = format!("/t:[1-9][0-9]{{0,19}}/j:{}", handle_pattern());
+    let mut result = scope_schema(&["d:", "i:", "p:", "a:"], &suffix);
+    result.insert(
+        "not".into(),
+        SourceJobRef::json_schema(generator).to_value(),
+    );
+    result
+}
+
 string_schema!(TurnRef, {
     let mut schema = scope_schema(&["d:", "i:", "p:", "a:"], "/t:[1-9][0-9]{0,19}");
     schema.insert(

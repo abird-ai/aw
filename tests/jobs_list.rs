@@ -2419,8 +2419,9 @@ mod attached_control;
 #[tokio::test]
 async fn attached_client_and_mcp_resume_the_same_finite_turn_page() {
     use aw_control::{
-        AgentRef, Call, DescribeRequest, EffectState, ErrorCode, ListChildrenRequest, Method,
-        Outcome, Request, RequestId, ResultValue, TurnChildren, TurnRef,
+        AgentRef, Call, DescribeRequest, EffectState, ErrorCode, FiniteJobKind, FiniteJobState,
+        GetJobRequest, JobSnapshot, JobSnapshotValue, ListChildrenRequest, Method, Outcome,
+        Request, RequestId, ResultValue, TurnChildren, TurnRef,
     };
     use aw_mcp::server::{ControlServer, ExportProfile};
     use rmcp::{ServerHandler, ServiceExt};
@@ -2485,7 +2486,7 @@ async fn attached_client_and_mcp_resume_the_same_finite_turn_page() {
         limit: 1,
     };
     // An endpoint can omit the listing port even when its shared router serves the target.
-    let detached = (*control).clone().without_job_listing();
+    let detached = (*control).clone().without_finite_jobs();
     let dispatch = |call| {
         let request = Request::new(RequestId::new("detached").unwrap(), call, None).unwrap();
         detached.dispatch(request).outcome
@@ -2510,6 +2511,24 @@ async fn attached_client_and_mcp_resume_the_same_finite_turn_page() {
         page.children[0].as_str(),
         format!("{turn}/j:{}", target.jobs[1])
     );
+    let graph = page.children[0].clone();
+    assert!(matches!(
+        dispatch(Call::JobsGet(GetJobRequest::from(graph.clone()))),
+        Outcome::Error(error) if error.code == ErrorCode::Unsupported
+            && error.effect_state == EffectState::NotStarted
+    ));
+    let JobSnapshot::Snapshot {
+        version,
+        value: JobSnapshotValue::Finite { job },
+    } = sdk.jobs_get(graph.clone()).await.unwrap()
+    else {
+        panic!("expected published Graph status");
+    };
+    assert_eq!(job.job_ref, graph);
+    assert_eq!(job.kind, FiniteJobKind::Graph);
+    assert_eq!(job.state, FiniteJobState::Ok);
+    assert!(job.settled);
+    assert_eq!((job.finished, job.total), (2, 2));
     let cursor = page.next_cursor.unwrap();
 
     let (client_io, server_io) = tokio::io::duplex(65536);
@@ -2531,6 +2550,27 @@ async fn attached_client_and_mcp_resume_the_same_finite_turn_page() {
         .await,
     )
     .unwrap();
+    // Reserving a native control revision leaves the portable status unchanged.
+    target
+        .host
+        .manager()
+        .compare_and_bump_revision(&target.jobs[1], None)
+        .unwrap();
+    let unchanged: JobSnapshot = serde_json::from_value(
+        attached_control::mcp_call(
+            mcp.peer(),
+            "aw_jobs_get",
+            json!({"ref":graph, "after":version, "wait_ms":1}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        unchanged,
+        JobSnapshot::Unchanged {
+            version: version.clone()
+        }
+    );
     assert_eq!(page.after.as_deref(), Some(cursor.as_str()));
     assert!(page.next_cursor.is_none());
     assert_eq!(page.children.len(), 1);
@@ -2545,8 +2585,12 @@ async fn attached_client_and_mcp_resume_the_same_finite_turn_page() {
     // A replacement registration, even for the same manager, invalidates its old cursor.
     router.clear_live_owner(&target_ref).unwrap();
     assert!(sdk.jobs_list(request(None)).await.is_err());
+    assert!(sdk.jobs_get(graph.clone()).await.is_err());
     register();
     assert!(sdk.jobs_list(request(Some(cursor))).await.is_err());
+    let mut compare = GetJobRequest::from(graph.clone());
+    compare.after = Some(version);
+    assert_eq!(sdk.jobs_get(compare).await.unwrap(), JobSnapshot::Stale);
 
     // A retired publication still occupies a position in this page.
     target
@@ -2554,6 +2598,7 @@ async fn attached_client_and_mcp_resume_the_same_finite_turn_page() {
         .manager()
         .expire_terminal(&target.jobs[1])
         .unwrap();
+    assert!(sdk.jobs_get(graph).await.is_err());
     let skipped = sdk.jobs_list(request(None)).await.unwrap();
     assert!(skipped.children.is_empty());
     let remaining = sdk
@@ -3130,4 +3175,135 @@ async fn journaled_turn_timeline_rewinds_real_rows_for_marker_and_row_limits() {
             .await;
         assert_eq!(rest.content, rows[returned..].join("\n"));
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_process_settles_between_turns() {
+    use aw::agent_lifecycle::HostAgentActivation;
+    use aw_control::{
+        FiniteJobState, GetJobRequest, JobSnapshot, JobSnapshotValue, ListChildrenRequest,
+    };
+
+    let root = Temp::empty();
+    let state = Temp::empty();
+    let store = SessionStore::open(&state.0.join("state")).unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let (session, branch) = store
+        .create(&actor, "queued Process", root.binding())
+        .unwrap();
+    let origin = agent_ref(
+        &store
+            .agent_binding(&actor, &session.id, &branch.id)
+            .unwrap(),
+    );
+    let context = aw_host::CallContext::from_trusted_host(
+        &actor,
+        &origin,
+        origin.rsplit_once("/a:").unwrap().0,
+    )
+    .unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let mut tools = LocalToolOptions::new(&root.0, ToolMode::Trusted);
+    tools.selected_tools = vec!["bash".into()];
+    tools.bash = std::env::var_os("AW_BASH")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from))
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join("bash"))
+                .find(|path| path.is_file())
+        });
+    tools.agent_jobs.replace(router.clone()).unwrap();
+    // Bound the command even when an assertion fails before the gate opens.
+    let script = Script::with_calls(vec![(
+        "bash",
+        json!({
+            "command":"while [[ ! -e release ]]; do (( SECONDS < 10 )) || exit 1; sleep 0.05; done",
+            "background":true
+        }),
+    )]);
+    let options = AgentOptions::new("fixture", "model");
+    let seed = Agent::builder(script, options.clone())
+        .account(
+            AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
+            actor.clone(),
+            "local",
+        )
+        .build()
+        .unwrap();
+    let selection = seed
+        .provider_accounts()
+        .select(&actor, "fixture", "model")
+        .unwrap();
+    let activation = HostAgentActivation::new(
+        store.clone(),
+        actor.clone(),
+        selection,
+        options,
+        tools,
+        router.clone(),
+    )
+    .unwrap();
+    let driver = activation.activate(&origin).unwrap().unwrap();
+
+    let service = aw_host::Service::from_store(store);
+    let owner = router.host_live_owner(&origin).unwrap();
+    let input = service
+        .agents()
+        .send(
+            &context,
+            "process",
+            &origin,
+            "start the background Process",
+            None,
+            router.as_ref(),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner.queue_fact(&input.request_id).unwrap().state != aw_store::QueueState::Settled {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the creating Turn must finish before releasing the Process");
+
+    let jobs = service.jobs_with_runtime(Some(router.as_ref()));
+    let page = jobs
+        .list(
+            &context,
+            &ListChildrenRequest {
+                turn: aw_control::TurnRef::new(format!("{origin}/t:1")).unwrap(),
+                cursor: None,
+                limit: 2,
+            },
+        )
+        .unwrap();
+    let [process] = page.children.as_slice() else {
+        panic!("expected one published Process: {page:?}")
+    };
+    let mut request = GetJobRequest::from(process.clone());
+    let JobSnapshot::Snapshot {
+        version,
+        value: JobSnapshotValue::Finite { job },
+    } = jobs.snapshot(&context, &request).await.unwrap()
+    else {
+        panic!("expected live finite Job")
+    };
+    assert_eq!(job.state, FiniteJobState::Running);
+    std::fs::write(root.0.join("release"), []).unwrap();
+    request.after = Some(version);
+    request.wait_ms = 3_000;
+    let settled = jobs.snapshot(&context, &request).await.unwrap();
+    driver.close().unwrap();
+    let JobSnapshot::Snapshot {
+        value: JobSnapshotValue::Finite { job },
+        ..
+    } = settled
+    else {
+        panic!("idle driver failed to settle its Process: {settled:?}");
+    };
+    assert_eq!(job.state, FiniteJobState::Ok);
+    assert!(job.settled);
+    assert_eq!((job.finished, job.total), (1, 1));
 }

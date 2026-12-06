@@ -118,7 +118,23 @@ pub fn result_value(value: ResultValue) -> serde_json::Result<Value> {
 /// Schema of the flat arguments (the operation key belongs to keyed mutations).
 #[cfg(feature = "schema")]
 pub fn schema(method: Method) -> Result<Map<String, Value>, crate::ValidationError> {
-    let mut schema = method.params_schema();
+    flat_schema(method, method.params_schema())
+}
+
+/// Flat arguments supported by one bound endpoint.
+#[cfg(feature = "schema")]
+pub fn schema_for(
+    method: Method,
+    capabilities: &crate::Capabilities,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    flat_schema(method, method.params_schema_for(capabilities))
+}
+
+#[cfg(feature = "schema")]
+fn flat_schema(
+    method: Method,
+    mut schema: Value,
+) -> Result<Map<String, Value>, crate::ValidationError> {
     let schema = schema.as_object_mut().ok_or(crate::ValidationError(
         "AW parameter schema must be an object",
     ))?;
@@ -173,7 +189,7 @@ pub fn description(method: Method) -> &'static str {
         Method::HarnessesDiff => "Compare two authorized exact harness candidates by semantic fields, settings and component dependencies.",
         Method::HarnessesActivate => "Activate a compatible prepared candidate through this host's original native Agent owner before the next Turn. Requires idle original execution, the current expected_binding and a stable operation_key. After uncertainty inspect operations.get; do not choose a new key or infer that old work changed.",
         Method::JobsList => "List the direct published finite Jobs of an exact Turn. Pass next_cursor as cursor to continue, including after an empty page.",
-        Method::JobsGet => "Read the current Agent, Turn or durable source snapshot and visible harness selection. Supply the previous version to compare, optionally waiting up to 30000 ms.",
+        Method::JobsGet => "Read current status for a canonical ref supported by this endpoint. Supply the previous version to compare, optionally waiting up to 30000 ms.",
         Method::JobsCancel => "Request cancellation through the original owner. Keep operation_key; applied delivery is not settled completion.",
         Method::OperationsGet => "Recover the recorded outcome of a previous write using its operation_key, including any resource ref the write produced.",
     }

@@ -459,7 +459,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
-    /// Read an Agent, Turn or durable source Job, or compare it with a prior snapshot.
+    /// Inspect an Agent, Turn, durable source, or live finite Job and optionally compare a prior snapshot.
     /// A bounded wait may coalesce intermediate changes. Use events_read for history.
     pub async fn jobs_get(&mut self, request: impl Into<GetJobRequest>) -> Result<JobSnapshot> {
         match self.call(Call::JobsGet(request.into()), None).await? {

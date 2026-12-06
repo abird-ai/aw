@@ -93,7 +93,7 @@ pub struct Control<R: ?Sized> {
     origin_agent_ref: AgentRef,
     origin_project_ref: String,
     runtime: Arc<R>,
-    job_listing: Option<Arc<dyn super::execution::TurnChildrenRuntime>>,
+    finite_jobs: Option<Arc<dyn super::execution::FiniteJobsRuntime>>,
     creator: Option<Arc<dyn AgentCreator>>,
     harness_activator: Option<Arc<dyn HarnessActivator>>,
     closer: Option<Arc<dyn BoundAgentCloser>>,
@@ -109,7 +109,7 @@ impl<R: ?Sized> Clone for Control<R> {
             origin_agent_ref: self.origin_agent_ref.clone(),
             origin_project_ref: self.origin_project_ref.clone(),
             runtime: self.runtime.clone(),
-            job_listing: self.job_listing.clone(),
+            finite_jobs: self.finite_jobs.clone(),
             creator: self.creator.clone(),
             harness_activator: self.harness_activator.clone(),
             closer: self.closer.clone(),
@@ -143,14 +143,14 @@ where
             &origin_project_ref,
         )?;
         service.agents().get(&context, ".")?;
-        let job_listing = runtime.clone().bind_job_listing(&service.store, &caller);
+        let finite_jobs = runtime.clone().bind_finite_jobs(&service.store, &caller);
         Ok(Self {
             service,
             caller,
             origin_agent_ref,
             origin_project_ref,
             runtime,
-            job_listing,
+            finite_jobs,
             creator: None,
             harness_activator: None,
             closer: None,
@@ -178,9 +178,9 @@ where
         Ok(self)
     }
 
-    /// Detach live finite Job listing from this endpoint and its future clones.
-    pub fn without_job_listing(mut self) -> Self {
-        self.job_listing = None;
+    /// Detach the live finite Job registry from this endpoint and its future clones.
+    pub fn without_finite_jobs(mut self) -> Self {
+        self.finite_jobs = None;
         self
     }
 
@@ -251,6 +251,10 @@ where
     /// The trusted origin used for relative scope and operation-key identity.
     pub fn origin_agent_ref(&self) -> &str {
         self.origin_agent_ref.as_str()
+    }
+
+    fn jobs(&self) -> super::execution::Jobs<'_> {
+        self.service.jobs_with_runtime(self.finite_jobs.as_deref())
     }
 
     /// Whether this endpoint is backed by the original persistent Store.
@@ -364,7 +368,6 @@ where
                 .map(ResultValue::EventsRead)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::JobsGet(params) => self
-                .service
                 .jobs()
                 .snapshot(context, params)
                 .await
@@ -402,9 +405,27 @@ where
                 EffectState::NotStarted,
             ));
         }
-        self.scoped_context()
+        let context = self
+            .scoped_context()
             .enter()
-            .map_err(|error| host_error(error, EffectState::NotStarted))
+            .map_err(|error| host_error(error, EffectState::NotStarted))?;
+        if self.finite_jobs.is_none()
+            && matches!(
+                &request.call,
+                Call::JobsList(_)
+                    | Call::JobsGet(aw_control::GetJobRequest {
+                        target: aw_control::JobTarget::Finite(_),
+                        ..
+                    })
+            )
+        {
+            return Err(control_error(
+                ErrorCode::Unsupported,
+                "This host has no bound finite Job owner.",
+                EffectState::NotStarted,
+            ));
+        }
+        Ok(context)
     }
 
     fn scoped_context(&self) -> ScopedCall<'_> {
@@ -559,7 +580,7 @@ where
                         .methods
                         .retain(|method| !needs_harness_store(method));
                 }
-                if self.job_listing.is_some() {
+                if self.finite_jobs.is_some() {
                     description
                         .capabilities
                         .methods
@@ -869,27 +890,17 @@ where
                     })
                 })
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
-            Call::JobsList(params) => {
-                let listing = self.job_listing.as_deref().ok_or_else(|| {
-                    control_error(
-                        ErrorCode::Unsupported,
-                        "This host has no bound finite Job listing owner.",
-                        EffectState::NotStarted,
-                    )
-                })?;
-                self.service
-                    .jobs()
-                    .list(context, params, listing)
-                    .map(ResultValue::JobsList)
-                    .map_err(|error| host_error(error, EffectState::NotStarted))
-            }
+            Call::JobsList(params) => self
+                .jobs()
+                .list(context, params)
+                .map(ResultValue::JobsList)
+                .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::JobsGet(params) if params.wait_ms > 0 => Err(control_error(
                 ErrorCode::Unsupported,
                 "Bounded job waits require asynchronous dispatch.",
                 EffectState::NotStarted,
             )),
             Call::JobsGet(params) => self
-                .service
                 .jobs()
                 .snapshot_now(context, params, aw_store::SnapshotContent::Full)
                 .map(ResultValue::JobsGet)

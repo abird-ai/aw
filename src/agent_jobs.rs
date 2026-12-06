@@ -41,6 +41,13 @@ const MAX_HISTORY_TURNS: usize = 200;
 const REGISTRY_POISONED: Error = Error::Storage("Agent jobs owner registry poisoned");
 const FOREIGN_UNAVAILABLE: Error = Error::Denied("foreign Agent child anchor unavailable");
 
+fn private_finite_host(error: Error) -> Error {
+    match error {
+        Error::Cancelled => error,
+        _ => FOREIGN_UNAVAILABLE,
+    }
+}
+
 pub trait LiveAgentWake: Send + Sync {
     fn drives_source_jobs(&self) -> bool {
         false
@@ -1333,12 +1340,39 @@ impl Router {
         Ok(owner)
     }
 
-    pub(crate) fn supports_host_job_listing(
+    pub(crate) fn supports_host_finite_jobs(
         &self,
         store: &SessionStore,
         caller: &PrincipalId,
     ) -> bool {
         self.store.shares_owner(store) && caller == &self.actor
+    }
+
+    fn finite_host_for(
+        &self,
+        store: &SessionStore,
+        caller: &PrincipalId,
+        target_agent: &str,
+    ) -> Result<(AgentListHost, actor_owner::Service, ToolBindingAuthority)> {
+        if !self.supports_host_finite_jobs(store, caller) {
+            return Err(FOREIGN_UNAVAILABLE);
+        }
+        let (host, owner, authority) = self
+            .owners
+            .lock()
+            .map_err(|_| REGISTRY_POISONED)?
+            .get(target_agent)
+            .and_then(|entry| {
+                Some((
+                    entry.list_host.clone()?,
+                    entry.owner.clone(),
+                    entry.wake_authority.clone(),
+                ))
+            })
+            .ok_or(FOREIGN_UNAVAILABLE)?;
+        host.check().map_err(private_finite_host)?;
+        owner.verify_rpc_state().map_err(private_finite_host)?;
+        Ok((host, owner, authority))
     }
 
     fn registered_list_host(&self, canonical: &str) -> Result<AgentListHost> {
@@ -1967,7 +2001,7 @@ impl Router {
     }
 }
 
-impl aw_host::service::execution::TurnChildrenRuntime for Router {
+impl aw_host::service::execution::FiniteJobsRuntime for Router {
     fn list_turn_children(
         &self,
         store: &SessionStore,
@@ -1975,28 +2009,8 @@ impl aw_host::service::execution::TurnChildrenRuntime for Router {
         request: &aw_control::ListChildrenRequest,
         stop: &aw_agent_core::CancellationToken,
     ) -> Result<aw_control::TurnChildren> {
-        if !self.supports_host_job_listing(store, context.caller()) {
-            return Err(FOREIGN_UNAVAILABLE);
-        }
-        let (host, owner, authority) = self
-            .owners
-            .lock()
-            .map_err(|_| REGISTRY_POISONED)?
-            .get(request.turn.agent_ref())
-            .and_then(|entry| {
-                Some((
-                    entry.list_host.clone()?,
-                    entry.owner.clone(),
-                    entry.wake_authority.clone(),
-                ))
-            })
-            .ok_or(FOREIGN_UNAVAILABLE)?;
-        let private = |e| match e {
-            Error::Cancelled => Error::Cancelled,
-            _ => FOREIGN_UNAVAILABLE,
-        };
-        host.check().map_err(private)?;
-        owner.verify_rpc_state().map_err(private)?;
+        let (host, owner, authority) =
+            self.finite_host_for(store, context.caller(), request.turn.agent_ref())?;
         let listing = aw_store::HostTurnListing {
             origin_ref: context.current_agent_ref(),
             target: host.binding(),
@@ -2006,7 +2020,7 @@ impl aw_host::service::execution::TurnChildrenRuntime for Router {
         let page = self
             .root_pages
             .host_turn_children_page(store, context.caller(), listing, request, stop)
-            .map_err(private)?;
+            .map_err(private_finite_host)?;
         host.project_turn_children_page(&authority, request, &page, stop, |jobs| {
             for job in jobs {
                 Self::check_finite_parent(host.binding(), job)?;
@@ -2030,6 +2044,53 @@ impl aw_host::service::execution::TurnChildrenRuntime for Router {
                 stop,
             )
         })
+    }
+
+    fn get_finite_job(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        reference: &aw_control::FiniteRef,
+        after: Option<&aw_control::JobVersion>,
+        subscribe: bool,
+        stop: &aw_agent_core::CancellationToken,
+    ) -> Result<(
+        aw_control::JobSnapshot,
+        Option<tokio::sync::watch::Receiver<u64>>,
+    )> {
+        let turn = aw_control::TurnRef::new(reference.parent_turn_ref())
+            .map_err(|_| FOREIGN_UNAVAILABLE)?;
+        let (host, owner, authority) =
+            self.finite_host_for(store, context.caller(), turn.agent_ref())?;
+        let listing = aw_store::HostTurnListing {
+            origin_ref: context.current_agent_ref(),
+            target: host.binding(),
+            route: host.id(),
+            writer_epoch: owner.bound_peer_scope().4,
+        };
+        let proof = self
+            .root_pages
+            .host_turn_children_scope(store, context.caller(), listing, &turn, stop)
+            .map_err(private_finite_host)?;
+        let (job, wake) = host
+            .finite_job_status(&authority, reference, subscribe, |provenance| {
+                Self::check_finite_parent(host.binding(), provenance)?;
+                if provenance.original_turn != turn.turn_id() {
+                    return Err(FOREIGN_UNAVAILABLE);
+                }
+                owner.verify_rpc_state()?;
+                self.root_pages.verify_host_turn_children(
+                    store,
+                    context.caller(),
+                    listing,
+                    &turn,
+                    proof,
+                    [(reference.as_str(), provenance.initiating_actor.as_str())],
+                    stop,
+                )
+            })
+            .map_err(private_finite_host)?;
+        Ok((aw_store::finite_job_snapshot(proof, job, after)?, wake))
     }
 }
 

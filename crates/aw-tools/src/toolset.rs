@@ -1070,7 +1070,7 @@ mod tests {
             .is_err());
     }
 
-    #[cfg(feature = "batch")]
+    #[cfg(all(feature = "batch", feature = "rw"))]
     #[test]
     fn focused_single_file_edits_compose_through_the_existing_graph() {
         use crate::filesystem::{batch::Graph, request};

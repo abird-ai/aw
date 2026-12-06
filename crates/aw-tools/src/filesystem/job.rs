@@ -267,13 +267,12 @@ impl Job {
         let statuses = self.nodes.iter().filter_map(|n| n.result());
         let mut more = false;
         let mut incomplete = false;
-        let mut outcomes = Vec::with_capacity(self.nodes.len());
-        for result in statuses {
-            outcomes.push(result.primary);
+        let outcome = status::aggregate(statuses.map(|result| {
             more |= result.more;
             incomplete |= result.incomplete;
-        }
-        Some((status::aggregate(outcomes), more, incomplete))
+            result.primary
+        }));
+        Some((outcome, more, incomplete))
     }
     /// An executable node ID binds Job, Graph and original 1-based coordinate
     /// and cannot accidentally attach to a sibling node or Job generation.

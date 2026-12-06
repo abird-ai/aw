@@ -202,6 +202,26 @@ impl JobRootPager {
         )
     }
 
+    /// Authorize an exact Turn before probing its finite manager. Recheck this
+    /// proof together with the original publication before releasing the result.
+    pub fn host_turn_children_scope(
+        &self,
+        store: &SessionStore,
+        viewer: &PrincipalId,
+        host: HostTurnListing<'_>,
+        turn: &TurnRef,
+        cancel: &CancellationToken,
+    ) -> Result<[u8; 32]> {
+        self.turn_listing_scope(
+            store,
+            viewer,
+            TurnListing::Host(host),
+            host.turn_id(turn)?,
+            host.route,
+            cancel,
+        )
+    }
+
     /// Recheck the page proof and each live manager's original publication in
     /// one read snapshot, including the disclosure scope of empty pages.
     #[allow(clippy::too_many_arguments)]

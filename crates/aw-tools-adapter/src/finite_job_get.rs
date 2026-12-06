@@ -62,6 +62,52 @@ impl AuthoredReadRequest for JobsGet<'_> {
     }
 }
 
+impl crate::job_runtime::AgentListHost {
+    /// Read metadata from the original published root. Subscribe before reading
+    /// so a transition cannot be lost between the comparison and the wait.
+    pub fn finite_job_status(
+        &self,
+        authority: &aw_agent_core::tool::ToolBindingAuthority,
+        reference: &aw_control::FiniteRef,
+        subscribe: bool,
+        verify: impl FnOnce(&crate::job_host::FiniteJobProvenance) -> Result<()>,
+    ) -> Result<(
+        aw_control::FiniteJobView,
+        Option<tokio::sync::watch::Receiver<u64>>,
+    )> {
+        const UNAVAILABLE: Error = Error::Denied("finite Job is unavailable");
+        self.require_original_tools(authority)?;
+        if reference.is_node() {
+            return Err(UNAVAILABLE);
+        }
+        let host = self.host()?;
+        self.check_publication(reference.as_str())?;
+        let (_, id) = reference.as_str().rsplit_once("/j:").ok_or(UNAVAILABLE)?;
+        let observed = host
+            .manager()
+            .observe_finite(id, subscribe)
+            .map_err(|_| UNAVAILABLE)?;
+        let provenance = host.provenance_for_task(id, &observed.task)?;
+        if provenance.canonical_job_ref != reference.as_str() {
+            return Err(UNAVAILABLE);
+        }
+        let snapshot = observed.snapshot;
+        let job = aw_control::FiniteJobView {
+            job_ref: reference.clone(),
+            kind: observed.kind,
+            state: snapshot.status(),
+            settled: snapshot.is_known_terminal(),
+            finished: u32::try_from(snapshot.finished)
+                .map_err(|_| Error::Protocol("invalid finished Job count"))?,
+            total: u32::try_from(snapshot.total)
+                .map_err(|_| Error::Protocol("invalid Job node count"))?,
+        };
+        verify(&provenance)?;
+        self.check()?;
+        Ok((job, observed.changes))
+    }
+}
+
 impl JobRuntime {
     /// Observe under the original admitted context or explicit trusted host
     /// operation. Requires the independent exact jobs_get Read grant; optional

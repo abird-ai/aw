@@ -34,7 +34,7 @@ async fn submit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 ```
 
-For a host advertising `jobs.list`, call `client.jobs_list(ListChildrenRequest { turn, cursor: None, limit: 32 }).await?` to read direct published finite Jobs under an exact Turn. The page contains canonical Job refs. Pass its `next_cursor` back with the same Turn to continue. An empty page can advance past retired entries. Finish when `next_cursor` is `None`.
+For a host advertising `jobs.list`, call `client.jobs_list(ListChildrenRequest { turn, cursor: None, limit: 32 }).await?` to read direct published finite Jobs under an exact Turn. The page contains canonical Job refs. Pass its `next_cursor` back with the same Turn to continue. An empty page can advance past retired entries. Finish when `next_cursor` is `None`. Pass a returned ref directly to `client.jobs_get(job_ref).await?` for its Process or Graph status. Use the snapshot’s opaque version with `after` and a bounded `wait_ms` to wait for visible progress.
 
 Retain the operation key and exact request when recovering an uncertain result. The client never reconnects or retries automatically. `attach_to` checks the server-bound origin; the embedding application must still authenticate the same host and stable principal. Matching an Agent reference alone does not establish caller authority or Store identity. Drain a spawned process's stderr independently.
 

@@ -26,6 +26,7 @@ impl Primary {
 /// One classification for a Job/Graph or any multi-object operation.
 /// Unresolved effects dominate known results; mixed means heterogeneous,
 /// settled outcomes only. Structural skips do not change material results.
+/// Consume every component so Job summaries can collect modifiers in the same pass.
 pub fn aggregate(components: impl IntoIterator<Item = Primary>) -> Primary {
     let mut saw_success = false;
     let mut saw_changed = false;

@@ -38,8 +38,10 @@ fn export_profiles_preserve_authoring_and_keep_inspection_read_only() {
 fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     // Exercise the exported catalog through AW's existing MCP client schema
     // admission, including nested definitions and the protocol's object shape.
+    let mut live = Capabilities::baseline();
+    live.methods.push(Method::JobsList.as_str().into());
     let catalog = Method::ALL.map(|method| {
-        let tool = tool_definition(method).unwrap();
+        let tool = tool_definition(method, &live).unwrap();
         let (_, _, validator) = crate::offered(&tool, "aw").unwrap();
         (method, validator)
     });
@@ -237,6 +239,22 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         decode(Method::JobsGet, &read).unwrap().call,
         Call::JobsGet(_)
     ));
+    let stored_tool = tool_definition(Method::JobsGet, &Capabilities::baseline()).unwrap();
+    let (_, _, stored) = crate::offered(&stored_tool, "aw").unwrap();
+    let turn = "/d:local/i:alice/p:repo/a:root/t:7";
+    let finite = json!({"ref":format!("{turn}/j:build")});
+    let source = json!({"ref":format!("{turn}/j:src_{}", "a".repeat(32))});
+    assert!(validator(Method::JobsGet).is_valid(&finite));
+    assert!(!stored.is_valid(&finite));
+    assert!(stored.is_valid(&source));
+    for bad in [
+        json!({"ref":format!("{turn}/j:build/n:1")}),
+        json!({"ref":"j:build"}),
+    ] {
+        assert!(!validator(Method::JobsGet).is_valid(&bad));
+        assert!(decode(Method::JobsGet, &bad).is_err());
+    }
+
     let mut watch = json!({
         "ref": "/d:local/i:alice/p:repo/a:root/t:7",
         "after": "opaque-cursor",

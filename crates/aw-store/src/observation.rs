@@ -39,14 +39,9 @@ pub enum ObservationValue {
 // One bounded native snapshot per call; keep it inline without an extra heap allocation.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ObservationOutcome {
-    Snapshot {
-        cursor: String,
-        value: ObservationValue,
-    },
-    Unchanged {
-        cursor: String,
-    },
+pub enum ObservationOutcome<T = ObservationValue> {
+    Snapshot { cursor: String, value: T },
+    Unchanged { cursor: String },
     Stale,
 }
 
@@ -77,6 +72,70 @@ fn cursor_parts(cursor: &str) -> Result<(&str, &str, &str)> {
         return Err(invalid());
     }
     Ok((scope, value, harness_authority))
+}
+
+impl<T> ObservationOutcome<T> {
+    fn compare(
+        scope_digest: &str,
+        snapshot_digest: &str,
+        harness_scope: &str,
+        after: Option<&str>,
+        value: T,
+    ) -> Result<Self> {
+        let cursor = format!("job1.{scope_digest}.{snapshot_digest}.{harness_scope}");
+        Ok(match after.map(cursor_parts).transpose()? {
+            Some((previous_scope, _, _)) if previous_scope != scope_digest => {
+                ObservationOutcome::Stale
+            }
+            Some((_, previous_snapshot, previous_authority))
+                if previous_snapshot == snapshot_digest && previous_authority != harness_scope =>
+            {
+                ObservationOutcome::Stale
+            }
+            Some((_, previous_snapshot, _)) if previous_snapshot == snapshot_digest => {
+                ObservationOutcome::Unchanged { cursor }
+            }
+            _ => ObservationOutcome::Snapshot { cursor, value },
+        })
+    }
+}
+
+/// Compare an authorized finite manager observation with the original request.
+/// An equality token carries no authority. Its scope binds the Store Turn proof
+/// (including the live registration and both grants) to this specific Job.
+pub fn finite_job_snapshot(
+    proof: [u8; 32],
+    job: aw_control::FiniteJobView,
+    after: Option<&aw_control::JobVersion>,
+) -> Result<aw_control::JobSnapshot> {
+    let scope = digest(
+        b"aw-finite-snapshot-scope-v1\0",
+        &(proof, job.job_ref.as_str()),
+    )?;
+    let value = digest(b"aw-finite-snapshot-v1\0", &job)?;
+    let version = |s: String| {
+        aw_control::JobVersion::new(s).map_err(|_| Error::Protocol("invalid finite Job version"))
+    };
+    // Finite metadata has no independently disclosed harness selection.
+    let no_harness = digest(b"aw-job-harness-authority-v1\0", &None::<[u8; 32]>)?;
+    Ok(
+        match ObservationOutcome::compare(
+            &scope,
+            &value,
+            &no_harness,
+            after.map(|v| v.as_str()),
+            job,
+        )? {
+            ObservationOutcome::Snapshot { cursor, value } => aw_control::JobSnapshot::Snapshot {
+                version: version(cursor)?,
+                value: aw_control::JobSnapshotValue::Finite { job: value },
+            },
+            ObservationOutcome::Unchanged { cursor } => aw_control::JobSnapshot::Unchanged {
+                version: version(cursor)?,
+            },
+            ObservationOutcome::Stale => aw_control::JobSnapshot::Stale,
+        },
+    )
 }
 
 #[derive(Default)]
@@ -163,7 +222,9 @@ impl SessionStore {
                 let observation = job.map(|j| aw_control::SourceJobStatus {
                     kind: match j.condition {
                         crate::SourceCondition::Alarm { .. } => aw_control::SourceJobKind::Alarm,
-                        crate::SourceCondition::File(_) | crate::SourceCondition::Changes(_) => aw_control::SourceJobKind::File,
+                        crate::SourceCondition::File(_) | crate::SourceCondition::Changes(_) => {
+                            aw_control::SourceJobKind::File
+                        }
                     },
                     state: j.state,
                     revision: j.version.into(),
@@ -305,21 +366,13 @@ impl SessionStore {
             b"aw-job-harness-authority-v1\0",
             &disclosure.harness_generation,
         )?;
-        let cursor = format!("job1.{scope_digest}.{snapshot_digest}.{harness_scope}");
-        let outcome = match after.map(cursor_parts).transpose()? {
-            Some((previous_scope, _, _)) if previous_scope != scope_digest => {
-                ObservationOutcome::Stale
-            }
-            Some((_, previous_snapshot, previous_authority))
-                if previous_snapshot == snapshot_digest && previous_authority != harness_scope =>
-            {
-                ObservationOutcome::Stale
-            }
-            Some((_, previous_snapshot, _)) if previous_snapshot == snapshot_digest => {
-                ObservationOutcome::Unchanged { cursor }
-            }
-            _ => ObservationOutcome::Snapshot { cursor, value },
-        };
+        let outcome = ObservationOutcome::compare(
+            &scope_digest,
+            &snapshot_digest,
+            &harness_scope,
+            after,
+            value,
+        )?;
         db(transaction.commit())?;
         Ok(outcome)
     }

@@ -5947,6 +5947,15 @@ impl Host {
             aw::configured_execution_with_runtime(&self.settings, &self.context, &build_tools, web)?
         };
         let job_runtime = configured.job_runtime;
+        if mode == AgentHostMode::Foreground
+            && !web
+            && job_runtime.is_some()
+            && self.runtime.is_none()
+        {
+            // A foreground owner blocks on terminal or RPC input between Turns.
+            // Keep its original background Jobs running while no prompt is active.
+            self.runtime = Some(aw::agent_lifecycle::build_agent_runtime(true)?);
+        }
         let mut agent = configured.agent;
         agent.set_pre_dispatch_retries(self.pre_dispatch_retries)?;
         if !self.mcp.is_empty() {
@@ -6260,7 +6269,7 @@ impl Host {
                     &agent,
                 )?;
                 let (control, jobs) = if mode == AgentHostMode::Inspect {
-                    (control.without_job_listing(), None)
+                    (control.without_finite_jobs(), None)
                 } else {
                     (control, job_runtime.as_ref())
                 };
@@ -8886,6 +8895,27 @@ mod phase54_cli_tests {
         assert!(agent.parameters["properties"]
             .get("harness_revision")
             .is_some());
+    }
+
+    #[test]
+    fn foreground_job_runtime_progresses_between_turns() {
+        let temp = SelectionRoot(crate::test_support::temp_dir("foreground-jobs"));
+        let mut host =
+            model_selection_host(&temp.0, aw::ToolMode::ReadOnly, &["read", "batch"], false);
+        host.ensure(false, "foreground finite Jobs").unwrap();
+        let runtime = host.runtime.as_ref().unwrap();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let (complete, observed) = std::sync::mpsc::channel();
+        runtime.block_on(async {
+            tokio::spawn(async move {
+                gate.await.unwrap();
+                complete.send(()).unwrap();
+            });
+        });
+        release.send(()).unwrap();
+        observed
+            .recv_timeout(Duration::from_secs(3))
+            .expect("background Job must progress while the foreground is idle");
     }
 
     #[test]

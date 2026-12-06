@@ -54,10 +54,10 @@ impl FiniteRef {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-    fn turn(&self) -> &str {
+    pub fn parent_turn_ref(&self) -> &str {
         self.0.rsplit_once("/j:").expect("validated finite ref").0
     }
-    fn is_node(&self) -> bool {
+    pub fn is_node(&self) -> bool {
         self.0.contains("/n:")
     }
 }
@@ -106,7 +106,9 @@ impl TurnChildren {
         }
         let mut seen = HashSet::with_capacity(self.children.len());
         for child in &self.children {
-            if child.turn() != self.turn.as_str() || child.is_node() || !seen.insert(child.as_str())
+            if child.parent_turn_ref() != self.turn.as_str()
+                || child.is_node()
+                || !seen.insert(child.as_str())
             {
                 return Err(ValidationError(
                     "expected unique direct finite Jobs of the listed Turn",

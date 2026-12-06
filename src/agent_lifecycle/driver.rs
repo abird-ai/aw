@@ -369,11 +369,7 @@ impl BoundAgentDriver {
                     close: worker_close.clone(),
                     armed: true,
                 };
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .max_blocking_threads(4)
-                    .build()
-                {
+                let runtime = match build_agent_runtime(worker_close.jobs.is_some()) {
                     Ok(runtime) => runtime,
                     Err(error) => {
                         let _ = ready_tx.send(Err(Error::Io(error)));

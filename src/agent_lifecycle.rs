@@ -28,6 +28,20 @@ use std::sync::{
     mpsc, Arc, Mutex,
 };
 
+/// Build the executor for a host that waits synchronously for its next Turn.
+/// Finite Jobs need a worker that can progress between calls to `block_on`.
+#[doc(hidden)]
+pub fn build_agent_runtime(owns_finite_jobs: bool) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = if owns_finite_jobs {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(1);
+        builder
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    builder.enable_all().max_blocking_threads(4).build()
+}
+
 #[derive(Clone)]
 pub struct RootAgentClose {
     store: SessionStore,
@@ -376,12 +390,12 @@ impl aw_host::service::sources::SourceRuntime for agent_jobs::Router {
 impl aw_host::service::InputRuntime for agent_jobs::Router {
     type Owner = actor_owner::Service;
 
-    fn bind_job_listing(
+    fn bind_finite_jobs(
         self: Arc<Self>,
         store: &SessionStore,
         caller: &PrincipalId,
-    ) -> Option<Arc<dyn aw_host::service::execution::TurnChildrenRuntime>> {
-        self.supports_host_job_listing(store, caller)
+    ) -> Option<Arc<dyn aw_host::service::execution::FiniteJobsRuntime>> {
+        self.supports_host_finite_jobs(store, caller)
             .then_some(self)
     }
 
