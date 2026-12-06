@@ -5,7 +5,7 @@ use aw_control::{
     AgentRef, FiniteJobKind, FiniteJobState, FiniteJobView, FiniteRef, GetJobRequest, JobSnapshot,
     JobSnapshotValue, JobVersion, ListChildrenRequest, OperationKey, OperationView, TurnRef,
 };
-use aw_mcp::server::ControlServer;
+use aw_mcp::server::{ControlServer, ExportProfile};
 use rmcp::{model::ClientConfig, service::RunningService, RoleClient, ServiceExt};
 
 pub(super) struct ShellJobs {
@@ -81,20 +81,7 @@ impl ShellJobs {
             )
             .unwrap();
         let (mut sdk, stdio) = attach(control.clone(), &origin).await;
-        let (client_io, server_io) = tokio::io::duplex(65_536);
-        let (reader, writer) = tokio::io::split(server_io);
-        let serving = tokio::spawn(
-            ControlServer::new(control.clone())
-                .unwrap()
-                .serve(reader, writer),
-        );
-        let mcp = rmcp::model::ClientConfig::new(
-            Default::default(),
-            rmcp::model::Implementation::new("finite-control", "1"),
-        )
-        .serve(client_io)
-        .await
-        .unwrap();
+        let (mcp, serving) = connect_mcp(control.clone(), ExportProfile::Work).await;
 
         let mut jobs = Vec::new();
         for (turn, kind) in turns
@@ -183,6 +170,31 @@ impl ShellJobs {
         drop(sdk);
         stdio.join().unwrap();
     }
+}
+
+pub(super) async fn connect_mcp(
+    control: Arc<aw_host::Control<agent_jobs::Router>>,
+    profile: ExportProfile,
+) -> (
+    RunningService<RoleClient, ClientConfig>,
+    tokio::task::JoinHandle<Result<()>>,
+) {
+    let (client_io, server_io) = tokio::io::duplex(65_536);
+    let (reader, writer) = tokio::io::split(server_io);
+    let serving = tokio::spawn(
+        ControlServer::with_profile(control, profile)
+            .unwrap()
+            .serve(reader, writer),
+    );
+    let mcp = rmcp::model::ClientConfig::new(
+        Default::default(),
+        rmcp::model::Implementation::new("finite-control", "1"),
+    )
+    .serve(client_io)
+    .await
+    .unwrap();
+
+    (mcp, serving)
 }
 
 fn bound_control(

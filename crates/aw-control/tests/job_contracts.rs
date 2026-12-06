@@ -283,6 +283,42 @@ fn portable_send_recovers_only_its_original_input_result() {
 }
 
 #[test]
+fn finite_ack_correlates_the_original_node_boundary_and_read_profile() {
+    use aw_control::{decode_request, decode_response};
+    let agent = "/d:d/i:i/p:p/a:a";
+    let node = format!("{agent}/t:1/j:build/n:1");
+    let boundary = json!({"mode":"through","stream":"stderr","through":"1"});
+    let frame = json!({"v":2,"id":"ack","method":"jobs.ack","operation_key":"done","params":{"ref":node,"boundary":boundary}});
+    let request = decode_request(&serde_json::to_vec(&frame).unwrap()).unwrap();
+    let check = |receipt| {
+        let frame = json!({"v":2,"id":"ack","result":{"method":"jobs.ack","value":receipt}});
+        decode_response(&serde_json::to_vec(&frame).unwrap()).and_then(|r| r.validate_for(&request))
+    };
+    let mut receipt = json!({"operation_ref":{"origin_agent_ref":agent,"operation_key":"done"},
+        "disposition":"applied","value":{"operation_key":"done","target":node,"boundary":boundary,"changed":true,"released":false}});
+    assert!(check(receipt.clone()).is_ok());
+    receipt["value"]["boundary"] = json!({"mode":"finish"});
+    assert!(check(receipt.clone()).is_err());
+    receipt["disposition"] = "unknown".into();
+    receipt.as_object_mut().unwrap().remove("value");
+    assert!(check(receipt).is_ok());
+
+    let read = format!(
+        r#"{{"v":2,"id":"page","method":"jobs.read","params":{{"ref":"{node}","view":"stdout","offset":"0","limit":1,"for_ack":true}}}}"#
+    );
+    let delivered = decode_request(read.as_bytes()).unwrap();
+    assert!(delivered.call.is_mutating());
+    for invalid in [
+        read.replace(r#""limit":1"#, r#""limit":1,"limit":2"#),
+        read.replace(r#""for_ack":true"#, r#""for_ack":true,"for_ack":true"#),
+        read.replace(r#""for_ack":true"#, r#""caller":"other","for_ack":true"#),
+        read.replace(r#""for_ack":true"#, r#""for_ack":null"#),
+    ] {
+        assert!(decode_request(invalid.as_bytes()).is_err());
+    }
+}
+
+#[test]
 fn status_selectors_belong_to_their_resource_owner() {
     let source = "j:src_00112233445566778899aabbccddeeff";
     let canonical = format!("/d:0/i:0/p:0/a:0/t:1/{source}");
@@ -430,5 +466,6 @@ fn graph_snapshot_constructs_only_valid_node_coordinates() {
     assert!(graph.node(3).is_err());
     graph.kind = FiniteJobKind::Process;
     graph.total = 1;
-    assert!(graph.node(1).is_err());
+    assert_eq!(graph.node(1).unwrap().as_str(), format!("{root}/n:1"));
+    assert!(graph.node(2).is_err());
 }

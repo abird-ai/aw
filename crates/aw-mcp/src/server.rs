@@ -82,6 +82,7 @@ impl ExportProfile {
                     | Method::JobsList
                     | Method::JobsGet
                     | Method::JobsRead
+                    | Method::JobsAck
                     | Method::JobsSend
                     | Method::JobsCancel
                     | Method::OperationsGet
@@ -167,14 +168,21 @@ where
             Outcome::Result(ResultValue::SystemDescribe(description)) => description,
             _ => return Err(Error::Denied("MCP control discovery is not authorized")),
         };
+        // Bound parameter schemas and dispatch use the same positive method list.
+        let mut capabilities = description.capabilities;
+        if !profile.exports(Method::JobsAck) {
+            capabilities
+                .methods
+                .retain(|name| name != Method::JobsAck.as_str());
+        }
         let finite_cancel = matches!(
             profile,
             ExportProfile::Work | ExportProfile::Harness | ExportProfile::Authoring
         ) && control.supports_finite_cancel();
         let tools = Method::ALL
             .into_iter()
-            .filter(|method| profile.exports(*method) && description.capabilities.supports(*method))
-            .map(|method| tool_definition(method, &description.capabilities, finite_cancel))
+            .filter(|method| profile.exports(*method) && capabilities.supports(*method))
+            .map(|method| tool_definition(method, &capabilities, finite_cancel))
             .collect::<Result<Vec<_>>>()?;
         if profile == ExportProfile::Tasks && tools.len() != tasks::METHODS.len() {
             return Err(Error::Denied(
@@ -413,6 +421,18 @@ where
             Ok(request) => request,
             Err(error) => return Ok(tool_error(error)),
         };
+        if matches!(&request.call, Call::JobsReadDelivery(_))
+            && !self
+                .tools
+                .iter()
+                .any(|tool| tool.name == tool_name(Method::JobsAck))
+        {
+            return Ok(tool_error(control_error(
+                ErrorCode::Unsupported,
+                "This MCP connection does not export acknowledged output delivery.",
+                EffectState::NotStarted,
+            )));
+        }
         if !self.finite_cancel
             && matches!(&request.call, Call::JobsCancel(p) if matches!(p.target, aw_control::CancellableJobRef::Finite(_)))
         {
@@ -460,9 +480,10 @@ where
                 biased;
                 _ = context.ct.cancelled() => cancelled(),
                 _ = self.watch_closing.cancelled() => cancelled(),
-                response = self.control.dispatch_async(request) => project_response(method, response),
+                response = self.control.dispatch_async(request) => project_response(false, response),
             });
         }
+        let mutating = request.call.is_mutating();
         let task_key = request
             .operation_key
             .as_ref()
@@ -471,7 +492,7 @@ where
         Ok(
             match (self.dispatch_owned(request, &context.ct).await, task_key) {
                 (Ok(response), Some(key)) => self.seed_task(response, key, &context.ct).await,
-                (Ok(response), None) => project_response(method, response),
+                (Ok(response), None) => project_response(mutating, response),
                 (Err(error), _) => tool_error(error),
             },
         )
@@ -539,6 +560,7 @@ where
         stop: &CancellationToken,
     ) -> std::result::Result<Response, ControlError> {
         let method = request.method();
+        let mutating = request.call.is_mutating();
         let permit = self.dispatch_permit(stop)?;
         let control = self.control.clone();
         let dispatched = if matches!(
@@ -562,7 +584,7 @@ where
             control_error(
                 ErrorCode::Internal,
                 "AW dispatch ended without a reliable response; inspect original state.",
-                if method.is_mutating() {
+                if mutating {
                     EffectState::Unknown
                 } else {
                     EffectState::NotStarted
@@ -583,10 +605,10 @@ fn decode_arguments(
     aw_control::tool_arguments::decode(internal_id(), method, arguments)
 }
 
-fn project_response(method: Method, response: Response) -> CallToolResponse {
+fn project_response(mutating: bool, response: Response) -> CallToolResponse {
     let effect_state = match &response.outcome {
         Outcome::Error(error) => error.effect_state,
-        Outcome::Result(_) if method.is_mutating() => EffectState::Accepted,
+        Outcome::Result(_) if mutating => EffectState::Accepted,
         Outcome::Result(_) => EffectState::NotStarted,
     };
     let mut result = match response.outcome {
@@ -684,6 +706,7 @@ fn tool_name(method: Method) -> &'static str {
         Method::HarnessesActivate => "aw_harnesses_activate",
         Method::JobsList => "aw_jobs_list",
         Method::JobsGet => "aw_jobs_get",
+        Method::JobsAck => "aw_jobs_ack",
         Method::JobsSend => "aw_jobs_send",
         Method::JobsRead => "aw_jobs_read",
         Method::JobsCancel => "aw_jobs_cancel",
@@ -708,6 +731,10 @@ fn tool_definition(
     }
     .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
     let description = aw_control::tool_arguments::description(method);
-    Ok(Tool::new(tool_name(method), description, schema)
-        .with_annotations(ToolAnnotations::new().read_only(!method.is_mutating())))
+    let delivers_output = method == Method::JobsRead && capabilities.supports(Method::JobsAck);
+    Ok(
+        Tool::new(tool_name(method), description, schema).with_annotations(
+            ToolAnnotations::new().read_only(!method.is_mutating() && !delivers_output),
+        ),
+    )
 }

@@ -1,12 +1,21 @@
 use super::*;
 use crate::job_host::{FiniteCancelIntent, FiniteJobProvenance, FiniteSendIntent};
 use aw_agent_core::{control::AgentSessionController, PrincipalId, ToolEffect, ToolSource};
-use aw_control::{FiniteRef, ProcessInput};
+use aw_control::{
+    job_contracts::payload::{AckBoundary, AckNodeRequest},
+    FiniteRef, ProcessInput, ReadStreamRequest, StreamPage,
+};
+use aw_tools::filesystem::job_manager::{
+    ConsumerOutputNode, Error as OutputError, JobManager, OutputAck, StagedOutputRange,
+};
 
 const UNAVAILABLE: Error = Error::Denied("finite Job control is unavailable");
 
 /// The original publisher's exact jobs_cancel binding, held for one host call.
 pub struct FiniteCancelGrant<'a>(FiniteControlGrant<'a>);
+
+/// One original jobs_ack grant. Credited delivery also captures jobs_read.
+pub struct FiniteAckGrant<'a>(FiniteControlGrant<'a>);
 
 /// A finite sender also needs the independent, non-model process.input permission.
 pub struct FiniteSendGrant<'a> {
@@ -63,6 +72,16 @@ impl AgentListHost {
     ) -> Result<FiniteCancelGrant<'a>> {
         self.finite_control_grant(authority, actor, site, "jobs_cancel")
             .map(FiniteCancelGrant)
+    }
+
+    pub fn finite_ack_grant<'a>(
+        &'a self,
+        authority: &ToolBindingAuthority,
+        actor: &'a PrincipalId,
+        site: &str,
+    ) -> Result<FiniteAckGrant<'a>> {
+        self.finite_control_grant(authority, actor, site, "jobs_ack")
+            .map(FiniteAckGrant)
     }
 
     pub fn finite_send_grant<'a>(
@@ -255,5 +274,169 @@ impl FiniteSendGrant<'_> {
                 )
             },
         )
+    }
+}
+
+/// A staged bounded page, still private until the Store authorizes its exact consumer.
+pub struct FiniteDeliveryIntent<'a> {
+    manager: &'a JobManager,
+    id: &'a str,
+    projected: Result<(StreamPage, StagedOutputRange)>,
+}
+
+impl FiniteDeliveryIntent<'_> {
+    pub fn deliver(self, scope: [u8; 32]) -> Result<StreamPage> {
+        let (page, range) = self.projected?;
+        self.manager
+            .deliver_output_to_consumer(self.id, range, scope, page.text.len())
+            .map_err(|error| match error {
+                OutputError::Capacity => Error::Limit("finite stream consumer limit reached"),
+                OutputError::InvalidOutput => {
+                    Error::Conflict("delivery must include the next contiguous consumer offset")
+                }
+                OutputError::Busy | OutputError::ReplayUnknown => {
+                    Error::Conflict("finite output transition is unavailable")
+                }
+                _ => UNAVAILABLE,
+            })?;
+        Ok(page)
+    }
+}
+
+/// One verified exact node; the Store supplies its authenticated consumer scope
+/// only for the original operation's fresh synchronous commit.
+pub struct FiniteAckIntent<'a> {
+    manager: &'a JobManager,
+    id: &'a str,
+    node: ConsumerOutputNode,
+    boundary: AckBoundary,
+}
+
+impl FiniteAckIntent<'_> {
+    pub fn commit(self, scope: [u8; 32]) -> Result<OutputAck> {
+        let effect = match self.boundary {
+            AckBoundary::Through { stream, through } => self.manager.acknowledge_consumer_output(
+                self.id,
+                &self.node,
+                crate::finite_job_read::output_stream(stream),
+                scope,
+                through.get(),
+            ),
+            AckBoundary::Finish {} => self
+                .manager
+                .finish_consumer_output(self.id, &self.node, scope),
+        };
+        match effect {
+            Ok(fact) | Err(OutputError::OutputAckCommitted(fact)) => Ok(fact),
+            Err(OutputError::Busy | OutputError::ReplayUnknown) => Err(Error::Conflict(
+                "finite output transition or terminal state unavailable",
+            )),
+            Err(OutputError::Poisoned) => Err(Error::Transport(
+                "finite output owner unavailable; inspect the original operation",
+            )),
+            Err(_) => Err(Error::Denied(
+                "finite output is outside the consumer's enrolled streams or delivered prefix",
+            )),
+        }
+    }
+}
+
+impl FiniteAckGrant<'_> {
+    fn with_output_authority<T>(
+        &self,
+        job: &PublishedJob<'_>,
+        controller: &AgentSessionController,
+        producers: &[ToolBindingSnapshot],
+        reader: Option<&ToolBindingSnapshot>,
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let control = &self.0;
+        let bindings: Vec<_> = std::iter::once(&control.binding)
+            .chain(reader)
+            .chain(producers)
+            .collect();
+        control
+            .runtime
+            .authority
+            .with_revalidated_bindings(control.actor, &bindings, || {
+                controller.with_bound_tool_commits(
+                    control.actor,
+                    control.route.binding(),
+                    &bindings,
+                    || control.with_publisher(job, |_| commit()),
+                )
+            })
+    }
+
+    pub fn deliver(
+        self,
+        request: &ReadStreamRequest,
+        controller: &AgentSessionController,
+        verify: impl Fn(&FiniteJobProvenance) -> Result<()>,
+        release: impl FnOnce(FiniteDeliveryIntent<'_>) -> Result<StreamPage>,
+    ) -> Result<StreamPage> {
+        if !request.target.is_node() {
+            return Err(Error::Protocol(
+                "credited delivery requires an exact finite node",
+            ));
+        }
+        request
+            .params()
+            .map_err(|_| Error::Limit("invalid finite stream page size"))?;
+        let control = &self.0;
+        let reader = control
+            .route
+            .finite_stream_grant(&control.runtime.authority, control.actor)?;
+        let job = control.published(&request.target, &verify)?;
+        let producers = job.host.capture_payload_bindings(control.actor, &job.id)?;
+        // Stage the exact response after preflight. No range, page error, enrollment
+        // or credit is released until all original authorities are checked again.
+        self.with_output_authority(&job, controller, &producers, Some(&reader), || Ok(()))?;
+        let projected = control
+            .route
+            .project_stream(&job.host, &job.id, job.node, request);
+        let provenance = job
+            .host
+            .finite_job_provenance(&job.id)
+            .map_err(|_| UNAVAILABLE)?;
+        if !job.host.payload_authorized(control.actor, &job.id) {
+            return Err(UNAVAILABLE);
+        }
+        verify(&provenance)?;
+        self.with_output_authority(&job, controller, &producers, Some(&reader), || {
+            release(FiniteDeliveryIntent {
+                manager: job.host.manager(),
+                id: &job.id,
+                projected,
+            })
+        })
+    }
+
+    pub fn ack<T>(
+        self,
+        request: &AckNodeRequest,
+        controller: &AgentSessionController,
+        verify: impl FnOnce(&FiniteJobProvenance) -> Result<()>,
+        record: impl FnOnce(FiniteAckIntent<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let control = &self.0;
+        let job = control.published(&request.node, verify)?;
+        let coordinate = job
+            .node
+            .ok_or(Error::Protocol("finite ACK requires an exact node"))?;
+        let node = job
+            .host
+            .manager()
+            .consumer_output_node(&job.id, coordinate)
+            .map_err(|_| UNAVAILABLE)?;
+        let producers = job.host.capture_payload_bindings(control.actor, &job.id)?;
+        self.with_output_authority(&job, controller, &producers, None, || {
+            record(FiniteAckIntent {
+                manager: job.host.manager(),
+                id: &job.id,
+                node,
+                boundary: request.boundary,
+            })
+        })
     }
 }

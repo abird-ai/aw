@@ -2344,6 +2344,107 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         })
     }
 
+    fn supports_finite_ack(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+    ) -> bool {
+        self.supports_finite_control(store, context, |host, owner, authority| {
+            let (actor, _, _, site, _) = owner.bound_peer_scope();
+            host.finite_ack_grant(authority, actor, site).is_ok()
+                && owner
+                    .require_model_tool_grant("jobs_ack", &ToolEffect::Control)
+                    .is_ok()
+        })
+    }
+
+    fn ack_finite_job(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        request: &aw_control::job_contracts::payload::AckNodeRequest,
+        key: &aw_control::OperationKey,
+        stop: &aw_agent_core::CancellationToken,
+    ) -> Result<aw_control::OperationReceipt<aw_control::job_contracts::payload::AckReceipt>> {
+        let caller = context.caller();
+        let origin = context.current_agent_ref();
+        let turn = aw_control::TurnRef::new(request.node.parent_turn_ref())
+            .map_err(|_| FINITE_UNAVAILABLE)?;
+        let publication = self.own_finite_publication(store, context, &turn, stop)?;
+        let (_, _, _, site, epoch) = publication.owner.bound_peer_scope();
+        let authority = store.finite_output_authority(caller, origin, &request.node)?;
+        let grant = publication
+            .host
+            .finite_ack_grant(&publication.authority, caller, site)?;
+        grant.ack(
+            request,
+            publication.owner.bound_tool_controller(),
+            |provenance| publication.verify(provenance).map_err(private_finite_host),
+            |intent| {
+                if stop.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                match store.finite_ack_claim(
+                    caller,
+                    origin,
+                    key,
+                    request,
+                    epoch,
+                    self.root_pages.generation(),
+                    authority,
+                )? {
+                    aw_store::FiniteAckClaim::Replay(receipt) => Ok(receipt),
+                    aw_store::FiniteAckClaim::Fresh(claim) => claim.apply(|scope| {
+                        if stop.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        intent.commit(scope)
+                    }),
+                }
+            },
+        )
+    }
+
+    fn deliver_finite_stream(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        request: &aw_control::ReadStreamRequest,
+        stop: &aw_agent_core::CancellationToken,
+    ) -> Result<aw_control::StreamPage> {
+        let caller = context.caller();
+        let origin = context.current_agent_ref();
+        let turn = aw_control::TurnRef::new(request.target.parent_turn_ref())
+            .map_err(|_| FINITE_UNAVAILABLE)?;
+        let publication = self.own_finite_publication(store, context, &turn, stop)?;
+        let (_, _, _, site, epoch) = publication.owner.bound_peer_scope();
+        let authority = store.finite_output_authority(caller, origin, &request.target)?;
+        let grant = publication
+            .host
+            .finite_ack_grant(&publication.authority, caller, site)?;
+        grant.deliver(
+            request,
+            publication.owner.bound_tool_controller(),
+            |provenance| publication.verify(provenance).map_err(private_finite_host),
+            |intent| {
+                store.with_finite_output_consumer(
+                    caller,
+                    origin,
+                    &request.target,
+                    epoch,
+                    self.root_pages.generation(),
+                    authority,
+                    |scope| {
+                        if stop.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        intent.deliver(scope)
+                    },
+                )
+            },
+        )
+    }
+
     fn supports_finite_stream_read(
         &self,
         store: &SessionStore,

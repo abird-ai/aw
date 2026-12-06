@@ -226,12 +226,12 @@ pub struct FiniteJobView {
 }
 
 impl FiniteJobView {
-    /// Address one Graph node, numbered from one through the snapshot's total.
-    /// Read a Process stream directly using its Job ref.
+    /// Address one exact node for stream delivery and ACK. A Process has node 1;
+    /// its root still addresses the Process directly for inspection and stdin.
     pub fn node(&self, coordinate: u32) -> Result<FiniteRef, ValidationError> {
         use crate::execution_ref::NodeCoordinate;
-        let invalid = ValidationError("expected a coordinate within the finite Graph");
-        if self.kind != FiniteJobKind::Graph || coordinate > self.total {
+        let invalid = ValidationError("expected a coordinate within the finite Job");
+        if coordinate > self.total || self.kind == FiniteJobKind::Process && coordinate != 1 {
             return Err(invalid);
         }
         let coordinate = NodeCoordinate::new(coordinate).map_err(|_| invalid)?;

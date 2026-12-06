@@ -104,6 +104,29 @@ The offset and limit count raw bytes. Pages hold exact UTF-8 text, up to 16 KiB 
 
 Use `next_offset` to continue through currently retained bytes. If it is absent and `writer_finished` is false, more output can arrive at `offset + text.len()`. Save your offset after processing the page. Retrying the same range reads retained output again, subject to current access and retention. Portable reads leave the producer’s delivery and acknowledgement credits untouched.
 
+## Acknowledge output after processing it
+
+When the host advertises both `jobs.read` and `jobs.ack`, use `jobs_read_for_ack` to enroll this consumer on one node stream. Select `job.node(1)?` for a Process or the desired one-based coordinate for a Graph. Delivery starts at byte zero. A later read can overlap a previously delivered page or start at its end. A gap is refused. Ordinary `jobs_read` remains available for inspecting any retained byte range.
+
+```rust
+use aw_client::contracts::{AckBoundary, AckNodeRequest, ReadStreamRequest, Stream};
+
+let node = job.node(1)?;
+let page = client.jobs_read_for_ack(ReadStreamRequest {
+    target: node.clone(), view: Stream::Stdout, offset: 0.into(), limit: 4096,
+}).await?;
+let through = page.offset.get() + page.text.len() as u64;
+
+// Process the page and save the offset and ACK key in your application first.
+let receipt = client.jobs_ack(ack_key.clone(), AckNodeRequest {
+    node, boundary: AckBoundary::Through { stream: Stream::Stdout, through: through.into() },
+}).await?;
+```
+
+After losing a page reply, read the same offset again while the output is retained. After losing an ACK reply, call `operations.get` with the saved key. Attached Rust and MCP share a consumer when the Store and its restore generation, the authenticated user and principal, and the Agent origin match. A new connection with that identity can resume its credit. The native producer and other output owners keep their own acknowledgements.
+
+`AckBoundary::Finish {}` explicitly discards any unread remainder of **this consumer’s enrolled streams on a terminal node**. Use a separate key for that decision. In an applied receipt, `changed` reports whether the acknowledgement advanced and `released` reports whether the selected output was physically released. Other owners can keep it retained. If native cleanup fails after the acknowledgement advances, the receipt records that advance with `released: false`. A rejected claim can return `failed`; an interrupted claim can stay `unknown` and its key prevents a second dispatch.
+
 ## Prepare two native revisions from one installation
 
 Include both exact bindings in the inventory passed to `FrozenComponents::from_resolved`
@@ -136,6 +159,8 @@ Discover the capabilities of the bound host with `system.describe`. MCP defaults
 | Read current Agent, Turn, durable source or finite Job state | `jobs_get(target)` | `aw_jobs_get` | `jobs_get({ref})` |
 | Wait for that snapshot to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get({ref, after, wait_ms})` | Agent, Turn or durable source: `jobs_get({ref, after, wait_ms})`. Native finite Jobs: `jobs_get({ref, rev, wait_ms})`. |
 | Read retained Process or Graph-node output | `jobs_read(ReadStreamRequest { target, view, offset, limit })` | `aw_jobs_read({ref, view, offset, limit})` | `jobs_read({ref, view, offset, limit})` |
+| Deliver an exact node page for later ACK | `jobs_read_for_ack(request)` | `aw_jobs_read({ref, view, offset, limit, for_ack: true})` | `jobs_read({ref, view, offset, limit})` credits the native consumer |
+| Acknowledge a delivered prefix or finish a terminal node | `jobs_ack(key, AckNodeRequest { node, boundary })` | `aw_jobs_ack({ref, boundary, operation_key})` | `jobs_ack({ref, view, offset})` for Through, `jobs_ack({ref})` for Finish |
 | Write text or EOF to a Process or interactive Graph node | `jobs_send(key, SendJobRequest::Process { target, input, rev })` | `aw_jobs_send({mode: "process", ref, input, operation_key})` | `jobs_send({ref, input: {text}})` or `jobs_send({ref, input: {eof: true}})` |
 | Cancel an exact Turn, a durable source, or a listed Process or Graph | `jobs_cancel(key, request)` | `aw_jobs_cancel` | `jobs_cancel({ref})` |
 | Read subsequent Event facts | `events_read(request)` | `aw_events_read` | `events_read({subject, after, limit, wait_ms})` |

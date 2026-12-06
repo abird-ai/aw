@@ -2530,6 +2530,48 @@ impl JobHost {
             .all(|plan| self.current_binding(actor, id, plan).is_some())
     }
 
+    /// Capture the exact grants sealed into every producing plan. The portable
+    /// output commit fences each distinct original tool alongside its read/ACK grants.
+    pub(crate) fn capture_payload_bindings(
+        &self,
+        actor: &PrincipalId,
+        id: &str,
+    ) -> Result<Vec<ToolBindingSnapshot>> {
+        let plans = self
+            .manager
+            .shared_plans(id)
+            .map_err(|_| Error::Denied("Job producer is unavailable"))?;
+        let mut bindings = BTreeMap::new();
+        if self.source_graph.is_some()
+            && self
+                .manager
+                .task_binding(id)
+                .map_err(|_| Error::Denied("Job producer is unavailable"))?
+                .effect
+                == aw_tools::ToolEffect::Control
+        {
+            // A source Graph seals the constructor together with every peer.
+            // Capture it before checking those seals and keep it through commit.
+            bindings.insert("batch", self.graph_constructor(actor)?);
+        }
+        for plan in plans.iter() {
+            let current = self
+                .current_binding(actor, id, plan)
+                .ok_or(Error::Denied("Original Job producer is unavailable"))?;
+            use std::collections::btree_map::Entry;
+            match bindings.entry(plan.tool().name()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(current);
+                }
+                Entry::Occupied(entry) if entry.get() != &current => {
+                    return Err(Error::Denied("Original Job producer changed"))
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        Ok(bindings.into_values().collect())
+    }
+
     fn transition_sequence(&self, id: &str) -> Result<u64> {
         self.manager
             .current_sequence(id)

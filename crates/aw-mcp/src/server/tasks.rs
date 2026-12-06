@@ -85,7 +85,7 @@ impl Snapshot {
                 let response =
                     Response::success(internal_id(), ResultValue::AgentsSend(self.send.receipt));
                 let CallToolResponse::Complete(result) =
-                    project_response(Method::AgentsSend, response)
+                    project_response(Method::AgentsSend.is_mutating(), response)
                 else {
                     return Err(internal());
                 };
@@ -145,7 +145,7 @@ where
         stop: &CancellationToken,
     ) -> CallToolResponse {
         let Outcome::Result(ResultValue::AgentsSend(receipt)) = &response.outcome else {
-            return project_response(Method::AgentsSend, response);
+            return project_response(Method::AgentsSend.is_mutating(), response);
         };
         // Re-read durable custody with fresh authority before disclosing any handle.
         match self.submission(&receipt.request_id, Some(key), stop).await {

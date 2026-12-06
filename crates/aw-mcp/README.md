@@ -16,7 +16,7 @@ aw mcp serve --stdio --mcp-profile tasks --session-id SESSION_ID
 ```
 
 The command accepts AW's existing provider and local target options and requires
-durable SQLite state. `--stdio` is explicit; `work` is the default profile. It selects discovery, Agent get/send, Jobs list/get/read/send/cancel, Events and receipt lookup, subject to host capabilities.
+durable SQLite state. `--stdio` is explicit; `work` is the default profile. It selects discovery, Agent get/send, Jobs list/get/read/send/cancel/ack, Events and receipt lookup, subject to host capabilities.
 Select `--mcp-profile harness` to add the available harness tools, or `--mcp-profile authoring` for every supported Control method. Stdout carries MCP messages and diagnostics use stderr. Existing
 MCP-client inspection commands remain separate.
 
@@ -207,6 +207,8 @@ Its returned Job ref is accepted by `aw_jobs_get` and `aw_jobs_cancel`.
 | `aw_jobs_list` | `jobs.list` | Read direct published finite Jobs of an exact Turn. Supply `ref`, `limit` (1–64) and an optional continuation `cursor`. |
 | `aw_jobs_get` | `jobs.get` | Read |
 | `aw_jobs_read` | `jobs.read` | Read one exact UTF-8 page of `stdout`, `stderr` or `result` for a Process or Graph node. Supply `ref`, `view`, a decimal byte `offset` and a byte `limit` (1–16384). |
+| `aw_jobs_send` | `jobs.send` | Keyed UTF-8 text or EOF for an interactive Process or Graph node. |
+| `aw_jobs_ack` | `jobs.ack` | Required operation key and exact node. Choose a delivered byte prefix or explicitly finish the consumer’s enrolled terminal streams. |
 | `aw_jobs_cancel` | `jobs.cancel` | Required operation key. Accepts a finite Process or Graph root on eligible Work, Harness and Authoring connections. |
 | `aw_operations_get` | `operations.get` | Lookup by original operation key |
 
@@ -327,6 +329,10 @@ an entered close future through settlement.
 `aw_jobs_get` accepts a canonical `ref`. Omit `after` for the current snapshot and its opaque `version`. Send that version as `after` to compare. Add `wait_ms` (up to 30000) to wait for a change. The response has `status` of `snapshot`, `unchanged` or `stale`. A stale version calls for a fresh baseline. The owner rechecks authority before returning a snapshot. For a listed Process or Graph, `value.kind` is `finite` and `value.job` carries its ref, kind, state, settlement and finished/total node counts. Intermediate changes may coalesce.
 
 For a Process, pass the published Job ref directly to `aw_jobs_read`. For a Graph, append `/n:<coordinate>` to its Job ref, with coordinates from one through `total`. Select `result` for any node or `stdout` and `stderr` for a shell node. A page returns `text` and a `next_offset` when more retained bytes follow. At the retained end, use `writer_finished` to see whether the stream can grow and `truncated` to see whether bytes were lost. A page containing invalid UTF-8, including a split character, returns an error. Reading a page leaves it available for replay while retained.
+
+On Work, Harness or Authoring connections that export `aw_jobs_ack`, add `"for_ack":true` to `aw_jobs_read` to enroll and credit the authenticated consumer. Use an exact node ref, including `/n:1` for a Process. Start at offset zero and advance by the returned UTF-8 byte length. Repeating a delivered range is safe while retained. Inspect connections offer ordinary reads only.
+
+After processing eight bytes of stdout, for example, call `aw_jobs_ack` with `{"ref":"<node ref>","boundary":{"mode":"through","stream":"stdout","through":"8"},"operation_key":"processed-8"}`. To discard unread bytes across this consumer’s enrolled terminal streams, use `{"mode":"finish"}` and another key. `aw_operations_get` recovers the original ACK after disconnect or Job retirement. The `released` flag stays false while another owner retains output or if native cleanup fails after the acknowledgement advances.
 
 To enable live stdin for a local shell Agent on Unix, run `aw mcp serve --stdio --mcp-profile work --tools-mode full --tools-allow bash --tools-process-input`. Start the shell with `background: true` and `interactive: true`. For a Graph, put `background: true` on the Graph and `interactive: true` on its shell node. Work, Harness and Authoring export `aw_jobs_send` when the bound host advertises it. The flag grants `process.input` to the current Agent independently of its shell and Jobs tool selection.
 

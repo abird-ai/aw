@@ -263,6 +263,14 @@ where
             .is_some_and(|runtime| runtime.supports_finite_stream_read(&self.service.store, origin))
     }
 
+    /// Whether this origin can acknowledge newly delivered finite output.
+    pub fn supports_finite_ack(&self) -> bool {
+        self.has_persistent_store()
+            && self.finite_jobs.as_ref().is_some_and(|runtime| {
+                runtime.supports_finite_ack(&self.service.store, self.context())
+            })
+    }
+
     /// Whether the bound original Agent can send new Process input.
     pub fn supports_finite_send(&self) -> bool {
         self.has_persistent_store()
@@ -458,7 +466,14 @@ where
                 EffectState::NotStarted,
             ));
         }
-        if matches!(&request.call, Call::JobsRead(_))
+        if matches!(&request.call, Call::JobsReadDelivery(_)) && !self.supports_finite_ack() {
+            return Err(control_error(
+                ErrorCode::Unsupported,
+                "This origin has no bound finite output ACK capability.",
+                EffectState::NotStarted,
+            ));
+        }
+        if matches!(&request.call, Call::JobsRead(_) | Call::JobsReadDelivery(_))
             && !self.supports_finite_stream_read(context.origin)
         {
             return Err(control_error(
@@ -486,9 +501,9 @@ where
         result: std::result::Result<ResultValue, ControlError>,
         context: ScopedCall<'_>,
     ) -> Response {
-        let read = result.is_ok() && !request.method().is_mutating();
+        let read = result.is_ok() && !request.call.is_mutating();
         let effect_state = match &result {
-            Ok(_) if request.method().is_mutating() => EffectState::Accepted,
+            Ok(_) if request.call.is_mutating() => EffectState::Accepted,
             Ok(_) => EffectState::NotStarted,
             Err(error) => error.effect_state,
         };
@@ -627,6 +642,12 @@ where
                         .capabilities
                         .methods
                         .push(aw_control::Method::JobsList.as_str().into());
+                }
+                if self.supports_finite_ack() {
+                    description
+                        .capabilities
+                        .methods
+                        .push(aw_control::Method::JobsAck.as_str().into());
                 }
                 if self.supports_finite_send() {
                     description
@@ -952,6 +973,19 @@ where
                 .list(context, params)
                 .map(ResultValue::JobsList)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::JobsAck(params) => {
+                let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
+                self.jobs()
+                    .ack(context, key, params)
+                    .map(Box::new)
+                    .map(ResultValue::JobsAck)
+                    .map_err(|error| host_error(error, EffectState::Unknown))
+            }
+            Call::JobsReadDelivery(params) => self
+                .jobs()
+                .read_for_ack(context, params)
+                .map(ResultValue::JobsRead)
+                .map_err(|error| host_error(error, EffectState::Unknown)),
             Call::JobsRead(params) => self
                 .jobs()
                 .read(context, params)
@@ -1351,6 +1385,9 @@ fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control:
         }
         aw_store::HostOperationReceipt::Cancel { agent_ref, receipt } => {
             cancel_receipt(&agent_ref, receipt).map(aw_control::OperationView::JobsCancel)
+        }
+        aw_store::HostOperationReceipt::FiniteAck(receipt) => {
+            Ok(aw_control::OperationView::JobsAck(receipt))
         }
         aw_store::HostOperationReceipt::FiniteSend(receipt) => {
             Ok(aw_control::OperationView::JobsSend(receipt))

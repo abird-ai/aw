@@ -464,6 +464,42 @@ pub struct OutputPage {
     pub retained_bytes: u64,
 }
 
+/// Names the exact spool and byte range behind a staged page. Keeping the
+/// handle neither enrolls a consumer nor permits reading after retirement.
+pub struct StagedOutputRange {
+    output: Arc<Mutex<OwnedOutput>>,
+    coordinate: usize,
+    stream: OutputStream,
+    start: u64,
+    count: usize,
+}
+
+/// An exact exposed node pinned to its original manager admission.
+pub struct ConsumerOutputNode {
+    plans: Arc<[NodePlan]>,
+    coordinate: usize,
+}
+
+#[derive(Clone, Copy)]
+enum AckOwner<'a> {
+    Existing(OutputOwner),
+    Consumer(&'a ConsumerOutputNode, [u8; 32]),
+}
+
+impl AckOwner<'_> {
+    fn resolve(self, job: &ManagedJob) -> Result<OutputOwner, Error> {
+        match self {
+            Self::Existing(owner) => Ok(owner),
+            Self::Consumer(node, scope)
+                if job.visibility.is_exposed() && Arc::ptr_eq(&job.plans, &node.plans) =>
+            {
+                job.consumer_owner(scope)
+            }
+            Self::Consumer(_, _) => Err(Error::NotExposed),
+        }
+    }
+}
+
 /// Single raw stream addressing model shared by get/read and hosts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputPosition {
@@ -558,6 +594,17 @@ struct OwnerAck {
     /// Only the continuously delivered [0, delivered_through) prefix is ACKable.
     delivered_through: u64,
     delivered_once: bool,
+}
+
+impl OwnerAck {
+    fn mark_contiguous(&mut self, start: u64, end: u64) -> bool {
+        if start > self.delivered_through {
+            return false;
+        }
+        self.delivered_through = self.delivered_through.max(end);
+        self.delivered_once = true;
+        true
+    }
 }
 
 struct OwnedOutput {
@@ -710,21 +757,20 @@ impl OwnedOutput {
         start: u64,
         count: usize,
     ) -> Result<(), Error> {
+        let end = self.delivery_end(start, count)?;
+        let lease = self.owners.get_mut(&owner).ok_or(Error::InvalidOutput)?;
+        lease.mark_contiguous(start, end);
+        Ok(())
+    }
+
+    fn delivery_end(&self, start: u64, count: usize) -> Result<u64, Error> {
         if self.released {
             return Err(Error::OutputReleased);
         }
-        let end = start
+        start
             .checked_add(count as u64)
-            .ok_or(Error::InvalidOutput)?;
-        if end > self.spool.retained_bytes() {
-            return Err(Error::InvalidOutput);
-        }
-        let lease = self.owners.get_mut(&owner).ok_or(Error::InvalidOutput)?;
-        if start <= lease.delivered_through {
-            lease.delivered_through = lease.delivered_through.max(end);
-            lease.delivered_once = true;
-        }
-        Ok(())
+            .filter(|end| *end <= self.spool.retained_bytes())
+            .ok_or(Error::InvalidOutput)
     }
 
     fn read_page(&mut self, position: OutputPosition, limit: usize) -> Result<OutputPage, Error> {
@@ -1065,6 +1111,17 @@ struct ManagedJob {
 }
 
 impl ManagedJob {
+    fn consumer_owner(&self, scope: [u8; 32]) -> Result<OutputOwner, Error> {
+        if scope == [0; 32] {
+            return Err(Error::InvalidOutput);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"aw-tools-consumer-output-owner-v1\0");
+        hash.update(self.job.binding());
+        hash.update(scope);
+        OutputOwner::new(hash.finalize().into())
+    }
+
     #[cfg(feature = "async")]
     fn signal(&self) {
         self.change
@@ -2362,16 +2419,25 @@ impl JobManager {
     /// Derivation alone grants nothing: enroll_output_consumer must first
     /// register this owner against each currently retained stream.
     pub fn consumer_output_owner(&self, id: &str, scope: [u8; 32]) -> Result<OutputOwner, Error> {
-        if scope == [0; 32] {
-            return Err(Error::InvalidOutput);
-        }
         let state = self.state.lock().map_err(|_| Error::Poisoned)?;
         let managed = state.jobs.get(id).ok_or(Error::NotFound)?;
-        let mut hash = Sha256::new();
-        hash.update(b"aw-tools-consumer-output-owner-v1\0");
-        hash.update(managed.job.binding());
-        hash.update(scope);
-        OutputOwner::new(hash.finalize().into())
+        managed.consumer_owner(scope)
+    }
+
+    pub fn consumer_output_node(
+        &self,
+        id: &str,
+        coordinate: usize,
+    ) -> Result<ConsumerOutputNode, Error> {
+        self.with_exposed(id, |managed| {
+            if !(1..=managed.job.total()).contains(&coordinate) {
+                return Err(Error::InvalidOutput);
+            }
+            Ok(ConsumerOutputNode {
+                plans: managed.plans.clone(),
+                coordinate,
+            })
+        })?
     }
 
     pub fn task_result_owner(&self, id: &str, coordinate: usize) -> Result<OutputOwner, Error> {
@@ -2707,7 +2773,7 @@ impl JobManager {
         id: &str,
         coordinate: usize,
         stream: OutputStream,
-        commit: impl FnOnce(&mut OwnedOutput) -> Result<T, Error>,
+        commit: impl FnOnce(&ManagedJob, &mut OwnedOutput) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let state = self.state.lock().map_err(|_| Error::Poisoned)?;
         let managed = state.jobs.get(id).ok_or(Error::NotFound)?;
@@ -2725,7 +2791,7 @@ impl JobManager {
             .get(&(coordinate, stream))
             .ok_or(Error::OutputMissing)?;
         let mut output = handle.lock().map_err(|_| Error::Poisoned)?;
-        commit(&mut output)
+        commit(managed, &mut output)
     }
 
     fn insert_outputs<const N: usize>(
@@ -3199,7 +3265,7 @@ impl JobManager {
         owner: OutputOwner,
         keep: u64,
     ) -> Result<u64, Error> {
-        self.with_known_output_mutation(id, coordinate, stream, |output| {
+        self.with_known_output_mutation(id, coordinate, stream, |_, output| {
             if output.released {
                 return Err(Error::OutputReleased);
             }
@@ -3262,6 +3328,32 @@ impl JobManager {
         output.read_for_owner(owner, position, limit)
     }
 
+    /// Read privately and pin the existing stream identity for a possible later
+    /// credit. Final projection or authority failure simply drops the range.
+    pub fn stage_output_page_for_owner(
+        &self,
+        id: &str,
+        coordinate: usize,
+        stream: OutputStream,
+        owner: OutputOwner,
+        position: OutputPosition,
+        limit: usize,
+    ) -> Result<(OutputPage, StagedOutputRange), Error> {
+        let output = self.output_handle(id, coordinate, stream)?;
+        let page = output
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .read_for_owner(owner, position, limit)?;
+        let range = StagedOutputRange {
+            output,
+            coordinate,
+            stream,
+            start: page.offset,
+            count: page.bytes.len(),
+        };
+        Ok((page, range))
+    }
+
     pub fn output_page_for_owner(
         &self,
         id: &str,
@@ -3298,6 +3390,46 @@ impl JobManager {
         let output = self.output_handle(id, coordinate, stream)?;
         let mut output = output.lock().map_err(|_| Error::Poisoned)?;
         output.mark_delivered_for_owner(owner, start, count)
+    }
+
+    /// Enroll one authenticated consumer and credit only a contiguous, already
+    /// projected page. A gap, invalid page, full owner set or released stream
+    /// leaves every lease and watermark unchanged.
+    pub fn deliver_output_to_consumer(
+        &self,
+        id: &str,
+        range: StagedOutputRange,
+        scope: [u8; 32],
+        represented: usize,
+    ) -> Result<(), Error> {
+        self.with_exposed(id, |managed| {
+            if managed.transition_inflight.is_some() {
+                return Err(Error::Busy);
+            }
+            if managed.job.journal_ambiguous() {
+                return Err(Error::ReplayUnknown);
+            }
+            let current = managed
+                .outputs
+                .get(&(range.coordinate, range.stream))
+                .ok_or(Error::OutputMissing)?;
+            if !Arc::ptr_eq(current, &range.output) || represented > range.count {
+                return Err(Error::InvalidOutput);
+            }
+            let owner = managed.consumer_owner(scope)?;
+            let mut output = current.lock().map_err(|_| Error::Poisoned)?;
+            let end = output.delivery_end(range.start, represented)?;
+            let current = output.owners.get(&owner);
+            let mut next = current.copied().unwrap_or_default();
+            if !next.mark_contiguous(range.start, end) {
+                return Err(Error::InvalidOutput);
+            }
+            if current.is_none() && output.owners.len() >= 16 {
+                return Err(Error::Capacity);
+            }
+            output.owners.insert(owner, next);
+            Ok(())
+        })?
     }
 
     /// One combined byte budget for stdout and stderr of a Process node.
@@ -3399,8 +3531,36 @@ impl JobManager {
         view: Option<OutputStream>,
         owner: OutputOwner,
     ) -> Result<OutputAck, Error> {
+        self.finish_scoped_output(id, node, view, AckOwner::Existing(owner))
+    }
+
+    /// Finish only the streams this consumer enrolled on the exact terminal
+    /// node. Other stream owners, including the original producer, are untouched.
+    pub fn finish_consumer_output(
+        &self,
+        id: &str,
+        node: &ConsumerOutputNode,
+        scope: [u8; 32],
+    ) -> Result<OutputAck, Error> {
+        self.finish_scoped_output(
+            id,
+            Some(node.coordinate),
+            None,
+            AckOwner::Consumer(node, scope),
+        )
+    }
+
+    fn finish_scoped_output(
+        &self,
+        id: &str,
+        node: Option<usize>,
+        view: Option<OutputStream>,
+        owner: AckOwner,
+    ) -> Result<OutputAck, Error> {
         let state = self.state.lock().map_err(|_| Error::Poisoned)?;
         let managed = state.jobs.get(id).ok_or(Error::NotFound)?;
+        let enrolled_only = matches!(owner, AckOwner::Consumer(_, _));
+        let owner = owner.resolve(managed)?;
         if !managed.visibility.is_exposed() {
             return Err(Error::NotExposed);
         }
@@ -3441,7 +3601,7 @@ impl JobManager {
             // A settled Skip (or wholly output-free Graph) has nothing to
             // release. Finish is idempotent for an unqualified output scope;
             // an explicitly requested nonexistent stream remains invalid.
-            return if view.is_none() {
+            return if view.is_none() && !enrolled_only {
                 Ok(OutputAck {
                     changed: false,
                     released: true,
@@ -3456,6 +3616,12 @@ impl JobManager {
         let mut outputs = Vec::with_capacity(handles.len());
         for handle in &handles {
             outputs.push(handle.lock().map_err(|_| Error::Poisoned)?);
+        }
+        if enrolled_only {
+            outputs.retain(|output| output.owners.contains_key(&owner));
+            if outputs.is_empty() {
+                return Err(Error::InvalidOutput);
+            }
         }
         for output in &outputs {
             if !output.writer_finished {
@@ -3507,13 +3673,49 @@ impl JobManager {
         owner: OutputOwner,
         through: u64,
     ) -> Result<OutputAck, Error> {
-        self.with_known_output_mutation(id, coordinate, stream, |output| {
+        self.acknowledge_through(id, coordinate, stream, AckOwner::Existing(owner), through)
+    }
+
+    /// Through-ACK on this consumer's original node. Resolve its own lease and
+    /// check its delivery watermark under the same lock that protects expiry.
+    pub fn acknowledge_consumer_output(
+        &self,
+        id: &str,
+        node: &ConsumerOutputNode,
+        stream: OutputStream,
+        scope: [u8; 32],
+        through: u64,
+    ) -> Result<OutputAck, Error> {
+        self.acknowledge_through(
+            id,
+            node.coordinate,
+            stream,
+            AckOwner::Consumer(node, scope),
+            through,
+        )
+    }
+
+    fn acknowledge_through(
+        &self,
+        id: &str,
+        coordinate: usize,
+        stream: OutputStream,
+        owner: AckOwner,
+        through: u64,
+    ) -> Result<OutputAck, Error> {
+        self.with_known_output_mutation(id, coordinate, stream, |managed, output| {
+            let consumer = matches!(owner, AckOwner::Consumer(_, _));
+            let owner = owner.resolve(managed)?;
+            let current = output.owners.get(&owner).ok_or(Error::InvalidOutput)?;
+            // An explicit Finish can release unread bytes. Even after physical
+            // compaction a new consumer Through still needs its own delivery.
+            if (consumer || !output.released)
+                && (!current.delivered_once || through > current.delivered_through)
+            {
+                return Err(Error::InvalidOutput);
+            }
             if let Some(ack) = output.released_ack(owner, through)? {
                 return Ok(ack);
-            }
-            let current = output.owners.get(&owner).ok_or(Error::InvalidOutput)?;
-            if !current.delivered_once || through > current.delivered_through {
-                return Err(Error::InvalidOutput);
             }
             if current.acknowledged && through <= current.through {
                 return Ok(OutputAck {
@@ -3552,7 +3754,7 @@ impl JobManager {
         owner: OutputOwner,
         through: u64,
     ) -> Result<OutputAck, Error> {
-        self.with_known_output_mutation(id, coordinate, stream, |output| {
+        self.with_known_output_mutation(id, coordinate, stream, |_, output| {
             if let Some(ack) = output.released_ack(owner, through)? {
                 return Ok(ack);
             }
@@ -8068,6 +8270,59 @@ mod tests {
         assert!(producer_ack.changed && !producer_ack.released);
         assert_eq!(manager.spool_usage().unwrap().0, 12);
 
+        // The original owner has finished. Its retained bytes are still readable while
+        // other leases hold them; portable delivery never borrows that owner's watermark.
+        let scope = [0xC3; 32];
+        let node = manager.consumer_output_node("consumer-scope", 1).unwrap();
+        let reader = manager
+            .consumer_output_owner("consumer-scope", scope)
+            .unwrap();
+        let stage = |offset| {
+            manager
+                .stage_output_page_for_owner(
+                    "consumer-scope",
+                    1,
+                    OutputStream::Stdout,
+                    producer,
+                    OutputPosition::Absolute(offset),
+                    2,
+                )
+                .unwrap()
+                .1
+        };
+        assert_eq!(
+            manager.deliver_output_to_consumer("consumer-scope", stage(2), scope, 1),
+            Err(Error::InvalidOutput)
+        );
+        assert_eq!(
+            manager.finish_consumer_output("consumer-scope", &node, scope),
+            Err(Error::InvalidOutput)
+        );
+        manager
+            .deliver_output_to_consumer("consumer-scope", stage(0), scope, 2)
+            .unwrap();
+        assert_eq!(
+            manager.acknowledge_delivered_output(
+                "consumer-scope",
+                1,
+                OutputStream::Stdout,
+                reader,
+                3
+            ),
+            Err(Error::InvalidOutput)
+        );
+        assert_eq!(
+            manager.finish_consumer_output("consumer-scope", &node, scope),
+            Ok(OutputAck {
+                changed: true,
+                released: false
+            })
+        );
+        assert!(manager
+            .output_owner_state("consumer-scope", 1, OutputStream::Stderr, reader)
+            .is_err());
+
+        let prior_range = stage(0);
         let a_page = manager
             .output_page_for_owner("consumer-scope", 1, OutputStream::Stdout, alpha, 0, 6)
             .unwrap();
@@ -8117,6 +8372,29 @@ mod tests {
             .finish_output_for_owner("consumer-scope", None, None, beta)
             .unwrap();
         assert!(released.changed && released.released);
+        assert_eq!(
+            manager.acknowledge_consumer_output(
+                "consumer-scope",
+                &node,
+                OutputStream::Stdout,
+                scope,
+                3
+            ),
+            Err(Error::InvalidOutput)
+        );
+        assert_eq!(
+            manager.acknowledge_consumer_output(
+                "consumer-scope",
+                &node,
+                OutputStream::Stdout,
+                scope,
+                2
+            ),
+            Ok(OutputAck {
+                changed: false,
+                released: true
+            })
+        );
         assert_eq!(manager.spool_usage().unwrap().0, 0);
         assert_eq!(
             manager.enroll_output_consumer(
@@ -8129,6 +8407,52 @@ mod tests {
             ),
             Err(Error::OutputReleased),
             "released bytes are not resurrected by a later consumer"
+        );
+
+        // Even an exact re-admission with identical id, graph, epoch and bytes cannot
+        // turn a delayed page from the expired spool into delivery on its replacement.
+        let id = "consumer-scope";
+        let graph = manager.graph(id).unwrap();
+        let plans = manager.plans(id).unwrap();
+        manager.expire_terminal(id).unwrap();
+        manager
+            .admit_runtime(
+                graph,
+                plans,
+                RuntimeAdmission {
+                    id,
+                    runtime_session: "session",
+                    epoch: 1,
+                    admission_sequence: 1,
+                    width: 1,
+                    exposed: true,
+                },
+            )
+            .unwrap();
+        manager.claim(id, 1, true, 2, |_, _| Ok(())).unwrap();
+        manager
+            .attach_output_memory(id, 1, OutputStream::Stdout, [producer])
+            .unwrap();
+        manager
+            .output_writer(id, 1, OutputStream::Stdout)
+            .unwrap()
+            .append(b"abcdef")
+            .unwrap();
+        assert_eq!(
+            manager.deliver_output_to_consumer(id, prior_range, scope, 2),
+            Err(Error::InvalidOutput)
+        );
+        assert!(manager
+            .output_owner_state(id, 1, OutputStream::Stdout, reader)
+            .is_err());
+
+        assert_eq!(
+            manager.acknowledge_consumer_output(id, &node, OutputStream::Stdout, scope, 0),
+            Err(Error::NotExposed)
+        );
+        assert_eq!(
+            manager.finish_consumer_output(id, &node, scope),
+            Err(Error::NotExposed)
         );
 
         let (other_manager, _) = claimed_output_job("other-job", 128);

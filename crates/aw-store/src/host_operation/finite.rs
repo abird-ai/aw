@@ -1,13 +1,16 @@
 //! A finite mutation has one keyed claim. Prove its exact original publication
 //! and keep the current writer, Store ACL and disclosure fenced across handoff.
 use super::*;
-use aw_control::{FiniteRef, TurnRef};
-use rusqlite::Transaction;
+use aw_control::{
+    AgentRef, Disposition, FiniteRef, OperationKey, OperationReceipt, OperationRef, TurnRef,
+};
+use rusqlite::{Transaction, TransactionBehavior};
 
 pub(super) fn target<'a>(locator: &'a Locator, caller: &PrincipalId) -> Result<&'a FiniteRef> {
     let origin = match &locator.kind {
         HostOperationKind::FiniteCancel(origin) if !origin.target.is_node() => origin.as_ref(),
         HostOperationKind::FiniteSend(send) => &send.owner,
+        HostOperationKind::FiniteAck(ack) if ack.owner.target.is_node() => &ack.owner,
         _ => return Err(Error::Storage("invalid finite operation target")),
     };
     if &origin.actor != caller {
@@ -52,14 +55,17 @@ fn turn_disclosure(
     Ok(generation)
 }
 
-/// The exact caller, target and Store authority before waiting for the writer queue.
-pub struct FiniteSendAuthority {
+/// Captured View and Control of one exact finite target in the original Store.
+#[derive(PartialEq, Eq)]
+pub struct FiniteControlAuthority {
     caller: PrincipalId,
     reference: FiniteRef,
     scope: StoreScope,
     control: [u8; 32],
     disclosure: [u8; 32],
 }
+
+pub type FiniteSendAuthority = FiniteControlAuthority;
 
 impl SessionStore {
     pub fn finite_send_authority(
@@ -68,22 +74,103 @@ impl SessionStore {
         origin: &str,
         reference: &FiniteRef,
     ) -> Result<FiniteSendAuthority> {
-        if reference.agent_ref() != origin {
-            return Err(Error::Denied("Process input requires its original Agent"));
-        }
+        self.finite_control_authority(caller, origin, reference)
+    }
+
+    fn finite_control_authority(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        reference: &FiniteRef,
+    ) -> Result<FiniteControlAuthority> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
-        let (session, branch) = agent_owner::key_for_ref(&tx, origin)?;
+        let (session, branch) = finite_owner(&tx, origin, reference)?;
+        FiniteControlAuthority::capture(
+            &tx,
+            caller,
+            agent_owner::AgentKey::new(&session, &branch),
+            reference,
+        )
+    }
+
+    pub fn finite_output_authority(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        node: &FiniteRef,
+    ) -> Result<FiniteControlAuthority> {
+        if !node.is_node() {
+            return Err(Error::Protocol(
+                "consumer output requires an exact finite Node",
+            ));
+        }
+        self.finite_control_authority(caller, origin, node)
+    }
+
+    /// Final delivery of one fitted page under current Store authority. The native
+    /// owner retains the bytes and delivery watermark; this callback cannot re-enter SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_finite_output_consumer<T>(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        node: &FiniteRef,
+        epoch: u64,
+        generation: &str,
+        authority: FiniteControlAuthority,
+        deliver: impl FnOnce([u8; 32]) -> Result<T>,
+    ) -> Result<T> {
+        if !node.is_node() {
+            return Err(Error::Protocol(
+                "consumer output requires an exact finite Node",
+            ));
+        }
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let (session, branch) = finite_owner(&tx, origin, node)?;
         let owner = agent_owner::AgentKey::new(&session, &branch);
-        let control =
-            agent_owner::authorize_permission(&tx, caller, owner, AgentPermission::Control)?
-                .access_generation;
-        Ok(FiniteSendAuthority {
+        let current = FiniteControlAuthority::capture(&tx, caller, owner, node)?;
+        if current != authority {
+            return Err(Error::Denied("original finite delivery authority changed"));
+        }
+        crate::workspace_writer::verify_writer_epoch_for_session(&tx, &session, epoch)?;
+        verify_publication(&tx, caller, owner, node, epoch, generation)?;
+        let user =
+            user_for_principal(&tx, caller)?.ok_or(Error::Denied("finite consumer unavailable"))?;
+        deliver(consumer_scope(
+            &current.scope,
+            caller,
+            &user,
+            &session,
+            &branch,
+        ))
+    }
+}
+
+fn finite_owner(c: &Connection, origin: &str, reference: &FiniteRef) -> Result<(String, String)> {
+    if origin != reference.agent_ref() {
+        return Err(Error::Denied(
+            "finite operation requires its original Agent",
+        ));
+    }
+    agent_owner::key_for_ref(c, origin)
+}
+
+impl FiniteControlAuthority {
+    fn capture(
+        c: &Connection,
+        caller: &PrincipalId,
+        owner: agent_owner::AgentKey<'_>,
+        reference: &FiniteRef,
+    ) -> Result<Self> {
+        Ok(Self {
             caller: caller.clone(),
             reference: reference.clone(),
-            scope: StoreScope::load(&tx)?,
-            control,
-            disclosure: turn_disclosure(&tx, caller, owner, reference)?,
+            scope: StoreScope::load(c)?,
+            control: agent_owner::authorize_permission(c, caller, owner, AgentPermission::Control)?
+                .access_generation,
+            disclosure: turn_disclosure(c, caller, owner, reference)?,
         })
     }
 }
@@ -129,7 +216,7 @@ pub(super) struct FiniteFence {
     generation: String,
     scope: StoreScope,
     control_generation: [u8; 32],
-    input_disclosure: Option<[u8; 32]>,
+    prior_disclosure: Option<[u8; 32]>,
 }
 
 pub(super) enum Handoff<T> {
@@ -143,7 +230,7 @@ impl FiniteFence {
         op: &HostOperation,
         epoch: u64,
         generation: &str,
-        before_wait: Option<FiniteSendAuthority>,
+        admitted: Option<FiniteControlAuthority>,
     ) -> Result<Self> {
         let disclosure = authorize_receipt(tx, &op.caller, &op.origin_session, &op.locator)?;
         crate::workspace_writer::verify_writer_epoch_for_session(
@@ -153,7 +240,7 @@ impl FiniteFence {
         )?;
         let control_generation = Self::control_generation(tx, op, epoch, generation)?;
         let scope = StoreScope::load(tx)?;
-        if let Some(prior) = &before_wait {
+        if let Some(prior) = &admitted {
             if prior.caller != op.caller
                 || &prior.reference != target(&op.locator, &op.caller)?
                 || prior.scope != scope
@@ -169,7 +256,7 @@ impl FiniteFence {
             generation: generation.to_owned(),
             scope,
             control_generation,
-            input_disclosure: before_wait.map(|prior| prior.disclosure),
+            prior_disclosure: admitted.map(|prior| prior.disclosure),
         })
     }
 
@@ -183,19 +270,25 @@ impl FiniteFence {
         let owner = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
         let access =
             agent_owner::authorize_permission(tx, &op.caller, owner, AgentPermission::Control)?;
-        let binding = crate::agent_binding_unchecked(tx, owner.session, owner.branch)?;
-        let root = target(locator, &op.caller)?.root_ref();
-        let (publication, _) = crate::job_exposure::original_publication(
+        verify_publication(
             tx,
-            op.caller.as_str(),
-            &binding,
+            &op.caller,
+            owner,
+            target(locator, &op.caller)?,
+            epoch,
             generation,
-            root,
         )?;
-        if publication.writer_epoch != epoch {
-            return Err(Error::Conflict("original finite Job writer changed"));
-        }
         Ok(access.access_generation)
+    }
+
+    pub(super) fn output_consumer(&self, op: &HostOperation) -> [u8; 32] {
+        consumer_scope(
+            &self.scope,
+            &op.caller,
+            &op.locator.caller_user,
+            &op.origin_session,
+            &op.locator.origin_branch,
+        )
     }
 
     /// A retired writer cannot append a new outcome. The prior locator survives.
@@ -226,7 +319,7 @@ impl FiniteFence {
     ) -> Result<Handoff<T>> {
         self.check_custody(tx, op)?;
         match authorize_receipt(tx, &op.caller, &op.origin_session, &op.locator) {
-            Ok(current) if self.input_disclosure.is_some_and(|prior| prior != current) => {
+            Ok(current) if self.prior_disclosure.is_some_and(|prior| prior != current) => {
                 return Ok(Handoff::Refused(None))
             }
             Ok(_) => (),
@@ -248,6 +341,137 @@ impl FiniteFence {
                 Error::Denied(_) | Error::Conflict(_) | Error::BeforeDispatch(_) | Error::Cancelled,
             ) => Ok(Handoff::Refused(None)),
             Err(error) => Err(error),
+        }
+    }
+}
+
+fn verify_publication(
+    tx: &Transaction<'_>,
+    caller: &PrincipalId,
+    owner: agent_owner::AgentKey<'_>,
+    reference: &FiniteRef,
+    epoch: u64,
+    generation: &str,
+) -> Result<()> {
+    let binding = crate::agent_binding_unchecked(tx, owner.session, owner.branch)?;
+    let (publication, _) = crate::job_exposure::original_publication(
+        tx,
+        caller.as_str(),
+        &binding,
+        generation,
+        reference.root_ref(),
+    )?;
+    if publication.writer_epoch != epoch {
+        return Err(Error::Conflict("original finite Job writer changed"));
+    }
+    Ok(())
+}
+
+// Transport, request, operation key, Node and grant generation do not identify
+// the consumer. The original manager binds this scope to its own Job binding.
+fn consumer_scope(
+    scope: &StoreScope,
+    caller: &PrincipalId,
+    user: &str,
+    session: &str,
+    branch: &str,
+) -> [u8; 32] {
+    digest_parts(
+        b"aw-portable-output-consumer-v1\0",
+        &[
+            scope.id().as_str().as_bytes(),
+            &scope.restore_generation().to_be_bytes(),
+            caller.as_str().as_bytes(),
+            user.as_bytes(),
+            session.as_bytes(),
+            branch.as_bytes(),
+        ],
+    )
+    .into()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MutationOutcome<T> {
+    Failed,
+    Applied(T),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredOutcome<T> {
+    request_id: String,
+    outcome: MutationOutcome<T>,
+}
+
+pub(super) fn mutation_outcome<T: serde::de::DeserializeOwned>(
+    c: &Connection,
+    locator: &Locator,
+    action: &str,
+) -> Result<Option<MutationOutcome<T>>> {
+    let row = outcome_in::<StoredOutcome<T>>(c, locator, action)?;
+    if row
+        .as_ref()
+        .is_some_and(|row| row.request_id != locator.request_id)
+    {
+        return Err(Error::Storage("finite outcome differs from its locator"));
+    }
+    Ok(row.map(|r| r.outcome))
+}
+
+pub(super) fn project<T, V>(
+    target: &FiniteRef,
+    key: &OperationKey,
+    outcome: Option<MutationOutcome<T>>,
+    value: impl FnOnce(T) -> Result<V>,
+) -> Result<OperationReceipt<V>> {
+    let (disposition, value) = match outcome {
+        None => (Disposition::Unknown, None),
+        Some(MutationOutcome::Failed) => (Disposition::Failed, None),
+        Some(MutationOutcome::Applied(fact)) => (Disposition::Applied, Some(value(fact)?)),
+    };
+    Ok(OperationReceipt {
+        operation_ref: OperationRef {
+            origin_agent_ref: AgentRef::new(target.agent_ref())
+                .map_err(|_| Error::Storage("invalid original finite Agent"))?,
+            operation_key: key.clone(),
+        },
+        disposition,
+        value,
+        execution_ref: None,
+        observation: None,
+    })
+}
+
+pub(super) fn record_mutation<T: Serialize>(
+    tx: &Transaction<'_>,
+    op: &HostOperation,
+    action: &str,
+    outcome: &MutationOutcome<T>,
+) -> Result<()> {
+    record_outcome(
+        tx,
+        op,
+        action,
+        serde_json::json!({"request_id":op.locator.request_id,"outcome":outcome}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Send receipts written before ACK shared the same keyed fact envelope.
+    #[test]
+    fn published_process_input_outcomes_keep_their_storage_format() {
+        for outcome in [
+            serde_json::json!({"applied": 41}),
+            serde_json::json!("failed"),
+        ] {
+            let row = serde_json::json!({"request_id":"ho_original", "outcome":outcome});
+            let stored: StoredOutcome<u64> = serde_json::from_value(row).unwrap();
+            assert_eq!(stored.request_id, "ho_original");
+            assert_eq!(serde_json::to_value(stored.outcome).unwrap(), outcome);
         }
     }
 }

@@ -7,6 +7,7 @@
 
 use super::{Agents, InputOwner, InputRuntime, ScopedCall, Service};
 use aw_agent_core::{CancellationToken, Error, Result};
+use aw_control::job_contracts::payload::{AckNodeRequest, AckReceipt};
 use aw_control::{
     FiniteRef, GetJobRequest, JobSnapshot, JobTarget, JobVersion, OperationKey, OperationReceipt,
     ProcessInput, ReadStreamRequest, SendJobRequest, SendReceipt, StreamPage,
@@ -55,6 +56,34 @@ pub trait FiniteJobsRuntime: Send + Sync {
         subscribe: bool,
         stop: &CancellationToken,
     ) -> Result<(JobSnapshot, Option<tokio::sync::watch::Receiver<u64>>)>;
+
+    fn supports_finite_ack(&self, _store: &SessionStore, _context: super::CallContext<'_>) -> bool {
+        false
+    }
+
+    /// Acknowledge original delivery credit or finish an exact terminal Node.
+    fn ack_finite_job(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+        _request: &AckNodeRequest,
+        _key: &OperationKey,
+        _stop: &CancellationToken,
+    ) -> Result<OperationReceipt<AckReceipt>> {
+        Err(Error::Unavailable("no bound finite output ACK owner"))
+    }
+
+    /// Deliver a fitted UTF-8 page to this authenticated consumer. The original
+    /// manager records contiguous delivery, independently of ordinary inspection.
+    fn deliver_finite_stream(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+        _request: &ReadStreamRequest,
+        _stop: &CancellationToken,
+    ) -> Result<StreamPage> {
+        Err(Error::Unavailable("no bound finite output delivery owner"))
+    }
 
     fn supports_finite_send(
         &self,
@@ -252,6 +281,64 @@ impl Jobs<'_> {
                 .map_err(|_| Error::Storage("invalid original finite Job stream page"))?;
             Ok(page)
         })
+    }
+
+    /// Opt into a per-consumer retention lease and delivery credit on one exact Node.
+    pub fn read_for_ack<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &ReadStreamRequest,
+    ) -> Result<StreamPage> {
+        let call = context.into().enter()?;
+        if self.store.directory().is_none() {
+            return Err(Error::Unavailable(
+                "finite output delivery requires a persistent Store",
+            ));
+        }
+        if !request.target.is_node() {
+            return Err(Error::Protocol(
+                "finite output delivery requires an exact Node",
+            ));
+        }
+        request
+            .params()
+            .map_err(|_| Error::Protocol("invalid finite output delivery request"))?;
+        let stop = call.cancellation().cloned().unwrap_or_default();
+        let page =
+            self.finite_jobs()?
+                .deliver_finite_stream(self.store, call.origin, request, &stop)?;
+        page.validate_for(request).map_err(|_| {
+            Error::Transport("original finite output delivery cannot be represented")
+        })?;
+        Ok(page)
+    }
+
+    /// A keyed Through acknowledges only this consumer's delivered bytes. Finish
+    /// relinquishes its retained terminal output under the same original manager.
+    pub fn ack<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        key: &OperationKey,
+        request: &AckNodeRequest,
+    ) -> Result<OperationReceipt<AckReceipt>> {
+        let call = context.into().enter()?;
+        let origin = call.origin;
+        if self.store.directory().is_none() {
+            return Err(Error::Unavailable(
+                "portable finite ACK requires a persistent Store",
+            ));
+        }
+        if let Some(receipt) =
+            self.store
+                .finite_ack_replay(origin.caller, origin.current_agent_ref, key, request)?
+        {
+            call.check()?;
+            return Ok(receipt);
+        }
+        call.check()?;
+        let stop = call.cancellation().cloned().unwrap_or_default();
+        self.finite_jobs()?
+            .ack_finite_job(self.store, origin, request, key, &stop)
     }
 
     /// Current state of a canonical Agent, Turn, source or live finite Job,

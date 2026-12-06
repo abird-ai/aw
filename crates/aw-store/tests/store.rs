@@ -2976,6 +2976,105 @@ async fn host_turn_children_recheck_origin_target_and_publication_before_disclos
     );
 }
 
+#[tokio::test]
+async fn finite_ack_keys_recover_original_consumer_watermarks_after_writer_loss() {
+    use aw_control::{
+        job_contracts::payload::{AckBoundary, AckNodeRequest, Stream},
+        Disposition, FiniteRef, OperationKey,
+    };
+    use aw_store_api::SessionBackend as _;
+
+    let (store, session, branch, mut agent, _) = setup();
+    agent
+        .prompt("graph", pending::<()>(), |_| Ok(()))
+        .await
+        .unwrap();
+    let actor = agent.actor();
+    let binding = store.agent_binding(actor, &session.id, &branch.id).unwrap();
+    let owner = turn_children_owner(&binding);
+    let origin = owner.canonical_ref();
+    let root = format!("{origin}/t:1/j:pipe");
+    store
+        .finite_job_exposure_reserve(actor, &binding, "consumer", &root, 8)
+        .unwrap();
+    store
+        .finite_job_exposure_publish(actor, &binding, "consumer", &root)
+        .unwrap();
+    let node = FiniteRef::try_from(format!("{root}/n:1")).unwrap();
+    let epoch = store
+        .workspace_writer(actor, None, &session.workspace_id)
+        .unwrap()
+        .writer_epoch;
+    let authority = || store.finite_output_authority(actor, origin, &node).unwrap();
+    let scope = store
+        .with_finite_output_consumer(actor, origin, &node, epoch, "consumer", authority(), Ok)
+        .unwrap();
+    let through = AckNodeRequest {
+        node: node.clone(),
+        boundary: AckBoundary::Through {
+            stream: Stream::Stdout,
+            through: 3u64.into(),
+        },
+    };
+    let finish = AckNodeRequest {
+        node: node.clone(),
+        boundary: AckBoundary::Finish {},
+    };
+    let claim = |key, request| {
+        store
+            .finite_ack_claim(actor, origin, key, request, epoch, "consumer", authority())
+            .unwrap()
+    };
+    let accepted = OperationKey::new("accepted-prefix").unwrap();
+    let FiniteAckClaim::Fresh(fresh) = claim(&accepted, &through) else {
+        panic!("expected original claim")
+    };
+    let stored = fresh
+        .apply(|consumer| {
+            assert_eq!(consumer, scope);
+            Ok(aw_tools::filesystem::job_manager::OutputAck {
+                changed: true,
+                released: false,
+            })
+        })
+        .unwrap();
+    assert_eq!(stored.disposition, Disposition::Applied);
+    assert_eq!(
+        store
+            .host_operation_get(actor, origin, accepted.as_str())
+            .unwrap(),
+        Some(HostOperationReceipt::FiniteAck(Box::new(stored)))
+    );
+    assert!(matches!(
+        store.finite_ack_replay(actor, origin, &accepted, &finish),
+        Err(Error::Conflict(_))
+    ));
+
+    let lost = OperationKey::new("interrupted-finish").unwrap();
+    let FiniteAckClaim::Fresh(prepared) = claim(&lost, &finish) else {
+        panic!("expected a different original claim")
+    };
+    // Retire the admitted writer between durable claim and native ACK.
+    store
+        .failover_workspace_writer(
+            actor,
+            None,
+            &session.workspace_id,
+            epoch,
+            &routed_writer_peer(&store, actor),
+            "test_transfer",
+        )
+        .unwrap();
+    assert!(prepared
+        .apply(|_| panic!("retired writer committed an ACK"))
+        .is_err());
+    let FiniteAckClaim::Replay(recovered) = claim(&lost, &finish) else {
+        panic!("uncertain Finish was readmitted")
+    };
+    assert_eq!(recovered.disposition, Disposition::Unknown);
+    assert_eq!(recovered.value, None);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn interrupted_graph_node_input_reopens_without_redelivery_or_stored_stdin() {

@@ -29,19 +29,19 @@ pub use run::{AgentRun, RunWait};
 
 use crate::{Error, Result};
 use aw_control::{
-    ActivateHarnessRequest, AddInputsRequest, AgentAccessView, AgentPage, AgentRef, AgentView,
-    Call, CancelJobRequest, CancelReceipt, CloseAgentRequest, CreateAgentRequest,
-    DeleteInputsRequest, DescribeRequest, DiffHarnessRequest, DiffHarnessResult, EditAgentRequest,
-    EditInputRequest, GetAgentRequest, GetHarnessRequest, GetJobRequest, GetOperationRequest,
-    HarnessActivationReceipt, HarnessPage, HarnessPrepareReceipt, HarnessRevision,
-    HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission, InputText,
-    JobSnapshot, ListAgentAccessRequest, ListAgentsRequest, ListChildrenRequest,
-    ListHarnessesRequest, ListInputsRequest, ListSandboxesRequest, OperationKey, OperationLookup,
-    OperationReceipt, OperationRef, OperationView, Outcome, ProcessInput, ProjectRef,
-    ReadInputRequest, ReadStreamRequest, Request, RequestId, Response, ResultValue, SandboxPage,
-    SendInputsRequest, SendJobRequest, SendReceipt, SendTextRequest, SetAgentAccessRequest,
-    SetAgentAdmissionRequest, StreamPage, SystemDescription, TurnChildren, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES,
+    AckNodeRequest, AckReceipt, ActivateHarnessRequest, AddInputsRequest, AgentAccessView,
+    AgentPage, AgentRef, AgentView, Call, CancelJobRequest, CancelReceipt, CloseAgentRequest,
+    CreateAgentRequest, DeleteInputsRequest, DescribeRequest, DiffHarnessRequest,
+    DiffHarnessResult, EditAgentRequest, EditInputRequest, GetAgentRequest, GetHarnessRequest,
+    GetJobRequest, GetOperationRequest, HarnessActivationReceipt, HarnessPage,
+    HarnessPrepareReceipt, HarnessRevision, HarnessRevisionRef, InputMutationReceipt,
+    InputPlanView, InputSubmission, InputText, JobSnapshot, ListAgentAccessRequest,
+    ListAgentsRequest, ListChildrenRequest, ListHarnessesRequest, ListInputsRequest,
+    ListSandboxesRequest, OperationKey, OperationLookup, OperationReceipt, OperationRef,
+    OperationView, Outcome, ProcessInput, ProjectRef, ReadInputRequest, ReadStreamRequest, Request,
+    RequestId, Response, ResultValue, SandboxPage, SendInputsRequest, SendJobRequest, SendReceipt,
+    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, StreamPage,
+    SystemDescription, TurnChildren, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -473,8 +473,39 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     /// Offsets and limits count bytes. A null next offset reaches the retained
     /// end; an active writer may append more. Reads do not acknowledge output.
     pub async fn jobs_read(&mut self, request: ReadStreamRequest) -> Result<StreamPage> {
-        match self.call(Call::JobsRead(request), None).await? {
+        self.stream_page(Call::JobsRead(request)).await
+    }
+
+    /// Enroll this authenticated consumer on a node stream and deliver a contiguous UTF-8 page.
+    /// Repeat the same absolute offset after a lost reply. Acknowledgement is explicit.
+    pub async fn jobs_read_for_ack(&mut self, request: ReadStreamRequest) -> Result<StreamPage> {
+        if !self
+            .description
+            .capabilities
+            .supports(aw_control::Method::JobsAck)
+        {
+            return Err(Error::Protocol(
+                "owner does not advertise finite output ACK",
+            ));
+        }
+        self.stream_page(Call::JobsReadDelivery(request)).await
+    }
+
+    async fn stream_page(&mut self, call: Call) -> Result<StreamPage> {
+        match self.call(call, None).await? {
             ResultValue::JobsRead(page) => Ok(page),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Acknowledge this consumer's delivered prefix or finish its terminal node streams.
+    pub async fn jobs_ack(
+        &mut self,
+        key: OperationKey,
+        request: AckNodeRequest,
+    ) -> Result<OperationReceipt<AckReceipt>> {
+        match self.call(Call::JobsAck(request), Some(key)).await? {
+            ResultValue::JobsAck(receipt) => Ok(*receipt),
             _ => self.unexpected_result(),
         }
     }
@@ -674,6 +705,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         // can read another authorized Agent's revision; a prepare receipt cannot.
         let origin = &self.description.origin_agent_ref;
         let scope_matches = match (&request.call, &response.outcome) {
+            (_, Outcome::Result(ResultValue::JobsAck(receipt))) => {
+                &receipt.operation_ref.origin_agent_ref == origin
+            }
             (_, Outcome::Result(ResultValue::JobsSend(receipt))) => {
                 &receipt.operation_ref.origin_agent_ref == origin
             }
@@ -701,9 +735,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                 Some(OperationView::HarnessesPrepare(receipt)) => {
                     &receipt.scope_agent_ref == origin
                 }
-                Some(OperationView::JobsSend(receipt)) => {
-                    &receipt.operation_ref.origin_agent_ref == origin
-                }
+                Some(view) => view
+                    .operation_ref()
+                    .is_none_or(|r| &r.origin_agent_ref == origin),
                 _ => true,
             },
             _ => true,

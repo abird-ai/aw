@@ -49,8 +49,9 @@ use crate::events::{
 };
 pub use crate::finite_job::{FiniteJobKind, FiniteJobState};
 pub use crate::job_contracts::payload::{
-    FiniteRef, ListChildrenRequest, ProcessInput, ProcessInputKind, ReadStreamRequest,
-    SendJobRequest, SendReceipt, Stream, StreamPage, TurnChildren,
+    AckBoundary, AckNodeRequest, AckReceipt, FiniteRef, ListChildrenRequest, ProcessInput,
+    ProcessInputKind, ReadStreamRequest, SendJobRequest, SendReceipt, Stream, StreamPage,
+    TurnChildren,
 };
 use crate::sources::{AlarmRequest, SourceCondition, SourceJobRegistration, WatchFileRequest};
 use crate::OperationReceipt;
@@ -107,6 +108,8 @@ pub enum Method {
     JobsGet,
     #[serde(rename = "jobs.read")]
     JobsRead,
+    #[serde(rename = "jobs.ack")]
+    JobsAck,
     #[serde(rename = "jobs.send")]
     JobsSend,
     #[serde(rename = "jobs.cancel")]
@@ -138,7 +141,7 @@ pub enum Method {
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Alarm,
         Self::FsWatch,
         Self::EventsRead,
@@ -157,6 +160,7 @@ impl Method {
         Self::AgentsSend,
         Self::JobsList,
         Self::JobsGet,
+        Self::JobsAck,
         Self::JobsSend,
         Self::JobsRead,
         Self::JobsCancel,
@@ -194,6 +198,7 @@ impl Method {
             Self::AgentsSend => "agents.send",
             Self::JobsList => "jobs.list",
             Self::JobsGet => "jobs.get",
+            Self::JobsAck => "jobs.ack",
             Self::JobsSend => "jobs.send",
             Self::JobsRead => "jobs.read",
             Self::JobsCancel => "jobs.cancel",
@@ -216,6 +221,7 @@ impl Method {
             self,
             Self::AgentsSend
                 | Self::AgentsCreate
+                | Self::JobsAck
                 | Self::JobsSend
                 | Self::JobsCancel
                 | Self::EventsSubscribe
@@ -240,6 +246,7 @@ impl Method {
             self,
             Self::AgentsSend
                 | Self::AgentsCreate
+                | Self::JobsAck
                 | Self::JobsSend
                 | Self::JobsCancel
                 | Self::EventsSubscribe
@@ -555,6 +562,9 @@ pub enum Call {
     JobsGet(GetJobRequest),
     JobsSend(SendJobRequest),
     JobsRead(ReadStreamRequest),
+    /// The same jobs.read method with explicit delivery to the authenticated output consumer.
+    JobsReadDelivery(ReadStreamRequest),
+    JobsAck(AckNodeRequest),
     JobsCancel(CancelJobRequest),
     OperationsGet(GetOperationRequest),
     InputsList(ListInputsRequest),
@@ -570,6 +580,26 @@ pub enum Call {
     HarnessesDiff(DiffHarnessRequest),
     HarnessesActivate(ActivateHarnessRequest),
 }
+/// Keep the existing Rust page request and strict wire fields for both read profiles.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamReadParams<T> {
+    #[serde(flatten)]
+    page: T,
+    #[serde(default, deserialize_with = "explicit_delivery")]
+    for_ack: bool,
+}
+
+fn explicit_delivery<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom(
+            "omit for_ack for an inspection read",
+        ))
+    }
+}
+
 impl Call {
     /// Decode the original typed parameters without normalizing duplicate fields.
     /// This checks shape and checked values; use [`Request::new`] to validate
@@ -599,7 +629,15 @@ impl Call {
             Method::JobsList => Self::JobsList(serde_json::from_str(params)?),
             Method::JobsGet => Self::JobsGet(serde_json::from_str(params)?),
             Method::JobsSend => Self::JobsSend(serde_json::from_str(params)?),
-            Method::JobsRead => Self::JobsRead(serde_json::from_str(params)?),
+            Method::JobsRead => {
+                let read: StreamReadParams<ReadStreamRequest> = serde_json::from_str(params)?;
+                if read.for_ack {
+                    Self::JobsReadDelivery(read.page)
+                } else {
+                    Self::JobsRead(read.page)
+                }
+            }
+            Method::JobsAck => Self::JobsAck(serde_json::from_str(params)?),
             Method::JobsCancel => Self::JobsCancel(serde_json::from_str(params)?),
             Method::OperationsGet => Self::OperationsGet(serde_json::from_str(params)?),
             Method::InputsList => Self::InputsList(serde_json::from_str(params)?),
@@ -614,6 +652,11 @@ impl Call {
             Method::HarnessesDiff => Self::HarnessesDiff(serde_json::from_str(params)?),
             Method::HarnessesActivate => Self::HarnessesActivate(serde_json::from_str(params)?),
         })
+    }
+
+    /// Delivery reads enroll a consumer and record credit under the jobs.read method.
+    pub fn is_mutating(&self) -> bool {
+        matches!(self, Self::JobsReadDelivery(_)) || self.method().is_mutating()
     }
 
     pub fn method(&self) -> Method {
@@ -631,7 +674,8 @@ impl Call {
             Self::JobsList(_) => Method::JobsList,
             Self::JobsGet(_) => Method::JobsGet,
             Self::JobsSend(_) => Method::JobsSend,
-            Self::JobsRead(_) => Method::JobsRead,
+            Self::JobsRead(_) | Self::JobsReadDelivery(_) => Method::JobsRead,
+            Self::JobsAck(_) => Method::JobsAck,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
             Self::InputsList(_) => Method::InputsList,
@@ -717,7 +761,13 @@ impl Call {
             Self::JobsSend(SendJobRequest::Queue { .. }) => {
                 Err(ValidationError("portable jobs.send requires Process input"))
             }
-            Self::JobsRead(request) => request.params().map(|_| ()),
+            Self::JobsReadDelivery(request) if !request.target.is_node() => {
+                Err(ValidationError("output delivery requires an exact Node"))
+            }
+            Self::JobsRead(request) | Self::JobsReadDelivery(request) => {
+                request.params().map(|_| ())
+            }
+            Self::JobsAck(request) => request.params().map(|_| ()),
             Self::InputsRead(request) => request.validate(),
             Self::InputsAdd(request) => request.validate(),
             Self::InputsEdit(request) => request.validate(),
@@ -794,6 +844,14 @@ impl Serialize for Request {
             Call::JobsGet(params) => output.serialize_field("params", params)?,
             Call::JobsSend(params) => output.serialize_field("params", params)?,
             Call::JobsRead(params) => output.serialize_field("params", params)?,
+            Call::JobsReadDelivery(page) => output.serialize_field(
+                "params",
+                &StreamReadParams {
+                    page,
+                    for_ack: true,
+                },
+            )?,
+            Call::JobsAck(params) => output.serialize_field("params", params)?,
             Call::JobsCancel(params) => output.serialize_field("params", params)?,
             Call::OperationsGet(params) => output.serialize_field("params", params)?,
             Call::InputsList(params) => output.serialize_field("params", params)?,
@@ -1475,6 +1533,14 @@ pub enum OperationView {
         )]
         Box<OperationReceipt<SendReceipt>>,
     ),
+    #[serde(rename = "jobs.ack")]
+    JobsAck(
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "schema::retained_ack_receipt")
+        )]
+        Box<OperationReceipt<AckReceipt>>,
+    ),
     #[serde(rename = "jobs.cancel")]
     JobsCancel(CancelReceipt),
     #[serde(rename = "inputs.add")]
@@ -1491,6 +1557,15 @@ pub enum OperationView {
     HarnessesActivate(HarnessActivationReceipt),
 }
 impl OperationView {
+    /// The complete operation ref, when the original owner retained it in the receipt.
+    pub fn operation_ref(&self) -> Option<&crate::OperationRef> {
+        match self {
+            Self::JobsAck(receipt) => Some(&receipt.operation_ref),
+            Self::JobsSend(receipt) => Some(&receipt.operation_ref),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::EventsSubscribe(value) => value.validate_for(&value.subscription),
@@ -1506,6 +1581,7 @@ impl OperationView {
             Self::InputsDelete(value) => value.validate_operation(InputOperation::Delete),
             Self::InputsSend(value) => value.validate_operation(InputOperation::Send),
             Self::JobsSend(value) => value.validate_process_send(),
+            Self::JobsAck(value) => value.validate_finite_ack(),
             Self::JobsCancel(value) => value.validate(),
         }
     }
@@ -1530,9 +1606,13 @@ pub struct OperationLookup {
 }
 impl OperationLookup {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if matches!(&self.operation, Some(OperationView::JobsSend(r)) if r.operation_ref.operation_key != self.operation_key)
+        if self
+            .operation
+            .as_ref()
+            .and_then(OperationView::operation_ref)
+            .is_some_and(|r| r.operation_key != self.operation_key)
         {
-            return Err(ValidationError("send receipt differs from lookup key"));
+            return Err(ValidationError("receipt differs from lookup key"));
         }
         self.operation
             .as_ref()
@@ -1654,6 +1734,8 @@ pub enum ResultValue {
     JobsRead(StreamPage),
     #[serde(rename = "jobs.send")]
     JobsSend(Box<OperationReceipt<SendReceipt>>),
+    #[serde(rename = "jobs.ack")]
+    JobsAck(Box<OperationReceipt<AckReceipt>>),
     #[serde(rename = "jobs.cancel")]
     JobsCancel(CancelReceipt),
     #[serde(rename = "operations.get")]
@@ -1699,6 +1781,7 @@ impl ResultValue {
             Self::JobsGet(_) => Method::JobsGet,
             Self::JobsSend(_) => Method::JobsSend,
             Self::JobsRead(_) => Method::JobsRead,
+            Self::JobsAck(_) => Method::JobsAck,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
             Self::InputsList(_) => Method::InputsList,
@@ -1747,6 +1830,7 @@ impl ResultValue {
             Self::JobsGet(value) => value.validate(),
             Self::JobsRead(value) => value.validate(),
             Self::JobsSend(value) => value.validate_process_send(),
+            Self::JobsAck(value) => value.validate_finite_ack(),
             Self::JobsCancel(value) => value.validate(),
             Self::EventsRead(value) => value.validate(),
             Self::EventsSubscribe(receipt) => {
@@ -1984,7 +2068,13 @@ impl Response {
                 (Call::JobsSend(params), ResultValue::JobsSend(value)) => {
                     value.validate_send_for(params, request.operation_key.as_ref())?;
                 }
-                (Call::JobsRead(request), ResultValue::JobsRead(value)) => {
+                (Call::JobsAck(params), ResultValue::JobsAck(value)) => {
+                    value.validate_ack_for(params, request.operation_key.as_ref())?;
+                }
+                (
+                    Call::JobsRead(request) | Call::JobsReadDelivery(request),
+                    ResultValue::JobsRead(value),
+                ) => {
                     value.validate_for(request)?;
                 }
                 (Call::JobsGet(request), ResultValue::JobsGet(value)) => {

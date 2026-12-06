@@ -9,9 +9,11 @@
 mod create;
 mod events;
 mod finite;
+mod finite_ack;
 mod finite_cancel;
 mod finite_send;
-pub use finite::FiniteSendAuthority;
+pub use finite::{FiniteControlAuthority, FiniteSendAuthority};
+pub use finite_ack::{FiniteAckClaim, PreparedFiniteAck};
 pub use finite_cancel::{FiniteCancelClaim, PreparedFiniteCancel};
 pub use finite_send::{FiniteSendClaim, FiniteSendEnqueue, PendingFiniteSend, PreparedFiniteSend};
 mod harness;
@@ -52,6 +54,7 @@ pub(crate) enum HostOperationKind {
     Cancel,
     FiniteCancel(Box<FiniteOrigin>),
     FiniteSend(Box<FiniteSendOrigin>),
+    FiniteAck(Box<FiniteAckOrigin>),
     Create,
     InputsAdd,
     InputsEdit,
@@ -82,6 +85,13 @@ pub(crate) struct FiniteSendOrigin {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct FiniteAckOrigin {
+    owner: FiniteOrigin,
+    boundary: aw_control::job_contracts::payload::AckBoundary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Locator {
     version: u8,
     caller_user: String,
@@ -106,7 +116,9 @@ impl Locator {
     ) -> Result<()> {
         if matches!(
             self.kind,
-            HostOperationKind::FiniteSend(_) | HostOperationKind::FiniteCancel(_)
+            HostOperationKind::FiniteSend(_)
+                | HostOperationKind::FiniteCancel(_)
+                | HostOperationKind::FiniteAck(_)
         ) {
             finite::authorize_receipt(connection, caller, origin_session, self)?;
         }
@@ -133,6 +145,7 @@ pub enum HostOperationReceipt {
     },
     FiniteCancel(aw_control::CancelReceipt),
     FiniteSend(Box<aw_control::OperationReceipt<aw_control::SendReceipt>>),
+    FiniteAck(Box<aw_control::OperationReceipt<aw_control::job_contracts::payload::AckReceipt>>),
     Create(AgentCreateReceipt),
     Inputs(crate::AgentInputMutationReceipt),
     HarnessPrepare(aw_control::HarnessPrepareReceipt),
@@ -301,13 +314,17 @@ pub(crate) fn canonical_target(reference: &str, turn: bool) -> Result<(String, O
 }
 
 pub(super) fn hash_parts(domain: &[u8], parts: &[&[u8]]) -> String {
+    format!("{:x}", digest_parts(domain, parts))
+}
+
+fn digest_parts(domain: &[u8], parts: &[&[u8]]) -> sha2::digest::Output<Sha256> {
     let mut hash = Sha256::new();
     hash.update(domain);
     for part in parts {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
-    format!("{:x}", hash.finalize())
+    hash.finalize()
 }
 
 fn operation_request_id(
@@ -452,6 +469,7 @@ impl HostOperation {
         let request_id = operation_request_id(&caller_user, &origin_session, &origin_branch, key)?;
         let method = match kind {
             HostOperationKind::Send => "agents.send",
+            HostOperationKind::FiniteAck(_) => "jobs.ack",
             HostOperationKind::FiniteSend(ref send) => match send.input {
                 aw_control::ProcessInputKind::Text => "jobs.send.text",
                 aw_control::ProcessInputKind::Eof => "jobs.send.eof",
@@ -661,6 +679,7 @@ fn record_locator_in(
     let kind = match &locator.kind {
         HostOperationKind::FiniteCancel(_) => serde_json::json!("finite_cancel"),
         HostOperationKind::FiniteSend(_) => serde_json::json!("finite_send"),
+        HostOperationKind::FiniteAck(_) => serde_json::json!("finite_ack"),
         kind => serde_json::json!(kind),
     };
     audit_with_security_metadata(
@@ -736,6 +755,16 @@ impl SessionStore {
                 agent_ref: authorized_target_ref(&transaction, caller, &locator)?,
                 receipt: control_receipt_in(&transaction, &locator)?,
             },
+            HostOperationKind::FiniteAck(_) => {
+                HostOperationReceipt::FiniteAck(Box::new(finite_ack::receipt_in(
+                    &transaction,
+                    caller,
+                    &origin_session,
+                    &locator,
+                    &aw_control::OperationKey::new(operation_key)
+                        .map_err(|_| Error::Protocol("invalid operation key"))?,
+                )?))
+            }
             HostOperationKind::FiniteSend(_) => {
                 HostOperationReceipt::FiniteSend(Box::new(finite_send::receipt_in(
                     &transaction,

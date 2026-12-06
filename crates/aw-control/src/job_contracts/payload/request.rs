@@ -166,11 +166,15 @@ impl SendJobRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AckNodeRequest {
     #[serde(rename = "ref")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::wire::schema::finite_node_ref")
+    )]
     pub node: FiniteRef,
     pub boundary: AckBoundary,
 }

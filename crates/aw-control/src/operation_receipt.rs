@@ -220,6 +220,14 @@ fn fields(
     expected: &OperationRef,
 ) -> Result<(Disposition, Option<ResolvedExecutionRef>), ValidationError> {
     view.validate()?;
+    if view
+        .operation_ref()
+        .is_some_and(|original| original != expected)
+    {
+        return Err(ValidationError(
+            "receipt differs from original operation ref",
+        ));
+    }
     let origin = &expected.origin_agent_ref;
     let disposition = match view {
         OperationView::AgentsCreate(op) => {
@@ -245,14 +253,8 @@ fn fields(
             };
             return Ok((disposition, input_execution(&op.receipt, &op.agent_ref)?));
         }
-        OperationView::JobsSend(op) => {
-            if &op.operation_ref != expected {
-                return Err(ValidationError(
-                    "send receipt differs from original operation ref",
-                ));
-            }
-            op.disposition
-        }
+        OperationView::JobsSend(op) => op.disposition,
+        OperationView::JobsAck(op) => op.disposition,
         OperationView::JobsCancel(op) => match op.state {
             ControlState::Prepared => Disposition::Accepted,
             ControlState::Applied => Disposition::Applied, // control applied, not Turn settlement

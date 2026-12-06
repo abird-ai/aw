@@ -34,7 +34,8 @@ fn sandbox_pages_keep_exact_rows_and_cursor_or_refuse_the_complete_result() {
         let expected = serde_json::to_value(&page).unwrap();
         let response = Response::success(internal_id(), ResultValue::SandboxesList(page));
         response.validate().unwrap();
-        let CallToolResponse::Complete(result) = project_response(Method::SandboxesList, response)
+        let CallToolResponse::Complete(result) =
+            project_response(Method::SandboxesList.is_mutating(), response)
         else {
             panic!("expected complete MCP result")
         };
@@ -75,7 +76,9 @@ fn largest_escaped_stream_page_preserves_the_complete_raw_range() {
     let expected = serde_json::to_value(&page).unwrap();
     let response = Response::success(internal_id(), ResultValue::JobsRead(page));
     response.validate().unwrap();
-    let CallToolResponse::Complete(result) = project_response(Method::JobsRead, response) else {
+    let CallToolResponse::Complete(result) =
+        project_response(Method::JobsRead.is_mutating(), response)
+    else {
         panic!("expected a complete stream page");
     };
     assert!(aw_mcp_protocol::serialized_result_len(&result).unwrap() <= MAX_TOOL_RESULT_BYTES);
@@ -106,7 +109,8 @@ fn bounded_codec_and_projection_preserve_original_facts() {
     };
     let response = Response::success(internal_id(), ResultValue::AgentsSend(receipt.clone()));
     response.validate().unwrap();
-    let CallToolResponse::Complete(projected) = project_response(Method::AgentsSend, response)
+    let CallToolResponse::Complete(projected) =
+        project_response(Method::AgentsSend.is_mutating(), response)
     else {
         panic!("control calls return complete MCP submissions")
     };
@@ -132,7 +136,7 @@ fn bounded_codec_and_projection_preserve_original_facts() {
         EffectState::Unknown,
     );
     let CallToolResponse::Complete(projected) = project_response(
-        Method::AgentsCreate,
+        Method::AgentsCreate.is_mutating(),
         Response::error(internal_id(), error.clone()),
     ) else {
         panic!("an uncertain outcome remains a tool error")
@@ -176,7 +180,8 @@ fn bounded_codec_and_projection_preserve_original_facts() {
             }),
         );
         response.validate().unwrap();
-        let CallToolResponse::Complete(projected) = project_response(Method::JobsGet, response)
+        let CallToolResponse::Complete(projected) =
+            project_response(Method::JobsGet.is_mutating(), response)
         else {
             panic!("expected a complete MCP result")
         };

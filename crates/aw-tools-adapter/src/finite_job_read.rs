@@ -4,7 +4,7 @@ use crate::{job_host::JobHost, job_runtime::JobRuntime, Error, Result};
 use aw_agent_core::{ToolContext, ToolOutput};
 use aw_tools::{
     budget::SerializedResultBytes,
-    filesystem::job_manager::{FiniteJobKind, OutputPage, Snapshot},
+    filesystem::job_manager::{FiniteJobKind, OutputPage, Snapshot, StagedOutputRange},
 };
 use std::{sync::Arc, time::Duration};
 
@@ -101,57 +101,68 @@ impl crate::job_runtime::AgentListHost {
         check().map_err(private)?;
         // Keep both bytes and resource-specific failures private until the final
         // check. An invalid raw page must never earn delivery or ACK credit.
-        let project = || {
-            let limit = self
-                .runtime()
-                .map_err(private)?
-                .job_profile()
-                .resolve_read_page(Some(usize::from(request.limit)))
-                .map_err(|_| Error::Limit("finite stream page exceeds host limit"))?
-                .get();
-            let manager = host.manager();
-            let kind = manager.finite_kind(&id).map_err(|_| UNAVAILABLE)?;
-            if node.is_none() && kind != FiniteJobKind::Process {
-                return Err(Error::Protocol("Graph stream read requires an exact Node"));
-            }
-            let view = match request.view {
-                aw_control::Stream::Stdout => OutputStream::Stdout,
-                aw_control::Stream::Stderr => OutputStream::Stderr,
-                aw_control::Stream::Result => OutputStream::Result,
-            };
-            let plans = manager.shared_plans(&id).map_err(|_| UNAVAILABLE)?;
-            let (coordinate, stream) =
-                select_stream(&plans, kind, node, Some(view)).map_err(Error::Protocol)?;
-            let owner = manager.job_output_owner(&id).map_err(|_| UNAVAILABLE)?;
-            let raw = manager
-                .output_page_for_owner(&id, coordinate, stream, owner, request.offset.get(), limit)
-                .map_err(|error| {
-                    // InvalidOutput also covers a missing owner. Disclose a bad
-                    // offset only if this owner still holds the selected stream.
-                    if error == aw_tools::filesystem::job_manager::Error::InvalidOutput
-                        && manager
-                            .output_owner_state(&id, coordinate, stream, owner)
-                            .is_ok_and(|state| !state.released)
-                    {
-                        Error::Protocol("finite stream offset is outside the retained range")
-                    } else {
-                        UNAVAILABLE
-                    }
-                })?;
-            let page = crate::job_payloads::stream_page(
-                request.target.clone(),
-                stream,
-                request.limit,
-                raw,
-            )
-            .map_err(Error::Protocol)?;
-            page.validate_for(request)
-                .map_err(|_| Error::Protocol("invalid original finite stream page"))?;
-            Ok(page)
-        };
-        let page = project();
+        let page = self
+            .project_stream(&host, &id, node, request)
+            .map(|(page, _)| page);
         check().map_err(private)?;
         page
+    }
+
+    /// Stage a bounded UTF-8 page from the original retained stream. This reads
+    /// no delivery watermark and gives neither the modeled owner nor a consumer credit.
+    pub(crate) fn project_stream(
+        &self,
+        host: &JobHost,
+        id: &str,
+        node: Option<usize>,
+        request: &aw_control::ReadStreamRequest,
+    ) -> Result<(aw_control::StreamPage, StagedOutputRange)> {
+        const UNAVAILABLE: Error = Error::Denied("finite Job is unavailable");
+        let limit = self
+            .runtime()
+            .map_err(|_| UNAVAILABLE)?
+            .job_profile()
+            .resolve_read_page(Some(usize::from(request.limit)))
+            .map_err(|_| Error::Limit("finite stream page exceeds host limit"))?
+            .get();
+        let manager = host.manager();
+        let kind = manager.finite_kind(id).map_err(|_| UNAVAILABLE)?;
+        if node.is_none() && kind != FiniteJobKind::Process {
+            return Err(Error::Protocol("Graph stream read requires an exact Node"));
+        }
+        let view = output_stream(request.view);
+        let plans = manager.shared_plans(id).map_err(|_| UNAVAILABLE)?;
+        let (coordinate, stream) =
+            select_stream(&plans, kind, node, Some(view)).map_err(Error::Protocol)?;
+        let owner = manager.job_output_owner(id).map_err(|_| UNAVAILABLE)?;
+        let (raw, range) = manager
+            .stage_output_page_for_owner(
+                id,
+                coordinate,
+                stream,
+                owner,
+                OutputPosition::Absolute(request.offset.get()),
+                limit,
+            )
+            .map_err(|error| {
+                // InvalidOutput also covers a missing owner. Disclose a bad
+                // offset only if this owner still holds the selected stream.
+                if error == aw_tools::filesystem::job_manager::Error::InvalidOutput
+                    && manager
+                        .output_owner_state(id, coordinate, stream, owner)
+                        .is_ok_and(|state| !state.released)
+                {
+                    Error::Protocol("finite stream offset is outside the retained range")
+                } else {
+                    UNAVAILABLE
+                }
+            })?;
+        let page =
+            crate::job_payloads::stream_page(request.target.clone(), stream, request.limit, raw)
+                .map_err(Error::Protocol)?;
+        page.validate_for(request)
+            .map_err(|_| Error::Protocol("invalid original finite stream page"))?;
+        Ok((page, range))
     }
 }
 
@@ -260,6 +271,14 @@ impl JobRuntime {
                 })?;
         }
         Ok(output)
+    }
+}
+
+pub(crate) fn output_stream(stream: aw_control::Stream) -> OutputStream {
+    match stream {
+        aw_control::Stream::Stdout => OutputStream::Stdout,
+        aw_control::Stream::Stderr => OutputStream::Stderr,
+        aw_control::Stream::Result => OutputStream::Result,
     }
 }
 

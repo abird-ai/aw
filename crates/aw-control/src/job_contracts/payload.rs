@@ -267,32 +267,33 @@ pub enum SendReceipt {
     },
 }
 
-impl crate::OperationReceipt<SendReceipt> {
-    pub(crate) fn validate_process_send(&self) -> Result<(), ValidationError> {
+impl<T> crate::OperationReceipt<T> {
+    fn validate_finite_outcome(
+        &self,
+        matches: impl FnOnce(&T, &crate::OperationRef) -> bool,
+    ) -> Result<(), ValidationError> {
         use crate::Disposition;
         if self.execution_ref.is_some() || self.observation.is_some() {
             return Err(ValidationError(
-                "Process input cannot allocate an execution or observation",
+                "finite control cannot allocate an execution or observation",
             ));
         }
         match (self.disposition, &self.value) {
-            (
-                Disposition::Applied,
-                Some(SendReceipt::ProcessInput {
-                    operation_key,
-                    target,
-                    revision,
-                    ..
-                }),
-            ) if operation_key == &self.operation_ref.operation_key
-                && target.agent_ref() == self.operation_ref.origin_agent_ref.as_str()
-                && revision.get() > 0 =>
-            {
-                Ok(())
-            }
+            (Disposition::Applied, Some(value)) if matches(value, &self.operation_ref) => Ok(()),
             (Disposition::Failed | Disposition::Unknown, None) => Ok(()),
-            _ => Err(ValidationError("invalid Process input outcome")),
+            _ => Err(ValidationError("invalid finite operation outcome")),
         }
+    }
+}
+
+impl crate::OperationReceipt<SendReceipt> {
+    pub(crate) fn validate_process_send(&self) -> Result<(), ValidationError> {
+        self.validate_finite_outcome(|value, origin| {
+            matches!(value, SendReceipt::ProcessInput { operation_key, target, revision, .. }
+                if operation_key == &origin.operation_key
+                    && target.agent_ref() == origin.origin_agent_ref.as_str()
+                    && revision.get() > 0)
+        })
     }
 
     pub(crate) fn validate_send_for(
@@ -325,17 +326,48 @@ pub enum AckBoundary {
 }
 
 /// Exact Node. Through ACKs a previously delivered prefix; it creates no credit. Finish
-/// releases this Node's terminal streams, including unread bytes. Both booleans
+/// acknowledges the consumer's enrolled terminal streams, including unread bytes. Both booleans
 /// are factual `OutputAck` fields; neither proves physical descendant exit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AckReceipt {
     pub operation_key: OperationKey,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::wire::schema::finite_node_ref")
+    )]
     pub target: FiniteRef,
     pub boundary: AckBoundary,
     pub changed: bool,
     pub released: bool,
+}
+
+impl crate::OperationReceipt<AckReceipt> {
+    pub(crate) fn validate_finite_ack(&self) -> Result<(), ValidationError> {
+        self.validate_finite_outcome(|ack, origin| {
+            ack.target.is_node()
+                && ack.operation_key == origin.operation_key
+                && ack.target.agent_ref() == origin.origin_agent_ref.as_str()
+        })
+    }
+
+    pub(crate) fn validate_ack_for(
+        &self,
+        request: &AckNodeRequest,
+        key: Option<&OperationKey>,
+    ) -> Result<(), ValidationError> {
+        if Some(&self.operation_ref.operation_key) != key
+            || self.operation_ref.origin_agent_ref.as_str() != request.node.agent_ref()
+            || self
+                .value
+                .as_ref()
+                .is_some_and(|ack| ack.target != request.node || ack.boundary != request.boundary)
+        {
+            return Err(ValidationError("ACK receipt differs from request"));
+        }
+        Ok(())
+    }
 }
 
 /// Same method/value discrimination as the public result envelope. This is a

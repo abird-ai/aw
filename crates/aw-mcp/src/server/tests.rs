@@ -20,6 +20,15 @@ fn export_profiles_preserve_authoring_and_keep_inspection_read_only() {
         assert!(profile.exports(Method::JobsList));
         assert!(profile.exports(Method::JobsRead));
     }
+    for profile in [
+        ExportProfile::Work,
+        ExportProfile::Harness,
+        ExportProfile::Authoring,
+    ] {
+        assert!(profile.exports(Method::JobsAck));
+    }
+    assert!(!ExportProfile::Inspect.exports(Method::JobsAck));
+    assert!(!ExportProfile::Tasks.exports(Method::JobsAck));
     assert!(!ExportProfile::Tasks.exports(Method::JobsList));
     assert!(ExportProfile::Work.exports(Method::JobsSend));
     assert!(ExportProfile::Harness.exports(Method::JobsSend));
@@ -46,6 +55,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     // admission, including nested definitions and the protocol's object shape.
     let mut live = Capabilities::baseline();
     live.methods.push(Method::JobsList.as_str().into());
+    live.methods.push(Method::JobsAck.as_str().into());
     let catalog = Method::ALL.map(|method| {
         let tool = tool_definition(method, &live, true).unwrap();
         let (_, _, validator) = crate::offered(&tool, "aw").unwrap();
@@ -81,6 +91,23 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         assert!(!validator(Method::JobsRead).is_valid(&args));
         assert!(decode(Method::JobsRead, &args).is_err());
     }
+
+    let mut credit =
+        json!({"ref":format!("{root}/n:1"),"view":"stdout","offset":"0","limit":8,"for_ack":true});
+    assert!(validator(Method::JobsRead).is_valid(&credit));
+    let delivered = decode(Method::JobsRead, &credit).unwrap();
+    assert!(delivered.call.is_mutating());
+    assert_eq!(serde_json::to_value(&delivered).unwrap()["params"], credit);
+
+    let inspect = tool_definition(Method::JobsRead, &Capabilities::baseline(), false).unwrap();
+    let (_, _, inspect) = crate::offered(&inspect, "aw").unwrap();
+    assert!(!inspect.is_valid(&credit));
+    let ack = json!({"ref":credit["ref"], "boundary":{"mode":"through","stream":"stdout","through":"8"},"operation_key":"processed"});
+    assert!(validator(Method::JobsAck).is_valid(&ack));
+    assert!(decode(Method::JobsAck, &ack).is_ok());
+    credit["ref"] = root.into();
+    assert!(!validator(Method::JobsRead).is_valid(&credit));
+    assert!(decode(Method::JobsRead, &credit).is_err());
 
     let send = json!({"mode":"process","ref":root,"input":{"kind":"text","text":"abc"},"operation_key":"write"});
     assert!(validator(Method::JobsSend).is_valid(&send));

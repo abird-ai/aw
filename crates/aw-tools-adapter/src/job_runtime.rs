@@ -18,7 +18,7 @@ use aw_tools::{
     job_event::EventRuleSet,
 };
 mod finite_control;
-pub use finite_control::{FiniteCancelGrant, FiniteSendGrant};
+pub use finite_control::{FiniteAckGrant, FiniteCancelGrant, FiniteSendGrant};
 #[cfg(target_os = "linux")]
 mod file_watch;
 #[cfg(target_os = "linux")]

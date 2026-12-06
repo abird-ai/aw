@@ -118,7 +118,16 @@ impl Method {
             Self::JobsList => input_schema::<ListChildrenRequest>(),
             Self::JobsGet => input_schema::<GetJobRequest>(),
             Self::JobsSend => process_send_schema(),
-            Self::JobsRead => input_schema::<ReadStreamRequest>(),
+            Self::JobsRead => {
+                let mut schema = input_schema::<ReadStreamRequest>();
+                schema["properties"]["for_ack"] = serde_json::json!({
+                    "const":true, "description":"Credit this exact node page to the authenticated consumer for jobs.ack. Omit for inspection."
+                });
+                schema["if"] = serde_json::json!({"required":["for_ack"]});
+                schema["then"] = serde_json::json!({"properties":{"ref": finite_node_ref(&mut SchemaGenerator::default())}});
+                schema
+            }
+            Self::JobsAck => input_schema::<AckNodeRequest>(),
             Self::JobsCancel => input_schema::<CancelJobRequest>(),
             Self::OperationsGet => input_schema::<GetOperationRequest>(),
             Self::InputsList => input_schema::<ListInputsRequest>(),
@@ -138,6 +147,9 @@ impl Method {
     /// Input schema supported by method-level discovery. A bound exporter with
     /// the original finite cancellation capability can offer the full cancel schema.
     pub fn params_schema_for(self, capabilities: &Capabilities) -> Value {
+        if self == Self::JobsRead && !capabilities.supports(Self::JobsAck) {
+            return input_schema::<ReadStreamRequest>();
+        }
         let mut schema = self.params_schema();
         // Method discovery alone cannot attest a bound finite cancellation grant.
         if self == Self::JobsCancel
@@ -188,6 +200,12 @@ impl Method {
                 schema
             }
             Self::JobsRead => output_schema::<StreamPage>(),
+            Self::JobsAck => {
+                let mut schema = output_schema::<OperationReceipt<AckReceipt>>();
+                schema["allOf"] =
+                    serde_json::json!([finite_receipt_constraints(serde_json::json!({}))]);
+                schema
+            }
             Self::JobsCancel => output_schema::<CancelReceipt>(),
             Self::OperationsGet => output_schema::<OperationLookup>(),
             Self::InputsList => output_schema::<InputPlanView>(),
@@ -207,10 +225,14 @@ impl Method {
 
 // The retained receipt in operations.get has the same finite outcome as the direct response.
 fn process_receipt_constraints() -> Value {
+    finite_receipt_constraints(serde_json::json!({"properties":{"kind":{"const":"process_input"}}}))
+}
+
+fn finite_receipt_constraints(applied: Value) -> Value {
     serde_json::json!({
         "properties":{"execution_ref":false,"observation":false},
         "oneOf":[
-            {"properties":{"disposition":{"const":"applied"},"value":{"properties":{"kind":{"const":"process_input"}}}}, "required":["value"]},
+            {"properties":{"disposition":{"const":"applied"},"value":applied}, "required":["value"]},
             {"properties":{"disposition":{"enum":["failed","unknown"]},"value":false}}
         ]
     })
@@ -219,6 +241,12 @@ fn process_receipt_constraints() -> Value {
 pub(super) fn retained_process_receipt(generator: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"allOf": [
         generator.subschema_for::<OperationReceipt<SendReceipt>>(), process_receipt_constraints()
+    ]})
+}
+
+pub(super) fn retained_ack_receipt(generator: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"allOf": [
+        generator.subschema_for::<OperationReceipt<AckReceipt>>(), finite_receipt_constraints(serde_json::json!({}))
     ]})
 }
 
@@ -382,6 +410,10 @@ fn finite_ref_schema(node_suffix: &str) -> Schema {
 }
 
 string_schema!(FiniteRef, finite_ref_schema("(/n:[1-9][0-9]{0,9})?"));
+
+pub(crate) fn finite_node_ref(_: &mut SchemaGenerator) -> Schema {
+    finite_ref_schema("/n:[1-9][0-9]{0,9}")
+}
 
 pub(super) fn finite_root_ref(_: &mut SchemaGenerator) -> Schema {
     finite_ref_schema("")

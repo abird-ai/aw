@@ -180,6 +180,9 @@ fn every_method_selects_its_serialized_success_payload() {
                 "retained_bytes":"5", "total_bytes":"5", "truncated":false,
                 "writer_finished":true
             }),
+            JobsAck => json!({"operation_ref":{"origin_agent_ref":AGENT,"operation_key":"key"},
+                "disposition":"applied","value":{"operation_key":"key","target":format!("{TURN}/j:batch/n:1"),
+                "boundary":{"mode":"through","stream":"stdout","through":"2"},"changed":true,"released":false}}),
             JobsSend => json!({"operation_ref":{"origin_agent_ref":AGENT,"operation_key":"key"},
                 "disposition":"applied","value":{"kind":"process_input","operation_key":"key",
                 "target":format!("{TURN}/j:sh"),"input":"text","revision":REV}}),
@@ -244,7 +247,7 @@ fn every_method_selects_its_serialized_success_payload() {
         // The retained send/cancel projections wrap the original receipt with
         // its target. Creation retains publication custody, not the AgentView.
         if method.requires_operation_key() {
-            if method == JobsSend {
+            if matches!(method, JobsSend | JobsAck) {
                 let mut unconfirmed = payload.clone();
                 unconfirmed["disposition"] = "unknown".into();
                 rejects(method, &unconfirmed);

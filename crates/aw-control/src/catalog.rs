@@ -28,7 +28,6 @@ macro_rules! families {
     };
 }
 families! {
-    "jobs.ack" => AckNodeRequest, OperationReceipt<AckReceipt>;
     "sandboxes.get" => GetSandboxRequest, SandboxSummary;
     "checkpoints.get" => CheckpointRequest, CheckpointSummary;
     "checkpoints.create" => CreateCheckpointRequest, OperationReceipt<CheckpointSummary>;

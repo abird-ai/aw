@@ -1,11 +1,8 @@
 //! Process stdin handoff and its later OS reply share one durable host key.
 //! A locator alone is uncertain. Input bytes live only with the Process owner.
-use super::finite::{self, FiniteFence, Handoff};
+use super::finite::{self, FiniteFence, Handoff, MutationOutcome};
 use super::*;
-use aw_control::{
-    AgentRef, Disposition, FiniteRef, OperationKey, OperationReceipt, OperationRef, ProcessInput,
-    SendReceipt,
-};
+use aw_control::{FiniteRef, OperationKey, OperationReceipt, ProcessInput, SendReceipt};
 use rusqlite::{Transaction, TransactionBehavior};
 
 const OUTCOME: &str = "jobs.finite.send.outcome";
@@ -14,19 +11,7 @@ const OUTCOME_UNAVAILABLE: Error =
 
 type Receipt = OperationReceipt<SendReceipt>;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum InputOutcome {
-    Failed,
-    Applied(u64),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredOutcome {
-    request_id: String,
-    outcome: InputOutcome,
-}
+type InputOutcome = MutationOutcome<u64>;
 
 fn project(
     locator: &Locator,
@@ -36,33 +21,16 @@ fn project(
     let HostOperationKind::FiniteSend(send) = &locator.kind else {
         return Err(Error::Storage("expected original finite input locator"));
     };
-    let origin_agent_ref = AgentRef::new(send.owner.target.agent_ref())
-        .map_err(|_| Error::Storage("invalid original input Agent"))?;
-    let (disposition, value) = match outcome {
-        None => (Disposition::Unknown, None),
-        Some(InputOutcome::Failed) => (Disposition::Failed, None),
-        Some(InputOutcome::Applied(0)) => {
-            return Err(Error::Storage("invalid original Process input revision"))
+    finite::project(&send.owner.target, key, outcome, |revision| {
+        if revision == 0 {
+            return Err(Error::Storage("invalid original Process input revision"));
         }
-        Some(InputOutcome::Applied(revision)) => (
-            Disposition::Applied,
-            Some(SendReceipt::ProcessInput {
-                operation_key: key.clone(),
-                target: send.owner.target.clone(),
-                input: send.input,
-                revision: revision.into(),
-            }),
-        ),
-    };
-    Ok(OperationReceipt {
-        operation_ref: OperationRef {
-            origin_agent_ref,
+        Ok(SendReceipt::ProcessInput {
             operation_key: key.clone(),
-        },
-        disposition,
-        value,
-        execution_ref: None,
-        observation: None,
+            target: send.owner.target.clone(),
+            input: send.input,
+            revision: revision.into(),
+        })
     })
 }
 
@@ -74,16 +42,7 @@ pub(super) fn receipt_in(
     key: &OperationKey,
 ) -> Result<Receipt> {
     finite::authorize_receipt(c, caller, origin_session, locator)?;
-    let row = finite::outcome_in::<StoredOutcome>(c, locator, OUTCOME)?;
-    if row
-        .as_ref()
-        .is_some_and(|r| r.request_id != locator.request_id)
-    {
-        return Err(Error::Storage(
-            "Process input outcome differs from its locator",
-        ));
-    }
-    project(locator, key, row.map(|r| r.outcome))
+    project(locator, key, finite::mutation_outcome(c, locator, OUTCOME)?)
 }
 
 pub enum FiniteSendClaim {
@@ -248,7 +207,7 @@ impl PreparedFiniteSend {
                 Handoff::Accepted(completion) => completion,
                 Handoff::Refused(withheld) => {
                     let outcome = InputOutcome::Failed;
-                    write_outcome(&tx, op, outcome)?;
+                    write_outcome(&tx, op, &outcome)?;
                     db(tx.commit()).map_err(|_| OUTCOME_UNAVAILABLE)?;
                     if let Some(error) = withheld {
                         return Err(error);
@@ -267,14 +226,8 @@ impl PreparedFiniteSend {
     }
 }
 
-fn write_outcome(tx: &Transaction<'_>, op: &HostOperation, outcome: InputOutcome) -> Result<()> {
-    finite::record_outcome(
-        tx,
-        op,
-        OUTCOME,
-        serde_json::json!({"request_id": op.locator.request_id, "outcome": outcome}),
-    )
-    .map_err(|_| OUTCOME_UNAVAILABLE)
+fn write_outcome(tx: &Transaction<'_>, op: &HostOperation, outcome: &InputOutcome) -> Result<()> {
+    finite::record_mutation(tx, op, OUTCOME, outcome).map_err(|_| OUTCOME_UNAVAILABLE)
 }
 
 impl PendingFiniteSend {
@@ -290,7 +243,7 @@ impl PendingFiniteSend {
             return Err(OUTCOME_UNAVAILABLE);
         }
         let outcome = applied_revision.map(InputOutcome::Applied);
-        if let Some(observed) = outcome {
+        if let Some(observed) = &outcome {
             write_outcome(&tx, op, observed)?;
         }
         let disclosure =
