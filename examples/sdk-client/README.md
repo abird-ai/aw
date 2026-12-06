@@ -80,7 +80,22 @@ Set `STATE_DB` in a private application directory outside the watched tree. Use 
 
 The example retains reconciliation work. The application owns file reads, deletion of stale index entries, and the graph or search index.
 
-To exercise two real directory watches, resume the Rust consumer after a rename, and inspect its selected stream over MCP, build `aw` and `durable_changes`, then run the stock-owner workflow.
+### Observe and retire a directory watch
+
+Save the `ref` printed by `--register` as `SOURCE_REF`. With watch replay enabled, query the source's current status. To allow cancellation, also start the owner with `--server-control-writes jobs.cancel`. Save a cancellation key before submitting the call.
+
+```sh
+changes=target/debug/examples/durable_changes
+"$changes" --status "$SOCKET" "$SOURCE_REF"
+# Use the version from that response to compare against the same Job.
+"$changes" --status "$SOCKET" "$SOURCE_REF" "$VERSION"
+"$changes" --cancel "$SOCKET" "$SOURCE_REF" "$CANCEL_KEY"
+"$changes" --status "$SOCKET" "$SOURCE_REF"
+```
+
+The cancellation response is a keyed receipt. If it is lost, recover it with `operations.get` using `CANCEL_KEY`. The status call reports settlement. The SQLite drain can still replay changes committed before cancellation under the original file grant.
+
+To exercise two independent watches, conditional status, cancellation and replay after settlement, build `aw` and `durable_changes`, then run the stock-owner workflow.
 
 ```sh
 scripts/aw-cargo build --locked -p aw-cli --bin aw -p aw-owner-client-example --example durable_changes

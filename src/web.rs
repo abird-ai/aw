@@ -974,8 +974,8 @@ pub struct LocalOwnerOptions<'a> {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 pub struct LocalControlSelection {
-    pub writes: aw_client::local::FiniteJobWrites,
-    /// Replay exact existing filesystem change streams under the bound owner's read grant.
+    pub writes: aw_client::local::JobWrites,
+    /// Observe standing directory watches and replay their changes under the bound owner's read grant.
     pub watch_events: bool,
 }
 
@@ -983,7 +983,7 @@ pub struct LocalControlSelection {
 impl Default for LocalControlSelection {
     fn default() -> Self {
         Self {
-            writes: aw_client::local::FiniteJobWrites::OUTPUT_ACK,
+            writes: aw_client::local::JobWrites::OUTPUT_ACK,
             watch_events: false,
         }
     }
@@ -1044,7 +1044,7 @@ pub async fn serve_local_owner_with_writes<C>(
     agent: Agent,
     persistence: Option<PersistentSession>,
     options: LocalOwnerOptions<'_>,
-    writes: aw_client::local::FiniteJobWrites,
+    writes: aw_client::local::JobWrites,
     shutdown: C,
 ) -> Result<()>
 where
@@ -1063,7 +1063,7 @@ where
     .await
 }
 
-/// Serve the original bound owner with independently selected finite writes and watch replay.
+/// Serve the original bound owner with independently selected Job writes and directory watch observation.
 #[cfg(target_os = "linux")]
 pub async fn serve_local_owner_with_control<C>(
     agent: Agent,
@@ -1078,7 +1078,7 @@ where
     serve_local_owner_with_selection(agent, persistence, options, selection.into(), shutdown).await
 }
 
-/// Serve the original bound owner with its selected finite writes and directory watch operations.
+/// Serve the original bound owner with its selected Job writes and directory watch operations.
 #[cfg(target_os = "linux")]
 pub async fn serve_local_owner_with_selection<C>(
     agent: Agent,
@@ -1151,7 +1151,9 @@ where
                 "local Control must belong to this Store, Unix principal and Agent",
             ));
         }
-        *app.0.local_control.write().await = Some(control);
+        let control =
+            Arc::unwrap_or_clone(control).with_source_cancellation_limited_to_directory_watches();
+        *app.0.local_control.write().await = Some(Arc::new(control));
     }
     eprintln!("aw owner: {} · unix:{uid}", socket.display());
     eprintln!("Attach uses explicitly configured OWNER accounts/tools; no client credentials are uploaded or inferred.");

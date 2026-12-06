@@ -4,15 +4,18 @@ use crate::{Error, Result};
 use aw_control::{Call, Method};
 use std::{path::Path, str::FromStr};
 
-/// Write methods selected for a finite Jobs attachment. The original owner authorizes each call.
+/// Job writes selected on a local attachment. Each target remains subject to its owner's authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FiniteJobWrites {
+pub struct JobWrites {
     pub ack: bool,
     pub send: bool,
     pub cancel: bool,
 }
 
-impl FiniteJobWrites {
+/// Original public name for the local Job write selection.
+pub use JobWrites as FiniteJobWrites;
+
+impl JobWrites {
     pub const NONE: Self = Self {
         ack: false,
         send: false,
@@ -49,7 +52,7 @@ impl FiniteJobWrites {
     }
 }
 
-impl FromStr for FiniteJobWrites {
+impl FromStr for JobWrites {
     type Err = &'static str;
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
@@ -63,7 +66,7 @@ impl FromStr for FiniteJobWrites {
                     _ => return Err("expected jobs.ack, jobs.send, jobs.cancel or none"),
                 };
                 if *selected {
-                    return Err("duplicate finite Job write method");
+                    return Err("duplicate Job write method");
                 }
                 *selected = true;
             }

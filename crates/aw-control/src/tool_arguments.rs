@@ -136,19 +136,29 @@ pub fn schema_for(
 /// Flat jobs.get arguments for endpoints that can observe only finite roots.
 #[cfg(feature = "schema")]
 pub fn finite_get_schema() -> Result<Map<String, Value>, crate::ValidationError> {
-    flat_schema(
-        Method::JobsGet,
-        crate::wire::schema::finite_root_schema::<crate::GetJobRequest>(),
-    )
+    selected_jobs_schema(Method::JobsGet, true, None)
 }
 
 /// Flat jobs.cancel arguments for endpoints that can cancel only finite roots.
 #[cfg(feature = "schema")]
 pub fn finite_cancel_schema() -> Result<Map<String, Value>, crate::ValidationError> {
-    flat_schema(
-        Method::JobsCancel,
-        crate::wire::schema::finite_root_schema::<crate::CancelJobRequest>(),
-    )
+    selected_jobs_schema(Method::JobsCancel, true, None)
+}
+
+/// Flat jobs.get or jobs.cancel arguments for the published finite roots and/or
+/// exact standing watch selected by this connection.
+#[cfg(feature = "schema")]
+pub fn selected_jobs_schema(
+    method: Method,
+    finite_roots: bool,
+    source: Option<&crate::SourceJobRef>,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    if !matches!(method, Method::JobsGet | Method::JobsCancel) {
+        return Err(crate::ValidationError("expected jobs.get or jobs.cancel"));
+    }
+    let mut schema = method.params_schema();
+    schema["properties"]["ref"] = crate::wire::schema::selected_job_ref(finite_roots, source);
+    flat_schema(method, schema)
 }
 
 /// Flat fs.watch arguments for a non-waking directory stream under the issuing Agent.

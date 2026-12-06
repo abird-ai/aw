@@ -27,6 +27,27 @@ pub struct SourceJob {
 }
 
 impl SourceJob {
+    /// Project the original cancellation fact without exposing native registration evidence.
+    pub fn into_cancel_receipt(self, request_id: String) -> Result<aw_control::CancelReceipt> {
+        let target = aw_control::SourceJobRef::new(self.job_ref)
+            .map_err(|_| Error::Storage("invalid stored source job target"))?
+            .into();
+        let state = match self.state {
+            SourceJobState::Cancelled => aw_control::ControlState::Applied,
+            SourceJobState::Completed | SourceJobState::Failed => {
+                aw_control::ControlState::Rejected
+            }
+            SourceJobState::Waiting => {
+                return Err(Error::Storage("unsettled source cancellation receipt"))
+            }
+        };
+        Ok(aw_control::CancelReceipt {
+            target,
+            request_id,
+            state,
+        })
+    }
+
     fn registration(&self) -> SourceJobRegistration {
         SourceJobRegistration {
             job_ref: self.job_ref.clone(),
@@ -491,8 +512,39 @@ impl SessionStore {
         key: &str,
         expected: Option<u64>,
     ) -> Result<(String, SourceJob)> {
+        self.cancel_source(caller, origin, reference, key, expected, None)
+    }
+
+    /// The caller holds the native file grant. Match its exact registration, access generation
+    /// and writer epoch in the same transaction that records the cancellation.
+    pub fn cancel_directory_watch(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        job: &aw_control::SourceJobRef,
+        key: &str,
+        expected: Option<u64>,
+        binding: &[u8; 32],
+    ) -> Result<aw_control::CancelReceipt> {
+        let (id, job) =
+            self.cancel_source(caller, origin, job.as_str(), key, expected, Some(binding))?;
+        job.into_cancel_receipt(id)
+    }
+
+    fn cancel_source(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        reference: &str,
+        key: &str,
+        expected: Option<u64>,
+        file_binding: Option<&[u8; 32]>,
+    ) -> Result<(String, SourceJob)> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if let Some(binding) = file_binding {
+            changes::authorize_stream_in(&tx, caller, origin, reference, binding)?;
+        }
         let fp = hash_parts(
             b"aw-source-cancel-v1",
             &[

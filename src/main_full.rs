@@ -718,15 +718,15 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control")]
     server_control: bool,
-    /// Select finite Job writes on the socket as a comma-separated list of jobs.ack, jobs.send, jobs.cancel, or none. Defaults to jobs.ack.
+    /// Select Job writes on the socket as a comma-separated list of jobs.ack, jobs.send, jobs.cancel, or none. Defaults to jobs.ack.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(
         long = "server-control-writes",
         value_name = "METHODS",
         requires = "server_control"
     )]
-    server_control_writes: Option<aw_client::local::FiniteJobWrites>,
-    /// Allow reads of existing directory watch streams under the original file grant.
+    server_control_writes: Option<aw_client::local::JobWrites>,
+    /// Allow replay and Job status for standing directory watches under the original file grant. Select jobs.cancel to retire them.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-watch-events", requires = "server_control")]
     server_control_watch_events: bool,
@@ -1187,7 +1187,7 @@ pub(crate) struct RunArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
-    server_control_writes: aw_client::local::FiniteJobWrites,
+    server_control_writes: aw_client::local::JobWrites,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_watch_events: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1347,7 +1347,7 @@ impl RunArgs {
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_writes: owner
                 .server_control_writes
-                .unwrap_or(aw_client::local::FiniteJobWrites::OUTPUT_ACK),
+                .unwrap_or(aw_client::local::JobWrites::OUTPUT_ACK),
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_watch_events: owner.server_control_watch_events,
             #[cfg(all(feature = "web", target_os = "linux"))]

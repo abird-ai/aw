@@ -90,10 +90,15 @@ fn process_send_schema() -> Value {
     schema
 }
 
-pub(crate) fn finite_root_schema<T: JsonSchema>() -> Value {
-    let mut schema = input_schema::<T>();
-    schema["properties"]["ref"] = finite_ref_schema("").to_value();
-    schema
+pub(crate) fn selected_job_ref(finite_roots: bool, source: Option<&SourceJobRef>) -> Value {
+    match (finite_roots, source) {
+        (true, None) => finite_ref_schema("").to_value(),
+        (false, Some(source)) => serde_json::json!({"type":"string","const":source}),
+        (true, Some(source)) => serde_json::json!({
+            "anyOf": [finite_ref_schema(""), {"type":"string","const":source}]
+        }),
+        (false, None) => Value::Bool(false),
+    }
 }
 
 pub(crate) fn stream_read_schema(for_ack: bool, binary: bool) -> Value {

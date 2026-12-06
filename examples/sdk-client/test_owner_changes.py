@@ -1,4 +1,4 @@
-"""Register and replay directory watches on a stock Linux owner through Rust and MCP."""
+"""Register, replay and retire directory watches on a stock Linux owner through Rust and MCP."""
 import argparse
 from contextlib import closing
 from http.server import HTTPServer
@@ -26,7 +26,7 @@ def exercise(root, aw, consumer, provider):
     env = owner_env(root)
     socket_path = root / "owner.sock"
     server = [aw, "agent", "--server-socket", socket_path, "--server-control", "--server-control-watch-events",
-              "--server-control-register-watch", "--state-dir", root / "state",
+              "--server-control-register-watch", "--server-control-writes", "jobs.cancel", "--state-dir", root / "state",
               "--workspace-directory", source, "--tools-root", source,
               "--tools-mode", "read-only", "--tools-allow", "read", "--provider-profile", "llama",
               "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1", "--model-id", "fixture"]
@@ -126,7 +126,7 @@ def exercise(root, aw, consumer, provider):
             with mcp_connection(inspect + ["--mcp-watch", "watched"], root, env) as (request, send, receive):
                 tools = {t["name"]: t for t in request("tools/list", {})["result"]["tools"]}
                 schema = tools["aw_events_read"]["inputSchema"]["properties"]["subject"]
-                assert schema["const"] == subject
+                assert schema["const"] == subject and "aw_jobs_cancel" not in tools
                 refused = request("tools/call", read_args(other["subject"], other["after"]))["result"]
                 error = refused["structuredContent"]
                 assert refused["isError"] and (error["code"], error["effect_state"]) == ("unsupported", "not_started"), refused
@@ -150,7 +150,44 @@ def exercise(root, aw, consumer, provider):
                 event, = second["events"]
                 assert event["subject"] == subject
                 assert event["data"] == {"kind": "rename", "from": "entry", "to": "moved"}, second
-                # Independent readers can receive different opaque tokens at the same position.
+                job, other_job = lost["ref"], rust_registration["ref"]
+
+                def status(ref, *after):
+                    return json.loads(run([consumer, "--status", socket_path, ref, *after]))
+
+                waiting = status(job)
+                assert waiting["value"]["job"]["ref"] == job
+                assert waiting["value"]["job"]["observation"]["state"] == "waiting", waiting
+                assert status(job, waiting["version"])["status"] == "unchanged"
+                wait = {"ref": job, "after": waiting["version"], "wait_ms": 15000}
+                pending = send("tools/call", {"name": "aw_jobs_get", "arguments": wait})
+                cancel = [*inspect, "--mcp-profile", "work", "--mcp-writes", "jobs.cancel", "--mcp-watch", "watched"]
+                with mcp_connection(cancel, root, env) as (work_call, work_send, _):
+                    for method in ("aw_jobs_get", "aw_jobs_cancel"):
+                        outside = {"ref": other_job}
+                        if method == "aw_jobs_cancel":
+                            outside["operation_key"] = "outside-watch"
+                        denied = work_call("tools/call", {"name": method, "arguments": outside})["result"]
+                        assert denied["isError"] and denied["structuredContent"]["code"] == "unsupported", denied
+                    assert lookup("outside-watch")["operation"] is None
+                    accepted = submit_losing_reply(work_send, lookup, "jobs.cancel", "stop-watched", {"ref": job})
+                assert accepted["ref"] == job and accepted["state"] == "applied"
+                changed = receive(pending)["result"]["structuredContent"]
+                assert changed["status"] == "snapshot" and changed["version"] != waiting["version"], changed
+                assert changed["value"]["job"]["observation"]["state"] == "cancelled", changed
+                assert status(job, waiting["version"]) == changed
+
+                # The other watch still records changes. The retired watch retains only its old history.
+                baseline = rpc("events.read", {"subject": other["subject"], "after": "now"})["result"]["value"]["next"]
+                (watched / "after-stop").touch()
+                (source / "unselected" / "still-running").touch()
+                active = rpc("events.read", {"subject": other["subject"], "after": baseline, "wait_ms": 5000})
+                assert {"kind": "create", "path": "still-running"} in [e["data"] for e in active["result"]["value"]["events"]]
+                stopped = json.loads(run([consumer, "--cancel", socket_path, other_job, "stop-other"]))
+                assert stopped == lookup("stop-other")["operation"]["value"] and stopped["state"] == "applied"
+                assert status(other_job)["value"]["job"]["observation"]["state"] == "cancelled"
+
+                # The disconnected Rust consumer has yet to read the rename. Both endpoints can still replay it.
                 replay = request("tools/call", read_args(subject, first["next"]))["result"]["structuredContent"]
                 assert replay["events"] == second["events"]
                 run(index)
@@ -162,9 +199,17 @@ def exercise(root, aw, consumer, provider):
                 tail = request("tools/call", read_args(subject, expected[0]))["result"]["structuredContent"]
                 assert tail["status"] == "page" and not tail["events"]
 
-                pending = send("tools/call", read_args(subject, expected[0], 15000))
-                assert request("tools/call", {"name": "aw_system_describe", "arguments": {}})["result"]
-                reset_view(socket_path, snapshot["revision"])
+                # Reattach to the settled watch, then retire both its status and replay readers.
+                with mcp_connection(inspect + ["--mcp-watch", "watched"], root, env) as (check, watch, finish):
+                    after = {"ref": job, "after": changed["version"], "wait_ms": 15000}
+                    pending_status = watch("tools/call", {"name": "aw_jobs_get", "arguments": after})
+                    assert check("tools/call", {"name": "aw_system_describe", "arguments": {}})["result"]
+                    pending = send("tools/call", read_args(subject, expected[0], 15000))
+                    assert request("tools/call", {"name": "aw_system_describe", "arguments": {}})["result"]
+                    reset_view(socket_path, snapshot["revision"])
+                    hidden = finish(pending_status)["result"]
+                    assert hidden["isError"] and hidden["structuredContent"]["code"] in (
+                        "unavailable", "not_found_or_inaccessible"), hidden
                 fenced = receive(pending)["result"]
                 result = fenced["structuredContent"]
                 assert result == {"status": "authorization_unavailable"} or (
@@ -190,4 +235,4 @@ if __name__ == "__main__":
             exercise(Path(directory), args.aw.resolve(), args.changes.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock directory watches: Rust and MCP Work registration, lost-reply recovery, SQLite resume and scoped Inspect verified")
+    print("stock directory watches: registration, conditional status, lost cancellation reply and retained SQLite/MCP replay verified")

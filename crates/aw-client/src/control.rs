@@ -59,7 +59,7 @@ type Transport<R, W> = (BufReader<R>, W);
 pub struct StdioClient<R, W> {
     transport: Option<Transport<R, W>>,
     description: SystemDescription,
-    jobs_read_base64: bool,
+    greeting: GreetingCapabilities,
     next_id: u64,
 }
 
@@ -71,7 +71,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     /// is spawned, endpoint selected, or authority inferred by this constructor.
     pub async fn attach(reader: R, writer: W) -> Result<Self> {
         let mut transport = (BufReader::new(reader), writer);
-        let (description, jobs_read_base64) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let (description, greeting) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let bytes = read_line(&mut transport.0, MAX_RESPONSE_BYTES).await?;
             let greeting: Greeting = serde_json::from_slice(&bytes)
                 .map_err(|_| Error::Protocol("invalid stdio owner greeting"))?;
@@ -84,7 +84,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                     description
                         .validate()
                         .map_err(|_| Error::Protocol("invalid control description"))?;
-                    Ok((description, greeting.data.capabilities.jobs_read_base64))
+                    Ok((description, greeting.data.capabilities))
                 }
                 _ => Err(Error::Protocol("unexpected control description result")),
             }
@@ -94,7 +94,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         Ok(Self {
             transport: Some(transport),
             description,
-            jobs_read_base64,
+            greeting,
             next_id: 2,
         })
     }
@@ -121,11 +121,37 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
 
     /// Whether the attached stdio host offers base64 pages and currently advertises Jobs reads.
     pub fn supports_binary_read(&self) -> bool {
-        self.jobs_read_base64
+        self.greeting.jobs_read_base64
             && self
                 .description
                 .capabilities
                 .supports(aw_control::Method::JobsRead)
+    }
+
+    /// Whether the local socket offers lifecycle observation for scoped standing directory watches.
+    /// A cancel also needs the advertised `jobs.cancel` method and current authority on the watch.
+    pub fn supports_watch_lifecycle(&self) -> bool {
+        self.greeting.jobs_watch_lifecycle
+            && self
+                .description
+                .capabilities
+                .supports(aw_control::Method::JobsGet)
+            && self
+                .description
+                .capabilities
+                .supports(aw_control::Method::EventsRead)
+    }
+
+    /// Whether the host offers cancellation of finite Process and Graph roots on this attachment.
+    /// Older greetings cannot distinguish finite cancellation from other `jobs.cancel` targets.
+    pub fn supports_finite_cancel(&self) -> Option<bool> {
+        self.greeting.jobs_cancel_finite.map(|finite| {
+            finite
+                && self
+                    .description
+                    .capabilities
+                    .supports(aw_control::Method::JobsCancel)
+        })
     }
 
     pub fn is_connected(&self) -> bool {
@@ -910,6 +936,9 @@ struct GreetingCapabilities {
     control_v2: bool,
     #[serde(default)]
     jobs_read_base64: bool,
+    #[serde(default)]
+    jobs_watch_lifecycle: bool,
+    jobs_cancel_finite: Option<bool>,
 }
 
 impl Greeting {

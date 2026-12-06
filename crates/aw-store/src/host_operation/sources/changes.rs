@@ -75,6 +75,29 @@ fn file_detail_authority(
     Ok((access.access_generation, writer.writer_epoch))
 }
 
+pub(super) fn authorize_stream_in(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+    job: &str,
+    binding: &[u8; 32],
+) -> Result<()> {
+    let current = file_detail_authority(c, caller, origin)?;
+    let original = db(c
+        .query_row(
+            "SELECT access_generation, writer_epoch FROM durable_source_jobs
+             WHERE job_ref=?1 AND origin_ref=?2 AND created_by=?3 AND source_binding=?4
+               AND start_checkpoint IS NOT NULL",
+            params![job, origin, caller.as_str(), binding.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional())?;
+    if original != Some(current) {
+        return Err(Error::Denied("original watch stream unavailable"));
+    }
+    Ok(())
+}
+
 impl SessionStore {
     /// Check the issuing watch and its original access generation and writer epoch
     /// before releasing a replay result, including an empty page or checkpoint.
@@ -87,20 +110,7 @@ impl SessionStore {
     ) -> Result<()> {
         let mut c = self.connection()?;
         let tx = db(c.transaction())?;
-        let current = file_detail_authority(&tx, caller, origin)?;
-        let original = db(tx
-            .query_row(
-                "SELECT access_generation, writer_epoch FROM durable_source_jobs
-             WHERE job_ref=?1 AND origin_ref=?2 AND created_by=?3 AND source_binding=?4
-               AND start_checkpoint IS NOT NULL",
-                params![job.as_str(), origin, caller.as_str(), binding.as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional())?;
-        if original != Some(current) {
-            return Err(Error::Denied("original watch stream unavailable"));
-        }
-        Ok(())
+        authorize_stream_in(&tx, caller, origin, job.as_str(), binding)
     }
 
     /// Original native producer, under its captured read grant. One batch commits together.

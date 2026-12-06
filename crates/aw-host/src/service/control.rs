@@ -98,6 +98,7 @@ pub struct Control<R: ?Sized> {
     harness_activator: Option<Arc<dyn HarnessActivator>>,
     closer: Option<Arc<dyn BoundAgentCloser>>,
     sandbox_list: bool,
+    directory_watch_cancellation_only: bool,
     request_limits: Option<RequestLimits>,
 }
 
@@ -114,6 +115,7 @@ impl<R: ?Sized> Clone for Control<R> {
             harness_activator: self.harness_activator.clone(),
             closer: self.closer.clone(),
             sandbox_list: self.sandbox_list,
+            directory_watch_cancellation_only: self.directory_watch_cancellation_only,
             request_limits: self.request_limits.clone(),
         }
     }
@@ -155,6 +157,7 @@ where
             harness_activator: None,
             closer: None,
             sandbox_list: false,
+            directory_watch_cancellation_only: false,
             request_limits: None,
         })
     }
@@ -181,6 +184,13 @@ where
     /// Detach the live finite Job registry from this endpoint and its future clones.
     pub fn without_finite_jobs(mut self) -> Self {
         self.finite_jobs = None;
+        self
+    }
+
+    /// Restrict source Job cancellation on this endpoint to the caller's original directory
+    /// watches. The live native file grant and the Store registration must agree at commit.
+    pub fn with_source_cancellation_limited_to_directory_watches(mut self) -> Self {
+        self.directory_watch_cancellation_only = true;
         self
     }
 
@@ -1144,6 +1154,42 @@ where
                             self.runtime.as_ref(),
                         )
                         .and_then(|receipt| cancel_receipt(turn.agent_ref(), receipt)),
+                    aw_control::CancellableJobRef::Source(job)
+                        if self.directory_watch_cancellation_only =>
+                    {
+                        context
+                            .admit_port()
+                            .map_err(|error| host_error(error, EffectState::NotStarted))?;
+                        let owner = self
+                            .runtime
+                            .source_runtime()
+                            .filter(|_| self.has_persistent_store())
+                            .ok_or_else(|| {
+                                control_error(
+                                    ErrorCode::Unsupported,
+                                    "This host has no persistent directory watch owner.",
+                                    EffectState::NotStarted,
+                                )
+                            })?;
+                        return owner
+                            .cancel_file_change(
+                                &self.caller,
+                                self.origin_agent_ref(),
+                                key,
+                                job,
+                                params.expected_revision.map(DecimalU64::get),
+                            )
+                            .map(ResultValue::JobsCancel)
+                            .map_err(|error| {
+                                let effect = match error {
+                                    Error::Denied(_) | Error::Conflict(_) => {
+                                        EffectState::NotStarted
+                                    }
+                                    _ => EffectState::Unknown,
+                                };
+                                host_error(error, effect)
+                            });
+                    }
                     aw_control::CancellableJobRef::Source(job) => {
                         jobs.cancel_source(context, key.as_str(), job, params.expected_revision)
                     }
@@ -1454,9 +1500,9 @@ fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control:
         aw_store::HostOperationReceipt::FiniteCancel(receipt) => {
             Ok(aw_control::OperationView::JobsCancel(receipt))
         }
-        aw_store::HostOperationReceipt::SourceCancel { request_id, job } => {
-            source_cancel_receipt(request_id, job).map(aw_control::OperationView::JobsCancel)
-        }
+        aw_store::HostOperationReceipt::SourceCancel { request_id, job } => job
+            .into_cancel_receipt(request_id)
+            .map(aw_control::OperationView::JobsCancel),
         aw_store::HostOperationReceipt::SourceRegister(job) => Ok(match &job.condition {
             aw_control::sources::SourceCondition::Alarm { .. } => {
                 aw_control::OperationView::Alarm(job)
@@ -1558,29 +1604,6 @@ fn cancel_receipt(agent_ref: &str, receipt: aw_store::AgentCancelReceipt) -> Res
             aw_store::ActorControlState::Unknown => aw_control::ControlState::Unknown,
             aw_store::ActorControlState::Inspected => aw_control::ControlState::Inspected,
         },
-    })
-}
-
-pub(super) fn source_cancel_receipt(
-    request_id: String,
-    job: aw_store::SourceJob,
-) -> Result<CancelReceipt> {
-    let target = aw_control::SourceJobRef::new(job.job_ref)
-        .map_err(|_| Error::Storage("invalid stored source job target"))?
-        .into();
-    let state = match job.state {
-        aw_store::SourceJobState::Cancelled => aw_control::ControlState::Applied,
-        aw_store::SourceJobState::Completed | aw_store::SourceJobState::Failed => {
-            aw_control::ControlState::Rejected
-        }
-        aw_store::SourceJobState::Waiting => {
-            return Err(Error::Storage("unsettled source cancellation receipt"))
-        }
-    };
-    Ok(CancelReceipt {
-        target,
-        request_id,
-        state,
     })
 }
 

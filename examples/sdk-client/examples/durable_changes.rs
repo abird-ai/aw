@@ -1,4 +1,4 @@
-//! Register a directory watch or drain its changes into a local invalidation queue.
+//! Manage a directory watch or drain its changes into a local invalidation queue.
 //! Each dirty path carries the checkpoint that last dirtied it. "." requests a full scan.
 use aw_client::{
     contracts::{
@@ -20,6 +20,8 @@ use tokio::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FOLLOW_WAIT_MS: u32 = 15_000;
 const USAGE: &str = "durable_changes --register SOCKET TURN WATCH-KEY DIRECTORY\n\
+    durable_changes --status SOCKET SOURCE-REF [AFTER]\n\
+    durable_changes --cancel SOCKET SOURCE-REF CANCEL-KEY\n\
     durable_changes [--follow] [--resync-expired] STATE.sqlite HOST-CALLER ORIGIN WATCH-KEY -- PROGRAM [ARG ...]";
 
 fn string(arg: Option<OsString>) -> Result<String> {
@@ -59,6 +61,38 @@ async fn register(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+async fn lifecycle(cancel: bool, mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    use aw_client::contracts::{
+        CancelJobRequest, GetJobRequest, JobVersion, SourceJobRef, TurnRef,
+    };
+
+    let socket = args.next().ok_or(USAGE)?;
+    let source = SourceJobRef::new(string(args.next())?)?;
+    let turn = TurnRef::new(source.parent_turn_ref())?;
+    let origin = AgentRef::new(turn.agent_ref())?;
+    let parameter = args.next().map(|arg| string(Some(arg))).transpose()?;
+    if args.next().is_some() || (cancel && parameter.is_none()) {
+        return Err(USAGE.into());
+    }
+    let owner = aw_client::Client::connect(Path::new(&socket)).await?;
+    let mut client = owner.into_control(&origin).await?;
+    let json = if cancel {
+        let key = OperationKey::new(parameter.ok_or(USAGE)?)?;
+        let request = CancelJobRequest {
+            target: source.into(),
+            expected_revision: None,
+        };
+        serde_json::to_string(&client.jobs_cancel(key, request).await?)?
+    } else {
+        let mut request = GetJobRequest::from(source);
+        request.after = parameter.map(JobVersion::new).transpose()?;
+        serde_json::to_string(&client.jobs_get(request).await?)?
+    };
+    println!("{json}");
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
@@ -67,6 +101,16 @@ async fn main() -> Result<()> {
         return register(args).await;
         #[cfg(not(target_os = "linux"))]
         return Err("registering on a local owner socket requires Linux".into());
+    }
+    if let Some(action) = args.next_if(|arg| arg == "--status" || arg == "--cancel") {
+        #[cfg(target_os = "linux")]
+        return lifecycle(action == "--cancel", args).await;
+        #[cfg(not(target_os = "linux"))]
+        return Err(format!(
+            "{} on a local owner socket requires Linux",
+            action.to_string_lossy()
+        )
+        .into());
     }
     let (mut follow, mut resync_expired) = (false, false);
     while let Some(flag) = args.peek().and_then(|arg| arg.to_str()) {

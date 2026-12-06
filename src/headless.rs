@@ -50,6 +50,11 @@ pub trait ControlPort: Send + Sync {
         false
     }
 
+    /// Whether this port advertises finite roots as cancellation targets.
+    fn supports_finite_cancel(&self) -> Option<bool> {
+        None
+    }
+
     fn dispatch(&self, request: aw_control::Request) -> aw_control::Response;
 
     fn dispatch_async(
@@ -68,6 +73,10 @@ where
 {
     fn supports_finite_binary_read(&self) -> bool {
         aw_host::Control::supports_finite_binary_read(self)
+    }
+
+    fn supports_finite_cancel(&self) -> Option<bool> {
+        Some(aw_host::Control::supports_finite_cancel(self))
     }
 
     fn dispatch(&self, request: aw_control::Request) -> aw_control::Response {
@@ -1102,6 +1111,7 @@ pub fn serve_stdio<D: Driver, R: Read + Send + 'static, W: Write + Send>(
     let mut capabilities = json!({
             "control_v2":control.is_some(),
             "jobs_read_base64":control.as_ref().is_some_and(|port| port.supports_finite_binary_read()),
+            "jobs_cancel_finite":control.as_ref().and_then(|port| port.supports_finite_cancel()),
             "prompt":!driver.actor_available(),"abort":true,"get_state":true,
             "get_messages":true,"available_models":true,
             "prompt_template":!driver.actor_available() && driver.can_template(),"compact":driver.can_compact(),

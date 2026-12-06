@@ -411,6 +411,41 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(validator(Method::JobsGet).is_valid(&finite));
     assert!(!stored.is_valid(&finite));
     assert!(stored.is_valid(&source));
+
+    let selected = aw_control::SourceJobRef::new(source["ref"].as_str().unwrap()).unwrap();
+    for method in [Method::JobsGet, Method::JobsCancel] {
+        for finite_roots in [false, true] {
+            let tool = tool_definition(
+                method,
+                &live,
+                FiniteExports {
+                    attached: true,
+                    get: finite_roots,
+                    cancel: finite_roots,
+                    ..Default::default()
+                },
+                WatchExports {
+                    job: Some(&selected),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (_, _, schema) = crate::offered(&tool, "aw").unwrap();
+            for (reference, allowed) in [
+                (selected.as_str().to_owned(), true),
+                (format!("{turn}/j:src_{}", "b".repeat(32)), false),
+                (format!("{turn}/j:build"), finite_roots),
+                (turn.to_owned(), false),
+            ] {
+                let mut args = json!({"ref": reference});
+                if method == Method::JobsCancel {
+                    args["operation_key"] = json!("stop");
+                }
+                assert_eq!(schema.is_valid(&args), allowed, "{method:?} {args}");
+            }
+        }
+    }
+
     let restricted_cancel = tool_definition(
         Method::JobsCancel,
         &live,
@@ -423,7 +458,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::JobsCancel,
         &live,
         FiniteExports {
-            roots_only: true,
+            attached: true,
             cancel: true,
             ..Default::default()
         },

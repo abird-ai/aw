@@ -3,7 +3,7 @@ use super::*;
 use aw_client::{Client, StdioClient};
 use aw_control::{
     events::{EventSubject, ReadAfter, ReadEventsRequest},
-    AgentRef, CancellableJobRef, JobTarget, OperationView, SendJobRequest,
+    AgentRef, CancellableJobRef, JobTarget, OperationView, SendJobRequest, SourceJobRef,
 };
 use std::{
     path::{Path, PathBuf},
@@ -29,7 +29,7 @@ pub enum AttachedProfile {
 /// Connection-local selections intersected with the original owner's capabilities.
 #[derive(Clone, Debug)]
 pub struct AttachedOptions {
-    pub writes: FiniteJobWrites,
+    pub writes: JobWrites,
     /// Original fs.watch operation key for one existing directory change stream.
     pub watch: Option<OperationKey>,
 }
@@ -54,7 +54,7 @@ impl AttachedOptions {
 impl Default for AttachedOptions {
     fn default() -> Self {
         Self {
-            writes: FiniteJobWrites::OUTPUT_ACK,
+            writes: JobWrites::OUTPUT_ACK,
             watch: None,
         }
     }
@@ -79,7 +79,7 @@ pub async fn serve_stdio_attached_with_writes(
     socket: &Path,
     origin: &AgentRef,
     profile: AttachedProfile,
-    writes: FiniteJobWrites,
+    writes: JobWrites,
 ) -> Result<()> {
     serve_stdio_attached_with_options(
         socket,
@@ -93,7 +93,7 @@ pub async fn serve_stdio_attached_with_writes(
     .await
 }
 
-/// Serve the selected finite Jobs operations and, when requested, one existing change stream.
+/// Serve the selected Job operations and, when requested, one existing directory watch.
 pub async fn serve_stdio_attached_with_options(
     socket: &Path,
     origin: &AgentRef,
@@ -126,7 +126,7 @@ pub async fn serve_stdio_attached_with_selection(
                 "directory watch registration requires MCP Work",
             ));
         }
-        AttachedProfile::Inspect => (ExportProfile::Inspect, FiniteJobWrites::NONE),
+        AttachedProfile::Inspect => (ExportProfile::Inspect, JobWrites::NONE),
         AttachedProfile::Work => (ExportProfile::Work, options.writes),
     };
     let owner = Client::connect(socket)
@@ -141,7 +141,25 @@ pub async fn serve_stdio_attached_with_selection(
         Some(key) => Some(select_watch(&mut client, &key).await?),
         None => None,
     };
+    // A replay-only older socket can still serve the selected subject. Only a
+    // lifecycle-capable owner may offer its Job as an additional get/cancel target.
+    let watch_lifecycle = client.supports_watch_lifecycle();
+    let watch_job = watch_subject
+        .as_ref()
+        .filter(|_| watch_lifecycle)
+        .and_then(EventSubject::file_change_source);
     let mut description = client.description().clone();
+    let supports = |method| description.capabilities.supports(method);
+    let finite = FiniteExports {
+        attached: true,
+        get: supports(Method::JobsList) && supports(Method::JobsGet),
+        // Before watch lifecycle, this local socket offered cancellation for finite roots only.
+        cancel: writes.cancel
+            && client
+                .supports_finite_cancel()
+                .unwrap_or_else(|| !watch_lifecycle && supports(Method::JobsCancel)),
+        binary_read: client.supports_binary_read(),
+    };
     description.capabilities.methods.retain(|name| {
         if name == Method::FsWatch.as_str() {
             return register_watch;
@@ -149,31 +167,32 @@ pub async fn serve_stdio_attached_with_selection(
         if name == Method::EventsRead.as_str() {
             return watch_subject.is_some();
         }
+        if name == Method::JobsGet.as_str() {
+            return finite.get || watch_job.is_some();
+        }
+        if name == Method::JobsCancel.as_str() {
+            return finite.cancel || writes.cancel && watch_job.is_some();
+        }
         [
             Method::SystemDescribe,
             Method::JobsList,
-            Method::JobsGet,
             Method::JobsRead,
             Method::JobsAck,
-            Method::JobsCancel,
             Method::JobsSend,
             Method::OperationsGet,
         ]
         .iter()
         .any(|method| name == method.as_str() && writes.allows(*method))
     });
-    let finite = FiniteExports {
-        roots_only: true,
-        binary_read: client.supports_binary_read(),
-        cancel: description.capabilities.supports(Method::JobsCancel),
-    };
     let register_watch = description.capabilities.supports(Method::FsWatch);
     let endpoint = Arc::new(AttachedOwner {
         socket: socket.to_owned(),
         origin: origin.clone(),
         instance,
         writes,
+        finite,
         watch_subject,
+        watch_job,
         register_watch,
         idle: Mutex::new(Some(client)),
     });
@@ -184,6 +203,7 @@ pub async fn serve_stdio_attached_with_selection(
         finite,
         WatchExports {
             subject: endpoint.watch_subject.as_ref(),
+            job: endpoint.watch_job.as_ref(),
             registration_origin: register_watch.then_some(origin),
         },
     )?
@@ -231,8 +251,10 @@ struct AttachedOwner {
     socket: PathBuf,
     origin: AgentRef,
     instance: String,
-    writes: FiniteJobWrites,
+    writes: JobWrites,
+    finite: FiniteExports,
     watch_subject: Option<EventSubject>,
+    watch_job: Option<SourceJobRef>,
     register_watch: bool,
     // Reuse one ordered connection between calls. Concurrent reads and waits take independent
     // verified connections so a wait or its cancellation cannot stall or poison another reader.
@@ -271,10 +293,18 @@ impl AttachedOwner {
             Call::EventsRead(read) => {
                 self.watch_subject.as_ref().map(EventSubject::as_str) == Some(read.subject.as_str())
             }
-            Call::JobsGet(get) => matches!(get.target, JobTarget::Finite(_)),
-            Call::JobsCancel(cancel) => {
-                self.writes.cancel && matches!(cancel.target, CancellableJobRef::Finite(_))
-            }
+            Call::JobsGet(get) => match &get.target {
+                JobTarget::Finite(_) => self.finite.get,
+                JobTarget::Source(source) => self.watch_job.as_ref() == Some(source),
+                _ => false,
+            },
+            Call::JobsCancel(cancel) => match &cancel.target {
+                CancellableJobRef::Finite(_) => self.finite.cancel,
+                CancellableJobRef::Source(source) => {
+                    self.writes.cancel && self.watch_job.as_ref() == Some(source)
+                }
+                _ => false,
+            },
             _ => self.writes.allows_call(&request.call),
         };
         if !allowed {

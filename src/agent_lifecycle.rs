@@ -344,6 +344,18 @@ impl aw_host::service::sources::SourceRuntime for agent_jobs::Router {
             _ => false,
         }
     }
+    #[cfg(target_os = "linux")]
+    fn cancel_file_change(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        key: &aw_control::OperationKey,
+        job: &aw_control::SourceJobRef,
+        revision: Option<u64>,
+    ) -> Result<aw_control::CancelReceipt> {
+        self.cancel_directory_watch(caller, origin, key, job, revision)
+    }
+
     fn register(
         &self,
         caller: &PrincipalId,

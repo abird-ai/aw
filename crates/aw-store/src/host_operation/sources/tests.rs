@@ -424,6 +424,14 @@ async fn file_changes_replay_after_restart_and_protect_detail_during_delivery() 
     assert!(store
         .authorize_file_change_stream(&actor, &origin, &job, &binding)
         .is_err());
+    assert!(matches!(
+        store.cancel_directory_watch(&actor, &origin, &job, "old-writer", None, &binding),
+        Err(Error::Denied(_))
+    ));
+    assert!(store
+        .host_operation_get(&actor, &origin, "old-writer")
+        .unwrap()
+        .is_none());
     store
         .project_file_change_details(&actor, &origin, &binding, &mut facts)
         .unwrap();

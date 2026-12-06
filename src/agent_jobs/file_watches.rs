@@ -193,6 +193,13 @@ mod linux {
     }
 
     impl FileWatchWorkers {
+        fn retire(&self, reference: &str) {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(task) = tasks.remove(reference) {
+                task.abort();
+            }
+        }
+
         pub(super) fn supported(&self, grant: &FileWatchGrant) -> bool {
             if self.kernel.get().is_some() {
                 return true;
@@ -234,6 +241,31 @@ mod linux {
     }
 
     impl Router {
+        pub(crate) fn cancel_directory_watch(
+            &self,
+            caller: &PrincipalId,
+            origin: &str,
+            key: &aw_control::OperationKey,
+            job: &aw_control::SourceJobRef,
+            revision: Option<u64>,
+        ) -> Result<aw_control::CancelReceipt> {
+            let (live, grant) = self.file_grant(caller, origin)?;
+            let receipt = grant.with_authority(|| {
+                self.store.cancel_directory_watch(
+                    caller,
+                    origin,
+                    job,
+                    key.as_str(),
+                    revision,
+                    grant.digest(),
+                )
+            })?;
+            // The durable transition already prevents publication. Drop just its native
+            // worker, including an idle inotify queue, without waiting for more activity.
+            live.file_watches.retire(job.as_str());
+            Ok(receipt)
+        }
+
         pub(super) fn file_grant(
             &self,
             caller: &PrincipalId,

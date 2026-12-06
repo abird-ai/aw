@@ -6,6 +6,16 @@ use serde_json::Value;
 pub const VERSION: u16 = 1;
 /// Hello capability for an exclusive transition from this protocol to bound Control v2.
 pub const CONTROL_V2: &str = "control-v2";
+/// Owner and client can select a Control profile with target-specific Job capabilities.
+pub const CONTROL_JOB_TARGETS: &str = "control-job-targets";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ControlProfile {
+    /// The client consumes the Control greeting's finite and standing-watch Job target hints.
+    JobTargets,
+}
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
@@ -28,6 +38,11 @@ pub enum Command {
     /// Upgrade this verified connection for the owner's exact Agent origin.
     AttachControl {
         origin: aw_control::AgentRef,
+    },
+    /// Upgrade with an explicitly accepted profile advertised in the native hello.
+    AttachControlWith {
+        origin: aw_control::AgentRef,
+        accept: ControlProfile,
     },
     Snapshot,
     Context {
@@ -135,6 +150,15 @@ fn label(text: &str, max: usize) -> Result<(), &'static str> {
 }
 
 impl Command {
+    /// Origin and accepted profile for a request to upgrade this socket to Control.
+    pub fn control_upgrade(&self) -> Option<(&aw_control::AgentRef, Option<ControlProfile>)> {
+        match self {
+            Self::AttachControl { origin } => Some((origin, None)),
+            Self::AttachControlWith { origin, accept } => Some((origin, Some(*accept))),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
             Self::Context { command, .. } => {

@@ -20,7 +20,7 @@ Inspect can look up a cancellation, stdin or ACK receipt by its original operati
 
 ### Register a directory watch with attached Work
 
-Start the owner with `--server-control --server-control-register-watch` and its native scoped `read` grant. Select the constructor on the Work connection. Finite Job writes and replay have independent selections.
+Start the owner with `--server-control --server-control-register-watch` and its native scoped `read` grant. Select the constructor on the Work connection. Job writes and replay have independent selections.
 
 ```sh
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
@@ -38,6 +38,17 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-watch "$WATCH_KEY" "$origi
 ```
 
 The adapter recovers the watch receipt from the issuing Agent and checks current read authority with an empty `now` baseline at startup. The application keeps its saved checkpoint. `tools/list` gives `aw_events_read` an exact `subject`. Use `stream.after` from the receipt for the first read. Save the response's `next` with the work you commit and reuse it after reconnect. The original owner checks the current watch authority on every read. [Rust consumer of the same subject](../../examples/sdk-client/README.md#drain-a-directory-watch-into-sqlite)
+
+### Observe and cancel a selected directory watch
+
+On a lifecycle-capable owner, `--mcp-watch "$WATCH_KEY"` also selects the watch’s Source Job for `aw_jobs_get`. Pass the `ref` from the registration. Save the response’s `version` for a bounded conditional read with `after` and `wait_ms`. To retire the watch, include `jobs.cancel` in the owner's `--server-control-writes` and enable it on a Work connection.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
+  --mcp-watch "$WATCH_KEY" --mcp-writes jobs.cancel "$origin"
+```
+
+Call `aw_jobs_cancel` with that Source Job ref and a fresh, saved `operation_key`. After a lost reply, use `aw_operations_get` with the cancellation key. Read the terminal state through `aw_jobs_get`. `aw_events_read` can drain facts committed before cancellation. The tool schema includes only the selected watch and any finite roots for which that operation is available. [Runnable workflow](../../examples/sdk-client/README.md#observe-and-retire-a-directory-watch)
 
 ### Acknowledge output with attached Work
 

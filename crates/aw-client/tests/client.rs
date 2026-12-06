@@ -377,6 +377,12 @@ async fn verified_peer_handshake_and_snapshot() {
 }
 #[tokio::test]
 async fn control_upgrade_rejects_a_different_origin_before_exposing_the_stream() {
+    for profile in [None, Some(ControlProfile::JobTargets)] {
+        reject_changed_control_origin(profile).await;
+    }
+}
+
+async fn reject_changed_control_origin(profile: Option<ControlProfile>) {
     use aw_client::contracts::AgentRef;
     let origin = AgentRef::new("/d:local/i:me/p:project/a:root").unwrap();
     let other = AgentRef::new("/d:local/i:me/p:project/a:other").unwrap();
@@ -388,6 +394,9 @@ async fn control_upgrade_rejects_a_different_origin_before_exposing_the_stream()
         let mut reader = framing::Reader::new();
         let mut h = hello();
         h.capabilities.push(CONTROL_V2.into());
+        if profile.is_some() {
+            h.capabilities.push(CONTROL_JOB_TARGETS.into());
+        }
         reply_hello(&mut socket, &mut reader, h).await;
         let request: Request = reader
             .next(&mut socket, MAX_REQUEST_BYTES)
@@ -398,7 +407,10 @@ async fn control_upgrade_rejects_a_different_origin_before_exposing_the_stream()
             request.expected_instance.as_deref(),
             Some("a".repeat(64).as_str())
         );
-        assert!(matches!(request.command, Command::AttachControl { origin } if origin == expected));
+        assert_eq!(
+            request.command.control_upgrade(),
+            Some((&expected, profile))
+        );
         framing::write(
             &mut socket,
             &Response {

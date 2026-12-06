@@ -155,11 +155,22 @@ impl Client {
         mut self,
         origin: &contracts::AgentRef,
     ) -> Result<tokio::net::UnixStream> {
-        let accepted: protocol::ControlAttachment = self
-            .exchange(Command::AttachControl {
+        let command = if self
+            .hello
+            .capabilities
+            .iter()
+            .any(|c| c == protocol::CONTROL_JOB_TARGETS)
+        {
+            Command::AttachControlWith {
                 origin: origin.clone(),
-            })
-            .await?;
+                accept: protocol::ControlProfile::JobTargets,
+            }
+        } else {
+            Command::AttachControl {
+                origin: origin.clone(),
+            }
+        };
+        let accepted: protocol::ControlAttachment = self.exchange(command).await?;
         if &accepted.origin != origin {
             return Err(Error::Protocol(
                 "local owner accepted a different Control origin",
@@ -177,7 +188,7 @@ impl Client {
                 "use start_follow to preserve the connection state",
             ));
         }
-        if matches!(&command, Command::AttachControl { .. }) {
+        if command.control_upgrade().is_some() {
             return Err(Error::Protocol(
                 "use into_control to upgrade the connection",
             ));
@@ -190,14 +201,12 @@ impl Client {
                 "connection is following a run; use another client for control",
             ));
         }
-        if matches!(
-            command,
-            Command::AttachControl { .. } | Command::ControlOrigin
-        ) && !self
-            .hello
-            .capabilities
-            .iter()
-            .any(|c| c == protocol::CONTROL_V2)
+        if (command.control_upgrade().is_some() || matches!(command, Command::ControlOrigin))
+            && !self
+                .hello
+                .capabilities
+                .iter()
+                .any(|c| c == protocol::CONTROL_V2)
         {
             return Err(Error::Protocol("local owner does not offer Control v2"));
         }

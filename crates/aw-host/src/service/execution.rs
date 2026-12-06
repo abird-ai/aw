@@ -631,7 +631,7 @@ impl Jobs<'_> {
             operation_key,
             expected_revision.map(aw_control::DecimalU64::get),
         )?;
-        super::control::source_cancel_receipt(request_id, job)
+        job.into_cancel_receipt(request_id)
     }
 
     /// Request cancellation of one fully canonical, exact Agent Turn.

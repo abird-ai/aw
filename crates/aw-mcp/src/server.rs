@@ -46,7 +46,7 @@ pub use attached::{
     AttachedProfile, AttachedSelection,
 };
 #[cfg(target_os = "linux")]
-pub use aw_client::local::FiniteJobWrites;
+pub use aw_client::local::{FiniteJobWrites, JobWrites};
 mod endpoint;
 use endpoint::Endpoint;
 mod framing;
@@ -141,8 +141,9 @@ impl ExportProfile {
 
 #[derive(Clone, Copy, Default)]
 struct FiniteExports {
-    /// The local owner restricts jobs.get and jobs.cancel to finite roots.
-    roots_only: bool,
+    /// Attached sockets select finite roots and one optional standing directory watch.
+    attached: bool,
+    get: bool,
     cancel: bool,
     binary_read: bool,
 }
@@ -150,6 +151,7 @@ struct FiniteExports {
 #[derive(Clone, Copy, Default)]
 struct WatchExports<'a> {
     subject: Option<&'a aw_control::events::EventSubject>,
+    job: Option<&'a aw_control::SourceJobRef>,
     registration_origin: Option<&'a aw_control::AgentRef>,
 }
 
@@ -198,7 +200,8 @@ where
             _ => return Err(Error::Denied("MCP control discovery is not authorized")),
         };
         let finite = FiniteExports {
-            roots_only: false,
+            attached: false,
+            get: description.capabilities.supports(Method::JobsList),
             cancel: matches!(
                 profile,
                 ExportProfile::Work | ExportProfile::Harness | ExportProfile::Authoring
@@ -253,8 +256,8 @@ impl<E> ProjectedServer<E> {
         {
             return Err(Error::Limit("MCP tool definitions exceed their byte limit"));
         }
-        // A finite-only owner cannot serve an Agent status or Agent metadata resource.
-        let resources = if finite.roots_only {
+        // The attached socket has no Agent status or metadata resource.
+        let resources = if finite.attached {
             Vec::new()
         } else {
             origin::Projection::catalog(profile, description.origin_agent_ref, &tools)
@@ -357,7 +360,7 @@ impl<E: Endpoint> ServerHandler for ProjectedServer<E> {
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("aw", env!("CARGO_PKG_VERSION")))
             .with_instructions(match self.profile {
-                ExportProfile::Work if self.finite.roots_only => "Use tools/list for this connection. Save the operation_key before each write and recover a lost reply with aw_operations_get. Observe cancellation settlement with aw_jobs_get. Where ACK is available, read with for_ack before acknowledging the processed prefix.",
+                ExportProfile::Work if self.finite.attached => "Use tools/list for this connection. Save the operation_key before each write and recover a lost reply with aw_operations_get. Observe cancellation settlement with aw_jobs_get. Where ACK is available, read with for_ack before acknowledging the processed prefix.",
                 ExportProfile::Work => "Use aw_jobs_get for a snapshot or bounded wait, aw_events_read for replay, and aw_operations_get to recover a keyed receipt.",
                 ExportProfile::Harness => "Use aw_harnesses_prepare with a definition or with from and changes. Inspect selected and admitted revisions with aw_jobs_get.",
                 ExportProfile::Authoring => "AW tools use the configured caller and Agent origin. Reuse an operation_key \
@@ -770,13 +773,15 @@ fn tool_definition(
             Some(subject) => aw_control::tool_arguments::events_read_subject_schema(subject),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
-        Method::JobsGet if finite.roots_only => aw_control::tool_arguments::finite_get_schema(),
+        Method::JobsGet if finite.attached => {
+            aw_control::tool_arguments::selected_jobs_schema(method, finite.get, watch.job)
+        }
         Method::JobsRead => aw_control::tool_arguments::read_schema(
             capabilities.supports(Method::JobsAck),
             finite.binary_read,
         ),
-        Method::JobsCancel if finite.roots_only => {
-            aw_control::tool_arguments::finite_cancel_schema()
+        Method::JobsCancel if finite.attached => {
+            aw_control::tool_arguments::selected_jobs_schema(method, finite.cancel, watch.job)
         }
         Method::JobsCancel if finite.cancel => aw_control::tool_arguments::schema(method),
         _ => aw_control::tool_arguments::schema_for(method, capabilities),

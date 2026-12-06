@@ -90,7 +90,10 @@ fn hello(app: &AppState, has_control: bool) -> aw_client::protocol::Hello {
         "context-flow-v1".into(),
     ];
     if has_control {
-        capabilities.push(protocol::CONTROL_V2.into());
+        capabilities.extend([
+            protocol::CONTROL_V2.into(),
+            protocol::CONTROL_JOB_TARGETS.into(),
+        ]);
     }
     aw_client::protocol::Hello {
         protocol: protocol::VERSION,
@@ -197,18 +200,20 @@ async fn connection(
             follow(&app, &mut socket, request.id, *run_id).await?;
             continue;
         }
-        if let Command::AttachControl { origin } = &request.command {
-            let (attachment, binary) = match control::binding(&app, Some(origin)).await {
-                Ok(binding) => binding,
-                Err(error) => {
-                    send(&mut socket, request.id, failure(error)).await?;
-                    continue;
-                }
-            };
+        if let Some((origin, accepted)) = request.command.control_upgrade() {
+            let projection = control::Projection::new(selection, accepted);
+            let (attachment, capabilities) =
+                match control::binding(&app, Some(origin), projection).await {
+                    Ok(binding) => binding,
+                    Err(error) => {
+                        send(&mut socket, request.id, failure(error)).await?;
+                        continue;
+                    }
+                };
             let value = serde_json::to_value(&attachment)
                 .map_err(|_| aw_client::Error::Protocol("cannot encode Control binding"))?;
             send(&mut socket, request.id, Packet::Result { value }).await?;
-            return control::serve(&app, socket, attachment.origin, binary, selection).await;
+            return control::serve(&app, socket, attachment.origin, capabilities, projection).await;
         }
         let result = dispatch(&app, request.command).await;
         let packet = match result {
@@ -363,8 +368,15 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
             }).await?;
             Ok(view)
         }
-        Command::ControlOrigin => as_value(control::binding(app, None).await?.0),
-        Command::Hello | Command::AttachControl { .. } | Command::Follow { .. } => Err(ApiError(
+        Command::ControlOrigin => as_value(
+            control::binding(app, None, control::Projection::default())
+                .await?
+                .0,
+        ),
+        Command::Hello
+        | Command::AttachControl { .. }
+        | Command::AttachControlWith { .. }
+        | Command::Follow { .. } => Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid dispatcher command",
         )),

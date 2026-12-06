@@ -115,6 +115,8 @@ async fn advertised_stream_read_preserves_raw_offsets_and_live_end() {
     let mut client = StdioClient::attach(read, write).await.unwrap();
     // A host can advertise jobs.read while supporting only the original text representation.
     assert!(!client.supports_binary_read());
+    assert!(!client.supports_watch_lifecycle());
+    assert_eq!(client.supports_finite_cancel(), None);
     assert!(matches!(
         client.jobs_read_binary(query.clone()).await,
         Err(Error::Protocol(

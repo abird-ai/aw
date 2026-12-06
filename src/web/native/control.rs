@@ -22,10 +22,61 @@ const METHODS: [Method; 10] = [
     Method::FsWatch,
 ];
 
+/// One connection's negotiated Job targets and the socket owner's selected methods.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Projection {
+    owner: LocalControlOptions,
+    watch_jobs: bool,
+}
+
+impl Projection {
+    pub(super) fn new(
+        owner: LocalControlOptions,
+        accepted: Option<protocol::ControlProfile>,
+    ) -> Self {
+        Self {
+            owner,
+            watch_jobs: owner.methods.watch_events
+                && matches!(accepted, Some(protocol::ControlProfile::JobTargets)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub(super) struct Capabilities {
+    #[serde(skip)]
+    watch_events: bool,
+    control_v2: bool,
+    jobs_read_base64: bool,
+    jobs_watch_lifecycle: bool,
+    jobs_cancel_finite: bool,
+}
+
+impl Capabilities {
+    fn for_owner(
+        control: &LocalControl,
+        description: &aw_control::SystemDescription,
+        projection: Projection,
+    ) -> Self {
+        let watch_events = projection.owner.methods.watch_events
+            && control.can_read_file_changes(None).unwrap_or(false);
+        Self {
+            watch_events,
+            control_v2: true,
+            jobs_read_base64: description.capabilities.supports(Method::JobsRead)
+                && control.supports_finite_binary_read(),
+            jobs_watch_lifecycle: projection.watch_jobs && watch_events,
+            jobs_cancel_finite: projection.owner.methods.writes.cancel
+                && control.supports_finite_cancel(),
+        }
+    }
+}
+
 pub(super) async fn binding(
     app: &AppState,
     expected: Option<&AgentRef>,
-) -> ApiResult<(protocol::ControlAttachment, bool)> {
+    projection: Projection,
+) -> ApiResult<(protocol::ControlAttachment, Capabilities)> {
     let unavailable = || ApiError(StatusCode::CONFLICT, "local Control binding unavailable");
     let binding = app.0.local_control.clone().read_owned().await;
     let app = app.clone();
@@ -51,13 +102,12 @@ pub(super) async fn binding(
         else {
             return Err(unavailable());
         };
-        let binary = description.capabilities.supports(Method::JobsRead)
-            && control.supports_finite_binary_read();
+        let capabilities = Capabilities::for_owner(control, &description, projection);
         Ok((
             protocol::ControlAttachment {
                 origin: description.origin_agent_ref,
             },
-            binary,
+            capabilities,
         ))
     })
     .await
@@ -68,8 +118,8 @@ pub(super) async fn serve(
     app: &AppState,
     mut socket: UnixStream,
     origin: AgentRef,
-    binary: bool,
-    selection: LocalControlOptions,
+    capabilities: Capabilities,
+    projection: Projection,
 ) -> aw_client::Result<()> {
     let mut output = Vec::new();
     Emitter::new(&mut output)
@@ -78,7 +128,7 @@ pub(super) async fn serve(
             None,
             serde_json::json!({
                 "protocol": "aw.rpc", "version": crate::headless::VERSION, "transport": "stdio",
-                "capabilities": {"control_v2":true, "jobs_read_base64":binary}
+                "capabilities": capabilities
             }),
         )
         .map_err(|_| aw_client::Error::Protocol("cannot encode Control greeting"))?;
@@ -106,7 +156,7 @@ pub(super) async fn serve(
         }
         let (response, stop) = match ControlFrame::decode(&line, &mut seen) {
             Some(ControlFrame::Request(request)) => {
-                (dispatch(app, &origin, request, selection).await, false)
+                (dispatch(app, &origin, request, projection).await, false)
             }
             Some(ControlFrame::Rejected {
                 response,
@@ -137,7 +187,7 @@ async fn dispatch(
     app: &AppState,
     origin: &AgentRef,
     request: ControlRequest,
-    selection: LocalControlOptions,
+    projection: Projection,
 ) -> ControlResponse {
     // View replacement takes the matching write lock. Pin the original binding for each
     // operation and release the lock before socket I/O.
@@ -152,18 +202,25 @@ async fn dispatch(
             "original local Control binding unavailable",
         );
     };
-    if let Call::EventsRead(read) = &request.call {
-        let Some(source) = read
-            .file_change_source()
-            .filter(|_| selection.methods.watch_events)
-        else {
+    let watch_read = match &request.call {
+        Call::EventsRead(read) => Some((
+            read.file_change_source(),
+            matches!(read.after, ReadAfter::Checkpoint(_)),
+        )),
+        Call::JobsGet(aw_control::GetJobRequest {
+            target: JobTarget::Source(job),
+            ..
+        }) if projection.watch_jobs => Some((Some(job.clone()), false)),
+        _ => None,
+    };
+    if let Some((source, from_checkpoint)) = watch_read {
+        let Some(source) = source.filter(|_| projection.owner.methods.watch_events) else {
             return reject_control(
                 request.id,
                 ErrorCode::Unsupported,
-                "exact local watch replay is required",
+                "an exact local directory watch must be selected",
             );
         };
-        let from_checkpoint = matches!(read.after, ReadAfter::Checkpoint(_));
         let unavailable = |id| {
             if from_checkpoint {
                 ControlResponse::success(
@@ -174,7 +231,7 @@ async fn dispatch(
                 reject_control(
                     id,
                     ErrorCode::NotFoundOrInaccessible,
-                    "original watch stream unavailable",
+                    "original directory watch unavailable",
                 )
             }
         };
@@ -208,11 +265,15 @@ async fn dispatch(
     }
     let allowed = match &request.call {
         Call::FsWatch(watch) => {
-            selection.register_watch && watch.is_directory_registration_for(origin)
+            projection.owner.register_watch && watch.is_directory_registration_for(origin)
         }
-        call if !selection.methods.writes.allows_call(call) => false,
+        call if !projection.owner.methods.writes.allows_call(call) => false,
         Call::JobsGet(get) => matches!(get.target, JobTarget::Finite(_)),
-        Call::JobsCancel(cancel) => matches!(cancel.target, CancellableJobRef::Finite(_)),
+        Call::JobsCancel(cancel) => match cancel.target {
+            CancellableJobRef::Source(_) => projection.watch_jobs,
+            CancellableJobRef::Finite(_) => true,
+            CancellableJobRef::Turn(_) => false,
+        },
         Call::JobsSend(send) => matches!(send, SendJobRequest::Process { .. }),
         _ => METHODS.contains(&request.method()),
     };
@@ -256,19 +317,20 @@ async fn dispatch(
             {
                 // Generic get/cancel may describe Turn or Source support without a finite owner.
                 let finite_get = description.capabilities.supports(Method::JobsList);
-                let finite_cancel = selection.methods.writes.allows(Method::JobsCancel)
-                    && control.supports_finite_cancel();
-                let watch_events = selection.methods.watch_events
-                    && control.can_read_file_changes(None).unwrap_or(false);
+                let capabilities = Capabilities::for_owner(control, description, projection);
+                let watch = capabilities.jobs_watch_lifecycle;
                 description.capabilities.methods.retain(|name| {
                     METHODS.iter().any(|method| {
                         name == method.as_str()
                             && match method {
-                                Method::JobsGet => finite_get,
-                                Method::JobsCancel => finite_cancel,
-                                Method::EventsRead => watch_events,
-                                Method::FsWatch => selection.register_watch,
-                                _ => selection.methods.writes.allows(*method),
+                                Method::JobsGet => finite_get || watch,
+                                Method::JobsCancel => {
+                                    capabilities.jobs_cancel_finite
+                                        || (watch && projection.owner.methods.writes.cancel)
+                                }
+                                Method::EventsRead => capabilities.watch_events,
+                                Method::FsWatch => projection.owner.register_watch,
+                                _ => projection.owner.methods.writes.allows(*method),
                             }
                     })
                 });
