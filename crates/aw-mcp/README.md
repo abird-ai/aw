@@ -16,7 +16,7 @@ aw mcp serve --stdio --mcp-profile tasks --session-id SESSION_ID
 ```
 
 The command accepts AW's existing provider and local target options and requires
-durable SQLite state. `--stdio` is explicit; `work` is the default profile. It selects discovery, Agent get/send, Jobs list/get/read/cancel, Events and receipt lookup, subject to host capabilities.
+durable SQLite state. `--stdio` is explicit; `work` is the default profile. It selects discovery, Agent get/send, Jobs list/get/read/send/cancel, Events and receipt lookup, subject to host capabilities.
 Select `--mcp-profile harness` to add the available harness tools, or `--mcp-profile authoring` for every supported Control method. Stdout carries MCP messages and diagnostics use stderr. Existing
 MCP-client inspection commands remain separate.
 
@@ -327,6 +327,10 @@ an entered close future through settlement.
 `aw_jobs_get` accepts a canonical `ref`. Omit `after` for the current snapshot and its opaque `version`. Send that version as `after` to compare. Add `wait_ms` (up to 30000) to wait for a change. The response has `status` of `snapshot`, `unchanged` or `stale`. A stale version calls for a fresh baseline. The owner rechecks authority before returning a snapshot. For a listed Process or Graph, `value.kind` is `finite` and `value.job` carries its ref, kind, state, settlement and finished/total node counts. Intermediate changes may coalesce.
 
 For a Process, pass the published Job ref directly to `aw_jobs_read`. For a Graph, append `/n:<coordinate>` to its Job ref, with coordinates from one through `total`. Select `result` for any node or `stdout` and `stderr` for a shell node. A page returns `text` and a `next_offset` when more retained bytes follow. At the retained end, use `writer_finished` to see whether the stream can grow and `truncated` to see whether bytes were lost. A page containing invalid UTF-8, including a split character, returns an error. Reading a page leaves it available for replay while retained.
+
+To enable live stdin for a local shell Agent on Unix, run `aw mcp serve --stdio --mcp-profile work --tools-mode full --tools-allow bash --tools-process-input`. Start the shell with `background: true` and `interactive: true`. For a Graph, put `background: true` on the Graph and `interactive: true` on its shell node. Work, Harness and Authoring export `aw_jobs_send` when the bound host advertises it. The flag grants `process.input` to the current Agent independently of its shell and Jobs tool selection.
+
+Pass `{"mode":"process","ref":"<listed Process ref>","input":{"kind":"text","text":"hello\n"},"operation_key":"write-1"}` to `aw_jobs_send`. For an interactive Graph node use its exact node ref. Close stdin with `{"kind":"eof"}` and a fresh key. After a disconnect, look up the write with `aw_operations_get`. A confirmed write can be recovered after the Job retires. An unresolved write can have a partial effect.
 
 To request cancellation of a listed Process or Graph, use `aw_jobs_cancel` with the canonical root and a saved `operation_key`. The connection's input schema includes finite roots when its host has a persistent Store and its bound Agent can issue native cancellations. Each fresh write rechecks control authority. Recover a lost reply with `aw_operations_get` on the original Store, principal and Agent. An `applied` receipt records the stop request. Observe the Job's `settled` field with `aw_jobs_get`.
 

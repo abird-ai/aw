@@ -82,6 +82,7 @@ impl ExportProfile {
                     | Method::JobsList
                     | Method::JobsGet
                     | Method::JobsRead
+                    | Method::JobsSend
                     | Method::JobsCancel
                     | Method::OperationsGet
                     | Method::EventsRead
@@ -540,10 +541,11 @@ where
         let method = request.method();
         let permit = self.dispatch_permit(stop)?;
         let control = self.control.clone();
-        let dispatched = if matches!(method, Method::AgentsClose | Method::EventsRead) {
-            // Close retains original lifecycle work through response loss.
-            // Dropping the JoinHandle detaches only this waiter; its owned task
-            // keeps the dispatch permit until the original close future ends.
+        let dispatched = if matches!(
+            method,
+            Method::AgentsClose | Method::EventsRead | Method::JobsSend
+        ) {
+            // Entered async work retains its permit and original completion through response loss.
             tokio::spawn(async move {
                 let _permit = permit;
                 control.dispatch_async(request).await
@@ -682,6 +684,7 @@ fn tool_name(method: Method) -> &'static str {
         Method::HarnessesActivate => "aw_harnesses_activate",
         Method::JobsList => "aw_jobs_list",
         Method::JobsGet => "aw_jobs_get",
+        Method::JobsSend => "aw_jobs_send",
         Method::JobsRead => "aw_jobs_read",
         Method::JobsCancel => "aw_jobs_cancel",
         Method::Alarm => "aw_alarm",

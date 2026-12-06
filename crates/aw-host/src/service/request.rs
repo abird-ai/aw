@@ -117,7 +117,8 @@ impl ScopedCall<'_> {
         self.read_port(|| read(self.origin))
     }
 
-    // Read-only wait. Never race an entered mutation or journal settlement.
+    // Detachable observation. An input handoff may also use this once the original
+    // owner guarantees completion survives loss of the observing future.
     pub(super) async fn watch<T>(self, wait: impl Future<Output = Result<T>>) -> Result<T> {
         self.enter()?;
         let Some(deadline) = self.deadline else {

@@ -258,6 +258,31 @@ fn portable_domain_requests_preserve_original_targets_and_wide_counters() {
 }
 
 #[test]
+fn portable_send_recovers_only_its_original_input_result() {
+    use aw_control::{decode_request, decode_response, OperationLookup};
+    let agent = "/d:local/i:alice/p:repo/a:root";
+    let target = format!("{agent}/t:1/j:shell");
+    let request = decode_request(&serde_json::to_vec(&json!({"v":2,"id":"1","method":"jobs.send",
+        "operation_key":"write","params":{"mode":"process","ref":target,"rev":"2","input":{"kind":"text","text":"hi"}}})).unwrap()).unwrap();
+    let check = |value: &serde_json::Value| {
+        let frame = json!({"v":2,"id":"1","result":{"method":"jobs.send","value":value}});
+        decode_response(&serde_json::to_vec(&frame).unwrap()).and_then(|r| r.validate_for(&request))
+    };
+    let mut receipt = json!({"operation_ref":{"origin_agent_ref":agent,"operation_key":"write"},"disposition":"unknown"});
+    assert!(check(&receipt).is_ok());
+    receipt["disposition"] = "applied".into();
+    assert!(check(&receipt).is_err());
+    receipt["value"] = json!({"kind":"process_input","operation_key":"write","target":target,"input":"text","revision":"3"});
+    assert!(check(&receipt).is_ok());
+    receipt["value"]["input"] = "eof".into();
+    assert!(check(&receipt).is_err());
+    let lookup: OperationLookup = serde_json::from_value(json!({"operation_key":"other",
+        "operation":{"method":"jobs.send","value":receipt}}))
+    .unwrap();
+    assert!(lookup.validate().is_err());
+}
+
+#[test]
 fn status_selectors_belong_to_their_resource_owner() {
     let source = "j:src_00112233445566778899aabbccddeeff";
     let canonical = format!("/d:0/i:0/p:0/a:0/t:1/{source}");

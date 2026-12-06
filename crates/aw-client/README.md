@@ -38,6 +38,8 @@ For a host advertising `jobs.list`, call `client.jobs_list(ListChildrenRequest {
 
 When the host also advertises `jobs.read`, pass a Process Job ref or `graph.node(1)?` from its `FiniteJobView` to `client.jobs_read(ReadStreamRequest { target, view: Stream::Result, offset: 0_u64.into(), limit: 4096 }).await?`. Graph coordinates run from one through `total`. Use `Result` for any node. Shell nodes also expose `Stdout` and `Stderr`. A page contains exact UTF-8 text at an absolute byte offset. A range containing invalid UTF-8 or ending inside a character returns an error. Use `next_offset` when present. At the current retained end, `writer_finished` distinguishes a completed writer from one that can append. Resume an active writer at `offset + text.len()`. Truncation is reported separately in `truncated`, `retained_bytes` and `total_bytes`. Reads leave the output available until its owner releases it.
 
+For a host advertising `jobs.send`, call `client.jobs_send(key, SendJobRequest::Process { target, input, rev: None }).await?`. Use the Process root or an interactive Graph node with `ProcessInput::Text { text }`, and use a separate key with `ProcessInput::Eof {}` to close stdin. The original writer confirms an `applied` result. If the response is lost, inspect the original key. An `unknown` write may have reached the child in part. [Interactive input workflow](../../.agents/docs/SDK.md#send-text-or-eof-to-a-live-process)
+
 Retain the operation key and exact request when recovering an uncertain result. The client never reconnects or retries automatically. `attach_to` checks the server-bound origin; the embedding application must still authenticate the same host and stable principal. Matching an Agent reference alone does not establish caller authority or Store identity. Drain a spawned process's stderr independently.
 
 For a listed Process or Graph under the bound Agent's own Turn, pass the root to
@@ -49,7 +51,7 @@ After explicitly reattaching to the same authenticated owner and origin, use
 `client.operation(&operation_key).await?` to observe original custody without
 resubmitting its request. The result echoes the key and contains either the
 original receipt, including supported source registrations and Event writes. Creation has a published Agent
-ref only after Applied. Sends identify their Agent and cancellations identify the exact Turn, source or finite Job. Construction, Queue and Control states remain distinct. Unresolved
+ref only after Applied. Agent submissions identify their Agent, confirmed Process input identifies its Job or node, and cancellations identify the exact Turn, source or finite Job. Construction, Queue and Control states remain distinct. Unresolved
 construction or Control receipts can be inspected without repeating effects.
 Authorization checks current origin and any published target visibility.
 

@@ -49,7 +49,8 @@ use crate::events::{
 };
 pub use crate::finite_job::{FiniteJobKind, FiniteJobState};
 pub use crate::job_contracts::payload::{
-    FiniteRef, ListChildrenRequest, ReadStreamRequest, Stream, StreamPage, TurnChildren,
+    FiniteRef, ListChildrenRequest, ProcessInput, ProcessInputKind, ReadStreamRequest,
+    SendJobRequest, SendReceipt, Stream, StreamPage, TurnChildren,
 };
 use crate::sources::{AlarmRequest, SourceCondition, SourceJobRegistration, WatchFileRequest};
 use crate::OperationReceipt;
@@ -106,6 +107,8 @@ pub enum Method {
     JobsGet,
     #[serde(rename = "jobs.read")]
     JobsRead,
+    #[serde(rename = "jobs.send")]
+    JobsSend,
     #[serde(rename = "jobs.cancel")]
     JobsCancel,
     #[serde(rename = "operations.get")]
@@ -135,7 +138,7 @@ pub enum Method {
 }
 impl Method {
     /// All locally understood methods; host capabilities select which are available.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Alarm,
         Self::FsWatch,
         Self::EventsRead,
@@ -154,6 +157,7 @@ impl Method {
         Self::AgentsSend,
         Self::JobsList,
         Self::JobsGet,
+        Self::JobsSend,
         Self::JobsRead,
         Self::JobsCancel,
         Self::OperationsGet,
@@ -190,6 +194,7 @@ impl Method {
             Self::AgentsSend => "agents.send",
             Self::JobsList => "jobs.list",
             Self::JobsGet => "jobs.get",
+            Self::JobsSend => "jobs.send",
             Self::JobsRead => "jobs.read",
             Self::JobsCancel => "jobs.cancel",
             Self::OperationsGet => "operations.get",
@@ -211,6 +216,7 @@ impl Method {
             self,
             Self::AgentsSend
                 | Self::AgentsCreate
+                | Self::JobsSend
                 | Self::JobsCancel
                 | Self::EventsSubscribe
                 | Self::EventsPublish
@@ -234,6 +240,7 @@ impl Method {
             self,
             Self::AgentsSend
                 | Self::AgentsCreate
+                | Self::JobsSend
                 | Self::JobsCancel
                 | Self::EventsSubscribe
                 | Self::EventsPublish
@@ -546,6 +553,7 @@ pub enum Call {
     AgentsSend(SendTextRequest),
     JobsList(ListChildrenRequest),
     JobsGet(GetJobRequest),
+    JobsSend(SendJobRequest),
     JobsRead(ReadStreamRequest),
     JobsCancel(CancelJobRequest),
     OperationsGet(GetOperationRequest),
@@ -590,6 +598,7 @@ impl Call {
             Method::AgentsSend => Self::AgentsSend(serde_json::from_str(params)?),
             Method::JobsList => Self::JobsList(serde_json::from_str(params)?),
             Method::JobsGet => Self::JobsGet(serde_json::from_str(params)?),
+            Method::JobsSend => Self::JobsSend(serde_json::from_str(params)?),
             Method::JobsRead => Self::JobsRead(serde_json::from_str(params)?),
             Method::JobsCancel => Self::JobsCancel(serde_json::from_str(params)?),
             Method::OperationsGet => Self::OperationsGet(serde_json::from_str(params)?),
@@ -621,6 +630,7 @@ impl Call {
             Self::AgentsSend(_) => Method::AgentsSend,
             Self::JobsList(_) => Method::JobsList,
             Self::JobsGet(_) => Method::JobsGet,
+            Self::JobsSend(_) => Method::JobsSend,
             Self::JobsRead(_) => Method::JobsRead,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
@@ -701,6 +711,12 @@ impl Call {
             }
             Self::JobsList(request) => request.params().map(|_| ()),
             Self::JobsGet(request) => request.validate(),
+            Self::JobsSend(request @ SendJobRequest::Process { .. }) => {
+                request.params().map(|_| ())
+            }
+            Self::JobsSend(SendJobRequest::Queue { .. }) => {
+                Err(ValidationError("portable jobs.send requires Process input"))
+            }
             Self::JobsRead(request) => request.params().map(|_| ()),
             Self::InputsRead(request) => request.validate(),
             Self::InputsAdd(request) => request.validate(),
@@ -776,6 +792,7 @@ impl Serialize for Request {
             Call::AgentsSend(params) => output.serialize_field("params", params)?,
             Call::JobsList(params) => output.serialize_field("params", params)?,
             Call::JobsGet(params) => output.serialize_field("params", params)?,
+            Call::JobsSend(params) => output.serialize_field("params", params)?,
             Call::JobsRead(params) => output.serialize_field("params", params)?,
             Call::JobsCancel(params) => output.serialize_field("params", params)?,
             Call::OperationsGet(params) => output.serialize_field("params", params)?,
@@ -1450,6 +1467,14 @@ pub enum OperationView {
     AgentsCreate(CreateAgentReceipt),
     #[serde(rename = "agents.send")]
     AgentsSend(SendOperation),
+    #[serde(rename = "jobs.send")]
+    JobsSend(
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "schema::retained_process_receipt")
+        )]
+        Box<OperationReceipt<SendReceipt>>,
+    ),
     #[serde(rename = "jobs.cancel")]
     JobsCancel(CancelReceipt),
     #[serde(rename = "inputs.add")]
@@ -1480,6 +1505,7 @@ impl OperationView {
             Self::InputsEdit(value) => value.validate_operation(InputOperation::Edit),
             Self::InputsDelete(value) => value.validate_operation(InputOperation::Delete),
             Self::InputsSend(value) => value.validate_operation(InputOperation::Send),
+            Self::JobsSend(value) => value.validate_process_send(),
             Self::JobsCancel(value) => value.validate(),
         }
     }
@@ -1504,6 +1530,10 @@ pub struct OperationLookup {
 }
 impl OperationLookup {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if matches!(&self.operation, Some(OperationView::JobsSend(r)) if r.operation_ref.operation_key != self.operation_key)
+        {
+            return Err(ValidationError("send receipt differs from lookup key"));
+        }
         self.operation
             .as_ref()
             .map(OperationView::validate)
@@ -1622,6 +1652,8 @@ pub enum ResultValue {
     JobsGet(JobSnapshot),
     #[serde(rename = "jobs.read")]
     JobsRead(StreamPage),
+    #[serde(rename = "jobs.send")]
+    JobsSend(Box<OperationReceipt<SendReceipt>>),
     #[serde(rename = "jobs.cancel")]
     JobsCancel(CancelReceipt),
     #[serde(rename = "operations.get")]
@@ -1665,6 +1697,7 @@ impl ResultValue {
             Self::AgentsSend(_) => Method::AgentsSend,
             Self::JobsList(_) => Method::JobsList,
             Self::JobsGet(_) => Method::JobsGet,
+            Self::JobsSend(_) => Method::JobsSend,
             Self::JobsRead(_) => Method::JobsRead,
             Self::JobsCancel(_) => Method::JobsCancel,
             Self::OperationsGet(_) => Method::OperationsGet,
@@ -1713,6 +1746,7 @@ impl ResultValue {
             Self::JobsList(value) => value.validate(),
             Self::JobsGet(value) => value.validate(),
             Self::JobsRead(value) => value.validate(),
+            Self::JobsSend(value) => value.validate_process_send(),
             Self::JobsCancel(value) => value.validate(),
             Self::EventsRead(value) => value.validate(),
             Self::EventsSubscribe(receipt) => {
@@ -1946,6 +1980,9 @@ impl Response {
                         request.cursor.as_deref(),
                         usize::from(request.limit),
                     )?;
+                }
+                (Call::JobsSend(params), ResultValue::JobsSend(value)) => {
+                    value.validate_send_for(params, request.operation_key.as_ref())?;
                 }
                 (Call::JobsRead(request), ResultValue::JobsRead(value)) => {
                     value.validate_for(request)?;

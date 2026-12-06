@@ -52,8 +52,20 @@ impl FiniteRef {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    /// Published Job root shared by every node in this finite Job.
+    pub fn root_ref(&self) -> &str {
+        self.0
+            .split_once("/n:")
+            .map_or(self.as_str(), |(root, _)| root)
+    }
     pub fn parent_turn_ref(&self) -> &str {
         self.0.rsplit_once("/j:").expect("validated finite ref").0
+    }
+    pub fn agent_ref(&self) -> &str {
+        self.parent_turn_ref()
+            .rsplit_once("/t:")
+            .expect("validated Turn ref")
+            .0
     }
     pub fn is_node(&self) -> bool {
         self.0.contains("/n:")
@@ -253,6 +265,55 @@ pub enum SendReceipt {
         input: ProcessInputKind,
         revision: DecimalU64,
     },
+}
+
+impl crate::OperationReceipt<SendReceipt> {
+    pub(crate) fn validate_process_send(&self) -> Result<(), ValidationError> {
+        use crate::Disposition;
+        if self.execution_ref.is_some() || self.observation.is_some() {
+            return Err(ValidationError(
+                "Process input cannot allocate an execution or observation",
+            ));
+        }
+        match (self.disposition, &self.value) {
+            (
+                Disposition::Applied,
+                Some(SendReceipt::ProcessInput {
+                    operation_key,
+                    target,
+                    revision,
+                    ..
+                }),
+            ) if operation_key == &self.operation_ref.operation_key
+                && target.agent_ref() == self.operation_ref.origin_agent_ref.as_str()
+                && revision.get() > 0 =>
+            {
+                Ok(())
+            }
+            (Disposition::Failed | Disposition::Unknown, None) => Ok(()),
+            _ => Err(ValidationError("invalid Process input outcome")),
+        }
+    }
+
+    pub(crate) fn validate_send_for(
+        &self,
+        request: &SendJobRequest,
+        key: Option<&OperationKey>,
+    ) -> Result<(), ValidationError> {
+        let SendJobRequest::Process { target, input, rev } = request else {
+            return Err(ValidationError("expected a Process input request"));
+        };
+        if Some(&self.operation_ref.operation_key) != key
+            || self.operation_ref.origin_agent_ref.as_str() != target.agent_ref()
+            || matches!(&self.value, Some(SendReceipt::ProcessInput { target: actual, input: kind, revision, .. })
+                if actual != target || *kind != input.kind() || rev.is_some_and(|r| r.get() > revision.get()))
+        {
+            return Err(ValidationError(
+                "Process input receipt differs from request",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -93,7 +93,7 @@ fn stream_params(
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ProcessInput {
@@ -104,7 +104,16 @@ pub enum ProcessInput {
     Eof {},
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ProcessInput {
+    pub fn kind(&self) -> ProcessInputKind {
+        match self {
+            Self::Text { .. } => ProcessInputKind::Text,
+            Self::Eof {} => ProcessInputKind::Eof,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum SendJobRequest {

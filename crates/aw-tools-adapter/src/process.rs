@@ -33,15 +33,18 @@ use tokio::{process::Command, time::Instant};
 use aw_tools::{execution_stop::ExecutionLifecycleEvent, filesystem::runner::Occupancy};
 
 #[derive(Clone)]
-pub(crate) struct ProcessInput(aw_process::ProcessInput);
+pub(crate) struct ProcessInput {
+    channel: aw_process::ProcessInput,
+    pub(crate) executor: tokio::runtime::Handle,
+}
 
 impl ProcessInput {
     pub fn same_channel(&self, other: &Self) -> bool {
-        self.0.same_channel(&other.0)
+        self.channel.same_channel(&other.channel)
     }
 
     pub async fn prepare(&self, bytes: Option<Vec<u8>>) -> crate::Result<PreparedProcessInput> {
-        self.0
+        self.channel
             .prepare(bytes)
             .await
             .map(PreparedProcessInput)
@@ -71,7 +74,14 @@ impl ProcessInputReceipt {
 
 pub(crate) fn process_input_channel() -> (ProcessInput, aw_process::ProcessInputReceiver) {
     let (input, receiver) = aw_process::process_input_channel();
-    (ProcessInput(input), receiver)
+    // Called by the original interactive Process driver.
+    (
+        ProcessInput {
+            channel: input,
+            executor: tokio::runtime::Handle::current(),
+        },
+        receiver,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

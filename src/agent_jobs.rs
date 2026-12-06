@@ -180,7 +180,7 @@ pub struct Router {
     revision_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>>,
 }
 
-/// Original registered owner and the Store proof captured for one finite read.
+/// Original registered finite owner and its Store publication proof.
 struct FinitePublication<'a> {
     pager: &'a aw_store::JobRootPager,
     store: &'a SessionStore,
@@ -1452,6 +1452,46 @@ impl Router {
         })
     }
 
+    /// Resolve the origin's own live publisher for attached stream and control calls.
+    fn own_finite_publication<'a>(
+        &'a self,
+        store: &'a SessionStore,
+        context: aw_host::service::CallContext<'a>,
+        turn: &'a aw_control::TurnRef,
+        stop: &'a aw_agent_core::CancellationToken,
+    ) -> Result<FinitePublication<'a>> {
+        if turn.agent_ref() != context.current_agent_ref() {
+            return Err(FINITE_UNAVAILABLE);
+        }
+        let publication = self.finite_publication(store, context, turn, stop)?;
+        if publication.owner.bound_peer_scope().0 != context.caller() {
+            return Err(FINITE_UNAVAILABLE);
+        }
+        Ok(publication)
+    }
+
+    fn supports_finite_control(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        permitted: impl FnOnce(&AgentListHost, &actor_owner::Service, &ToolBindingAuthority) -> bool,
+    ) -> bool {
+        let origin = context.current_agent_ref();
+        let caller = context.caller();
+        let Ok((host, owner, authority)) = self.finite_host_for(store, caller, origin) else {
+            return false;
+        };
+        owner.bound_peer_scope().0 == caller
+            && store
+                .authorize_agent_access_ref(
+                    caller,
+                    origin,
+                    aw_store::SessionParticipationAction::Control,
+                )
+                .is_ok()
+            && permitted(&host, &owner, &authority)
+    }
+
     fn registered_list_host(&self, canonical: &str) -> Result<AgentListHost> {
         self.owners
             .lock()
@@ -2155,24 +2195,13 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         store: &SessionStore,
         context: aw_host::service::CallContext<'_>,
     ) -> bool {
-        let origin = context.current_agent_ref();
-        let caller = context.caller();
-        let Ok((host, owner, authority)) = self.finite_host_for(store, caller, origin) else {
-            return false;
-        };
-        let (original, _, _, site, _) = owner.bound_peer_scope();
-        original == caller
-            && store
-                .authorize_agent_access_ref(
-                    caller,
-                    origin,
-                    aw_store::SessionParticipationAction::Control,
-                )
-                .is_ok()
-            && host.finite_cancel_grant(&authority, caller, site).is_ok()
-            && owner
-                .require_model_tool_grant("jobs_cancel", &ToolEffect::Control)
-                .is_ok()
+        self.supports_finite_control(store, context, |host, owner, authority| {
+            let (actor, _, _, site, _) = owner.bound_peer_scope();
+            host.finite_cancel_grant(authority, actor, site).is_ok()
+                && owner
+                    .require_model_tool_grant("jobs_cancel", &ToolEffect::Control)
+                    .is_ok()
+        })
     }
 
     fn cancel_finite_job(
@@ -2188,14 +2217,11 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         let caller = context.caller();
         let turn = aw_control::TurnRef::new(reference.parent_turn_ref())
             .map_err(|_| FINITE_UNAVAILABLE)?;
-        if reference.is_node() || turn.agent_ref() != origin {
+        if reference.is_node() {
             return Err(FINITE_UNAVAILABLE);
         }
-        let publication = self.finite_publication(store, context, &turn, stop)?;
-        let (original, _, _, site, epoch) = publication.owner.bound_peer_scope();
-        if original != caller {
-            return Err(FINITE_UNAVAILABLE);
-        }
+        let publication = self.own_finite_publication(store, context, &turn, stop)?;
+        let (_, _, _, site, epoch) = publication.owner.bound_peer_scope();
         let grant = publication
             .host
             .finite_cancel_grant(&publication.authority, caller, site)?;
@@ -2226,6 +2252,96 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
                 }
             },
         )
+    }
+
+    fn supports_finite_send(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+    ) -> bool {
+        self.supports_finite_control(store, context, |host, owner, authority| {
+            let (actor, _, _, site, _) = owner.bound_peer_scope();
+            host.finite_send_grant(authority, actor, site)
+                .is_ok_and(|grant| grant.has_interactive_producer(owner.bound_tool_controller()))
+        })
+    }
+
+    fn send_finite_job<'a>(
+        &'a self,
+        store: &'a SessionStore,
+        context: aw_host::service::CallContext<'a>,
+        reference: &'a aw_control::FiniteRef,
+        input: &'a aw_control::ProcessInput,
+        expected_revision: Option<u64>,
+        key: &'a aw_control::OperationKey,
+        stop: &'a aw_agent_core::CancellationToken,
+    ) -> aw_host::service::execution::FiniteSendFuture<'a> {
+        Box::pin(async move {
+            let origin = context.current_agent_ref();
+            let caller = context.caller();
+            let turn = aw_control::TurnRef::new(reference.parent_turn_ref())
+                .map_err(|_| FINITE_UNAVAILABLE)?;
+            let publication = self.own_finite_publication(store, context, &turn, stop)?;
+            let (_, _, _, site, epoch) = publication.owner.bound_peer_scope();
+            let authority = store.finite_send_authority(caller, origin, reference)?;
+            publication
+                .owner
+                .require_model_tool_grant("jobs_send", &ToolEffect::Control)?;
+            let grant = publication
+                .host
+                .finite_send_grant(&publication.authority, caller, site)?;
+            let enqueue = grant
+                .send(
+                    reference,
+                    input,
+                    publication.owner.bound_tool_controller(),
+                    stop,
+                    |provenance| publication.verify(provenance).map_err(private_finite_host),
+                    |intent| {
+                        if stop.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        match store.finite_send_claim(
+                            caller,
+                            origin,
+                            key,
+                            reference,
+                            input,
+                            expected_revision,
+                            epoch,
+                            self.root_pages.generation(),
+                            authority,
+                        )? {
+                            aw_store::FiniteSendClaim::Replay(receipt) => {
+                                Ok(aw_store::FiniteSendEnqueue::Finished(receipt))
+                            }
+                            aw_store::FiniteSendClaim::Fresh(claim) => claim.enqueue(|| {
+                                if stop.is_cancelled() {
+                                    return Err(Error::Cancelled);
+                                }
+                                intent.commit(expected_revision)
+                            }),
+                        }
+                    },
+                )
+                .await?;
+            match enqueue {
+                aw_store::FiniteSendEnqueue::Finished(receipt) => Ok(receipt),
+                aw_store::FiniteSendEnqueue::Enqueued {
+                    completion,
+                    outcome,
+                } => {
+                    // Once enqueued, the original writer can still reply after transport loss.
+                    // Keep that one observation alive independently of the client's future.
+                    let observed = completion.observe(move |revision| outcome.finish(revision));
+                    tokio::select! {
+                        biased;
+                        receipt = observed => receipt.map_err(|_| Error::Transport("Process input observer stopped; recover the original operation"))?,
+                        _ = stop.cancelled() => Err(Error::Transport("Process input pending; recover the original operation")),
+                    }
+                }
+            }
+        })
     }
 
     fn supports_finite_stream_read(
@@ -2261,14 +2377,8 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
     ) -> Result<aw_control::StreamPage> {
         let turn = aw_control::TurnRef::new(request.target.parent_turn_ref())
             .map_err(|_| FINITE_UNAVAILABLE)?;
-        if turn.agent_ref() != context.current_agent_ref() {
-            return Err(FINITE_UNAVAILABLE);
-        }
-        let publication = self.finite_publication(store, context, &turn, stop)?;
-        let (original, _, _, site, _) = publication.owner.bound_peer_scope();
-        if original != context.caller() {
-            return Err(FINITE_UNAVAILABLE);
-        }
+        let publication = self.own_finite_publication(store, context, &turn, stop)?;
+        let (_, _, _, site, _) = publication.owner.bound_peer_scope();
         publication.host.read_finite_stream(
             &publication.authority,
             context.caller(),

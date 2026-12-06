@@ -8,7 +8,8 @@
 use super::{Agents, InputOwner, InputRuntime, ScopedCall, Service};
 use aw_agent_core::{CancellationToken, Error, Result};
 use aw_control::{
-    FiniteRef, GetJobRequest, JobSnapshot, JobTarget, JobVersion, ReadStreamRequest, StreamPage,
+    FiniteRef, GetJobRequest, JobSnapshot, JobTarget, JobVersion, OperationKey, OperationReceipt,
+    ProcessInput, ReadStreamRequest, SendJobRequest, SendReceipt, StreamPage,
 };
 use aw_store::{
     ActorQueueView, AgentCancelReceipt, AgentCancelStart, AgentSendStart, AgentTurnView,
@@ -26,6 +27,11 @@ pub trait AgentExecutionOwner: InputOwner {
 
     fn cancel(&self, request: PreparedAgentCancel) -> Result<AgentCancelReceipt>;
 }
+
+/// A detachable wait for the original Process input owner.
+pub type FiniteSendFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<OperationReceipt<SendReceipt>>> + Send + 'a>,
+>;
 
 /// Original finite Job registry bound to this caller and Store. Every read
 /// rechecks publication, live identity and disclosure before returning a value.
@@ -49,6 +55,30 @@ pub trait FiniteJobsRuntime: Send + Sync {
         subscribe: bool,
         stop: &CancellationToken,
     ) -> Result<(JobSnapshot, Option<tokio::sync::watch::Receiver<u64>>)>;
+
+    fn supports_finite_send(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+    ) -> bool {
+        false
+    }
+
+    /// Enqueue under the original authority. After handoff the Process owner
+    /// must retain its completion and receipt even if this caller detaches.
+    #[allow(clippy::too_many_arguments)]
+    fn send_finite_job<'a>(
+        &'a self,
+        _store: &'a SessionStore,
+        _context: super::CallContext<'a>,
+        _reference: &'a FiniteRef,
+        _input: &'a ProcessInput,
+        _expected_revision: Option<u64>,
+        _key: &'a OperationKey,
+        _stop: &'a CancellationToken,
+    ) -> FiniteSendFuture<'a> {
+        Box::pin(async { Err(Error::Unavailable("no bound finite Process input owner")) })
+    }
 
     /// Whether this origin can submit new cancellations to its finite Job owner.
     fn supports_finite_cancel(
@@ -378,6 +408,42 @@ impl Jobs<'_> {
                 canonical_turn_ref,
             )
         })
+    }
+
+    /// Deliver text or EOF to the original interactive Process. An observed OS
+    /// write can be distinguished from an unconfirmed handoff through operations.get.
+    pub async fn send<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        key: &OperationKey,
+        request: &SendJobRequest,
+    ) -> Result<OperationReceipt<SendReceipt>> {
+        let call = context.into().enter()?;
+        let origin = call.origin;
+        let SendJobRequest::Process { target, input, rev } = request else {
+            return Err(Error::Protocol("jobs.send requires Process input"));
+        };
+        if self.store.directory().is_none() {
+            return Err(Error::Unavailable(
+                "portable Process input requires a persistent Store",
+            ));
+        }
+        let revision = rev.map(aw_control::DecimalU64::get);
+        if let Some(receipt) = self.store.finite_send_replay(
+            origin.caller,
+            origin.current_agent_ref,
+            key,
+            target,
+            input,
+            revision,
+        )? {
+            call.check()?;
+            return Ok(receipt);
+        }
+        let runtime = self.finite_jobs()?;
+        let stop = call.cancellation().cloned().unwrap_or_default();
+        call.watch(runtime.send_finite_job(self.store, origin, target, input, revision, key, &stop))
+            .await
     }
 
     /// Request cancellation from a listed Process or Graph's native owner. The

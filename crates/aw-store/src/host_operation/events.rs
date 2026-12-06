@@ -347,7 +347,9 @@ impl SessionStore {
             target_branch,
             creation: None,
         };
-        if let Some(existing) = locator_in(&tx, &origin_session, &locator.request_id)? {
+        if let Some(existing) =
+            nonfinite_locator_in(&tx, caller, &origin_session, &locator.request_id)?
+        {
             if existing != locator {
                 return Err(Error::Conflict(
                     "host operation key was reused with changed semantics",

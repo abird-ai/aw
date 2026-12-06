@@ -28,7 +28,6 @@ macro_rules! families {
     };
 }
 families! {
-    "jobs.send" => SendJobRequest, OperationReceipt<SendReceipt>;
     "jobs.ack" => AckNodeRequest, OperationReceipt<AckReceipt>;
     "sandboxes.get" => GetSandboxRequest, SandboxSummary;
     "checkpoints.get" => CheckpointRequest, CheckpointSummary;
@@ -55,10 +54,19 @@ families! {
 /// retained streams. The bound endpoint advertises its available methods.
 pub fn lookup(name: &str) -> Option<MethodSchemas> {
     if let Some(m) = Method::ALL.into_iter().find(|m| m.as_str() == name) {
+        // The published Jobs payload also describes Agent Queue input. The executable
+        // jobs.send profile currently binds only Process stdin; agents.send owns Queue.
+        let (params, result) = match m {
+            Method::JobsSend => (
+                input_schema::<SendJobRequest>(),
+                output_schema::<OperationReceipt<SendReceipt>>(),
+            ),
+            _ => (m.params_schema(), m.result_schema()),
+        };
         return Some(MethodSchemas {
             control_version: VERSION,
-            params: m.params_schema(),
-            result: m.result_schema(),
+            params,
+            result,
         });
     }
     declared(name)

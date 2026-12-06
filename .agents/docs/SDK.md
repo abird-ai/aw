@@ -58,6 +58,30 @@ let status = client.jobs_get(job_ref).await?;
 
 After a lost reply, reattach to the same authenticated Store, principal and Agent origin. Call `client.operation(&key)` or `aw_operations_get` with that key. A recorded outcome survives retirement of the live Job while the caller can still view the original Turn. An interrupted claim can return `unknown`. Repeating the key recovers the original claim without dispatching another cancellation. Changing the target or revision requires a new intent and key.
 
+## Send text or EOF to a live Process
+
+When the bound host advertises `jobs.send`, address the listed Process root or an exact interactive shell node from a Graph. For a standalone Process, pass `{"command":"cat","background":true,"interactive":true}` to the shell constructor. For a Graph, set `background: true` on the Graph and `interactive: true` on its shell node. Each write needs the issuing Agent's live `jobs_send`, original shell and independent `process.input` grants, and a persistent Store. A Rust host opts in through `LocalToolOptions::process_input`. The full CLI exposes the same grant as `--tools-process-input`.
+
+```rust
+use aw_client::contracts::{Disposition, ProcessInput, SendJobRequest};
+
+// Save both keys and the target before submitting. Use job.node(n)? for a Graph.
+let write = SendJobRequest::Process {
+    target: target.clone(),
+    input: ProcessInput::Text { text: "hello\n".into() },
+    rev: None,
+};
+let receipt = client.jobs_send(write_key.clone(), write).await?;
+if receipt.disposition == Disposition::Applied {
+    let close = SendJobRequest::Process { target, input: ProcessInput::Eof {}, rev: None };
+    client.jobs_send(eof_key.clone(), close).await?;
+}
+```
+
+Text is UTF-8, up to 64 KiB, and is written exactly as supplied. EOF closes the writer. An `applied` receipt records the original writer's completion and the native Job revision reserved for that handoff. The child can process the bytes later. Use `jobs.read` for output and `jobs.get` for settlement.
+
+After losing a reply, use `operations.get` with the saved key on the same Store, principal and Agent. A claimed request can report `unknown` while the OS writer is still running. A lost OS result can leave it `unknown` indefinitely, even if a prefix reached the child. Reusing the exact key cannot write the input again. Changing the target, text, EOF or revision conflicts with an existing claim. Requests denied before admission leave the key unused.
+
 ## Read retained Job output
 
 On a host advertising `jobs.read`, pass a Process ref directly or select a Graph node by its one-based coordinate. For a Process, choose `stdout`, `stderr` or `result`. A native file operation exposes `result`. The original Agent must hold the `jobs_read` grant and the original producer grants must still authorize the output. A different Agent can have permission to see the Job’s status while its output stays private.
@@ -112,6 +136,7 @@ Discover the capabilities of the bound host with `system.describe`. MCP defaults
 | Read current Agent, Turn, durable source or finite Job state | `jobs_get(target)` | `aw_jobs_get` | `jobs_get({ref})` |
 | Wait for that snapshot to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get({ref, after, wait_ms})` | Agent, Turn or durable source: `jobs_get({ref, after, wait_ms})`. Native finite Jobs: `jobs_get({ref, rev, wait_ms})`. |
 | Read retained Process or Graph-node output | `jobs_read(ReadStreamRequest { target, view, offset, limit })` | `aw_jobs_read({ref, view, offset, limit})` | `jobs_read({ref, view, offset, limit})` |
+| Write text or EOF to a Process or interactive Graph node | `jobs_send(key, SendJobRequest::Process { target, input, rev })` | `aw_jobs_send({mode: "process", ref, input, operation_key})` | `jobs_send({ref, input: {text}})` or `jobs_send({ref, input: {eof: true}})` |
 | Cancel an exact Turn, a durable source, or a listed Process or Graph | `jobs_cancel(key, request)` | `aw_jobs_cancel` | `jobs_cancel({ref})` |
 | Read subsequent Event facts | `events_read(request)` | `aw_events_read` | `events_read({subject, after, limit, wait_ms})` |
 | Arrange future delivery | `events_subscribe(key, request)` | `aw_events_subscribe` | `events_subscribe({subject, enabled, once?})` for the calling Agent |

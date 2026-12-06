@@ -1,7 +1,8 @@
 //! Durable host key for the original finite owner's cancellation. A committed
 //! locator without a final observation is uncertain and can never redispatch.
+use super::finite::{self, FiniteFence, Handoff};
 use super::*;
-use aw_control::{CancelReceipt, CancellableJobRef, ControlState, FiniteRef, TurnRef};
+use aw_control::{CancelReceipt, CancellableJobRef, ControlState, FiniteRef};
 use rusqlite::{Transaction, TransactionBehavior};
 
 const OUTCOME: &str = "jobs.finite.cancel.outcome";
@@ -18,41 +19,7 @@ pub enum FiniteCancelClaim {
 /// Single-use authority to enter the live owner's synchronous cancellation commit.
 pub struct PreparedFiniteCancel {
     operation: HostOperation,
-    writer_epoch: u64,
-    generation: String,
-    scope: StoreScope,
-    control_generation: [u8; 32],
-}
-
-fn target<'a>(locator: &'a Locator, caller: &PrincipalId) -> Result<&'a FiniteRef> {
-    match &locator.kind {
-        HostOperationKind::FiniteCancel(origin)
-            if &origin.actor == caller && !origin.target.is_node() =>
-        {
-            Ok(&origin.target)
-        }
-        _ => Err(Error::Denied("finite cancellation target unavailable")),
-    }
-}
-
-fn authorize_turn(c: &Connection, caller: &PrincipalId, locator: &Locator) -> Result<()> {
-    let reference = target(locator, caller)?;
-    let turn = TurnRef::new(reference.parent_turn_ref())
-        .map_err(|_| Error::Storage("invalid stored finite Job parent"))?;
-    let owner = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
-    let agent = agent_owner::canonical_ref(c, owner)?;
-    if turn.agent_ref() != agent {
-        return Err(Error::Storage(
-            "finite cancellation target differs from its locator",
-        ));
-    }
-    if !crate::history_owner::turn_children_origin(c, caller, owner, turn.turn_id(), &|| Ok(()))?.0
-    {
-        return Err(Error::Denied(
-            "finite cancellation requires its original Turn",
-        ));
-    }
-    Ok(())
+    fence: FiniteFence,
 }
 
 pub(super) fn receipt_in(
@@ -61,28 +28,16 @@ pub(super) fn receipt_in(
     origin_session: &str,
     locator: &Locator,
 ) -> Result<CancelReceipt> {
-    if locator.target_session != origin_session || locator.target_branch != locator.origin_branch {
-        return Err(Error::Storage(
-            "finite cancellation escaped its original Agent",
-        ));
-    }
-    authorize_turn(c, caller, locator)?;
-    let mut query = db(c.prepare_cached(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
-            AND json_extract(data_json,'$.request_id')=?3 ORDER BY seq LIMIT 2",
-    ))?;
-    let mut rows = db(query.query(params![locator.target_session, OUTCOME, locator.request_id]))?;
-    let target = CancellableJobRef::Finite(target(locator, caller)?.clone());
-    let Some(row) = db(rows.next())? else {
+    finite::authorize_receipt(c, caller, origin_session, locator)?;
+    let target = CancellableJobRef::Finite(finite::target(locator, caller)?.clone());
+    let Some(receipt) = finite::outcome_in::<CancelReceipt>(c, locator, OUTCOME)? else {
         return Ok(CancelReceipt {
             request_id: locator.request_id.clone(),
             target,
             state: ControlState::Unknown,
         });
     };
-    let receipt: CancelReceipt = crate::decode(&db(row.get::<_, String>(0))?)?;
-    if db(rows.next())?.is_some()
-        || receipt.target != target
+    if receipt.target != target
         || receipt.request_id != locator.request_id
         || !matches!(
             receipt.state,
@@ -109,9 +64,7 @@ impl SessionStore {
         if expected_revision == Some(0) {
             return Err(Error::Protocol("finite Job revision must be positive"));
         }
-        let turn = TurnRef::new(reference.parent_turn_ref())
-            .map_err(|_| Error::Protocol("invalid finite Job parent"))?;
-        if reference.is_node() || origin != turn.agent_ref() {
+        if reference.is_node() || origin != reference.agent_ref() {
             return Err(Error::Denied(
                 "finite cancellation requires the original Agent and Job root",
             ));
@@ -126,7 +79,7 @@ impl SessionStore {
             key,
             "",
             expected_revision,
-            HostOperationKind::FiniteCancel(Box::new(FiniteCancelOrigin {
+            HostOperationKind::FiniteCancel(Box::new(FiniteOrigin {
                 target: reference.clone(),
                 actor: caller.clone(),
             })),
@@ -176,49 +129,14 @@ impl SessionStore {
             return receipt_in(&tx, caller, &operation.origin_session, &operation.locator)
                 .map(FiniteCancelClaim::Replay);
         }
-        authorize_turn(&tx, caller, &operation.locator)?;
-        crate::workspace_writer::verify_writer_epoch_for_session(
-            &tx,
-            &operation.locator.target_session,
-            writer_epoch,
-        )?;
-        let control_generation =
-            authorize_effect(&tx, &operation, writer_epoch, exposure_generation)?;
-        let scope = StoreScope::load(&tx)?;
-        operation.record_in(&tx)?;
+        let fence =
+            FiniteFence::claim_in(&tx, &operation, writer_epoch, exposure_generation, None)?;
         db(tx.commit())?;
         Ok(FiniteCancelClaim::Fresh(PreparedFiniteCancel {
             operation,
-            writer_epoch,
-            scope,
-            generation: exposure_generation.to_owned(),
-            control_generation,
+            fence,
         }))
     }
-}
-
-fn authorize_effect(
-    tx: &Transaction<'_>,
-    op: &HostOperation,
-    writer_epoch: u64,
-    generation: &str,
-) -> Result<[u8; 32]> {
-    let locator = &op.locator;
-    let owner = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
-    let access =
-        agent_owner::authorize_permission(tx, &op.caller, owner, AgentPermission::Control)?;
-    let binding = crate::agent_binding_unchecked(tx, owner.session, owner.branch)?;
-    let (publication, _) = crate::job_exposure::original_publication(
-        tx,
-        op.caller.as_str(),
-        &binding,
-        generation,
-        target(locator, &op.caller)?.as_str(),
-    )?;
-    if publication.writer_epoch != writer_epoch {
-        return Err(Error::Conflict("original finite Job writer changed"));
-    }
-    Ok(access.access_generation)
 }
 
 impl PreparedFiniteCancel {
@@ -231,58 +149,21 @@ impl PreparedFiniteCancel {
         let op = &self.operation;
         let mut connection = op.store.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if self.scope != StoreScope::load(&tx)? || !op.exists_in(&tx)? {
-            return Err(Error::Conflict(
-                "original finite cancellation claim is unavailable",
-            ));
-        }
-        // A retired writer must not append even a refusal. Its earlier claim
-        // suffices to prevent redispatch at a later writer.
-        crate::workspace_writer::verify_writer_epoch_for_session(
-            &tx,
-            &op.locator.target_session,
-            self.writer_epoch,
-        )?;
-        if user_for_principal(&tx, &op.caller)?.as_deref() != Some(&op.locator.caller_user) {
-            return Err(Error::Denied("original finite cancellation caller changed"));
-        }
-        let visibility_error = match authorize_turn(&tx, &op.caller, &op.locator) {
-            Ok(()) => None,
-            Err(error @ (Error::Denied(_) | Error::Conflict(_))) => Some(error),
-            Err(error) => return Err(error),
-        };
-        let result = if visibility_error.is_some() {
-            Ok(false)
-        } else {
-            authorize_effect(&tx, op, self.writer_epoch, &self.generation).and_then(|generation| {
-                if generation != self.control_generation {
-                    return Err(Error::Denied(
-                        "original finite cancellation authority changed",
-                    ));
-                }
-                apply()
-            })
-        };
-        let state = match result {
-            Ok(true) => ControlState::Applied,
-            Ok(false)
-            | Err(
-                Error::Denied(_) | Error::Conflict(_) | Error::BeforeDispatch(_) | Error::Cancelled,
-            ) => ControlState::Rejected,
-            Err(error) => return Err(error),
+        let (state, visibility_error) = match self.fence.handoff(&tx, op, apply)? {
+            Handoff::Accepted(true) => (ControlState::Applied, None),
+            Handoff::Accepted(false) => (ControlState::Rejected, None),
+            Handoff::Refused(error) => (ControlState::Rejected, error),
         };
         let receipt = CancelReceipt {
-            target: CancellableJobRef::Finite(target(&op.locator, &op.caller)?.clone()),
+            target: CancellableJobRef::Finite(finite::target(&op.locator, &op.caller)?.clone()),
             request_id: op.locator.request_id.clone(),
             state,
         };
-        audit_with_security_metadata(
+        finite::record_outcome(
             &tx,
-            &op.locator.target_session,
-            &op.caller,
+            op,
             OUTCOME,
             serde_json::to_value(&receipt).map_err(|_| RECEIPT_UNAVAILABLE)?,
-            Some(serde_json::json!({"request_id": receipt.request_id})),
         )
         .and_then(|()| db(tx.commit()))
         .map_err(|_| RECEIPT_UNAVAILABLE)?;

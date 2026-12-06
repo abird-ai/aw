@@ -386,6 +386,17 @@ impl AgentSessionController {
         binding: &ToolBindingSnapshot,
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        self.with_bound_tool_commits(principal, owner, &[binding], commit)
+    }
+
+    /// Conjoin visible controls and producer grants in one immutable Actor Envelope.
+    pub fn with_bound_tool_commits<T>(
+        &self,
+        principal: &PrincipalId,
+        owner: &AgentExecutionBinding,
+        bindings: &[&ToolBindingSnapshot],
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         if principal != &self.principal
             || self.writer_epoch.is_none()
             || self.writer_fence.is_none()
@@ -403,13 +414,16 @@ impl AgentSessionController {
         let session = runtime.session_binding(principal, self.actor, self.writer_epoch)?;
         if session.session_id() != owner.session_id()
             || envelope.actor() != principal.as_str()
-            || envelope.site() != binding.execution_site
-            || !crate::tool::envelope_permits_tool(
-                envelope,
-                &binding.name,
-                &binding.source,
-                &binding.effect,
-            )
+            || bindings.is_empty()
+            || bindings.iter().any(|binding| {
+                envelope.site() != binding.execution_site
+                    || !crate::tool::envelope_permits_tool(
+                        envelope,
+                        &binding.name,
+                        &binding.source,
+                        &binding.effect,
+                    )
+            })
         {
             return Err(Error::Denied(
                 "attached Actor lacks the bound tool authority",

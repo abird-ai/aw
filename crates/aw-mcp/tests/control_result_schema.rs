@@ -180,6 +180,9 @@ fn every_method_selects_its_serialized_success_payload() {
                 "retained_bytes":"5", "total_bytes":"5", "truncated":false,
                 "writer_finished":true
             }),
+            JobsSend => json!({"operation_ref":{"origin_agent_ref":AGENT,"operation_key":"key"},
+                "disposition":"applied","value":{"kind":"process_input","operation_key":"key",
+                "target":format!("{TURN}/j:sh"),"input":"text","revision":REV}}),
             JobsCancel => json!({"request_id":"cancel","ref":TURN,"state":"inspected"}),
             OperationsGet => json!({"operation_key":"key","operation":null}),
             Alarm | FsWatch => {
@@ -241,6 +244,21 @@ fn every_method_selects_its_serialized_success_payload() {
         // The retained send/cancel projections wrap the original receipt with
         // its target. Creation retains publication custody, not the AgentView.
         if method.requires_operation_key() {
+            if method == JobsSend {
+                let mut unconfirmed = payload.clone();
+                unconfirmed["disposition"] = "unknown".into();
+                rejects(method, &unconfirmed);
+                rejects(
+                    OperationsGet,
+                    &json!({"operation_key":"key","operation":{"method":method,"value":unconfirmed}}),
+                );
+                unconfirmed.as_object_mut().unwrap().remove("value");
+                success(method, unconfirmed.clone());
+                success(
+                    OperationsGet,
+                    json!({"operation_key":"key","operation":{"method":method,"value":unconfirmed}}),
+                );
+            }
             let retained = match method {
                 EventsPublish | EventsSubscribe => payload["value"].clone(),
                 AgentsSend => json!({"agent_ref":AGENT,"receipt":payload}),
@@ -249,7 +267,7 @@ fn every_method_selects_its_serialized_success_payload() {
             };
             success(
                 OperationsGet,
-                json!({"operation_key":"k","operation":{"method":method,"value":retained}}),
+                json!({"operation_key":"key","operation":{"method":method,"value":retained}}),
             );
         }
     }

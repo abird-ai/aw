@@ -5,7 +5,7 @@
 //! live Job namespace when the authenticated Agent Session scope changes.
 use crate::{
     exposure::ExposureIndex,
-    job_host::{GraphParallelism, JobHost, JobHostConfig},
+    job_host::{input_capability, GraphParallelism, JobHost, JobHostConfig},
     shell, Error, Result,
 };
 use aw_agent_core::tool::{ToolBindingAuthority, ToolBindingSnapshot, ToolCapabilitySnapshot};
@@ -17,8 +17,8 @@ use aw_tools::{
     filesystem::job_manager::{FiniteJobKind, Limits, Snapshot},
     job_event::EventRuleSet,
 };
-mod finite_cancel;
-pub use finite_cancel::FiniteCancelGrant;
+mod finite_control;
+pub use finite_control::{FiniteCancelGrant, FiniteSendGrant};
 #[cfg(target_os = "linux")]
 mod file_watch;
 #[cfg(target_os = "linux")]
@@ -1044,15 +1044,7 @@ impl JobRuntime {
             "Job input scope is no longer live",
             "Job input Control authority is not live",
         )?;
-        let capability = self
-            .authority
-            .permitted_capability_binding(
-                &ctx.actor,
-                "process.input",
-                &aw_agent_core::ToolSource::trusted_host(),
-                &aw_agent_core::ToolEffect::Control,
-            )
-            .map_err(|_| Error::Denied("process.input authority is not live"))?;
+        let capability = input_capability(&self.authority, &ctx.actor)?;
         let control = JobSendControl { scope, capability };
         control.check()?;
         Ok(control)

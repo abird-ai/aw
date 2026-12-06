@@ -8,8 +8,12 @@
 
 mod create;
 mod events;
+mod finite;
 mod finite_cancel;
+mod finite_send;
+pub use finite::FiniteSendAuthority;
 pub use finite_cancel::{FiniteCancelClaim, PreparedFiniteCancel};
+pub use finite_send::{FiniteSendClaim, FiniteSendEnqueue, PendingFiniteSend, PreparedFiniteSend};
 mod harness;
 mod harness_activation;
 mod inputs;
@@ -46,7 +50,8 @@ const MAX_ORIGINS_PER_SESSION: u64 = 8192;
 pub(crate) enum HostOperationKind {
     Send,
     Cancel,
-    FiniteCancel(Box<FiniteCancelOrigin>),
+    FiniteCancel(Box<FiniteOrigin>),
+    FiniteSend(Box<FiniteSendOrigin>),
     Create,
     InputsAdd,
     InputsEdit,
@@ -63,9 +68,16 @@ pub(crate) enum HostOperationKind {
 // Only finite locators carry this payload. Keep ordinary queue/control admissions compact.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FiniteCancelOrigin {
+pub(crate) struct FiniteOrigin {
     target: aw_control::FiniteRef,
     actor: PrincipalId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FiniteSendOrigin {
+    owner: FiniteOrigin,
+    input: aw_control::ProcessInputKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +96,23 @@ struct Locator {
 }
 
 impl Locator {
+    // A changed-semantics conflict can reveal a private stdin fingerprint.
+    // Even another constructor must respect the retained finite Turn's View.
+    fn authorize_conflict_in(
+        &self,
+        connection: &Connection,
+        caller: &PrincipalId,
+        origin_session: &str,
+    ) -> Result<()> {
+        if matches!(
+            self.kind,
+            HostOperationKind::FiniteSend(_) | HostOperationKind::FiniteCancel(_)
+        ) {
+            finite::authorize_receipt(connection, caller, origin_session, self)?;
+        }
+        Ok(())
+    }
+
     fn matches_queue(&self, fact: &crate::ActorQueueFact) -> bool {
         fact.request.request_id == self.request_id
             && fact.request.session_id == self.target_session
@@ -103,6 +132,7 @@ pub enum HostOperationReceipt {
         receipt: AgentCancelReceipt,
     },
     FiniteCancel(aw_control::CancelReceipt),
+    FiniteSend(Box<aw_control::OperationReceipt<aw_control::SendReceipt>>),
     Create(AgentCreateReceipt),
     Inputs(crate::AgentInputMutationReceipt),
     HarnessPrepare(aw_control::HarnessPrepareReceipt),
@@ -350,6 +380,21 @@ fn locator_in(
     }
 }
 
+// Used by mutation owners whose own receipts cannot be finite. A retained
+// finite locator here is necessarily a collision, including at write admission.
+fn nonfinite_locator_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_session: &str,
+    request_id: &str,
+) -> Result<Option<Locator>> {
+    let locator = locator_in(connection, origin_session, request_id)?;
+    if let Some(original) = &locator {
+        original.authorize_conflict_in(connection, caller, origin_session)?;
+    }
+    Ok(locator)
+}
+
 fn queue_receipt_in(connection: &Connection, locator: &Locator) -> Result<ActorQueueView> {
     let fact = actor_queue::events(connection, &locator.target_session)?
         .into_iter()
@@ -407,6 +452,10 @@ impl HostOperation {
         let request_id = operation_request_id(&caller_user, &origin_session, &origin_branch, key)?;
         let method = match kind {
             HostOperationKind::Send => "agents.send",
+            HostOperationKind::FiniteSend(ref send) => match send.input {
+                aw_control::ProcessInputKind::Text => "jobs.send.text",
+                aw_control::ProcessInputKind::Eof => "jobs.send.eof",
+            },
             HostOperationKind::Cancel | HostOperationKind::FiniteCancel(_) => "jobs.cancel",
             HostOperationKind::EventsSubscribe
             | HostOperationKind::EventsPublish
@@ -524,6 +573,7 @@ impl HostOperation {
             return Ok(false);
         };
         if existing != self.locator {
+            existing.authorize_conflict_in(connection, &self.caller, &self.origin_session)?;
             return Err(Error::Conflict(
                 "host operation key was reused with changed semantics",
             ));
@@ -610,6 +660,7 @@ fn record_locator_in(
     require_capacity_in(connection, origin_session)?;
     let kind = match &locator.kind {
         HostOperationKind::FiniteCancel(_) => serde_json::json!("finite_cancel"),
+        HostOperationKind::FiniteSend(_) => serde_json::json!("finite_send"),
         kind => serde_json::json!(kind),
     };
     audit_with_security_metadata(
@@ -685,6 +736,16 @@ impl SessionStore {
                 agent_ref: authorized_target_ref(&transaction, caller, &locator)?,
                 receipt: control_receipt_in(&transaction, &locator)?,
             },
+            HostOperationKind::FiniteSend(_) => {
+                HostOperationReceipt::FiniteSend(Box::new(finite_send::receipt_in(
+                    &transaction,
+                    caller,
+                    &origin_session,
+                    &locator,
+                    &aw_control::OperationKey::new(operation_key)
+                        .map_err(|_| Error::Protocol("invalid operation key"))?,
+                )?))
+            }
             HostOperationKind::FiniteCancel(_) => HostOperationReceipt::FiniteCancel(
                 finite_cancel::receipt_in(&transaction, caller, &origin_session, &locator)?,
             ),

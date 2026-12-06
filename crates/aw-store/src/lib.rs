@@ -193,8 +193,9 @@ pub(crate) use host_operation::sources::{source_job_read_in, source_wake_matches
 pub use host_operation::sources::{SourceJob, SourceJobState};
 pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
-    FiniteCancelClaim, HostControlStart, HostOperationReceipt, PairedMember, PreparedAgentCancel,
-    PreparedAgentSend, PreparedFiniteCancel, SendReceiptMetadata, SettledTrialFacts,
+    FiniteCancelClaim, FiniteSendAuthority, FiniteSendClaim, FiniteSendEnqueue, HostControlStart,
+    HostOperationReceipt, PairedMember, PendingFiniteSend, PreparedAgentCancel, PreparedAgentSend,
+    PreparedFiniteCancel, PreparedFiniteSend, SendReceiptMetadata, SettledTrialFacts,
 };
 pub use identity_continuity::*;
 pub use job_exposure::{

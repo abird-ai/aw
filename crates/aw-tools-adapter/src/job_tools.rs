@@ -3700,6 +3700,49 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn finite_send_original_writer_confirms_after_attached_runtime_disconnects() {
+        let event_loop = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let owner = event_loop();
+        let (root, mut agent, jobs, mut ctx, shell) = shell_fixture();
+        agent
+            .permit_host_capability(ctx.actor.clone(), "process.input", &ToolEffect::Control)
+            .unwrap();
+        let (host, id, reference) = owner.block_on(interactive_send_job(&jobs, &mut ctx, shell));
+        let revision = host.manager().get(&id).unwrap().sequence;
+        let (record, confirmed) = tokio::sync::oneshot::channel();
+        // The owner is parked. The connection can enqueue, but the original
+        // Process cannot yet write or confirm anything before the reader exits.
+        event_loop().block_on(async {
+            let prepared = host
+                .prepare_send_control(&ctx.actor, &id, 1, Some(b"once\n".to_vec()))
+                .await
+                .unwrap();
+            let (completion, _gate) = prepared
+                .with_intent(|intent| intent.commit(Some(revision)))
+                .unwrap();
+            drop(completion.observe(move |result| record.send(result).unwrap()));
+        });
+        owner.block_on(async {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), confirmed)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, Some(revision + 1));
+            assert_eq!(
+                finish_send_process(&jobs, &mut ctx, &host, &id, &reference).await,
+                b"once\n"
+            );
+        });
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn finite_send_queued_control_revalidates_grants_and_cancellation() {
         use crate::finite_job_send::{FiniteJobInput, FiniteJobSend};

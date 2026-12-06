@@ -1,7 +1,7 @@
 //! Keyed metadata publication; candidate rows and their original audit fact own the result.
 use super::{
-    canonical_target, locator_in, operation_request_id, record_locator_in, HostOperationKind,
-    Locator,
+    canonical_target, nonfinite_locator_in, operation_request_id, record_locator_in,
+    HostOperationKind, Locator,
 };
 use crate::{agent_owner, audit_with_security_metadata, db, harness, AgentPermission};
 use aw_agent_core::{Error, PrincipalId, Result};
@@ -41,7 +41,13 @@ impl HostHarnessOperation {
         &self,
         connection: &Connection,
     ) -> Result<Option<HarnessPrepareReceipt>> {
-        let Some(locator) = locator_in(connection, &self.scope.session, &self.request_id)? else {
+        let Some(locator) = nonfinite_locator_in(
+            connection,
+            &self.caller,
+            &self.scope.session,
+            &self.request_id,
+        )?
+        else {
             return Ok(None);
         };
         if locator.kind != HostOperationKind::HarnessPrepare
@@ -64,7 +70,14 @@ impl HostHarnessOperation {
         revision: &str,
         expected_digest: &str,
     ) -> Result<HarnessPrepareReceipt> {
-        if locator_in(connection, &self.scope.session, &self.request_id)?.is_some() {
+        if nonfinite_locator_in(
+            connection,
+            &self.caller,
+            &self.scope.session,
+            &self.request_id,
+        )?
+        .is_some()
+        {
             return Err(Error::Conflict(
                 "host operation already has original custody",
             ));

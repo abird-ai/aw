@@ -2976,6 +2976,166 @@ async fn host_turn_children_recheck_origin_target_and_publication_before_disclos
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_graph_node_input_reopens_without_redelivery_or_stored_stdin() {
+    use aw_control::{Disposition, FiniteRef, OperationKey, ProcessInput};
+    use aw_store_api::SessionBackend as _;
+
+    let directory = Temp::new();
+    let key = OperationKey::new("private-graph-stdin-operation").unwrap();
+    let secret = "private graph stdin marker";
+    let input = ProcessInput::Text {
+        text: secret.into(),
+    };
+    let actor = PrincipalId::new("internal:fixture:graph-sender").unwrap();
+    let (owner, session_id, origin, node, epoch) = {
+        let store = SessionStore::open(&directory.0).unwrap();
+        let (mut agent, _, _) = agent();
+        let owner = agent.actor().clone();
+        let (session, branch) = store.create(&owner, "parent", binding()).unwrap();
+        let (view, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        agent
+            .load_history(view.history, Some(Arc::new(journal)))
+            .unwrap();
+        agent
+            .prompt("create graph", pending::<()>(), |_| Ok(()))
+            .await
+            .unwrap();
+        let binding = store
+            .agent_binding(&owner, &session.id, &branch.id)
+            .unwrap();
+        let target = turn_children_owner(&binding);
+        let control = SessionParticipationPermissions {
+            control: true,
+            ..SessionParticipationPermissions::VIEW_ONLY
+        };
+        set_children_view(&store, &owner, &actor, &target, control);
+        store
+            .grant(&owner, &session.id, &actor, Some(false))
+            .unwrap();
+        let origin = target.canonical_ref().to_owned();
+        let root = format!("{origin}/t:1/j:graph");
+        store
+            .finite_job_exposure_reserve(&actor, &binding, "original", &root, 8)
+            .unwrap();
+        store
+            .finite_job_exposure_publish(&actor, &binding, "original", &root)
+            .unwrap();
+        let epoch = store
+            .workspace_writer(&owner, None, &session.workspace_id)
+            .unwrap()
+            .writer_epoch;
+        let node = FiniteRef::try_from(format!("{root}/n:1")).unwrap();
+        let authority = || store.finite_send_authority(&actor, &origin, &node).unwrap();
+        let claim = |generation| {
+            store.finite_send_claim(
+                &actor,
+                &origin,
+                &key,
+                &node,
+                &input,
+                Some(5),
+                epoch,
+                "original",
+                generation,
+            )
+        };
+        let before_wait = authority();
+        set_children_view(
+            &store,
+            &owner,
+            &actor,
+            &target,
+            SessionParticipationPermissions::VIEW_ONLY,
+        );
+        set_children_view(&store, &owner, &actor, &target, control);
+        assert!(matches!(claim(before_wait), Err(Error::Denied(_))));
+        let before_disclosure_change = authority();
+        store.grant(&owner, &session.id, &actor, None).unwrap();
+        store
+            .grant(&owner, &session.id, &actor, Some(false))
+            .unwrap();
+        assert!(matches!(
+            claim(before_disclosure_change),
+            Err(Error::Denied(_))
+        ));
+        assert!(store
+            .host_operation_get(&actor, &origin, key.as_str())
+            .unwrap()
+            .is_none());
+        let FiniteSendClaim::Fresh(claim) = claim(authority()).unwrap() else {
+            panic!("expected the first input claim")
+        };
+        // Lose the original writer response after the native queue accepted the bytes.
+        assert!(matches!(
+            claim.enqueue(|| Ok(())).unwrap(),
+            FiniteSendEnqueue::Enqueued { .. }
+        ));
+        (owner, session.id, origin, node, epoch)
+    };
+    let disk = std::fs::read(directory.0.join("sessions.sqlite3")).unwrap();
+    for marker in [secret, key.as_str()] {
+        assert!(!disk
+            .windows(marker.len())
+            .any(|bytes| bytes == marker.as_bytes()));
+    }
+
+    let store = SessionStore::open(&directory.0).unwrap();
+    let FiniteSendClaim::Replay(receipt) = store
+        .finite_send_claim(
+            &actor,
+            &origin,
+            &key,
+            &node,
+            &input,
+            Some(5),
+            epoch,
+            "retired",
+            store.finite_send_authority(&actor, &origin, &node).unwrap(),
+        )
+        .unwrap()
+    else {
+        panic!("interrupted bytes were readmitted")
+    };
+    assert_eq!(receipt.disposition, Disposition::Unknown);
+    assert_eq!(receipt.value, None);
+    assert_eq!(
+        store
+            .host_operation_get(&actor, &origin, key.as_str())
+            .unwrap(),
+        Some(HostOperationReceipt::FiniteSend(Box::new(receipt)))
+    );
+    for (other, revision) in [
+        (&input, None),
+        (&ProcessInput::Eof {}, Some(5)),
+        (
+            &ProcessInput::Text {
+                text: "different".into(),
+            },
+            Some(5),
+        ),
+    ] {
+        assert!(matches!(
+            store.finite_send_replay(&actor, &origin, &key, &node, other, revision),
+            Err(Error::Conflict(_))
+        ));
+    }
+    // The caller retains Agent View, but membership removal hides the original
+    // Turn. A changed payload must not reveal whether the fingerprint matched.
+    store.grant(&owner, &session_id, &actor, None).unwrap();
+    for candidate in [&input, &ProcessInput::Eof {}] {
+        assert!(matches!(
+            store.finite_send_replay(&actor, &origin, &key, &node, candidate, Some(5)),
+            Err(Error::Denied(_))
+        ));
+    }
+    assert!(matches!(
+        store.model_events_publish(&actor, &origin, key.as_str(), 1, "#marker", None),
+        Err(Error::Denied(_))
+    ));
+}
+
 #[tokio::test]
 async fn agent_children_interleave_original_publications_and_recheck_exact_views() {
     use aw_store_api::SessionBackend as _;

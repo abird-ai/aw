@@ -708,6 +708,7 @@ fn dispatch_control(
         request.method(),
         aw_control::Method::JobsGet
             | aw_control::Method::EventsRead
+            | aw_control::Method::JobsSend
             | aw_control::Method::AgentsClose
     ) {
         return port.dispatch(request);

@@ -11,7 +11,7 @@ use crate::{
     },
     process, shell, Error, Result,
 };
-use aw_agent_core::tool::{ToolBindingAuthority, ToolBindingSnapshot};
+use aw_agent_core::tool::{ToolBindingAuthority, ToolBindingSnapshot, ToolCapabilitySnapshot};
 use aw_agent_core::{
     CancellationToken, ExecutionOwnershipScope, PrincipalId, Tool as AgentTool, ToolContext,
     ToolOutput,
@@ -390,6 +390,21 @@ impl JobHost {
     }
 }
 
+/// The hidden stdin capability is independent of model and transport tool grants.
+pub(crate) fn input_capability(
+    authority: &ToolBindingAuthority,
+    actor: &PrincipalId,
+) -> Result<ToolCapabilitySnapshot> {
+    authority
+        .permitted_capability_binding(
+            actor,
+            "process.input",
+            &aw_agent_core::ToolSource::trusted_host(),
+            &aw_agent_core::ToolEffect::Control,
+        )
+        .map_err(|_| Error::Denied("process.input authority is not live"))
+}
+
 /// One original stdin endpoint and queue reservation, prepared outside the
 /// synchronous authority fences. The original control queue orders its reply.
 pub(crate) struct PreparedSendControl<'a> {
@@ -403,14 +418,47 @@ pub(crate) struct PreparedSendControl<'a> {
 }
 
 pub(crate) struct CommittedSendControl<'a> {
-    receipt: process::ProcessInputReceipt,
+    completion: FiniteSendCompletion,
     _control: tokio::sync::MutexGuard<'a, ()>,
 }
 
 impl CommittedSendControl<'_> {
     pub(crate) async fn wait(self) -> Result<()> {
-        self.receipt.wait().await
+        self.completion.wait().await.map(drop)
     }
+}
+
+/// After enqueue, only the original Process writer can confirm the write or EOF.
+/// Its native revision and receiver outlive the live Job registration and grants.
+pub struct FiniteSendCompletion {
+    receipt: process::ProcessInputReceipt,
+    revision: u64,
+    executor: tokio::runtime::Handle,
+}
+
+impl FiniteSendCompletion {
+    async fn wait(self) -> Result<u64> {
+        self.receipt.wait().await?;
+        Ok(self.revision)
+    }
+
+    /// Retain the original writer reply on its own executor even if a connection-local
+    /// runtime stops. Runtime loss or a partial write leaves the existing claim uncertain.
+    pub fn observe<T: Send + 'static>(
+        self,
+        finish: impl FnOnce(Option<u64>) -> T + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let owner = self.executor.clone();
+        owner.spawn(async move { finish(self.wait().await.ok()) })
+    }
+}
+
+/// A reserved slot in one original Process input queue, scoped to its commit fences.
+pub struct FiniteSendIntent<'a> {
+    host: &'a JobHost,
+    id: &'a str,
+    prepared: process::PreparedProcessInput,
+    executor: tokio::runtime::Handle,
 }
 
 impl<'a> PreparedSendControl<'a> {
@@ -423,6 +471,17 @@ impl<'a> PreparedSendControl<'a> {
     }
 
     pub(crate) fn commit(self, expected_revision: Option<u64>) -> Result<CommittedSendControl<'a>> {
+        let (completion, control) = self.with_intent(|intent| intent.commit(expected_revision))?;
+        Ok(CommittedSendControl {
+            completion,
+            _control: control,
+        })
+    }
+
+    pub(crate) fn with_intent<T>(
+        self,
+        record: impl FnOnce(FiniteSendIntent<'_>) -> Result<T>,
+    ) -> Result<(T, tokio::sync::MutexGuard<'a, ()>)> {
         let _transition = self.host.try_transition()?;
         let inputs = self
             .host
@@ -442,10 +501,22 @@ impl<'a> PreparedSendControl<'a> {
         {
             return Err(Error::Denied("Original Process stdin is no longer open"));
         }
+        let value = record(FiniteSendIntent {
+            host: self.host,
+            id: &self.id,
+            prepared: self.prepared,
+            executor: self.input.executor,
+        })?;
+        Ok((value, self.control))
+    }
+}
+
+impl FiniteSendIntent<'_> {
+    pub fn commit(self, expected_revision: Option<u64>) -> Result<FiniteSendCompletion> {
         let before = self
             .host
             .manager
-            .get(&self.id)
+            .get(self.id)
             .map_err(|_| Error::Denied("Process Job is not exposed or missing"))?;
         if expected_revision.is_some_and(|expected| expected != before.sequence) {
             return Err(Error::Conflict("stale Job revision"));
@@ -458,15 +529,17 @@ impl<'a> PreparedSendControl<'a> {
         if before.lifecycle != aw_tools::filesystem::job::Lifecycle::Running {
             return Err(Error::Denied("Process Job is not running"));
         }
-        self.host
+        let revision = self
+            .host
             .manager
-            .compare_and_bump_revision(&self.id, expected_revision)
+            .compare_and_bump_revision(self.id, expected_revision)
             .map_err(|_| Error::Conflict("Job input revision could not be reserved"))?;
         // From here the existing Process queue owns the request. A missing or
         // failed reply cannot prove that no bytes reached the child.
-        Ok(CommittedSendControl {
+        Ok(FiniteSendCompletion {
             receipt: self.prepared.commit(),
-            _control: self.control,
+            revision,
+            executor: self.executor,
         })
     }
 }
@@ -1544,14 +1617,15 @@ impl JobHost {
         id: &str,
         coordinate: usize,
     ) -> Result<ToolBindingSnapshot> {
-        self.manager
-            .plans(id)
-            .ok()
-            .and_then(|plans| plans.get(coordinate.saturating_sub(1)).cloned())
-            .and_then(|plan| self.current_binding(actor, id, &plan))
-            .ok_or(Error::Denied(
-                "Process input authority is not live for this shell node",
-            ))
+        const UNAVAILABLE: Error =
+            Error::Denied("Process input authority is not live for this shell node");
+        let plans = self.manager.shared_plans(id).map_err(|_| UNAVAILABLE)?;
+        let plan = coordinate
+            .checked_sub(1)
+            .and_then(|index| plans.get(index))
+            .filter(|plan| plan.tool().is_shell())
+            .ok_or(UNAVAILABLE)?;
+        self.current_binding(actor, id, plan).ok_or(UNAVAILABLE)
     }
 
     pub(crate) async fn prepare_send_control(
@@ -1561,7 +1635,20 @@ impl JobHost {
         coordinate: usize,
         bytes: Option<Vec<u8>>,
     ) -> Result<PreparedSendControl<'_>> {
+        self.prepare_send_control_with(actor, id, coordinate, bytes, |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn prepare_send_control_with(
+        &self,
+        actor: &PrincipalId,
+        id: &str,
+        coordinate: usize,
+        bytes: Option<Vec<u8>>,
+        verify: impl FnOnce(&ToolBindingSnapshot) -> Result<()>,
+    ) -> Result<PreparedSendControl<'_>> {
         let binding = self.input_binding(actor, id, coordinate)?;
+        verify(&binding)?;
         let input = self
             .process_inputs
             .lock()
@@ -1569,8 +1656,9 @@ impl JobHost {
             .get(&(id.to_owned(), coordinate))
             .cloned()
             .ok_or(Error::Denied("Process stdin is not open"))?;
-        let control = self.control_gate.lock().await;
+        // A full stdin queue must not monopolize the host's cancellation gate.
         let prepared = input.prepare(bytes).await?;
+        let control = self.control_gate.lock().await;
         Ok(PreparedSendControl {
             host: self,
             id: id.to_owned(),
@@ -1596,15 +1684,7 @@ impl JobHost {
                 "process input requires exactly one of bytes or close",
             ));
         }
-        let capability = self
-            .authority
-            .permitted_capability_binding(
-                actor,
-                "process.input",
-                &aw_agent_core::ToolSource::trusted_host(),
-                &aw_agent_core::ToolEffect::Control,
-            )
-            .map_err(|_| Error::Denied("process.input authority is not live"))?;
+        let capability = input_capability(&self.authority, actor)?;
         let prepared = self
             .prepare_send_control(actor, id, coordinate, bytes)
             .await?;

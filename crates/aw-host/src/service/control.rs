@@ -263,6 +263,14 @@ where
             .is_some_and(|runtime| runtime.supports_finite_stream_read(&self.service.store, origin))
     }
 
+    /// Whether the bound original Agent can send new Process input.
+    pub fn supports_finite_send(&self) -> bool {
+        self.has_persistent_store()
+            && self.finite_jobs.as_ref().is_some_and(|runtime| {
+                runtime.supports_finite_send(&self.service.store, self.context())
+            })
+    }
+
     /// Discover fresh finite cancellation for this bound origin. Previously
     /// accepted operations remain readable under their original Store View.
     pub fn supports_finite_cancel(&self) -> bool {
@@ -366,7 +374,7 @@ where
     pub async fn dispatch_async(&self, request: Request) -> Response {
         if !matches!(
             &request.call,
-            Call::JobsGet(_) | Call::EventsRead(_) | Call::AgentsClose(_)
+            Call::JobsGet(_) | Call::JobsSend(_) | Call::EventsRead(_) | Call::AgentsClose(_)
         ) {
             return self.dispatch(request);
         }
@@ -375,6 +383,16 @@ where
             Err(error) => return Response::error(request.id, error),
         };
         let result = match &request.call {
+            Call::JobsSend(params) => match request.operation_key.as_ref() {
+                Some(key) => self
+                    .jobs()
+                    .send(context, key, params)
+                    .await
+                    .map(Box::new)
+                    .map(ResultValue::JobsSend)
+                    .map_err(|error| host_error(error, EffectState::Unknown)),
+                None => Err(invalid_request()),
+            },
             Call::EventsRead(params) => self
                 .service
                 .events_with_runtime(self.runtime.event_runtime())
@@ -609,6 +627,12 @@ where
                         .capabilities
                         .methods
                         .push(aw_control::Method::JobsList.as_str().into());
+                }
+                if self.supports_finite_send() {
+                    description
+                        .capabilities
+                        .methods
+                        .push(aw_control::Method::JobsSend.as_str().into());
                 }
                 if self.supports_finite_stream_read(context.origin) {
                     description
@@ -920,6 +944,9 @@ where
                     })
                 })
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
+            Call::JobsSend(_) => Err(control_error(
+                ErrorCode::Unsupported, "Process input requires asynchronous dispatch.", EffectState::NotStarted,
+            )),
             Call::JobsList(params) => self
                 .jobs()
                 .list(context, params)
@@ -1324,6 +1351,9 @@ fn operation_view(receipt: aw_store::HostOperationReceipt) -> Result<aw_control:
         }
         aw_store::HostOperationReceipt::Cancel { agent_ref, receipt } => {
             cancel_receipt(&agent_ref, receipt).map(aw_control::OperationView::JobsCancel)
+        }
+        aw_store::HostOperationReceipt::FiniteSend(receipt) => {
+            Ok(aw_control::OperationView::JobsSend(receipt))
         }
         aw_store::HostOperationReceipt::FiniteCancel(receipt) => {
             Ok(aw_control::OperationView::JobsCancel(receipt))

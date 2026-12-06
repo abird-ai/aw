@@ -1,5 +1,7 @@
 //! Keyed selection publication in the original host-operation namespace.
-use super::{locator_in, operation_request_id, record_locator_in, HostOperationKind, Locator};
+use super::{
+    nonfinite_locator_in, operation_request_id, record_locator_in, HostOperationKind, Locator,
+};
 use crate::{agent_owner, audit_with_security_metadata, db, harness};
 use aw_agent_core::{Error, HarnessExecutionPin, PrincipalId, Result};
 use aw_control::{ActivateHarnessRequest, HarnessActivationReceipt};
@@ -61,8 +63,12 @@ impl HostHarnessActivationOperation {
         &self,
         connection: &Connection,
     ) -> Result<Option<HarnessActivationReceipt>> {
-        let Some(existing) =
-            locator_in(connection, &self.origin.session, &self.locator.request_id)?
+        let Some(existing) = nonfinite_locator_in(
+            connection,
+            &self.caller,
+            &self.origin.session,
+            &self.locator.request_id,
+        )?
         else {
             return Ok(None);
         };
@@ -79,7 +85,14 @@ impl HostHarnessActivationOperation {
         connection: &Connection,
         next: &HarnessExecutionPin,
     ) -> Result<HarnessActivationReceipt> {
-        if locator_in(connection, &self.origin.session, &self.locator.request_id)?.is_some() {
+        if nonfinite_locator_in(
+            connection,
+            &self.caller,
+            &self.origin.session,
+            &self.locator.request_id,
+        )?
+        .is_some()
+        {
             return Err(Error::Conflict(
                 "host operation already has original custody",
             ));

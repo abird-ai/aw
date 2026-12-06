@@ -251,7 +251,9 @@ fn existing(
     origin: &str,
     locator: &Locator,
 ) -> Result<Option<HostOperationReceipt>> {
-    let Some(prior) = locator_in(c, &locator.target_session, &locator.request_id)? else {
+    let Some(prior) =
+        nonfinite_locator_in(c, caller, &locator.target_session, &locator.request_id)?
+    else {
         return Ok(None);
     };
     if prior != *locator {

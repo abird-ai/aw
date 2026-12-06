@@ -81,7 +81,7 @@ impl crate::job_runtime::AgentListHost {
             .map_err(|_| Error::Limit("invalid finite stream page size"))?;
         let host = self.host().map_err(private)?;
         let target = request.target.as_str();
-        let root = target.split_once("/n:").map_or(target, |(job, _)| job);
+        let root = request.target.root_ref();
         let (id, node) = host.resolve_job_ref(target).map_err(private)?;
         let provenance = host.finite_job_provenance(&id).map_err(private)?;
         if provenance.canonical_job_ref != root || provenance.initiating_actor != actor.as_str() {

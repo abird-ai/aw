@@ -1,8 +1,8 @@
 //! Creation identity over original publication and external construction custody.
 
 use super::{
-    canonical_target, locator_in, operation_request_id, record_locator_in, HostOperationKind,
-    Locator,
+    canonical_target, nonfinite_locator_in, operation_request_id, record_locator_in,
+    HostOperationKind, Locator,
 };
 use crate::{
     agent_host, agent_owner, construction_receipt, db, user_for_principal, AgentPermission,
@@ -103,7 +103,13 @@ impl HostCreateOperation {
     /// Exact replay precedes fresh construction and live activation lookup.
     pub(crate) fn replay_in(&self, connection: &Connection) -> Result<Option<AgentSnapshot>> {
         self.authorize_in(connection)?;
-        let Some(locator) = locator_in(connection, &self.origin_session, &self.request_id)? else {
+        let Some(locator) = nonfinite_locator_in(
+            connection,
+            &self.caller,
+            &self.origin_session,
+            &self.request_id,
+        )?
+        else {
             return Ok(None);
         };
         if locator.kind != HostOperationKind::Create
@@ -141,7 +147,14 @@ impl HostCreateOperation {
         target_branch: &str,
     ) -> Result<()> {
         self.authorize_in(connection)?;
-        if locator_in(connection, &self.origin_session, &self.request_id)?.is_some() {
+        if nonfinite_locator_in(
+            connection,
+            &self.caller,
+            &self.origin_session,
+            &self.request_id,
+        )?
+        .is_some()
+        {
             return Err(Error::Conflict(
                 "host operation already has original custody; inspect before retrying",
             ));

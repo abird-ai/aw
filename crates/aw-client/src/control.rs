@@ -37,10 +37,11 @@ use aw_control::{
     HarnessRevisionRef, InputMutationReceipt, InputPlanView, InputSubmission, InputText,
     JobSnapshot, ListAgentAccessRequest, ListAgentsRequest, ListChildrenRequest,
     ListHarnessesRequest, ListInputsRequest, ListSandboxesRequest, OperationKey, OperationLookup,
-    OperationReceipt, OperationRef, OperationView, Outcome, ProjectRef, ReadInputRequest,
-    ReadStreamRequest, Request, RequestId, Response, ResultValue, SandboxPage, SendInputsRequest,
-    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, StreamPage,
-    SystemDescription, TurnChildren, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    OperationReceipt, OperationRef, OperationView, Outcome, ProcessInput, ProjectRef,
+    ReadInputRequest, ReadStreamRequest, Request, RequestId, Response, ResultValue, SandboxPage,
+    SendInputsRequest, SendJobRequest, SendReceipt, SendTextRequest, SetAgentAccessRequest,
+    SetAgentAdmissionRequest, StreamPage, SystemDescription, TurnChildren, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -478,6 +479,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         }
     }
 
+    /// Write text or EOF to an open Process or Graph node. A lost response can be
+    /// recovered with the same operation key at the original bound Agent.
+    pub async fn jobs_send(
+        &mut self,
+        operation_key: OperationKey,
+        request: SendJobRequest,
+    ) -> Result<OperationReceipt<SendReceipt>> {
+        match self
+            .call(Call::JobsSend(request), Some(operation_key))
+            .await?
+        {
+            ResultValue::JobsSend(receipt) => Ok(*receipt),
+            _ => self.unexpected_result(),
+        }
+    }
+
     /// Request cancellation of an exact Turn, a durable source, or a listed finite Job root.
     ///
     /// Recover a lost response with `operation` on the same origin. Applied
@@ -604,6 +621,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             key.as_str().len() > self.description.limits.operation_key_bytes as usize
         }) || matches!(&call, Call::OperationsGet(request)
             if request.operation_key.as_str().len() > self.description.limits.operation_key_bytes as usize)
+            || matches!(&call, Call::JobsSend(SendJobRequest::Process { input: ProcessInput::Text { text }, .. })
+                if text.len() > self.description.limits.text_bytes as usize)
             || matches!(&call, Call::AgentsSend(request)
             if request.text.len() > self.description.limits.text_bytes as usize)
             || matches!(&call, Call::AgentsCreate(request)
@@ -655,6 +674,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         // can read another authorized Agent's revision; a prepare receipt cannot.
         let origin = &self.description.origin_agent_ref;
         let scope_matches = match (&request.call, &response.outcome) {
+            (_, Outcome::Result(ResultValue::JobsSend(receipt))) => {
+                &receipt.operation_ref.origin_agent_ref == origin
+            }
             (_, Outcome::Result(ResultValue::EventsSubscribe(receipt))) => {
                 &receipt.operation_ref.origin_agent_ref == origin
             }
@@ -675,14 +697,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             (_, Outcome::Result(ResultValue::HarnessesPrepare(receipt))) => {
                 &receipt.scope_agent_ref == origin
             }
-            (_, Outcome::Result(ResultValue::OperationsGet(lookup))) => !matches!(
-                &lookup.operation, Some(OperationView::HarnessesPrepare(receipt)) if &receipt.scope_agent_ref != origin
-            ),
+            (_, Outcome::Result(ResultValue::OperationsGet(lookup))) => match &lookup.operation {
+                Some(OperationView::HarnessesPrepare(receipt)) => {
+                    &receipt.scope_agent_ref == origin
+                }
+                Some(OperationView::JobsSend(receipt)) => {
+                    &receipt.operation_ref.origin_agent_ref == origin
+                }
+                _ => true,
+            },
             _ => true,
         };
         if !scope_matches {
             return Err(Error::Protocol(
-                "candidate response differs from the bound scope",
+                "control response differs from the bound scope",
             ));
         }
         // A validated application error is a complete response and does not

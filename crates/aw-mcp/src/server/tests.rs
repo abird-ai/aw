@@ -21,6 +21,10 @@ fn export_profiles_preserve_authoring_and_keep_inspection_read_only() {
         assert!(profile.exports(Method::JobsRead));
     }
     assert!(!ExportProfile::Tasks.exports(Method::JobsList));
+    assert!(ExportProfile::Work.exports(Method::JobsSend));
+    assert!(ExportProfile::Harness.exports(Method::JobsSend));
+    assert!(!ExportProfile::Inspect.exports(Method::JobsSend));
+    assert!(!ExportProfile::Tasks.exports(Method::JobsSend));
     assert!(!ExportProfile::Tasks.exports(Method::JobsRead));
     assert!(ExportProfile::Work.exports(Method::JobsGet));
     assert!(!ExportProfile::Work.exports(Method::HarnessesPrepare));
@@ -77,6 +81,17 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         assert!(!validator(Method::JobsRead).is_valid(&args));
         assert!(decode(Method::JobsRead, &args).is_err());
     }
+
+    let send = json!({"mode":"process","ref":root,"input":{"kind":"text","text":"abc"},"operation_key":"write"});
+    assert!(validator(Method::JobsSend).is_valid(&send));
+    assert!(decode(Method::JobsSend, &send).is_ok());
+    let queue =
+        json!({"mode":"queue","ref":"/d:d/i:i/p:p/a:a","text":"abc","operation_key":"write"});
+    let declared = aw_control::catalog::lookup("jobs.send").unwrap();
+    let declared = jsonschema::draft202012::new(&declared.params).unwrap();
+    assert!(declared.is_valid(&json!({"mode":"queue","ref":"/d:d/i:i/p:p/a:a","text":"abc"})));
+    assert!(!validator(Method::JobsSend).is_valid(&queue));
+    assert!(decode(Method::JobsSend, &queue).is_err());
 
     assert_eq!(tool_name(Method::Alarm), "aw_alarm");
     assert!(Method::ALL.iter().all(|m| tool_name(*m) != "aw_clock_at"));

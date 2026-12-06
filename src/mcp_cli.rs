@@ -60,7 +60,9 @@ impl ServeArgs {
             return Err(Error::Denied("MCP serving requires durable SQLite state"));
         }
         if self.mcp_profile == ExportProfile::Inspect
-            && (self.local.tools != aw::ToolMode::Off || !self.local.tool_allow.is_empty())
+            && (self.local.tools != aw::ToolMode::Off
+                || !self.local.tool_allow.is_empty()
+                || self.local.process_input)
         {
             return Err(Error::Denied(
                 "standalone MCP inspect has no executing Agent for local tool grants",

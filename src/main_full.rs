@@ -428,6 +428,9 @@ pub(crate) struct LocalToolSelection {
 
     #[arg(long = "tools-allow", value_delimiter = ',')]
     tool_allow: Vec<String>,
+    /// Allow the current Agent to write to interactive shell Jobs it owns.
+    #[arg(long = "tools-process-input")]
+    process_input: bool,
     /// Explicit local filesystem/tool root.
 
     #[arg(long = "tools-root")]
@@ -1191,6 +1194,7 @@ pub(crate) struct RunArgs {
     config: Option<PathBuf>,
     resources: resource_cli_args::ResourcesArgs,
     tools: aw::ToolMode,
+    process_input: bool,
     tool_allow: Vec<String>,
     parallel_graph_limit: u32,
     parallel_reads: u32,
@@ -1340,6 +1344,7 @@ impl RunArgs {
             config: provider.config,
             resources: provider.resources,
             tools: tools.local.tools,
+            process_input: tools.local.process_input,
             tool_allow: tools.local.tool_allow,
             parallel_graph_limit: if tools.tools_parallel == "off" {
                 1
@@ -1952,6 +1957,11 @@ fn run_agent_with_shell_containment(
     let mcp_stdio = args.mcp_profile.is_some();
     #[cfg(not(feature = "mcp-server"))]
     let mcp_stdio = false;
+    if args.process_input && args.tools != aw::ToolMode::Trusted {
+        return Err(Error::Config(
+            "--tools-process-input requires --tools-mode full".into(),
+        ));
+    }
     if (args.rpc_stdio || mcp_stdio || args.output == aw::headless::Output::Jsonl)
         && (args.web
             || args.agent_mode
@@ -2654,7 +2664,7 @@ fn run_agent_with_shell_containment(
             .bash
             .clone()
             .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from)),
-        process_input: false,
+        process_input: args.process_input,
         local_process_containment: local_shell_containment,
         agent_jobs: Default::default(),
         events: Default::default(),
@@ -6323,7 +6333,11 @@ impl Host {
                     execution_site: self.tools.execution_site.clone(),
                     settings: self.settings.clone(),
                     account_selector: self.account_selector.clone(),
-                    tools: build_tools.clone(),
+                    // The CLI stdin grant belongs to the bound root Agent.
+                    tools: aw::LocalToolOptions {
+                        process_input: false,
+                        ..build_tools.clone()
+                    },
                     router: router.clone(),
                 });
                 let control = control.with_sandbox_list().with_creator(creator.clone())?;
@@ -10344,13 +10358,13 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             let schema = cli_taxonomy::schema(cmd);
             if cfg!(feature = "full") {
                 if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1764);
+                    assert_eq!(schema.counts.flags, 1774);
                     assert_eq!(
                         schema.counts.command_paths,
                         256 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))
                     );
                 } else {
-                    assert_eq!(schema.counts.flags, 1715);
+                    assert_eq!(schema.counts.flags, 1725);
                     assert_eq!(
                         schema.counts.command_paths,
                         247 + 5 * usize::from(cfg!(all(feature = "workspace", unix)))

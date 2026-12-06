@@ -2442,6 +2442,14 @@ async fn admitted_native_list_pages_children_of_the_original_foreign_live_agent(
 mod attached_control;
 
 #[cfg(all(unix, feature = "client", feature = "mcp-server"))]
+#[path = "jobs_list/finite_control.rs"]
+mod finite_control;
+
+#[cfg(all(unix, feature = "client", feature = "mcp-server"))]
+#[path = "jobs_list/send.rs"]
+mod send;
+
+#[cfg(all(unix, feature = "client", feature = "mcp-server"))]
 #[path = "jobs_list/cancel.rs"]
 mod cancel;
 

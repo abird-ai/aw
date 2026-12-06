@@ -71,6 +71,25 @@ impl JsonSchema for WatchFileRequest {
     }
 }
 
+// Project the declared Process variant into a flat tool object. Keep its generated
+// field constraints and definitions, including the tagged text/EOF alternatives.
+fn process_send_schema() -> Value {
+    let mut schema = input_schema::<SendJobRequest>();
+    let root = schema.as_object_mut().expect("send request schema");
+    let variants = root.remove("oneOf").expect("tagged send variants");
+    let process = variants
+        .as_array()
+        .and_then(|variants| {
+            variants
+                .iter()
+                .find(|v| v["properties"]["mode"]["const"] == "process")
+        })
+        .and_then(Value::as_object)
+        .expect("declared Process input variant");
+    root.extend(process.clone());
+    schema
+}
+
 impl Method {
     /// JSON Schema 2020-12 for this method's original parameters.
     ///
@@ -98,6 +117,7 @@ impl Method {
             Self::AgentsSend => input_schema::<SendTextRequest>(),
             Self::JobsList => input_schema::<ListChildrenRequest>(),
             Self::JobsGet => input_schema::<GetJobRequest>(),
+            Self::JobsSend => process_send_schema(),
             Self::JobsRead => input_schema::<ReadStreamRequest>(),
             Self::JobsCancel => input_schema::<CancelJobRequest>(),
             Self::OperationsGet => input_schema::<GetOperationRequest>(),
@@ -162,6 +182,11 @@ impl Method {
             Self::AgentsSend => output_schema::<InputSubmission>(),
             Self::JobsList => output_schema::<TurnChildren>(),
             Self::JobsGet => output_schema::<JobSnapshot>(),
+            Self::JobsSend => {
+                let mut schema = output_schema::<OperationReceipt<SendReceipt>>();
+                schema["allOf"] = serde_json::json!([process_receipt_constraints()]);
+                schema
+            }
             Self::JobsRead => output_schema::<StreamPage>(),
             Self::JobsCancel => output_schema::<CancelReceipt>(),
             Self::OperationsGet => output_schema::<OperationLookup>(),
@@ -178,6 +203,23 @@ impl Method {
             Self::HarnessesActivate => output_schema::<HarnessActivationReceipt>(),
         }
     }
+}
+
+// The retained receipt in operations.get has the same finite outcome as the direct response.
+fn process_receipt_constraints() -> Value {
+    serde_json::json!({
+        "properties":{"execution_ref":false,"observation":false},
+        "oneOf":[
+            {"properties":{"disposition":{"const":"applied"},"value":{"properties":{"kind":{"const":"process_input"}}}}, "required":["value"]},
+            {"properties":{"disposition":{"enum":["failed","unknown"]},"value":false}}
+        ]
+    })
+}
+
+pub(super) fn retained_process_receipt(generator: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"allOf": [
+        generator.subschema_for::<OperationReceipt<SendReceipt>>(), process_receipt_constraints()
+    ]})
 }
 
 fn source_registration_schema(kind: SourceJobKind) -> Value {

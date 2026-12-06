@@ -168,7 +168,7 @@ impl OperationLookup {
         let Some(view) = self.operation else {
             return Ok(None);
         };
-        let (disposition, execution_ref) = fields(&view, bound_origin)?;
+        let (disposition, execution_ref) = fields(&view, expected)?;
         Ok(Some(OperationReceipt {
             operation_ref: expected.clone(),
             disposition,
@@ -192,7 +192,7 @@ impl OperationReceipt<OperationView> {
             .value
             .as_ref()
             .ok_or(ValidationError("original operation value missing"))?;
-        let (disposition, execution_ref) = fields(view, bound_origin)?;
+        let (disposition, execution_ref) = fields(view, expected)?;
         if self.disposition != disposition
             || self.execution_ref != execution_ref
             || self.observation.is_some()
@@ -217,9 +217,10 @@ fn input_execution(
 
 fn fields(
     view: &OperationView,
-    origin: &AgentRef,
+    expected: &OperationRef,
 ) -> Result<(Disposition, Option<ResolvedExecutionRef>), ValidationError> {
     view.validate()?;
+    let origin = &expected.origin_agent_ref;
     let disposition = match view {
         OperationView::AgentsCreate(op) => {
             let disposition = match op.state {
@@ -243,6 +244,14 @@ fn fields(
                 QueueState::Inspected => Disposition::Unknown,
             };
             return Ok((disposition, input_execution(&op.receipt, &op.agent_ref)?));
+        }
+        OperationView::JobsSend(op) => {
+            if &op.operation_ref != expected {
+                return Err(ValidationError(
+                    "send receipt differs from original operation ref",
+                ));
+            }
+            op.disposition
         }
         OperationView::JobsCancel(op) => match op.state {
             ControlState::Prepared => Disposition::Accepted,
