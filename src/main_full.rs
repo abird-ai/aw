@@ -714,7 +714,7 @@ pub(crate) struct WebCliArgs {
 pub(crate) struct OwnerCliArgs {
     #[arg(long)]
     socket: Option<PathBuf>,
-    /// Allow same-user clients to attach to this Agent's finite Jobs Control profile.
+    /// Allow same-user clients to attach to this Agent's Control socket.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control")]
     server_control: bool,
@@ -726,6 +726,10 @@ pub(crate) struct OwnerCliArgs {
         requires = "server_control"
     )]
     server_control_writes: Option<aw_client::local::FiniteJobWrites>,
+    /// Allow reads of existing directory watch streams under the original file grant.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long = "server-control-watch-events", requires = "server_control")]
+    server_control_watch_events: bool,
     #[arg(long)]
     serve_web: bool,
     #[arg(long = "device-link")]
@@ -763,6 +767,8 @@ impl Default for OwnerCliArgs {
             server_control: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_writes: None,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_watch_events: false,
             serve_web: false,
             device_links: Vec::new(),
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1176,6 +1182,8 @@ pub(crate) struct RunArgs {
     server_control: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_writes: aw_client::local::FiniteJobWrites,
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_watch_events: bool,
     serve_web: bool,
     device_links: Vec<PathBuf>,
     #[cfg(all(feature = "net", feature = "web"))]
@@ -1332,6 +1340,8 @@ impl RunArgs {
             server_control_writes: owner
                 .server_control_writes
                 .unwrap_or(aw_client::local::FiniteJobWrites::OUTPUT_ACK),
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_watch_events: owner.server_control_watch_events,
             serve_web: owner.serve_web,
             device_links: owner.device_links,
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1885,16 +1895,20 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 socket,
                 mcp_profile,
                 mcp_writes,
+                watch,
                 origin,
             }) => {
                 if !stdio {
                     return Err(Error::Denied("MCP attachment requires explicit --stdio"));
                 }
-                runtime()?.block_on(aw_mcp::server::serve_stdio_attached_with_writes(
+                runtime()?.block_on(aw_mcp::server::serve_stdio_attached_with_options(
                     &socket,
                     &origin,
                     mcp_profile,
-                    mcp_writes,
+                    aw_mcp::server::AttachedOptions {
+                        writes: mcp_writes,
+                        watch,
+                    },
                 ))?;
                 Ok(0)
             }
@@ -3104,6 +3118,10 @@ fn run_agent_with_shell_containment(
                         .expect("durable agent directory")
                         .join("owner.sock")
                 });
+                let control_selection = aw::web::LocalControlSelection {
+                    writes: args.server_control_writes,
+                    watch_events: args.server_control_watch_events,
+                };
                 let owner_options = aw::web::LocalOwnerOptions {
                     workspace,
                     socket: &owner_socket,
@@ -3219,11 +3237,11 @@ fn run_agent_with_shell_containment(
                             let token = stop.clone();
                             tasks.push(tokio::spawn(async move { listener.run(token).await }));
                         }
-                        let result = aw::web::serve_local_owner_with_writes(
+                        let result = aw::web::serve_local_owner_with_control(
                             agent,
                             host.persistent,
                             owner_options,
-                            args.server_control_writes,
+                            control_selection,
                             interrupt(),
                         )
                         .await;
@@ -3250,11 +3268,11 @@ fn run_agent_with_shell_containment(
                     }
                     #[cfg(not(feature = "device"))]
                     {
-                        let result = aw::web::serve_local_owner_with_writes(
+                        let result = aw::web::serve_local_owner_with_control(
                             agent,
                             host.persistent,
                             owner_options,
-                            args.server_control_writes,
+                            control_selection,
                             interrupt(),
                         )
                         .await;
@@ -10409,7 +10427,7 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             let schema = cli_taxonomy::schema(cmd);
             if cfg!(feature = "full") {
                 if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1782);
+                    assert_eq!(schema.counts.flags, 1784);
                     assert_eq!(
                         schema.counts.command_paths,
                         257 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))

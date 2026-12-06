@@ -104,6 +104,13 @@ impl ReadEventsRequest {
         }
     }
 
+    /// Exact source of a standing watch's change selector. Its owner verifies registration.
+    pub fn file_change_source(&self) -> Option<SourceJobRef> {
+        EventSubject::parse(self.subject.as_str())
+            .ok()?
+            .file_change_source()
+    }
+
     pub fn waits(&self) -> bool {
         self.wait_ms > 0 && matches!(self.after, ReadAfter::Checkpoint(_))
     }
@@ -151,6 +158,16 @@ impl ReadEventsRequest {
     }
 }
 
+impl EventSubject {
+    /// The issuing source Job for a concrete file change marker.
+    pub fn file_change_source(&self) -> Option<SourceJobRef> {
+        if self.event_name() != "changed" {
+            return None;
+        }
+        SourceJobRef::new(self.source_ref()).ok()
+    }
+}
+
 /// Typed data emitted by a source owner. The subject selects its domain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -170,9 +187,7 @@ impl EventData {
     fn validate_for(&self, subject: &EventSubject) -> Result<(), ValidationError> {
         match self {
             Self::FileChange(change) => {
-                if subject.event_name() != "changed"
-                    || SourceJobRef::new(subject.source_ref()).is_err()
-                {
+                if subject.file_change_source().is_none() {
                     return Err(ValidationError("file change requires its source Job Event"));
                 }
                 change.validate()

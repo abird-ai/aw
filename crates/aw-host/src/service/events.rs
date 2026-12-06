@@ -114,10 +114,7 @@ impl Events<'_> {
         let EventReadResult::Page { events, .. } = page else {
             return Ok(());
         };
-        let file_change = |fact: &EventFact| {
-            fact.subject.event_name() == "changed"
-                && aw_control::SourceJobRef::new(fact.subject.source_ref()).is_ok()
-        };
+        let file_change = |fact: &EventFact| fact.subject.file_change_source().is_some();
         if !events.iter().any(file_change) {
             return Ok(());
         }

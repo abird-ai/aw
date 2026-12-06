@@ -46,15 +46,28 @@ AW_COPY_FINITE_EXAMPLE="$PWD/$copy" scripts/aw-cargo test --locked -p aw-cli \
 
 The `durable_changes` example drains an existing directory watch. It reads one page by default. With `--follow`, it keeps one attachment open, drains retained changes and waits for fresh Events. Ctrl-C ends observation. It uses the attached Rust SDK and a separate, application-owned SQLite database. Give it the original `fs.watch` operation key and a trusted Control v2 stdio bridge for the same host, caller, and Agent origin.
 
+On a running Linux owner, start `aw agent` with `--server-control --server-control-watch-events --server-socket "$SOCKET"` and its usual Session, provider, and `--tools-mode read-only --tools-allow read,fs_watch --tools-root "$SOURCE"` options. Have the Agent register the directory watch with a key the application retains, for example `fs_watch({"operation_key":"histate:src","path":".","on":["create","modify","remove","rename"],"recursive":true})`. Set `WATCH_KEY` to `histate:src` for that registration. In a second terminal, discover the origin once and keep it with the key.
+
 ```sh
-cargo run --locked -p aw-owner-client-example --example durable_changes -- \
+scripts/aw-cargo build --locked -p aw-owner-client-example --example durable_changes
+origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+target/debug/examples/durable_changes "$STATE_DB" "$HOST_CALLER" "$origin" "$WATCH_KEY" -- \
+  aw attach --server-socket "$SOCKET" --attach-control-stdio "$origin"
+```
+
+Run the last command again with the same arguments to consume the next page. The owner continues recording changes while the client is disconnected. For a continuous reader add `--follow` before `"$STATE_DB"`. An MCP client can inspect the same watch by launching `aw mcp attach --stdio --server-socket "$SOCKET" --mcp-watch "$WATCH_KEY" "$origin"`. [MCP Inspect](../../crates/aw-mcp/README.md#replay-a-directory-watch-with-attached-inspect)
+
+To run the Session as a foreground stdio owner instead, use its original state directory, working directory and tool configuration.
+
+```sh
+scripts/aw-cargo run --locked -p aw-owner-client-example --example durable_changes -- \
   --follow "$STATE_DB" "$HOST_CALLER" "$ORIGIN_AGENT_REF" "$WATCH_KEY" -- \
   aw rpc --agent-stdio --session-id "$SESSION_ID" --state-dir "$AW_STATE" \
     --tools-mode read-only --tools-allow read,fs_watch --tools-root "$SOURCE" \
     --provider-profile "$PROFILE" --model-id "$MODEL"
 ```
 
-Set `STATE_DB` in a private application directory outside the watched tree. Use the original owner's Session, tool root, working directory and provider configuration. The command shown opens the local Session as its stdio owner and requires the Store to be available. Use `--follow` for a continuous index. Reopening the owner between pages interrupts filesystem coverage and can queue a full scan at each attachment. A host that already owns the Store can supply its trusted stdio bridge after `--`. `HOST_CALLER` is the application's stable name for the configured host and principal. The supplied command establishes that trusted attachment. Each invocation checks the origin, original watch scope, filter, and stream against the saved database. For a whole-tree index, register a recursive watch for create, modify, remove, and rename.
+Set `STATE_DB` in a private application directory outside the watched tree. Use the original owner's Session, tool root, working directory and provider configuration. The `aw rpc` command opens the local Session as its stdio owner and requires the Store to be available. Use `--follow` for a continuous index. Reopening the owner between pages interrupts filesystem coverage and can queue a full scan at each attachment. A host that already owns the Store can supply its trusted stdio bridge after `--`. `HOST_CALLER` is the application's stable name for the configured host and principal. The supplied command establishes that trusted attachment. Each invocation checks the origin, original watch scope, filter, and stream against the saved database. For a whole-tree index, register a recursive watch for create, modify, remove, and rename.
 
 - The first transaction saves the registration checkpoint and queues `.` for an initial scan. A change queues the affected relative path. A rename queues both ends. A coverage gap queues `.` again.
 - Each page updates the dirty paths and checkpoint in one transaction. A concurrent reader that loses the checkpoint comparison discards its page. Restart the command with the same database to continue.
@@ -62,3 +75,10 @@ Set `STATE_DB` in a private application directory outside the watched tree. Use 
 - An expired checkpoint requires a full scan. Re-run with `--resync-expired` before `STATE_DB` to record a fresh checkpoint and the scan obligation atomically. Stale scope and unavailable authorization preserve the last committed checkpoint for investigation.
 
 The example retains reconciliation work. The application owns file reads, deletion of stale index entries, and the graph or search index.
+
+To exercise two real directory watches, resume the Rust consumer after a rename, and inspect its selected stream over MCP, build `aw` and `durable_changes`, then run the stock-owner workflow.
+
+```sh
+scripts/aw-cargo build --locked -p aw-cli --bin aw -p aw-owner-client-example --example durable_changes
+python3 examples/sdk-client/test_owner_changes.py --aw target/debug/aw --changes target/debug/examples/durable_changes
+```

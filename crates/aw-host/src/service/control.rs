@@ -308,6 +308,36 @@ where
             })
     }
 
+    /// Check native watch replay availability for discovery, or the original scope
+    /// of an exact issued change stream before admitting or releasing a page.
+    pub fn can_read_file_changes(
+        &self,
+        source: Option<&aw_control::SourceJobRef>,
+    ) -> std::result::Result<bool, ControlError> {
+        let Some(runtime) = self
+            .runtime
+            .event_runtime()
+            .filter(|_| self.has_persistent_store())
+        else {
+            return Ok(false);
+        };
+        let ctx = self.context();
+        match runtime.with_file_event_binding(ctx.caller, ctx.current_agent_ref, &mut |binding| {
+            if let Some(job) = source {
+                self.service.store.authorize_file_change_stream(
+                    ctx.caller,
+                    ctx.current_agent_ref,
+                    job,
+                    binding,
+                )?;
+            }
+            Ok(())
+        }) {
+            Err(Error::Denied(_)) => Ok(false),
+            result => result.map_err(|error| host_error(error, EffectState::NotStarted)),
+        }
+    }
+
     /// Whether this endpoint is backed by the original persistent Store.
     /// This is a capability check, not a grant to observe any receipt.
     pub fn has_persistent_store(&self) -> bool {

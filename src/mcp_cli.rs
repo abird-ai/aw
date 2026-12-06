@@ -14,7 +14,7 @@ pub(crate) enum Action {
     /// Serve this local harness to an MCP client.
     #[cfg(feature = "mcp-server")]
     Serve(ServeArgs),
-    /// Serve finite Job tools for an Agent on its running Linux owner.
+    /// Serve selected tools for an Agent on its running Linux owner.
     #[cfg(all(feature = "mcp-server", target_os = "linux"))]
     Attach {
         /// Serve MCP over stdin/stdout.
@@ -33,6 +33,9 @@ pub(crate) enum Action {
             default_value = "jobs.ack"
         )]
         mcp_writes: aw_mcp::server::FiniteJobWrites,
+        /// Export events.read for the directory watch registered with this exact operation key.
+        #[arg(long = "mcp-watch", value_name = "OPERATION_KEY")]
+        watch: Option<aw_control::OperationKey>,
         /// Exact Agent ref from aw attach --attach-control-origin.
         origin: aw_control::AgentRef,
     },

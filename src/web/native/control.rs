@@ -2,13 +2,14 @@
 use super::*;
 use crate::headless::{encode_control_response, reject_control, ControlFrame, Emitter};
 use aw_control::{
+    events::{EventReadResult, ReadAfter},
     AgentRef, Call, CancellableJobRef, DescribeRequest, ErrorCode, JobTarget, Method, Outcome,
     Request as ControlRequest, RequestId, Response as ControlResponse, ResultValue, SendJobRequest,
 };
 use std::collections::BTreeSet;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const METHODS: [Method; 8] = [
+const METHODS: [Method; 9] = [
     Method::SystemDescribe,
     Method::JobsList,
     Method::JobsGet,
@@ -17,6 +18,7 @@ const METHODS: [Method; 8] = [
     Method::JobsCancel,
     Method::JobsSend,
     Method::OperationsGet,
+    Method::EventsRead,
 ];
 
 pub(super) async fn binding(
@@ -66,7 +68,7 @@ pub(super) async fn serve(
     mut socket: UnixStream,
     origin: AgentRef,
     binary: bool,
-    writes: FiniteJobWrites,
+    selection: LocalControlSelection,
 ) -> aw_client::Result<()> {
     let mut output = Vec::new();
     Emitter::new(&mut output)
@@ -103,7 +105,7 @@ pub(super) async fn serve(
         }
         let (response, stop) = match ControlFrame::decode(&line, &mut seen) {
             Some(ControlFrame::Request(request)) => {
-                (dispatch(app, &origin, request, writes).await, false)
+                (dispatch(app, &origin, request, selection).await, false)
             }
             Some(ControlFrame::Rejected {
                 response,
@@ -134,10 +136,10 @@ async fn dispatch(
     app: &AppState,
     origin: &AgentRef,
     request: ControlRequest,
-    writes: FiniteJobWrites,
+    selection: LocalControlSelection,
 ) -> ControlResponse {
-    // View replacement takes the matching write lock. Hold the original binding through its
-    // operation, including the final disclosure check, but never while writing to the client.
+    // View replacement takes the matching write lock. Pin the original binding for each
+    // operation and release the lock before socket I/O.
     let binding = app.0.local_control.clone().read_owned().await;
     let Some(control) = binding
         .as_ref()
@@ -149,13 +151,64 @@ async fn dispatch(
             "original local Control binding unavailable",
         );
     };
+    if let Call::EventsRead(read) = &request.call {
+        let Some(source) = read.file_change_source().filter(|_| selection.watch_events) else {
+            return reject_control(
+                request.id,
+                ErrorCode::Unsupported,
+                "exact local watch replay is required",
+            );
+        };
+        let from_checkpoint = matches!(read.after, ReadAfter::Checkpoint(_));
+        let unavailable = |id| {
+            if from_checkpoint {
+                ControlResponse::success(
+                    id,
+                    ResultValue::EventsRead(EventReadResult::AuthorizationUnavailable {}),
+                )
+            } else {
+                reject_control(
+                    id,
+                    ErrorCode::NotFoundOrInaccessible,
+                    "original watch stream unavailable",
+                )
+            }
+        };
+        let id = request.id.clone();
+        let control = control.clone();
+        let scope_failure = || match control.can_read_file_changes(Some(&source)) {
+            Ok(true) => None,
+            Ok(false) => Some(unavailable(id.clone())),
+            Err(error) => Some(ControlResponse::error(id.clone(), error)),
+        };
+        if let Some(failure) = scope_failure() {
+            return failure;
+        }
+        drop(binding);
+        let response = tokio::select! {
+            response = control.dispatch_async(request) => response,
+            _ = app.0.local_control_retired.cancelled() => return unavailable(id),
+            _ = app.0.shutdown.cancelled() => return reject_control(id, ErrorCode::Unavailable, "local owner stopped"),
+        };
+        // View replacement and grant revocation must be able to proceed during the wait.
+        // Recheck both before disclosing even a baseline, cursor or empty page.
+        let binding = app.0.local_control.read().await;
+        if !auth_alive(app)
+            || !binding
+                .as_ref()
+                .is_some_and(|bound| Arc::ptr_eq(bound, &control))
+        {
+            return unavailable(id);
+        }
+        return scope_failure().unwrap_or(response);
+    }
     let allowed = match &request.call {
         Call::JobsGet(get) => matches!(get.target, JobTarget::Finite(_)),
         Call::JobsCancel(cancel) => matches!(cancel.target, CancellableJobRef::Finite(_)),
         Call::JobsSend(send) => matches!(send, SendJobRequest::Process { .. }),
         _ => METHODS.contains(&request.method()),
     };
-    if !allowed || !writes.allows_call(&request.call) {
+    if !allowed || !selection.writes.allows_call(&request.call) {
         return reject_control(
             request.id,
             ErrorCode::Unsupported,
@@ -196,14 +249,17 @@ async fn dispatch(
                 // Generic get/cancel may describe Turn or Source support without a finite owner.
                 let finite_get = description.capabilities.supports(Method::JobsList);
                 let finite_cancel =
-                    writes.allows(Method::JobsCancel) && control.supports_finite_cancel();
+                    selection.writes.allows(Method::JobsCancel) && control.supports_finite_cancel();
+                let watch_events =
+                    selection.watch_events && control.can_read_file_changes(None).unwrap_or(false);
                 description.capabilities.methods.retain(|name| {
                     METHODS.iter().any(|method| {
                         name == method.as_str()
                             && match method {
                                 Method::JobsGet => finite_get,
                                 Method::JobsCancel => finite_cancel,
-                                _ => writes.allows(*method),
+                                Method::EventsRead => watch_events,
+                                _ => selection.writes.allows(*method),
                             }
                     })
                 });

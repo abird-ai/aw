@@ -41,8 +41,8 @@ use tokio_util::sync::CancellationToken;
 mod attached;
 #[cfg(target_os = "linux")]
 pub use attached::{
-    serve_stdio_attached, serve_stdio_attached_inspect, serve_stdio_attached_with_writes,
-    AttachedProfile,
+    serve_stdio_attached, serve_stdio_attached_inspect, serve_stdio_attached_with_options,
+    serve_stdio_attached_with_writes, AttachedOptions, AttachedProfile,
 };
 #[cfg(target_os = "linux")]
 pub use aw_client::local::FiniteJobWrites;
@@ -200,7 +200,7 @@ where
                 && description.capabilities.supports(Method::JobsRead)
                 && control.supports_finite_binary_read(),
         };
-        Self::project(control, profile, description, finite)
+        Self::project(control, profile, description, finite, None)
     }
 }
 
@@ -210,6 +210,7 @@ impl<E> ProjectedServer<E> {
         profile: ExportProfile,
         description: aw_control::SystemDescription,
         finite: FiniteExports,
+        watch_subject: Option<&aw_control::events::EventSubject>,
     ) -> Result<Self> {
         // Bound parameter schemas and dispatch use the same positive method list.
         let mut capabilities = description.capabilities;
@@ -221,7 +222,7 @@ impl<E> ProjectedServer<E> {
         let tools = Method::ALL
             .into_iter()
             .filter(|method| profile.exports(*method) && capabilities.supports(*method))
-            .map(|method| tool_definition(method, &capabilities, finite))
+            .map(|method| tool_definition(method, &capabilities, finite, watch_subject))
             .collect::<Result<Vec<_>>>()?;
         if profile == ExportProfile::Tasks && tools.len() != tasks::METHODS.len() {
             return Err(Error::Denied(
@@ -740,8 +741,13 @@ fn tool_definition(
     method: Method,
     capabilities: &Capabilities,
     finite: FiniteExports,
+    watch_subject: Option<&aw_control::events::EventSubject>,
 ) -> Result<Tool> {
     let schema = match method {
+        Method::EventsRead => match watch_subject {
+            Some(subject) => aw_control::tool_arguments::events_read_subject_schema(subject),
+            None => aw_control::tool_arguments::schema_for(method, capabilities),
+        },
         Method::JobsGet if finite.roots_only => aw_control::tool_arguments::finite_get_schema(),
         Method::JobsRead => aw_control::tool_arguments::read_schema(
             capabilities.supports(Method::JobsAck),

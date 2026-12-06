@@ -161,6 +161,9 @@ struct AppInner {
     local_owner_uid: Option<u32>,
     #[cfg(target_os = "linux")]
     local_control: Arc<tokio::sync::RwLock<Option<LocalControl>>>,
+    /// The sole exported binding is retired permanently on an execution view replacement.
+    #[cfg(target_os = "linux")]
+    local_control_retired: CancellationToken,
     owned_sessions_only: bool,
     authority: String,
     origin: String,
@@ -963,8 +966,27 @@ pub struct LocalOwnerOptions<'a> {
     pub socket: &'a std::path::Path,
     pub http: Option<SocketAddr>,
     pub browser_origin: Option<String>,
-    /// Original Store, Unix principal and Agent. Enables the finite Control socket profile.
+    /// Original Store, Unix principal and Agent used for the selected Control methods.
     pub control: Option<Arc<aw_host::Control<crate::agent_jobs::Router>>>,
+}
+
+/// Methods exported on the existing Unix owner socket. Each call checks its original grants.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub struct LocalControlSelection {
+    pub writes: aw_client::local::FiniteJobWrites,
+    /// Replay exact existing filesystem change streams under the bound owner's read grant.
+    pub watch_events: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for LocalControlSelection {
+    fn default() -> Self {
+        Self {
+            writes: aw_client::local::FiniteJobWrites::OUTPUT_ACK,
+            watch_events: false,
+        }
+    }
 }
 
 /// Serve with finite observations and output acknowledgement on an enabled Control socket.
@@ -979,11 +1001,11 @@ pub async fn serve_local_owner_with_options<C>(
 where
     C: Future<Output = ()> + Send + 'static,
 {
-    serve_local_owner_with_writes(
+    serve_local_owner_with_control(
         agent,
         persistence,
         options,
-        aw_client::local::FiniteJobWrites::OUTPUT_ACK,
+        LocalControlSelection::default(),
         shutdown,
     )
     .await
@@ -997,6 +1019,31 @@ pub async fn serve_local_owner_with_writes<C>(
     persistence: Option<PersistentSession>,
     options: LocalOwnerOptions<'_>,
     writes: aw_client::local::FiniteJobWrites,
+    shutdown: C,
+) -> Result<()>
+where
+    C: Future<Output = ()> + Send + 'static,
+{
+    serve_local_owner_with_control(
+        agent,
+        persistence,
+        options,
+        LocalControlSelection {
+            writes,
+            ..Default::default()
+        },
+        shutdown,
+    )
+    .await
+}
+
+/// Serve the original bound owner with independently selected finite writes and watch replay.
+#[cfg(target_os = "linux")]
+pub async fn serve_local_owner_with_control<C>(
+    agent: Agent,
+    persistence: Option<PersistentSession>,
+    options: LocalOwnerOptions<'_>,
+    selection: LocalControlSelection,
     shutdown: C,
 ) -> Result<()>
 where
@@ -1077,7 +1124,7 @@ where
         eprintln!("EXPLICIT GRANT: pairing this browser uses the same Unix-owner principal, saved-session access and configured account authority.");
     }
     let native_app = app.clone();
-    let native = native::serve(native_app, bound, writes);
+    let native = native::serve(native_app, bound, selection);
     let stop = app.0.shutdown.clone();
     let browser = async move {
         if let Some(listener) = listener {
@@ -1367,6 +1414,8 @@ fn application_scoped(
             local_owner_uid,
             #[cfg(target_os = "linux")]
             local_control: Arc::default(),
+            #[cfg(target_os = "linux")]
+            local_control_retired: CancellationToken::new(),
             owned_sessions_only,
             authority: browser.authority,
             origin: browser.origin,
@@ -3473,6 +3522,7 @@ async fn change_view_with_membership(
         #[cfg(target_os = "linux")]
         if local_control.is_some() && original.as_ref() != agent.execution_binding() {
             *local_control = None;
+            app.0.local_control_retired.cancel();
         }
         applied.map_err(api_error)?;
     }

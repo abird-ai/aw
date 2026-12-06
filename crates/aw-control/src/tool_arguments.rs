@@ -151,6 +151,16 @@ pub fn finite_cancel_schema() -> Result<Map<String, Value>, crate::ValidationErr
     )
 }
 
+/// Flat events.read arguments restricted to one selected registration's exact subject.
+#[cfg(feature = "schema")]
+pub fn events_read_subject_schema(
+    subject: &crate::events::EventSubject,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    let mut schema = Method::EventsRead.params_schema();
+    schema["properties"]["subject"]["const"] = Value::String(subject.as_str().to_owned());
+    flat_schema(Method::EventsRead, schema)
+}
+
 /// Input schema for the jobs.read representations supported by the bound finite output owner.
 #[cfg(feature = "schema")]
 pub fn read_schema(

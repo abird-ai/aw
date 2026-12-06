@@ -58,7 +58,51 @@ fn bound_job(
     Ok(row)
 }
 
+/// Current Store authority shared by protected detail projection and empty-page replay.
+fn file_detail_authority(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+) -> Result<([u8; 32], u64)> {
+    let (session, branch, _) = authorized_origin_in(c, caller, origin)?;
+    let access = agent_owner::authorize_permission(
+        c,
+        caller,
+        agent_owner::AgentKey::new(&session, &branch),
+        AgentPermission::Control,
+    )?;
+    let writer = crate::workspace_writer::require_workspace_writer_for_session(c, &session)?;
+    Ok((access.access_generation, writer.writer_epoch))
+}
+
 impl SessionStore {
+    /// Check the issuing watch and its original access generation and writer epoch
+    /// before releasing a replay result, including an empty page or checkpoint.
+    pub fn authorize_file_change_stream(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        job: &aw_control::SourceJobRef,
+        binding: &[u8; 32],
+    ) -> Result<()> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let current = file_detail_authority(&tx, caller, origin)?;
+        let original = db(tx
+            .query_row(
+                "SELECT access_generation, writer_epoch FROM durable_source_jobs
+             WHERE job_ref=?1 AND origin_ref=?2 AND created_by=?3 AND source_binding=?4
+               AND start_checkpoint IS NOT NULL",
+                params![job.as_str(), origin, caller.as_str(), binding.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional())?;
+        if original != Some(current) {
+            return Err(Error::Denied("original watch stream unavailable"));
+        }
+        Ok(())
+    }
+
     /// Original native producer, under its captured read grant. One batch commits together.
     pub fn append_file_changes(
         &self,
@@ -137,14 +181,7 @@ impl SessionStore {
     ) -> Result<()> {
         let mut c = self.connection()?;
         let tx = db(c.transaction())?;
-        let (session, branch, _) = authorized_origin_in(&tx, caller, origin)?;
-        let access = agent_owner::authorize_permission(
-            &tx,
-            caller,
-            agent_owner::AgentKey::new(&session, &branch),
-            AgentPermission::Control,
-        )?;
-        let writer = crate::workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
+        let (access_generation, writer_epoch) = file_detail_authority(&tx, caller, origin)?;
         let mut detail = db(tx.prepare_cached(
             "SELECT d.data FROM file_change_details d
              JOIN event_projection_index e USING(event_id)
@@ -166,8 +203,8 @@ impl SessionStore {
                         origin,
                         caller.as_str(),
                         binding.as_slice(),
-                        access.access_generation.as_slice(),
-                        writer.writer_epoch
+                        access_generation.as_slice(),
+                        writer_epoch
                     ],
                     |r| r.get(0),
                 )

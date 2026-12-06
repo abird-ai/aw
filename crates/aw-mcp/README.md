@@ -18,6 +18,16 @@ The adapter connects to the existing private same-user socket. The owner keeps t
 
 Inspect can look up a cancellation, stdin or ACK receipt by its original operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. Both attached profiles expose tools only. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
 
+### Replay a directory watch with attached Inspect
+
+Start the owner with `--server-control --server-control-watch-events` and the original file read grant. Give the MCP client the operation key that registered the standing directory watch. Inspect and Work accept the same selection.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-watch "$WATCH_KEY" "$origin"
+```
+
+The adapter recovers the watch receipt from the issuing Agent and checks current read authority with an empty `now` baseline at startup. The application keeps its saved checkpoint. `tools/list` gives `aw_events_read` an exact `subject`. Use `stream.after` from the receipt for the first read. Save the response's `next` with the work you commit and reuse it after reconnect. The original owner checks the current watch authority on every read. [Rust consumer of the same subject](../../examples/sdk-client/README.md#drain-a-directory-watch-into-sqlite)
+
 ### Acknowledge output with attached Work
 
 `aw mcp attach` defaults to Inspect. To receive and acknowledge output for the authenticated consumer, select Work explicitly.

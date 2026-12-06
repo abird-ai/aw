@@ -1,7 +1,10 @@
 //! MCP projection of an explicitly upgraded, same-user Linux owner.
 use super::*;
 use aw_client::{Client, StdioClient};
-use aw_control::{AgentRef, CancellableJobRef, JobTarget, SendJobRequest};
+use aw_control::{
+    events::{EventSubject, ReadAfter, ReadEventsRequest},
+    AgentRef, CancellableJobRef, JobTarget, OperationView, SendJobRequest,
+};
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
@@ -13,7 +16,7 @@ use tokio::{
 
 type Connection = StdioClient<OwnedReadHalf, OwnedWriteHalf>;
 
-/// Select tools on an existing finite Jobs attachment. The owner authorizes each call.
+/// Select tools on an existing local owner attachment. The owner authorizes each call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum AttachedProfile {
     /// Inspect Job status, retained output and original operation receipts.
@@ -21,6 +24,23 @@ pub enum AttachedProfile {
     Inspect,
     /// Allow owner-granted finite cancellation, stdin and output acknowledgement.
     Work,
+}
+
+/// Connection-local selections intersected with the original owner's capabilities.
+#[derive(Clone, Debug)]
+pub struct AttachedOptions {
+    pub writes: FiniteJobWrites,
+    /// Original fs.watch operation key for one existing directory change stream.
+    pub watch: Option<OperationKey>,
+}
+
+impl Default for AttachedOptions {
+    fn default() -> Self {
+        Self {
+            writes: FiniteJobWrites::OUTPUT_ACK,
+            watch: None,
+        }
+    }
 }
 
 /// Serve read-only MCP Inspect over stdin/stdout for an Agent on its running local owner.
@@ -34,7 +54,7 @@ pub async fn serve_stdio_attached(
     origin: &AgentRef,
     profile: AttachedProfile,
 ) -> Result<()> {
-    serve_stdio_attached_with_writes(socket, origin, profile, FiniteJobWrites::OUTPUT_ACK).await
+    serve_stdio_attached_with_options(socket, origin, profile, AttachedOptions::default()).await
 }
 
 /// Serve an attached MCP profile with a connection-local selection of owner-granted writes.
@@ -44,20 +64,46 @@ pub async fn serve_stdio_attached_with_writes(
     profile: AttachedProfile,
     writes: FiniteJobWrites,
 ) -> Result<()> {
+    serve_stdio_attached_with_options(
+        socket,
+        origin,
+        profile,
+        AttachedOptions {
+            writes,
+            watch: None,
+        },
+    )
+    .await
+}
+
+/// Serve the selected finite Jobs operations and, when requested, one existing change stream.
+pub async fn serve_stdio_attached_with_options(
+    socket: &Path,
+    origin: &AgentRef,
+    profile: AttachedProfile,
+    options: AttachedOptions,
+) -> Result<()> {
     let (export, writes) = match profile {
         AttachedProfile::Inspect => (ExportProfile::Inspect, FiniteJobWrites::NONE),
-        AttachedProfile::Work => (ExportProfile::Work, writes),
+        AttachedProfile::Work => (ExportProfile::Work, options.writes),
     };
     let owner = Client::connect(socket)
         .await
         .map_err(|_| Error::Transport("cannot connect to the selected local owner"))?;
     let instance = owner.hello().instance.clone();
-    let client = owner
+    let mut client = owner
         .into_control(origin)
         .await
         .map_err(|_| Error::Denied("local owner did not accept the requested Control origin"))?;
+    let watch_subject = match options.watch {
+        Some(key) => Some(select_watch(&mut client, &key).await?),
+        None => None,
+    };
     let mut description = client.description().clone();
     description.capabilities.methods.retain(|name| {
+        if name == Method::EventsRead.as_str() {
+            return watch_subject.is_some();
+        }
         [
             Method::SystemDescribe,
             Method::JobsList,
@@ -76,16 +122,59 @@ pub async fn serve_stdio_attached_with_writes(
         binary_read: client.supports_binary_read(),
         cancel: description.capabilities.supports(Method::JobsCancel),
     };
-    let endpoint = AttachedOwner {
+    let endpoint = Arc::new(AttachedOwner {
         socket: socket.to_owned(),
         origin: origin.clone(),
         instance,
         writes,
+        watch_subject,
         idle: Mutex::new(Some(client)),
+    });
+    ProjectedServer::project(
+        endpoint.clone(),
+        export,
+        description,
+        finite,
+        endpoint.watch_subject.as_ref(),
+    )?
+    .serve(tokio::io::stdin(), tokio::io::stdout())
+    .await
+}
+
+async fn select_watch(client: &mut Connection, key: &OperationKey) -> Result<EventSubject> {
+    if !client
+        .description()
+        .capabilities
+        .supports(Method::EventsRead)
+    {
+        return Err(Error::Denied("local owner does not export Event replay"));
+    }
+    let reference = client.operation_ref(key);
+    let receipt = client.operation_receipt(&reference).await.map_err(|_| {
+        Error::Denied("cannot recover the selected fs.watch receipt on its original owner")
+    })?;
+    let Some(OperationView::FsWatch(registration)) = receipt.and_then(|r| r.value) else {
+        return Err(Error::Denied(
+            "selected key has no fs.watch registration at this origin",
+        ));
     };
-    ProjectedServer::project(Arc::new(endpoint), export, description, finite)?
-        .serve(tokio::io::stdin(), tokio::io::stdout())
+    // The SDK validates the issuing Agent, source Job and exact changed subject.
+    let subject = registration
+        .stream
+        .ok_or(Error::Denied(
+            "selected fs.watch has no directory change stream",
+        ))?
+        .subject;
+    // A retained receipt can outlive its file grant. Resolve an empty baseline to check
+    // present read authority before publishing this subject in the MCP catalog.
+    client
+        .events_read(ReadEventsRequest::new(
+            subject.clone().into(),
+            ReadAfter::Now,
+        ))
         .await
+        .map_err(|_| Error::Denied("local owner cannot read the selected fs.watch stream"))?;
+    Ok(subject)
 }
 
 struct AttachedOwner {
@@ -93,6 +182,7 @@ struct AttachedOwner {
     origin: AgentRef,
     instance: String,
     writes: FiniteJobWrites,
+    watch_subject: Option<EventSubject>,
     // Reuse one ordered connection between calls. Concurrent reads and waits take independent
     // verified connections so a wait or its cancellation cannot stall or poison another reader.
     idle: Mutex<Option<Connection>>,
@@ -124,6 +214,7 @@ impl AttachedOwner {
             )
         };
         if !self.writes.allows_call(&request.call)
+            || matches!(&request.call, Call::EventsRead(read) if self.watch_subject.as_ref().map(EventSubject::as_str) != Some(read.subject.as_str()))
             || matches!(&request.call, Call::JobsGet(get) if !matches!(get.target, JobTarget::Finite(_)))
             || matches!(&request.call, Call::JobsCancel(cancel) if !matches!(cancel.target, CancellableJobRef::Finite(_)))
         {
@@ -137,6 +228,9 @@ impl AttachedOwner {
         let result = match (request.call, request.operation_key) {
             (Call::SystemDescribe(_), _) => {
                 client.describe().await.map(ResultValue::SystemDescribe)
+            }
+            (Call::EventsRead(read), _) => {
+                client.events_read(read).await.map(ResultValue::EventsRead)
             }
             (Call::JobsList(get), _) => client.jobs_list(get).await.map(ResultValue::JobsList),
             (Call::JobsGet(get), _) => client.jobs_get(get).await.map(ResultValue::JobsGet),
@@ -192,7 +286,7 @@ impl AttachedOwner {
 fn outside_profile() -> ControlError {
     control_error(
         ErrorCode::Unsupported,
-        "Request outside the attached finite Jobs profile.",
+        "Request outside the selected local Control profile.",
         EffectState::NotStarted,
     )
 }

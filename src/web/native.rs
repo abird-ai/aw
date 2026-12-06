@@ -3,7 +3,7 @@
 use super::*;
 use aw_client::{
     framing,
-    local::{BoundSocket, FiniteJobWrites},
+    local::BoundSocket,
     protocol::{self, Command, Packet, PromptInput, Request, Response},
 };
 use tokio::net::UnixStream;
@@ -17,7 +17,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub(super) async fn serve(
     app: AppState,
     bound: BoundSocket,
-    writes: FiniteJobWrites,
+    selection: LocalControlSelection,
 ) -> Result<()> {
     let uid = app
         .0
@@ -39,7 +39,7 @@ pub(super) async fn serve(
                 children.spawn(async move {
                     let _permit = permit;
                     // Protocol errors close only this connection, not the owner.
-                    let _ = connection(app, socket, writes).await;
+                    let _ = connection(app, socket, selection).await;
                 });
             }
         }
@@ -106,7 +106,7 @@ fn hello(app: &AppState, has_control: bool) -> aw_client::protocol::Hello {
 async fn connection(
     app: AppState,
     mut socket: UnixStream,
-    writes: FiniteJobWrites,
+    selection: LocalControlSelection,
 ) -> aw_client::Result<()> {
     let mut reader = framing::Reader::new();
     let first: Request = tokio::time::timeout(
@@ -208,7 +208,7 @@ async fn connection(
             let value = serde_json::to_value(&attachment)
                 .map_err(|_| aw_client::Error::Protocol("cannot encode Control binding"))?;
             send(&mut socket, request.id, Packet::Result { value }).await?;
-            return control::serve(&app, socket, attachment.origin, binary, writes).await;
+            return control::serve(&app, socket, attachment.origin, binary, selection).await;
         }
         let result = dispatch(&app, request.command).await;
         let packet = match result {
@@ -820,7 +820,7 @@ mod tests {
     async fn transport_rejects_wrong_owner_instance_before_dispatch() {
         let (app, calls) = setup(false, true);
         let (server, mut client) = UnixStream::pair().unwrap();
-        let task = tokio::spawn(connection(app, server, FiniteJobWrites::OUTPUT_ACK));
+        let task = tokio::spawn(connection(app, server, LocalControlSelection::default()));
         let mut r = framing::Reader::new();
         framing::write(
             &mut client,

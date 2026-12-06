@@ -19,25 +19,27 @@ import time
 
 
 class Provider(BaseHTTPRequestHandler):
+    def tool_call(self, number):
+        if number == 1:
+            return "bash", {"command": "printf ready >&2; exec 2>&-; cat >process-input && cat payload",
+                            "interactive": True, "background": True, "timeout_secs": 60}
+        if number == 3:
+            shell = {"command": "printf ready >&2; exec 2>&-; cat && printf '<EOF>'; exec >&-; exec sleep 60",
+                     "interactive": True, "timeout_secs": 60}
+            return "batch", {"ops": [["bash", shell]], "background": True}
+        assert number in (2, 4)
+
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls += 1
-        if self.server.calls in (1, 3):
-            if self.server.calls == 1:
-                name = "bash"
-                args = {"command": "printf ready >&2; exec 2>&-; cat >process-input && cat payload",
-                        "interactive": True, "background": True, "timeout_secs": 60}
-            else:
-                name = "batch"
-                shell = {"command": "printf ready >&2; exec 2>&-; cat && printf '<EOF>'; exec >&-; exec sleep 60",
-                         "interactive": True, "timeout_secs": 60}
-                args = {"ops": [["bash", shell]], "background": True}
+        tool = self.tool_call(self.server.calls)
+        if tool:
+            name, args = tool
             assert name in [tool["function"]["name"] for tool in request["tools"]]
-            delta = {"tool_calls": [{"index": 0, "id": f"call_{name}", "type": "function",
+            delta = {"tool_calls": [{"index": 0, "id": f"call_{name}_{self.server.calls}", "type": "function",
                                      "function": {"name": name, "arguments": json.dumps(args)}}]}
             finish = "tool_calls"
         else:
-            assert self.server.calls in (2, 4)
             delta, finish = {"content": "Job started."}, "stop"
         chunks = [{"choices": [{"index": 0, "delta": delta}]},
                   {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}]
@@ -152,15 +154,40 @@ def submit_losing_reply(send, lookup, method, key, arguments):
     raise TimeoutError(f"original {method} receipt did not reach applied: {key}")
 
 
-def exercise(root, aw, copy_finite, provider):
-    payload = bytes(range(256)) * 128 + b"\xff\x00!"
-    (root / "payload").write_bytes(payload)
+def owner_env(root):
     env = {"PATH": os.environ["PATH"], "AW_BASH": shutil.which("bash")}
     for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
                 "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"):
         location = root / key
         location.mkdir(mode=0o700)
         env[key] = str(location)
+    return env
+
+
+def wait_for_socket(owner, socket_path):
+    deadline = time.monotonic() + 15
+    while not socket_path.exists():
+        if owner.poll() is not None:
+            raise RuntimeError(owner.stderr.read().decode(errors="replace"))
+        if time.monotonic() > deadline:
+            raise TimeoutError("owner socket did not appear")
+        time.sleep(.05)
+
+
+def stop_owner(owner):
+    if owner.poll() is None:
+        owner.send_signal(signal.SIGINT)
+        try:
+            owner.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            owner.kill()
+            owner.wait()
+
+
+def exercise(root, aw, copy_finite, provider):
+    payload = bytes(range(256)) * 128 + b"\xff\x00!"
+    (root / "payload").write_bytes(payload)
+    env = owner_env(root)
 
     socket_path = root / "owner.sock"
     attach = [aw, "attach", "--server-socket", socket_path]
@@ -179,13 +206,7 @@ def exercise(root, aw, copy_finite, provider):
     with subprocess.Popen(server, cwd=root, env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as owner, ExitStack() as clients:
         try:
-            deadline = time.monotonic() + 15
-            while not socket_path.exists():
-                if owner.poll() is not None:
-                    raise RuntimeError(owner.stderr.read().decode(errors="replace"))
-                if time.monotonic() > deadline:
-                    raise TimeoutError("owner socket did not appear")
-                time.sleep(.05)
+            wait_for_socket(owner, socket_path)
             origin = run(attach + ["--attach-control-origin"]).decode().strip()
             assert origin.startswith("/d:") and "/a:" in origin
             bridge = attach + ["--attach-control-stdio", origin]
@@ -386,13 +407,7 @@ def exercise(root, aw, copy_finite, provider):
             assert json.loads(run(attach + ["--attach-snapshot"]))["saved"] != snapshot["saved"]
             assert provider.calls == 4
         finally:
-            if owner.poll() is None:
-                owner.send_signal(signal.SIGINT)
-                try:
-                    owner.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    owner.kill()
-                    owner.wait()
+            stop_owner(owner)
 
 
 if __name__ == "__main__":

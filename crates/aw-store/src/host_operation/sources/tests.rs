@@ -401,6 +401,14 @@ async fn file_changes_replay_after_restart_and_protect_detail_during_delivery() 
         .unwrap()
         .unwrap();
     assert_eq!(failed.state, SourceJobState::Failed);
+    // The original watch's retained stream is still readable after its driver settles.
+    let job = aw_control::SourceJobRef::new(&file.job_ref).unwrap();
+    store
+        .authorize_file_change_stream(&actor, &origin, &job, &binding)
+        .unwrap();
+    assert!(store
+        .authorize_file_change_stream(&actor, &origin, &job, &[1; 32])
+        .is_err());
     assert!(store
         .append_file_changes(&actor, &origin, &file.job_ref, &binding, &changes)
         .is_err());
@@ -413,6 +421,9 @@ async fn file_changes_replay_after_restart_and_protect_detail_during_delivery() 
             [session],
         )
         .unwrap();
+    assert!(store
+        .authorize_file_change_stream(&actor, &origin, &job, &binding)
+        .is_err());
     store
         .project_file_change_details(&actor, &origin, &binding, &mut facts)
         .unwrap();

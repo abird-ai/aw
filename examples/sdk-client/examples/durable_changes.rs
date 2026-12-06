@@ -142,8 +142,8 @@ async fn consume<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if !follow {
             return Ok(if rescan {
                 "full scan queued at the new checkpoint"
-            } else if previous == next {
-                "caught up; checkpoint unchanged"
+            } else if events.is_empty() {
+                "no matching changes on this page"
             } else {
                 "page committed; aw_dirty contains pending reconciliation work"
             });

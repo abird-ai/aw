@@ -65,6 +65,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                 binary_read: true,
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         let (_, _, validator) = crate::offered(&tool, "aw").unwrap();
@@ -112,6 +113,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::JobsRead,
         &Capabilities::baseline(),
         FiniteExports::default(),
+        None,
     )
     .unwrap();
     let (_, _, inspect) = crate::offered(&inspect, "aw").unwrap();
@@ -130,6 +132,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             binary_read: true,
             ..Default::default()
         },
+        None,
     )
     .unwrap();
     let (_, _, binary_inspect) = crate::offered(&binary_inspect, "aw").unwrap();
@@ -186,6 +189,31 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         assert!(validator(Method::EventsRead).is_valid(&args));
         assert!(decode(Method::EventsRead, &args).is_ok());
     }
+    let subject = aw_control::events::EventSubject::from_resource_ref(
+        &format!("/d:d/i:i/p:p/a:a/t:1/j:src_{}", "a".repeat(32)),
+        "changed",
+    )
+    .unwrap();
+    let watch = tool_definition(
+        Method::EventsRead,
+        &live,
+        FiniteExports::default(),
+        Some(&subject),
+    )
+    .unwrap();
+    let (_, _, watch) = crate::offered(&watch, "aw").unwrap();
+    for after in ["now", "earliest", "ec1_checkpoint"] {
+        assert!(watch.is_valid(&json!({"subject":subject, "after":after})));
+    }
+    for other in [
+        "d:d.i:i.p:p.a:a.>".to_owned(),
+        subject.as_str().replace("j:src_a", "j:src_b"),
+    ] {
+        let args = json!({"subject":other, "after":"now"});
+        assert!(validator(Method::EventsRead).is_valid(&args));
+        assert!(!watch.is_valid(&args));
+    }
+
     let retired = json!({"subject":"d:d.i:i.p:p.a:a.e:#ready", "after":{"kind":"cursor","cursor":"evc_old"}, "limit":1,"wait_ms":0});
     assert!(!validator(Method::EventsRead).is_valid(&retired));
     assert!(decode(Method::EventsRead, &retired).is_err());
@@ -342,6 +370,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::JobsGet,
         &Capabilities::baseline(),
         FiniteExports::default(),
+        None,
     )
     .unwrap();
     let (_, _, stored) = crate::offered(&stored_tool, "aw").unwrap();
@@ -352,7 +381,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(!stored.is_valid(&finite));
     assert!(stored.is_valid(&source));
     let restricted_cancel =
-        tool_definition(Method::JobsCancel, &live, FiniteExports::default()).unwrap();
+        tool_definition(Method::JobsCancel, &live, FiniteExports::default(), None).unwrap();
     let (_, _, restricted_cancel) = crate::offered(&restricted_cancel, "aw").unwrap();
     let attached_cancel = tool_definition(
         Method::JobsCancel,
@@ -362,6 +391,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             cancel: true,
             ..Default::default()
         },
+        None,
     )
     .unwrap();
     let (_, _, attached_cancel) = crate::offered(&attached_cancel, "aw").unwrap();
