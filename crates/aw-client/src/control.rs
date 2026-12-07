@@ -160,7 +160,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
 
     /// Whether the local socket advertises conditional jobs.get for exact Turns of its bound Agent.
     pub fn supports_turn_observation(&self) -> bool {
-        self.greeting.jobs_turn_observation
+        self.greeting.jobs_turn_observation == Some(true)
             && self
                 .description
                 .capabilities
@@ -1016,6 +1016,13 @@ struct GreetingData {
     capabilities: GreetingCapabilities,
 }
 
+// An omitted scope uses legacy method discovery. A present scope must be a boolean.
+fn advertised_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct GreetingCapabilities {
     #[serde(default)]
@@ -1029,8 +1036,8 @@ struct GreetingCapabilities {
     jobs_list_finite: Option<bool>,
     #[serde(default)]
     jobs_get_agent: bool,
-    #[serde(default)]
-    jobs_turn_observation: bool,
+    #[serde(default, deserialize_with = "advertised_bool")]
+    jobs_turn_observation: Option<bool>,
     #[serde(default)]
     jobs_cancel_turn: bool,
     #[serde(default)]

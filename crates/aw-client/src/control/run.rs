@@ -2,8 +2,8 @@
 use super::BoundAgent;
 use crate::{Error, Result};
 use aw_control::{
-    AgentRef, InputSubmission, JobLookup, JobSnapshot, JobSnapshotValue, Method, OperationKey,
-    OperationRef, OperationView, QueueState, MAX_JOB_WAIT_MS,
+    AgentRef, HarnessSelection, InputSubmission, JobLookup, JobSnapshot, JobSnapshotValue, Method,
+    OperationKey, OperationRef, OperationView, QueueState, MAX_JOB_WAIT_MS,
 };
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -43,7 +43,7 @@ impl RunWait {
 /// The latest observed facts about a direct send or a child's initial Input. Queue settlement and Turn outcome
 /// are distinct. The exact Turn observation retains its original status, attachment,
 /// reconciliation flags and bounded result.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct AgentRun {
     /// Canonical target that received the Input. It can differ from the connection origin.
     pub agent_ref: AgentRef,
@@ -53,13 +53,16 @@ pub struct AgentRun {
     pub submission: InputSubmission,
     /// Present after an exact Turn read. Its observation can itself be absent.
     pub turn: Option<JobLookup>,
+    /// Admission-time selection from the same authorized Turn snapshot, when read.
+    pub admitted_harness: Option<HarnessSelection>,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
     /// Submit once with the caller's key and follow the original Input within `wait`.
-    /// A zero read budget returns the send receipt immediately. Keep the key and
-    /// connection origin before submitting, so a lost reply can be recovered through
-    /// [`Self::resume_run`]. A later read error retains the acknowledged receipt in
+    /// A positive budget requires Turn observation for this target. A zero budget
+    /// returns the send receipt immediately. Save the key and connection origin
+    /// before submitting to recover a lost reply through [`Self::resume_run`].
+    /// A later read error retains the acknowledged receipt in
     /// [`Error::RunObservation`]. Dropping observation leaves admitted work with its owner.
     ///
     /// ```no_run
@@ -91,11 +94,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
         wait: RunWait,
     ) -> Result<AgentRun> {
         wait.validate()?;
-        let description = self.client.description();
+        let capabilities = &self.client.description().capabilities;
         if wait.max_reads > 0
-            && ![Method::OperationsGet, Method::JobsGet]
-                .into_iter()
-                .all(|m| description.capabilities.supports(m))
+            && (!capabilities.supports(Method::OperationsGet) || !self.can_observe_run_turn())
         {
             return Err(Error::Protocol("owner lacks run observation capabilities"));
         }
@@ -123,6 +124,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
         self.observe_run(operation_ref.clone(), submission, wait, true)
             .await
             .map(Some)
+    }
+
+    fn can_observe_run_turn(&self) -> bool {
+        let description = self.client.description();
+        description.capabilities.supports(Method::JobsGet)
+            && self
+                .client
+                .greeting
+                .jobs_turn_observation
+                .is_none_or(|enabled| enabled && self.reference == &description.origin_agent_ref)
     }
 
     async fn lookup_submission(
@@ -161,6 +172,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
             operation_ref,
             submission,
             turn: None,
+            admitted_harness: None,
         };
         if let Err(source) = self.read_outcome(&mut run, method, wait, just_polled).await {
             return Err(Error::RunObservation {
@@ -185,15 +197,24 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
                 .map_err(|_| Error::Protocol("invalid original Turn allocation"))?
             {
                 // Only the original Queue settlement confirms this Input's exact Turn.
+                if !self.can_observe_run_turn() {
+                    return Err(Error::Protocol("owner cannot observe this Agent's Turns"));
+                }
                 let snapshot = self.client.jobs_get(reference).await?;
                 let JobSnapshot::Snapshot {
-                    value: JobSnapshotValue::Turn { job, .. },
+                    value:
+                        JobSnapshotValue::Turn {
+                            job,
+                            admitted_harness,
+                            ..
+                        },
                     ..
                 } = snapshot
                 else {
                     return Err(Error::Protocol("expected an exact Turn snapshot"));
                 };
                 run.turn = Some(job);
+                run.admitted_harness = Some(admitted_harness);
                 break;
             }
             if matches!(

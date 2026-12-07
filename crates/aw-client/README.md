@@ -263,7 +263,7 @@ Holding admission does not cancel an already running Turn.
 
 ### Submit once and follow the original Turn
 
-`agent.run` submits one `agents.send` and spends a bounded number of reads following that Input. Record the target Agent, the connection’s origin Agent and a stable key before sending. The target may be a child of the origin. The returned `AgentRun` retains both identities as `agent_ref` and `operation_ref.origin_agent_ref`.
+`agent.run` submits one `agents.send` and spends a bounded number of reads following that Input. Record the target Agent, the connection’s origin Agent and a stable key before sending. The target may be a child of the origin. The returned `AgentRun` retains both identities as `agent_ref` and `operation_ref.origin_agent_ref`. With a positive read budget, `run` checks that the connection offers receipt lookup and exact Turn observation for the target before submitting. Use `max_reads: 0` when only queue acceptance is needed.
 
 ```rust
 use aw_client::RunWait;
@@ -287,7 +287,7 @@ To continue after a lost response, reconnect to the same trusted host and princi
 
 The default window permits 40 reads and waits 250 ms between repeated receipt lookups. A call may return earlier, and transport time adds to elapsed time. With `max_reads: 0`, `run` returns the submission immediately. Recovery needs at least one read. With `poll_interval_ms: 0`, the client checks the receipt once and can read a confirmed Turn with any remaining credit.
 
-Only a settled Input confirms which Turn executed it. A claimed Input can carry a prospective Turn number. When the window ends, inspect `run.submission.state` and `run.turn`. A confirmed Turn’s observation holds its execution status, attachment, retained result and provider uncertainty. Work on the owner can continue after the client stops observing.
+Only a settled Input confirms which Turn executed it. A claimed Input can carry a prospective Turn number. When the window ends, inspect `run.submission.state` and `run.turn`. A confirmed Turn’s observation holds its execution status, attachment, retained result and provider uncertainty. `run.admitted_harness` comes from the same authorized Turn snapshot. It is `None` before a Turn read. A read reports the original bound revision, `unbound` or `unavailable`. Code constructing `AgentRun` with a struct literal must supply this field. Work on the owner can continue after the client stops observing.
 
 ### Observe execution and its public result
 

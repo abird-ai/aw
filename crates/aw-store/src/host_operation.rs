@@ -171,6 +171,8 @@ pub(crate) struct HostOperation {
 }
 
 /// Original queue custody recovered without resolving or waking a live owner.
+// Keep the prepared request and its Submit generation inline in this short-lived handoff.
+#[allow(clippy::large_enum_variant)]
 pub enum AgentSendStart {
     Replay(ActorQueueView),
     Prepared(PreparedAgentSend),
@@ -181,6 +183,8 @@ pub enum AgentSendStart {
 pub struct PreparedAgentSend {
     pub(crate) operation: HostOperation,
     pub(crate) text: Zeroizing<String>,
+    submit_generation: [u8; 32],
+    store_generation: Option<u64>,
 }
 
 impl PreparedAgentSend {
@@ -195,6 +199,45 @@ impl PreparedAgentSend {
     }
     pub fn request_id(&self) -> &str {
         &self.operation.locator.request_id
+    }
+
+    /// Reauthorize the original direct-send locator in this queue claim transaction.
+    pub(crate) fn require_bound_claim(
+        &self,
+        store: &SessionStore,
+        connection: &Connection,
+        receiver: &PrincipalId,
+        session: &str,
+        branch: &str,
+        store_generation: u64,
+    ) -> Result<()> {
+        let op = &self.operation;
+        op.require_store(store)?;
+        if self.store_generation != Some(store_generation) {
+            return Err(Error::Conflict(
+                "direct send belongs to another Store incarnation",
+            ));
+        }
+        if &op.caller != receiver
+            || op.origin_session != session
+            || op.locator.origin_branch != branch
+            || self.session_id() != session
+            || self.branch_id() != branch
+            || op.paired.is_some()
+        {
+            return Err(Error::Denied(
+                "direct send requires the caller's own bound Agent",
+            ));
+        }
+        if op.authorize_generation_in(connection, AgentPermission::Submit)?
+            != self.submit_generation
+        {
+            return Err(Error::Denied("direct send Submit authority changed"));
+        }
+        if !op.exists_in(connection)? {
+            return Err(Error::Conflict("direct send has no original queue custody"));
+        }
+        Ok(())
     }
 }
 
@@ -943,13 +986,15 @@ impl SessionStore {
             db(tx.commit())?;
             return Ok(AgentSendStart::Replay(receipt));
         }
-        operation.authorize_in(&tx, AgentPermission::Submit)?;
+        let submit_generation = operation.authorize_generation_in(&tx, AgentPermission::Submit)?;
         operation.require_revision_in(&tx)?;
         operation.require_capacity_in(&tx)?;
         db(tx.commit())?;
         Ok(AgentSendStart::Prepared(PreparedAgentSend {
             operation,
             text: Zeroizing::new(text.to_owned()),
+            submit_generation,
+            store_generation: connection.process.as_ref().map(|p| p.store_generation),
         }))
     }
 
@@ -1427,6 +1472,40 @@ mod tests {
                 .unwrap(),
             expected
         );
+
+        // A retained receipt survives grant changes and restore. Its earlier
+        // preparation must never drive a Turn under replacement authority.
+        grant(&origin_ref, permissions);
+        let AgentSendStart::Prepared(bound) = store
+            .agent_send_prepare(&caller, &origin_ref, &origin_ref, "bound", "original", None)
+            .unwrap()
+        else {
+            panic!("new direct send");
+        };
+        let receipt = store
+            .agent_send_accept(&owner, &bound, queue_request(&bound))
+            .unwrap();
+        let authorize = || {
+            let connection = store.connection().unwrap();
+            bound.require_bound_claim(
+                &store,
+                &connection,
+                &caller,
+                bound.session_id(),
+                bound.branch_id(),
+                connection.process.as_ref().unwrap().store_generation,
+            )
+        };
+        authorize().unwrap();
+        let snapshot = temp.0.join("bound.sqlite3");
+        store.backup(&snapshot).unwrap();
+        grant(&origin_ref, AgentPermissions::VIEW_ONLY);
+        assert!(matches!(authorize(), Err(Error::Denied(_))));
+        grant(&origin_ref, permissions);
+        assert!(matches!(authorize(), Err(Error::Denied(_))));
+        store.restore_backup(&snapshot).unwrap();
+        assert!(matches!(authorize(), Err(Error::Conflict(_))));
+        assert_eq!(store.agent_send_replay(&bound).unwrap(), Some(receipt));
 
         // Deliberately broken retained facts must be errors, never an absent
         // operation that could be mistaken for permission to submit again.

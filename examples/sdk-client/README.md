@@ -8,6 +8,25 @@ cargo run --locked -p aw-owner-client-example -- /absolute/private/owner.sock
 
 This accesses the existing owner's configured accounts and history. It is not a user-device inference bridge, a credential transfer, or a multi-user login.
 
+## Recover a direct send
+
+Save the operation key before submitting `agents.send` on the original queue-driving connection. After reopening that SQLite Session with the same principal, the stock Linux owner can recover the Input and its Turn with writes disabled. Start the owner with `--server-control --server-control-turns --server-control-writes none`.
+
+```sh
+scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
+origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+target/debug/examples/observe_turn "$SOCKET" "$origin" --resume-run "$SEND_KEY"
+```
+
+The example uses the bound Agent as both origin and target. It looks up the original key, then reads the exact Turn if the receipt is settled and Turn observation is available. On a receipt-only connection the returned submission still identifies the Input. Use the reported `admitted_harness` for the revision recorded on that Turn. For MCP Inspect, recover the same key with `aw_operations_get`, then open an attachment with `--mcp-turn TURN_REF` and call `aw_jobs_get`.
+
+Run the complete recovery example against a local fixture provider from the repository root.
+
+```sh
+scripts/aw-cargo build --locked -p aw-cli --bin aw
+python3 -B examples/sdk-client/test_owner_resume_run.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+```
+
 ## Page the bound Agent's Turn history
 
 Start the Linux owner with `--server-control --server-control-turn-history`. The example accepts a page size from 1 to 64 and an optional cursor. To follow a Turn through `jobs.get`, enable `--server-control-turns` on the owner as well.

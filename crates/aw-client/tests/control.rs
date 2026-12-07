@@ -46,6 +46,13 @@ async fn handshake_with_methods(
     stream: DuplexStream,
     methods: &[Method],
 ) -> BufReader<DuplexStream> {
+    handshake_with_capabilities(stream, methods, json!({"control_v2":true,"get_state":true})).await
+}
+async fn handshake_with_capabilities(
+    stream: DuplexStream,
+    methods: &[Method],
+    capabilities: serde_json::Value,
+) -> BufReader<DuplexStream> {
     let mut reader = BufReader::new(stream);
     write_json(
         reader.get_mut(),
@@ -53,7 +60,7 @@ async fn handshake_with_methods(
             "v": 1, "seq": 1, "type": "hello", "id": null,
             "data": {
                 "protocol": "aw.rpc", "version": 1, "transport": "stdio",
-                "capabilities": { "control_v2": true, "get_state": true },
+                "capabilities": capabilities,
                 "profile": "test"
             }
         }),

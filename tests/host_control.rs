@@ -971,6 +971,10 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
                 .unwrap();
             assert_eq!(&initial_run.submission.request_id, initial_id);
             assert_eq!(initial_run.turn.as_ref(), Some(&lookup));
+            assert_eq!(
+                initial_run.admitted_harness,
+                Some(aw_control::HarnessSelection::Bound(pin))
+            );
             let receipt = fresh.operation_receipt(&original).await.unwrap().unwrap();
             assert_eq!(receipt.execution_ref.unwrap().canonical(), turn.as_str());
             let mcp_receipt: aw_control::OperationLookup = serde_json::from_value(

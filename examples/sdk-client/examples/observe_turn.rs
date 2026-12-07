@@ -7,10 +7,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             AgentRef, CancelJobRequest, GetJobRequest, JobSnapshot, JobSnapshotValue, JobVersion,
             ListTurnsRequest, OperationKey, OperationView, TurnRef,
         },
-        Client,
+        Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR]]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --resume-run KEY]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -33,10 +33,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let history = options
         .first()
         .is_some_and(|action| action == "--turn-history");
-    if turn.is_none() && !history && !client.supports_agent_observation() {
-        return Err("owner does not export bound Agent observation on this attachment".into());
-    }
     let result = match (turn, options.as_slice()) {
+        (None, [action, key]) if action == "--resume-run" => {
+            let operation = client.operation_ref(&OperationKey::new(key)?);
+            let wait = RunWait {
+                max_reads: if client.supports_turn_observation() {
+                    2
+                } else {
+                    1
+                },
+                poll_interval_ms: 0,
+            };
+            let run = client.agent(&origin).resume_run(&operation, wait).await?;
+            serde_json::to_string(&run)?
+        }
         (None, [_, limit, cursor @ ..]) if history && cursor.len() <= 1 => {
             if !client.supports_turn_timeline() {
                 return Err(
@@ -49,6 +59,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             serde_json::to_string(&page)?
         }
         _ if history => return Err(USAGE.into()),
+        (None, _) if !client.supports_agent_observation() => {
+            return Err("owner does not export bound Agent observation on this attachment".into());
+        }
         (None, [action]) if action == "--active-turn" => {
             let JobSnapshot::Snapshot {
                 value: JobSnapshotValue::Agent { agent, .. },

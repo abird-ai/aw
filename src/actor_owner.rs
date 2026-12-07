@@ -2956,8 +2956,29 @@ impl Service {
         agent: &Agent,
         identity: &aw_agent_core::InvocationIdentity,
     ) -> Result<aw_store::QueueAdmission<aw_store::QueueExecutionPermit>> {
+        self.admit_for_driver(agent, identity, None)
+    }
+
+    /// Claim an accepted direct send for the caller's bound Agent. The original
+    /// mailbox chooses its next Input; a different head or an edited Input
+    /// remains Pending. Run a claimed Turn inside the returned execution permit.
+    pub fn admit_bound_send(
+        &self,
+        agent: &Agent,
+        identity: &aw_agent_core::InvocationIdentity,
+        send: &aw_store::PreparedAgentSend,
+    ) -> Result<aw_store::QueueAdmission<aw_store::QueueExecutionPermit>> {
+        self.admit_for_driver(agent, identity, Some(send))
+    }
+
+    fn admit_for_driver(
+        &self,
+        agent: &Agent,
+        identity: &aw_agent_core::InvocationIdentity,
+        bound_send: Option<&aw_store::PreparedAgentSend>,
+    ) -> Result<aw_store::QueueAdmission<aw_store::QueueExecutionPermit>> {
         self.admit_queued_with(agent, |scope| {
-            self.store.actor_queue_claim_next_for_driver(
+            self.store.actor_queue_claim_for_driver(
                 agent,
                 scope,
                 &self.site,
@@ -2965,6 +2986,7 @@ impl Service {
                 self.epoch.get(),
                 self.source_execution.as_ref(),
                 identity,
+                bound_send,
             )
         })?
         .try_map(|(_, permit)| Ok(permit))
@@ -3086,6 +3108,14 @@ impl Service {
 
     /// Direct host text admission through this original encrypted Actor queue.
     pub fn host_send(&self, request: aw_store::PreparedAgentSend) -> Result<ActorQueueView> {
+        self.accept_host_send(&request)
+    }
+
+    /// Accept while retaining the preparation for a later exact queue claim.
+    pub fn accept_host_send(
+        &self,
+        request: &aw_store::PreparedAgentSend,
+    ) -> Result<ActorQueueView> {
         if request.session_id() != self.session || request.branch_id() != self.branch {
             return Err(Error::Denied(
                 "host submission resolved a different Agent owner",
@@ -3099,7 +3129,7 @@ impl Service {
             .state
             .lock()
             .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
-        if let Some(receipt) = self.store.agent_send_replay(&request)? {
+        if let Some(receipt) = self.store.agent_send_replay(request)? {
             return Ok(receipt);
         }
         self.verify_rpc_state()?;
@@ -3110,7 +3140,7 @@ impl Service {
         }
         self.store.agent_send_accept(
             &self.owner,
-            &request,
+            request,
             ActorQueueRequest {
                 request_id: request.request_id().to_owned(),
                 session_id: self.session.clone(),

@@ -429,6 +429,26 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     router
         .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
         .unwrap();
+    // The bound owner may start only its specific send when it reaches the normal
+    // queue head. An earlier Input keeps its place and both receipts stay pending.
+    let prepare_send = |key, text| match store
+        .agent_send_prepare(&caller, &canonical, &canonical, key, text, None)
+        .unwrap()
+    {
+        aw_store::AgentSendStart::Prepared(send) => send,
+        aw_store::AgentSendStart::Replay(_) => panic!("a fresh key must prepare a send"),
+    };
+    let second_send = prepare_send("send-second", "second direct input");
+    let second_accepted = owner.accept_host_send(&second_send).unwrap();
+    let selection = agent.frozen_provider_selection().unwrap().unwrap();
+    let attempt = owner.admit_bound_send(&agent, selection.identity(), &second_send);
+    assert!(matches!(attempt.unwrap(), aw_store::QueueAdmission::Idle));
+    for input in [&accepted, &second_accepted] {
+        assert_eq!(
+            owner.queue_fact(&input.request_id).unwrap().state,
+            QueueState::Pending
+        );
+    }
     let claimed = owner.admit_next_queued(&agent).unwrap().unwrap();
     assert_eq!(claimed.request.request_id, accepted.request_id);
     assert_eq!(claimed.claim.as_ref().unwrap().turn_id, 1);
@@ -450,7 +470,7 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         Some(pin)
     );
     assert_eq!(publish(&caller).unwrap().canonical_ref, canonical);
-    assert_eq!(owner.queue_list().unwrap().len(), 1);
+    assert_eq!(owner.queue_list().unwrap().len(), 2);
     let cancel_rev = agents.get(&context, ".").unwrap().rev;
     assert!(jobs
         .cancel(
@@ -505,23 +525,34 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     router
         .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
         .unwrap();
-    let second_accepted = agents
-        .send(
-            &context,
-            "send-second",
-            ".",
-            "second direct input",
-            None,
-            &runtime,
-        )
-        .unwrap();
-    let second_claim = owner.admit_next_queued(&agent).unwrap().unwrap();
-    assert_eq!(second_claim.request.request_id, second_accepted.request_id);
-    assert_eq!(second_claim.claim.as_ref().unwrap().turn_id, 2);
+    assert_eq!(
+        agents
+            .send(
+                &context,
+                "send-second",
+                ".",
+                "second direct input",
+                None,
+                &runtime
+            )
+            .unwrap(),
+        second_accepted
+    );
+    let aw_store::QueueAdmission::Claimed(permit) = owner
+        .admit_bound_send(&agent, selection.identity(), &second_send)
+        .unwrap()
+    else {
+        panic!("the second send must now be the eligible head");
+    };
     let second_owner = owner.clone();
     let second = tokio::spawn(async move {
-        let result = second_owner
-            .run_once_with_cancel(&mut agent, CancellationToken::new(), |_| Ok(()))
+        let result = permit
+            .run(second_owner.run_once_selected_with_cancel(
+                &mut agent,
+                &selection,
+                CancellationToken::new(),
+                |_| Ok(()),
+            ))
             .await;
         (agent, result)
     });
@@ -684,7 +715,7 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         .unwrap();
     assert_eq!(second_cancel.turn_id, 2);
     assert_eq!(second_cancel.state, ActorControlState::Applied);
-    let (_, result) = tokio::time::timeout(Duration::from_secs(3), second)
+    let (agent, result) = tokio::time::timeout(Duration::from_secs(3), second)
         .await
         .expect("the original owner must settle Turn 2")
         .unwrap();
@@ -692,10 +723,24 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         result.unwrap().unwrap().outcome,
         aw_agent_core::Outcome::Cancelled
     );
+    let Some(HostOperationReceipt::Send { agent_ref, receipt }) =
+        service.operations().get(&context, "send-second").unwrap()
+    else {
+        panic!("the original key must recover its settled Input");
+    };
+    assert_eq!(receipt.request_id, second_accepted.request_id);
+    assert_eq!(receipt.state, QueueState::Settled);
+    let settled_turn = format!("{agent_ref}/t:{}", receipt.turn_id.unwrap());
     assert_eq!(
-        owner.queue_fact(&second_accepted.request_id).unwrap().state,
-        QueueState::Settled
+        jobs.get(&context, &settled_turn).unwrap().unwrap().status,
+        aw_store::TurnStatus::Cancelled
     );
+    assert!(matches!(
+        owner
+            .admit_bound_send(&agent, &agent.default_identity().unwrap(), &second_send)
+            .unwrap(),
+        aw_store::QueueAdmission::Idle
+    ));
     assert_eq!(inputs.list(&context, ".").unwrap(), draft);
     assert_eq!(owner.queue_list().unwrap().len(), 2);
     assert_eq!(owner.controls().unwrap().len(), 3);
@@ -703,6 +748,22 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         owner.control_fact(interrupted.request_id()).unwrap().state,
         ActorControlState::Inspected
     );
-    assert_eq!(runtime.wakes.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.wakes.load(Ordering::SeqCst), 1);
+
+    // Editing an accepted Input withdraws the original preparation even if
+    // its text is identical. The edited row stays pending for its own owner.
+    let original = prepare_send("edited-send", "original");
+    let queued = owner.accept_host_send(&original).unwrap();
+    owner
+        .update_queued(&queued.request_id, queued.revision, "original", 0)
+        .unwrap();
+    assert!(matches!(
+        owner.admit_bound_send(&agent, &agent.default_identity().unwrap(), &original),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        owner.queue_fact(&queued.request_id).unwrap().state,
+        QueueState::Pending
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

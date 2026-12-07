@@ -1733,6 +1733,32 @@ impl SessionStore {
         source: Option<&crate::SandboxExecution>,
         identity: &InvocationIdentity,
     ) -> Result<QueueAdmission<(ClaimedQueueInput, crate::QueueExecutionPermit)>> {
+        self.actor_queue_claim_for_driver(
+            agent,
+            scope,
+            site,
+            recipient_actor,
+            writer_epoch,
+            source,
+            identity,
+            None,
+        )
+    }
+
+    /// With a bound send, only that untouched Input may claim the next ordinary
+    /// mailbox slot. Earlier work keeps its priority and remains Pending.
+    #[allow(clippy::too_many_arguments)]
+    pub fn actor_queue_claim_for_driver(
+        &self,
+        agent: &aw_agent_core::Agent,
+        scope: &aw_agent_core::InvocationScope,
+        site: &str,
+        recipient_actor: &str,
+        writer_epoch: u64,
+        source: Option<&crate::SandboxExecution>,
+        identity: &InvocationIdentity,
+        bound_send: Option<&crate::PreparedAgentSend>,
+    ) -> Result<QueueAdmission<(ClaimedQueueInput, crate::QueueExecutionPermit)>> {
         self.actor_queue_claim_next_in(
             agent.actor(),
             &scope.session_id,
@@ -1742,6 +1768,7 @@ impl SessionStore {
             writer_epoch,
             source,
             Some(agent),
+            bound_send,
             |tx, process, turn, selected| {
                 let reservation = crate::queue_execution::reserve_in(
                     tx,
@@ -1786,6 +1813,7 @@ impl SessionStore {
             writer_epoch,
             source,
             receiver,
+            None,
             |_, _, _, _| Ok(ControlFlow::Continue(())),
         )? {
             QueueAdmission::Claimed((claim, ())) => Ok(Some(claim)),
@@ -1806,6 +1834,7 @@ impl SessionStore {
         writer_epoch: u64,
         source: Option<&crate::SandboxExecution>,
         receiver: Option<&aw_agent_core::Agent>,
+        bound_send: Option<&crate::PreparedAgentSend>,
         reserve: impl FnOnce(
             &rusqlite::Transaction<'_>,
             &crate::coordination::ProcessIdentity,
@@ -1867,6 +1896,9 @@ impl SessionStore {
             Err(error) => return QueueAdmission::preclaim_error(error),
         };
         writer(&tx, owner, session, writer_epoch)?;
+        if let Some(send) = bound_send {
+            send.require_bound_claim(self, &tx, owner, session, branch, process.store_generation)?;
+        }
         // Model-origin future Agent pause is checked inside the ORIGINAL
         // queue Claim transaction, before custody/ref decryption or claim
         // append. A rejected attempt must leave Pending intact, including
@@ -1932,8 +1964,27 @@ impl SessionStore {
         if favor_normal {
             pending.retain(|f| f.request.priority >= 0);
         }
-        pending.sort_by_key(|f| (f.request.priority, order(f)));
-        let selected = (*pending[0]).clone();
+        let Some(selected) = pending
+            .into_iter()
+            .min_by_key(|f| (f.request.priority, order(f)))
+        else {
+            return Ok(QueueAdmission::Idle);
+        };
+        if let Some(send) = bound_send {
+            if send.request_id() != selected.request.request_id {
+                return Ok(QueueAdmission::Idle);
+            }
+            if selected.request.sender != recipient_actor {
+                return Err(Error::Denied(
+                    "direct send belongs to another Runtime Actor",
+                ));
+            }
+            if selected.revision != 1 {
+                return Err(Error::Conflict(
+                    "the original pending direct send was edited",
+                ));
+            }
+        }
         // A fresh Runtime incarnation may rebind a pending Input only when
         // the SAME current writer epoch still holds. Failover/revocation
         // requires an explicit new owner request, not an implicit transfer.
@@ -1945,7 +1996,7 @@ impl SessionStore {
         // A claim is non-replayable. Fence the receiver before opening the payload.
         crate::harness_binding::current_constraint_in(&tx, owner, session, branch)?
             .require_prepared(prepared)?;
-        let reservation = match reserve(&tx, process, turn, &selected) {
+        let reservation = match reserve(&tx, process, turn, selected) {
             Ok(ControlFlow::Continue(reservation)) => reservation,
             Ok(ControlFlow::Break(wait)) => return Ok(QueueAdmission::Deferred(wait)),
             Err(error) => return QueueAdmission::preclaim_error(error),
@@ -1953,6 +2004,11 @@ impl SessionStore {
         let bytes = vault.get(&selected.payload_ref)?;
         if hash_payload(bytes.as_slice()) != selected.payload_sha256 {
             return Err(Error::Denied("queued private payload digest mismatch"));
+        }
+        if bound_send.is_some_and(|send| send.text.as_bytes() != bytes.as_slice()) {
+            return Err(Error::Conflict(
+                "queued payload differs from the original direct send",
+            ));
         }
         let payload = Zeroizing::new(
             String::from_utf8(bytes.to_vec())
@@ -1973,7 +2029,7 @@ impl SessionStore {
             state: QueueState::Claimed,
             revision: selected.revision + 1,
             claim: Some(claim),
-            ..selected
+            ..selected.clone()
         };
         audit_fact(&tx, owner, &fact)?;
         db(tx.commit())?;
