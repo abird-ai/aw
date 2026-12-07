@@ -93,13 +93,24 @@ If the client loses the revision references, enable `--server-control-harness-li
 "$observe" "$SOCKET" "$origin" --list-candidates 1 "$NEXT_AFTER"
 ```
 
-The stock child's Context, Strategy, Route and Toolset slots use `aw.cli / created-agent / fixed-v1`. The runnable example checks that the derived revision adds one instruction and keeps the same slots. It supplies that reviewed revision as `harness_revision` on MCP Work. After a lost create response, it recovers the child with `aw_operations_get` under the original creation key. The initial Turn and the follow-up both receive the reviewed instructions. Their stored admission records carry the selected revision and digest.
+The stock child's Context, Strategy, Route and Toolset slots use `aw.cli / created-agent / fixed-v1`. The runnable example checks that the derived revision adds one instruction and keeps the same slots. It supplies that reviewed revision as `harness_revision` on MCP Work. After a lost create response, it recovers the child with `aw_operations_get` under the original creation key. The initial Turn receives the derived instructions. Between Turns the client restores the base revision on that same child. The follow-up receives the base instructions and the first answer in its conversation history. Each Turn retains its own revision and digest.
 
 ```sh
 "$observe" "$SOCKET" "$origin" --create-agent "$CREATE_KEY" 'Private reviewer' --harness "$DERIVED_REVISION" 'Review the change.'
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes agents.create \
   --mcp-create-harness --mcp-create-task "$origin"
 ```
+
+### Change the same child between Turns
+
+Include `harnesses.activate` in the parent owner's `--server-control-writes`. Obtain `EXPECTED_BINDING` from the first Turn’s admitted binding through its own read selection or from the last activation receipt. Save the parent origin and a fresh activation key. Use the original creation key to select the child.
+
+```sh
+"$observe" "$SOCKET" "$origin" --activate-child "$CREATE_KEY" "$ACTIVATION_KEY" "$EXPECTED_BINDING" "$BASE_REVISION"
+"$observe" "$SOCKET" "$origin" --operation "$ACTIVATION_KEY"
+```
+
+For MCP, attach with `--mcp-profile harness --mcp-writes harnesses.activate --mcp-child "$CREATE_KEY"`. Call `aw_harnesses_activate` with the selected `agent_ref`, candidate `revision`, decimal-string `expected_binding`, `boundary: "next_turn"`, and the new `operation_key`. After a lost reply, `aw_operations_get` at the parent returns the committed child binding. A fresh activation needs the live, idle child worker and a revision within its original execution limits. A same-key replay returns the historical receipt even after later switches. After owner restart, explicit replay of the original creation can restore the child at its current binding.
 
 Run the complete reviewer against the stock owner and Rust observer.
 

@@ -718,7 +718,7 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control")]
     server_control: bool,
-    /// Select socket writes from agents.create, agents.send, harnesses.prepare, jobs.ack, jobs.send, jobs.cancel and events.subscribe, or none. Defaults to jobs.ack.
+    /// Select socket writes from agents.create, agents.send, harnesses.prepare, harnesses.activate, jobs.ack, jobs.send, jobs.cancel and events.subscribe, or none. Defaults to jobs.ack.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(
         long = "server-control-writes",
@@ -2041,6 +2041,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                     .with_watch_registration(register_watch)
                     .with_agent_create(mcp_writes.agent_create)
                     .with_harness_prepare(mcp_writes.harness_prepare)
+                    .with_harness_activate(mcp_writes.harness_activate)
                     .with_create_task(create_task)
                     .with_create_harness(create_harness)
                     .with_child_turn(child_turn)
@@ -3308,6 +3309,7 @@ fn run_agent_with_shell_containment(
                 .with_watch_registration(args.server_control_register_watch)
                 .with_agent_create(args.server_control_writes.agent_create)
                 .with_harness_prepare(args.server_control_writes.harness_prepare)
+                .with_harness_activate(args.server_control_writes.harness_activate)
                 .with_harness_list(args.server_control_harness_list)
                 .with_harness_reads(args.server_control_harness_reads)
                 .with_create_task(args.server_control_create_task)

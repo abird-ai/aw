@@ -16,6 +16,8 @@ pub const CONTROL_TURN_TIMELINE: &str = "control-turn-timeline";
 pub const CONTROL_CHILD_TURN: &str = "control-child-turn";
 /// The owner can route a keyed send to a private child selected by its creation key.
 pub const CONTROL_CHILD_SEND: &str = "control-child-send";
+/// The owner offers keyed harness activation on a child selected by its creation key.
+pub const CONTROL_CHILD_HARNESS: &str = "control-child-harness";
 /// The owner can select a child's settled follow-up Turn using both original operation keys.
 pub const CONTROL_CHILD_SEND_TURN: &str = "control-child-send-turn";
 
@@ -67,6 +69,11 @@ pub enum Command {
         creation_key: aw_control::OperationKey,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         send_key: Option<aw_control::OperationKey>,
+    },
+    /// Select a child for expected-binding harness activation at the parent origin.
+    AttachChildHarness {
+        origin: aw_control::AgentRef,
+        creation_key: aw_control::OperationKey,
     },
     /// Switch this connection to bounded MCP for submissions to the selected Agent.
     AttachMcpTasks {
@@ -183,7 +190,9 @@ impl Command {
         match self {
             Self::AttachControl { origin } => Some((origin, None)),
             Self::AttachControlWith { origin, accept } => Some((origin, Some(*accept))),
-            Self::AttachChildTurn { origin, .. } | Self::AttachChild { origin, .. } => {
+            Self::AttachChildTurn { origin, .. }
+            | Self::AttachChild { origin, .. }
+            | Self::AttachChildHarness { origin, .. } => {
                 Some((origin, Some(ControlProfile::TurnTimeline)))
             }
             _ => None,

@@ -160,6 +160,20 @@ let child = creation.receipt.agent_ref.as_ref();
 
 After reconnecting to the same trusted host, caller and origin, use `client.agents().recover_create(&original).await?`. The call returns the original receipt if visible. Only an applied receipt identifies a child to bind. A recovered handle has no captured create view. On Control endpoints offering `agents.get` for the child, the bound Agent’s `get()` returns its current view. If the create response arrives and the subsequent lookup fails or disagrees about the child, `Error::CreateObservation` retains the returned view, operation ref and lookup error.
 
+To replace a selected child’s harness between Turns, enable `harnesses.activate` in the owner’s write list. Attach with the saved parent and creation key. Use the binding revision from the child's admitted Turn or its last activation receipt, and save a fresh activation key before the call.
+
+```rust
+let mut client = aw_client::Client::connect(socket).await?
+    .into_control_for_child_harness(&parent, &create_key).await?;
+let child = client.selected_harness_agent().expect("verified child").clone();
+let operation = client.operation_ref(&activation_key);
+// Persist operation before handing it to the worker.
+let receipt = client.agent(&child)
+    .use_harness(revision, expected_binding, activation_key).await?;
+```
+
+After reply loss, reconnect to the parent and call `operation_receipt(&operation)`. The original worker applies a fresh activation at an eligible boundary. The receipt identifies the child, published revision and new binding revision. Use the separate send and Turn observation attachments for the child's subsequent work.
+
 When the constructor accepted an initial `task`, `creation.receipt.initial_input` carries its original Queue receipt if visible. The same create key can recover the task after reconnecting, including after later Turns have run on the child.
 
 ```rust

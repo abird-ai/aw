@@ -134,8 +134,9 @@ pub enum HarnessActivationCommit {
 pub struct PreparedHarnessActivation {
     store: SessionStore,
     caller: PrincipalId,
-    origin_ref: String,
-    operation_key: String,
+    origin_ref: Box<str>,
+    operation_key: Box<str>,
+    child: Option<Box<ChildActivation>>,
     request: aw_control::ActivateHarnessRequest,
     expected: HarnessExecutionPin,
     next: HarnessExecutionPin,
@@ -143,7 +144,16 @@ pub struct PreparedHarnessActivation {
     overlap_checked: bool,
 }
 
+struct ChildActivation {
+    creation_key: aw_control::OperationKey,
+    actor: PrincipalId,
+}
+
 impl PreparedHarnessActivation {
+    fn creation_key(&self) -> Option<&aw_control::OperationKey> {
+        self.child.as_ref().map(|child| &child.creation_key)
+    }
+
     pub fn agent_ref(&self) -> &str {
         self.request.agent_ref.as_str()
     }
@@ -158,17 +168,51 @@ impl PreparedHarnessActivation {
     ) -> Result<HarnessActivationStart> {
         if !store.shares_owner(&self.store)
             || caller != &self.caller
-            || origin_ref != self.origin_ref
+            || origin_ref != self.origin_ref.as_ref()
         {
             return Err(Error::Denied(
                 "native activation belongs to another host context",
             ));
         }
-        let start = store.host_harness_activate_prepare(
-            caller,
-            origin_ref,
+        self.resume_original(store)
+    }
+
+    /// Hand off a parent-issued preflight only to the selected child's original
+    /// stable runtime principal. Reauthorize publication with the issuing principal.
+    pub fn resume_on_driver(
+        self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        agent_ref: &str,
+    ) -> Result<HarnessActivationStart> {
+        self.require_driver(store, actor, agent_ref)?;
+        self.resume_original(store)
+    }
+
+    /// Guard native resolution before disclosing any candidate to a driver.
+    pub fn require_driver(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        agent_ref: &str,
+    ) -> Result<()> {
+        let (principal, origin) = match &self.child {
+            Some(child) => (&child.actor, self.agent_ref()),
+            None => (&self.caller, self.origin_ref.as_ref()),
+        };
+        if !store.shares_owner(&self.store) || actor != principal || agent_ref != origin {
+            return Err(Error::Denied("activation belongs to another driver"));
+        }
+        Ok(())
+    }
+
+    fn resume_original(self, store: &SessionStore) -> Result<HarnessActivationStart> {
+        let start = store.harness_activate_prepare(
+            &self.caller,
+            &self.origin_ref,
             &self.operation_key,
             &self.request,
+            self.creation_key(),
         )?;
         if let HarnessActivationStart::Prepared(fresh) = &start {
             self.require_current(&fresh.fence, &fresh.expected, &fresh.next)?;
@@ -213,6 +257,7 @@ impl PreparedHarnessActivation {
                 &self.origin_ref,
                 &self.operation_key,
                 &self.request,
+                self.creation_key(),
             )?;
             if let Some(receipt) = operation.replay_in(&transaction)? {
                 db(transaction.commit())?;
@@ -974,6 +1019,25 @@ fn require_native_target(caller: &PrincipalId, agent_ref: &str, agent: &Agent) -
     Ok(())
 }
 
+pub(crate) fn created_harness_child_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    creation_key: &aw_control::OperationKey,
+) -> Result<aw_control::AgentRef> {
+    let child = host_operation::created_child_in(connection, caller, origin_ref, creation_key)?;
+    let scope = harness::authorize_origin(connection, caller, child.as_str(), false)?;
+    agent_owner::authorize_permission(
+        connection,
+        caller,
+        agent_owner::AgentKey::new(&scope.session, &scope.branch),
+        AgentPermission::Manage,
+    )?;
+    current_pin_in(connection, caller, &scope)?
+        .ok_or(Error::Conflict("child has no adopted harness"))?;
+    Ok(child)
+}
+
 fn native_binding_scope(
     connection: &Connection,
     caller: &PrincipalId,
@@ -1024,6 +1088,20 @@ impl SessionStore {
         db(tx.commit())
     }
 
+    /// Select a private child with a visible adopted binding under current Manage.
+    pub fn created_harness_child(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        creation_key: &aw_control::OperationKey,
+    ) -> Result<aw_control::AgentRef> {
+        let mut connection = self.connection()?;
+        let transaction = db(connection.transaction())?;
+        let child = created_harness_child_in(&transaction, caller, origin_ref, creation_key)?;
+        db(transaction.commit())?;
+        Ok(child)
+    }
+
     /// Stage a keyed selection for the next eligible Turn. An ordinary Turn
     /// admitted on this Process can finish on its pin. Declared State on either
     /// side requires admitted work to drain. Replay never changes the selection.
@@ -1034,6 +1112,35 @@ impl SessionStore {
         operation_key: &str,
         request: &aw_control::ActivateHarnessRequest,
     ) -> Result<HarnessActivationStart> {
+        self.harness_activate_prepare(caller, origin_ref, operation_key, request, None)
+    }
+
+    /// Keep the selected private creation in custody through the binding CAS.
+    pub fn child_harness_activate_prepare(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        creation_key: &aw_control::OperationKey,
+        operation_key: &aw_control::OperationKey,
+        request: &aw_control::ActivateHarnessRequest,
+    ) -> Result<HarnessActivationStart> {
+        self.harness_activate_prepare(
+            caller,
+            origin_ref,
+            operation_key.as_str(),
+            request,
+            Some(creation_key),
+        )
+    }
+
+    fn harness_activate_prepare(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        operation_key: &str,
+        request: &aw_control::ActivateHarnessRequest,
+        creation_key: Option<&aw_control::OperationKey>,
+    ) -> Result<HarnessActivationStart> {
         let live = self.live_harness_inputs()?;
         let mut connection = self.connection()?;
         let transaction = db(connection.conn.transaction())?;
@@ -1043,6 +1150,7 @@ impl SessionStore {
             origin_ref,
             operation_key,
             request,
+            creation_key,
         )?;
         if let Some(receipt) = operation.replay_in(&transaction)? {
             db(transaction.commit())?;
@@ -1053,7 +1161,7 @@ impl SessionStore {
             next,
             fence,
             overlap,
-            ..
+            scope,
         } = activation_state_in(
             &transaction,
             connection.process.as_ref(),
@@ -1068,12 +1176,20 @@ impl SessionStore {
         if let Some(pair) = overlap {
             harness::require_stateless_overlap(self, pair)?;
         }
+        let child = match creation_key {
+            Some(key) => Some(Box::new(ChildActivation {
+                creation_key: key.clone(),
+                actor: crate::stable_user_principal(&scope.user)?,
+            })),
+            None => None,
+        };
         Ok(HarnessActivationStart::Prepared(
             PreparedHarnessActivation {
                 store: self.clone(),
                 caller: caller.clone(),
-                origin_ref: origin_ref.to_owned(),
-                operation_key: operation_key.to_owned(),
+                origin_ref: origin_ref.into(),
+                operation_key: operation_key.into(),
+                child,
                 request: request.clone(),
                 expected,
                 next,
@@ -1320,6 +1436,95 @@ pub(crate) mod tests {
         collections::BTreeMap,
         path::{Path, PathBuf},
     };
+
+    #[test]
+    fn child_activation_keeps_parent_receipt_and_original_worker() {
+        let temp = PrivateTemp::new();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let caller = PrincipalId::new("local").unwrap();
+        let (session, _, parent) = create(&store, &caller, &temp.0);
+        let user = store.known_user(&caller).unwrap().user_id;
+        let actor = crate::stable_user_principal(&user).unwrap();
+        let rev = store
+            .host_harness_prepare(&caller, &parent, "prepare", definition())
+            .unwrap()
+            .revision;
+        let creation_key = "create".parse().unwrap();
+        let activation_key = "activate".parse().unwrap();
+        let child = store
+            .host_agent_create(
+                &caller,
+                &parent,
+                "create",
+                &crate::AgentCreateContext {
+                    current_project_ref: store.agent_get(&caller, &parent).unwrap().project_ref,
+                    current_agent_ref: Some(parent.clone()),
+                    binding: session.binding,
+                    auto_sandbox_ref: None,
+                    request_id: None,
+                    execution_site: "local".into(),
+                },
+                crate::AgentCreateRequest {
+                    harness_revision: Some(rev.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .canonical_ref;
+        let request =
+            aw_control::ActivateHarnessRequest::next_turn(child.parse().unwrap(), rev, 1.into());
+        let prepare = || match store
+            .child_harness_activate_prepare(
+                &caller,
+                &parent,
+                &creation_key,
+                &activation_key,
+                &request,
+            )
+            .unwrap()
+        {
+            HarnessActivationStart::Prepared(activation) => activation,
+            _ => panic!("unexpected replay"),
+        };
+        let staged = prepare();
+        assert_ne!(caller, actor);
+        assert!(staged.require_driver(&store, &caller, &child).is_err());
+        assert!(staged.require_driver(&store, &actor, &parent).is_err());
+        staged.require_driver(&store, &actor, &child).unwrap();
+
+        // Revoke after the worker received its preflight, before the binding CAS.
+        let membership = |status: &str| {
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE domain_memberships SET status=?1 WHERE user_id=?2",
+                    params![status, user],
+                )
+                .unwrap();
+        };
+        membership("revoked");
+        assert!(matches!(staged.commit(), Err(Error::Denied(_))));
+        membership("active");
+        assert!(store
+            .host_operation_get(&caller, &parent, "activate")
+            .unwrap()
+            .is_none());
+        let HarnessActivationCommit::Applied(receipt) = prepare().commit().unwrap() else {
+            panic!("expected publication")
+        };
+        assert_eq!(receipt.binding.binding_revision.get(), 2);
+        assert_eq!(
+            store
+                .host_operation_get(&caller, &parent, "activate")
+                .unwrap(),
+            Some(crate::HostOperationReceipt::HarnessActivate(receipt))
+        );
+        assert!(store
+            .host_operation_get(&actor, &child, "activate")
+            .unwrap()
+            .is_none());
+    }
 
     fn pin(binding: &HarnessBinding) -> HarnessExecutionPin {
         HarnessExecutionPin {

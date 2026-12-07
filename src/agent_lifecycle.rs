@@ -981,6 +981,9 @@ impl HostAgentActivation {
         };
         agent.load_history(view.history, Some(Arc::new(journal)))?;
         agent.bind_execution_owner(execution)?;
+        let creation_ceiling = (!native_source).then(|| {
+            creation_harness::CreationCeiling::new(&ceiling, agent.options().max_output_bytes)
+        });
         if !native_source {
             install_creation_harness(
                 &self.store,
@@ -1013,7 +1016,7 @@ impl HostAgentActivation {
             job_runtime,
             self.router.clone(),
         )?);
-        driver::activate(agent, self.selection.clone(), close, wake)
+        driver::activate(agent, self.selection.clone(), close, wake, creation_ceiling)
     }
 }
 

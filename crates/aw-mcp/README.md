@@ -180,6 +180,17 @@ aw mcp attach --stdio --server-socket "$SOCKET" \
   --mcp-child-turn "$CREATE_KEY" "$origin"
 ```
 
+### Change a private child’s harness between Turns
+
+Include `harnesses.activate` in the owner’s `--server-control-writes`. Select the child created with the saved key on a Harness attachment to its original parent.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile harness \
+  --mcp-writes harnesses.activate --mcp-child "$CREATE_KEY" "$origin"
+```
+
+Call `aw_harnesses_activate` with the child’s exact `agent_ref` from the tool schema, the prepared `revision`, the current `expected_binding` as a decimal string, `boundary: "next_turn"`, and a new saved `operation_key`. The original child worker applies a compatible revision between Turns. The receipt returns its revision, digest and new binding revision. A stale expected binding conflicts. After reply loss, use `aw_operations_get` at the original parent with the **activation key** to recover that receipt. A separately authorized follow-up Input can then run with the replacement. Its settled Turn reports the revision it used.
+
 ### Send follow-up work to a private child
 
 Enable `--server-control --server-control-writes agents.send --server-control-child-send` on the parent owner. Use the original creation key to select the child on MCP Work. Save a **new send key** before submitting each follow-up.

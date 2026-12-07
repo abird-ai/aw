@@ -31,10 +31,21 @@ impl HostHarnessActivationOperation {
         origin_ref: &str,
         key: &str,
         request: &ActivateHarnessRequest,
+        creation_key: Option<&aw_control::OperationKey>,
     ) -> Result<Self> {
         request
             .validate()
             .map_err(|error| Error::Config(error.to_string()))?;
+        if let Some(key) = creation_key {
+            if crate::harness_binding::created_harness_child_in(
+                connection, caller, origin_ref, key,
+            )? != request.agent_ref
+            {
+                return Err(Error::Denied(
+                    "harness activation targets a different child",
+                ));
+            }
+        }
         let origin = harness::authorize_origin(connection, caller, origin_ref, false)?;
         let target =
             harness::authorize_origin(connection, caller, request.agent_ref.as_str(), false)?;

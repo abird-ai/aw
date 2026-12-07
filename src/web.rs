@@ -1041,6 +1041,7 @@ pub struct LocalControlOptions {
     methods: LocalControlSelection,
     agent_create: bool,
     harness_prepare: bool,
+    harness_activate: bool,
     harness_list: bool,
     harness_reads: bool,
     create_task: bool,
@@ -1080,6 +1081,12 @@ impl LocalControlOptions {
     /// Allow keyed preparation of immutable harness candidates under this origin.
     pub fn with_harness_prepare(mut self, enabled: bool) -> Self {
         self.harness_prepare = enabled;
+        self
+    }
+
+    /// Allow harness activation on the private child selected by its creation key.
+    pub fn with_harness_activate(mut self, enabled: bool) -> Self {
+        self.harness_activate = enabled;
         self
     }
 
@@ -1308,7 +1315,8 @@ where
                 cancel && selection.observe_alarms,
             )
             .with_turn_history(selection.turn_history);
-        if !selection.agent_create
+        // A supplied creator may already own live children on an activation-only socket.
+        if !(selection.agent_create || selection.harness_activate)
             || !control.has_persistent_store()
             || control.child_worker_owner().is_none()
         {

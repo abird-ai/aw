@@ -56,6 +56,11 @@ pub fn request_id() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Typed Control connection to an authenticated Linux owner socket.
+#[cfg(target_os = "linux")]
+pub type LocalControlClient =
+    StdioClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>;
+
 /// One ordered connection. Mutating-call cancellation/error poisons the socket,
 /// never retries it. Follow reads retain decoder state across cancelled polls.
 #[cfg(target_os = "linux")]
@@ -141,11 +146,7 @@ impl Client {
     }
 
     /// Consume an authenticated local connection and negotiate typed Control with the same owner.
-    pub async fn into_control(
-        self,
-        origin: &contracts::AgentRef,
-    ) -> Result<StdioClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>>
-    {
+    pub async fn into_control(self, origin: &contracts::AgentRef) -> Result<LocalControlClient> {
         let (reader, writer) = self.into_control_stream(origin).await?.into_split();
         StdioClient::attach_to(reader, writer, origin).await
     }
@@ -157,8 +158,7 @@ impl Client {
         self,
         origin: &contracts::AgentRef,
         key: &contracts::OperationKey,
-    ) -> Result<StdioClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>>
-    {
+    ) -> Result<LocalControlClient> {
         if !self
             .hello
             .capabilities
@@ -202,38 +202,20 @@ impl Client {
         origin: &contracts::AgentRef,
         creation_key: &contracts::OperationKey,
         send_key: Option<&contracts::OperationKey>,
-    ) -> Result<StdioClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>>
-    {
+    ) -> Result<LocalControlClient> {
         let capability = if send_key.is_some() {
             protocol::CONTROL_CHILD_SEND_TURN
         } else {
             protocol::CONTROL_CHILD_SEND
         };
-        if !self.hello.capabilities.iter().any(|c| c == capability) {
-            return Err(Error::Protocol(
-                "local owner does not offer this child selection",
-            ));
-        }
         let command = Command::AttachChild {
             origin: origin.clone(),
             creation_key: creation_key.clone(),
             send_key: send_key.cloned(),
         };
-        let (reader, writer) = self.upgrade_stream(origin, command).await?.into_split();
-        let mut client = StdioClient::attach_to(reader, writer, origin).await?;
-        let operation = client.operation_ref(creation_key);
-        let creation = client
-            .agents()
-            .recover_create(&operation)
-            .await?
-            .ok_or(Error::Protocol("original child publication unavailable"))?;
-        let child = creation
-            .receipt
-            .agent_ref
-            .filter(|child| {
-                creation.receipt.state == contracts::AgentCreateState::Applied && child != origin
-            })
-            .ok_or(Error::Protocol("original creation did not publish a child"))?;
+        let (mut client, child) = self
+            .attach_published_child(origin, creation_key, capability, command)
+            .await?;
         if let Some(key) = send_key {
             let operation = client.operation_ref(key);
             let receipt = client.operation_receipt(&operation).await?;
@@ -258,6 +240,62 @@ impl Client {
             ));
         }
         Ok(client)
+    }
+
+    /// Select one private child for keyed harness activation through its original worker.
+    pub async fn into_control_for_child_harness(
+        self,
+        origin: &contracts::AgentRef,
+        creation_key: &contracts::OperationKey,
+    ) -> Result<LocalControlClient> {
+        let command = Command::AttachChildHarness {
+            origin: origin.clone(),
+            creation_key: creation_key.clone(),
+        };
+        let (client, child) = self
+            .attach_published_child(
+                origin,
+                creation_key,
+                protocol::CONTROL_CHILD_HARNESS,
+                command,
+            )
+            .await?;
+        if client.selected_harness_agent() != Some(&child) {
+            return Err(Error::Protocol(
+                "child activation target differs from original creation",
+            ));
+        }
+        Ok(client)
+    }
+
+    async fn attach_published_child(
+        self,
+        origin: &contracts::AgentRef,
+        creation_key: &contracts::OperationKey,
+        capability: &str,
+        command: Command,
+    ) -> Result<(LocalControlClient, contracts::AgentRef)> {
+        if !self.hello.capabilities.iter().any(|c| c == capability) {
+            return Err(Error::Protocol(
+                "local owner does not offer this child selection",
+            ));
+        }
+        let (reader, writer) = self.upgrade_stream(origin, command).await?.into_split();
+        let mut client = StdioClient::attach_to(reader, writer, origin).await?;
+        let operation = client.operation_ref(creation_key);
+        let creation = client
+            .agents()
+            .recover_create(&operation)
+            .await?
+            .ok_or(Error::Protocol("original child publication unavailable"))?;
+        let child = creation
+            .receipt
+            .agent_ref
+            .filter(|child| {
+                creation.receipt.state == contracts::AgentCreateState::Applied && child != origin
+            })
+            .ok_or(Error::Protocol("original creation did not publish a child"))?;
+        Ok((client, child))
     }
 
     /// Upgrade a verified socket for a byte relay. Its first unread line is the Control greeting.

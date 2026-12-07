@@ -47,6 +47,14 @@ pub trait AgentActivator {
 /// Live workers owned by one creation binding. Retirement stops new admissions
 /// and joins those workers while preserving their durable Agents and Inputs.
 pub trait ChildWorkerOwner: Send + Sync {
+    /// Run a Store-prepared change on the selected, already adopted worker.
+    fn activate_harness(
+        &self,
+        _activation: aw_store::PreparedHarnessActivation,
+    ) -> Result<aw_control::HarnessActivationReceipt> {
+        Err(Error::Unavailable("child harness activation unavailable"))
+    }
+
     fn retire(&self) -> Result<()>;
 }
 

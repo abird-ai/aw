@@ -178,6 +178,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         })
     }
 
+    /// The private child selected for harness activation under its original parent.
+    pub fn selected_harness_agent(&self) -> Option<&AgentRef> {
+        self.greeting.harnesses_activate_child.as_ref().filter(|_| {
+            self.description
+                .capabilities
+                .supports(aw_control::Method::HarnessesActivate)
+        })
+    }
+
     /// The exact child Turn selected on this attachment by its original operation keys.
     pub fn selected_child_turn(&self) -> Option<&TurnRef> {
         self.greeting.jobs_child_turn.as_ref().filter(|_| {
@@ -1078,6 +1087,7 @@ struct GreetingCapabilities {
     jobs_turn_observation: Option<bool>,
     jobs_child_turn: Option<TurnRef>,
     agents_send_child: Option<AgentRef>,
+    harnesses_activate_child: Option<AgentRef>,
     #[serde(default)]
     agents_create_task: bool,
     #[serde(default)]

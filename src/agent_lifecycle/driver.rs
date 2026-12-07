@@ -33,10 +33,16 @@ enum HarnessOperation {
     Install(aw_store::HarnessBinding, mpsc::SyncSender<Result<()>>),
 }
 
+enum DriverResolution {
+    Installed,
+    Created(creation_harness::CreationCeiling),
+    Native(Arc<dyn aw_host::HarnessResolver>),
+}
+
 struct DriverHarnessActivator {
     close: Arc<RootAgentClose>,
     wake: Arc<DriverWake>,
-    resolver: Option<Arc<dyn aw_host::HarnessResolver>>,
+    resolution: DriverResolution,
 }
 
 impl DriverHarnessActivator {
@@ -44,19 +50,24 @@ impl DriverHarnessActivator {
         &self,
         activation: &aw_store::PreparedHarnessActivation,
     ) -> Result<Option<aw_host::NativeHarnessPreparation>> {
-        let Some(resolver) = &self.resolver else {
-            return Ok(None);
+        let read = |revision: &str| {
+            self.close.store.host_harness_get(
+                &self.close.actor,
+                &self.close.canonical_ref,
+                revision,
+            )
         };
-        let previous = self.close.store.host_harness_get(
-            &self.close.actor,
-            &self.close.canonical_ref,
-            &activation.expected_pin().revision,
-        )?;
-        let candidate = self.close.store.host_harness_get(
-            &self.close.actor,
-            &self.close.canonical_ref,
-            &activation.next_pin().revision,
-        )?;
+        let resolver = match &self.resolution {
+            DriverResolution::Installed => return Ok(None),
+            DriverResolution::Created(ceiling) => {
+                // The installation service also requires the original fixed component closure.
+                ceiling.check(&read(&activation.next_pin().revision)?.definition)?;
+                return Ok(None);
+            }
+            DriverResolution::Native(resolver) => resolver,
+        };
+        let candidate = read(&activation.next_pin().revision)?;
+        let previous = read(&activation.expected_pin().revision)?;
         let before = &previous.definition;
         let after = &candidate.definition;
         // Unchanged composition keeps the exact installed handles even if a
@@ -105,6 +116,20 @@ impl aw_host::HarnessActivator for DriverHarnessActivator {
             aw_store::HarnessActivationStart::Replay(receipt) => return Ok(receipt),
             aw_store::HarnessActivationStart::Prepared(activation) => activation,
         };
+        self.activate_prepared(activation)
+    }
+}
+
+impl DriverHarnessActivator {
+    fn activate_prepared(
+        &self,
+        activation: aw_store::PreparedHarnessActivation,
+    ) -> Result<aw_control::HarnessActivationReceipt> {
+        activation.require_driver(
+            &self.close.store,
+            &self.close.actor,
+            &self.close.canonical_ref,
+        )?;
         self.wake.require_idle()?;
         // Resolve only authorized immutable metadata, outside the Queue claim
         // fence. The callback receives no Agent, Store or invocation authority.
@@ -112,7 +137,7 @@ impl aw_host::HarnessActivator for DriverHarnessActivator {
         let (receiver, sent) = {
             let _admission = self.wake.lock_admission()?;
             // Replay precedes availability, including a full or stopped driver.
-            let activation = match activation.resume(
+            let activation = match activation.resume_on_driver(
                 &self.close.store,
                 &self.close.actor,
                 &self.close.canonical_ref,
@@ -284,7 +309,7 @@ fn channel() -> (Arc<DriverWake>, mpsc::Receiver<DriverCommand>) {
 pub struct BoundAgentDriver {
     canonical_ref: String,
     wake: Arc<DriverWake>,
-    harness_activator: Option<Arc<dyn aw_host::HarnessActivator>>,
+    harness_activator: Option<Arc<DriverHarnessActivator>>,
     worker: Option<JoinHandle<Result<()>>>,
 }
 
@@ -325,7 +350,14 @@ impl BoundAgentDriver {
             Some(wake.clone()),
             close.jobs.as_ref(),
         )?;
-        Self::spawn_registered(agent, selection, close, wake, receiver, resolver)
+        Self::spawn_registered(
+            agent,
+            selection,
+            close,
+            wake,
+            receiver,
+            resolver.map_or(DriverResolution::Installed, DriverResolution::Native),
+        )
     }
 
     fn spawn_registered(
@@ -334,14 +366,14 @@ impl BoundAgentDriver {
         close: Arc<RootAgentClose>,
         wake: Arc<DriverWake>,
         receiver: mpsc::Receiver<DriverCommand>,
-        resolver: Option<Arc<dyn aw_host::HarnessResolver>>,
+        resolution: DriverResolution,
     ) -> Result<Self> {
         let harness_activator = agent.harness_execution_pin().map(|_| {
             Arc::new(DriverHarnessActivator {
                 close: close.clone(),
                 wake: wake.clone(),
-                resolver,
-            }) as Arc<dyn aw_host::HarnessActivator>
+                resolution,
+            })
         });
         let canonical_ref = close.canonical_ref.clone();
         let worker_close = close.clone();
@@ -429,7 +461,7 @@ impl BoundAgentDriver {
     /// Cold activation of this driver's already adopted native composition.
     /// Unadopted Agents expose no activation capability or implicit adoption.
     pub fn harness_activator(&self) -> Option<Arc<dyn aw_host::HarnessActivator>> {
-        self.harness_activator.clone()
+        self.harness_activator.clone().map(|driver| driver as _)
     }
 
     /// Install a published, compatible successor on the idle driver before its next Queue claim.
@@ -559,6 +591,33 @@ impl ChildAgentWorkers {
 }
 
 impl aw_host::service::ChildWorkerOwner for ChildAgentWorkers {
+    fn activate_harness(
+        &self,
+        activation: aw_store::PreparedHarnessActivation,
+    ) -> Result<aw_control::HarnessActivationReceipt> {
+        // Clone the exact live port before waiting, so other workers and
+        // retirement do not contend on this child's native preparation.
+        let port = self
+            .0
+            .lock()
+            .map_err(|_| Error::Storage("child driver lock poisoned"))?
+            .as_ref()
+            .and_then(|children| {
+                children.drivers.iter().rev().find(|driver| {
+                    driver.canonical_ref == activation.agent_ref()
+                        && driver
+                            .worker
+                            .as_ref()
+                            .is_some_and(|worker| !worker.is_finished())
+                })
+            })
+            .and_then(|driver| driver.harness_activator.clone())
+            .ok_or(Error::Unavailable(
+                "selected child harness worker unavailable",
+            ))?;
+        port.activate_prepared(activation)
+    }
+
     fn retire(&self) -> Result<()> {
         let mut slot = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         let Some(ChildDrivers { drivers, failure }) = slot.take() else {
@@ -601,6 +660,7 @@ pub(super) fn activate(
     selection: ProviderSelection,
     close: Arc<RootAgentClose>,
     startup: StartupWake,
+    ceiling: Option<creation_harness::CreationCeiling>,
 ) -> Result<Option<BoundAgentDriver>> {
     verify_receiver(&close, &agent)?;
     let (wake, receiver) = channel();
@@ -627,7 +687,9 @@ pub(super) fn activate(
     )? {
         return Ok(None);
     }
-    BoundAgentDriver::spawn_registered(agent, selection, close, wake, receiver, None).map(Some)
+    let resolution = ceiling.map_or(DriverResolution::Installed, DriverResolution::Created);
+    BoundAgentDriver::spawn_registered(agent, selection, close, wake, receiver, resolution)
+        .map(Some)
 }
 
 fn harness_context(close: &RootAgentClose) -> Result<aw_host::CallContext<'_>> {

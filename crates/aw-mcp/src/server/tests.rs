@@ -458,6 +458,21 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(decode(Method::HarnessesActivate, &activation).is_err());
     activation["operation_key"] = json!("activate:one");
     assert!(validator(Method::HarnessesActivate).is_valid(&activation));
+    let child = aw_control::AgentRef::new("/d:local/i:alice/p:repo/a:child").unwrap();
+    let selected = tool_definition(
+        Method::HarnessesActivate,
+        &live,
+        FiniteExports::default(),
+        AttachedExports {
+            activate_agent: Some(&child),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, _, selected) = crate::offered(&selected, "aw").unwrap();
+    assert!(!selected.is_valid(&activation));
+    activation["agent_ref"] = json!(child);
+    assert!(selected.is_valid(&activation));
     let request = decode(Method::HarnessesActivate, &activation).unwrap();
     assert_eq!(request.operation_key.unwrap().as_str(), "activate:one");
     assert!(

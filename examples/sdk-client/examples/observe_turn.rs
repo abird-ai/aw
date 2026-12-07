@@ -11,7 +11,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         AgentSpec, Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY]]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY]]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -32,6 +32,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [action, key] if action == "--resume-child" && turn.is_none() => {
             socket
                 .into_control_for_creation(&origin, &OperationKey::new(key)?)
+                .await?
+        }
+        [action, creation, _, _, _] if action == "--activate-child" && turn.is_none() => {
+            socket
+                .into_control_for_child_harness(&origin, &OperationKey::new(creation)?)
                 .await?
         }
         [action, creation, _, _] if action == "--send-child" && turn.is_none() => {
@@ -104,6 +109,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 after: HarnessRevisionRef::new(after)?,
             };
             serde_json::to_string(&client.harnesses_diff(request).await?)?
+        }
+        (None, [action, key]) if action == "--operation" => {
+            let reference = client.operation_ref(&OperationKey::new(key)?);
+            serde_json::to_string(&client.operation_receipt(&reference).await?)?
+        }
+        (None, [action, _, key, expected, revision]) if action == "--activate-child" => {
+            let child = client
+                .selected_harness_agent()
+                .ok_or("missing selected child harness target")?
+                .clone();
+            let receipt = client
+                .agent(&child)
+                .use_harness(
+                    HarnessRevisionRef::new(revision)?,
+                    expected.parse::<u64>()?.into(),
+                    OperationKey::new(key)?,
+                )
+                .await?;
+            serde_json::to_string(&receipt)?
         }
         (None, [action, key]) if action == "--recover-create" => {
             let saved = client.operation_ref(&OperationKey::new(key)?);

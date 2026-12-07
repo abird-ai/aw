@@ -290,9 +290,21 @@ pub fn bound_harness_list_schema(
 pub fn bound_agent_send_schema(
     origin: &crate::AgentRef,
 ) -> Result<Map<String, Value>, crate::ValidationError> {
-    let mut schema = Method::AgentsSend.params_schema();
-    schema["properties"]["agent_ref"]["const"] = Value::String(origin.as_str().to_owned());
-    flat_schema(Method::AgentsSend, schema)
+    bound_agent_write_schema(Method::AgentsSend, origin)
+}
+
+/// Flat write arguments restricted to one selected Agent.
+#[cfg(feature = "schema")]
+pub fn bound_agent_write_schema(
+    method: Method,
+    target: &crate::AgentRef,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    if !matches!(method, Method::AgentsSend | Method::HarnessesActivate) {
+        return Err(crate::ValidationError("expected a selected Agent write"));
+    }
+    let mut schema = method.params_schema();
+    schema["properties"]["agent_ref"]["const"] = Value::String(target.as_str().to_owned());
+    flat_schema(method, schema)
 }
 
 /// Flat fs.watch arguments for a non-waking directory stream under the issuing Agent.

@@ -871,7 +871,7 @@ fn origin_locator_in(
 
 /// Prove a fresh private child of this parent in the same Project. The locator
 /// and publication commit at the original Store; a bare Agent ref is insufficient.
-fn created_child_in(
+pub(crate) fn created_child_in(
     connection: &Connection,
     caller: &PrincipalId,
     origin_ref: &str,

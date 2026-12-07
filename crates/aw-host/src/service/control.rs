@@ -741,6 +741,73 @@ where
         self.finish(request, result, context)
     }
 
+    /// Select an adopted private child on an attachment to this parent.
+    pub fn created_harness_child(
+        &self,
+        creation_key: &aw_control::OperationKey,
+    ) -> std::result::Result<aw_control::AgentRef, ControlError> {
+        self.scoped_context()
+            .read(|ctx| {
+                self.service.store.created_harness_child(
+                    ctx.caller,
+                    ctx.current_agent_ref,
+                    creation_key,
+                )
+            })
+            .map_err(|err| host_error(err, EffectState::NotStarted))
+    }
+
+    /// Publish at the child's idle driver. Even after withdrawal, replay looks
+    /// up the exact activation at the original Store, caller and parent.
+    pub fn dispatch_child_harness_activation(
+        &self,
+        request: Request,
+        creation_key: &aw_control::OperationKey,
+    ) -> Response {
+        let context = match self.enter(&request, None) {
+            Ok(context) => context,
+            Err(error) => return Response::error(request.id, error),
+        };
+        let result = (|| {
+            let (Call::HarnessesActivate(params), Some(key)) =
+                (&request.call, request.operation_key.as_ref())
+            else {
+                return Err(invalid_request());
+            };
+            let start = self
+                .service
+                .store
+                .child_harness_activate_prepare(
+                    context.origin.caller,
+                    context.origin.current_agent_ref,
+                    creation_key,
+                    key,
+                    params,
+                )
+                .map_err(foreground_prepare_error)?;
+            let receipt = match start {
+                aw_store::HarnessActivationStart::Replay(receipt) => receipt,
+                aw_store::HarnessActivationStart::Prepared(activation) => {
+                    let workers = self.child_worker_owner().ok_or_else(|| {
+                        control_error(
+                            ErrorCode::Unavailable,
+                            "Child worker unavailable.",
+                            EffectState::NotStarted,
+                        )
+                    })?;
+                    context
+                        .admit_port()
+                        .map_err(|err| host_error(err, EffectState::NotStarted))?;
+                    workers
+                        .activate_harness(activation)
+                        .map_err(|err| host_error(err, EffectState::Unknown))?
+                }
+            };
+            Ok(ResultValue::HarnessesActivate(receipt))
+        })();
+        self.finish(request, result, context)
+    }
+
     /// Resolve an attachment's creation key against the authenticated parent's Store.
     pub fn created_turn(
         &self,

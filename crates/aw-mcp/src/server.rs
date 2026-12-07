@@ -155,6 +155,7 @@ struct AttachedExports<'a> {
     create_task: bool,
     create_harness: bool,
     harness_list_scope: Option<&'a aw_control::AgentRef>,
+    activate_agent: Option<&'a aw_control::AgentRef>,
     send_agent: Option<&'a aw_control::AgentRef>,
     turn_agent: Option<&'a aw_control::AgentRef>,
     history_agent: Option<&'a aw_control::AgentRef>,
@@ -832,6 +833,10 @@ fn tool_definition(
         }
         Method::HarnessesList => match attached.harness_list_scope {
             Some(origin) => aw_control::tool_arguments::bound_harness_list_schema(origin),
+            None => aw_control::tool_arguments::schema_for(method, capabilities),
+        },
+        Method::HarnessesActivate => match attached.activate_agent {
+            Some(agent) => aw_control::tool_arguments::bound_agent_write_schema(method, agent),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
         Method::AgentsSend => match attached.send_agent {

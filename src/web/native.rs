@@ -107,6 +107,9 @@ fn hello(
         if selection.agent_send && selection.child_send && control.has_persistent_store() {
             capabilities.push(protocol::CONTROL_CHILD_SEND.into());
         }
+        if selection.harness_activate && control.has_persistent_store() {
+            capabilities.push(protocol::CONTROL_CHILD_HARNESS.into());
+        }
         if selection.turn_history {
             capabilities.push(protocol::CONTROL_TURN_TIMELINE.into());
         }
@@ -272,10 +275,28 @@ async fn connection(
                     send_key: None,
                     ..
                 } if selection.child_send && selection.agent_send => {
-                    control::binding_for_child_send(&app, origin, projection, creation_key.clone())
-                        .await
+                    control::binding_for_child_write(
+                        &app,
+                        origin,
+                        projection,
+                        creation_key.clone(),
+                        control::ChildWrite::Send,
+                    )
+                    .await
                 }
-                Command::AttachChild { .. } | Command::AttachChildTurn { .. } => Err(ApiError(
+                Command::AttachChildHarness { creation_key, .. } if selection.harness_activate => {
+                    control::binding_for_child_write(
+                        &app,
+                        origin,
+                        projection,
+                        creation_key.clone(),
+                        control::ChildWrite::Activate,
+                    )
+                    .await
+                }
+                Command::AttachChild { .. }
+                | Command::AttachChildTurn { .. }
+                | Command::AttachChildHarness { .. } => Err(ApiError(
                     StatusCode::CONFLICT,
                     "selected child operation unavailable",
                 )),
@@ -459,6 +480,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         | Command::AttachControlWith { .. }
         | Command::AttachChildTurn { .. }
         | Command::AttachChild { .. }
+        | Command::AttachChildHarness { .. }
         | Command::AttachMcpTasks { .. }
         | Command::Follow { .. } => Err(ApiError(
             StatusCode::BAD_REQUEST,

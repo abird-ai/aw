@@ -462,7 +462,7 @@ impl Harnesses<'_> {
         agent: &mut aw_agent_core::Agent,
     ) -> Result<aw_control::HarnessActivationReceipt> {
         let context = context.into().enter()?;
-        let start = activation.resume(
+        let start = activation.resume_on_driver(
             self.store,
             context.origin.caller,
             context.origin.current_agent_ref,

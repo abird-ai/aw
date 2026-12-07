@@ -84,6 +84,43 @@ pub fn install_creation_harness(
     Ok(())
 }
 
+/// The host ceiling captured before installing a narrower revision on this worker.
+pub(super) struct CreationCeiling {
+    model_rounds: u32,
+    tool_calls: u32,
+    output_bytes: usize,
+}
+
+impl CreationCeiling {
+    pub(super) fn new(ceiling: &aw_agent_core::ToolPolicy, output_bytes: usize) -> Self {
+        Self {
+            model_rounds: ceiling.max_model_rounds,
+            tool_calls: ceiling.max_tool_calls,
+            output_bytes,
+        }
+    }
+
+    pub(super) fn check(&self, definition: &aw_control::HarnessDefinition) -> Result<()> {
+        if !definition.settings.is_empty() {
+            return Err(Error::Denied(
+                "fixed creation harness has no executable settings",
+            ));
+        }
+        let limits = definition.limits;
+        if limits.max_children != 64
+            || limits.max_depth != 8
+            || limits.max_model_rounds > self.model_rounds
+            || limits.max_tool_calls > self.tool_calls
+            || limits.max_output_bytes as usize > self.output_bytes
+        {
+            return Err(Error::Denied(
+                "creation harness incompatible with original execution limits",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Resolve and validate the fixed child composition without starting or funding work.
 pub fn prepare_fixed_creation_harness<T>(
     definition: aw_control::HarnessDefinition,
@@ -91,24 +128,7 @@ pub fn prepare_fixed_creation_harness<T>(
     max_output_bytes: usize,
     custody: T,
 ) -> Result<aw_host::PreparedHarness<T>> {
-    if !definition.settings.is_empty() {
-        return Err(Error::Denied(
-            "fixed creation harness has no executable settings",
-        ));
-    }
-    let limits = definition.limits;
-    // This original Actor owner supplies a 64-child, depth-8 envelope. Do not
-    // claim a task that this receiver cannot run, or enlarge the host policy.
-    if limits.max_children != 64
-        || limits.max_depth != 8
-        || limits.max_model_rounds > ceiling.max_model_rounds
-        || limits.max_tool_calls > ceiling.max_tool_calls
-        || limits.max_output_bytes as usize > max_output_bytes
-    {
-        return Err(Error::Denied(
-            "creation harness incompatible with original execution limits",
-        ));
-    }
+    CreationCeiling::new(ceiling, max_output_bytes).check(&definition)?;
     aw_host::FrozenComponents::new(fixed_creation_components().into(), custody)?
         .prepare(definition)?
         .prepared
