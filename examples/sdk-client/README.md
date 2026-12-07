@@ -116,3 +116,33 @@ To exercise independent watches, lost subscription and cancellation replies, rec
 scripts/aw-cargo build --locked -p aw-cli --bin aw -p aw-owner-client-example --example durable_changes
 python3 examples/sdk-client/test_owner_changes.py --aw target/debug/aw --changes target/debug/examples/durable_changes
 ```
+
+## Resume an alarm by its saved key
+
+Start the Linux owner with `--server-control --server-control-register-alarm --server-control-alarms --server-socket "$SOCKET"` and its usual Session and provider options. Select an existing Turn on the bound Agent. Save its origin, the alarm registration key and the UTC Unix deadline in milliseconds. The example submits a one-shot alarm with wake disabled.
+
+```sh
+scripts/aw-cargo build --locked -p aw-owner-client-example --example alarm
+alarm=target/debug/examples/alarm
+origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+# Use the id of an existing Turn from aw attach --server-socket "$SOCKET" --attach-snapshot.
+turn="$origin/t:$TURN_ID"
+"$alarm" register "$SOCKET" "$turn" "$ALARM_KEY" "$DEADLINE_MS"
+"$alarm" status "$SOCKET" "$origin" "$ALARM_KEY"
+```
+
+After disconnecting or losing a registration reply, run `status` with the saved origin and key on the original owner's socket. It recovers the registration through `operations.get` and asks `jobs.get` for that alarm. If the receipt is missing, verify the host, caller and Agent origin before deciding whether to resubmit the saved request. Pass the returned `version` as the final argument to wait up to 15 seconds for a change. A deadline that has passed can already be completed on the first read. A client that received `unchanged` can wait again with the same version.
+
+```sh
+"$alarm" status "$SOCKET" "$origin" "$ALARM_KEY" "$VERSION"
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-alarm "$ALARM_KEY" "$origin"
+```
+
+The attached MCP Inspect connection selects the same alarm for `aw_jobs_get`. To register from MCP, use Work with `--mcp-profile work --mcp-writes none --mcp-register-alarm`. Submit `aw_alarm` with `operation_key`, `turn` and the deadline `at` as a decimal string. The owner clock settles the Job while clients are disconnected. Settlement leaves the original Turn history intact.
+
+To exercise both consumers against a stock owner with a local provider fixture, build the binaries and run the workflow on Linux.
+
+```sh
+scripts/aw-cargo build --locked -p aw-cli --bin aw -p aw-owner-client-example --example alarm
+python3 -B examples/sdk-client/test_owner_alarm.py --aw target/debug/aw --alarm target/debug/examples/alarm
+```

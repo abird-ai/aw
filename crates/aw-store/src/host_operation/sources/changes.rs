@@ -58,23 +58,6 @@ fn bound_job(
     Ok(row)
 }
 
-/// Current Store authority shared by protected detail projection and empty-page replay.
-fn file_detail_authority(
-    c: &Connection,
-    caller: &PrincipalId,
-    origin: &str,
-) -> Result<([u8; 32], u64)> {
-    let (session, branch, _) = authorized_origin_in(c, caller, origin)?;
-    let access = agent_owner::authorize_permission(
-        c,
-        caller,
-        agent_owner::AgentKey::new(&session, &branch),
-        AgentPermission::Control,
-    )?;
-    let writer = crate::workspace_writer::require_workspace_writer_for_session(c, &session)?;
-    Ok((access.access_generation, writer.writer_epoch))
-}
-
 /// Return whether the exact authorized watch is still waiting.
 pub(crate) fn authorize_stream_in(
     c: &Connection,
@@ -83,7 +66,7 @@ pub(crate) fn authorize_stream_in(
     job: &str,
     binding: &[u8; 32],
 ) -> Result<bool> {
-    let (access, writer) = file_detail_authority(c, caller, origin)?;
+    let (access, writer) = source_control_authority(c, caller, origin)?;
     db(c.query_row(
         "SELECT state='waiting' FROM durable_source_jobs
          WHERE job_ref=?1 AND origin_ref=?2 AND created_by=?3 AND source_binding=?4
@@ -256,7 +239,7 @@ impl SessionStore {
     ) -> Result<()> {
         let mut c = self.connection()?;
         let tx = db(c.transaction())?;
-        let (access_generation, writer_epoch) = file_detail_authority(&tx, caller, origin)?;
+        let (access_generation, writer_epoch) = source_control_authority(&tx, caller, origin)?;
         let mut detail = db(tx.prepare_cached(
             "SELECT d.data FROM file_change_details d
              JOIN event_projection_index e USING(event_id)

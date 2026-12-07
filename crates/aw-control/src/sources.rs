@@ -51,6 +51,11 @@ fn validate_deadline(at: u64) -> Result<(), ValidationError> {
 }
 
 impl AlarmRequest {
+    /// A local attachment can register a non-waking alarm on its issuing Agent's Turn.
+    pub fn is_registration_for(&self, origin: &crate::AgentRef) -> bool {
+        !self.wake && self.turn.agent_ref() == origin.as_str()
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         validate_deadline(self.at.get())
     }

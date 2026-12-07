@@ -141,7 +141,7 @@ impl ExportProfile {
 
 #[derive(Clone, Copy, Default)]
 struct FiniteExports {
-    /// Attached sockets select finite roots and one optional standing directory watch.
+    /// Attached sockets select finite roots independently of exact source Jobs.
     attached: bool,
     get: bool,
     cancel: bool,
@@ -149,11 +149,13 @@ struct FiniteExports {
 }
 
 #[derive(Clone, Copy, Default)]
-struct WatchExports<'a> {
-    subject: Option<&'a aw_control::events::EventSubject>,
-    job: Option<&'a aw_control::SourceJobRef>,
-    registration_origin: Option<&'a aw_control::AgentRef>,
-    subscription_recipient: Option<&'a aw_control::AgentRef>,
+struct SourceExports<'a> {
+    watch_subject: Option<&'a aw_control::events::EventSubject>,
+    watch_job: Option<&'a aw_control::SourceJobRef>,
+    alarm_job: Option<&'a aw_control::SourceJobRef>,
+    watch_origin: Option<&'a aw_control::AgentRef>,
+    alarm_origin: Option<&'a aw_control::AgentRef>,
+    watch_recipient: Option<&'a aw_control::AgentRef>,
 }
 
 /// Optional stdio/local adapter over the original bound control service.
@@ -216,7 +218,7 @@ where
             profile,
             description,
             finite,
-            WatchExports::default(),
+            SourceExports::default(),
         )
     }
 }
@@ -227,7 +229,7 @@ impl<E> ProjectedServer<E> {
         profile: ExportProfile,
         description: aw_control::SystemDescription,
         finite: FiniteExports,
-        watch: WatchExports<'_>,
+        sources: SourceExports<'_>,
     ) -> Result<Self> {
         // Bound parameter schemas and dispatch use the same positive method list.
         let mut capabilities = description.capabilities;
@@ -239,12 +241,15 @@ impl<E> ProjectedServer<E> {
         let tools = Method::ALL
             .into_iter()
             .filter(|method| {
-                let register = *method == Method::FsWatch
-                    && profile == ExportProfile::Work
-                    && watch.registration_origin.is_some();
+                let register = profile == ExportProfile::Work
+                    && match method {
+                        Method::FsWatch => sources.watch_origin.is_some(),
+                        Method::Alarm => sources.alarm_origin.is_some(),
+                        _ => false,
+                    };
                 (profile.exports(*method) || register) && capabilities.supports(*method)
             })
-            .map(|method| tool_definition(method, &capabilities, finite, watch))
+            .map(|method| tool_definition(method, &capabilities, finite, sources))
             .collect::<Result<Vec<_>>>()?;
         if profile == ExportProfile::Tasks && tools.len() != tasks::METHODS.len() {
             return Err(Error::Denied(
@@ -763,38 +768,48 @@ fn tool_definition(
     method: Method,
     capabilities: &Capabilities,
     finite: FiniteExports,
-    watch: WatchExports<'_>,
+    sources: SourceExports<'_>,
 ) -> Result<Tool> {
     let schema = match method {
-        Method::FsWatch => match watch.registration_origin {
+        Method::Alarm => match sources.alarm_origin {
+            Some(origin) => aw_control::tool_arguments::alarm_schema(origin),
+            None => aw_control::tool_arguments::schema_for(method, capabilities),
+        },
+        Method::FsWatch => match sources.watch_origin {
             Some(origin) => aw_control::tool_arguments::directory_watch_schema(origin),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
-        Method::EventsRead => match watch.subject {
+        Method::EventsRead => match sources.watch_subject {
             Some(subject) => aw_control::tool_arguments::events_read_subject_schema(subject),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
-        Method::EventsSubscribe => match watch.subject.zip(watch.subscription_recipient) {
+        Method::EventsSubscribe => match sources.watch_subject.zip(sources.watch_recipient) {
             Some((subject, recipient)) => {
                 aw_control::tool_arguments::events_subscribe_subject_schema(subject, recipient)
             }
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
-        Method::JobsGet if finite.attached => {
-            aw_control::tool_arguments::selected_jobs_schema(method, finite.get, watch.job)
-        }
+        Method::JobsGet if finite.attached => aw_control::tool_arguments::selected_jobs_schema(
+            method,
+            finite.get,
+            sources.watch_job.into_iter().chain(sources.alarm_job),
+        ),
         Method::JobsRead => aw_control::tool_arguments::read_schema(
             capabilities.supports(Method::JobsAck),
             finite.binary_read,
         ),
-        Method::JobsCancel if finite.attached => {
-            aw_control::tool_arguments::selected_jobs_schema(method, finite.cancel, watch.job)
-        }
+        Method::JobsCancel if finite.attached => aw_control::tool_arguments::selected_jobs_schema(
+            method,
+            finite.cancel,
+            sources.watch_job,
+        ),
         Method::JobsCancel if finite.cancel => aw_control::tool_arguments::schema(method),
         _ => aw_control::tool_arguments::schema_for(method, capabilities),
     }
     .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
-    let description = if method == Method::FsWatch && watch.registration_origin.is_some() {
+    let description = if method == Method::Alarm && sources.alarm_origin.is_some() {
+        "Register a non-waking alarm under an existing Turn of this Agent. at is UTC Unix milliseconds as a decimal string. Save operation_key to recover the original Job with aw_operations_get."
+    } else if method == Method::FsWatch && sources.watch_origin.is_some() {
         "Register a directory change stream under an existing Turn of this Agent. Save operation_key before calling. Recover the original Job, subject and starting checkpoint with aw_operations_get."
     } else {
         aw_control::tool_arguments::description(method)

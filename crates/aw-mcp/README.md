@@ -16,7 +16,26 @@ aw mcp attach --stdio --server-socket "$SOCKET" "$origin"
 
 The adapter connects to the existing private same-user socket. The owner keeps the Store, JobManager, provider and tools. Use MCP `tools/list` to discover the permitted subset of `aw_system_describe`, `aw_jobs_list`, `aw_jobs_get`, `aw_jobs_read` and `aw_operations_get`. List the original Turn’s Jobs, pass a listed Process or Graph root to `aw_jobs_get`, and use its version for a later conditional read. For binary output, request `encoding: "base64"` when the read schema offers it.
 
-Inspect can look up a subscription, cancellation, stdin or ACK receipt by its original operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. Both attached profiles expose tools only. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
+Inspect can look up a source registration, subscription, cancellation, stdin or ACK receipt by its original operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. Both attached profiles expose tools only. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
+
+### Register and observe an alarm
+
+On the running Linux owner, `--server-control-register-alarm` enables registration and `--server-control-alarms` enables observation. Each requires `--server-control`. To register through MCP, select the constructor on a Work connection.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
+  --mcp-register-alarm --mcp-writes none "$origin"
+```
+
+Call `aw_alarm` with the exact existing `turn`, an `at` deadline in UTC Unix milliseconds as a decimal string, and a saved `operation_key`. Omit `wake` or set it to false. The owner's clock settles the alarm. Recover its original Job `ref` after a lost response by passing the saved key to `aw_operations_get`.
+
+An Inspect or Work connection can select that alarm by its registration key. The adapter verifies the receipt and current observation authority before including the exact Source Job in the `aw_jobs_get` schema.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-alarm "$ALARM_KEY" "$origin"
+```
+
+Pass the recovered `ref` to `aw_jobs_get`, then compare the returned `version` using `after` and a bounded `wait_ms`. For a changed snapshot, read `value.job.observation.state` to see when the clock moves the alarm from `waiting` to `completed`. A connection may also select an independent directory watch with `--mcp-watch`. Each subsequent call rechecks current authority on the owner. [Rust and MCP consumer workflow](../../examples/sdk-client/README.md#resume-an-alarm-by-its-saved-key)
 
 ### Register a directory watch with attached Work
 
@@ -48,7 +67,7 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
   --mcp-watch "$WATCH_KEY" --mcp-writes jobs.cancel "$origin"
 ```
 
-Call `aw_jobs_cancel` with that Source Job ref and a fresh, saved `operation_key`. After a lost reply, use `aw_operations_get` with the cancellation key. Read the terminal state through `aw_jobs_get`. `aw_events_read` can drain facts committed before cancellation. The tool schema includes only the selected watch and any finite roots for which that operation is available. [Runnable workflow](../../examples/sdk-client/README.md#observe-and-retire-a-directory-watch)
+Call `aw_jobs_cancel` with that Source Job ref and a fresh, saved `operation_key`. After a lost reply, use `aw_operations_get` with the cancellation key. Read the terminal state through `aw_jobs_get`. `aw_events_read` can drain facts committed before cancellation. The cancellation schema includes the selected watch and any finite roots eligible for cancellation. [Runnable workflow](../../examples/sdk-client/README.md#observe-and-retire-a-directory-watch)
 
 ### Deliver changes from a selected watch
 

@@ -146,18 +146,18 @@ pub fn finite_cancel_schema() -> Result<Map<String, Value>, crate::ValidationErr
 }
 
 /// Flat jobs.get or jobs.cancel arguments for the published finite roots and/or
-/// exact standing watch selected by this connection.
+/// exact source Jobs selected by this connection.
 #[cfg(feature = "schema")]
-pub fn selected_jobs_schema(
+pub fn selected_jobs_schema<'a>(
     method: Method,
     finite_roots: bool,
-    source: Option<&crate::SourceJobRef>,
+    sources: impl IntoIterator<Item = &'a crate::SourceJobRef>,
 ) -> Result<Map<String, Value>, crate::ValidationError> {
     if !matches!(method, Method::JobsGet | Method::JobsCancel) {
         return Err(crate::ValidationError("expected jobs.get or jobs.cancel"));
     }
     let mut schema = method.params_schema();
-    schema["properties"]["ref"] = crate::wire::schema::selected_job_ref(finite_roots, source);
+    schema["properties"]["ref"] = crate::wire::schema::selected_job_ref(finite_roots, sources);
     flat_schema(method, schema)
 }
 
@@ -167,17 +167,34 @@ pub fn directory_watch_schema(
     origin: &crate::AgentRef,
 ) -> Result<Map<String, Value>, crate::ValidationError> {
     let mut schema = crate::wire::schema::input_schema::<crate::sources::FileChanges>();
+    schema["required"]
+        .as_array_mut()
+        .expect("file change fields")
+        .push("turn".into());
+    bound_source_schema(Method::FsWatch, schema, origin)
+}
+
+/// Flat alarm arguments for a non-waking alarm under the issuing Agent.
+#[cfg(feature = "schema")]
+pub fn alarm_schema(
+    origin: &crate::AgentRef,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    bound_source_schema(Method::Alarm, Method::Alarm.params_schema(), origin)
+}
+
+#[cfg(feature = "schema")]
+fn bound_source_schema(
+    method: Method,
+    mut schema: Value,
+    origin: &crate::AgentRef,
+) -> Result<Map<String, Value>, crate::ValidationError> {
     // Canonical handles are ASCII. Period is their only regexp metacharacter.
     let agent = origin.as_str().replace('.', "[.]");
     let turn = format!("^{agent}{}$", crate::wire::schema::TURN_SUFFIX_PATTERN);
     schema["properties"]["turn"] = serde_json::json!({"type":"string","pattern":turn});
     schema["properties"]["wake"] =
         serde_json::json!({"type":"boolean","const":false,"default":false});
-    schema["required"]
-        .as_array_mut()
-        .expect("file change fields")
-        .push("turn".into());
-    flat_schema(Method::FsWatch, schema)
+    flat_schema(method, schema)
 }
 
 /// Flat events.read arguments restricted to one selected registration's exact subject.

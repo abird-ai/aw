@@ -3,7 +3,8 @@ use super::*;
 use aw_client::{Client, StdioClient};
 use aw_control::{
     events::{EventSubject, ReadAfter, ReadEventsRequest},
-    AgentRef, CancellableJobRef, JobTarget, OperationView, SendJobRequest, SourceJobRef,
+    AgentRef, CancellableJobRef, JobSnapshot, JobSnapshotValue, JobTarget, OperationView,
+    SendJobRequest, SourceJobKind, SourceJobRef,
 };
 use std::{
     path::{Path, PathBuf},
@@ -22,7 +23,7 @@ pub enum AttachedProfile {
     /// Inspect Job status, retained output and original operation receipts.
     #[default]
     Inspect,
-    /// Allow selected Job writes, directory watch registration and future Event delivery.
+    /// Allow selected Job writes, source registration and future Event delivery.
     Work,
 }
 
@@ -38,6 +39,8 @@ pub struct AttachedOptions {
 #[derive(Clone, Debug, Default)]
 pub struct AttachedSelection {
     options: AttachedOptions,
+    alarm: Option<OperationKey>,
+    register_alarm: bool,
     register_watch: bool,
     subscribe_watch: bool,
 }
@@ -48,12 +51,24 @@ impl AttachedOptions {
         AttachedSelection {
             options: self,
             register_watch: enabled,
-            subscribe_watch: false,
+            ..Default::default()
         }
     }
 }
 
 impl AttachedSelection {
+    /// Select one alarm for observation using its original registration key.
+    pub fn with_alarm(mut self, key: Option<OperationKey>) -> Self {
+        self.alarm = key;
+        self
+    }
+
+    /// Allow Work to register non-waking alarms under the issuing Agent's Turn.
+    pub fn with_alarm_registration(mut self, enabled: bool) -> Self {
+        self.register_alarm = enabled;
+        self
+    }
+
     /// Allow Work to set future delivery from its selected watch to the bound Agent.
     pub fn with_watch_subscription(mut self, enabled: bool) -> Self {
         self.subscribe_watch = enabled;
@@ -128,6 +143,8 @@ pub async fn serve_stdio_attached_with_selection(
 ) -> Result<()> {
     let AttachedSelection {
         options,
+        alarm,
+        register_alarm,
         register_watch,
         subscribe_watch,
     } = selection;
@@ -138,6 +155,9 @@ pub async fn serve_stdio_attached_with_selection(
         ));
     }
     let (export, writes) = match profile {
+        AttachedProfile::Inspect if register_alarm => {
+            return Err(Error::Denied("alarm registration requires MCP Work"));
+        }
         AttachedProfile::Inspect if register_watch => {
             return Err(Error::Denied(
                 "directory watch registration requires MCP Work",
@@ -165,6 +185,10 @@ pub async fn serve_stdio_attached_with_selection(
         .as_ref()
         .filter(|_| watch_lifecycle)
         .and_then(EventSubject::file_change_source);
+    let alarm_job = match alarm {
+        Some(key) => Some(select_alarm(&mut client, &key).await?),
+        None => None,
+    };
     let mut description = client.description().clone();
     let supports = |method| description.capabilities.supports(method);
     let finite = FiniteExports {
@@ -178,6 +202,9 @@ pub async fn serve_stdio_attached_with_selection(
         binary_read: client.supports_binary_read(),
     };
     description.capabilities.methods.retain(|name| {
+        if name == Method::Alarm.as_str() {
+            return register_alarm;
+        }
         if name == Method::FsWatch.as_str() {
             return register_watch;
         }
@@ -188,7 +215,7 @@ pub async fn serve_stdio_attached_with_selection(
             return subscribe_watch;
         }
         if name == Method::JobsGet.as_str() {
-            return finite.get || watch_job.is_some();
+            return finite.get || watch_job.is_some() || alarm_job.is_some();
         }
         if name == Method::JobsCancel.as_str() {
             return finite.cancel || writes.cancel && watch_job.is_some();
@@ -213,6 +240,8 @@ pub async fn serve_stdio_attached_with_selection(
         finite,
         watch_subject,
         watch_job,
+        alarm_job,
+        register_alarm: description.capabilities.supports(Method::Alarm),
         register_watch,
         subscribe_watch: description.capabilities.supports(Method::EventsSubscribe),
         idle: Mutex::new(Some(client)),
@@ -222,15 +251,55 @@ pub async fn serve_stdio_attached_with_selection(
         export,
         description,
         finite,
-        WatchExports {
-            subject: endpoint.watch_subject.as_ref(),
-            job: endpoint.watch_job.as_ref(),
-            registration_origin: register_watch.then_some(origin),
-            subscription_recipient: endpoint.subscribe_watch.then_some(origin),
+        SourceExports {
+            watch_subject: endpoint.watch_subject.as_ref(),
+            watch_job: endpoint.watch_job.as_ref(),
+            alarm_job: endpoint.alarm_job.as_ref(),
+            alarm_origin: endpoint.register_alarm.then_some(origin),
+            watch_origin: register_watch.then_some(origin),
+            watch_recipient: endpoint.subscribe_watch.then_some(origin),
         },
     )?
     .serve(tokio::io::stdin(), tokio::io::stdout())
     .await
+}
+
+async fn select_alarm(client: &mut Connection, key: &OperationKey) -> Result<SourceJobRef> {
+    if !client.supports_alarm_lifecycle() {
+        return Err(Error::Denied(
+            "local owner does not export alarm observation",
+        ));
+    }
+    let reference = client.operation_ref(key);
+    let receipt = client.operation_receipt(&reference).await.map_err(|_| {
+        Error::Denied("cannot recover the selected alarm receipt on its original owner")
+    })?;
+    let Some(OperationView::Alarm(registration)) = receipt.and_then(|r| r.value) else {
+        return Err(Error::Denied(
+            "selected key has no alarm registration at this origin",
+        ));
+    };
+    let job_ref = registration
+        .reference()
+        .map_err(|_| Error::Protocol("invalid alarm Job ref"))?;
+    // A retained receipt is independent of current observation authority.
+    let current = client
+        .jobs_get(job_ref.clone())
+        .await
+        .map_err(|_| Error::Denied("local owner cannot observe the selected alarm"))?;
+    match current {
+        JobSnapshot::Snapshot {
+            value: JobSnapshotValue::Source { job },
+            ..
+        } if job
+            .observation
+            .as_ref()
+            .is_some_and(|status| status.kind == SourceJobKind::Alarm) =>
+        {
+            Ok(job_ref)
+        }
+        _ => Err(Error::Denied("selected alarm has no current observation")),
+    }
 }
 
 async fn select_watch(client: &mut Connection, key: &OperationKey) -> Result<EventSubject> {
@@ -277,6 +346,8 @@ struct AttachedOwner {
     finite: FiniteExports,
     watch_subject: Option<EventSubject>,
     watch_job: Option<SourceJobRef>,
+    alarm_job: Option<SourceJobRef>,
+    register_alarm: bool,
     register_watch: bool,
     subscribe_watch: bool,
     // Reuse one ordered connection between calls. Concurrent reads and waits take independent
@@ -310,6 +381,7 @@ impl AttachedOwner {
             )
         };
         let allowed = match &request.call {
+            Call::Alarm(alarm) => self.register_alarm && alarm.is_registration_for(&self.origin),
             Call::FsWatch(watch) => {
                 self.register_watch && watch.is_directory_registration_for(&self.origin)
             }
@@ -324,7 +396,10 @@ impl AttachedOwner {
             }
             Call::JobsGet(get) => match &get.target {
                 JobTarget::Finite(_) => self.finite.get,
-                JobTarget::Source(source) => self.watch_job.as_ref() == Some(source),
+                JobTarget::Source(source) => {
+                    self.watch_job.as_ref() == Some(source)
+                        || self.alarm_job.as_ref() == Some(source)
+                }
                 _ => false,
             },
             Call::JobsCancel(cancel) => match &cancel.target {
@@ -347,6 +422,9 @@ impl AttachedOwner {
         let result = match (request.call, request.operation_key) {
             (Call::SystemDescribe(_), _) => {
                 client.describe().await.map(ResultValue::SystemDescribe)
+            }
+            (Call::Alarm(alarm), Some(key)) => {
+                client.alarm(key, alarm).await.map(ResultValue::Alarm)
             }
             (Call::FsWatch(watch), Some(key)) => {
                 client.fs_watch(key, watch).await.map(ResultValue::FsWatch)
@@ -421,6 +499,7 @@ fn uncertain_delivery(method: Method) -> ControlError {
     control_error(
         ErrorCode::UnknownOutcome,
         match method {
+            Method::Alarm => "Alarm registration outcome unknown. Recover the original Job with aw_operations_get using the original operation_key.",
             Method::FsWatch => "Watch registration outcome unknown. Look up the original operation_key with aw_operations_get to recover the change stream and its starting checkpoint.",
             Method::EventsSubscribe => "Subscription update outcome unknown. Look up the original operation_key with aw_operations_get before changing future delivery.",
             Method::JobsRead => "Output delivery credit is uncertain. Read again at the original offset before acknowledging.",

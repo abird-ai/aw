@@ -734,6 +734,14 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-register-watch", requires = "server_control")]
     server_control_register_watch: bool,
+    /// Allow keyed, non-waking alarms on an existing Turn of the attached Agent.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long = "server-control-register-alarm", requires = "server_control")]
+    server_control_register_alarm: bool,
+    /// Allow Job status for the attached Agent's alarms under the original clock authority.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long = "server-control-alarms", requires = "server_control")]
+    server_control_alarms: bool,
     #[arg(long)]
     serve_web: bool,
     #[arg(long = "device-link")]
@@ -775,6 +783,10 @@ impl Default for OwnerCliArgs {
             server_control_watch_events: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_register_watch: false,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_register_alarm: false,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_alarms: false,
             serve_web: false,
             device_links: Vec::new(),
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1192,6 +1204,10 @@ pub(crate) struct RunArgs {
     server_control_watch_events: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_register_watch: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_register_alarm: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_alarms: bool,
     serve_web: bool,
     device_links: Vec<PathBuf>,
     #[cfg(all(feature = "net", feature = "web"))]
@@ -1350,6 +1366,10 @@ impl RunArgs {
             server_control_watch_events: owner.server_control_watch_events,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_register_watch: owner.server_control_register_watch,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_register_alarm: owner.server_control_register_alarm,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_alarms: owner.server_control_alarms,
             serve_web: owner.serve_web,
             device_links: owner.device_links,
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1905,6 +1925,8 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 mcp_writes,
                 watch,
                 register_watch,
+                alarm,
+                register_alarm,
                 origin,
             }) => {
                 if !stdio {
@@ -1919,7 +1941,9 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                         watch,
                     }
                     .with_watch_registration(register_watch)
-                    .with_watch_subscription(mcp_writes.subscribe),
+                    .with_watch_subscription(mcp_writes.subscribe)
+                    .with_alarm(alarm)
+                    .with_alarm_registration(register_alarm),
                 ))?;
                 Ok(0)
             }
@@ -3151,7 +3175,9 @@ fn run_agent_with_shell_containment(
                     watch_events: args.server_control_watch_events,
                 }
                 .with_watch_registration(args.server_control_register_watch)
-                .with_watch_subscription(args.server_control_writes.subscribe);
+                .with_watch_subscription(args.server_control_writes.subscribe)
+                .with_alarm_registration(args.server_control_register_alarm)
+                .with_alarm_observation(args.server_control_alarms);
                 let owner_options = aw::web::LocalOwnerOptions {
                     workspace,
                     socket: &owner_socket,
@@ -10458,7 +10484,7 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             let schema = cli_taxonomy::schema(cmd);
             if cfg!(feature = "full") {
                 if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1786);
+                    assert_eq!(schema.counts.flags, 1790);
                     assert_eq!(
                         schema.counts.command_paths,
                         257 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))

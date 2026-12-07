@@ -90,14 +90,23 @@ fn process_send_schema() -> Value {
     schema
 }
 
-pub(crate) fn selected_job_ref(finite_roots: bool, source: Option<&SourceJobRef>) -> Value {
-    match (finite_roots, source) {
-        (true, None) => finite_ref_schema("").to_value(),
-        (false, Some(source)) => serde_json::json!({"type":"string","const":source}),
-        (true, Some(source)) => serde_json::json!({
-            "anyOf": [finite_ref_schema(""), {"type":"string","const":source}]
-        }),
-        (false, None) => Value::Bool(false),
+pub(crate) fn selected_job_ref<'a>(
+    finite_roots: bool,
+    sources: impl IntoIterator<Item = &'a SourceJobRef>,
+) -> Value {
+    let mut choices = Vec::new();
+    if finite_roots {
+        choices.push(finite_ref_schema("").to_value());
+    }
+    choices.extend(
+        sources
+            .into_iter()
+            .map(|source| serde_json::json!({"type":"string","const":source})),
+    );
+    match choices.len() {
+        0 => Value::Bool(false),
+        1 => choices.remove(0),
+        _ => serde_json::json!({"anyOf":choices}),
     }
 }
 

@@ -9,7 +9,7 @@ use aw_control::{
 use std::collections::BTreeSet;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const METHODS: [Method; 11] = [
+const METHODS: [Method; 12] = [
     Method::SystemDescribe,
     Method::JobsList,
     Method::JobsGet,
@@ -21,6 +21,7 @@ const METHODS: [Method; 11] = [
     Method::EventsRead,
     Method::EventsSubscribe,
     Method::FsWatch,
+    Method::Alarm,
 ];
 
 /// One connection's negotiated Job targets and the socket owner's selected methods.
@@ -28,6 +29,7 @@ const METHODS: [Method; 11] = [
 pub(super) struct Projection {
     owner: LocalControlOptions,
     watch_jobs: bool,
+    alarm_jobs: bool,
 }
 
 impl Projection {
@@ -35,10 +37,11 @@ impl Projection {
         owner: LocalControlOptions,
         accepted: Option<protocol::ControlProfile>,
     ) -> Self {
+        let job_targets = matches!(accepted, Some(protocol::ControlProfile::JobTargets));
         Self {
             owner,
-            watch_jobs: owner.methods.watch_events
-                && matches!(accepted, Some(protocol::ControlProfile::JobTargets)),
+            watch_jobs: job_targets && owner.methods.watch_events,
+            alarm_jobs: job_targets && owner.observe_alarms,
         }
     }
 }
@@ -47,9 +50,12 @@ impl Projection {
 pub(super) struct Capabilities {
     #[serde(skip)]
     watch_events: bool,
+    #[serde(skip)]
+    register_alarm: bool,
     control_v2: bool,
     jobs_read_base64: bool,
     jobs_watch_lifecycle: bool,
+    jobs_alarm_lifecycle: bool,
     jobs_cancel_finite: bool,
 }
 
@@ -61,12 +67,16 @@ impl Capabilities {
     ) -> Self {
         let watch_events = projection.owner.methods.watch_events
             && control.can_read_file_changes(None).unwrap_or(false);
+        let clock = (projection.owner.register_alarm || projection.alarm_jobs)
+            && control.can_observe_alarm(None).unwrap_or(false);
         Self {
             watch_events,
+            register_alarm: projection.owner.register_alarm && clock,
             control_v2: true,
             jobs_read_base64: description.capabilities.supports(Method::JobsRead)
                 && control.supports_finite_binary_read(),
             jobs_watch_lifecycle: projection.watch_jobs && watch_events,
+            jobs_alarm_lifecycle: projection.alarm_jobs && clock,
             jobs_cancel_finite: projection.owner.methods.writes.cancel
                 && control.supports_finite_cancel(),
         }
@@ -203,19 +213,23 @@ async fn dispatch(
             "original local Control binding unavailable",
         );
     };
-    let watch_read = match &request.call {
+    let source_read = match &request.call {
         Call::EventsRead(read) => Some((
-            read.file_change_source(),
+            read.file_change_source()
+                .filter(|_| projection.owner.methods.watch_events),
+            false,
             matches!(read.after, ReadAfter::Checkpoint(_)),
         )),
         Call::JobsGet(aw_control::GetJobRequest {
             target: JobTarget::Source(job),
             ..
-        }) if projection.watch_jobs => Some((Some(job.clone()), false)),
+        }) if projection.watch_jobs || projection.alarm_jobs => {
+            Some((Some(job.clone()), projection.alarm_jobs, false))
+        }
         _ => None,
     };
-    if let Some((source, from_checkpoint)) = watch_read {
-        let Some(source) = source.filter(|_| projection.owner.methods.watch_events) else {
+    if let Some((source, allow_alarm, from_checkpoint)) = source_read {
+        let Some(source) = source else {
             return reject_control(
                 request.id,
                 ErrorCode::Unsupported,
@@ -232,13 +246,23 @@ async fn dispatch(
                 reject_control(
                     id,
                     ErrorCode::NotFoundOrInaccessible,
-                    "original directory watch unavailable",
+                    "original source Job unavailable",
                 )
             }
         };
         let id = request.id.clone();
         let control = control.clone();
-        let scope_failure = || match control.can_read_file_changes(Some(&source)) {
+        let authorized = || {
+            // An alarm on a mixed attachment can be read even if the file root is unavailable.
+            if allow_alarm && control.can_observe_alarm(Some(&source))? {
+                return Ok(true);
+            }
+            if projection.owner.methods.watch_events {
+                return control.can_read_file_changes(Some(&source));
+            }
+            Ok(false)
+        };
+        let scope_failure = || match authorized() {
             Ok(true) => None,
             Ok(false) => Some(unavailable(id.clone())),
             Err(error) => Some(ControlResponse::error(id.clone(), error)),
@@ -265,6 +289,7 @@ async fn dispatch(
         return scope_failure().unwrap_or(response);
     }
     let allowed = match &request.call {
+        Call::Alarm(alarm) => projection.owner.register_alarm && alarm.is_registration_for(origin),
         Call::FsWatch(watch) => {
             projection.owner.register_watch && watch.is_directory_registration_for(origin)
         }
@@ -330,7 +355,9 @@ async fn dispatch(
                     METHODS.iter().any(|method| {
                         name == method.as_str()
                             && match method {
-                                Method::JobsGet => finite_get || watch,
+                                Method::JobsGet => {
+                                    finite_get || watch || capabilities.jobs_alarm_lifecycle
+                                }
                                 Method::JobsCancel => {
                                     capabilities.jobs_cancel_finite
                                         || (watch && projection.owner.methods.writes.cancel)
@@ -340,6 +367,7 @@ async fn dispatch(
                                     projection.owner.subscribe_watch && capabilities.watch_events
                                 }
                                 Method::FsWatch => projection.owner.register_watch,
+                                Method::Alarm => capabilities.register_alarm,
                                 _ => projection.owner.methods.writes.allows(*method),
                             }
                     })

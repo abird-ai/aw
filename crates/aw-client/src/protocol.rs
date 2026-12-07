@@ -13,7 +13,7 @@ pub const CONTROL_JOB_TARGETS: &str = "control-job-targets";
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ControlProfile {
-    /// The client consumes the Control greeting's finite and standing-watch Job target hints.
+    /// The client selects Job targets using the Control greeting's advertised capabilities.
     JobTargets,
 }
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;

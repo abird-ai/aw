@@ -996,6 +996,8 @@ pub struct LocalControlOptions {
     methods: LocalControlSelection,
     register_watch: bool,
     subscribe_watch: bool,
+    register_alarm: bool,
+    observe_alarms: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1005,13 +1007,25 @@ impl LocalControlSelection {
         LocalControlOptions {
             methods: self,
             register_watch: enabled,
-            subscribe_watch: false,
+            ..Default::default()
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 impl LocalControlOptions {
+    /// Allow keyed, non-waking alarm registration on an existing Turn of the attached Agent.
+    pub fn with_alarm_registration(mut self, enabled: bool) -> Self {
+        self.register_alarm = enabled;
+        self
+    }
+
+    /// Allow lifecycle observation of alarms issued by the attached Agent's clock.
+    pub fn with_alarm_observation(mut self, enabled: bool) -> Self {
+        self.observe_alarms = enabled;
+        self
+    }
+
     /// Allow the bound Agent to receive durable Event inputs from its own directory watches.
     /// The socket must also export directory watch observation.
     pub fn with_watch_subscription(mut self, enabled: bool) -> Self {

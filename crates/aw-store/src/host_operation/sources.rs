@@ -154,6 +154,23 @@ fn authorize_parent(
     Ok((authority.session, authority.branch, turn))
 }
 
+/// Current authority for origin-scoped source access. Compare both values to the registration.
+fn source_control_authority(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+) -> Result<([u8; 32], u64)> {
+    let (session, branch, _) = authorized_origin_in(c, caller, origin)?;
+    let access = agent_owner::authorize_permission(
+        c,
+        caller,
+        agent_owner::AgentKey::new(&session, &branch),
+        AgentPermission::Control,
+    )?;
+    let writer = crate::workspace_writer::require_workspace_writer_for_session(c, &session)?;
+    Ok((access.access_generation, writer.writer_epoch))
+}
+
 /// A grant that was revoked and reissued cannot settle work authorized by the prior grant.
 fn authorize_settlement(
     c: &Connection,
@@ -502,6 +519,28 @@ impl SessionStore {
         let mut c = self.connection()?;
         let tx = db(c.transaction())?;
         source_job_read_in(&tx, caller, origin, reference)
+    }
+
+    /// For attached alarm discovery, check the origin's current source authority.
+    /// For a selected Job, require its original caller, origin, grant and writer in one snapshot.
+    pub fn authorize_alarm_observation(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        source: Option<&aw_control::SourceJobRef>,
+    ) -> Result<()> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let Some(job) = source else {
+            return source_control_authority(&tx, caller, origin).map(drop);
+        };
+        let registration = row_in(&tx, job.as_str())?
+            .filter(|r| {
+                r.created_by == caller.as_str()
+                    && matches!(r.condition, SourceCondition::Alarm { .. })
+            })
+            .ok_or(Error::Denied("original alarm unavailable"))?;
+        authorize_settlement(&tx, caller, origin, &registration)
     }
 
     pub fn source_job_cancel(

@@ -328,6 +328,30 @@ where
             })
     }
 
+    /// Discover the bound clock or authorize an exact alarm before releasing a Job observation.
+    pub fn can_observe_alarm(
+        &self,
+        source: Option<&aw_control::SourceJobRef>,
+    ) -> std::result::Result<bool, ControlError> {
+        let origin = self.origin_agent_ref.as_str();
+        if !self.has_persistent_store()
+            || !self.runtime.source_runtime().is_some_and(|runtime| {
+                runtime.available(&self.caller, origin, aw_control::Method::Alarm)
+            })
+        {
+            return Ok(false);
+        }
+        match self
+            .service
+            .store
+            .authorize_alarm_observation(&self.caller, origin, source)
+        {
+            Ok(()) => Ok(true),
+            Err(Error::Denied(_)) => Ok(false),
+            Err(error) => Err(host_error(error, EffectState::NotStarted)),
+        }
+    }
+
     /// Check native watch replay availability for discovery, or the original scope
     /// of an exact issued change stream before admitting or releasing a page.
     pub fn can_read_file_changes(

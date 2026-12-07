@@ -252,6 +252,86 @@ async fn finite_sources_recover_after_restart_and_admit_one_prearmed_input() {
 }
 
 #[tokio::test]
+async fn attached_alarm_status_follows_its_original_grant_and_writer() -> Result<()> {
+    let f = SourceFixture::new();
+    let _journal = f.begin_turn().await;
+    let caller = PrincipalId::new("internal:fixture:clock-controller")?;
+    f.store.grant(&f.actor, &f.session, &caller, Some(false))?;
+    let group = f.store.create_principal_group(
+        &f.actor,
+        None,
+        "clock controllers",
+        std::slice::from_ref(&caller),
+    )?;
+    let grant = |permissions| {
+        f.store.agent_access_set_ref(
+            &f.actor,
+            &f.origin,
+            &group.reference,
+            Some(permissions),
+            f.store.agent_get(&f.actor, &f.origin)?.rev,
+        )
+    };
+    let controller = crate::AgentPermissions {
+        control: true,
+        ..crate::AgentPermissions::VIEW_ONLY
+    };
+    grant(controller)?;
+    let register = |key| {
+        f.store.source_job_register(
+            &caller,
+            &f.origin,
+            key,
+            &f.turn,
+            &SourceCondition::Alarm { at: 0 },
+            None,
+            None,
+        )
+    };
+    let observe = |actor: &PrincipalId, registration: &SourceJobRegistration| {
+        let job = aw_control::SourceJobRef::new(&registration.job_ref).unwrap();
+        f.store
+            .authorize_alarm_observation(actor, &f.origin, Some(&job))
+    };
+    let original = register("first")?;
+    observe(&caller, &original)?;
+    assert!(matches!(
+        observe(&f.actor, &original),
+        Err(Error::Denied(_))
+    ));
+    grant(crate::AgentPermissions::VIEW_ONLY)?;
+    assert!(matches!(
+        f.store
+            .authorize_alarm_observation(&caller, &f.origin, None),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(observe(&caller, &original), Err(Error::Denied(_))));
+    // The original receipt survives loss of Control while the issuer retains View.
+    assert_eq!(
+        f.store.host_operation_get(&caller, &f.origin, "first")?,
+        Some(HostOperationReceipt::SourceRegister(original.clone()))
+    );
+    grant(controller)?;
+    f.store
+        .authorize_alarm_observation(&caller, &f.origin, None)?;
+    assert!(matches!(observe(&caller, &original), Err(Error::Denied(_))));
+    let current = register("second")?;
+    observe(&caller, &current)?;
+    assert_eq!(f.store.source_jobs_tick(&f.actor, &f.origin, 8)?, 2);
+    observe(&caller, &current)?;
+    f.store
+        .connection()?
+        .execute(
+            "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1
+         WHERE workspace_id=(SELECT workspace_id FROM sessions WHERE id=?1)",
+            [&f.session],
+        )
+        .unwrap();
+    assert!(matches!(observe(&caller, &current), Err(Error::Denied(_))));
+    Ok(())
+}
+
+#[tokio::test]
 async fn file_changes_replay_after_restart_and_protect_detail_during_delivery() {
     let fixture = SourceFixture::new();
     let journal = fixture.begin_turn().await;
@@ -403,6 +483,10 @@ async fn file_changes_replay_after_restart_and_protect_detail_during_delivery() 
     assert_eq!(failed.state, SourceJobState::Failed);
     // The original watch's retained stream is still readable after its driver settles.
     let job = aw_control::SourceJobRef::new(&file.job_ref).unwrap();
+    assert!(matches!(
+        store.authorize_alarm_observation(&actor, &origin, Some(&job)),
+        Err(Error::Denied(_))
+    ));
     store
         .authorize_file_change_stream(&actor, &origin, &job, &binding)
         .unwrap();
