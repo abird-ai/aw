@@ -1007,10 +1007,45 @@ mod tests {
         assert!(store
             .host_harness_get(&owner, &origin, private.revision.as_str())
             .is_err());
+        // Compare the same user's candidates across two visible Agents in this Project.
+        let sibling_rev = store.agent_get(&owner, &sibling).unwrap().rev;
+        store
+            .agent_access_set_ref(
+                &owner,
+                &sibling,
+                &group.reference,
+                Some(crate::AgentPermissions::ALL),
+                sibling_rev,
+            )
+            .unwrap();
+        let sibling_candidate = store
+            .host_harness_prepare(&collaborator, &sibling, "sibling", definition.clone())
+            .unwrap();
+        let local = sibling_candidate.revision.as_str();
+        let shared = private.revision.as_str();
+        let compare =
+            |before, after| store.host_harness_diff(&collaborator, &sibling, before, after);
+        assert_ne!(local, shared);
+        assert!(compare(local, shared).unwrap().is_empty());
+
         let revision = store.agent_get(&owner, &origin).unwrap().rev;
         store
             .agent_access_set_ref(&owner, &origin, &group.reference, None, revision)
             .unwrap();
+        // The bound sibling remains visible. Both diff operands still need source View,
+        // even an identical pair whose semantic diff would otherwise be empty.
+        assert!(compare(local, local).unwrap().is_empty());
+        for (before, after) in [(local, shared), (shared, local), (shared, shared)] {
+            assert!(matches!(compare(before, after), Err(Error::Denied(_))));
+        }
+        assert!(matches!(
+            store.host_harness_get(&collaborator, &sibling, shared),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            store.host_harness_diff(&collaborator, &origin, local, local),
+            Err(Error::Denied(_))
+        ));
         assert!(store
             .host_harness_list(&collaborator, &origin, &one)
             .is_err());

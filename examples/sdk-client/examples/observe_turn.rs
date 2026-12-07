@@ -4,13 +4,14 @@
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use aw_client::{
         contracts::{
-            AgentRef, CancelJobRequest, GetJobRequest, HarnessRevisionRef, JobSnapshot,
-            JobSnapshotValue, JobVersion, ListTurnsRequest, OperationKey, OperationView, TurnRef,
+            AgentRef, CancelJobRequest, DiffHarnessRequest, GetJobRequest, HarnessRevisionRef,
+            JobSnapshot, JobSnapshotValue, JobVersion, ListTurnsRequest, OperationKey,
+            OperationView, TurnRef,
         },
         AgentSpec, Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --recover-create KEY | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY]]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY]]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -73,10 +74,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             serde_json::to_string(&creation.receipt)?
         }
-        (None, [action, key]) if action == "--recover-prepare" => {
+        (None, [action, key])
+            if matches!(action.as_str(), "--recover-prepare" | "--get-candidate") =>
+        {
             let saved = client.operation_ref(&OperationKey::new(key)?);
             let candidate = client.harnesses().recover_prepare(&saved).await?;
-            serde_json::to_string(&candidate.map(|prepared| prepared.receipt))?
+            if action == "--get-candidate" {
+                let candidate = candidate.ok_or("original preparation unavailable")?;
+                serde_json::to_string(&candidate.get(&mut client).await?)?
+            } else {
+                serde_json::to_string(&candidate.map(|prepared| prepared.receipt))?
+            }
+        }
+        (None, [action, before, after]) if action == "--diff-candidates" => {
+            let request = DiffHarnessRequest {
+                before: HarnessRevisionRef::new(before)?,
+                after: HarnessRevisionRef::new(after)?,
+            };
+            serde_json::to_string(&client.harnesses_diff(request).await?)?
         }
         (None, [action, key]) if action == "--recover-create" => {
             let saved = client.operation_ref(&OperationKey::new(key)?);

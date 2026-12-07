@@ -70,17 +70,31 @@ On MCP Inspect, call `aw_jobs_get` for the Turn ref selected by the send receipt
 
 ## Select a prepared harness for a private child
 
-On the running parent, enable `--server-control --server-control-writes harnesses.prepare,agents.create --server-control-create-harness`. To run a task at creation, also enable `--server-control-create-task`. Open the Harness connection below and call `aw_harnesses_prepare` with an operation key and a native-compatible `definition`. Save its `revision` and `digest`. After a lost reply, `--recover-prepare` returns the original candidate. A Harness connection with `--mcp-writes none` can recover the same receipt with `aw_operations_get`.
+On the running parent, enable `--server-control --server-control-writes harnesses.prepare,agents.create --server-control-create-harness`. Enable `--server-control-harness-reads` to review candidate definitions and `--server-control-create-task` to run a task at creation. Open the Harness connection below and call `aw_harnesses_prepare` with an operation key and a native-compatible `definition`. Save its `revision` and `digest`. After a lost reply, `--recover-prepare` and MCP `aw_operations_get` return the original publication receipt.
 
 ```sh
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile harness --mcp-writes harnesses.prepare "$origin"
 "$observe" "$SOCKET" "$origin" --recover-prepare "$PREPARE_KEY"
-"$observe" "$SOCKET" "$origin" --create-agent "$CREATE_KEY" 'Private reviewer' --harness "$REVISION" 'Review the change.'
+```
+
+Derive a second candidate with `aw_harnesses_prepare` using its own key, the original revision as `from`, and `changes`. On an attached Harness connection with `--mcp-writes none`, call `aw_harnesses_get` for each exact revision and `aw_harnesses_diff` with `before` and `after`. The Rust example recovers each preparation by key, checks the definition against its receipt, and compares the two revisions. These reads work after a same-Session restart with writes disabled.
+
+```sh
+"$observe" "$SOCKET" "$origin" --get-candidate "$PREPARE_KEY"
+"$observe" "$SOCKET" "$origin" --get-candidate "$DERIVED_KEY"
+"$observe" "$SOCKET" "$origin" --diff-candidates "$BASE_REVISION" "$DERIVED_REVISION"
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile harness --mcp-writes none "$origin"
+```
+
+The stock child's Context, Strategy, Route and Toolset slots use `aw.cli / created-agent / fixed-v1`. The runnable example checks that the derived revision adds one instruction and keeps the same slots. It supplies that reviewed revision as `harness_revision` on MCP Work. After a lost create response, it recovers the child with `aw_operations_get` under the original creation key. The initial Turn and the follow-up both receive the reviewed instructions. Their stored admission records carry the selected revision and digest.
+
+```sh
+"$observe" "$SOCKET" "$origin" --create-agent "$CREATE_KEY" 'Private reviewer' --harness "$DERIVED_REVISION" 'Review the change.'
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes agents.create \
   --mcp-create-harness --mcp-create-task "$origin"
 ```
 
-The stock child's Context, Strategy, Route and Toolset slots use `aw.cli / created-agent / fixed-v1`. The runnable example prepares those slots with an added reviewer instruction. On MCP Work, pass the saved revision as `harness_revision` to `aw_agents_create`. After a lost response, recover the child with `aw_operations_get` under the original creation key. Once the initial Input settles, `--resume-child` or MCP `aw_jobs_get` on the selected child Turn returns its admitted revision and digest.
+Run the complete reviewer against the stock owner and Rust observer.
 
 ```sh
 scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn

@@ -230,6 +230,8 @@ Persistent Control hosts advertise `events_read`, `events_subscribe`, and `event
 
 Use `client.harnesses().prepare(&key, spec).await?` to publish a full or derived definition and retain its immutable revision, digest, scope and original operation ref. `candidate.revision()` selects that revision for a new Agent. `candidate.get(&mut client).await?` reads and verifies the authorized definition against the publication receipt. To recover after a lost response, save `client.operation_ref(&key)` before preparing, then call `client.harnesses().recover_prepare(&original).await?` on the original host, caller and origin. Attached preparation establishes publication. Native installation determines execution readiness.
 
+On a running Linux owner with `--server-control-harness-reads`, use `candidate.get(&mut client)` to inspect the published definition. Use `client.harnesses_diff(DiffHarnessRequest { before, after })` with the two exact revision refs to compare them. The same reads are available after a writes-disabled reopen of the original Session. [Consumer example](../../examples/sdk-client/README.md#select-a-prepared-harness-for-a-private-child)
+
 `harnesses_prepare` accepts a complete `HarnessDefinition`, the original `PrepareHarnessRequest`, or a `DeriveHarnessRequest { from, changes }`. Both creation forms publish one immutable candidate. The compact changes support `append_instruction`, `name`, `limits`, and `repin` for an exact declared component. Keep the original key and the same construction arguments on recovery.
 
 `harnesses_list(ListHarnessesRequest)` lists the caller’s private candidate revisions

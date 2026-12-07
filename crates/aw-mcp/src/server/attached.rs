@@ -35,7 +35,7 @@ pub enum AttachedProfile {
     Inspect,
     /// Allow selected Job writes, source registration and future Event delivery.
     Work,
-    /// Prepare immutable harness candidates in the bound Agent's scope.
+    /// Inspect visible harness revisions and optionally prepare private candidates.
     Harness,
     /// Submit to this Agent and project its durable Input as a negotiated MCP Task.
     Tasks,
@@ -401,6 +401,8 @@ pub async fn serve_stdio_attached_with_selection(
         if profile == AttachedProfile::Harness {
             return name == Method::SystemDescribe.as_str()
                 || name == Method::OperationsGet.as_str()
+                || name == Method::HarnessesGet.as_str()
+                || name == Method::HarnessesDiff.as_str()
                 || harness_prepare && name == Method::HarnessesPrepare.as_str();
         }
         if name == Method::AgentsCreate.as_str() {
@@ -462,6 +464,7 @@ pub async fn serve_stdio_attached_with_selection(
         origin: origin.clone(),
         instance,
         writes,
+        harness_profile: profile == AttachedProfile::Harness,
         harness_prepare: description.capabilities.supports(Method::HarnessesPrepare),
         agent_create: description.capabilities.supports(Method::AgentsCreate),
         create_task,
@@ -670,6 +673,7 @@ struct AttachedOwner {
     origin: AgentRef,
     instance: String,
     writes: JobWrites,
+    harness_profile: bool,
     harness_prepare: bool,
     agent_create: bool,
     create_task: bool,
@@ -732,6 +736,7 @@ impl AttachedOwner {
             )
         };
         let allowed = match &request.call {
+            Call::HarnessesGet(_) | Call::HarnessesDiff(_) => self.harness_profile,
             Call::HarnessesPrepare(_) | Call::HarnessesPrepareDerived(_) => self.harness_prepare,
             Call::AgentsCreate(spec) => {
                 self.agent_create
@@ -786,6 +791,14 @@ impl AttachedOwner {
             (Call::SystemDescribe(_), _) => {
                 client.describe().await.map(ResultValue::SystemDescribe)
             }
+            (Call::HarnessesGet(get), _) => client
+                .harnesses_get(&get.revision)
+                .await
+                .map(|revision| ResultValue::HarnessesGet(Box::new(revision))),
+            (Call::HarnessesDiff(diff), _) => client
+                .harnesses_diff(diff)
+                .await
+                .map(ResultValue::HarnessesDiff),
             (Call::HarnessesPrepare(spec), Some(key)) => client
                 .harnesses_prepare(key, aw_control::HarnessSpec::Definition(spec))
                 .await

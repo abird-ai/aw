@@ -726,6 +726,10 @@ pub(crate) struct OwnerCliArgs {
         requires = "server_control"
     )]
     server_control_writes: Option<aw_client::local::LocalWriteSelection>,
+    /// Allow reads and semantic diffs of exact private harness revisions on this socket.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long, requires = "server_control")]
+    server_control_harness_reads: bool,
     /// Allow an initial user task when agents.create is selected on this socket.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long, requires = "server_control")]
@@ -807,6 +811,8 @@ impl Default for OwnerCliArgs {
             server_control: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_writes: None,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_harness_reads: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_create_task: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1243,6 +1249,8 @@ pub(crate) struct RunArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_writes: aw_client::local::LocalWriteSelection,
     #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_harness_reads: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_create_task: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_create_harness: bool,
@@ -1418,6 +1426,8 @@ impl RunArgs {
             server_control: owner.server_control,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_writes: owner.server_control_writes.unwrap_or_default(),
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_harness_reads: owner.server_control_harness_reads,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_create_task: owner.server_control_create_task,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -3288,6 +3298,7 @@ fn run_agent_with_shell_containment(
                 .with_watch_registration(args.server_control_register_watch)
                 .with_agent_create(args.server_control_writes.agent_create)
                 .with_harness_prepare(args.server_control_writes.harness_prepare)
+                .with_harness_reads(args.server_control_harness_reads)
                 .with_create_task(args.server_control_create_task)
                 .with_create_harness(args.server_control_create_harness)
                 .with_child_turns(args.server_control_child_turns)

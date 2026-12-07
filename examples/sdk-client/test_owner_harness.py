@@ -1,4 +1,4 @@
-"""Create a private reviewer and recover its initial Turn and a separately keyed follow-up."""
+"""Inspect two private harness revisions, run the reviewed one and recover both reviewer Turns."""
 import argparse
 from contextlib import contextmanager
 from http.server import HTTPServer
@@ -8,11 +8,14 @@ import subprocess
 import tempfile
 import threading
 
-from test_owner_copy import Provider, mcp_connection, owner_env, stop_owner, submit_losing_reply, wait_for_socket
+from test_owner_copy import Provider, mcp_connection, native_connection, owner_env, stop_owner, submit_losing_reply, wait_for_socket
 from test_owner_delegation import ANSWER, INSTRUCTION, TASK, reviewer
 from test_owner_resume_run import settled_input, tool
 
 
+REVIEW_CHANGE = "Keep the review to one sentence."
+HARNESS_READS = {"aw_harnesses_get", "aw_harnesses_diff"}
+RECEIPT_TOOLS = {"aw_system_describe", "aw_operations_get"}
 FOLLOW_UP = "Which part of the change should I test first?"
 FOLLOW_UP_ANSWER = "Test the boundary case first."
 
@@ -23,7 +26,8 @@ class ReviewerProvider(Provider):
         messages = request["messages"]
         prompt = TASK if number == 1 else FOLLOW_UP
         assert messages[-1]["role"] == "user" and prompt in messages[-1]["content"], messages
-        assert any(m["role"] == "system" and INSTRUCTION in m["content"] for m in messages), messages
+        for instruction in (INSTRUCTION, REVIEW_CHANGE):
+            assert any(m["role"] == "system" and instruction in m["content"] for m in messages), messages
         if number == 2:
             assert any(m["role"] == "assistant" and ANSWER in m["content"] for m in messages), messages
             self.server.entered.set()
@@ -64,8 +68,24 @@ def exercise(root, aw, observer, provider):
         assert refused.get("error") or refused["result"]["isError"], refused
         assert tool(call, "aw_operations_get", operation_key=probe)["operation"] is None
 
+    def inspect_candidates(read):
+        views = []
+        for prepare_key, receipt in (("prepare", base), ("alternative", candidate)):
+            revision = tool(read, "aw_harnesses_get", revision=receipt["revision"])
+            assert revision == json.loads(run([*rust, "--get-candidate", prepare_key]))
+            assert all(revision[field] == receipt[field] for field in ("revision", "scope_agent_ref", "digest"))
+            views.append(revision)
+        before, after = views
+        assert before["definition"]["instructions"] == [INSTRUCTION]
+        assert after["definition"] == {**before["definition"], "instructions": [INSTRUCTION, REVIEW_CHANGE]}
+        diff = tool(read, "aw_harnesses_diff", before=before["revision"], after=after["revision"])
+        assert diff == json.loads(run([*rust, "--diff-candidates", before["revision"], after["revision"]]))
+        assert diff == {"before": before["revision"], "after": after["revision"],
+                        "diff": {"fields": ["instructions"], "settings": [], "components": []}}
+        return after
+
     with foreground("harnesses.prepare,agents.create,agents.send", "--server-control-create-task",
-                    "--server-control-create-harness", "--server-control-child-send") as origin:
+                    "--server-control-create-harness", "--server-control-child-send", "--server-control-harness-reads") as origin:
         session = json.loads(run([*attach, "--attach-snapshot"]))["saved"]["session_id"]
         same_session = ["--session-id", session]
         rust = [observer, path, origin]
@@ -74,23 +94,29 @@ def exercise(root, aw, observer, provider):
         harness = [*mcp, "--mcp-profile", "harness", "--mcp-writes", "harnesses.prepare"]
         work = [*mcp, "--mcp-profile", "work", "--mcp-writes", "agents.create", "--mcp-create-task"]
 
+        read_harness = [*mcp, "--mcp-profile", "harness", "--mcp-writes", "none"]
         with mcp_connection(harness, root, env) as (author, _, _):
             catalog = {t["name"] for t in author("tools/list", {})["result"]["tools"]}
-            assert catalog == {"aw_system_describe", "aw_harnesses_prepare", "aw_operations_get"}, catalog
+            assert catalog == RECEIPT_TOOLS | HARNESS_READS | {"aw_harnesses_prepare"}, catalog
             with mcp_connection(harness, root, env) as (_, send, _):
-                candidate = submit_losing_reply(send, lambda k: tool(author, "aw_operations_get", operation_key=k),
-                                                "harnesses.prepare", "prepare", {"definition": reviewer()},
-                                                ready=lambda r: r.get("revision"))
-            assert json.loads(run([*rust, "--recover-prepare", "prepare"])) == candidate
-            revision = candidate["revision"]
-            other = tool(author, "aw_harnesses_prepare", operation_key="alternative",
-                         **{"from": revision, "changes": {"append_instruction": "Keep the review to one sentence."}})
-            assert candidate["scope_agent_ref"] == other["scope_agent_ref"] == origin
-            assert revision != other["revision"]
+                base = submit_losing_reply(send, lambda k: tool(author, "aw_operations_get", operation_key=k),
+                                           "harnesses.prepare", "prepare", {"definition": reviewer()},
+                                           ready=lambda r: r.get("revision"))
+            assert json.loads(run([*rust, "--recover-prepare", "prepare"])) == base
+            candidate = tool(author, "aw_harnesses_prepare", operation_key="alternative",
+                             **{"from": base["revision"], "changes": {"append_instruction": REVIEW_CHANGE}})
+            assert base["scope_agent_ref"] == candidate["scope_agent_ref"] == origin
+            assert base["revision"] != candidate["revision"] and base["digest"] != candidate["digest"]
+        with mcp_connection(read_harness, root, env) as (read, _, _):
+            assert {t["name"] for t in read("tools/list", {})["result"]["tools"]} == RECEIPT_TOOLS | HARNESS_READS
+            reviewed = inspect_candidates(read)
+            revision = reviewed["revision"]
+            assert provider.calls == 0
         spec = {"title": title, "task": TASK, "harness_revision": revision}
         with mcp_connection(work, root, env) as (lookup, _, _):
             check_withheld(lookup, key, spec)
-            assert "aw_harnesses_prepare" not in {t["name"] for t in lookup("tools/list", {})["result"]["tools"]}
+            catalog = {t["name"] for t in lookup("tools/list", {})["result"]["tools"]}
+            assert catalog.isdisjoint(HARNESS_READS | {"aw_harnesses_prepare"}), catalog
             assert provider.calls == 0
             with mcp_connection([*work, "--mcp-create-harness"], root, env) as (_, send, _):
                 published = submit_losing_reply(send, lambda k: tool(lookup, "aw_operations_get", operation_key=k),
@@ -100,7 +126,7 @@ def exercise(root, aw, observer, provider):
             original = tool(lookup, "aw_operations_get", operation_key=key)["operation"]["value"]
         assert original["initial_input"] == settled and original["agent_ref"] == published["agent_ref"]
         assert json.loads(run([*rust, "--recover-create", key])) == json.loads(run([*create, revision, TASK])) == original
-        assert b"Conflict" in run([*create, other["revision"], TASK], denied=True)
+        assert b"Conflict" in run([*create, base["revision"], TASK], denied=True)
         assert provider.calls == 1
 
         child = original["agent_ref"]
@@ -138,15 +164,25 @@ def exercise(root, aw, observer, provider):
             run([*rust, "--resume-child", key, send_key], denied=True)
             assert provider.calls == 2
 
+    def check_raw_reads_withheld(upgrade):
+        with native_connection(path) as (peer, stream, request):
+            request(upgrade)
+            assert json.loads(stream.readline())["type"] == "hello"
+            for method, params in (("harnesses.get", {"revision": revision}),
+                                   ("harnesses.diff", {"before": base["revision"], "after": revision})):
+                peer.sendall(json.dumps({"v": 2, "id": method, "method": method, "params": params}).encode() + b"\n")
+                assert json.loads(stream.readline())["error"]["code"] == "unsupported"
+
     with foreground("agents.create,agents.send", "--server-control-create-task", "--server-control-child-send",
                     *same_session) as reopened:
         assert reopened == origin
         with mcp_connection(harness, root, env) as (limited, _, _):
-            assert {t["name"] for t in limited("tools/list", {})["result"]["tools"]} == {"aw_system_describe", "aw_operations_get"}
+            assert {t["name"] for t in limited("tools/list", {})["result"]["tools"]} == RECEIPT_TOOLS
             denied = limited("tools/call", {"name": "aw_harnesses_prepare",
                              "arguments": {"operation_key": "no-prepare", "definition": reviewer()}})
             assert denied.get("error") or denied["result"]["isError"], denied
             assert tool(limited, "aw_operations_get", operation_key="no-prepare")["operation"] is None
+        check_raw_reads_withheld({"op": "attach_control", "origin": origin})
         # Receipt replay still works after shutdown. A new send needs the original child worker.
         assert json.loads(run([*rust_send, FOLLOW_UP])) == follow_up
         run([*rust, "--send-child", key, "cold-fresh", "New work."], denied=True)
@@ -156,13 +192,17 @@ def exercise(root, aw, observer, provider):
         with mcp_connection([*work, "--mcp-create-harness"], root, env) as (limited, _, _):
             check_withheld(limited, "withheld", spec)
 
-    with foreground("none", "--server-control-child-turns", *same_session) as reopened:
+    with foreground("none", "--server-control-child-turns", "--server-control-harness-reads", *same_session) as reopened:
         assert reopened == origin
         run([*rust, "--send-child", key, "read-only-send", FOLLOW_UP], denied=True)
-        with mcp_connection([*mcp, "--mcp-profile", "harness", "--mcp-writes", "none"], root, env) as (read, _, _):
-            assert {t["name"] for t in read("tools/list", {})["result"]["tools"]} == {"aw_system_describe", "aw_operations_get"}
-            recovered = tool(read, "aw_operations_get", operation_key="prepare")["operation"]["value"]
-            assert recovered == json.loads(run([*rust, "--recover-prepare", "prepare"])) == candidate
+        with mcp_connection(read_harness, root, env) as (read, _, _):
+            assert {t["name"] for t in read("tools/list", {})["result"]["tools"]} == RECEIPT_TOOLS | HARNESS_READS
+            for prepare_key, receipt in (("prepare", base), ("alternative", candidate)):
+                recovered = tool(read, "aw_operations_get", operation_key=prepare_key)["operation"]["value"]
+                assert recovered == json.loads(run([*rust, "--recover-prepare", prepare_key])) == receipt
+            assert inspect_candidates(read) == reviewed
+            assert provider.calls == 2
+        check_raw_reads_withheld({"op": "attach_child_turn", "origin": origin, "creation_key": key})
         run_result = json.loads(run([*rust, "--resume-child", key]))
         target = f"{original['agent_ref']}/t:{settled['turn_id']}"
         with mcp_connection([*mcp, "--mcp-child-turn", key], root, env) as (inspect, _, _):
@@ -174,7 +214,7 @@ def exercise(root, aw, observer, provider):
         assert selected == observed["admitted_harness"] and selected["status"] == "bound", selected
         binding = selected["binding"]
         assert binding["agent_ref"] == original["agent_ref"] and binding["binding_revision"] == "1", binding
-        assert binding["revision"] == revision and binding["digest"] == candidate["digest"], binding
+        assert binding["revision"] == revision and binding["digest"] == reviewed["digest"], binding
 
         continued = json.loads(run([*rust, "--resume-child", key, send_key]))
         follow_up_turn = f"{child}/t:{follow_up['turn_id']}"
@@ -211,5 +251,6 @@ if __name__ == "__main__":
             exercise(Path(directory), options.aw.resolve(), options.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("Rust and MCP recovered the prepared reviewer and its two distinct Turns after reply loss. "
+    print("Rust and MCP inspected the original and derived harnesses, compared their instructions and recovered "
+          "both Turns under the reviewed revision after reply loss. "
           "One child, two fixture calls, zero calls during replay or observation.")

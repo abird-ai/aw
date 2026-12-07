@@ -1041,6 +1041,7 @@ pub struct LocalControlOptions {
     methods: LocalControlSelection,
     agent_create: bool,
     harness_prepare: bool,
+    harness_reads: bool,
     create_task: bool,
     create_harness: bool,
     child_turns: bool,
@@ -1078,6 +1079,12 @@ impl LocalControlOptions {
     /// Allow keyed preparation of immutable harness candidates under this origin.
     pub fn with_harness_prepare(mut self, enabled: bool) -> Self {
         self.harness_prepare = enabled;
+        self
+    }
+
+    /// Export exact candidate reads and diffs under the original Store's visibility checks.
+    pub fn with_harness_reads(mut self, enabled: bool) -> Self {
+        self.harness_reads = enabled;
         self
     }
 

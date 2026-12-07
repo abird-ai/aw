@@ -143,6 +143,17 @@ Call `aw_harnesses_prepare` with a saved `operation_key` and either a full `defi
 
 On a separate Work connection, select `--mcp-writes agents.create --mcp-create-harness` and pass that revision as `harness_revision` to `aw_agents_create` with a fresh creation key. To start the child with a task, select `--server-control-create-task` on the owner and `--mcp-create-task` on Work. The child uses its own installed components, provider, and tool grants. [First-Turn recovery](../../.agents/docs/LOCAL-PROTOCOL.md#recover-the-first-turn-of-a-private-child)
 
+### Inspect and compare prepared revisions
+
+Enable `--server-control --server-control-harness-reads` on the persistent owner. To inspect saved revisions with all writes disabled, select `--server-control-writes none` and use the original parent origin for the Harness connection.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile harness \
+  --mcp-writes none "$origin"
+```
+
+Recover a preparation with `aw_operations_get` and its saved key. Pass the receipt’s `revision` to `aw_harnesses_get` to read the normalized definition and check its digest. To compare two saved revisions, pass their refs as `before` and `after` to `aw_harnesses_diff`. The result names changed fields, setting keys and logical components whose pins or dependencies changed. The original Store checks disclosure for both revisions in one snapshot. These reads also work after reopening the same Session.
+
 ### Create a private Agent on the running owner
 
 Start the persistent owner with `--server-control --server-control-writes agents.create`. Give the Work attachment the saved parent Agent ref and select creation on that connection.

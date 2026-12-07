@@ -206,6 +206,8 @@ Discover the capabilities of the bound host with `system.describe`. `aw mcp atta
 | Intent | Attached Rust client | MCP | Model |
 |---|---|---|---|
 | Prepare a definition or derive an immutable revision | `harnesses_prepare(key, spec)` | `aw_harnesses_prepare` | `harness({definition})` or `harness({from, changes})` |
+| Read an exact candidate | `candidate.get(&mut client)` or `harnesses_get(&revision)` | `aw_harnesses_get` | `harnesses_get({revision})` |
+| Compare two candidate revisions | `harnesses_diff(DiffHarnessRequest { before, after })` | `aw_harnesses_diff` | `harnesses_diff({before, after})` |
 | Create work with an initial selection | `create(key, AgentSpec::new(title).harness(revision))` | `aw_agents_create` | `agent({task, harness_revision})` with subagents and harness selection enabled |
 | Recover a prior keyed write | `operation(&key)` | `aw_operations_get` | `operations_get({operation_key})` |
 | Page the bound Agent’s Turn refs | `jobs_list_turns(ListTurnsRequest::new(origin, limit))` | `aw_jobs_list({scope: "turns", ref, cursor?, limit})` | `jobs_list({scope: "turns", ref, cursor?, limit})` under its model tool grant |
@@ -289,6 +291,8 @@ let mut spec = aw_client::AgentSpec::new("Reviewer").harness(candidate.revision(
 spec.task = Some("Review this change".into());
 let creation = client.agents().create(&create_key, spec).await?;
 ```
+
+For a review before creation, enable `--server-control-harness-reads`. Read the original and derived definitions, then call `harnesses_diff` with their exact revision refs. A change to `instructions` appears in the diff’s `fields`. Read the instruction text in the derived definition and pass its reviewed revision to `AgentSpec::harness`. Attached MCP offers the two reads on `--mcp-profile harness`, including with `--mcp-writes none`. [Runnable reviewer](../../examples/sdk-client/README.md#select-a-prepared-harness-for-a-private-child)
 
 On reconnect to the same trusted host, caller and origin, `client.harnesses().recover_prepare(&prepare_op)` and `client.agents().recover_create(&create_op)` each perform one receipt lookup. An applied creation identifies the published child. The recovered handle can bind that child even if the original create response was lost. The stock parent socket accepts the initial Input in `spec.task` and uses the creation key for its receipt. The creation operation’s `initial_input` holds the visible Queue receipt for the task supplied at creation. Once the Input settles, that receipt identifies its exact child Turn. On the bound child, `resume_run(&create_op, wait)` follows the original Input even after later work. If a manager edits the pending Input, the Queue stores a new payload, even for identical text. The creation key still identifies the child and omits the replacement Input.
 
