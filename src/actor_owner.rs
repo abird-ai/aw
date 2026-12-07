@@ -2956,14 +2956,6 @@ impl Service {
         }
     }
 
-    pub(crate) fn admit_next_for_driver(
-        &self,
-        agent: &Agent,
-        identity: &aw_agent_core::InvocationIdentity,
-    ) -> Result<aw_store::QueueAdmission<aw_store::QueueExecutionPermit>> {
-        self.admit_for_driver(agent, identity, None)
-    }
-
     /// Claim an accepted direct send for the caller's bound Agent. The original
     /// mailbox chooses its next Input; a different head or an edited Input
     /// remains Pending. Run a claimed Turn inside the returned execution permit.
@@ -2973,17 +2965,17 @@ impl Service {
         identity: &aw_agent_core::InvocationIdentity,
         send: &aw_store::PreparedAgentSend,
     ) -> Result<aw_store::QueueAdmission<aw_store::QueueExecutionPermit>> {
-        self.admit_for_driver(agent, identity, Some(send))
+        self.admit_for_driver(agent, identity, aw_store::QueueDriverInput::Direct(send))
     }
 
-    fn admit_for_driver(
+    pub(crate) fn admit_for_driver(
         &self,
         agent: &Agent,
         identity: &aw_agent_core::InvocationIdentity,
-        bound_send: Option<&aw_store::PreparedAgentSend>,
+        input: aw_store::QueueDriverInput<'_>,
     ) -> Result<aw_store::QueueAdmission<aw_store::QueueExecutionPermit>> {
         self.admit_queued_with(agent, |scope| {
-            self.store.actor_queue_claim_for_driver(
+            self.store.actor_queue_claim_selected_for_driver(
                 agent,
                 scope,
                 &self.site,
@@ -2991,7 +2983,7 @@ impl Service {
                 self.epoch.get(),
                 self.source_execution.as_ref(),
                 identity,
-                bound_send,
+                input,
             )
         })?
         .try_map(|(_, permit)| Ok(permit))

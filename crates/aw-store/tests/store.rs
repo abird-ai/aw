@@ -9016,7 +9016,7 @@ async fn restart_recovers_unknown_model_receipt_without_replay() {
 #[tokio::test]
 async fn possible_write_recovery_blocks_other_sessions_at_same_root() {
     let temp = Temp::new();
-    let (sid, bid, actor) = {
+    let (sid, bid, actor, other, branch) = {
         let store = SessionStore::open(&temp.0).unwrap();
         let (a, _, _) = agent();
         let actor = a.actor().clone();
@@ -9063,7 +9063,18 @@ async fn possible_write_recovery_blocks_other_sessions_at_same_root() {
         )
         .await
         .unwrap();
-        (s.id, b.id, actor)
+        let (other, branch) = store.create(&actor, "waiting sibling", binding()).unwrap();
+        let (view, sibling) = store.activate(&actor, &other.id, &branch.id).unwrap();
+        assert!(!view.history.needs_reconciliation);
+        assert!(sibling
+            .begin(TurnStart {
+                turn_id: 1,
+                prompt: "wait for the root".into(),
+                identity: a.default_identity().unwrap(),
+            })
+            .await
+            .is_err());
+        (s.id, b.id, actor, other, branch)
     };
     let store = SessionStore::open(&temp.0).unwrap();
     // Reopening/recovery must preserve original immutable Host source proof,
@@ -9088,9 +9099,6 @@ async fn possible_write_recovery_blocks_other_sessions_at_same_root() {
     ));
     let (v, h) = store.activate(&actor, &sid, &bid).unwrap();
     assert!(v.history.needs_reconciliation);
-    let (other, branch) = store
-        .create(&actor, "new does not clear risk", binding())
-        .unwrap();
     assert!(
         store
             .activate(&actor, &other.id, &branch.id)

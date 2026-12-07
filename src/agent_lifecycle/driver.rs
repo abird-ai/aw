@@ -8,8 +8,14 @@ use std::{
 
 const DRIVER_COMMAND_CAPACITY: usize = 16;
 
+enum QueueWork {
+    Drain,
+    Initial(String),
+}
+
 enum DriverCommand {
     Wake,
+    Queue(QueueWork),
     Sources,
     Harness(Box<HarnessCommand>),
 }
@@ -151,6 +157,7 @@ fn command_reply<T>(
 }
 
 struct DriverWake {
+    queue_woken: AtomicBool,
     source_changed: tokio::sync::Notify,
     source_clock_dirty: AtomicBool,
     source_command_queued: AtomicBool,
@@ -227,6 +234,8 @@ impl agent_jobs::LiveAgentWake for DriverWake {
         if self.stopping.load(Ordering::Acquire) || self.control.is_closing() {
             return Err(Error::Conflict("bound Agent driver is stopping or closing"));
         }
+        // An ordinary wake can coalesce into a full channel during creation.
+        self.queue_woken.store(true, Ordering::Release);
         self.signal()
     }
 
@@ -253,6 +262,7 @@ fn channel() -> (Arc<DriverWake>, mpsc::Receiver<DriverCommand>) {
     let (sender, receiver) = mpsc::sync_channel(DRIVER_COMMAND_CAPACITY);
     (
         Arc::new(DriverWake {
+            queue_woken: AtomicBool::new(false),
             source_changed: tokio::sync::Notify::new(),
             source_clock_dirty: AtomicBool::new(false),
             source_command_queued: AtomicBool::new(false),
@@ -590,10 +600,23 @@ pub(super) fn activate(
     agent: Agent,
     selection: ProviderSelection,
     close: Arc<RootAgentClose>,
-    wake_on_start: bool,
+    startup: StartupWake,
 ) -> Result<Option<BoundAgentDriver>> {
     verify_receiver(&close, &agent)?;
     let (wake, receiver) = channel();
+    let command = match startup {
+        StartupWake::Explicit => Some(QueueWork::Drain),
+        StartupWake::Created => close
+            .store
+            .agent_created_initial_task(&close.actor, &close.canonical_ref)?
+            .map(QueueWork::Initial),
+    };
+    if let Some(command) = command {
+        // Queue this first, before publishing the ordinary wake capability.
+        wake.sender
+            .send(DriverCommand::Queue(command))
+            .map_err(|_| Error::Storage("missing initial driver channel"))?;
+    }
     if !close.router.install_live_owner(
         &close.canonical_ref,
         close.owner.clone(),
@@ -604,12 +627,7 @@ pub(super) fn activate(
     )? {
         return Ok(None);
     }
-    let driver =
-        BoundAgentDriver::spawn_registered(agent, selection, close, wake.clone(), receiver, None)?;
-    if wake_on_start {
-        agent_jobs::LiveAgentWake::wake(wake.as_ref())?;
-    }
-    Ok(Some(driver))
+    BoundAgentDriver::spawn_registered(agent, selection, close, wake, receiver, None).map(Some)
 }
 
 fn harness_context(close: &RootAgentClose) -> Result<aw_host::CallContext<'_>> {
@@ -726,6 +744,9 @@ fn drive(
     // A signaled queue can wait for Store access or a live execution root.
     // Completed and uncertain claims never arm this timer.
     let mut queue_retry: Option<QueueRetry> = None;
+    // A creation hint stays scoped through contention. Only a separate queue
+    // wake authorizes the usual drain of all eligible pending Inputs.
+    let mut queue_work = None;
     let mut source_at = Instant::now();
     loop {
         if wake.stopping.load(Ordering::Acquire) && !wake.control.is_closing() {
@@ -798,7 +819,9 @@ fn drive(
                             queue_retry = None;
                             command
                         }
-                        DriverCommand::Wake => {
+                        DriverCommand::Wake => continue,
+                        DriverCommand::Queue(work) => {
+                            queue_work = Some(work);
                             queue_wake = true;
                             continue;
                         }
@@ -833,6 +856,13 @@ fn drive(
                 if wake.stopping.load(Ordering::Acquire) {
                     return Ok(());
                 }
+                if wake.queue_woken.swap(false, Ordering::AcqRel) {
+                    queue_work = Some(QueueWork::Drain);
+                    queue_wake = true;
+                }
+                let Some(work) = queue_work.as_ref() else {
+                    break;
+                };
                 if let Some(retry) = queue_retry.as_mut() {
                     let due = retry.at <= Instant::now();
                     if !due && (!queue_wake || retry.root.is_none()) {
@@ -859,9 +889,13 @@ fn drive(
                     break;
                 };
                 let selected = installed.as_ref().unwrap_or(&selection);
+                let input = match work {
+                    QueueWork::Drain => aw_store::QueueDriverInput::Next,
+                    QueueWork::Initial(id) => aw_store::QueueDriverInput::Created(id),
+                };
                 let permit = match close
                     .owner
-                    .admit_next_for_driver(&agent, selected.identity())
+                    .admit_for_driver(&agent, selected.identity(), input)
                 {
                     Ok(aw_store::QueueAdmission::Claimed(permit)) => {
                         queue_retry = None;
@@ -875,7 +909,14 @@ fn drive(
                         QueueRetry::schedule(&mut queue_retry, None);
                         break;
                     }
-                    Ok(aw_store::QueueAdmission::Idle) | Err(_) => {
+                    Ok(aw_store::QueueAdmission::Idle) => {
+                        queue_work = None;
+                        queue_retry = None;
+                        break;
+                    }
+                    Err(_) => {
+                        // An installed harness can be stale. An explicit restore
+                        // may retry the original wake, with its original scope.
                         queue_retry = None;
                         break;
                     }
@@ -914,7 +955,8 @@ fn drive(
                     &close.canonical_ref,
                 ),
             );
-            if ran.is_err() {
+            if matches!(queue_work, Some(QueueWork::Initial(_))) || ran.is_err() {
+                queue_work = None;
                 break;
             }
             // One hint drains safely Pending work; hints coalesce while a Turn

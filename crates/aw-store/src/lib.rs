@@ -115,7 +115,8 @@ pub use actor_peer::{ActorPeerGrant, ActorPeerGrantState, ActorPeerPermission};
 pub use actor_queue::{
     model_queue_disposition_id, model_queue_request_id, queued_input_request_id, ActorQueueFact,
     ActorQueueRequest, ActorQueueView, ClaimedQueueInput, ModelQueueDispositionKind,
-    ModelQueueDispositionRequest, QueueAdmission, QueueClaim, QueueState, QueueTarget,
+    ModelQueueDispositionRequest, QueueAdmission, QueueClaim, QueueDriverInput, QueueState,
+    QueueTarget,
 };
 pub use agent_host::{
     AgentAdmission, AgentCreateAccess, AgentCreateAccessGrant, AgentCreateContext,

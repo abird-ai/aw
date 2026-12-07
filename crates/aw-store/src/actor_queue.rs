@@ -307,6 +307,15 @@ impl From<ActorQueueView> for aw_control::InputSubmission {
     }
 }
 
+/// Select which ordinary mailbox head a native driver may claim.
+#[derive(Clone, Copy)]
+pub enum QueueDriverInput<'a> {
+    Next,
+    /// Original Queue ID from this Agent's publication.
+    Created(&'a str),
+    Direct(&'a crate::PreparedAgentSend),
+}
+
 /// Native queue admission. Root and Store contention retain an unclaimed Input.
 pub enum QueueAdmission<T> {
     Idle,
@@ -1827,7 +1836,7 @@ impl SessionStore {
         source: Option<&crate::SandboxExecution>,
         identity: &InvocationIdentity,
     ) -> Result<QueueAdmission<(ClaimedQueueInput, crate::QueueExecutionPermit)>> {
-        self.actor_queue_claim_for_driver(
+        self.actor_queue_claim_selected_for_driver(
             agent,
             scope,
             site,
@@ -1835,7 +1844,7 @@ impl SessionStore {
             writer_epoch,
             source,
             identity,
-            None,
+            QueueDriverInput::Next,
         )
     }
 
@@ -1853,6 +1862,31 @@ impl SessionStore {
         identity: &InvocationIdentity,
         bound_send: Option<&crate::PreparedAgentSend>,
     ) -> Result<QueueAdmission<(ClaimedQueueInput, crate::QueueExecutionPermit)>> {
+        self.actor_queue_claim_selected_for_driver(
+            agent,
+            scope,
+            site,
+            recipient_actor,
+            writer_epoch,
+            source,
+            identity,
+            bound_send.map_or(QueueDriverInput::Next, QueueDriverInput::Direct),
+        )
+    }
+
+    /// A scoped hint may claim only its untouched original Input when selected by the mailbox.
+    #[allow(clippy::too_many_arguments)]
+    pub fn actor_queue_claim_selected_for_driver(
+        &self,
+        agent: &aw_agent_core::Agent,
+        scope: &aw_agent_core::InvocationScope,
+        site: &str,
+        recipient_actor: &str,
+        writer_epoch: u64,
+        source: Option<&crate::SandboxExecution>,
+        identity: &InvocationIdentity,
+        input: QueueDriverInput<'_>,
+    ) -> Result<QueueAdmission<(ClaimedQueueInput, crate::QueueExecutionPermit)>> {
         self.actor_queue_claim_next_in(
             agent.actor(),
             &scope.session_id,
@@ -1862,7 +1896,7 @@ impl SessionStore {
             writer_epoch,
             source,
             Some(agent),
-            bound_send,
+            input,
             |tx, process, turn, selected| {
                 let reservation = crate::queue_execution::reserve_in(
                     tx,
@@ -1907,7 +1941,7 @@ impl SessionStore {
             writer_epoch,
             source,
             receiver,
-            None,
+            QueueDriverInput::Next,
             |_, _, _, _| Ok(ControlFlow::Continue(())),
         )? {
             QueueAdmission::Claimed((claim, ())) => Ok(Some(claim)),
@@ -1928,7 +1962,7 @@ impl SessionStore {
         writer_epoch: u64,
         source: Option<&crate::SandboxExecution>,
         receiver: Option<&aw_agent_core::Agent>,
-        bound_send: Option<&crate::PreparedAgentSend>,
+        input: QueueDriverInput<'_>,
         reserve: impl FnOnce(
             &rusqlite::Transaction<'_>,
             &crate::coordination::ProcessIdentity,
@@ -1990,7 +2024,7 @@ impl SessionStore {
             Err(error) => return QueueAdmission::preclaim_error(error),
         };
         writer(&tx, owner, session, writer_epoch)?;
-        if let Some(send) = bound_send {
+        if let QueueDriverInput::Direct(send) = input {
             send.require_bound_owner(self, &tx, owner, session, branch, process.store_generation)?;
             send.require_queue_custody(&tx)?;
         }
@@ -2015,19 +2049,22 @@ impl SessionStore {
         let Some(selected) = next_pending(all.iter(), branch, site, turn)? else {
             return Ok(QueueAdmission::Idle);
         };
-        if let Some(send) = bound_send {
-            if send.request_id() != selected.request.request_id {
+        let original = match input {
+            QueueDriverInput::Next => None,
+            QueueDriverInput::Created(id) => Some((id, "host:create")),
+            QueueDriverInput::Direct(send) => Some((send.request_id(), recipient_actor)),
+        };
+        if let Some((id, sender)) = original {
+            if id != selected.request.request_id {
                 return Ok(QueueAdmission::Idle);
             }
-            if selected.request.sender != recipient_actor {
+            if selected.request.sender != sender {
                 return Err(Error::Denied(
-                    "direct send belongs to another Runtime Actor",
+                    "queued Input has a different original sender",
                 ));
             }
             if selected.revision != 1 {
-                return Err(Error::Conflict(
-                    "the original pending direct send was edited",
-                ));
+                return Err(Error::Conflict("the original pending Input was edited"));
             }
         }
         // A fresh Runtime incarnation may rebind a pending Input only when
@@ -2050,7 +2087,8 @@ impl SessionStore {
         if hash_payload(bytes.as_slice()) != selected.payload_sha256 {
             return Err(Error::Denied("queued private payload digest mismatch"));
         }
-        if bound_send.is_some_and(|send| send.text.as_bytes() != bytes.as_slice()) {
+        if matches!(input, QueueDriverInput::Direct(send) if send.text.as_bytes() != bytes.as_slice())
+        {
             return Err(Error::Conflict(
                 "queued payload differs from the original direct send",
             ));

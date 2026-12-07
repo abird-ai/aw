@@ -208,7 +208,10 @@ pub(super) fn receipt_in(
                 "initial Input differs from its construction custody",
             ));
         }
-        receipt.initial_input = Some(crate::ActorQueueView::from(&latest).into());
+        // A pending edit keeps the Queue ID, but replaces the original write-once payload.
+        if latest.payload_ref == task.payload_ref && latest.payload_sha256 == task.payload_sha256 {
+            receipt.initial_input = Some(crate::ActorQueueView::from(&latest).into());
+        }
     }
     Ok(receipt)
 }

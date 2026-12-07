@@ -46,6 +46,19 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-child-turn "$CREATE_KEY" "
 
 The Rust command returns the submission, Turn and harness admitted for that Turn. On MCP Inspect use `aw_jobs_get` with the selected Turn ref. This selection grants observation of the initial Turn under current child visibility. It carries no authority to cancel the Turn or delegate further spending.
 
+## Recover siblings sharing a Tool root
+
+On the running owner, create each child with its own saved creation key and initial task. Private children of this parent inherit the same Tool root. While one child runs, the other child can be published with `initial_input.state` set to `pending` and no `turn_id`. Read its original key with `--recover-create` or MCP `aw_operations_get`. The workers claim their Inputs as the root becomes available.
+
+On graceful shutdown, the admitted Turn can finish and a waiting Input stays in the Store. After reopening the same parent, a receipt lookup with writes disabled leaves that Input pending. To resume it, use an owner with `agents.create` and `--server-control-create-task`, then repeat the original create command with the same key, title and task. The worker runs the existing Input. After settlement, `--resume-child` and `--mcp-child-turn` use each child's own creation key to read its result.
+
+```sh
+scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
+python3 -B examples/sdk-client/test_owner_siblings.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+```
+
+The stock workflow runs a writer, reviewer and editor. The writer edits an actual workspace file, the reviewer waits for the root and the editor stays queued across shutdown. Rust and MCP recover the three original Turns after a read-only reopen.
+
 ## Select a harness for an owner-funded child
 
 On a native foreground run, the owner can grant delegation with `--subagent-enabled` and expose the `harness` tool with `--tools-allow harness`. The parent model prepares a harness, then passes the returned `revision` as `harness_revision` to `agent` along with the child's first task. The child runs that task under the selected revision and the parent's delegation budget. The example uses a loopback provider and allows one child model attempt.

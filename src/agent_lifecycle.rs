@@ -998,16 +998,6 @@ impl HostAgentActivation {
                 &agent,
             )?,
         };
-        let wake = match wake {
-            StartupWake::Explicit => true,
-            StartupWake::Created => match self
-                .store
-                .agent_created_initial_task(&self.actor, canonical_ref)?
-            {
-                None => false,
-                Some(id) => owner.queue_fact(&id)?.state == QueueState::Pending,
-            },
-        };
         let close = Arc::new(RootAgentClose::new(
             self.store.clone(),
             self.actor.clone(),
@@ -4367,6 +4357,61 @@ mod tests {
         assert!(!router.has_live_owner(&published[0].canonical_ref).unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
+        // Activate another published child while its original Input is displaced.
+        // Neither that head nor a later edit of the original may run on create replay.
+        let delayed_spec = AgentCreateRequest {
+            task: Some("initial delayed task".into()),
+            ..Default::default()
+        };
+        let delayed = service
+            .agents()
+            .publish_keyed(
+                &context,
+                "delayed-initial",
+                delayed_spec.clone(),
+                config,
+                &child_owner,
+            )
+            .unwrap();
+        let target = store
+            .agent_execution_binding(&child_owner, &delayed.canonical_ref)
+            .unwrap();
+        let session = target.session_id();
+        let initial = store
+            .actor_queue_list(&child_owner, session)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let other = store
+            .actor_queue_enqueue(
+                &child_owner,
+                aw_store::ActorQueueRequest {
+                    request_id: "earlier".into(),
+                    sender: "independent".into(),
+                    priority: -1,
+                    ..initial.request.clone()
+                },
+                "other task",
+            )
+            .unwrap();
+        let start_delayed = || {
+            let workers = Arc::new(ChildAgentWorkers::default());
+            let managed = activation.clone().with_child_workers(workers.clone());
+            let replay = service
+                .agents()
+                .create_keyed(
+                    &context,
+                    "delayed-initial",
+                    delayed_spec.clone(),
+                    config,
+                    &managed,
+                )
+                .unwrap();
+            assert_eq!(replay.canonical_ref, delayed.canonical_ref);
+            workers
+        };
+        let waiting = start_delayed();
+
         let created = service
             .agents()
             .create(
@@ -4399,6 +4444,23 @@ mod tests {
         .expect("activated host Agent must dispatch its committed initial task");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(settled.lifecycle, AgentLifecycle::Open);
+
+        aw_host::service::ChildWorkerOwner::retire(&*waiting).unwrap();
+        let fact = |id: &str| store.actor_queue_fact(&child_owner, session, id).unwrap();
+        assert_eq!(fact(&other.request.request_id), other);
+        assert_eq!(fact(&initial.request.request_id), initial);
+        let edited_initial = store
+            .actor_queue_update(
+                &child_owner,
+                session,
+                &initial.request.request_id,
+                initial.request.writer_epoch,
+                initial.revision,
+                "replacement task",
+                -2,
+            )
+            .unwrap();
+        let waiting = start_delayed();
 
         let replay = creator.create("host-activation-task-1", request).unwrap();
         assert_eq!(replay.canonical_ref, created.canonical_ref);
@@ -4520,6 +4582,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(send_replay.inputs_rev, sent.inputs_rev);
+        aw_host::service::ChildWorkerOwner::retire(&*waiting).unwrap();
+        assert_eq!(fact(&initial.request.request_id), edited_initial);
+        assert_eq!(fact(&other.request.request_id), other);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         let root_provider = Arc::new(CompletingProvider {

@@ -1564,7 +1564,7 @@ pub struct CreateAgentReceipt {
         schemars(with = "schema::RequiredNullable<AgentRef>")
     )]
     pub agent_ref: Option<AgentRef>,
-    /// Current receipt of the original initial task when published and visible.
+    /// Current receipt while the published, visible Input retains its original payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_input: Option<InputSubmission>,
 }

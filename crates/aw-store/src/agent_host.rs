@@ -2633,6 +2633,30 @@ mod tests {
                 task_receipt.initial_input,
                 Some(crate::ActorQueueView::from(&facts[0]).into())
             );
+            drop(connection);
+            // Even identical text replaces the pending Input's original payload custody.
+            let fact = &facts[0];
+            let edited = store
+                .actor_queue_update(
+                    &actor,
+                    &session,
+                    &fact.request.request_id,
+                    fact.request.writer_epoch,
+                    fact.revision,
+                    keyed_task_request.task.as_deref().unwrap(),
+                    fact.request.priority,
+                )
+                .unwrap();
+            assert_ne!(edited.payload_ref, fact.payload_ref);
+            let Some(crate::HostOperationReceipt::Create(replay)) = store
+                .host_operation_get(&actor, &root_ref, "task-key")
+                .unwrap()
+            else {
+                panic!("edited Input lost its original child publication");
+            };
+            assert_eq!(replay.agent_ref, task_receipt.agent_ref);
+            assert_eq!(replay.state, crate::AgentCreateState::Applied);
+            assert!(replay.initial_input.is_none());
         }
 
         // Viewing both Agents does not disclose another principal's original task.

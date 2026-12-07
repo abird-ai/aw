@@ -18,7 +18,7 @@ Replacing the execution binding or shutting down the owner joins its child worke
 
 ### Recover the first Turn of a private child
 
-Add `--server-control-create-task` alongside the `agents.create` write to accept an optional `task`. The original creator publishes the child and enqueues that initial Input under the same creation key. The parent’s ordinary attachment can poll `operations.get` for the Input receipt after a disconnect.
+Add `--server-control-create-task` alongside the `agents.create` write to accept an optional `task`. The original creator publishes the child and enqueues that initial Input under the same creation key. The parent’s ordinary attachment can poll `operations.get` for the Input receipt after a disconnect. If a manager edits the pending Input, the creation key continues to identify the child. An independent queue wake can drive the edited entry.
 
 Enable `--server-control-child-turns` to offer the separate read capability. After settlement, a v1 `attach_child_turn` upgrade supplies the parent origin and creation key. The owner resolves the original caller’s receipt under the saved parent. Current View of the published child and Manage for its initial Input are required. The upgraded Control greeting names the exact Turn. Each read checks the creation receipt and the Turn’s disclosure authority together. Use `jobs.get` for its authorized result. A writer can omit this capability, and a read-only owner reopening the same Session can offer it. [Rust example](../../examples/sdk-client/README.md#recover-a-childs-initial-turn)
 

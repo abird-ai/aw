@@ -539,16 +539,31 @@ pub(crate) fn needs_reconciliation_in(c: &Connection, s: &SessionInfo) -> Result
         |r| r.get(0),
     ))?;
     let physical_root = key(&s.binding)?;
-    let hazard: bool =
-        if crate::subagents::model_only_child_can_ignore_parent_hazard(c, &s.id, &physical_root)? {
-            false
-        } else {
-            db(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM hazards WHERE root_key=?1 AND state<>'settled')",
-                [&physical_root],
+    let hazard: bool = if crate::subagents::model_only_child_can_ignore_parent_hazard(
+        c,
+        &s.id,
+        &physical_root,
+    )? {
+        false
+    } else {
+        // A live sibling holds the root until settlement. Loading its peer must
+        // not latch that temporary wait as interrupted work on the new Agent.
+        db(c.query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM hazards h
+                   WHERE h.root_key=?1 AND h.state<>'settled'
+                     AND (h.session_id=?2 OR h.state<>'running' OR NOT EXISTS(
+                       SELECT 1 FROM runs r JOIN local_process_incarnations p
+                         ON p.process_id=r.owner_process_id AND p.store_generation=r.owner_store_generation
+                       WHERE r.id=h.run_id AND r.session_id=h.session_id AND r.root_key=h.root_key
+                         AND r.status='running' AND p.state='active'
+                         AND (p.lease_expires_at IS NULL OR p.lease_expires_at>?3)
+                     ))
+                 )",
+                params![physical_root, s.id, now()],
                 |r| r.get(0),
             ))?
-        };
+    };
     Ok(hazard || imported != 0)
 }
 
