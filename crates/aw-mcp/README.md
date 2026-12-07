@@ -18,6 +18,16 @@ The adapter connects to the existing private same-user socket. The owner keeps t
 
 Inspect can look up a source registration, subscription, cancellation, stdin or ACK receipt by its original operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. Both attached profiles expose tools only. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
 
+### Observe a selected Turn
+
+Enable `--server-control-turns` on the running Linux owner. Give Inspect or Work the saved canonical ref of an existing Turn on that Agent.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn "$TURN" "$origin"
+```
+
+The adapter checks that the original owner can observe that Turn before publishing its exact ref in `aw_jobs_get`. Read its snapshot, save the opaque `version`, and pass it as `after` on a later read or bounded wait. On reconnect, select the same Turn and reuse its saved version. The snapshot's `value.admitted_harness` reports the original Turn's recorded selection under current read authority. Other selected Jobs can share the connection. Turn selection grants observation only.
+
 ### Register and observe an alarm
 
 On the running Linux owner, `--server-control-register-alarm` enables registration and `--server-control-alarms` enables observation. Each requires `--server-control`. To register through MCP, select the constructor on a Work connection.

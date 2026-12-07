@@ -34,6 +34,9 @@ pub(crate) enum Action {
             default_value = "jobs.ack"
         )]
         mcp_writes: aw_mcp::server::ControlWrites,
+        /// Select one existing Turn of the attached Agent for conditional jobs.get.
+        #[arg(long = "mcp-turn", value_name = "TURN_REF")]
+        turn: Option<aw_control::TurnRef>,
         /// Select a registered directory watch by key for replay, status, cancellation and future delivery.
         #[arg(long = "mcp-watch", value_name = "OPERATION_KEY")]
         watch: Option<aw_control::OperationKey>,

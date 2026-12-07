@@ -156,8 +156,35 @@ pub fn selected_jobs_schema<'a>(
     if !matches!(method, Method::JobsGet | Method::JobsCancel) {
         return Err(crate::ValidationError("expected jobs.get or jobs.cancel"));
     }
+    selected_job_arguments(
+        method,
+        finite_roots,
+        sources.into_iter().map(crate::SourceJobRef::as_str),
+    )
+}
+
+/// Flat jobs.get arguments for the selected Turn, source Jobs and published finite roots.
+#[cfg(feature = "schema")]
+pub fn selected_jobs_get_schema<'a>(
+    finite_roots: bool,
+    sources: impl IntoIterator<Item = &'a crate::SourceJobRef>,
+    turn: Option<&'a crate::TurnRef>,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    let exact = sources
+        .into_iter()
+        .map(crate::SourceJobRef::as_str)
+        .chain(turn.map(crate::TurnRef::as_str));
+    selected_job_arguments(Method::JobsGet, finite_roots, exact)
+}
+
+#[cfg(feature = "schema")]
+fn selected_job_arguments<'a>(
+    method: Method,
+    finite_roots: bool,
+    exact: impl IntoIterator<Item = &'a str>,
+) -> Result<Map<String, Value>, crate::ValidationError> {
     let mut schema = method.params_schema();
-    schema["properties"]["ref"] = crate::wire::schema::selected_job_ref(finite_roots, sources);
+    schema["properties"]["ref"] = crate::wire::schema::selected_job_ref(finite_roots, exact);
     flat_schema(method, schema)
 }
 

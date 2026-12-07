@@ -742,6 +742,10 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-alarms", requires = "server_control")]
     server_control_alarms: bool,
+    /// Allow conditional jobs.get on exact Turns of the attached Agent.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long = "server-control-turns", requires = "server_control")]
+    server_control_turns: bool,
     #[arg(long)]
     serve_web: bool,
     #[arg(long = "device-link")]
@@ -787,6 +791,8 @@ impl Default for OwnerCliArgs {
             server_control_register_alarm: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_alarms: false,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_turns: false,
             serve_web: false,
             device_links: Vec::new(),
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1208,6 +1214,8 @@ pub(crate) struct RunArgs {
     server_control_register_alarm: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_alarms: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_turns: bool,
     serve_web: bool,
     device_links: Vec<PathBuf>,
     #[cfg(all(feature = "net", feature = "web"))]
@@ -1370,6 +1378,8 @@ impl RunArgs {
             server_control_register_alarm: owner.server_control_register_alarm,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_alarms: owner.server_control_alarms,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_turns: owner.server_control_turns,
             serve_web: owner.serve_web,
             device_links: owner.device_links,
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1927,6 +1937,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 register_watch,
                 alarm,
                 register_alarm,
+                turn,
                 origin,
             }) => {
                 if !stdio {
@@ -1943,7 +1954,8 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                     .with_watch_registration(register_watch)
                     .with_watch_subscription(mcp_writes.subscribe)
                     .with_alarm(alarm)
-                    .with_alarm_registration(register_alarm),
+                    .with_alarm_registration(register_alarm)
+                    .with_turn(turn),
                 ))?;
                 Ok(0)
             }
@@ -3177,7 +3189,8 @@ fn run_agent_with_shell_containment(
                 .with_watch_registration(args.server_control_register_watch)
                 .with_watch_subscription(args.server_control_writes.subscribe)
                 .with_alarm_registration(args.server_control_register_alarm)
-                .with_alarm_observation(args.server_control_alarms);
+                .with_alarm_observation(args.server_control_alarms)
+                .with_turn_observation(args.server_control_turns);
                 let owner_options = aw::web::LocalOwnerOptions {
                     workspace,
                     socket: &owner_socket,

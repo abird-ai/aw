@@ -92,16 +92,16 @@ fn process_send_schema() -> Value {
 
 pub(crate) fn selected_job_ref<'a>(
     finite_roots: bool,
-    sources: impl IntoIterator<Item = &'a SourceJobRef>,
+    exact: impl IntoIterator<Item = &'a str>,
 ) -> Value {
     let mut choices = Vec::new();
     if finite_roots {
         choices.push(finite_ref_schema("").to_value());
     }
     choices.extend(
-        sources
+        exact
             .into_iter()
-            .map(|source| serde_json::json!({"type":"string","const":source})),
+            .map(|reference| serde_json::json!({"type":"string","const":reference})),
     );
     match choices.len() {
         0 => Value::Bool(false),

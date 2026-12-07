@@ -116,6 +116,7 @@ async fn advertised_stream_read_preserves_raw_offsets_and_live_end() {
     // A host can advertise jobs.read while supporting only the original text representation.
     assert!(!client.supports_binary_read());
     assert!(!client.supports_watch_lifecycle());
+    assert!(!client.supports_turn_observation());
     assert!(!client.supports_alarm_lifecycle());
     assert!(!client.supports_alarm_cancel());
     assert_eq!(client.supports_finite_cancel(), None);

@@ -8,6 +8,33 @@ cargo run --locked -p aw-owner-client-example -- /absolute/private/owner.sock
 
 This accesses the existing owner's configured accounts and history. It is not a user-device inference bridge, a credential transfer, or a multi-user login.
 
+## Observe an exact Turn on the running owner
+
+Start the Linux owner with `--server-control --server-control-turns` and its usual Session options. An observer needs the private socket and a canonical Turn ref from that Agent. Save the ref and the opaque `version` returned by `jobs.get` to resume on a new connection.
+
+```sh
+scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
+observe=target/debug/examples/observe_turn
+"$observe" "$SOCKET" "$TURN_REF"
+"$observe" "$SOCKET" "$TURN_REF" "$VERSION" 15000
+```
+
+With a version, the last argument bounds the wait in milliseconds (default zero). A changed snapshot carries `value.job.observation` and `value.admitted_harness`. The observation records execution status, history attachment and any visible result. A bound harness identifies the revision admitted for that Turn. `unbound` records the absence of a binding, and `unavailable` withholds provenance under the caller's current authority. A conditional read can also return `unchanged` or `stale`. Read again without `after` to establish a fresh baseline after `stale`.
+
+An MCP Inspect connection selects the same Turn. Call `aw_jobs_get` with its exact `ref`, then with the saved `after` and optional `wait_ms`.
+
+```sh
+origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn "$TURN_REF" "$origin"
+```
+
+The stock workflow parks one provider request so Rust and MCP can observe a running Turn, then reads the completed result, reconnects using the saved version and replaces the Session during a pending wait.
+
+```sh
+scripts/aw-cargo build --locked -p aw-cli --bin aw
+python3 -B examples/sdk-client/test_owner_turn.py --aw target/debug/aw --observer "$observe"
+```
+
 ## Copy a finite output stream
 
 The `copy_finite` example copies a finite node’s output into an application-owned SQLite database. It reads one 16 KiB page by default. Use `--pages N` to drain up to N pages on the same attachment. Pass a root returned by `jobs.list` to `jobs.get`. From the returned Process view, select `job.node(1)?`. For a Graph, select the node that produced the stream. Choose `stdout`, `stderr`, or `result` according to the node's available streams.

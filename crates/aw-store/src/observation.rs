@@ -442,6 +442,22 @@ mod tests {
         }
     }
 
+    async fn revoke_while_waiting<T>(
+        wait: impl std::future::Future<Output = Result<ObservationOutcome>>,
+        revoke: impl FnOnce() -> Result<T>,
+    ) -> T {
+        let (read, change) = tokio::join!(
+            biased;
+            tokio::time::timeout(std::time::Duration::from_secs(5), wait),
+            async { revoke().unwrap() }
+        );
+        assert!(matches!(
+            read.expect("grant change wakes the pending observation"),
+            Err(Error::Denied(_))
+        ));
+        change
+    }
+
     #[tokio::test]
     async fn conditional_snapshots_follow_original_state_and_disclosure_authority() {
         let store = SessionStore::in_memory().unwrap();
@@ -724,15 +740,33 @@ mod tests {
             shared_view,
             ObservationValue::Agent { activity: None, .. }
         ));
-        let revoked = store
-            .agent_access_set_ref(&owner, &agent, &viewer_ref, None, granted.rev)
-            .unwrap();
+        let revoked = revoke_while_waiting(
+            store.observation_watch(
+                SnapshotContent::Full,
+                &viewer,
+                &agent,
+                &agent,
+                &viewer_cursor,
+                MAX_OBSERVATION_WAIT_MS,
+            ),
+            || {
+                store.agent_access_set(
+                    &owner,
+                    &session.id,
+                    &branch.id,
+                    &viewer_ref,
+                    None,
+                    granted.rev,
+                )
+            },
+        )
+        .await;
         assert!(matches!(
             read(&viewer, &agent, Some("invalid")),
             Err(Error::Denied(_))
         ));
         store
-            .agent_access_set_ref(&owner, &agent, &viewer_ref, Some(permissions), revoked.rev)
+            .agent_access_set_ref(&owner, &agent, &viewer_ref, Some(permissions), revoked)
             .unwrap();
         assert_eq!(
             read(&viewer, &agent, Some(&viewer_cursor)).unwrap(),
@@ -770,13 +804,19 @@ mod tests {
             user
         };
         let (source_cursor, _) = snapshot(read(&owner, &turn_ref, None).unwrap());
-        store
-            .grant(&source_owner, &source.id, &owner, None)
-            .unwrap();
-        assert!(matches!(
-            read(&owner, &turn_ref, Some(&source_cursor)),
-            Err(Error::Denied(_))
-        ));
+        // Park a read of the completed answer before revoking its original source.
+        let wait = store.observation_watch(
+            SnapshotContent::Full,
+            &owner,
+            &agent,
+            &turn_ref,
+            &source_cursor,
+            MAX_OBSERVATION_WAIT_MS,
+        );
+        revoke_while_waiting(wait, || {
+            store.grant(&source_owner, &source.id, &owner, None)
+        })
+        .await;
         store
             .grant(&source_owner, &source.id, &owner, Some(false))
             .unwrap();

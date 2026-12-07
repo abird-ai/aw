@@ -4,7 +4,7 @@ use aw_client::{Client, StdioClient};
 use aw_control::{
     events::{EventSubject, ReadAfter, ReadEventsRequest},
     AgentRef, CancellableJobRef, JobSnapshot, JobSnapshotValue, JobTarget, OperationView,
-    SendJobRequest, SourceJobKind, SourceJobRef,
+    SendJobRequest, SourceJobKind, SourceJobRef, TurnRef,
 };
 use std::{
     path::{Path, PathBuf},
@@ -39,6 +39,7 @@ pub struct AttachedOptions {
 #[derive(Clone, Debug, Default)]
 pub struct AttachedSelection {
     options: AttachedOptions,
+    turn: Option<TurnRef>,
     alarm: Option<OperationKey>,
     register_alarm: bool,
     register_watch: bool,
@@ -57,6 +58,12 @@ impl AttachedOptions {
 }
 
 impl AttachedSelection {
+    /// Select an existing Turn of the attached Agent for conditional jobs.get.
+    pub fn with_turn(mut self, turn: Option<TurnRef>) -> Self {
+        self.turn = turn;
+        self
+    }
+
     /// Select one alarm by its registration key for observation and any permitted Work cancellation.
     pub fn with_alarm(mut self, key: Option<OperationKey>) -> Self {
         self.alarm = key;
@@ -143,6 +150,7 @@ pub async fn serve_stdio_attached_with_selection(
 ) -> Result<()> {
     let AttachedSelection {
         options,
+        turn,
         alarm,
         register_alarm,
         register_watch,
@@ -174,6 +182,9 @@ pub async fn serve_stdio_attached_with_selection(
         .into_control(origin)
         .await
         .map_err(|_| Error::Denied("local owner did not accept the requested Control origin"))?;
+    if let Some(turn) = &turn {
+        select_turn(&mut client, origin, turn).await?;
+    }
     let watch_subject = match options.watch {
         Some(key) => Some(select_watch(&mut client, &key).await?),
         None => None,
@@ -218,7 +229,7 @@ pub async fn serve_stdio_attached_with_selection(
             return subscribe_watch;
         }
         if name == Method::JobsGet.as_str() {
-            return finite.get || watch_job.is_some() || alarm_job.is_some();
+            return finite.get || turn.is_some() || watch_job.is_some() || alarm_job.is_some();
         }
         if name == Method::JobsCancel.as_str() {
             return finite.cancel || cancel_alarm || writes.cancel && watch_job.is_some();
@@ -241,6 +252,7 @@ pub async fn serve_stdio_attached_with_selection(
         instance,
         writes,
         finite,
+        turn,
         watch_subject,
         watch_job,
         alarm_job,
@@ -255,7 +267,8 @@ pub async fn serve_stdio_attached_with_selection(
         export,
         description,
         finite,
-        SourceExports {
+        AttachedExports {
+            turn: endpoint.turn.as_ref(),
             watch_subject: endpoint.watch_subject.as_ref(),
             watch_job: endpoint.watch_job.as_ref(),
             alarm_job: endpoint.alarm_job.as_ref(),
@@ -267,6 +280,21 @@ pub async fn serve_stdio_attached_with_selection(
     )?
     .serve(tokio::io::stdin(), tokio::io::stdout())
     .await
+}
+
+async fn select_turn(client: &mut Connection, origin: &AgentRef, turn: &TurnRef) -> Result<()> {
+    if turn.agent_ref() != origin.as_str() || !client.supports_turn_observation() {
+        return Err(Error::Denied(
+            "local owner does not offer observation of the selected Turn",
+        ));
+    }
+    match client.jobs_get(turn.clone()).await {
+        Ok(JobSnapshot::Snapshot {
+            value: JobSnapshotValue::Turn { job, .. },
+            ..
+        }) if job.execution_ref == *turn && job.observation.is_some() => Ok(()),
+        _ => Err(Error::Denied("selected Turn unavailable on this owner")),
+    }
 }
 
 async fn select_alarm(client: &mut Connection, key: &OperationKey) -> Result<SourceJobRef> {
@@ -349,6 +377,7 @@ struct AttachedOwner {
     instance: String,
     writes: JobWrites,
     finite: FiniteExports,
+    turn: Option<TurnRef>,
     watch_subject: Option<EventSubject>,
     watch_job: Option<SourceJobRef>,
     alarm_job: Option<SourceJobRef>,
@@ -401,6 +430,7 @@ impl AttachedOwner {
                         == Some(subscribe.subject.as_str())
             }
             Call::JobsGet(get) => match &get.target {
+                JobTarget::Turn(turn) => self.turn.as_ref() == Some(turn),
                 JobTarget::Finite(_) => self.finite.get,
                 JobTarget::Source(source) => {
                     self.watch_job.as_ref() == Some(source)

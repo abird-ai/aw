@@ -30,6 +30,7 @@ pub(super) struct Projection {
     owner: LocalControlOptions,
     watch_jobs: bool,
     alarm_jobs: bool,
+    turn_jobs: bool,
 }
 
 impl Projection {
@@ -42,6 +43,7 @@ impl Projection {
             owner,
             watch_jobs: job_targets && owner.methods.watch_events,
             alarm_jobs: job_targets && owner.observe_alarms,
+            turn_jobs: job_targets && owner.observe_turns,
         }
     }
 }
@@ -57,6 +59,7 @@ pub(super) struct Capabilities {
     jobs_watch_lifecycle: bool,
     jobs_alarm_lifecycle: bool,
     jobs_cancel_alarm: bool,
+    jobs_turn_observation: bool,
     jobs_cancel_finite: bool,
 }
 
@@ -78,6 +81,8 @@ impl Capabilities {
                 && control.supports_finite_binary_read(),
             jobs_watch_lifecycle: projection.watch_jobs && watch_events,
             jobs_alarm_lifecycle: projection.alarm_jobs && clock,
+            jobs_turn_observation: projection.turn_jobs
+                && description.capabilities.supports(Method::JobsGet),
             jobs_cancel_alarm: projection.alarm_jobs
                 && clock
                 && projection.owner.methods.writes.cancel,
@@ -217,6 +222,12 @@ async fn dispatch(
             "original local Control binding unavailable",
         );
     };
+    let turn_read = matches!(
+        &request.call,
+        Call::JobsGet(aw_control::GetJobRequest {
+            target: JobTarget::Turn(turn), ..
+        }) if projection.turn_jobs && turn.agent_ref() == origin.as_str()
+    );
     let source_read = match &request.call {
         Call::EventsRead(read) => Some((
             read.file_change_source()
@@ -304,7 +315,7 @@ async fn dispatch(
                 && sub.subject.file_change_source().is_some()
         }
         call if !projection.owner.methods.writes.allows_call(call) => false,
-        Call::JobsGet(get) => matches!(get.target, JobTarget::Finite(_)),
+        Call::JobsGet(get) => turn_read || matches!(get.target, JobTarget::Finite(_)),
         Call::JobsCancel(cancel) => match cancel.target {
             CancellableJobRef::Source(_) => projection.watch_jobs || projection.alarm_jobs,
             CancellableJobRef::Finite(_) => true,
@@ -321,13 +332,52 @@ async fn dispatch(
         );
     }
     let id = request.id.clone();
-    if matches!(&request.call, Call::JobsGet(get) if get.wait_ms > 0) {
-        // This observation is detachable; its wait never occupies a blocking worker.
-        return tokio::select! {
-            response = control.dispatch_async(request) => response,
-            _ = app.0.shutdown.cancelled() => reject_control(id, ErrorCode::Unavailable, "local owner stopped"),
+    let mut request = request;
+    let binding = if matches!(&request.call, Call::JobsGet(get) if get.wait_ms > 0) {
+        if !turn_read {
+            // The finite observation runs through the original live owner.
+            return tokio::select! {
+                response = control.dispatch_async(request) => response,
+                _ = app.0.shutdown.cancelled() => reject_control(id, ErrorCode::Unavailable, "local owner stopped"),
+            };
+        }
+        let control = control.clone();
+        drop(binding);
+        let unavailable = || {
+            reject_control(
+                id.clone(),
+                ErrorCode::Unavailable,
+                "original Turn binding unavailable",
+            )
         };
-    }
+        let response = tokio::select! {
+            response = control.dispatch_async(request.clone()) => response,
+            _ = app.0.local_control_retired.cancelled() => return unavailable(),
+            _ = app.0.shutdown.cancelled() => return unavailable(),
+        };
+        let (binding, contended) = match app.0.local_control.clone().try_read_owned() {
+            Ok(binding) => (binding, false),
+            Err(_) => (app.0.local_control.clone().read_owned().await, true),
+        };
+        if !auth_alive(app)
+            || !binding
+                .as_ref()
+                .is_some_and(|bound| Arc::ptr_eq(bound, &control))
+        {
+            return unavailable();
+        }
+        if !contended {
+            return response;
+        }
+        // A view change held the lock across disclosure. If the same binding survived,
+        // refresh the original comparison under it before releasing the answer or cursor.
+        if let Call::JobsGet(get) = &mut request.call {
+            get.wait_ms = 0;
+        }
+        binding
+    } else {
+        binding
+    };
     let app = app.clone();
     let mutating = request.call.is_mutating();
     // The worker owns the binding through dispatch, even after a transport disconnect.
@@ -360,7 +410,10 @@ async fn dispatch(
                         name == method.as_str()
                             && match method {
                                 Method::JobsGet => {
-                                    finite_get || watch || capabilities.jobs_alarm_lifecycle
+                                    finite_get
+                                        || watch
+                                        || capabilities.jobs_alarm_lifecycle
+                                        || capabilities.jobs_turn_observation
                                 }
                                 Method::JobsCancel => {
                                     capabilities.jobs_cancel_finite

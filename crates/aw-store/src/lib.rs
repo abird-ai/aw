@@ -1727,6 +1727,7 @@ impl SessionStore {
             expected_rev,
         )?;
         db(tx.commit())?;
+        self.signal_event_wake();
         Ok(next)
     }
 
@@ -2509,6 +2510,7 @@ impl SessionStore {
             serde_json::json!({"session_id":session,"member":member.as_str(),"append":append}),
         )?;
         db(tx.commit())?;
+        self.signal_event_wake();
         Ok(())
     }
     pub fn usage(&self, actor: &PrincipalId, session: &str) -> Result<StoredUsage> {

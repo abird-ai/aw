@@ -141,7 +141,7 @@ impl ExportProfile {
 
 #[derive(Clone, Copy, Default)]
 struct FiniteExports {
-    /// Attached sockets select finite roots independently of exact source Jobs.
+    /// Attached sockets select finite roots independently of exact Turn and source refs.
     attached: bool,
     get: bool,
     cancel: bool,
@@ -149,7 +149,8 @@ struct FiniteExports {
 }
 
 #[derive(Clone, Copy, Default)]
-struct SourceExports<'a> {
+struct AttachedExports<'a> {
+    turn: Option<&'a aw_control::TurnRef>,
     watch_subject: Option<&'a aw_control::events::EventSubject>,
     watch_job: Option<&'a aw_control::SourceJobRef>,
     alarm_job: Option<&'a aw_control::SourceJobRef>,
@@ -219,7 +220,7 @@ where
             profile,
             description,
             finite,
-            SourceExports::default(),
+            AttachedExports::default(),
         )
     }
 }
@@ -230,7 +231,7 @@ impl<E> ProjectedServer<E> {
         profile: ExportProfile,
         description: aw_control::SystemDescription,
         finite: FiniteExports,
-        sources: SourceExports<'_>,
+        attached: AttachedExports<'_>,
     ) -> Result<Self> {
         // Bound parameter schemas and dispatch use the same positive method list.
         let mut capabilities = description.capabilities;
@@ -244,13 +245,13 @@ impl<E> ProjectedServer<E> {
             .filter(|method| {
                 let register = profile == ExportProfile::Work
                     && match method {
-                        Method::FsWatch => sources.watch_origin.is_some(),
-                        Method::Alarm => sources.alarm_origin.is_some(),
+                        Method::FsWatch => attached.watch_origin.is_some(),
+                        Method::Alarm => attached.alarm_origin.is_some(),
                         _ => false,
                     };
                 (profile.exports(*method) || register) && capabilities.supports(*method)
             })
-            .map(|method| tool_definition(method, &capabilities, finite, sources))
+            .map(|method| tool_definition(method, &capabilities, finite, attached))
             .collect::<Result<Vec<_>>>()?;
         if profile == ExportProfile::Tasks && tools.len() != tasks::METHODS.len() {
             return Err(Error::Denied(
@@ -769,31 +770,31 @@ fn tool_definition(
     method: Method,
     capabilities: &Capabilities,
     finite: FiniteExports,
-    sources: SourceExports<'_>,
+    attached: AttachedExports<'_>,
 ) -> Result<Tool> {
     let schema = match method {
-        Method::Alarm => match sources.alarm_origin {
+        Method::Alarm => match attached.alarm_origin {
             Some(origin) => aw_control::tool_arguments::alarm_schema(origin),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
-        Method::FsWatch => match sources.watch_origin {
+        Method::FsWatch => match attached.watch_origin {
             Some(origin) => aw_control::tool_arguments::directory_watch_schema(origin),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
-        Method::EventsRead => match sources.watch_subject {
+        Method::EventsRead => match attached.watch_subject {
             Some(subject) => aw_control::tool_arguments::events_read_subject_schema(subject),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
-        Method::EventsSubscribe => match sources.watch_subject.zip(sources.watch_recipient) {
+        Method::EventsSubscribe => match attached.watch_subject.zip(attached.watch_recipient) {
             Some((subject, recipient)) => {
                 aw_control::tool_arguments::events_subscribe_subject_schema(subject, recipient)
             }
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
-        Method::JobsGet if finite.attached => aw_control::tool_arguments::selected_jobs_schema(
-            method,
+        Method::JobsGet if finite.attached => aw_control::tool_arguments::selected_jobs_get_schema(
             finite.get,
-            sources.watch_job.into_iter().chain(sources.alarm_job),
+            attached.watch_job.into_iter().chain(attached.alarm_job),
+            attached.turn,
         ),
         Method::JobsRead => aw_control::tool_arguments::read_schema(
             capabilities.supports(Method::JobsAck),
@@ -802,18 +803,18 @@ fn tool_definition(
         Method::JobsCancel if finite.attached => aw_control::tool_arguments::selected_jobs_schema(
             method,
             finite.cancel,
-            sources
+            attached
                 .watch_job
                 .into_iter()
-                .chain(sources.alarm_job.filter(|_| sources.cancel_alarm)),
+                .chain(attached.alarm_job.filter(|_| attached.cancel_alarm)),
         ),
         Method::JobsCancel if finite.cancel => aw_control::tool_arguments::schema(method),
         _ => aw_control::tool_arguments::schema_for(method, capabilities),
     }
     .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
-    let description = if method == Method::Alarm && sources.alarm_origin.is_some() {
+    let description = if method == Method::Alarm && attached.alarm_origin.is_some() {
         "Register a non-waking alarm under an existing Turn of this Agent. at is UTC Unix milliseconds as a decimal string. Save operation_key to recover the original Job with aw_operations_get."
-    } else if method == Method::FsWatch && sources.watch_origin.is_some() {
+    } else if method == Method::FsWatch && attached.watch_origin.is_some() {
         "Register a directory change stream under an existing Turn of this Agent. Save operation_key before calling. Recover the original Job, subject and starting checkpoint with aw_operations_get."
     } else {
         aw_control::tool_arguments::description(method)

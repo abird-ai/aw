@@ -998,6 +998,7 @@ pub struct LocalControlOptions {
     subscribe_watch: bool,
     register_alarm: bool,
     observe_alarms: bool,
+    observe_turns: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1023,6 +1024,12 @@ impl LocalControlOptions {
     /// Allow status for the issuing Agent's alarms. Selecting the cancel write also permits retirement.
     pub fn with_alarm_observation(mut self, enabled: bool) -> Self {
         self.observe_alarms = enabled;
+        self
+    }
+
+    /// Allow exact Turn observations from this Agent's journal.
+    pub fn with_turn_observation(mut self, enabled: bool) -> Self {
+        self.observe_turns = enabled;
         self
     }
 

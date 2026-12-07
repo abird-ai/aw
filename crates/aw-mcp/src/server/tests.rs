@@ -66,7 +66,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                 binary_read: true,
                 ..Default::default()
             },
-            SourceExports::default(),
+            AttachedExports::default(),
         )
         .unwrap();
         let (_, _, validator) = crate::offered(&tool, "aw").unwrap();
@@ -114,7 +114,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::JobsRead,
         &Capabilities::baseline(),
         FiniteExports::default(),
-        SourceExports::default(),
+        AttachedExports::default(),
     )
     .unwrap();
     let (_, _, inspect) = crate::offered(&inspect, "aw").unwrap();
@@ -133,7 +133,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             binary_read: true,
             ..Default::default()
         },
-        SourceExports::default(),
+        AttachedExports::default(),
     )
     .unwrap();
     let (_, _, binary_inspect) = crate::offered(&binary_inspect, "aw").unwrap();
@@ -186,7 +186,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::Alarm,
         &live,
         FiniteExports::default(),
-        SourceExports {
+        AttachedExports {
             alarm_origin: Some(&origin),
             ..Default::default()
         },
@@ -204,7 +204,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::FsWatch,
         &live,
         FiniteExports::default(),
-        SourceExports {
+        AttachedExports {
             watch_origin: Some(&origin),
             ..Default::default()
         },
@@ -244,7 +244,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::EventsRead,
         &live,
         FiniteExports::default(),
-        SourceExports {
+        AttachedExports {
             watch_subject: Some(&subject),
             ..Default::default()
         },
@@ -268,7 +268,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::EventsSubscribe,
         &live,
         FiniteExports::default(),
-        SourceExports {
+        AttachedExports {
             watch_subject: Some(&subject),
             watch_recipient: Some(&recipient),
             ..Default::default()
@@ -455,7 +455,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::JobsGet,
         &Capabilities::baseline(),
         FiniteExports::default(),
-        SourceExports::default(),
+        AttachedExports::default(),
     )
     .unwrap();
     let (_, _, stored) = crate::offered(&stored_tool, "aw").unwrap();
@@ -466,6 +466,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(!stored.is_valid(&finite));
     assert!(stored.is_valid(&source));
 
+    let selected_turn = aw_control::TurnRef::new(turn).unwrap();
     let selected = aw_control::SourceJobRef::new(source["ref"].as_str().unwrap()).unwrap();
     let alarm_ref =
         aw_control::SourceJobRef::new(format!("{turn}/j:src_{}", "c".repeat(32))).unwrap();
@@ -482,7 +483,8 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                     cancel: finite_roots,
                     ..Default::default()
                 },
-                SourceExports {
+                AttachedExports {
+                    turn: Some(&selected_turn),
                     watch_job: Some(&selected),
                     alarm_job: Some(&alarm_ref),
                     cancel_alarm,
@@ -499,7 +501,8 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                 ),
                 (format!("{turn}/j:src_{}", "b".repeat(32)), false),
                 (format!("{turn}/j:build"), finite_roots),
-                (turn.to_owned(), false),
+                (turn.to_owned(), method == Method::JobsGet),
+                ("/d:local/i:alice/p:repo/a:root/t:8".to_owned(), false),
             ] {
                 let mut args = json!({"ref": reference});
                 if method == Method::JobsCancel {
@@ -514,7 +517,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
         Method::JobsCancel,
         &live,
         FiniteExports::default(),
-        SourceExports::default(),
+        AttachedExports::default(),
     )
     .unwrap();
     let (_, _, restricted_cancel) = crate::offered(&restricted_cancel, "aw").unwrap();
@@ -526,7 +529,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             cancel: true,
             ..Default::default()
         },
-        SourceExports::default(),
+        AttachedExports::default(),
     )
     .unwrap();
     let (_, _, attached_cancel) = crate::offered(&attached_cancel, "aw").unwrap();
