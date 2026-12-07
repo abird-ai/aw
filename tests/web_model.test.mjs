@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { acceptSnapshot, acceptDelta, canSend, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel } from '../web/model.js';
 const snapshot = (extra={}) => ({ instance:'i', sequence:0, revision:0, turns:[], model:'fixture', profile:'test', pending:null, ...extra });
 test('send disabled before pairing', () => assert.equal(canSend(null,false,'hello'),false));
-test('send disabled while busy', () => assert.equal(canSend(snapshot({pending:{run_id:1}}),false,'hello'),false));
+test('send disabled while busy', () => {
+  assert.equal(canSend(snapshot({busy:true}),false,'hello'),false);
+  assert.equal(canSend(snapshot({pending:{run_id:1}}),false,'hello'),false);
+});
 test('send disabled for empty text', () => assert.equal(canSend(snapshot(),false,'  '),false));
 test('UTF-8, not JS length, bounds prompts', () => { assert.equal(utf8Bytes('🐦'),4); assert.equal(canSend(snapshot(),false,'🐦'.repeat(MAX_PROMPT_BYTES/2)),false); });
 test('normal Enter submits', () => assert.equal(isSubmitKey({key:'Enter',isComposing:false,shiftKey:false}),true));

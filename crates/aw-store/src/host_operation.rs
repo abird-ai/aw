@@ -201,8 +201,8 @@ impl PreparedAgentSend {
         &self.operation.locator.request_id
     }
 
-    /// Reauthorize the original direct-send locator in this queue claim transaction.
-    pub(crate) fn require_bound_claim(
+    /// Reauthorize the original owner at foreground acceptance and claim.
+    pub(crate) fn require_bound_owner(
         &self,
         store: &SessionStore,
         connection: &Connection,
@@ -234,7 +234,11 @@ impl PreparedAgentSend {
         {
             return Err(Error::Denied("direct send Submit authority changed"));
         }
-        if !op.exists_in(connection)? {
+        Ok(())
+    }
+
+    pub(crate) fn require_queue_custody(&self, connection: &Connection) -> Result<()> {
+        if !self.operation.exists_in(connection)? {
             return Err(Error::Conflict("direct send has no original queue custody"));
         }
         Ok(())
@@ -297,7 +301,13 @@ impl PreparedAgentCancel {
         }
         self.operation
             .authorize_in(connection, AgentPermission::View)?;
-        self.operation.control_replay_in(connection, self.turn_id)
+        self.operation.control_replay_in(
+            connection,
+            self.turn_id,
+            Error::Transport(
+                "concurrent Actor cancellation is unresolved; inspect the original key",
+            ),
+        )
     }
 
     /// An unchanged grant and revision must authorize each new cancellation handoff.
@@ -490,7 +500,7 @@ fn queue_receipt_in(connection: &Connection, locator: &Locator) -> Result<ActorQ
 fn control_receipt_in(
     connection: &Connection,
     locator: &Locator,
-    replay: bool,
+    unresolved: Option<Error>,
 ) -> Result<AgentCancelReceipt> {
     if let Some(receipt) = foreground_cancel::receipt_in(connection, locator)? {
         return Ok(receipt);
@@ -510,15 +520,13 @@ fn control_receipt_in(
             "host control custody target differs from its origin locator",
         ));
     }
-    if replay
-        && !matches!(
+    if let Some(error) = unresolved.filter(|_| {
+        !matches!(
             fact.state,
             ActorControlState::Applied | ActorControlState::Rejected
         )
-    {
-        return Err(Error::Conflict(
-            "host cancellation outcome is unresolved or inspected; do not replay",
-        ));
+    }) {
+        return Err(error);
     }
     Ok((&fact).into())
 }
@@ -737,11 +745,12 @@ impl HostOperation {
         &self,
         connection: &Connection,
         turn_id: u64,
+        unresolved: Error,
     ) -> Result<Option<AgentCancelReceipt>> {
         if !self.exists_in(connection)? {
             return Ok(None);
         }
-        let receipt = control_receipt_in(connection, &self.locator, true)?;
+        let receipt = control_receipt_in(connection, &self.locator, Some(unresolved))?;
         if receipt.turn_id != turn_id {
             return Err(Error::Storage(
                 "host control custody target differs from its origin locator",
@@ -867,7 +876,7 @@ impl SessionStore {
             },
             HostOperationKind::Cancel => HostOperationReceipt::Cancel {
                 agent_ref: authorized_target_ref(&transaction, caller, &locator)?,
-                receipt: control_receipt_in(&transaction, &locator, false)?,
+                receipt: control_receipt_in(&transaction, &locator, None)?,
             },
             HostOperationKind::FiniteAck(_) => {
                 HostOperationReceipt::FiniteAck(Box::new(finite_ack::receipt_in(
@@ -1076,7 +1085,11 @@ impl SessionStore {
             expected_rev,
             HostOperationKind::Cancel,
         )?;
-        if let Some(receipt) = operation.control_replay_in(&tx, turn_id)? {
+        if let Some(receipt) = operation.control_replay_in(
+            &tx,
+            turn_id,
+            Error::Conflict("host cancellation outcome is unresolved or inspected; do not replay"),
+        )? {
             db(tx.commit())?;
             return Ok(AgentCancelStart::Replay(receipt));
         }
@@ -1487,7 +1500,7 @@ mod tests {
             .unwrap();
         let authorize = || {
             let connection = store.connection().unwrap();
-            bound.require_bound_claim(
+            bound.require_bound_owner(
                 &store,
                 &connection,
                 &caller,

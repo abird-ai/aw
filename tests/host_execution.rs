@@ -439,6 +439,15 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         aw_store::AgentSendStart::Replay(_) => panic!("a fresh key must prepare a send"),
     };
     let second_send = prepare_send("send-second", "second direct input");
+    assert!(matches!(
+        owner.accept_bound_send(&second_send, agent.next_turn_id()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(service
+        .operations()
+        .get(&context, "send-second")
+        .unwrap()
+        .is_none());
     let second_accepted = owner.accept_host_send(&second_send).unwrap();
     let selection = agent.frozen_provider_selection().unwrap().unwrap();
     let attempt = owner.admit_bound_send(&agent, selection.identity(), &second_send);
@@ -630,6 +639,11 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         panic!("the original Store must record a fresh Prepared control");
     };
     assert_eq!(prepared_control.state, ActorControlState::Prepared);
+    // An owner rechecking after another caller took custody must preserve uncertainty.
+    assert!(matches!(
+        store.agent_cancel_replay(&interrupted),
+        Err(Error::Transport(_))
+    ));
     assert!(owner.controls().unwrap().contains(&prepared_control));
     let looked_up = runtime.lookups.load(Ordering::SeqCst);
     // Exhaustion blocks a new cancellation, not recovery of an old Prepared fact

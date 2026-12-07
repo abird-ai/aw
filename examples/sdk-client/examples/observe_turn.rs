@@ -1,4 +1,4 @@
-//! Discover active or missed Turns on their Linux owner, observe them or request exact cancellation.
+//! Submit or recover a bound Agent Input and observe or cancel its Turn on the running Linux owner.
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -10,7 +10,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --resume-run KEY]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -34,6 +34,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .first()
         .is_some_and(|action| action == "--turn-history");
     let result = match (turn, options.as_slice()) {
+        (None, [action, key, text]) if action == "--send" => {
+            let receipt = client
+                .agent(&origin)
+                .send(text.as_str(), OperationKey::new(key)?)
+                .await?;
+            serde_json::to_string(&receipt)?
+        }
         (None, [action, key]) if action == "--resume-run" => {
             let operation = client.operation_ref(&OperationKey::new(key)?);
             let wait = RunWait {

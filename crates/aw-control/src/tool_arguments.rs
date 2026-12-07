@@ -234,6 +234,16 @@ fn selected_job_arguments<'a>(
     flat_schema(method, schema)
 }
 
+/// Flat agents.send arguments for the exact Agent selected by an attachment.
+#[cfg(feature = "schema")]
+pub fn bound_agent_send_schema(
+    origin: &crate::AgentRef,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    let mut schema = Method::AgentsSend.params_schema();
+    schema["properties"]["agent_ref"]["const"] = Value::String(origin.as_str().to_owned());
+    flat_schema(Method::AgentsSend, schema)
+}
+
 /// Flat fs.watch arguments for a non-waking directory stream under the issuing Agent.
 #[cfg(feature = "schema")]
 pub fn directory_watch_schema(

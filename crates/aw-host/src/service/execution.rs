@@ -235,17 +235,27 @@ impl Agents<'_> {
         R::Owner: AgentExecutionOwner,
     {
         let call = context.into().enter()?;
-        let context = call.origin;
-        let canonical = context.resolve_agent(reference)?;
-        let start = self.store.agent_send_prepare(
-            context.caller,
-            context.current_agent_ref,
+        let canonical = call.origin.resolve_agent(reference)?;
+        let start = self.prepare_send(call, canonical, operation_key, text, expected_rev)?;
+        Self::finish_send(call, canonical, runtime, start)
+    }
+
+    pub(super) fn prepare_send(
+        &self,
+        call: ScopedCall<'_>,
+        canonical: &str,
+        operation_key: &str,
+        text: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<AgentSendStart> {
+        self.store.agent_send_prepare(
+            call.origin.caller,
+            call.origin.current_agent_ref,
             canonical,
             operation_key,
             text,
             expected_rev,
-        )?;
-        Self::finish_send(call, canonical, runtime, start)
+        )
     }
 
     pub(super) fn finish_send<R: InputRuntime + ?Sized>(
@@ -257,6 +267,19 @@ impl Agents<'_> {
     where
         R::Owner: AgentExecutionOwner,
     {
+        Self::finish_send_with(call, runtime, start, |prepared, live| {
+            let receipt = live.send(prepared)?;
+            let _ = runtime.wake(canonical);
+            Ok(receipt)
+        })
+    }
+
+    pub(super) fn finish_send_with<R: InputRuntime + ?Sized>(
+        call: ScopedCall<'_>,
+        runtime: &R,
+        start: AgentSendStart,
+        accept: impl FnOnce(PreparedAgentSend, R::Owner) -> Result<ActorQueueView>,
+    ) -> Result<ActorQueueView> {
         let prepared = match start {
             AgentSendStart::Replay(receipt) => return Ok(receipt),
             AgentSendStart::Prepared(prepared) => prepared,
@@ -267,9 +290,7 @@ impl Agents<'_> {
         call.check()?;
         let live = runtime.owner(prepared.agent_ref())?;
         call.check()?;
-        let receipt = live.send(prepared)?;
-        let _ = runtime.wake(canonical);
-        Ok(receipt)
+        accept(prepared, live)
     }
 }
 

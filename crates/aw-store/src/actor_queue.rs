@@ -419,8 +419,7 @@ fn latest(items: &[ActorQueueFact]) -> BTreeMap<String, ActorQueueFact> {
 /// A future claim, native acceptance and factual closure must never fail
 /// solely because subsequent new queue requests filled an audit limit.
 pub(super) fn future_facts(all: &[ActorQueueFact]) -> usize {
-    latest(all)
-        .values()
+    current_facts(all, |f| f.request.request_id.as_str())
         .map(|fact| match fact.state {
             QueueState::Pending => 3,  // claimed / ACKed / settled
             QueueState::Claimed => 2,  // ACKed / settled (or inspection)
@@ -620,6 +619,59 @@ fn max_sequence(
 fn same_recipient(fact: &ActorQueueFact, branch: &str, site: &str) -> bool {
     fact.request.branch_id == branch && fact.request.recipient_site == site
 }
+/// Order by priority and original enqueue position. After four urgent claims
+/// prefer an eligible normal Input. A prospective enqueue is the final fact.
+fn next_pending<'a>(
+    facts: impl Iterator<Item = &'a ActorQueueFact>,
+    branch: &str,
+    site: &str,
+    turn: u64,
+) -> Result<Option<&'a ActorQueueFact>> {
+    let mut latest = BTreeMap::new();
+    let mut urgent_claims = 0;
+    for (order, fact) in facts.enumerate() {
+        // Keep the first position even when an edit changes the priority.
+        latest
+            .entry(fact.request.request_id.as_str())
+            .or_insert((order, fact))
+            .1 = fact;
+        if fact.state == QueueState::Claimed && same_recipient(fact, branch, site) {
+            urgent_claims = if fact.request.priority < 0 {
+                urgent_claims + 1
+            } else {
+                0
+            };
+        }
+    }
+    let mut head = None;
+    for (order, fact) in latest
+        .into_values()
+        .filter(|(_, f)| same_recipient(f, branch, site))
+    {
+        if fact.state.needs_inspection() {
+            return Err(Error::Conflict(
+                "claimed queue item requires inspection, not replay",
+            ));
+        }
+        if fact.state != QueueState::Pending {
+            continue;
+        }
+        if matches!(fact.request.target, QueueTarget::Exact(t) if t < turn) {
+            return Err(Error::Conflict(
+                "stale explicit Turn needs pending queue deletion",
+            ));
+        }
+        if fact.request.target.matches_next(turn) {
+            let priority = fact.request.priority;
+            let rank = (urgent_claims >= 4 && priority < 0, priority, order);
+            if head.is_none_or(|(best, _)| rank < best) {
+                head = Some((rank, fact));
+            }
+        }
+    }
+    Ok(head.map(|(_, fact)| fact))
+}
+
 fn idle_turn(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u64> {
     let current = session_in(c, session)?;
     let current_branch = branch_in(c, session, branch)?;
@@ -947,6 +999,18 @@ impl SessionStore {
         prepared: &crate::PreparedAgentSend,
         request: ActorQueueRequest,
     ) -> Result<ActorQueueView> {
+        self.agent_send_accept_for_turn(owner, prepared, request, None)
+    }
+
+    /// An optional bound Turn requires the fresh Input to win the ordinary
+    /// mailbox's next slot in the same transaction that accepts custody.
+    pub fn agent_send_accept_for_turn(
+        &self,
+        owner: &PrincipalId,
+        prepared: &crate::PreparedAgentSend,
+        request: ActorQueueRequest,
+        next_turn: Option<u64>,
+    ) -> Result<ActorQueueView> {
         prepared.operation.require_store(self)?;
         if request.request_id != prepared.request_id()
             || request.session_id != prepared.session_id()
@@ -970,7 +1034,7 @@ impl SessionStore {
             prepared.text.as_str(),
             true,
             prepared.operation.expected_rev(),
-            Some(&prepared.operation),
+            Some((prepared, next_turn)),
         )?;
         Ok((&fact).into())
     }
@@ -982,7 +1046,7 @@ impl SessionStore {
         payload: &str,
         mint_sequence: bool,
         expected_rev: Option<u64>,
-        host: Option<&crate::host_operation::HostOperation>,
+        direct_send: Option<(&crate::PreparedAgentSend, Option<u64>)>,
     ) -> Result<ActorQueueFact> {
         if mint_sequence {
             request.message_id = 1;
@@ -999,8 +1063,10 @@ impl SessionStore {
         vault.put(&blob_ref, payload.as_bytes())?;
         let result = (|| {
             let mut conn = self.connection()?;
+            let generation = conn.process.as_ref().map(|p| p.store_generation);
             let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            if let Some(host) = host {
+            if let Some((send, next_turn)) = direct_send {
+                let host = &send.operation;
                 host.authorize_in(&tx, crate::AgentPermission::View)?;
                 if host.queue_replay_in(&tx)?.is_some() {
                     // Return the original fact to the common caller. The newly
@@ -1014,7 +1080,24 @@ impl SessionStore {
                     db(tx.commit())?;
                     return Ok(existing);
                 }
-                host.authorize_in(&tx, crate::AgentPermission::Submit)?;
+                if let Some(next_turn) = next_turn {
+                    send.require_bound_owner(
+                        self,
+                        &tx,
+                        owner,
+                        &request.session_id,
+                        &request.branch_id,
+                        generation
+                            .ok_or(Error::Denied("bound send requires a live Store owner"))?,
+                    )?;
+                    if safe_to_claim(&tx, &request.session_id, &request.branch_id)? != next_turn {
+                        return Err(Error::Conflict(
+                            "foreground Agent has a different next Turn",
+                        ));
+                    }
+                } else {
+                    host.authorize_in(&tx, crate::AgentPermission::Submit)?;
+                }
             }
             writer(&tx, owner, &request.session_id, request.writer_epoch)?;
             let branch = branch_in(&tx, &request.session_id, &request.branch_id)?;
@@ -1040,9 +1123,7 @@ impl SessionStore {
             {
                 return Err(Error::Conflict("Actor request ID already used"));
             }
-            let current = latest(&all);
-            if current
-                .values()
+            if current_facts(&all, |f| f.request.request_id.as_str())
                 .filter(|f| {
                     same_recipient(f, &request.branch_id, &request.recipient_site)
                         && matches!(f.state, QueueState::Pending | QueueState::Claimed)
@@ -1072,9 +1153,22 @@ impl SessionStore {
                 claim: None,
                 note: None,
             };
+            if let Some((_, Some(turn))) = direct_send {
+                let head = next_pending(
+                    all.iter().chain([&fact]),
+                    &fact.request.branch_id,
+                    &fact.request.recipient_site,
+                    turn,
+                )?;
+                if head.is_none_or(|head| head.request.request_id != fact.request.request_id) {
+                    return Err(Error::Conflict(
+                        "another Input is next for this foreground Agent",
+                    ));
+                }
+            }
             audit_fact(&tx, owner, &fact)?;
-            if let Some(host) = host {
-                host.record_in(&tx)?;
+            if let Some((send, _)) = direct_send {
+                send.operation.record_in(&tx)?;
             }
             crate::agent_owner::changed(
                 &tx,
@@ -1897,7 +1991,8 @@ impl SessionStore {
         };
         writer(&tx, owner, session, writer_epoch)?;
         if let Some(send) = bound_send {
-            send.require_bound_claim(self, &tx, owner, session, branch, process.store_generation)?;
+            send.require_bound_owner(self, &tx, owner, session, branch, process.store_generation)?;
+            send.require_queue_custody(&tx)?;
         }
         // Model-origin future Agent pause is checked inside the ORIGINAL
         // queue Claim transaction, before custody/ref decryption or claim
@@ -1917,57 +2012,7 @@ impl SessionStore {
             ));
         }
         let all = events(&tx, session)?;
-        let state = latest(&all);
-        if state
-            .values()
-            .any(|f| same_recipient(f, branch, site) && f.state.needs_inspection())
-        {
-            return Err(Error::Conflict(
-                "claimed queue item requires inspection, not replay",
-            ));
-        }
-        let mut pending: Vec<&ActorQueueFact> = state
-            .values()
-            .filter(|f| same_recipient(f, branch, site) && f.state == QueueState::Pending)
-            .collect();
-        if pending.is_empty() {
-            return Ok(QueueAdmission::Idle);
-        }
-        // Find original enqueue sequence from immutable audit, never from
-        // lexical client ID or a mutable timestamps field.
-        let order = |f: &ActorQueueFact| {
-            all.iter()
-                .position(|event| event.request.request_id == f.request.request_id)
-                .unwrap_or(usize::MAX)
-        };
-        if pending
-            .iter()
-            .any(|f| matches!(f.request.target,QueueTarget::Exact(t) if t < turn))
-        {
-            return Err(Error::Conflict(
-                "stale explicit Turn needs pending queue deletion",
-            ));
-        }
-        pending.retain(|f| f.request.target.matches_next(turn));
-        if pending.is_empty() {
-            return Ok(QueueAdmission::Idle);
-        }
-        let last_claims: Vec<_> = all
-            .iter()
-            .rev()
-            .filter(|f| f.state == QueueState::Claimed && same_recipient(f, branch, site))
-            .take(4)
-            .collect();
-        let favor_normal = last_claims.len() == 4
-            && last_claims.iter().all(|f| f.request.priority < 0)
-            && pending.iter().any(|f| f.request.priority >= 0);
-        if favor_normal {
-            pending.retain(|f| f.request.priority >= 0);
-        }
-        let Some(selected) = pending
-            .into_iter()
-            .min_by_key(|f| (f.request.priority, order(f)))
-        else {
+        let Some(selected) = next_pending(all.iter(), branch, site, turn)? else {
             return Ok(QueueAdmission::Idle);
         };
         if let Some(send) = bound_send {

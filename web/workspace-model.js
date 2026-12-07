@@ -1,5 +1,6 @@
 // Pure browser-local layout state. No credentials, DOM, sockets or model calls.
 // The native SDK remains independent; this bounded schema is browser-local v1.
+import {sessionBusy} from './model.js';
 export const KINDS = ['conversation','file','diff','terminal','logs','metrics','tree','site','help'];
 export function initialLayout() {
   return {schema:1,next:2,root:{group:'g1'},focused:'g1',navigator:'files',side:'left',
@@ -65,4 +66,4 @@ export function changeRows(items,tree=false,filter='',folded=new Set()){
   }return out;
 }
 export function sessionTarget(s){return JSON.stringify([s?.instance,s?.saved?.session_id,s?.saved?.branch_id]);}
-export function sessionMetrics(s){const turns=Array.isArray(s?.turns)?s.turns:[];return {completed:turns.filter(t=>t.outcome==='completed').length,failed:turns.filter(t=>t.outcome==='failed').length,cancelled:turns.filter(t=>t.outcome==='cancelled').length,active:s?.pending?1:0,observed_invocations:turns.reduce((n,t)=>n+(t.invocations?.length||0),0),scope:'current displayed ancestry, not unique global billing'};}
+export function sessionMetrics(s){const turns=Array.isArray(s?.turns)?s.turns:[];return {completed:turns.filter(t=>t.outcome==='completed').length,failed:turns.filter(t=>t.outcome==='failed').length,cancelled:turns.filter(t=>t.outcome==='cancelled').length,active:sessionBusy(s)?1:0,observed_invocations:turns.reduce((n,t)=>n+(t.invocations?.length||0),0),scope:'current displayed ancestry, not unique global billing'};}

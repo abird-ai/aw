@@ -31,7 +31,7 @@ function CodeDiff(props) {
   const Component = codeSurfaceModule?.CodeDiff;
   return Component ? <Component {...props} /> : null;
 }
-import { acceptDelta, acceptSnapshot, accountChoices, canSend, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission, toolRecordLabel } from "../model.js";
+import { acceptDelta, acceptSnapshot, accountChoices, canSend, sessionBusy, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission, toolRecordLabel } from "../model.js";
 import "./styles.css";
 
 const MARK = "/abird-round-trip-mark.svg";
@@ -126,7 +126,7 @@ function statusValue(item, snapshot) {
     case "branch": return snapshot.saved?.branch_name || "";
     case "tools": return snapshot.tools?.length ? `${snapshot.tools.length} tools` : "tools off";
     case "session": return snapshot.saved?.session_id || "";
-    case "state": return snapshot.pending ? "running" : snapshot.needs_reconciliation ? "inspect" : "ready";
+    case "state": return sessionBusy(snapshot) ? "running" : snapshot.needs_reconciliation ? "inspect" : "ready";
     default: return "";
   }
 }
@@ -3415,7 +3415,7 @@ function App() {
 
   async function newChat() {
     const current = snapshot();
-    if (!current || current.pending) return false;
+    if (!current || sessionBusy(current)) return false;
     const original = prompt();
     const origin = draftOrigin();
     const lifetime = observationLifetime;
@@ -3611,7 +3611,7 @@ function App() {
               <span>projects</span>
               <div class="sidebar-mini-actions">
                 <button class="mini-icon active" type="button" aria-label="Projects" title="Projects"><Icon name="tree" size={13} /></button>
-                <button class="mini-icon" type="button" aria-label="New Agent" title="New Agent" onClick={newChat}><Icon name="plus" size={13} /></button>
+                <button class="mini-icon" type="button" aria-label="New Agent" title="New Agent" disabled={sessionBusy(snapshot())} onClick={newChat}><Icon name="plus" size={13} /></button>
               </div>
             </div>
             <div class="project-summary">
@@ -3815,7 +3815,7 @@ function App() {
                   )}
                 </For>
               </div>
-              <button class="tab-add" type="button" onClick={newChat} aria-label="New Agent" title="New Agent">
+              <button class="tab-add" type="button" onClick={newChat} disabled={sessionBusy(snapshot())} aria-label="New Agent" title="New Agent">
                 <Icon name="plus" size={12} />
               </button>
             </div>
@@ -3969,7 +3969,7 @@ function App() {
               <Show when={appMode() === "minimal"}>
                 <div class="minimal-status" role="status" aria-label="Minimal Agent status">
                   <span>{projectLabel()} <span class="branch-mark">◆</span> {branchLabel()} {dirtyLabel()}</span>
-                  <span>{snapshot()?.model || "model not configured"} · {snapshot()?.profile || "no profile"} · {snapshot()?.pending ? "working" : "ready"}</span>
+                  <span>{snapshot()?.model || "model not configured"} · {snapshot()?.profile || "no profile"} · {sessionBusy(snapshot()) ? "working" : "ready"}</span>
                 </div>
               </Show>
             </div>
@@ -4183,7 +4183,7 @@ function App() {
         <Show when={appMode() === "workspace"}>
           <footer class="workspace-status" role="status" aria-label="Workspace status">
             <span>{projectLabel()} / {branchLabel()} {dirtyLabel()}</span>
-            <span>{snapshot()?.pending ? "● working" : "○ ready"}<Show when={snapshot()?.needs_reconciliation}> · ◐ attention</Show></span>
+            <span>{sessionBusy(snapshot()) ? "● working" : "○ ready"}<Show when={snapshot()?.needs_reconciliation}> · ◐ attention</Show></span>
           </footer>
         </Show>
       </div>

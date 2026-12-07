@@ -1,4 +1,4 @@
-import { acceptSnapshot, acceptDelta, canSend, isSubmitKey, submission, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel } from '/model.js';
+import { acceptSnapshot, acceptDelta, canSend, sessionBusy, isSubmitKey, submission, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel } from '/model.js';
 const $ = id => document.getElementById(id);
 let state = null, source = null, posting = false, pendingSubmission = null, refresh = null, refreshAgain = false;
 let chosenAccount = null, selectionMissing = false, draftTargetStale = false, branchesFor = null, retryOperation = null;
@@ -102,16 +102,17 @@ $('settings-button').addEventListener('click', () => {
   ensureSettings(true).catch(error => message(error.message));
 });
 function controls() {
+  const busy = sessionBusy(state);
   $('send').disabled = !canSend(state, posting, $('prompt').value) || Boolean(pendingSubmission) || selectionMissing || draftTargetStale;
   $('cancel').hidden = !state?.pending;
-  $('new-chat').disabled = posting || Boolean(state?.pending);
+  $('new-chat').disabled = posting || busy;
   $('reconnect').disabled = posting;
-  $('account-choice').disabled = posting || Boolean(state?.pending);
+  $('account-choice').disabled = posting || busy;
   $('reconcile').hidden = !state?.needs_reconciliation;
-  $('acknowledge').disabled = posting || Boolean(state?.pending);
-  for (const id of ['saved-sessions','switch-branch','fork-branch','session-tree','checkpoint','export-session','context-flow']) $(id).disabled = !state?.saved || posting || Boolean(state?.pending) || Boolean(pendingSubmission);
+  $('acknowledge').disabled = posting || busy;
+  for (const id of ['saved-sessions','switch-branch','fork-branch','session-tree','checkpoint','export-session','context-flow']) $(id).disabled = !state?.saved || posting || busy || Boolean(pendingSubmission);
   $('draft-target').hidden = !draftTargetStale;
-  $('run-state').textContent = state?.pending ? 'Response streaming…' : state?.needs_reconciliation ? 'Inspect interrupted effects' : selectionMissing ? 'Select a permitted account' : state ? 'Ready' : '';
+  $('run-state').textContent = state?.pending ? 'Response streaming…' : busy ? 'Agent working…' : state?.needs_reconciliation ? 'Inspect interrupted effects' : selectionMissing ? 'Select a permitted account' : state ? 'Ready' : '';
 }
 function block(role, text, outcome = '') {
   const article = document.createElement('article'); article.className = `message ${role} ${outcome}`;
@@ -249,7 +250,7 @@ $('cancel').addEventListener('click', async () => {
   catch (e) { message(e.message); }
 });
 $('new-chat').addEventListener('click', async () => {
-  if (!state || posting || state.pending || !confirm(state.saved ? 'Create a new saved conversation? Previous history remains. Unsent draft text is not saved.' : 'Discard this memory-only conversation? Nothing is saved to disk.')) return;
+  if (!state || posting || sessionBusy(state) || !confirm(state.saved ? 'Create a new saved conversation? Previous history remains. Unsent draft text is not saved.' : 'Discard this memory-only conversation? Nothing is saved to disk.')) return;
   const epoch = viewEpoch;
   try { const next = await api('/api/reset', { expected_revision: state.revision }); if (epoch !== viewEpoch) return; pendingSubmission = null; $('uncertain').hidden = true; renderSnapshot(next); }
   catch (e) { message(e.message); }
@@ -347,7 +348,7 @@ $('account-choice').addEventListener('change', () => {
 });
 $('acknowledge').addEventListener('click', async () => {
   const epoch=viewEpoch;
-  if (!state || state.pending || !confirm('Confirm that you inspected possible file/process effects. This does not undo or replay anything.')) return;
+  if (!state || sessionBusy(state) || !confirm('Confirm that you inspected possible file/process effects. This does not undo or replay anything.')) return;
   try { const result=await api('/api/acknowledge', {expected_revision:state.revision,confirmed_inspected:true}); if(epoch===viewEpoch)renderSnapshot(result); }
   catch(error){if(epoch===viewEpoch)message(error.message);}
 });
@@ -374,7 +375,7 @@ function renderSaved() {
   }).catch(error => { if (epoch === viewEpoch && key === branchesFor) message(error.message); });
 }
 async function changeView(path, extra={}) {
-  if (!state?.saved || posting || state.pending || pendingSubmission) return;
+  if (!state?.saved || posting || sessionBusy(state) || pendingSubmission) return;
   const epoch=viewEpoch; posting=true; controls();
   try {
     const next=await api(path,{expected_revision:state.revision,...extra});

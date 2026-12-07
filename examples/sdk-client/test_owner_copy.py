@@ -55,23 +55,40 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
 
-def reset_view(path, revision):
-    """Move the legacy owner's shared view while an upgraded connection remains open."""
+@contextmanager
+def native_connection(path):
+    """Open a native v1 connection, retaining the socket for an optional Control upgrade."""
     with socket.socket(socket.AF_UNIX) as peer:
         peer.settimeout(5)
         peer.connect(str(path))
         with peer.makefile("rb") as reader:
-            def request(id_, instance, command):
-                frame = json.dumps({"version": 1, "id": id_, "expected_instance": instance,
+            request_id, instance = 0, None
+
+            def request(command, *, error=None):
+                nonlocal request_id
+                request_id += 1
+                frame = json.dumps({"version": 1, "id": request_id, "expected_instance": instance,
                                     "command": command}).encode()
                 peer.sendall(len(frame).to_bytes(4, "big") + frame)
                 size = int.from_bytes(reader.read(4), "big")
                 assert 0 < size <= 32 * 1024 * 1024
                 response = json.loads(reader.read(size))
-                assert response["id"] == id_ and response["packet"]["kind"] == "result", response
-                return response["packet"]["value"]
-            hello = request(1, None, {"op": "hello"})
-            request(2, hello["instance"], {"op": "reset", "expected_revision": revision})
+                assert response["id"] == request_id, response
+                packet = response["packet"]
+                if error is not None:
+                    assert packet["kind"] == "error" and packet["code"] == error, packet
+                    return
+                assert packet["kind"] == "result", packet
+                return packet["value"]
+
+            instance = request({"op": "hello"})["instance"]
+            yield peer, reader, request
+
+
+def reset_view(path, revision):
+    """Move the legacy owner's shared view while an upgraded connection remains open."""
+    with native_connection(path) as (_, _, request):
+        request({"op": "reset", "expected_revision": revision})
 
 
 @contextmanager

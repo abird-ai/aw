@@ -73,6 +73,10 @@ impl<C: AgentCloseRuntime + Send + Sync> BoundAgentCloser for C {
     }
 }
 
+type ForegroundSend<R> = dyn Fn(&R, ScopedCall<'_>, aw_store::AgentSendStart) -> Result<aw_store::ActorQueueView>
+    + Send
+    + Sync;
+
 type ForegroundCancel =
     dyn Fn(aw_store::PreparedAgentCancel) -> Result<aw_store::AgentCancelReceipt> + Send + Sync;
 
@@ -104,6 +108,7 @@ pub struct Control<R: ?Sized> {
     turn_history: bool,
     source_cancellation: Option<SourceCancellation>,
     foreground_cancel: Option<Arc<ForegroundCancel>>,
+    foreground_send: Option<Arc<ForegroundSend<R>>>,
     directory_watch_subscriptions: bool,
     request_limits: Option<RequestLimits>,
 }
@@ -130,6 +135,7 @@ impl<R: ?Sized> Clone for Control<R> {
             turn_history: self.turn_history,
             source_cancellation: self.source_cancellation,
             foreground_cancel: self.foreground_cancel.clone(),
+            foreground_send: self.foreground_send.clone(),
             directory_watch_subscriptions: self.directory_watch_subscriptions,
             request_limits: self.request_limits.clone(),
         }
@@ -175,6 +181,7 @@ where
             turn_history: false,
             source_cancellation: None,
             foreground_cancel: None,
+            foreground_send: None,
             directory_watch_subscriptions: false,
             request_limits: None,
         })
@@ -229,6 +236,27 @@ where
             alarms,
         });
         self
+    }
+
+    /// Drive a fresh send to this bound Agent through its resolved owner. Exact replay
+    /// returns the original queue receipt before entering the foreground callback.
+    /// Report a known pre-acceptance refusal as Denied, Conflict or Unavailable.
+    /// Once accepted, return the receipt even when the Input cannot run immediately.
+    pub fn with_foreground_agent_send(
+        mut self,
+        send: impl Fn(aw_store::PreparedAgentSend, R::Owner) -> Result<aw_store::ActorQueueView>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.foreground_send = Some(Arc::new(move |runtime, call, start| {
+            Agents::finish_send_with(call, runtime, start, &send)
+        }));
+        self
+    }
+
+    pub fn has_foreground_agent_send(&self) -> bool {
+        self.foreground_send.is_some()
     }
 
     /// Bind this origin's original foreground prompt owner. Other Agents retain
@@ -429,31 +457,10 @@ where
         let (call, start) = self
             .jobs()
             .prepare_cancel(context, key.as_str(), turn.as_str(), revision)
-            .map_err(|error| {
-                // The key can already identify unresolved Actor cancellation custody.
-                let effect = match error {
-                    Error::Denied(_)
-                    | Error::Protocol(_)
-                    | Error::Limit(_)
-                    | Error::Cancelled
-                    | Error::Timeout => EffectState::NotStarted,
-                    _ => EffectState::Unknown,
-                };
-                host_error(error, effect)
-            })?;
+            .map_err(foreground_prepare_error)?;
         super::Jobs::finish_cancel_with(call, start, cancel)
             .and_then(|receipt| cancel_receipt(turn.agent_ref(), receipt))
-            .map_err(|error| {
-                let effect = match error {
-                    Error::Denied(_)
-                    | Error::Conflict(_)
-                    | Error::Unavailable(_)
-                    | Error::Cancelled
-                    | Error::Timeout => EffectState::NotStarted,
-                    _ => EffectState::Unknown,
-                };
-                host_error(error, effect)
-            })
+            .map_err(foreground_admission_error)
     }
 
     fn cancel_selected_source(
@@ -1356,8 +1363,30 @@ where
             }
             Call::AgentsSend(params) => {
                 let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
-                // The native facade checks current origin/target authority and
-                // exact replay before resolving the original live owner.
+                if let Some(send) = self.foreground_send.as_deref() {
+                    if params.agent_ref != self.origin_agent_ref {
+                        return Err(control_error(
+                            ErrorCode::Unsupported,
+                            "Foreground sends require the bound Agent.",
+                            EffectState::NotStarted,
+                        ));
+                    }
+                    let call = context
+                        .enter()
+                        .map_err(|e| host_error(e, EffectState::NotStarted))?;
+                    let start = agents
+                        .prepare_send(
+                            call,
+                            self.origin_agent_ref(),
+                            key.as_str(),
+                            &params.text,
+                            params.expected_revision.map(DecimalU64::get),
+                        )
+                        .map_err(foreground_prepare_error)?;
+                    return send(self.runtime.as_ref(), call, start)
+                        .map(|receipt| ResultValue::AgentsSend(receipt.into()))
+                        .map_err(foreground_admission_error);
+                }
                 agents
                     .send(
                         context,
@@ -1843,6 +1872,32 @@ fn invalid_request() -> ControlError {
         "Invalid or unsupported control request fields.",
         EffectState::NotStarted,
     )
+}
+
+// A preparation conflict can identify unresolved custody for this key. Once the
+// original owner is entered, it distinguishes refusals from uncertain handoffs.
+fn foreground_prepare_error(error: Error) -> ControlError {
+    let effect = match error {
+        Error::Denied(_)
+        | Error::Protocol(_)
+        | Error::Limit(_)
+        | Error::Cancelled
+        | Error::Timeout => EffectState::NotStarted,
+        _ => EffectState::Unknown,
+    };
+    host_error(error, effect)
+}
+
+fn foreground_admission_error(error: Error) -> ControlError {
+    let effect = match error {
+        Error::Denied(_)
+        | Error::Conflict(_)
+        | Error::Unavailable(_)
+        | Error::Cancelled
+        | Error::Timeout => EffectState::NotStarted,
+        _ => EffectState::Unknown,
+    };
+    host_error(error, effect)
 }
 
 fn host_error(error: Error, effect_state: EffectState) -> ControlError {

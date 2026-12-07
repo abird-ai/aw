@@ -295,6 +295,9 @@ pub struct Snapshot {
     pub profile: String,
     pub turns: Vec<Value>,
     pub pending: Option<Pending>,
+    /// Foreground occupancy when reported by the owner. Older owners only report web prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<bool>,
     pub last_error: Option<String>,
     pub identity: Option<Value>,
     #[serde(default)]
@@ -311,12 +314,20 @@ pub struct Snapshot {
     pub recovery_hints: Vec<Value>,
 }
 impl Snapshot {
+    /// Whether a foreground run occupies the Agent in this snapshot.
+    pub fn is_busy(&self) -> bool {
+        self.busy == Some(true) || self.pending.is_some()
+    }
+
     pub fn prepare(
         &self,
         request_id: String,
         prompt: String,
         account: Option<(&str, &str)>,
     ) -> Result<PromptInput, &'static str> {
+        if self.is_busy() || self.needs_reconciliation {
+            return Err("owner busy or awaiting inspection");
+        }
         let (account_id, model) = match account {
             Some((id, model)) => (id.to_owned(), model.to_owned()),
             None => {
@@ -335,9 +346,6 @@ impl Snapshot {
                 (id.to_owned(), model.to_owned())
             }
         };
-        if self.pending.is_some() || self.needs_reconciliation {
-            return Err("owner busy or awaiting inspection");
-        }
         let command = PromptInput {
             request_id,
             expected_revision: self.revision,

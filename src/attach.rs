@@ -141,6 +141,8 @@ impl Attached {
                 "Run {} is active; /follow observes, /cancel explicitly requests cancellation.",
                 p.run_id
             );
+        } else if self.view.is_busy() {
+            eprintln!("The foreground Agent is running an Input.");
         }
         for hint in &self.view.recovery_hints {
             let kind = hint

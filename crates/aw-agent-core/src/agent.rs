@@ -1396,7 +1396,8 @@ impl Agent {
     pub fn tool_execution_site(&self) -> &str {
         &self.tool_policy.execution_site
     }
-    fn default_selection(&self) -> Result<ProviderSelection> {
+    /// Revalidate the installed harness route or select the configured default account and model.
+    pub fn default_selection(&self) -> Result<ProviderSelection> {
         if let Some(selection) = self.frozen_provider_selection()? {
             Ok(selection)
         } else {

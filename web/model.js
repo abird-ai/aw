@@ -13,7 +13,9 @@ export function toolRecordLabel(record) {
   return record?.call?.name || 'tool';
 }
 export const utf8Bytes = (text) => new TextEncoder().encode(text).length;
-export const canSend = (snapshot, posting, text) => Boolean(snapshot) && !snapshot.pending && !snapshot.needs_reconciliation && !posting && text.trim().length > 0 && utf8Bytes(text) <= MAX_PROMPT_BYTES;
+// Older owners exposed foreground web prompts through pending alone.
+export const sessionBusy = snapshot => Boolean(snapshot?.busy || snapshot?.pending);
+export const canSend = (snapshot, posting, text) => Boolean(snapshot) && !sessionBusy(snapshot) && !snapshot.needs_reconciliation && !posting && text.trim().length > 0 && utf8Bytes(text) <= MAX_PROMPT_BYTES;
 export const isSubmitKey = (event) => event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229;
 export const needsDraftPublicationConsent = (text, active) => !active && String(text || '').trim().length > 0;
 export function acceptSnapshot(current, next) {

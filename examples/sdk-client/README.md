@@ -8,6 +8,25 @@ cargo run --locked -p aw-owner-client-example -- /absolute/private/owner.sock
 
 This accesses the existing owner's configured accounts and history. It is not a user-device inference bridge, a credential transfer, or a multi-user login.
 
+## Submit to the running Agent
+
+Start a persistent Linux owner with its configured provider and `--server-control --server-control-turns --server-control-writes agents.send`. Save the operation key and bound Agent ref before submitting.
+
+```sh
+scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
+origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+target/debug/examples/observe_turn "$SOCKET" "$origin" --send "$SEND_KEY" 'Summarize this Session.'
+target/debug/examples/observe_turn "$SOCKET" "$origin" --resume-run "$SEND_KEY"
+```
+
+The first command to the observer returns an Input receipt. The second looks up that key and reads the exact Turn once the queue reports settlement. A web prompt and a direct Input share the same foreground Agent. While an Input is running, the browser shows the Agent as working and the composer holds the draft. A fresh request refused with `conflict/not_started` can use its original key when the Agent is free.
+
+For MCP, launch the attachment below and call `aw_agents_send` with `agent_ref`, `text` and a saved `operation_key`. A read-only attachment can recover the operation with `aw_operations_get`.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes agents.send "$origin"
+```
+
 ## Recover a direct send
 
 Save the operation key before submitting `agents.send` on the original queue-driving connection. After reopening that SQLite Session with the same principal, the stock Linux owner can recover the Input and its Turn with writes disabled. Start the owner with `--server-control --server-control-turns --server-control-writes none`.

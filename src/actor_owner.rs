@@ -3116,6 +3116,23 @@ impl Service {
         &self,
         request: &aw_store::PreparedAgentSend,
     ) -> Result<ActorQueueView> {
+        self.accept_host_send_for_turn(request, None)
+    }
+
+    /// Accept for an idle foreground Agent only if this Input is eligible to run next.
+    pub fn accept_bound_send(
+        &self,
+        request: &aw_store::PreparedAgentSend,
+        next_turn: u64,
+    ) -> Result<ActorQueueView> {
+        self.accept_host_send_for_turn(request, Some(next_turn))
+    }
+
+    fn accept_host_send_for_turn(
+        &self,
+        request: &aw_store::PreparedAgentSend,
+        next_turn: Option<u64>,
+    ) -> Result<ActorQueueView> {
         if request.session_id() != self.session || request.branch_id() != self.branch {
             return Err(Error::Denied(
                 "host submission resolved a different Agent owner",
@@ -3133,12 +3150,13 @@ impl Service {
             return Ok(receipt);
         }
         self.verify_rpc_state()?;
-        if state.poisoned || state.claiming {
-            return Err(Error::Conflict(
-                "Actor owner cannot enqueue while uncertain",
-            ));
+        if state.poisoned
+            || state.claiming
+            || (next_turn.is_some() && (state.busy || state.input.is_some()))
+        {
+            return Err(Error::Conflict("Actor owner is unavailable for this Input"));
         }
-        self.store.agent_send_accept(
+        self.store.agent_send_accept_for_turn(
             &self.owner,
             request,
             ActorQueueRequest {
@@ -3152,6 +3170,7 @@ impl Service {
                 target: QueueTarget::Auto,
                 priority: 0,
             },
+            next_turn,
         )
     }
 
@@ -3188,7 +3207,13 @@ impl Service {
         {
             aw_store::HostControlStart::Replay(receipt) => Ok(receipt),
             aw_store::HostControlStart::Prepared(prepared) => {
-                let fact = self.deliver_control(&mut state, prepared)?;
+                // The key already owns a durable control. A delivery or outcome-write
+                // failure cannot be reported as a pre-effect refusal.
+                let fact = self.deliver_control(&mut state, prepared).map_err(|_| {
+                    Error::Transport(
+                        "Actor cancellation outcome uncertain; inspect the original key",
+                    )
+                })?;
                 Ok(aw_store::AgentCancelReceipt::from(&fact))
             }
         }

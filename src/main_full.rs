@@ -718,7 +718,7 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control")]
     server_control: bool,
-    /// Select socket writes from jobs.ack, jobs.send, jobs.cancel and events.subscribe, or none. Defaults to jobs.ack.
+    /// Select socket writes from agents.send, jobs.ack, jobs.send, jobs.cancel and events.subscribe, or none. Defaults to jobs.ack.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(
         long = "server-control-writes",
@@ -1974,6 +1974,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                         watch,
                     }
                     .with_watch_registration(register_watch)
+                    .with_agent_send(mcp_writes.agent_send)
                     .with_watch_subscription(mcp_writes.subscribe)
                     .with_alarm(alarm)
                     .with_alarm_registration(register_alarm)
@@ -3211,6 +3212,7 @@ fn run_agent_with_shell_containment(
                     watch_events: args.server_control_watch_events,
                 }
                 .with_watch_registration(args.server_control_register_watch)
+                .with_agent_send(args.server_control_writes.agent_send)
                 .with_watch_subscription(args.server_control_writes.subscribe)
                 .with_alarm_registration(args.server_control_register_alarm)
                 .with_alarm_observation(args.server_control_alarms)

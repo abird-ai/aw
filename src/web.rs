@@ -46,6 +46,8 @@ mod delegation;
 #[cfg(feature = "surfaces")]
 mod dock;
 #[cfg(target_os = "linux")]
+mod foreground;
+#[cfg(target_os = "linux")]
 mod native;
 #[cfg(feature = "surfaces")]
 mod surface_read;
@@ -324,7 +326,7 @@ struct Auth {
     failures: Vec<Instant>,
 }
 struct Session {
-    agent: tokio::sync::Mutex<Agent>,
+    agent: Arc<tokio::sync::Mutex<Agent>>,
     persistence: Mutex<Option<PersistentSession>>,
     store: Option<aw_store::SessionStore>,
     admission: tokio::sync::Mutex<()>,
@@ -333,13 +335,53 @@ struct Session {
     state: Mutex<SessionState>,
     events: broadcast::Sender<WireEvent>,
 }
+#[derive(Clone)]
+enum ForegroundRun {
+    Web {
+        receipt: u64,
+        cancel: CancellationToken,
+    },
+    #[cfg(target_os = "linux")]
+    Input {
+        owner: Arc<crate::actor_owner::Service>,
+        cancel: CancellationToken,
+    },
+}
+
+impl ForegroundRun {
+    fn web_receipt(&self) -> Option<u64> {
+        match self {
+            Self::Web { receipt, .. } => Some(*receipt),
+            #[cfg(target_os = "linux")]
+            Self::Input { .. } => None,
+        }
+    }
+
+    fn cancel(&self) {
+        match self {
+            Self::Web { cancel, .. } => cancel.cancel(),
+            #[cfg(target_os = "linux")]
+            Self::Input { cancel, .. } => cancel.cancel(),
+        }
+    }
+}
+
 struct SessionState {
     snapshot: Snapshot,
     next_run: u64,
-    cancel: Option<CancellationToken>,
+    running: Option<ForegroundRun>,
     receipts: BTreeMap<String, ([u8; 32], Receipt)>,
     completions: BTreeMap<u64, serde_json::Value>,
 }
+impl SessionState {
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            busy: self.running.is_some(),
+            ..self.snapshot.clone()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct SettingsProfileView {
     name: String,
@@ -442,6 +484,9 @@ pub struct Snapshot {
     pub profile: String,
     pub turns: Vec<Turn>,
     pub pending: Option<Pending>,
+    /// The foreground Agent is occupied, including an Input submitted outside the web UI.
+    #[serde(default)]
+    pub busy: bool,
     pub last_error: Option<String>,
     #[serde(default)]
     pub identity: Option<InvocationIdentity>,
@@ -816,7 +861,7 @@ where
         .with_graceful_shutdown(async move {
             shutdown.await;
             stop.0.shutdown.cancel();
-            if let Some(token) = &lock(&stop.0.session.state).cancel {
+            if let Some(token) = &lock(&stop.0.session.state).running {
                 token.cancel();
             }
         })
@@ -828,7 +873,7 @@ where
     // owner recovers anything still marked running; never replay it here.
     let until = Instant::now() + Duration::from_secs(5);
     loop {
-        let busy = lock(&app.0.session.state).snapshot.pending.is_some();
+        let busy = lock(&app.0.session.state).running.is_some();
         if !busy || Instant::now() >= until {
             break;
         }
@@ -903,7 +948,7 @@ where
         .with_graceful_shutdown(async move {
             shutdown.await;
             stop.0.shutdown.cancel();
-            if let Some(token) = &lock(&stop.0.session.state).cancel {
+            if let Some(token) = &lock(&stop.0.session.state).running {
                 token.cancel();
             }
         })
@@ -994,6 +1039,7 @@ impl Default for LocalControlSelection {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LocalControlOptions {
     methods: LocalControlSelection,
+    agent_send: bool,
     register_watch: bool,
     subscribe_watch: bool,
     register_alarm: bool,
@@ -1017,6 +1063,12 @@ impl LocalControlSelection {
 
 #[cfg(target_os = "linux")]
 impl LocalControlOptions {
+    /// Allow direct text submission to the socket's own foreground Agent.
+    pub fn with_agent_send(mut self, enabled: bool) -> Self {
+        self.agent_send = enabled;
+        self
+    }
+
     /// Allow keyed, non-waking alarm registration on an existing Turn of the attached Agent.
     pub fn with_alarm_registration(mut self, enabled: bool) -> Self {
         self.register_alarm = enabled;
@@ -1203,6 +1255,15 @@ where
         if selection.subscribe_watch {
             control = control.with_directory_watch_subscriptions();
         }
+        if selection.agent_send && control.has_persistent_store() {
+            let host = Arc::downgrade(&app.0);
+            control = control.with_foreground_agent_send(move |request, owner| {
+                let host = host
+                    .upgrade()
+                    .ok_or(Error::Unavailable("local owner stopped"))?;
+                foreground::send(&host, request, owner)
+            });
+        }
         if selection.observe_turns && cancel && control.has_persistent_store() {
             let store = &persistent.store;
             let session = store.session(agent.actor(), binding.session_id())?;
@@ -1213,18 +1274,15 @@ where
             let session = app.0.session.clone();
             let journal = persistent.handle;
             control = control.with_foreground_turn_cancellation(move |request| {
-                // Capture the receipt and its original token together. The journal proves
-                // which native Turn consumed that receipt before the token can be signalled.
-                let running = {
-                    let state = lock(&session.state);
-                    state
-                        .snapshot
-                        .pending
-                        .as_ref()
-                        .zip(state.cancel.as_ref())
-                        .map(|(pending, token)| (pending.run_id, token.clone()))
-                };
-                journal.cancel_foreground_turn(request, epoch, running)
+                // Snapshot the original owner; it proves the exact Turn at delivery.
+                let running = lock(&session.state).running.clone();
+                match running {
+                    Some(ForegroundRun::Input { owner, .. }) => owner.host_cancel(request),
+                    Some(ForegroundRun::Web { receipt, cancel }) => {
+                        journal.cancel_foreground_turn(request, epoch, Some((receipt, cancel)))
+                    }
+                    None => journal.cancel_foreground_turn(request, epoch, None),
+                }
             });
         }
         *app.0.local_control.write().await = Some(Arc::new(control));
@@ -1277,7 +1335,7 @@ where
     };
     app.0.shutdown.cancel();
     watchdog.abort();
-    if let Some(token) = &lock(&app.0.session.state).cancel {
+    if let Some(token) = &lock(&app.0.session.state).running {
         token.cancel();
     }
     // Joined ownership includes Control work whose client disconnected during dispatch.
@@ -1285,7 +1343,7 @@ where
     shutdown_surfaces(&app).await;
     let until = Instant::now() + Duration::from_secs(5);
     loop {
-        if lock(&app.0.session.state).snapshot.pending.is_none() || Instant::now() >= until {
+        if lock(&app.0.session.state).running.is_none() || Instant::now() >= until {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1549,7 +1607,7 @@ fn application_scoped(
                 failures: Vec::new(),
             }),
             session: Arc::new(Session {
-                agent: tokio::sync::Mutex::new(agent),
+                agent: Arc::new(tokio::sync::Mutex::new(agent)),
                 persistence: Mutex::new(persistence),
                 store,
                 admission: tokio::sync::Mutex::new(()),
@@ -1571,6 +1629,7 @@ fn application_scoped(
                             .unwrap_or_default(),
                         turns,
                         pending: None,
+                        busy: false,
                         last_error: None,
                         identity,
                         accounts: visible,
@@ -1584,7 +1643,7 @@ fn application_scoped(
                         recovery_hints: Vec::new(),
                     },
                     next_run: 1,
-                    cancel: None,
+                    running: None,
                     receipts: BTreeMap::new(),
                     completions: BTreeMap::new(),
                 }),
@@ -2198,7 +2257,7 @@ fn refresh_profile_projection(app: &AppState) -> ApiResult<()> {
 }
 
 fn settings_idle(app: &AppState) -> ApiResult<()> {
-    if lock(&app.0.session.state).snapshot.pending.is_some()
+    if lock(&app.0.session.state).running.is_some()
         || lock(&app.0.context_job)
             .as_ref()
             .is_some_and(|job| job.result.is_none())
@@ -2939,7 +2998,7 @@ async fn snapshot(State(app): State<AppState>) -> ApiResult<Json<Snapshot>> {
     } else {
         Vec::new()
     };
-    let mut snapshot = lock(&app.0.session.state).snapshot.clone();
+    let mut snapshot = lock(&app.0.session.state).snapshot();
     snapshot.recovery_hints = hints;
     snapshot.accounts = app
         .0
@@ -2974,6 +3033,17 @@ fn wire(snapshot: &mut Snapshot, kind: &'static str, data: serde_json::Value) ->
     }
 }
 impl Session {
+    fn changed(&self, snapshot: &mut Snapshot) {
+        snapshot.revision += 1;
+        let revision = snapshot.revision;
+        let event = wire(
+            snapshot,
+            "changed",
+            serde_json::json!({"revision":revision}),
+        );
+        let _ = self.events.send(event);
+    }
+
     fn delta(&self, run_id: u64, text: &str) {
         let mut state = lock(&self.state);
         if let Some(p) = state
@@ -3020,19 +3090,20 @@ impl Session {
         );
         let _ = self.events.send(event);
     }
-    fn settle(&self, run_id: u64, result: Result<Turn>, saved: Option<SavedSelection>) {
+    fn settle(&self, receipt: Option<u64>, result: Result<Turn>, saved: Option<SavedSelection>) {
         let mut state = lock(&self.state);
         if state
-            .snapshot
-            .pending
+            .running
             .as_ref()
-            .is_none_or(|p| p.run_id != run_id)
+            .is_none_or(|run| run.web_receipt() != receipt)
         {
             return;
         }
         // Small memory-only receipts retain outcome metadata across reset, not
         // duplicate full transcripts. Durable result lookup comes from SQLite.
-        if state.receipts.values().any(|(_, r)| r.run_id == run_id) {
+        if let Some(run_id) =
+            receipt.filter(|id| state.receipts.values().any(|(_, r)| r.run_id == *id))
+        {
             let completion = match &result {
                 Ok(turn) => {
                     serde_json::json!({"turn_id":turn.id,"outcome":turn.outcome,"error":turn.error.as_deref().map(|e|e.chars().take(2048).collect::<String>()),"needs_reconciliation":turn.needs_reconciliation})
@@ -3066,20 +3137,13 @@ impl Session {
             state.snapshot.saved = saved;
         }
         for (_, r) in state.receipts.values_mut() {
-            if r.run_id == run_id {
+            if Some(r.run_id) == receipt {
                 r.state = "settled".into();
             }
         }
         state.snapshot.pending = None;
-        state.cancel = None;
-        state.snapshot.revision += 1;
-        state.snapshot.sequence += 1;
-        let event = WireEvent {
-            sequence: state.snapshot.sequence,
-            kind: "changed",
-            data: serde_json::json!({"revision":state.snapshot.revision}),
-        };
-        let _ = self.events.send(event);
+        state.running = None;
+        self.changed(&mut state.snapshot);
     }
 }
 async fn ensure_local_persistence(
@@ -3295,7 +3359,7 @@ async fn prompt(
     let created_here = originally_unsaved && persistence.is_some();
     let next_revision = {
         let state = lock(&app.0.session.state);
-        if state.snapshot.pending.is_some()
+        if state.running.is_some()
             || state.snapshot.needs_reconciliation
             || state.snapshot.revision != command.expected_revision
         {
@@ -3377,7 +3441,10 @@ async fn prompt(
             tool_records: Vec::new(),
             identity: Some(selected.identity().clone()),
         });
-        state.cancel = Some(token.clone());
+        state.running = Some(ForegroundRun::Web {
+            receipt: receipt.run_id,
+            cancel: token.clone(),
+        });
         if persistence.is_none() {
             state
                 .receipts
@@ -3457,7 +3524,7 @@ async fn prompt(
         } else {
             None
         };
-        session.settle(run_id, result, saved);
+        session.settle(Some(run_id), result, saved);
     });
     Ok((StatusCode::ACCEPTED, Json(receipt)))
 }
@@ -3468,16 +3535,14 @@ async fn cancel(
     let Json(command) =
         payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid cancellation request"))?;
     let state = lock(&app.0.session.state);
-    if let Some(p) = &state.snapshot.pending {
-        if p.run_id != command.run_id {
+    if let Some(ForegroundRun::Web { receipt, cancel }) = &state.running {
+        if *receipt != command.run_id {
             return Err(ApiError(
                 StatusCode::CONFLICT,
                 "that run is not the active run",
             ));
         }
-        if let Some(token) = &state.cancel {
-            token.cancel();
-        }
+        cancel.cancel();
         Ok(Json(
             serde_json::json!({"cancellation_requested":true,"run_id":command.run_id}),
         ))
@@ -3510,7 +3575,7 @@ fn idle_revision(app: &AppState, revision: u64) -> ApiResult<()> {
         ));
     }
     let s = lock(&app.0.session.state);
-    if s.snapshot.pending.is_some() || s.snapshot.revision != revision {
+    if s.running.is_some() || s.snapshot.revision != revision {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "session busy or changed; refresh",
@@ -3541,7 +3606,7 @@ fn update_projection(
         serde_json::json!({"revision":revision}),
     );
     let _ = app.0.session.events.send(event);
-    state.snapshot.clone()
+    state.snapshot()
 }
 enum ViewChange {
     New,
@@ -3666,7 +3731,7 @@ async fn change_view_with_membership(
             serde_json::json!({"revision":revision}),
         );
         let _ = app.0.session.events.send(event);
-        state.snapshot.clone()
+        state.snapshot()
     } else {
         update_projection(app, &agent, Some(saved), false)
     };
@@ -3828,7 +3893,7 @@ async fn logout(State(app): State<AppState>) -> ApiResult<Response> {
         data: serde_json::json!({}),
     });
     if app.0.local_owner_uid.is_none() {
-        if let Some(token) = &lock(&app.0.session.state).cancel {
+        if let Some(token) = &lock(&app.0.session.state).running {
             token.cancel();
         }
     }
@@ -3864,7 +3929,7 @@ async fn events(
     // Subscribe before taking the snapshot; then discard events at/below its
     // high-water mark. A lagged client gets an explicit fresh snapshot.
     let receiver = app.0.session.events.subscribe();
-    let first = lock(&app.0.session.state).snapshot.clone();
+    let first = lock(&app.0.session.state).snapshot();
     let state = EventStream {
         app,
         receiver,
@@ -3926,7 +3991,7 @@ async fn events(
                     ));
                 }
                 Some(Err(broadcast::error::RecvError::Lagged(_))) => {
-                    let snapshot = lock(&s.app.0.session.state).snapshot.clone();
+                    let snapshot = lock(&s.app.0.session.state).snapshot();
                     s.last = snapshot.sequence;
                     s.first = Some(snapshot);
                 }

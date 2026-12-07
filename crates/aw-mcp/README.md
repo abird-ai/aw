@@ -130,6 +130,10 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
 
 In `tools/list`, the `aw_events_subscribe` schema fixes `subject` to the registered change stream and `recipient_ref` to this Agent. Pass those values with a saved `operation_key` and `enabled: true`. Add `once: true` for one occurrence. Use a new key with `enabled: false` to withdraw. After a lost reply, call `aw_operations_get` with the update's key. The foreground owner records a durable EventInput for the recipient. Use `aw_events_read` from the consumer’s saved checkpoint for filenames and catch-up. [Rust and MCP workflow](../../examples/sdk-client/README.md#deliver-future-changes-to-the-issuing-agent)
 
+### Submit text to the running Agent
+
+Enable `--server-control --server-control-writes agents.send` on the owner. On the attachment, select `--mcp-profile work --mcp-writes agents.send`. The `aw_agents_send` tool schema fixes `agent_ref` to the attachment's origin. Supply `text` and a saved `operation_key`. Use `aw_operations_get` after a disconnect and `aw_jobs_get` on the settled Input’s exact Turn to read its outcome. [Runnable Rust and MCP workflow](../../examples/sdk-client/README.md#submit-to-the-running-agent)
+
 ### Acknowledge output with attached Work
 
 `aw mcp attach` defaults to Inspect. To receive and acknowledge output for the authenticated consumer, select Work explicitly.
@@ -144,7 +148,7 @@ If a delivery reply is lost, reread the same retained range. If an ACK reply is 
 
 ### Cancel a Job or write to stdin with attached Work
 
-Select writes on the owner socket and on each Work connection. Both write selections default to `jobs.ack`. Each accepts a comma-separated subset of `jobs.ack,jobs.send,jobs.cancel,events.subscribe`, or `none`. The MCP client gets the intersection of its selection, the socket’s selection and the issuing Agent’s native grants. Inspect always exposes reads only.
+Select writes on the owner socket and on each Work connection. Both write selections default to `jobs.ack`. Each accepts a comma-separated subset of `agents.send,jobs.ack,jobs.send,jobs.cancel,events.subscribe`, or `none`. The MCP client gets the intersection of its selection, the socket’s selection and the issuing Agent’s native grants. Inspect always exposes reads only.
 
 For example, start an owner that permits stdin and cancellation, then attach an MCP client that may only write stdin. Add the owner’s usual Session, provider and workspace options.
 

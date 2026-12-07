@@ -169,7 +169,7 @@ where
             .0
             .entries
             .iter()
-            .any(|e| lock(&e.app.0.session.state).snapshot.pending.is_some());
+            .any(|e| lock(&e.app.0.session.state).running.is_some());
         if !busy || Instant::now() >= deadline {
             break;
         }
@@ -188,7 +188,7 @@ fn revoke_member_delegations(team: &TeamState, entry: &Entry) {
 fn cancel_member(team: &TeamState, entry: &Entry) {
     lock(&entry.app.0.auth).cookie_hash = None;
     revoke_member_delegations(team, entry);
-    if let Some(token) = &lock(&entry.app.0.session.state).cancel {
+    if let Some(token) = &lock(&entry.app.0.session.state).running {
         token.cancel();
     }
     let _ = entry.app.0.session.events.send(WireEvent {

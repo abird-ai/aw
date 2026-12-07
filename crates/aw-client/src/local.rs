@@ -56,6 +56,8 @@ impl JobWrites {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlWrites {
     pub jobs: JobWrites,
+    /// Submit text to the socket's own foreground Agent.
+    pub agent_send: bool,
     /// Set future delivery for an exact standing directory watch.
     pub subscribe: bool,
 }
@@ -64,15 +66,17 @@ impl Default for ControlWrites {
     fn default() -> Self {
         Self {
             jobs: JobWrites::OUTPUT_ACK,
+            agent_send: false,
             subscribe: false,
         }
     }
 }
 
 impl ControlWrites {
-    fn parse_list(value: &str, include_events: bool) -> std::result::Result<Self, &'static str> {
+    fn parse_list(value: &str, all_control: bool) -> std::result::Result<Self, &'static str> {
         let mut writes = Self {
             jobs: JobWrites::NONE,
+            agent_send: false,
             subscribe: false,
         };
         if value != "none" {
@@ -82,9 +86,10 @@ impl ControlWrites {
                         "jobs.ack" => &mut writes.jobs.ack,
                         "jobs.send" => &mut writes.jobs.send,
                         "jobs.cancel" => &mut writes.jobs.cancel,
-                        "events.subscribe" if include_events => &mut writes.subscribe,
-                        _ if include_events => return Err(
-                            "expected jobs.ack, jobs.send, jobs.cancel, events.subscribe or none",
+                        "agents.send" if all_control => &mut writes.agent_send,
+                        "events.subscribe" if all_control => &mut writes.subscribe,
+                        _ if all_control => return Err(
+                            "expected agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe or none",
                         ),
                         _ => return Err("expected jobs.ack, jobs.send, jobs.cancel or none"),
                     };

@@ -1,5 +1,5 @@
 import {changeRows} from '/workspace-model.js';
-import {toolRecordLabel} from '/model.js';
+import {sessionBusy,toolRecordLabel} from '/model.js';
 
 const el = (tag, cls, text) => {
   const node = document.createElement(tag);
@@ -266,7 +266,7 @@ export function createWorkspaceSidebars({
       ['Model', snapshot.model || 'not configured'],
       ['Branch', snapshot.saved?.branch_name || 'memory'],
       ['Session', snapshot.saved?.title || 'not yet created'],
-      ['State', snapshot.pending ? 'running' : snapshot.needs_reconciliation ? 'inspect' : 'ready'],
+      ['State', sessionBusy(snapshot) ? 'running' : snapshot.needs_reconciliation ? 'inspect' : 'ready'],
     ];
     for (const [label, value] of items) {
       const row = el('div', 'inspector-row');

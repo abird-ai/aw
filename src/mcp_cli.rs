@@ -26,7 +26,7 @@ pub(crate) enum Action {
         /// Select Inspect for reads or Work for explicitly selected owner-granted operations.
         #[arg(long = "mcp-profile", value_enum, default_value_t = aw_mcp::server::AttachedProfile::default())]
         mcp_profile: aw_mcp::server::AttachedProfile,
-        /// Export jobs.ack, jobs.send, jobs.cancel, events.subscribe, or none to Work.
+        /// Export agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe, or none to Work.
         /// Selecting events.subscribe requires --mcp-watch.
         #[arg(
             long = "mcp-writes",

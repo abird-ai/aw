@@ -151,6 +151,7 @@ struct FiniteExports {
 
 #[derive(Clone, Copy, Default)]
 struct AttachedExports<'a> {
+    send_agent: Option<&'a aw_control::AgentRef>,
     history_agent: Option<&'a aw_control::AgentRef>,
     agent: Option<&'a aw_control::AgentRef>,
     turn: Option<&'a aw_control::TurnRef>,
@@ -792,6 +793,10 @@ fn tool_definition(
     attached: AttachedExports<'_>,
 ) -> Result<Tool> {
     let schema = match method {
+        Method::AgentsSend => match attached.send_agent {
+            Some(origin) => aw_control::tool_arguments::bound_agent_send_schema(origin),
+            None => aw_control::tool_arguments::schema_for(method, capabilities),
+        },
         Method::Alarm => match attached.alarm_origin {
             Some(origin) => aw_control::tool_arguments::alarm_schema(origin),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
