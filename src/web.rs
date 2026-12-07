@@ -1040,6 +1040,8 @@ impl Default for LocalControlSelection {
 pub struct LocalControlOptions {
     methods: LocalControlSelection,
     agent_create: bool,
+    create_task: bool,
+    child_turns: bool,
     agent_send: bool,
     register_watch: bool,
     subscribe_watch: bool,
@@ -1064,9 +1066,21 @@ impl LocalControlSelection {
 
 #[cfg(target_os = "linux")]
 impl LocalControlOptions {
-    /// Allow creation of private, taskless children of the socket's bound Agent.
+    /// Allow private creation under the bound Agent. Initial tasks need a separate opt-in.
     pub fn with_agent_create(mut self, enabled: bool) -> Self {
         self.agent_create = enabled;
+        self
+    }
+
+    /// Allow an initial user task on an explicitly selected private creation.
+    pub fn with_create_task(mut self, enabled: bool) -> Self {
+        self.create_task = enabled;
+        self
+    }
+
+    /// Allow attachment to the settled initial Turn identified by a creation key.
+    pub fn with_child_turns(mut self, enabled: bool) -> Self {
+        self.child_turns = enabled;
         self
     }
 

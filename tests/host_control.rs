@@ -382,9 +382,9 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         store.clone(),
         caller.clone(),
         root.as_str(),
-        stored,
+        stored.clone(),
         "local",
-        activation,
+        activation.clone(),
     )
     .unwrap();
     let control = Control::new(
@@ -1137,6 +1137,136 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     serving.await.unwrap().unwrap();
     drop(attached);
     stdio.join().unwrap();
+    // A creator who owns the destination Project can lose View of a shared parent.
+    // Bind while visible, then withdraw that grant during a real conditional read.
+    let parent_owner = PrincipalId::new("internal:fixture:shared-parent").unwrap();
+    let (session, branch) = store
+        .create(&parent_owner, "shared parent", stored.clone())
+        .unwrap();
+    let address = store
+        .agent_binding(&parent_owner, &session.id, &branch.id)
+        .unwrap();
+    let parent_project = format!(
+        "/d:{}/i:{}/p:{}",
+        address.domain_handle, address.identity_handle, address.project_handle
+    );
+    let parent = format!("{parent_project}/a:{}", address.agent_handle);
+    let readers = store
+        .create_principal_group(
+            &parent_owner,
+            Some(&address.domain_handle),
+            "Parent readers",
+            std::slice::from_ref(&caller),
+        )
+        .unwrap();
+    let grant = |permissions| {
+        let revision = store.agent_get(&parent_owner, &parent).unwrap().rev;
+        store
+            .agent_access_set_ref(
+                &parent_owner,
+                &parent,
+                &readers.reference,
+                permissions,
+                revision,
+            )
+            .unwrap();
+    };
+    grant(Some(aw_store::AgentPermissions::VIEW_ONLY));
+    let creation_key = key("shared-child");
+    let child = store
+        .host_agent_create(
+            &caller,
+            &parent,
+            creation_key.as_str(),
+            &aw_store::AgentCreateContext {
+                current_project_ref: parent_project.clone(),
+                current_agent_ref: Some(parent.clone()),
+                binding: stored,
+                auto_sandbox_ref: None,
+                request_id: None,
+                execution_site: "local".into(),
+            },
+            aw_store::AgentCreateRequest {
+                project: Some(project.clone()),
+                sandbox: aw_store::AgentSandboxSelection::Existing(
+                    store
+                        .agent_get(&caller, root.as_str())
+                        .unwrap()
+                        .sandbox_ref
+                        .unwrap(),
+                ),
+                task: Some("shared parent task".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let control = Control::new(
+        service,
+        caller.clone(),
+        parent.clone(),
+        parent_project,
+        router.clone(),
+    )
+    .unwrap();
+    assert!(control.created_turn(&creation_key).is_err());
+    release.notify_one();
+    let worker = activation.activate(&child.canonical_ref).unwrap().unwrap();
+    let turn = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(turn) = control.created_turn(&creation_key) {
+                break turn;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.close().unwrap();
+    let get = |target: TurnRef, after, wait_ms| {
+        request(
+            "child-turn",
+            Call::JobsGet(GetJobRequest {
+                target: target.into(),
+                after,
+                wait_ms,
+            }),
+            None,
+        )
+    };
+    for (target, key) in [
+        (turn.clone(), key("guessed")),
+        (
+            TurnRef::new(format!("{}/t:2", child.canonical_ref)).unwrap(),
+            creation_key.clone(),
+        ),
+        (
+            TurnRef::new(format!("{}/t:1", second.agent_ref)).unwrap(),
+            creation_key.clone(),
+        ),
+    ] {
+        let result = control
+            .dispatch_created_turn(get(target, None, 0), &key)
+            .await;
+        assert!(
+            matches!(result.outcome, Outcome::Error(error) if error.code == ErrorCode::PermissionDenied)
+        );
+    }
+    let baseline = control
+        .dispatch_created_turn(get(turn.clone(), None, 0), &creation_key)
+        .await;
+    let ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot { version, .. }) = result(&baseline)
+    else {
+        panic!("expected initial child Turn snapshot")
+    };
+    let (watched, ()) = tokio::join!(biased;
+        control.dispatch_created_turn(get(turn, Some(version.clone()), 250), &creation_key),
+        async { grant(None) }
+    );
+    assert!(
+        matches!(watched.outcome, Outcome::Error(error) if error.code == ErrorCode::PermissionDenied)
+    );
+    assert!(store.agent_get(&caller, &child.canonical_ref).is_ok());
+    assert!(control.created_turn(&creation_key).is_err());
     driver.shutdown().unwrap();
 }
 

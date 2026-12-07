@@ -21,14 +21,15 @@ def tool(call, name, **arguments):
     return result["structuredContent"]
 
 
-def settled_input(call, key):
+def settled_input(call, key, method="agents.send"):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         operation = tool(call, "aw_operations_get", operation_key=key)["operation"]
         if operation:
-            assert operation["method"] == "agents.send", operation
-            receipt = operation["value"]["receipt"]
-            if receipt["state"] == "settled":
+            assert operation["method"] == method, operation
+            field = "initial_input" if method == "agents.create" else "receipt"
+            receipt = operation["value"].get(field)
+            if receipt and receipt["state"] == "settled":
                 return receipt
         time.sleep(.03)
     raise TimeoutError(f"Input never settled for {key}")
@@ -73,8 +74,9 @@ def exercise(root, aw, observer, provider):
         return p.stdout
 
     @contextmanager
-    def foreground(writes, *session):
-        argv = [aw, "agent", *session, "--server-control", "--server-control-turns",
+    def foreground(writes, *session, parent_turns=True):
+        observation = ["--server-control-turns"] if parent_turns else []
+        argv = [aw, "agent", *session, "--server-control", *observation,
                 "--server-control-writes", writes, "--server-socket", path, *owner_args]
         with subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as owner:
@@ -120,6 +122,9 @@ def exercise(root, aw, observer, provider):
         assert spec["properties"]["access"]["const"] == {"mode": "private"}, spec
         calls_before = provider.calls
         original_workers = worker_threads(owner.pid)
+        with mcp_connection([*create_work, "--mcp-create-task"], root, env) as (limited, _, _):
+            catalog = {t["name"]: t for t in limited("tools/list", {})["result"]["tools"]}
+            assert "task" not in catalog["aw_agents_create"]["inputSchema"]["properties"], catalog
         with mcp_connection(create_work, root, env) as (create, send, _):
             paid = {"title": title, "task": "Start inference."}
             denied = create("tools/call", {"name": "aw_agents_create", "arguments": {
@@ -274,12 +279,60 @@ def exercise(root, aw, observer, provider):
             observation = result["turn"]["observation"]
             assert observation["status"] == "completed" and observation["result"]["answer"] == "Job started."
             assert result["admitted_harness"] == value["admitted_harness"] == {"status": "unbound"}
-    # The saved Task also survives a fresh Tasks-capable owner of the same Session.
-    with foreground("agents.send,agents.create,jobs.cancel", "--session-id", session_id) as owner:
+    # Reopen for task-bearing creation and optional observation of a settled child Turn.
+    first_key = "review-with-initial-input"
+    first_spec = {"title": "First-turn reviewer", "task": "Review this task."}
+    with foreground("agents.send,agents.create,jobs.cancel", "--server-control-create-task",
+                    "--server-control-child-turns", "--session-id", session_id) as owner:
         cold_workers = worker_threads(owner.pid)
         assert len(cold_workers) == len(original_workers)
         assert json.loads(run([*rust, "--create-agent", saved["operation_key"], title])) == child
         assert len(worker_threads(owner.pid) - cold_workers) == 1
+        calls_before = provider.calls
+        previous_workers = worker_threads(owner.pid)
+        with mcp_connection(create_work, root, env) as (lookup, _, _):
+            # Owner permission alone cannot select the optional task for a Work connection.
+            catalog = {t["name"]: t for t in lookup("tools/list", {})["result"]["tools"]}
+            assert "task" not in catalog["aw_agents_create"]["inputSchema"]["properties"], catalog
+            denied = lookup("tools/call", {"name": "aw_agents_create",
+                            "arguments": {"operation_key": first_key, **first_spec}})
+            assert denied.get("error") or denied["result"]["isError"], denied
+            assert tool(lookup, "aw_operations_get", operation_key=first_key)["operation"] is None
+            with mcp_connection([*create_work, "--mcp-create-task"], root, env) as (create, send, _):
+                catalog = {t["name"]: t for t in create("tools/list", {})["result"]["tools"]}
+                assert "task" in catalog["aw_agents_create"]["inputSchema"]["properties"], catalog
+                entered, release = provider.gates[7]
+                try:
+                    first = submit_losing_reply(
+                        send, lambda key: tool(lookup, "aw_operations_get", operation_key=key),
+                        "agents.create", first_key, first_spec, ready=lambda r: r.get("initial_input"))
+                    assert entered.wait(5)
+                    partial = tool(lookup, "aw_operations_get", operation_key=first_key)["operation"]["value"]
+                    assert partial["initial_input"]["state"] == "accepted", partial
+                    run([*rust, "--resume-child", first_key], denied="local Control binding unavailable")
+                finally:
+                    release.set()
+            initial = settled_input(lookup, first_key, "agents.create")
+            assert initial["request_id"] == first["initial_input"]["request_id"], first
+            first = {**first, "initial_input": initial}
+            turn = f"{first['agent_ref']}/t:{initial['turn_id']}"
+            with native_connection(path) as (peer, reader, request):
+                request({"op": "attach_child_turn", "origin": origin, "creation_key": first_key})
+                assert json.loads(reader.readline())["type"] == "hello"
+                frame = {"v": 2, "id": "cancel", "method": "jobs.cancel", "operation_key": "cancel-child",
+                         "params": {"ref": turn}}
+                peer.sendall(json.dumps(frame).encode() + b"\n")
+                failure = json.loads(reader.readline())["error"]
+                assert failure["code"] == "unsupported" and failure["effect_state"] == "not_started", failure
+            assert tool(lookup, "aw_operations_get", operation_key="cancel-child")["operation"] is None
+        assert first["agent_ref"] not in (origin, child["agent_ref"]) and first["state"] == "applied", first
+        task_workers = worker_threads(owner.pid) - previous_workers
+        assert len(task_workers) == 1, task_workers
+        run([*rust, "--create-agent", first_key, first_spec["title"], "Replace the original task."], denied="Conflict")
+        assert json.loads(run([*rust, "--recover-create", first_key])) == first
+        assert json.loads(run([*rust, "--create-agent", first_key, first_spec["title"], first_spec["task"]])) == first
+        assert worker_threads(owner.pid) - previous_workers == task_workers, "task replay replaced the worker"
+        assert provider.calls == calls_before + 1, provider.calls
         with mcp_connection(tasks, root, env, tasks=True, owner_exits=True) as (check, _, _):
             detail = check("tasks/get", handle)["result"]
             assert detail["status"] == "completed" and detail["createdAt"] == seed["createdAt"], detail
@@ -288,6 +341,32 @@ def exercise(root, aw, observer, provider):
             assert replay["taskId"] == seed["taskId"], replay
             stop_owner(owner)  # Shut down with a live child and the Task client's request pipe open.
             assert owner.returncode == 0, owner.stderr.read()
+    # Parent Turn observation and receipt access alone cannot disclose the settled child Turn.
+    with foreground("none", "--session-id", session_id):
+        assert json.loads(run([*rust, "--recover-create", first_key])) == first
+        run([*rust, "--resume-child", first_key], denied="does not offer child Turn observation")
+    # Read the first child Turn after a cold reopen with writes disabled.
+    with foreground("none", "--server-control-child-turns", "--session-id", session_id,
+                    parent_turns=False) as owner:
+        run([*rust, "--resume-child", saved["operation_key"]], denied="local Control binding unavailable")
+        result = json.loads(run([*rust, "--resume-child", first_key]))
+        initial = first["initial_input"]
+        target = first["agent_ref"]
+        turn = f"{target}/t:{initial['turn_id']}"
+        assert result["operation_ref"] == {"origin_agent_ref": origin, "operation_key": first_key}, result
+        assert result["agent_ref"] == target and result["submission"] == initial, result
+        with mcp_connection([*mcp, "--mcp-child-turn", first_key], root, env) as (inspect, _, _):
+            catalog = {t["name"]: t for t in inspect("tools/list", {})["result"]["tools"]}
+            assert "aw_jobs_cancel" not in catalog, catalog
+            for other in (task_turn, f"{child['agent_ref']}/t:1", f"{target}/t:{int(initial['turn_id']) + 1}"):
+                denied = inspect("tools/call", {"name": "aw_jobs_get", "arguments": {"ref": other}})
+                assert denied.get("error") or denied["result"]["isError"], denied
+            value = tool(inspect, "aw_jobs_get", ref=turn)["value"]
+        assert result["turn"] == value["job"] and result["turn"]["execution_ref"] == turn, result
+        fact = result["turn"]["observation"]
+        assert fact["status"] == "completed" and fact["result"]["answer"] == "Job started.", fact
+        assert result["admitted_harness"] == value["admitted_harness"] == {"status": "unbound"}
+        assert len(worker_threads(owner.pid)) == len(original_workers), "observation activated a worker"
     # Inspect durable publications through the ordinary Project reader after owner shutdown.
     with mcp_connection([aw, "mcp", "serve", "--stdio", "--mcp-profile", "inspect", "--session-id", session_id,
                          *owner_args], root, env, expect_resources=True) as (inspect, _, _):
@@ -295,7 +374,9 @@ def exercise(root, aw, observer, provider):
         assert page["next_after"] is None, page
         children = [agent["agent_ref"] for agent in page["agents"] if agent["title"] == title]
         assert children == [child["agent_ref"]], children
-    assert provider.calls == 6, provider.calls
+        initial_children = [agent["agent_ref"] for agent in page["agents"] if agent["title"] == first_spec["title"]]
+        assert initial_children == [target], initial_children
+    assert provider.calls == 7, provider.calls
 
 
 if __name__ == "__main__":
@@ -305,10 +386,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aw-resume-") as directory, HTTPServer(("127.0.0.1", 0), TurnProvider) as provider:
         provider.calls = 0
-        provider.gates = {n: (threading.Event(), threading.Event()) for n in (2, 3, 6)}
+        provider.gates = {n: (threading.Event(), threading.Event()) for n in (2, 3, 6, 7)}
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         try:
             exercise(Path(directory), args.aw.resolve(), args.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("one taskless child recovered after reply loss with zero provider calls; worker retirement, Task cancellation and cold Turn recovery passed")
+    print("Recovered one taskless child with zero provider calls and one initial-task child with one call. "
+          "Rust and MCP observed its exact Turn after reopen. Worker retirement and Task cancellation passed.")

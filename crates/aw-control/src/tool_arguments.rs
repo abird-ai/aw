@@ -237,20 +237,29 @@ fn selected_job_arguments<'a>(
 /// Flat agents.create arguments for a private child in the bound origin's Project.
 #[cfg(feature = "schema")]
 pub fn private_taskless_create_schema() -> Result<Map<String, Value>, crate::ValidationError> {
+    private_create_schema(false)
+}
+
+/// Flat private creation arguments, optionally including the initial user task.
+#[cfg(feature = "schema")]
+pub fn private_create_schema(
+    allow_task: bool,
+) -> Result<Map<String, Value>, crate::ValidationError> {
     let method = Method::AgentsCreate;
-    let title = method.params_schema()["properties"]["title"].take();
-    flat_schema(
-        method,
-        serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "title": title,
-                "access": {"const": crate::AgentCreateAccess::Private},
-                "sandbox": {"const": crate::AgentSandboxSelection::Auto}
-            }
-        }),
-    )
+    let mut params = method.params_schema();
+    let mut schema = serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "title": params["properties"]["title"].take(),
+            "access": {"const": crate::AgentCreateAccess::Private},
+            "sandbox": {"const": crate::AgentSandboxSelection::Auto}
+        }
+    });
+    if allow_task {
+        schema["properties"]["task"] = params["properties"]["task"].take();
+    }
+    flat_schema(method, schema)
 }
 
 /// Flat agents.send arguments for the exact Agent selected by an attachment.

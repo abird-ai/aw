@@ -95,16 +95,19 @@ fn hello(
         "history-inspection".into(),
         "context-flow-v1".into(),
     ];
-    if control.is_some() {
+    if let Some(control) = control {
         capabilities.extend([
             protocol::CONTROL_V2.into(),
             protocol::CONTROL_JOB_TARGETS.into(),
         ]);
+        if selection.child_turns && control.has_persistent_store() {
+            capabilities.push(protocol::CONTROL_CHILD_TURN.into());
+        }
         if selection.turn_history {
             capabilities.push(protocol::CONTROL_TURN_TIMELINE.into());
         }
         #[cfg(feature = "mcp-server")]
-        if control.is_some_and(|c| tasks::available(c, selection)) {
+        if tasks::available(control, selection) {
             capabilities.push(protocol::MCP_TASKS.into());
         }
     }
@@ -235,7 +238,17 @@ async fn connection(
         }
         if let Some((origin, accepted)) = request.command.control_upgrade() {
             let projection = control::Projection::new(selection, accepted);
-            let binding = match control::binding(&app, Some(origin), projection).await {
+            let selected = match &request.command {
+                Command::AttachChildTurn { creation_key, .. } if selection.child_turns => {
+                    control::binding_for_child_turn(&app, origin, projection, creation_key).await
+                }
+                Command::AttachChildTurn { .. } => Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "child Turn observation unavailable",
+                )),
+                _ => control::binding(&app, Some(origin), projection).await,
+            };
+            let binding = match selected {
                 Ok(binding) => binding,
                 Err(error) => {
                     send(&mut socket, request.id, failure(error)).await?;
@@ -411,6 +424,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         Command::Hello
         | Command::AttachControl { .. }
         | Command::AttachControlWith { .. }
+        | Command::AttachChildTurn { .. }
         | Command::AttachMcpTasks { .. }
         | Command::Follow { .. } => Err(ApiError(
             StatusCode::BAD_REQUEST,

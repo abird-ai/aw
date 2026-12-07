@@ -141,6 +141,15 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
 
 Call `aw_agents_create` with a saved `operation_key` and an optional `title`. The new Agent uses private access, the parent's Project and the owner's automatic Sandbox, with no initial Input. If the response is lost, reconnect to the same origin and use `aw_operations_get` with that key. The applied receipt contains the published Agent ref. The lookup also works on Inspect under current authority. [Local protocol](../../.agents/docs/LOCAL-PROTOCOL.md#create-a-private-agent-and-recover-its-receipt)
 
+For an initial Input, add `--server-control-create-task` on the owner and `--mcp-create-task` on the Work connection. Its `aw_agents_create` schema then accepts `task`. Use the creation key to poll `aw_operations_get` until the initial Input has settled.
+
+For the answer, the owner must separately offer `--server-control-child-turns`. Select that one creation key on an Inspect or Work connection. The Turn reference offered by `aw_jobs_get` is the published child’s exact first Turn.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" \
+  --mcp-child-turn "$CREATE_KEY" "$origin"
+```
+
 ### Submit text to the running Agent
 
 Enable `--server-control --server-control-writes agents.send` on the owner. On the attachment, select `--mcp-profile work --mcp-writes agents.send`. The `aw_agents_send` tool schema fixes `agent_ref` to the attachment's origin. Supply `text` and a saved `operation_key`. Use `aw_operations_get` after a disconnect and `aw_jobs_get` on the settled Input’s exact Turn to read its outcome. [Runnable Rust and MCP workflow](../../examples/sdk-client/README.md#submit-to-the-running-agent)

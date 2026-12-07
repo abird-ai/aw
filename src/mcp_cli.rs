@@ -34,6 +34,16 @@ pub(crate) enum Action {
             default_value = "jobs.ack"
         )]
         mcp_writes: aw_mcp::server::LocalWriteSelection,
+        /// Allow Work's agents.create to submit an initial task when the owner permits it.
+        #[arg(long = "mcp-create-task")]
+        create_task: bool,
+        /// Observe one child's settled initial Turn by its parent-bound creation key.
+        #[arg(
+            long = "mcp-child-turn",
+            value_name = "CREATE_KEY",
+            conflicts_with = "turn"
+        )]
+        child_turn: Option<aw_control::OperationKey>,
         /// Allow jobs.get on the bound Agent to discover its running Turn.
         #[arg(long = "mcp-observe-agent")]
         observe_agent: bool,

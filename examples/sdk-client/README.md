@@ -28,6 +28,24 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes 
 
 After a lost reply, reconnect to the saved parent and call `aw_operations_get` with the saved key, or use the Rust recovery command above. An `applied` receipt names the original child. The lookup also works with writes disabled after reopening the same parent Session. A Session change retires the old attachment and child worker. Child execution and Turn observation require their own authority.
 
+## Recover a child's initial Turn
+
+To create a private child with one initial Input, start its parent owner with `--server-control --server-control-writes agents.create --server-control-create-task`. Save the parent origin and a fresh creation key before submission. For Rust, pass the initial task after the title. On MCP Work, enable the task field and call `aw_agents_create` with `operation_key`, `title` and `task`.
+
+```sh
+"$observe" "$SOCKET" "$origin" --create-agent "$CREATE_KEY" 'Private reviewer' 'Review the change.'
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes agents.create --mcp-create-task "$origin"
+```
+
+The worker runs the initial Input under the child's configured harness. After a lost reply, poll `aw_operations_get` or run `--recover-create` with the original creation key. Once `initial_input.state` is `settled`, the receipt identifies the child and the Turn allocated to that Input. To read that Turn, enable `--server-control-child-turns` on the parent owner. A read-only reopen of the original parent Session can also serve it.
+
+```sh
+"$observe" "$SOCKET" "$origin" --resume-child "$CREATE_KEY"
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-child-turn "$CREATE_KEY" "$origin"
+```
+
+The Rust command returns the submission, Turn and harness admitted for that Turn. On MCP Inspect use `aw_jobs_get` with the selected Turn ref. This selection grants observation of the initial Turn under current child visibility. It carries no authority to cancel the Turn or delegate further spending.
+
 ## Submit to the running Agent
 
 Start a persistent Linux owner with its configured provider and `--server-control --server-control-turns --server-control-writes agents.send`. Save the operation key and bound Agent ref before submitting.

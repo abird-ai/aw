@@ -42,6 +42,8 @@ pub struct AttachedOptions {
 pub struct AttachedSelection {
     options: AttachedOptions,
     agent_create: bool,
+    create_task: bool,
+    child_turn: Option<OperationKey>,
     agent_send: bool,
     turn_history: bool,
     observe_agent: bool,
@@ -64,9 +66,21 @@ impl AttachedOptions {
 }
 
 impl AttachedSelection {
-    /// Allow Work to create private, taskless children under the bound Agent.
+    /// Allow Work to create private children under the bound Agent.
     pub fn with_agent_create(mut self, enabled: bool) -> Self {
         self.agent_create = enabled;
+        self
+    }
+
+    /// Allow an optional initial task on explicitly selected private Agent creation.
+    pub fn with_create_task(mut self, enabled: bool) -> Self {
+        self.create_task = enabled;
+        self
+    }
+
+    /// Observe the settled initial Turn of one child created at this origin.
+    pub fn with_child_turn(mut self, key: Option<OperationKey>) -> Self {
+        self.child_turn = key;
         self
     }
 
@@ -178,6 +192,14 @@ pub async fn serve_stdio_attached_with_selection(
     profile: AttachedProfile,
     selection: AttachedSelection,
 ) -> Result<()> {
+    if selection.create_task && (profile != AttachedProfile::Work || !selection.agent_create) {
+        return Err(Error::Denied(
+            "initial tasks require MCP Work with agents.create",
+        ));
+    }
+    if selection.turn.is_some() && selection.child_turn.is_some() {
+        return Err(Error::Denied("select one bound Turn or child creation key"));
+    }
     let (export, writes) = match profile {
         AttachedProfile::Inspect if selection.register_alarm => {
             return Err(Error::Denied("alarm registration requires MCP Work"));
@@ -194,6 +216,8 @@ pub async fn serve_stdio_attached_with_selection(
     let AttachedSelection {
         options,
         agent_create,
+        create_task,
+        child_turn,
         agent_send,
         turn_history,
         observe_agent,
@@ -213,10 +237,10 @@ pub async fn serve_stdio_attached_with_selection(
         .await
         .map_err(|_| Error::Transport("cannot connect to the selected local owner"))?;
     let instance = owner.hello().instance.clone();
-    let mut client = owner
-        .into_control(origin)
+    let mut client = attach_control(owner, origin, child_turn.as_ref())
         .await
         .map_err(|_| Error::Denied("local owner did not accept the requested Control origin"))?;
+    let create_task = create_task && client.supports_create_task();
     if turn_history && !client.supports_turn_timeline() {
         return Err(Error::Denied(
             "local owner does not offer bound Agent Turn history",
@@ -234,8 +258,19 @@ pub async fn serve_stdio_attached_with_selection(
             .await
             .map_err(|_| Error::Denied("bound Agent unavailable on this owner"))?;
     }
+    let turn = match child_turn.as_ref() {
+        Some(_) => client.selected_child_turn().cloned(),
+        None => turn,
+    };
     if let Some(turn) = &turn {
-        select_turn(&mut client, origin, turn).await?;
+        if child_turn.is_none()
+            && (turn.agent_ref() != origin.as_str() || !client.supports_turn_observation())
+        {
+            return Err(Error::Denied(
+                "local owner does not offer observation of the selected Turn",
+            ));
+        }
+        verify_turn(&mut client, turn).await?;
     }
     let watch_subject = match options.watch {
         Some(key) => Some(select_watch(&mut client, &key).await?),
@@ -252,7 +287,8 @@ pub async fn serve_stdio_attached_with_selection(
         Some(key) => Some(select_alarm(&mut client, &key).await?),
         None => None,
     };
-    let cancel_turn = writes.cancel && turn.is_some() && client.supports_turn_cancel();
+    let cancel_turn =
+        child_turn.is_none() && writes.cancel && turn.is_some() && client.supports_turn_cancel();
     let cancel_alarm = writes.cancel && alarm_job.is_some() && client.supports_alarm_cancel();
     let mut description = client.description().clone();
     let supports = |method| description.capabilities.supports(method);
@@ -323,6 +359,8 @@ pub async fn serve_stdio_attached_with_selection(
         instance,
         writes,
         agent_create: description.capabilities.supports(Method::AgentsCreate),
+        create_task,
+        child_turn,
         agent_send: description.capabilities.supports(Method::AgentsSend),
         finite,
         turn_history,
@@ -345,6 +383,7 @@ pub async fn serve_stdio_attached_with_selection(
         finite,
         AttachedExports {
             create_agent: endpoint.agent_create,
+            create_task,
             send_agent: endpoint.agent_send.then_some(origin),
             turn_agent: None,
             history_agent: turn_history.then_some(origin),
@@ -417,12 +456,18 @@ async fn serve_tasks(socket: &Path, origin: &AgentRef, selection: AttachedSelect
     result.map_err(|_| Error::Transport("MCP Tasks stdio relay failed"))
 }
 
-async fn select_turn(client: &mut Connection, origin: &AgentRef, turn: &TurnRef) -> Result<()> {
-    if turn.agent_ref() != origin.as_str() || !client.supports_turn_observation() {
-        return Err(Error::Denied(
-            "local owner does not offer observation of the selected Turn",
-        ));
+async fn attach_control(
+    owner: Client,
+    origin: &AgentRef,
+    child_turn: Option<&OperationKey>,
+) -> aw_client::Result<Connection> {
+    match child_turn {
+        Some(key) => owner.into_control_for_creation(origin, key).await,
+        None => owner.into_control(origin).await,
     }
+}
+
+async fn verify_turn(client: &mut Connection, turn: &TurnRef) -> Result<()> {
     match client.jobs_get(turn.clone()).await {
         Ok(JobSnapshot::Snapshot {
             value: JobSnapshotValue::Turn { job, .. },
@@ -512,6 +557,8 @@ struct AttachedOwner {
     instance: String,
     writes: JobWrites,
     agent_create: bool,
+    create_task: bool,
+    child_turn: Option<OperationKey>,
     agent_send: bool,
     finite: FiniteExports,
     turn_history: bool,
@@ -541,7 +588,11 @@ impl AttachedOwner {
                 "original owner instance changed",
             ));
         }
-        owner.into_control(&self.origin).await
+        let client = attach_control(owner, &self.origin, self.child_turn.as_ref()).await?;
+        if self.child_turn.is_some() && client.selected_child_turn() != self.turn.as_ref() {
+            return Err(aw_client::Error::Protocol("original child Turn changed"));
+        }
+        Ok(client)
     }
 
     async fn dispatch(&self, request: Request) -> Response {
@@ -556,7 +607,9 @@ impl AttachedOwner {
             )
         };
         let allowed = match &request.call {
-            Call::AgentsCreate(spec) => self.agent_create && spec.is_private_taskless(),
+            Call::AgentsCreate(spec) => {
+                self.agent_create && spec.is_private_child(self.create_task)
+            }
             Call::AgentsSend(send) => self.agent_send && send.agent_ref == self.origin,
             Call::Alarm(alarm) => self.register_alarm && alarm.is_registration_for(&self.origin),
             Call::FsWatch(watch) => {

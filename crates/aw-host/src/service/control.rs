@@ -675,6 +675,43 @@ where
             .map_err(|error| host_error(error, EffectState::NotStarted))
     }
 
+    /// Resolve an attachment's creation key against the authenticated parent's Store.
+    pub fn created_turn(
+        &self,
+        creation_key: &aw_control::OperationKey,
+    ) -> std::result::Result<aw_control::TurnRef, ControlError> {
+        self.scoped_context()
+            .read(|context| {
+                self.service.store.created_turn(
+                    context.caller,
+                    context.current_agent_ref,
+                    creation_key,
+                )
+            })
+            .map_err(|error| host_error(error, EffectState::NotStarted))
+    }
+
+    /// Read only the exact Turn proven by the original settled creation Input.
+    /// Store repeats that proof in every transaction used for an answer or cursor.
+    pub async fn dispatch_created_turn(
+        &self,
+        request: Request,
+        creation_key: &aw_control::OperationKey,
+    ) -> Response {
+        self.dispatch_async_with_key(request, Some(creation_key))
+            .await
+    }
+
+    /// Synchronous entry for transports' blocking lanes. Positive waits require
+    /// the asynchronous dispatcher, as for other Job snapshots.
+    pub fn dispatch_created_turn_now(
+        &self,
+        request: Request,
+        creation_key: &aw_control::OperationKey,
+    ) -> Response {
+        self.dispatch_with_key(request, Some(creation_key))
+    }
+
     /// Dispatch one already-decoded request through the original native APIs.
     ///
     /// Wire decoders must use the closed `aw_control` request schema and its
@@ -689,11 +726,19 @@ where
     /// Neither path retries automatically. Applied cancellation means original Runtime
     /// delivery was requested; it does not mean the Turn has already settled.
     pub fn dispatch(&self, request: Request) -> Response {
-        let context = match self.enter(&request) {
+        self.dispatch_with_key(request, None)
+    }
+
+    fn dispatch_with_key(
+        &self,
+        request: Request,
+        creation_key: Option<&aw_control::OperationKey>,
+    ) -> Response {
+        let context = match self.enter(&request, creation_key) {
             Ok(context) => context,
             Err(error) => return Response::error(request.id, error),
         };
-        let result = self.execute(&request, context);
+        let result = self.execute(&request, context, creation_key);
         self.finish(request, result, context)
     }
 
@@ -704,13 +749,21 @@ where
     /// settles; dropping it can leave the durable Agent Closing. Synchronous
     /// mutations retain their existing admission semantics.
     pub async fn dispatch_async(&self, request: Request) -> Response {
+        self.dispatch_async_with_key(request, None).await
+    }
+
+    async fn dispatch_async_with_key(
+        &self,
+        request: Request,
+        creation_key: Option<&aw_control::OperationKey>,
+    ) -> Response {
         if !matches!(
             &request.call,
             Call::JobsGet(_) | Call::JobsSend(_) | Call::EventsRead(_) | Call::AgentsClose(_)
         ) {
-            return self.dispatch(request);
+            return self.dispatch_with_key(request, creation_key);
         }
-        let context = match self.enter(&request) {
+        let context = match self.enter(&request, creation_key) {
             Ok(context) => context,
             Err(error) => return Response::error(request.id, error),
         };
@@ -734,7 +787,12 @@ where
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::JobsGet(params) => self
                 .jobs()
-                .snapshot(context, params)
+                .snapshot_with(
+                    context,
+                    params,
+                    aw_store::SnapshotContent::Full,
+                    creation_key,
+                )
                 .await
                 .map(ResultValue::JobsGet)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
@@ -761,8 +819,17 @@ where
         self.finish(request, result, context)
     }
 
-    fn enter(&self, request: &Request) -> std::result::Result<ScopedCall<'_>, ControlError> {
+    fn enter(
+        &self,
+        request: &Request,
+        creation_key: Option<&aw_control::OperationKey>,
+    ) -> std::result::Result<ScopedCall<'_>, ControlError> {
         request.validate().map_err(|_| invalid_request())?;
+        if creation_key.is_some()
+            && !matches!(&request.call, Call::JobsGet(get) if matches!(get.target, aw_control::JobTarget::Turn(_)))
+        {
+            return Err(invalid_request());
+        }
         if EVENT_METHODS.contains(&request.method()) && !self.has_persistent_store() {
             return Err(control_error(
                 ErrorCode::Unsupported,
@@ -872,6 +939,7 @@ where
         &self,
         request: &Request,
         context: ScopedCall<'_>,
+        creation_key: Option<&aw_control::OperationKey>,
     ) -> std::result::Result<ResultValue, ControlError> {
         let agents = self.service.agents();
         let prepare = |spec: aw_control::HarnessSpec| {
@@ -1354,7 +1422,12 @@ where
             )),
             Call::JobsGet(params) => self
                 .jobs()
-                .snapshot_now(context, params, aw_store::SnapshotContent::Full)
+                .snapshot_now(
+                    context,
+                    params,
+                    aw_store::SnapshotContent::Full,
+                    creation_key,
+                )
                 .map(ResultValue::JobsGet)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::Alarm(params) => register(

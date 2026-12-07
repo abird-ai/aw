@@ -395,17 +395,22 @@ pub use CreateAgentRequest as AgentSpec;
 impl CreateAgentRequest {
     /// A fresh private child in the bound parent's Project, using the owner's defaults.
     pub fn is_private_taskless(&self) -> bool {
+        self.is_private_child(false)
+    }
+
+    /// Whether the request fits the owner-selected private creation surface.
+    pub fn is_private_child(&self, allow_task: bool) -> bool {
         matches!(
             self,
             Self {
                 title: _,
-                task: None,
+                task,
                 from: None,
                 project_ref: None,
                 harness_revision: None,
                 access: AgentCreateAccess::Private,
                 sandbox: AgentSandboxSelection::Auto,
-            }
+            } if allow_task || task.is_none()
         )
     }
 
@@ -1564,6 +1569,15 @@ pub struct CreateAgentReceipt {
     pub initial_input: Option<InputSubmission>,
 }
 impl CreateAgentReceipt {
+    /// Resolve the published child's original initial Turn once its Input has settled.
+    pub fn settled_initial_turn(&self) -> Result<Option<TurnRef>, ValidationError> {
+        self.validate()?;
+        match (&self.agent_ref, &self.initial_input) {
+            (Some(child), Some(input)) => input.settled_turn(child),
+            _ => Ok(None),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         values::identifier(&self.request_id, 128)?;
         if (self.state == AgentCreateState::Applied) != self.agent_ref.is_some() {

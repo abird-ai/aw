@@ -40,7 +40,7 @@ use aw_control::{
     OperationRef, OperationView, Outcome, ProcessInput, ProjectRef, ReadInputRequest,
     ReadStreamRequest, Request, RequestId, Response, ResultValue, SandboxPage, SendInputsRequest,
     SendJobRequest, SendReceipt, SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest,
-    StreamPage, StreamReadPage, SystemDescription, TurnChildren, MAX_REQUEST_BYTES,
+    StreamPage, StreamReadPage, SystemDescription, TurnChildren, TurnRef, MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
@@ -165,6 +165,24 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                 .description
                 .capabilities
                 .supports(aw_control::Method::JobsGet)
+    }
+
+    /// The one child Turn selected on this attachment by its original creation key.
+    pub fn selected_child_turn(&self) -> Option<&TurnRef> {
+        self.greeting.jobs_child_turn.as_ref().filter(|_| {
+            self.description
+                .capabilities
+                .supports(aw_control::Method::JobsGet)
+        })
+    }
+
+    /// Whether this local owner accepts an initial task on a private child creation.
+    pub fn supports_create_task(&self) -> bool {
+        self.greeting.agents_create_task
+            && self
+                .description
+                .capabilities
+                .supports(aw_control::Method::AgentsCreate)
     }
 
     /// Whether this attachment offers keyed cancellation of an exact Turn of its bound Agent.
@@ -1038,6 +1056,9 @@ struct GreetingCapabilities {
     jobs_get_agent: bool,
     #[serde(default, deserialize_with = "advertised_bool")]
     jobs_turn_observation: Option<bool>,
+    jobs_child_turn: Option<TurnRef>,
+    #[serde(default)]
+    agents_create_task: bool,
     #[serde(default)]
     jobs_cancel_turn: bool,
     #[serde(default)]

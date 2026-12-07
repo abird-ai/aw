@@ -10,7 +10,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         AgentSpec, Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE | --recover-create KEY]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [TASK] | --recover-create KEY | --resume-child KEY]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -26,18 +26,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = args
         .map(|s| s.into_string().map_err(|_| USAGE))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut client = Client::connect(&socket)
-        .await?
-        .into_control(&origin)
-        .await?;
+    let socket = Client::connect(&socket).await?;
+    let mut client = match options.as_slice() {
+        [action, key] if action == "--resume-child" && turn.is_none() => {
+            socket
+                .into_control_for_creation(&origin, &OperationKey::new(key)?)
+                .await?
+        }
+        _ => socket.into_control(&origin).await?,
+    };
     let history = options
         .first()
         .is_some_and(|action| action == "--turn-history");
     let result = match (turn, options.as_slice()) {
-        (None, [action, key, title]) if action == "--create-agent" => {
+        (None, [action, key, title, task @ ..])
+            if action == "--create-agent" && task.len() <= 1 =>
+        {
+            let mut spec = AgentSpec::new(title);
+            spec.task = task.first().cloned();
             let creation = client
                 .agents()
-                .create(&OperationKey::new(key)?, AgentSpec::new(title))
+                .create(&OperationKey::new(key)?, spec)
                 .await?;
             serde_json::to_string(&creation.receipt)?
         }
@@ -53,17 +62,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             serde_json::to_string(&receipt)?
         }
-        (None, [action, key]) if action == "--resume-run" => {
+        (None, [action, key]) if action == "--resume-run" || action == "--resume-child" => {
             let operation = client.operation_ref(&OperationKey::new(key)?);
+            let target = if action == "--resume-child" {
+                let selected = client
+                    .selected_child_turn()
+                    .ok_or("owner did not select the child's initial Turn")?;
+                AgentRef::new(selected.agent_ref())?
+            } else {
+                origin
+            };
             let wait = RunWait {
-                max_reads: if client.supports_turn_observation() {
+                max_reads: if client.supports_turn_observation()
+                    || client.selected_child_turn().is_some()
+                {
                     2
                 } else {
                     1
                 },
                 poll_interval_ms: 0,
             };
-            let run = client.agent(&origin).resume_run(&operation, wait).await?;
+            let run = client.agent(&target).resume_run(&operation, wait).await?;
             serde_json::to_string(&run)?
         }
         (None, [_, limit, cursor @ ..]) if history && cursor.len() <= 1 => {

@@ -150,6 +150,51 @@ impl Client {
         StdioClient::attach_to(reader, writer, origin).await
     }
 
+    /// Attach to the original parent and select its child's settled initial Turn for observation.
+    /// The owner checks the caller's current View of the child. While the initial Input is
+    /// pending, use `operations.get` on an ordinary attachment to read its Queue receipt.
+    pub async fn into_control_for_creation(
+        self,
+        origin: &contracts::AgentRef,
+        key: &contracts::OperationKey,
+    ) -> Result<StdioClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>>
+    {
+        if !self
+            .hello
+            .capabilities
+            .iter()
+            .any(|c| c == protocol::CONTROL_CHILD_TURN)
+        {
+            return Err(Error::Protocol(
+                "local owner does not offer child Turn observation",
+            ));
+        }
+        let command = Command::AttachChildTurn {
+            origin: origin.clone(),
+            creation_key: key.clone(),
+        };
+        let (reader, writer) = self.upgrade_stream(origin, command).await?.into_split();
+        let mut client = StdioClient::attach_to(reader, writer, origin).await?;
+        let operation = client.operation_ref(key);
+        let creation = client
+            .agents()
+            .recover_create(&operation)
+            .await?
+            .ok_or(Error::Protocol("original creation receipt unavailable"))?;
+        let settled = creation
+            .receipt
+            .settled_initial_turn()
+            .map_err(|_| Error::Protocol("invalid original Turn allocation"))?
+            .ok_or(Error::Protocol("initial Input has no settled Turn"))?;
+        if settled.agent_ref() == origin.as_str() || client.selected_child_turn() != Some(&settled)
+        {
+            return Err(Error::Protocol(
+                "child Turn differs from original creation receipt",
+            ));
+        }
+        Ok(client)
+    }
+
     /// Upgrade a verified socket for a byte relay. Its first unread line is the Control greeting.
     pub async fn into_control_stream(
         self,

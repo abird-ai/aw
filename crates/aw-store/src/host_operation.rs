@@ -849,7 +849,63 @@ fn authorized_target_ref(
     agent_owner::canonical_ref(connection, target)
 }
 
+fn origin_locator_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    operation_key: &str,
+) -> Result<Option<(String, Locator)>> {
+    canonical_target(origin_ref, false)?;
+    let (session, branch, user) = authorized_origin_in(connection, caller, origin_ref)?;
+    let request_id = operation_request_id(&user, &session, &branch, operation_key)?;
+    let Some(locator) = locator_in(connection, &session, &request_id)? else {
+        return Ok(None);
+    };
+    if locator.caller_user != user || locator.origin_branch != branch {
+        return Err(Error::Storage(
+            "host operation locator scope differs from its identity",
+        ));
+    }
+    Ok(Some((session, locator)))
+}
+
+pub(crate) fn created_turn_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    creation_key: &aw_control::OperationKey,
+) -> Result<aw_control::TurnRef> {
+    let unavailable = || Error::Denied("original child initial Turn unavailable");
+    let (session, locator) =
+        origin_locator_in(connection, caller, origin_ref, creation_key.as_str())?
+            .filter(|(_, locator)| locator.kind == HostOperationKind::Create)
+            .ok_or_else(unavailable)?;
+    let receipt = create::receipt_in(connection, caller, &session, &locator)?;
+    let agent = aw_control::AgentRef::new(receipt.agent_ref.ok_or_else(unavailable)?)
+        .map_err(|_| Error::Storage("invalid published child Agent reference"))?;
+    receipt
+        .initial_input
+        .ok_or_else(unavailable)?
+        .settled_turn(&agent)
+        .map_err(|_| Error::Storage("invalid settled initial Input"))?
+        .ok_or_else(unavailable)
+}
+
 impl SessionStore {
+    /// Resolve the original caller's creation receipt to its settled initial Turn.
+    pub fn created_turn(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        creation_key: &aw_control::OperationKey,
+    ) -> Result<aw_control::TurnRef> {
+        let mut connection = self.connection()?;
+        let transaction = db(connection.transaction())?;
+        let turn = created_turn_in(&transaction, caller, origin_ref, creation_key)?;
+        db(transaction.commit())?;
+        Ok(turn)
+    }
+
     /// Read original host operation custody in the authenticated origin namespace.
     /// A missing locator means only that this owner has no retained receipt for
     /// the key. Reads never admit work, wake an owner or resolve an unknown effect.
@@ -859,22 +915,14 @@ impl SessionStore {
         origin_ref: &str,
         operation_key: &str,
     ) -> Result<Option<HostOperationReceipt>> {
-        canonical_target(origin_ref, false)?;
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction())?;
-        let (origin_session, origin_branch, caller_user) =
-            authorized_origin_in(&transaction, caller, origin_ref)?;
-        let request_id =
-            operation_request_id(&caller_user, &origin_session, &origin_branch, operation_key)?;
-        let Some(locator) = locator_in(&transaction, &origin_session, &request_id)? else {
+        let Some((origin_session, locator)) =
+            origin_locator_in(&transaction, caller, origin_ref, operation_key)?
+        else {
             db(transaction.commit())?;
             return Ok(None);
         };
-        if locator.caller_user != caller_user || locator.origin_branch != origin_branch {
-            return Err(Error::Storage(
-                "host operation locator scope differs from its identity",
-            ));
-        }
         let receipt = match locator.kind {
             HostOperationKind::Send => HostOperationReceipt::Send {
                 agent_ref: authorized_target_ref(&transaction, caller, &locator)?,

@@ -16,6 +16,12 @@ After a lost reply, reconnect to the saved origin and call `operations.get` with
 
 Replacing the execution binding or shutting down the owner joins its child workers. Reopening the original Session permits receipt recovery under current authority. Embeddings that supply their own Control opt in by binding a persistent Store and a creator that exposes its `ChildWorkerOwner` for retirement.
 
+### Recover the first Turn of a private child
+
+Add `--server-control-create-task` alongside the `agents.create` write to accept an optional `task`. The original creator publishes the child and enqueues that initial Input under the same creation key. The parent’s ordinary attachment can poll `operations.get` for the Input receipt after a disconnect.
+
+Enable `--server-control-child-turns` to offer the separate read capability. After settlement, a v1 `attach_child_turn` upgrade supplies the parent origin and creation key. The owner resolves the original caller’s receipt under the saved parent. Current View of the published child and Manage for its initial Input are required. The upgraded Control greeting names the exact Turn. Each read checks the creation receipt and the Turn’s disclosure authority together. Use `jobs.get` for its authorized result. A writer can omit this capability, and a read-only owner reopening the same Session can offer it. [Rust example](../../examples/sdk-client/README.md#recover-a-childs-initial-turn)
+
 ## Submit text to the bound foreground Agent
 
 Select `agents.send` in `--server-control-writes`. Supply the exact bound `agent_ref`, text and a saved operation key. Optional `expected_revision` compares the Agent revision. The original Actor queues the Input with the current writer and Submit grant. A busy foreground Session or earlier eligible Input can refuse fresh acceptance with `conflict/not_started`. The request can then be retried with the same key. An accepted receipt stays in original queue custody across disconnects. The owner retries temporary Store or execution-root contention for that Input. If another Input takes priority between acceptance and claim, the accepted Input stays pending. A lost grant, shutdown or uncertain claim can also leave work pending or requiring inspection. Reconnecting or replaying the key reads the receipt without driving another Turn.

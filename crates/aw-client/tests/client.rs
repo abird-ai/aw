@@ -438,7 +438,16 @@ async fn reject_changed_control_origin(profile: Option<ControlProfile>) {
             .unwrap()
             .is_none());
     });
-    let client = Client::connect(&d.socket()).await.unwrap();
+    let mut client = Client::connect(&d.socket()).await.unwrap();
+    // An ordinary request must never consume the acknowledgement of a stream upgrade.
+    let child_upgrade = Command::AttachChildTurn {
+        origin: origin.clone(),
+        creation_key: aw_client::contracts::OperationKey::new("create-reviewer").unwrap(),
+    };
+    assert!(matches!(
+        client.call::<Value>(child_upgrade).await,
+        Err(Error::Protocol(_))
+    ));
     assert!(matches!(
         client.into_control(&origin).await,
         Err(Error::Protocol(_))

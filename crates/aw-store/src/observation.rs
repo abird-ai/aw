@@ -20,6 +20,31 @@ pub enum SnapshotContent {
     Status,
 }
 
+/// Authenticated observer, optionally restricted to one creation's initial Turn.
+#[derive(Clone, Copy)]
+pub struct ObservationCaller<'a> {
+    principal: &'a PrincipalId,
+    creation_key: Option<&'a aw_control::OperationKey>,
+}
+
+impl<'a> ObservationCaller<'a> {
+    pub fn new(
+        principal: &'a PrincipalId,
+        creation_key: Option<&'a aw_control::OperationKey>,
+    ) -> Self {
+        Self {
+            principal,
+            creation_key,
+        }
+    }
+}
+
+impl<'a> From<&'a PrincipalId> for ObservationCaller<'a> {
+    fn from(principal: &'a PrincipalId) -> Self {
+        Self::new(principal, None)
+    }
+}
+
 #[allow(
     clippy::large_enum_variant,
     reason = "one bounded snapshot per read, with its public Agent value held inline"
@@ -213,10 +238,10 @@ impl SessionStore {
     /// original source gates run before comparison. Scope/authority changes make
     /// an earlier cursor stale; a changed public projection returns a snapshot.
     /// Missing Turns remain explicit values, not an unchanged/empty response.
-    pub fn observation_read(
+    pub fn observation_read<'a>(
         &self,
         content: SnapshotContent,
-        caller: &PrincipalId,
+        caller: impl Into<ObservationCaller<'a>>,
         origin_ref: &str,
         canonical_ref: &str,
         after: Option<&str>,
@@ -235,6 +260,17 @@ impl SessionStore {
             host_operation::canonical_target(parent, parent.contains("/t:"))?;
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction())?;
+        let ObservationCaller {
+            principal: caller,
+            creation_key,
+        } = caller.into();
+        if let Some(key) = creation_key {
+            if host_operation::created_turn_in(&transaction, caller, origin_ref, key)?.as_str()
+                != canonical_ref
+            {
+                return Err(Error::Denied("outside original creation's initial Turn"));
+            }
+        }
         let authority =
             turn_observation::authorize_read_in(&transaction, caller, origin_ref, &agent_ref)?;
         let (value, disclosure) = match (source, turn_id) {
@@ -429,10 +465,10 @@ impl SessionStore {
     /// before the first read; every hint and timeout rechecks durable state.
     /// External-process and unsignalled changes can wait until the deadline.
     /// Dropping this future neither consumes a cursor nor changes execution.
-    pub async fn observation_watch(
+    pub async fn observation_watch<'a>(
         &self,
         content: SnapshotContent,
-        caller: &PrincipalId,
+        caller: impl Into<ObservationCaller<'a>>,
         origin_ref: &str,
         canonical_ref: &str,
         after: &str,
@@ -441,6 +477,7 @@ impl SessionStore {
         if wait_ms > MAX_OBSERVATION_WAIT_MS {
             return Err(Error::Limit("observation wait_ms must be 0..30000"));
         }
+        let caller = caller.into();
         if wait_ms == 0 {
             return self.observation_read(content, caller, origin_ref, canonical_ref, Some(after));
         }

@@ -463,8 +463,13 @@ impl Jobs<'_> {
         context: impl Into<ScopedCall<'c>>,
         request: &GetJobRequest,
     ) -> Result<JobSnapshot> {
-        self.snapshot_with(context.into(), request, aw_store::SnapshotContent::Full)
-            .await
+        self.snapshot_with(
+            context.into(),
+            request,
+            aw_store::SnapshotContent::Full,
+            None,
+        )
+        .await
     }
 
     /// Status-only projection for a tool whose grant excludes reading Turn results.
@@ -473,18 +478,24 @@ impl Jobs<'_> {
         context: impl Into<ScopedCall<'c>>,
         request: &GetJobRequest,
     ) -> Result<JobSnapshot> {
-        self.snapshot_with(context.into(), request, aw_store::SnapshotContent::Status)
-            .await
+        self.snapshot_with(
+            context.into(),
+            request,
+            aw_store::SnapshotContent::Status,
+            None,
+        )
+        .await
     }
 
-    async fn snapshot_with(
+    pub(super) async fn snapshot_with(
         &self,
         call: ScopedCall<'_>,
         request: &GetJobRequest,
         content: aw_store::SnapshotContent,
+        creation_key: Option<&OperationKey>,
     ) -> Result<JobSnapshot> {
         if request.wait_ms == 0 {
-            return self.snapshot_now(call, request, content);
+            return self.snapshot_now(call, request, content, creation_key);
         }
         request
             .validate()
@@ -503,7 +514,7 @@ impl Jobs<'_> {
         let outcome = call
             .watch(self.store.observation_watch(
                 content,
-                call.origin.caller,
+                aw_store::ObservationCaller::new(call.origin.caller, creation_key),
                 call.origin.current_agent_ref,
                 request.target.as_str(),
                 after.as_str(),
@@ -559,6 +570,7 @@ impl Jobs<'_> {
         call: ScopedCall<'_>,
         request: &GetJobRequest,
         content: aw_store::SnapshotContent,
+        creation_key: Option<&OperationKey>,
     ) -> Result<JobSnapshot> {
         call.read(|context| {
             request
@@ -581,7 +593,7 @@ impl Jobs<'_> {
             self.store
                 .observation_read(
                     content,
-                    context.caller,
+                    aw_store::ObservationCaller::new(context.caller, creation_key),
                     context.current_agent_ref,
                     request.target.as_str(),
                     request.after.as_ref().map(aw_control::JobVersion::as_str),

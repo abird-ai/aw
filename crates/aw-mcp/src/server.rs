@@ -152,6 +152,7 @@ struct FiniteExports {
 #[derive(Clone, Copy, Default)]
 struct AttachedExports<'a> {
     create_agent: bool,
+    create_task: bool,
     send_agent: Option<&'a aw_control::AgentRef>,
     turn_agent: Option<&'a aw_control::AgentRef>,
     history_agent: Option<&'a aw_control::AgentRef>,
@@ -821,7 +822,7 @@ fn tool_definition(
 ) -> Result<Tool> {
     let schema = match method {
         Method::AgentsCreate if attached.create_agent => {
-            aw_control::tool_arguments::private_taskless_create_schema()
+            aw_control::tool_arguments::private_create_schema(attached.create_task)
         }
         Method::AgentsSend => match attached.send_agent {
             Some(origin) => aw_control::tool_arguments::bound_agent_send_schema(origin),
@@ -889,6 +890,8 @@ fn tool_definition(
             (Some(_), false) => "Page the bound Agent's Turn refs newest first with scope=turns. Pass next_cursor as cursor to continue the same listing.",
             (Some(_), true) => "List finite children of a Turn, or use scope=turns to page the bound Agent's Turn refs newest first. Pass next_cursor as cursor to continue the same listing.",
         }
+    } else if method == Method::AgentsCreate && attached.create_task {
+        "Create a private child in the bound Agent's Project. An optional task submits its initial Input. Save operation_key before calling and recover the original child and Input with aw_operations_get."
     } else if method == Method::AgentsCreate && attached.create_agent {
         "Create a private child in the bound Agent's Project with an optional title. Save operation_key before calling. Recover the child's publication receipt with aw_operations_get."
     } else if method == Method::Alarm && attached.alarm_origin.is_some() {

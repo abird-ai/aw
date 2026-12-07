@@ -12,6 +12,8 @@ pub const MCP_TASKS: &str = "mcp-tasks";
 pub const CONTROL_JOB_TARGETS: &str = "control-job-targets";
 /// The client understands separate finite-child and Agent-timeline list capabilities.
 pub const CONTROL_TURN_TIMELINE: &str = "control-turn-timeline";
+/// The owner can scope observation to the settled initial Turn of one creation.
+pub const CONTROL_CHILD_TURN: &str = "control-child-turn";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +51,11 @@ pub enum Command {
     AttachControlWith {
         origin: aw_control::AgentRef,
         accept: ControlProfile,
+    },
+    /// Upgrade with the initial Turn selected by its original parent-bound creation key.
+    AttachChildTurn {
+        origin: aw_control::AgentRef,
+        creation_key: aw_control::OperationKey,
     },
     /// Switch this connection to bounded MCP for submissions to the selected Agent.
     AttachMcpTasks {
@@ -165,6 +172,9 @@ impl Command {
         match self {
             Self::AttachControl { origin } => Some((origin, None)),
             Self::AttachControlWith { origin, accept } => Some((origin, Some(*accept))),
+            Self::AttachChildTurn { origin, .. } => {
+                Some((origin, Some(ControlProfile::TurnTimeline)))
+            }
             _ => None,
         }
     }

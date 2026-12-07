@@ -726,6 +726,14 @@ pub(crate) struct OwnerCliArgs {
         requires = "server_control"
     )]
     server_control_writes: Option<aw_client::local::LocalWriteSelection>,
+    /// Allow an initial user task when agents.create is selected on this socket.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long, requires = "server_control")]
+    server_control_create_task: bool,
+    /// Allow read-only observation of a private child's settled initial Turn by creation key.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long, requires = "server_control")]
+    server_control_child_turns: bool,
     /// Allow replay and Job status for standing directory watches under the original file grant. Select jobs.cancel to retire them or events.subscribe to deliver future changes.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-watch-events", requires = "server_control")]
@@ -791,6 +799,10 @@ impl Default for OwnerCliArgs {
             server_control: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_writes: None,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_create_task: false,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_child_turns: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_watch_events: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1219,6 +1231,10 @@ pub(crate) struct RunArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_writes: aw_client::local::LocalWriteSelection,
     #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_create_task: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_child_turns: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_watch_events: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_register_watch: bool,
@@ -1386,6 +1402,10 @@ impl RunArgs {
             server_control: owner.server_control,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_writes: owner.server_control_writes.unwrap_or_default(),
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_create_task: owner.server_control_create_task,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_child_turns: owner.server_control_child_turns,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_watch_events: owner.server_control_watch_events,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1953,6 +1973,8 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 socket,
                 mcp_profile,
                 mcp_writes,
+                create_task,
+                child_turn,
                 watch,
                 register_watch,
                 alarm,
@@ -1975,6 +1997,8 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                     }
                     .with_watch_registration(register_watch)
                     .with_agent_create(mcp_writes.agent_create)
+                    .with_create_task(create_task)
+                    .with_child_turn(child_turn)
                     .with_agent_send(mcp_writes.control.agent_send)
                     .with_watch_subscription(mcp_writes.control.subscribe)
                     .with_alarm(alarm)
@@ -2173,6 +2197,12 @@ fn run_agent_with_shell_containment(
         && (!wants_owner || args.no_state || args.device_links.len() > 4)
     {
         return Err(Error::Config("--device-link requires durable aw agent mode; at most four links; no memory-only delegation".into()));
+    }
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    if args.server_control_create_task && !args.server_control_writes.agent_create {
+        return Err(Error::Config(
+            "--server-control-create-task requires agents.create in --server-control-writes".into(),
+        ));
     }
     #[cfg(all(feature = "web", target_os = "linux"))]
     if args.server_control_writes.control.subscribe && !args.server_control_watch_events {
@@ -3218,6 +3248,8 @@ fn run_agent_with_shell_containment(
                 }
                 .with_watch_registration(args.server_control_register_watch)
                 .with_agent_create(args.server_control_writes.agent_create)
+                .with_create_task(args.server_control_create_task)
+                .with_child_turns(args.server_control_child_turns)
                 .with_agent_send(args.server_control_writes.control.agent_send)
                 .with_watch_subscription(args.server_control_writes.control.subscribe)
                 .with_alarm_registration(args.server_control_register_alarm)
@@ -10543,7 +10575,7 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             let schema = cli_taxonomy::schema(cmd);
             if cfg!(feature = "full") {
                 if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1790);
+                    assert_eq!(schema.counts.flags, 1800);
                     assert_eq!(
                         schema.counts.command_paths,
                         257 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))
