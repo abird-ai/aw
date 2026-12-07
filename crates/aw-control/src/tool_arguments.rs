@@ -245,6 +245,15 @@ pub fn private_taskless_create_schema() -> Result<Map<String, Value>, crate::Val
 pub fn private_create_schema(
     allow_task: bool,
 ) -> Result<Map<String, Value>, crate::ValidationError> {
+    selected_private_create_schema(allow_task, false)
+}
+
+/// Private creation arguments with independently selected task and harness fields.
+#[cfg(feature = "schema")]
+pub fn selected_private_create_schema(
+    allow_task: bool,
+    allow_harness: bool,
+) -> Result<Map<String, Value>, crate::ValidationError> {
     let method = Method::AgentsCreate;
     let mut params = method.params_schema();
     let mut schema = serde_json::json!({
@@ -258,6 +267,9 @@ pub fn private_create_schema(
     });
     if allow_task {
         schema["properties"]["task"] = params["properties"]["task"].take();
+    }
+    if allow_harness {
+        schema["properties"]["harness_revision"] = params["properties"]["harness_revision"].take();
     }
     flat_schema(method, schema)
 }

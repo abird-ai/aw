@@ -72,13 +72,15 @@ impl Default for ControlWrites {
     }
 }
 
-/// Writes selected by the running owner or its MCP Work connection.
+/// Writes selected by the running owner or an attached MCP profile.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LocalWriteSelection {
     pub control: ControlWrites,
-    /// Allow private child creation without an initial task.
+    /// Allow private child creation under the bound parent.
     pub agent_create: bool,
+    /// Prepare immutable candidates scoped to the bound Agent.
+    pub harness_prepare: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,10 +103,11 @@ impl LocalWriteSelection {
                     "agents.send" if scope != WriteScope::Jobs => &mut writes.control.agent_send,
                     "events.subscribe" if scope != WriteScope::Jobs => &mut writes.control.subscribe,
                     "agents.create" if scope == WriteScope::Local => &mut writes.agent_create,
+                    "harnesses.prepare" if scope == WriteScope::Local => &mut writes.harness_prepare,
                     _ => return Err(match scope {
                         WriteScope::Jobs => "expected jobs.ack, jobs.send, jobs.cancel or none",
                         WriteScope::Control => "expected agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe or none",
-                        WriteScope::Local => "expected agents.create, agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe or none",
+                        WriteScope::Local => "expected agents.create, agents.send, harnesses.prepare, jobs.ack, jobs.send, jobs.cancel, events.subscribe or none",
                     }),
                 };
                 if *selected {

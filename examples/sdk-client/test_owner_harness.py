@@ -1,0 +1,148 @@
+"""Create a private child with an explicitly prepared harness and recover the first Turn."""
+import argparse
+from contextlib import contextmanager
+from http.server import HTTPServer
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+
+from test_owner_copy import Provider, mcp_connection, owner_env, stop_owner, submit_losing_reply, wait_for_socket
+from test_owner_delegation import ANSWER, INSTRUCTION, TASK, reviewer
+from test_owner_resume_run import settled_input, tool
+
+
+class ReviewerProvider(Provider):
+    def respond(self, request, number):
+        assert number == 1, "the selected child ran more than once"
+        messages = request["messages"]
+        assert messages[-1]["role"] == "user" and TASK in messages[-1]["content"], messages
+        assert any(m["role"] == "system" and INSTRUCTION in m["content"] for m in messages), messages
+        self.completion(answer=ANSWER)
+
+
+def exercise(root, aw, observer, provider):
+    env = owner_env(root)
+    path = root / "owner.sock"
+    args = ["--state-dir", root / "state", "--workspace-directory", root, "--tools-mode", "off",
+            "--provider-profile", "llama", "--model-id", "fixture",
+            "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1"]
+    attach = [aw, "attach", "--server-socket", path]
+
+    def run(argv, *, denied=False):
+        process = subprocess.run(argv, cwd=root, env=env, input=b"", capture_output=True, timeout=10)
+        assert (process.returncode != 0) == denied, (argv, process.stdout, process.stderr)
+        return process.stderr if denied else process.stdout
+
+    @contextmanager
+    def foreground(writes, *options):
+        with subprocess.Popen([aw, "agent", *args, "--server-socket", path, "--server-control",
+                               "--server-control-writes", writes, *options], cwd=root, env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as owner:
+            try:
+                wait_for_socket(owner, path)
+                yield run([*attach, "--attach-control-origin"]).decode().strip()
+            finally:
+                stop_owner(owner)
+
+    key, title = "create-reviewer", "Selected reviewer"
+
+    def check_withheld(call, probe, spec):
+        catalog = {t["name"]: t for t in call("tools/list", {})["result"]["tools"]}
+        assert "harness_revision" not in catalog["aw_agents_create"]["inputSchema"]["properties"], catalog
+        refused = call("tools/call", {"name": "aw_agents_create", "arguments": {"operation_key": probe, **spec}})
+        assert refused.get("error") or refused["result"]["isError"], refused
+        assert tool(call, "aw_operations_get", operation_key=probe)["operation"] is None
+
+    with foreground("harnesses.prepare,agents.create", "--server-control-create-task", "--server-control-create-harness") as origin:
+        session = json.loads(run([*attach, "--attach-snapshot"]))["saved"]["session_id"]
+        same_session = ["--session-id", session]
+        rust = [observer, path, origin]
+        create = [*rust, "--create-agent", key, title, "--harness"]
+        mcp = [aw, "mcp", "attach", "--stdio", "--server-socket", path, origin]
+        harness = [*mcp, "--mcp-profile", "harness", "--mcp-writes", "harnesses.prepare"]
+        work = [*mcp, "--mcp-profile", "work", "--mcp-writes", "agents.create", "--mcp-create-task"]
+
+        with mcp_connection(harness, root, env) as (author, _, _):
+            catalog = {t["name"] for t in author("tools/list", {})["result"]["tools"]}
+            assert catalog == {"aw_system_describe", "aw_harnesses_prepare", "aw_operations_get"}, catalog
+            with mcp_connection(harness, root, env) as (_, send, _):
+                candidate = submit_losing_reply(send, lambda k: tool(author, "aw_operations_get", operation_key=k),
+                                                "harnesses.prepare", "prepare", {"definition": reviewer()},
+                                                ready=lambda r: r.get("revision"))
+            assert json.loads(run([*rust, "--recover-prepare", "prepare"])) == candidate
+            revision = candidate["revision"]
+            other = tool(author, "aw_harnesses_prepare", operation_key="alternative",
+                         **{"from": revision, "changes": {"append_instruction": "Keep the review to one sentence."}})
+            assert candidate["scope_agent_ref"] == other["scope_agent_ref"] == origin
+            assert revision != other["revision"]
+        spec = {"title": title, "task": TASK, "harness_revision": revision}
+        with mcp_connection(work, root, env) as (lookup, _, _):
+            check_withheld(lookup, key, spec)
+            assert "aw_harnesses_prepare" not in {t["name"] for t in lookup("tools/list", {})["result"]["tools"]}
+            assert provider.calls == 0
+            with mcp_connection([*work, "--mcp-create-harness"], root, env) as (_, send, _):
+                published = submit_losing_reply(send, lambda k: tool(lookup, "aw_operations_get", operation_key=k),
+                                                "agents.create", key, spec, ready=lambda r: r.get("initial_input"))
+            settled = settled_input(lookup, key, "agents.create")
+            assert published["initial_input"]["request_id"] == settled["request_id"] and settled["turn_id"] == "1"
+            original = tool(lookup, "aw_operations_get", operation_key=key)["operation"]["value"]
+        assert original["initial_input"] == settled and original["agent_ref"] == published["agent_ref"]
+        assert json.loads(run([*rust, "--recover-create", key])) == json.loads(run([*create, revision, TASK])) == original
+        assert b"Conflict" in run([*create, other["revision"], TASK], denied=True)
+        assert provider.calls == 1
+
+    with foreground("agents.create", "--server-control-create-task", *same_session) as reopened:
+        assert reopened == origin
+        with mcp_connection(harness, root, env) as (limited, _, _):
+            assert {t["name"] for t in limited("tools/list", {})["result"]["tools"]} == {"aw_system_describe", "aw_operations_get"}
+            denied = limited("tools/call", {"name": "aw_harnesses_prepare",
+                             "arguments": {"operation_key": "no-prepare", "definition": reviewer()}})
+            assert denied.get("error") or denied["result"]["isError"], denied
+            assert tool(limited, "aw_operations_get", operation_key="no-prepare")["operation"] is None
+        run([*rust, "--create-agent", "withheld", title, "--harness", revision, TASK], denied=True)
+        with mcp_connection([*work, "--mcp-create-harness"], root, env) as (limited, _, _):
+            check_withheld(limited, "withheld", spec)
+
+    with foreground("none", "--server-control-child-turns", *same_session) as reopened:
+        assert reopened == origin
+        with mcp_connection([*mcp, "--mcp-profile", "harness", "--mcp-writes", "none"], root, env) as (read, _, _):
+            assert {t["name"] for t in read("tools/list", {})["result"]["tools"]} == {"aw_system_describe", "aw_operations_get"}
+            recovered = tool(read, "aw_operations_get", operation_key="prepare")["operation"]["value"]
+            assert recovered == json.loads(run([*rust, "--recover-prepare", "prepare"])) == candidate
+        run_result = json.loads(run([*rust, "--resume-child", key]))
+        target = f"{original['agent_ref']}/t:{settled['turn_id']}"
+        with mcp_connection([*mcp, "--mcp-child-turn", key], root, env) as (inspect, _, _):
+            assert tool(inspect, "aw_operations_get", operation_key=key)["operation"]["value"] == original
+            observed = tool(inspect, "aw_jobs_get", ref=target)["value"]
+        assert run_result["submission"] == settled and run_result["turn"] == observed["job"]
+        assert observed["job"]["observation"]["result"]["answer"] == ANSWER
+        selected = run_result["admitted_harness"]
+        assert selected == observed["admitted_harness"] and selected["status"] == "bound", selected
+        binding = selected["binding"]
+        assert binding["agent_ref"] == original["agent_ref"] and binding["binding_revision"] == "1", binding
+        assert binding["revision"] == revision and binding["digest"] == candidate["digest"], binding
+
+    with mcp_connection([aw, "mcp", "serve", "--stdio", "--mcp-profile", "inspect", *args, *same_session],
+                        root, env, expect_resources=True) as (inspect, _, _):
+        page = tool(inspect, "aw_agents_list", project_ref=origin.rsplit("/", 1)[0], limit=64)
+        assert page["next_after"] is None, page
+        assert sorted(a["agent_ref"] for a in page["agents"]) == sorted([origin, original["agent_ref"]]), page
+    assert provider.calls == 1
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--aw", required=True, type=Path)
+    parser.add_argument("--observer", required=True, type=Path)
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="aw-selected-child-") as directory, HTTPServer(("127.0.0.1", 0), ReviewerProvider) as provider:
+        provider.calls = 0
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        try:
+            exercise(Path(directory), options.aw.resolve(), options.observer.resolve(), provider)
+        finally:
+            provider.shutdown()
+    print("Recovered the prepared revision and one private child after both replies were lost. "
+          "Rust and MCP matched the first Turn and admitted digest. One fixture call.")

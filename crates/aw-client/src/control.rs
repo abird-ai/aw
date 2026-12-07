@@ -185,6 +185,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                 .supports(aw_control::Method::AgentsCreate)
     }
 
+    /// Whether this local owner accepts an exact initial harness revision for a private child.
+    pub fn supports_create_harness(&self) -> bool {
+        self.greeting.agents_create_harness
+            && self
+                .description
+                .capabilities
+                .supports(aw_control::Method::AgentsCreate)
+    }
+
     /// Whether this attachment offers keyed cancellation of an exact Turn of its bound Agent.
     pub fn supports_turn_cancel(&self) -> bool {
         self.greeting.jobs_cancel_turn
@@ -1059,6 +1068,8 @@ struct GreetingCapabilities {
     jobs_child_turn: Option<TurnRef>,
     #[serde(default)]
     agents_create_task: bool,
+    #[serde(default)]
+    agents_create_harness: bool,
     #[serde(default)]
     jobs_cancel_turn: bool,
     #[serde(default)]

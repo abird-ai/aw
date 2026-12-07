@@ -418,6 +418,7 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     }
     let legacy = Arc::new(DropsSelection(creator.clone(), Default::default()));
     let legacy_control = control.clone().with_creator(legacy.clone()).unwrap();
+    assert!(!legacy_control.supports_initial_harness());
     let refuse = |key, req| {
         let response =
             legacy_control.dispatch(request("legacy", Call::AgentsCreate(req), Some(key)));
@@ -459,6 +460,7 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
             .unwrap(),
     );
 
+    assert!(control.supports_initial_harness());
     let (mut attached, stdio) = attach(control.clone(), &root).await;
     let connect = |profile| {
         let control = control.clone();

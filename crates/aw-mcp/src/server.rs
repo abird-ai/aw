@@ -153,6 +153,7 @@ struct FiniteExports {
 struct AttachedExports<'a> {
     create_agent: bool,
     create_task: bool,
+    create_harness: bool,
     send_agent: Option<&'a aw_control::AgentRef>,
     turn_agent: Option<&'a aw_control::AgentRef>,
     history_agent: Option<&'a aw_control::AgentRef>,
@@ -411,6 +412,7 @@ impl<E: Endpoint> ServerHandler for ProjectedServer<E> {
             .with_instructions(match self.profile {
                 ExportProfile::Work if self.finite.attached => "Use tools/list for this connection. Save the operation_key before each write and recover a lost reply with aw_operations_get. Observe cancellation settlement with aw_jobs_get. Where ACK is available, read with for_ack before acknowledging the processed prefix.",
                 ExportProfile::Work => "Use aw_jobs_get for a snapshot or bounded wait, aw_events_read for replay, and aw_operations_get to recover a keyed receipt.",
+                ExportProfile::Harness if self.finite.attached => "Recover a candidate by operation_key with aw_operations_get. When aw_harnesses_prepare is listed, save the key before preparing a definition or deriving from a revision.",
                 ExportProfile::Harness => "Use aw_harnesses_prepare with a definition or with from and changes. Inspect selected and admitted revisions with aw_jobs_get.",
                 ExportProfile::Authoring => "AW tools use the configured caller and Agent origin. Reuse an operation_key \
                  only for the same keyed mutation intent. After a lost reply, inspect \
@@ -822,7 +824,10 @@ fn tool_definition(
 ) -> Result<Tool> {
     let schema = match method {
         Method::AgentsCreate if attached.create_agent => {
-            aw_control::tool_arguments::private_create_schema(attached.create_task)
+            aw_control::tool_arguments::selected_private_create_schema(
+                attached.create_task,
+                attached.create_harness,
+            )
         }
         Method::AgentsSend => match attached.send_agent {
             Some(origin) => aw_control::tool_arguments::bound_agent_send_schema(origin),
@@ -890,6 +895,8 @@ fn tool_definition(
             (Some(_), false) => "Page the bound Agent's Turn refs newest first with scope=turns. Pass next_cursor as cursor to continue the same listing.",
             (Some(_), true) => "List finite children of a Turn, or use scope=turns to page the bound Agent's Turn refs newest first. Pass next_cursor as cursor to continue the same listing.",
         }
+    } else if method == Method::AgentsCreate && attached.create_harness {
+        "Create a private child in the bound Agent's Project. Pass harness_revision to select its prepared initial harness. Save operation_key and recover the original publication with aw_operations_get."
     } else if method == Method::AgentsCreate && attached.create_task {
         "Create a private child in the bound Agent's Project. An optional task submits its initial Input. Save operation_key before calling and recover the original child and Input with aw_operations_get."
     } else if method == Method::AgentsCreate && attached.create_agent {

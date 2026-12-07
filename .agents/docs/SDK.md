@@ -278,25 +278,23 @@ To supply an initial Input, select `--server-control-create-task` on the owner a
 
 A native embedding can call `service.harnesses().prepare_native(context, key, definition, &inventory)` to publish and resolve one exact candidate. `prepared()` is local custody only. `portable_receipt()` reports the original publication and current missing pins or readiness; it cannot be used to install code. Attached/MCP `harnesses.prepare` remains a metadata-only operation.
 
-On a persistent host with a compatible creator, the attached Rust SDK can publish a private candidate and select its exact revision for a child’s first Turn. Record both operation refs before making their calls if the workflow needs to survive a crash.
+On the running Linux owner, enable `--server-control --server-control-writes harnesses.prepare,agents.create --server-control-create-harness --server-control-create-task`. Check `client.supports_create_harness()` before selecting a candidate. Preparation and creation use separate keys at the same parent. Persist both operation refs before sending their calls.
 
 ```rust
 let prepare_op = client.operation_ref(&prepare_key);
 let create_op = client.operation_ref(&create_key);
 // Persist prepare_op and create_op with the workflow.
 let candidate = client.harnesses().prepare(&prepare_key, definition).await?;
-let spec = aw_client::AgentSpec::new("Reviewer").harness(candidate.revision().clone());
+let mut spec = aw_client::AgentSpec::new("Reviewer").harness(candidate.revision().clone());
+spec.task = Some("Review this change".into());
 let creation = client.agents().create(&create_key, spec).await?;
-if let Some(mut reviewer) = creation.bind(&mut client)? {
-    let run = reviewer.run("Review this change", &run_key, aw_client::RunWait::default()).await?;
-}
 ```
 
-On reconnect to the same trusted host, caller and origin, `client.harnesses().recover_prepare(&prepare_op)` and `client.agents().recover_create(&create_op)` each perform one receipt lookup. An applied creation identifies the published child. The recovered handle can bind that child even if the original create response was lost. A separate `run` uses its own send key. If `spec.task` supplied the initial Input at creation, use the creation key for that Input too. Its visible Queue receipt is `initial_input` on `operations.get`. After that Input settles, the receipt identifies its exact child Turn. On the bound child, `resume_run(&create_op, wait)` follows the original Input even after later work. If a manager edits the pending Input, the Queue stores a new payload, even for identical text. The creation key still identifies the child and omits the replacement Input.
+On reconnect to the same trusted host, caller and origin, `client.harnesses().recover_prepare(&prepare_op)` and `client.agents().recover_create(&create_op)` each perform one receipt lookup. An applied creation identifies the published child. The recovered handle can bind that child even if the original create response was lost. The stock parent socket accepts the initial Input in `spec.task` and uses the creation key for its receipt. A Control endpoint that also offers sends to the child can accept a later `run` under a fresh send key. Its visible Queue receipt is `initial_input` on `operations.get`. After that Input settles, the receipt identifies its exact child Turn. On the bound child, `resume_run(&create_op, wait)` follows the original Input even after later work. If a manager edits the pending Input, the Queue stores a new payload, even for identical text. The creation key still identifies the child and omits the replacement Input.
 
 MCP `aw_agents_create` uses the same `harness_revision` parameter and original operation key. A task-less create does not drive a Turn. With no explicit revision, the concrete creator uses its configured default (or its legacy fixed configuration), never the current Agent’s active revision. The CLI’s source-free worker accepts its four `aw.cli / created-agent / fixed-v1` slots, the configured provider and Tool ceiling, and the original 64-child/depth-8 envelope. Metadata preparation does not make a different native installation available.
 
-A creator that does not support exact initial selection refuses before publication. Read `operations.get` if the key had already been used. Publication, worker readiness and Turn admission are distinct. If an opted-in worker cannot install the exact candidate, inspect `operations.get` with the same key: the child and an unclaimed initial Input may already exist. Never create another child to compensate for a lost response. The Turn snapshot’s `admitted_harness` identifies the selected revision at admission.
+A creator that does not support exact initial selection refuses before publication. Read `operations.get` if the key had already been used. Publication, worker readiness and Turn admission are distinct. If an opted-in worker cannot install the exact candidate, inspect `operations.get` with the same key: the child and an unclaimed initial Input may already exist. Never create another child to compensate for a lost response. The Turn snapshot’s `admitted_harness` identifies the selected revision at admission. [Stock Linux workflow](../../examples/sdk-client/README.md#select-a-prepared-harness-for-a-private-child)
 
 For an already-bound Agent, `ActivationRequest::next_turn(agent, revision, expected_binding)` builds the existing CAS request. Pass it and the original operation key to the [native activator](../../examples/sdk-host/src/native_harness.rs) or `client.harnesses_activate`. It does not fetch a newer binding, attach experiment evidence or retry. Both `aw_client` and `aw_host` (with `service` or `harness`) export these same request types.
 

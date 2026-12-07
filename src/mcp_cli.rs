@@ -23,11 +23,11 @@ pub(crate) enum Action {
         /// Private socket of the owner started with --server-control.
         #[arg(long, value_name = "PATH")]
         socket: std::path::PathBuf,
-        /// Select Inspect for reads, Work for selected owner operations, or Tasks for submission Tasks.
+        /// Select Inspect for reads, Work for owner operations, Harness for candidate preparation or Tasks for submissions.
         #[arg(long = "mcp-profile", value_enum, default_value_t = aw_mcp::server::AttachedProfile::default())]
         mcp_profile: aw_mcp::server::AttachedProfile,
         /// Export agents.create, agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe, or none to Work.
-        /// Selecting events.subscribe requires --mcp-watch. Tasks requires exactly agents.send,jobs.cancel.
+        /// Harness selects harnesses.prepare. Tasks selects agents.send,jobs.cancel. Selecting events.subscribe requires --mcp-watch.
         #[arg(
             long = "mcp-writes",
             value_name = "METHODS",
@@ -37,6 +37,9 @@ pub(crate) enum Action {
         /// Allow Work's agents.create to submit an initial task when the owner permits it.
         #[arg(long = "mcp-create-task")]
         create_task: bool,
+        /// Allow Work's agents.create to select a prepared harness revision when the owner permits it.
+        #[arg(long = "mcp-create-harness")]
+        create_harness: bool,
         /// Observe one child's settled initial Turn by its parent-bound creation key.
         #[arg(
             long = "mcp-child-turn",

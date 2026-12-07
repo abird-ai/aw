@@ -1040,7 +1040,9 @@ impl Default for LocalControlSelection {
 pub struct LocalControlOptions {
     methods: LocalControlSelection,
     agent_create: bool,
+    harness_prepare: bool,
     create_task: bool,
+    create_harness: bool,
     child_turns: bool,
     agent_send: bool,
     register_watch: bool,
@@ -1072,9 +1074,21 @@ impl LocalControlOptions {
         self
     }
 
+    /// Allow keyed preparation of immutable harness candidates under this origin.
+    pub fn with_harness_prepare(mut self, enabled: bool) -> Self {
+        self.harness_prepare = enabled;
+        self
+    }
+
     /// Allow an initial user task on an explicitly selected private creation.
     pub fn with_create_task(mut self, enabled: bool) -> Self {
         self.create_task = enabled;
+        self
+    }
+
+    /// Allow an exact prepared revision on an explicitly selected private creation.
+    pub fn with_create_harness(mut self, enabled: bool) -> Self {
+        self.create_harness = enabled;
         self
     }
 

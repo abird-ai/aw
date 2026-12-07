@@ -25,6 +25,8 @@ pub enum AttachedProfile {
     Inspect,
     /// Allow selected Job writes, source registration and future Event delivery.
     Work,
+    /// Prepare immutable harness candidates in the bound Agent's scope.
+    Harness,
     /// Submit to this Agent and project its durable Input as a negotiated MCP Task.
     Tasks,
 }
@@ -41,8 +43,10 @@ pub struct AttachedOptions {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachedSelection {
     options: AttachedOptions,
+    harness_prepare: bool,
     agent_create: bool,
     create_task: bool,
+    create_harness: bool,
     child_turn: Option<OperationKey>,
     agent_send: bool,
     turn_history: bool,
@@ -66,6 +70,12 @@ impl AttachedOptions {
 }
 
 impl AttachedSelection {
+    /// Select candidate preparation on a Harness connection.
+    pub fn with_harness_prepare(mut self, enabled: bool) -> Self {
+        self.harness_prepare = enabled;
+        self
+    }
+
     /// Allow Work to create private children under the bound Agent.
     pub fn with_agent_create(mut self, enabled: bool) -> Self {
         self.agent_create = enabled;
@@ -75,6 +85,12 @@ impl AttachedSelection {
     /// Allow an optional initial task on explicitly selected private Agent creation.
     pub fn with_create_task(mut self, enabled: bool) -> Self {
         self.create_task = enabled;
+        self
+    }
+
+    /// Allow an exact prepared revision on explicitly selected private Agent creation.
+    pub fn with_create_harness(mut self, enabled: bool) -> Self {
+        self.create_harness = enabled;
         self
     }
 
@@ -192,11 +208,26 @@ pub async fn serve_stdio_attached_with_selection(
     profile: AttachedProfile,
     selection: AttachedSelection,
 ) -> Result<()> {
-    if selection.create_task && (profile != AttachedProfile::Work || !selection.agent_create) {
+    if selection.harness_prepare && profile != AttachedProfile::Harness {
+        return Err(Error::Denied("harnesses.prepare requires MCP Harness"));
+    }
+    if (selection.create_task || selection.create_harness)
+        && (profile != AttachedProfile::Work || !selection.agent_create)
+    {
         return Err(Error::Denied(
-            "initial tasks require MCP Work with agents.create",
+            "private creation options require MCP Work with agents.create",
         ));
     }
+    // Harness serves the bound origin's receipts even with all writes disabled.
+    // Only this profile's selection is relevant before opening the owner socket.
+    let selection = if profile == AttachedProfile::Harness {
+        AttachedSelection {
+            harness_prepare: selection.harness_prepare,
+            ..Default::default()
+        }
+    } else {
+        selection
+    };
     if selection.turn.is_some() && selection.child_turn.is_some() {
         return Err(Error::Denied("select one bound Turn or child creation key"));
     }
@@ -211,12 +242,15 @@ pub async fn serve_stdio_attached_with_selection(
         }
         AttachedProfile::Inspect => (ExportProfile::Inspect, JobWrites::NONE),
         AttachedProfile::Work => (ExportProfile::Work, selection.options.writes),
+        AttachedProfile::Harness => (ExportProfile::Harness, JobWrites::NONE),
         AttachedProfile::Tasks => return serve_tasks(socket, origin, selection).await,
     };
     let AttachedSelection {
         options,
+        harness_prepare,
         agent_create,
         create_task,
+        create_harness,
         child_turn,
         agent_send,
         turn_history,
@@ -241,6 +275,7 @@ pub async fn serve_stdio_attached_with_selection(
         .await
         .map_err(|_| Error::Denied("local owner did not accept the requested Control origin"))?;
     let create_task = create_task && client.supports_create_task();
+    let create_harness = create_harness && client.supports_create_harness();
     if turn_history && !client.supports_turn_timeline() {
         return Err(Error::Denied(
             "local owner does not offer bound Agent Turn history",
@@ -308,6 +343,11 @@ pub async fn serve_stdio_attached_with_selection(
         binary_read: client.supports_binary_read(),
     };
     description.capabilities.methods.retain(|name| {
+        if profile == AttachedProfile::Harness {
+            return name == Method::SystemDescribe.as_str()
+                || name == Method::OperationsGet.as_str()
+                || harness_prepare && name == Method::HarnessesPrepare.as_str();
+        }
         if name == Method::AgentsCreate.as_str() {
             return profile == AttachedProfile::Work && agent_create;
         }
@@ -358,8 +398,10 @@ pub async fn serve_stdio_attached_with_selection(
         origin: origin.clone(),
         instance,
         writes,
+        harness_prepare: description.capabilities.supports(Method::HarnessesPrepare),
         agent_create: description.capabilities.supports(Method::AgentsCreate),
         create_task,
+        create_harness,
         child_turn,
         agent_send: description.capabilities.supports(Method::AgentsSend),
         finite,
@@ -384,6 +426,7 @@ pub async fn serve_stdio_attached_with_selection(
         AttachedExports {
             create_agent: endpoint.agent_create,
             create_task,
+            create_harness,
             send_agent: endpoint.agent_send.then_some(origin),
             turn_agent: None,
             history_agent: turn_history.then_some(origin),
@@ -556,8 +599,10 @@ struct AttachedOwner {
     origin: AgentRef,
     instance: String,
     writes: JobWrites,
+    harness_prepare: bool,
     agent_create: bool,
     create_task: bool,
+    create_harness: bool,
     child_turn: Option<OperationKey>,
     agent_send: bool,
     finite: FiniteExports,
@@ -607,8 +652,10 @@ impl AttachedOwner {
             )
         };
         let allowed = match &request.call {
+            Call::HarnessesPrepare(_) | Call::HarnessesPrepareDerived(_) => self.harness_prepare,
             Call::AgentsCreate(spec) => {
-                self.agent_create && spec.is_private_child(self.create_task)
+                self.agent_create
+                    && spec.is_private_child_with(self.create_task, self.create_harness)
             }
             Call::AgentsSend(send) => self.agent_send && send.agent_ref == self.origin,
             Call::Alarm(alarm) => self.register_alarm && alarm.is_registration_for(&self.origin),
@@ -659,6 +706,14 @@ impl AttachedOwner {
             (Call::SystemDescribe(_), _) => {
                 client.describe().await.map(ResultValue::SystemDescribe)
             }
+            (Call::HarnessesPrepare(spec), Some(key)) => client
+                .harnesses_prepare(key, aw_control::HarnessSpec::Definition(spec))
+                .await
+                .map(ResultValue::HarnessesPrepare),
+            (Call::HarnessesPrepareDerived(spec), Some(key)) => client
+                .harnesses_prepare(key, *spec)
+                .await
+                .map(ResultValue::HarnessesPrepare),
             (Call::AgentsCreate(spec), Some(key)) => client
                 .create(key, spec)
                 .await
@@ -749,6 +804,7 @@ fn uncertain_delivery(method: Method) -> ControlError {
     control_error(
         ErrorCode::UnknownOutcome,
         match method {
+            Method::HarnessesPrepare => "Preparation outcome unknown. Recover the original candidate with aw_operations_get using the original operation_key.",
             Method::AgentsCreate => "Creation outcome unknown. Recover the original child with aw_operations_get using the original operation_key.",
             Method::AgentsSend => "Submission outcome unknown. Recover the original Input with aw_operations_get using the original operation_key.",
             Method::Alarm => "Alarm registration outcome unknown. Recover the original Job with aw_operations_get using the original operation_key.",

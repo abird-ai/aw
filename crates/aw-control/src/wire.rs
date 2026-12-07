@@ -398,8 +398,13 @@ impl CreateAgentRequest {
         self.is_private_child(false)
     }
 
-    /// Whether the request fits the owner-selected private creation surface.
+    /// Whether the request fits private creation using the owner's default harness.
     pub fn is_private_child(&self, allow_task: bool) -> bool {
+        self.is_private_child_with(allow_task, false)
+    }
+
+    /// Check the optional fields selected for private creation at the bound parent.
+    pub fn is_private_child_with(&self, allow_task: bool, allow_harness: bool) -> bool {
         matches!(
             self,
             Self {
@@ -407,10 +412,10 @@ impl CreateAgentRequest {
                 task,
                 from: None,
                 project_ref: None,
-                harness_revision: None,
+                harness_revision,
                 access: AgentCreateAccess::Private,
                 sandbox: AgentSandboxSelection::Auto,
-            } if allow_task || task.is_none()
+            } if (allow_task || task.is_none()) && (allow_harness || harness_revision.is_none())
         )
     }
 

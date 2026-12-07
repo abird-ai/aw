@@ -46,6 +46,25 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-child-turn "$CREATE_KEY" "
 
 The Rust command returns the submission, Turn and harness admitted for that Turn. On MCP Inspect use `aw_jobs_get` with the selected Turn ref. This selection grants observation of the initial Turn under current child visibility. It carries no authority to cancel the Turn or delegate further spending.
 
+## Select a prepared harness for a private child
+
+On the running parent, enable `--server-control --server-control-writes harnesses.prepare,agents.create --server-control-create-harness`. To run a task at creation, also enable `--server-control-create-task`. Open the Harness connection below and call `aw_harnesses_prepare` with an operation key and a native-compatible `definition`. Save its `revision` and `digest`. After a lost reply, `--recover-prepare` returns the original candidate. A Harness connection with `--mcp-writes none` can recover the same receipt with `aw_operations_get`.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile harness --mcp-writes harnesses.prepare "$origin"
+"$observe" "$SOCKET" "$origin" --recover-prepare "$PREPARE_KEY"
+"$observe" "$SOCKET" "$origin" --create-agent "$CREATE_KEY" 'Private reviewer' --harness "$REVISION" 'Review the change.'
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes agents.create \
+  --mcp-create-harness --mcp-create-task "$origin"
+```
+
+The stock child's Context, Strategy, Route and Toolset slots use `aw.cli / created-agent / fixed-v1`. The runnable example prepares those slots with an added reviewer instruction. On MCP Work, pass the saved revision as `harness_revision` to `aw_agents_create`. After a lost response, recover the child with `aw_operations_get` under the original creation key. Once the initial Input settles, `--resume-child` or MCP `aw_jobs_get` on the selected child Turn returns its admitted revision and digest.
+
+```sh
+scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
+python3 -B examples/sdk-client/test_owner_harness.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+```
+
 ## Recover siblings sharing a Tool root
 
 On the running owner, create each child with its own saved creation key and initial task. Private children of this parent inherit the same Tool root. While one child runs, the other child can be published with `initial_input.state` set to `pending` and no `turn_id`. Read its original key with `--recover-create` or MCP `aw_operations_get`. The workers claim their Inputs as the root becomes available.

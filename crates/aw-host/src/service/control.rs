@@ -315,6 +315,13 @@ where
         self
     }
 
+    /// Whether this bound creator can install an exact initial harness revision.
+    pub fn supports_initial_harness(&self) -> bool {
+        self.creator
+            .as_deref()
+            .is_some_and(AgentCreator::supports_initial_harness)
+    }
+
     /// Worker owner of the exact creator bound to this Control, if supplied.
     pub fn child_worker_owner(&self) -> Option<&dyn super::ChildWorkerOwner> {
         self.creator.as_ref()?.child_worker_owner()

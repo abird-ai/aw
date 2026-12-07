@@ -130,6 +130,19 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
 
 In `tools/list`, the `aw_events_subscribe` schema fixes `subject` to the registered change stream and `recipient_ref` to this Agent. Pass those values with a saved `operation_key` and `enabled: true`. Add `once: true` for one occurrence. Use a new key with `enabled: false` to withdraw. After a lost reply, call `aw_operations_get` with the update's key. The foreground owner records a durable EventInput for the recipient. Use `aw_events_read` from the consumer’s saved checkpoint for filenames and catch-up. [Rust and MCP workflow](../../examples/sdk-client/README.md#deliver-future-changes-to-the-issuing-agent)
 
+### Prepare a harness for a private child
+
+Include `harnesses.prepare,agents.create` in the persistent owner’s `--server-control-writes` and enable `--server-control-create-harness`. Open a Harness connection to the saved parent origin.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile harness \
+  --mcp-writes harnesses.prepare "$origin"
+```
+
+Call `aw_harnesses_prepare` with a saved `operation_key` and either a full `definition` or a visible `from` revision plus `changes`. After a lost reply, reconnect to the same origin with `--mcp-profile harness --mcp-writes none` and call `aw_operations_get` with the preparation key. Its receipt identifies the published revision and digest.
+
+On a separate Work connection, select `--mcp-writes agents.create --mcp-create-harness` and pass that revision as `harness_revision` to `aw_agents_create` with a fresh creation key. To start the child with a task, select `--server-control-create-task` on the owner and `--mcp-create-task` on Work. The child uses its own installed components, provider, and tool grants. [First-Turn recovery](../../.agents/docs/LOCAL-PROTOCOL.md#recover-the-first-turn-of-a-private-child)
+
 ### Create a private Agent on the running owner
 
 Start the persistent owner with `--server-control --server-control-writes agents.create`. Give the Work attachment the saved parent Agent ref and select creation on that connection.

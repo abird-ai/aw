@@ -718,7 +718,7 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control")]
     server_control: bool,
-    /// Select socket writes from agents.create, agents.send, jobs.ack, jobs.send, jobs.cancel and events.subscribe, or none. Defaults to jobs.ack.
+    /// Select socket writes from agents.create, agents.send, harnesses.prepare, jobs.ack, jobs.send, jobs.cancel and events.subscribe, or none. Defaults to jobs.ack.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(
         long = "server-control-writes",
@@ -730,6 +730,10 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long, requires = "server_control")]
     server_control_create_task: bool,
+    /// Allow an exact prepared harness revision when agents.create is selected on this socket.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long, requires = "server_control")]
+    server_control_create_harness: bool,
     /// Allow read-only observation of a private child's settled initial Turn by creation key.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long, requires = "server_control")]
@@ -801,6 +805,8 @@ impl Default for OwnerCliArgs {
             server_control_writes: None,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_create_task: false,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_create_harness: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_child_turns: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1233,6 +1239,8 @@ pub(crate) struct RunArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_create_task: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_create_harness: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_child_turns: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_watch_events: bool,
@@ -1404,6 +1412,8 @@ impl RunArgs {
             server_control_writes: owner.server_control_writes.unwrap_or_default(),
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_create_task: owner.server_control_create_task,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_create_harness: owner.server_control_create_harness,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_child_turns: owner.server_control_child_turns,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1974,6 +1984,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 mcp_profile,
                 mcp_writes,
                 create_task,
+                create_harness,
                 child_turn,
                 watch,
                 register_watch,
@@ -1997,7 +2008,9 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                     }
                     .with_watch_registration(register_watch)
                     .with_agent_create(mcp_writes.agent_create)
+                    .with_harness_prepare(mcp_writes.harness_prepare)
                     .with_create_task(create_task)
+                    .with_create_harness(create_harness)
                     .with_child_turn(child_turn)
                     .with_agent_send(mcp_writes.control.agent_send)
                     .with_watch_subscription(mcp_writes.control.subscribe)
@@ -2204,9 +2217,11 @@ fn run_agent_with_shell_containment(
         return Err(Error::Config("--device-link requires durable aw agent mode; at most four links; no memory-only delegation".into()));
     }
     #[cfg(all(feature = "web", target_os = "linux"))]
-    if args.server_control_create_task && !args.server_control_writes.agent_create {
+    if (args.server_control_create_task || args.server_control_create_harness)
+        && !args.server_control_writes.agent_create
+    {
         return Err(Error::Config(
-            "--server-control-create-task requires agents.create in --server-control-writes".into(),
+            "--server-control-create-task and --server-control-create-harness each require agents.create in --server-control-writes".into(),
         ));
     }
     #[cfg(all(feature = "web", target_os = "linux"))]
@@ -3253,7 +3268,9 @@ fn run_agent_with_shell_containment(
                 }
                 .with_watch_registration(args.server_control_register_watch)
                 .with_agent_create(args.server_control_writes.agent_create)
+                .with_harness_prepare(args.server_control_writes.harness_prepare)
                 .with_create_task(args.server_control_create_task)
+                .with_create_harness(args.server_control_create_harness)
                 .with_child_turns(args.server_control_child_turns)
                 .with_agent_send(args.server_control_writes.control.agent_send)
                 .with_watch_subscription(args.server_control_writes.control.subscribe)

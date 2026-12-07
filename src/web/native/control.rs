@@ -10,10 +10,11 @@ use aw_control::{
 use std::collections::BTreeSet;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const METHODS: [Method; 14] = [
+const METHODS: [Method; 15] = [
     Method::SystemDescribe,
     Method::AgentsCreate,
     Method::AgentsSend,
+    Method::HarnessesPrepare,
     Method::JobsList,
     Method::JobsGet,
     Method::JobsRead,
@@ -68,6 +69,7 @@ pub(super) struct Capabilities {
     register_alarm: bool,
     control_v2: bool,
     agents_create_task: bool,
+    agents_create_harness: bool,
     jobs_read_base64: bool,
     jobs_watch_lifecycle: bool,
     jobs_alarm_lifecycle: bool,
@@ -93,13 +95,16 @@ impl Capabilities {
             && control.can_read_file_changes(None).unwrap_or(false);
         let clock = (projection.owner.register_alarm || projection.alarm_jobs)
             && control.can_observe_alarm(None).unwrap_or(false);
+        let create = projection.owner.agent_create
+            && description.capabilities.supports(Method::AgentsCreate);
         Self {
             watch_events,
             register_alarm: projection.owner.register_alarm && clock,
             control_v2: true,
-            agents_create_task: projection.owner.agent_create
-                && projection.owner.create_task
-                && description.capabilities.supports(Method::AgentsCreate),
+            agents_create_task: create && projection.owner.create_task,
+            agents_create_harness: create
+                && projection.owner.create_harness
+                && control.supports_initial_harness(),
             jobs_child_turn: child_turn,
             jobs_read_base64: description.capabilities.supports(Method::JobsRead)
                 && control.supports_finite_binary_read(),
@@ -418,7 +423,14 @@ async fn dispatch_selected(
     }
     let allowed = match &request.call {
         Call::AgentsCreate(create) => {
-            projection.owner.agent_create && create.is_private_child(projection.owner.create_task)
+            projection.owner.agent_create
+                && create.is_private_child_with(
+                    projection.owner.create_task,
+                    projection.owner.create_harness,
+                )
+        }
+        Call::HarnessesPrepare(_) | Call::HarnessesPrepareDerived(_) => {
+            projection.owner.harness_prepare
         }
         Call::AgentsSend(send) => {
             projection.owner.agent_send
@@ -545,6 +557,7 @@ async fn dispatch_selected(
                         name == method.as_str()
                             && match method {
                                 Method::AgentsCreate => projection.owner.agent_create,
+                                Method::HarnessesPrepare => projection.owner.harness_prepare,
                                 Method::AgentsSend => {
                                     projection.owner.agent_send
                                         && control.has_foreground_agent_send()

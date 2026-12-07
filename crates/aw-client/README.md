@@ -148,19 +148,17 @@ On the running Linux owner, select `--server-control --server-control-writes age
 
 For a child with an initial Input, also select `--server-control-create-task` and supply `spec.task`. Poll the original creation receipt until `settled_initial_turn()` returns a Turn. On a socket offering `--server-control-child-turns`, open a fresh `Client`, call `into_control_for_creation(&parent, &create_key)`, then recover the creation and bind its child. `resume_run(&original, wait)` on the bound child reads its first Turn and authorized answer. This works after a same-Session reopen with writes disabled.
 
-On a host that also supports harness selection and child observation, the same helper can create and bind a selected child. It performs one create and one lookup of the original publication receipt. The result carries the operation ref, the receipt and the view returned by create.
+To prepare and select a revision on that owner, include `harnesses.prepare` in its write list and enable `--server-control-create-harness`. Check `client.supports_create_harness()`. Use a separate preparation key for `client.harnesses().prepare(&prepare_key, definition)` and keep the returned candidate’s revision. The create helper performs one create and one original receipt lookup. It returns the operation ref, receipt and published Agent view.
 
 ```rust
 let original = client.operation_ref(&create_key);
 // Persist original before sending if the workflow needs crash recovery.
 let spec = aw_client::AgentSpec::new("Reviewer").harness(candidate.revision().clone());
 let creation = client.agents().create(&create_key, spec).await?;
-if let Some(mut reviewer) = creation.bind(&mut client)? {
-    let current = reviewer.get().await?;
-}
+let child = creation.receipt.agent_ref.as_ref();
 ```
 
-After reconnecting to the same trusted host, caller and origin, use `client.agents().recover_create(&original).await?`. The call returns the original receipt if visible. Only an applied receipt identifies a child to bind. A recovered handle has no captured create view. Use the bound Agent’s `get()` for its current view. If the create response arrives and the subsequent lookup fails or disagrees about the child, `Error::CreateObservation` retains the returned view, operation ref and lookup error.
+After reconnecting to the same trusted host, caller and origin, use `client.agents().recover_create(&original).await?`. The call returns the original receipt if visible. Only an applied receipt identifies a child to bind. A recovered handle has no captured create view. On Control endpoints offering `agents.get` for the child, the bound Agent’s `get()` returns its current view. If the create response arrives and the subsequent lookup fails or disagrees about the child, `Error::CreateObservation` retains the returned view, operation ref and lookup error.
 
 When the constructor accepted an initial `task`, `creation.receipt.initial_input` carries its original Queue receipt if visible. The same create key can recover the task after reconnecting, including after later Turns have run on the child.
 

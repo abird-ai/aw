@@ -4,13 +4,13 @@
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use aw_client::{
         contracts::{
-            AgentRef, CancelJobRequest, GetJobRequest, JobSnapshot, JobSnapshotValue, JobVersion,
-            ListTurnsRequest, OperationKey, OperationView, TurnRef,
+            AgentRef, CancelJobRequest, GetJobRequest, HarnessRevisionRef, JobSnapshot,
+            JobSnapshotValue, JobVersion, ListTurnsRequest, OperationKey, OperationView, TurnRef,
         },
         AgentSpec, Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [TASK] | --recover-create KEY | --resume-child KEY]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --recover-create KEY | --resume-child KEY]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -39,16 +39,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .first()
         .is_some_and(|action| action == "--turn-history");
     let result = match (turn, options.as_slice()) {
-        (None, [action, key, title, task @ ..])
-            if action == "--create-agent" && task.len() <= 1 =>
-        {
+        (None, [action, key, title, args @ ..]) if action == "--create-agent" => {
             let mut spec = AgentSpec::new(title);
-            spec.task = task.first().cloned();
+            let task = match args {
+                [flag, revision, rest @ ..] if flag == "--harness" => {
+                    spec = spec.harness(HarnessRevisionRef::new(revision)?);
+                    rest
+                }
+                rest => rest,
+            };
+            spec.task = match task {
+                [] => None,
+                [text] => Some(text.clone()),
+                _ => return Err(USAGE.into()),
+            };
             let creation = client
                 .agents()
                 .create(&OperationKey::new(key)?, spec)
                 .await?;
             serde_json::to_string(&creation.receipt)?
+        }
+        (None, [action, key]) if action == "--recover-prepare" => {
+            let saved = client.operation_ref(&OperationKey::new(key)?);
+            let candidate = client.harnesses().recover_prepare(&saved).await?;
+            serde_json::to_string(&candidate.map(|prepared| prepared.receipt))?
         }
         (None, [action, key]) if action == "--recover-create" => {
             let saved = client.operation_ref(&OperationKey::new(key)?);
