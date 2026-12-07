@@ -61,7 +61,73 @@ impl Projection {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone)]
+enum ChildSelection {
+    Send {
+        creation_key: OperationKey,
+        agent: AgentRef,
+    },
+    Turn {
+        creation_key: OperationKey,
+        send_key: Option<OperationKey>,
+        turn: TurnRef,
+    },
+}
+
+impl ChildSelection {
+    // The original initial-Turn upgrade also offers the parent's selected methods.
+    fn exclusive(&self) -> bool {
+        !matches!(self, Self::Turn { send_key: None, .. })
+    }
+
+    fn available(&self, control: &LocalControl) -> bool {
+        match self {
+            Self::Send {
+                creation_key,
+                agent,
+            } => control.created_child(creation_key).as_ref() == Ok(agent),
+            Self::Turn {
+                creation_key,
+                send_key,
+                turn,
+            } => {
+                let current = match send_key {
+                    Some(key) => control.sent_child_turn(creation_key, key),
+                    None => control.created_turn(creation_key),
+                };
+                current.as_ref() == Ok(turn)
+            }
+        }
+    }
+
+    fn turn_keys(&self, call: &Call) -> Option<(&OperationKey, Option<&OperationKey>)> {
+        match (self, call) {
+            (
+                Self::Turn {
+                    creation_key,
+                    send_key,
+                    turn,
+                },
+                Call::JobsGet(get),
+            ) if matches!(&get.target, JobTarget::Turn(target) if target == turn) => {
+                Some((creation_key, send_key.as_ref()))
+            }
+            _ => None,
+        }
+    }
+
+    fn allows(&self, call: &Call) -> bool {
+        match call {
+            Call::SystemDescribe(_) | Call::OperationsGet(_) => true,
+            Call::AgentsSend(send) => {
+                matches!(self, Self::Send { agent, .. } if agent == &send.agent_ref)
+            }
+            _ => self.turn_keys(call).is_some(),
+        }
+    }
+}
+
+#[derive(Default, serde::Serialize)]
 pub(super) struct Capabilities {
     #[serde(skip)]
     watch_events: bool,
@@ -77,6 +143,8 @@ pub(super) struct Capabilities {
     jobs_turn_observation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     jobs_child_turn: Option<TurnRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agents_send_child: Option<AgentRef>,
     jobs_get_agent: bool,
     jobs_list_finite: bool,
     jobs_list_turns: bool,
@@ -89,8 +157,23 @@ impl Capabilities {
         control: &LocalControl,
         description: &aw_control::SystemDescription,
         projection: Projection,
-        child_turn: Option<TurnRef>,
+        child: Option<&ChildSelection>,
     ) -> Self {
+        let child_turn = match child {
+            Some(ChildSelection::Turn { turn, .. }) => Some(turn.clone()),
+            _ => None,
+        };
+        if let Some(child) = child.filter(|child| child.exclusive()) {
+            return Self {
+                control_v2: true,
+                agents_send_child: match child {
+                    ChildSelection::Send { agent, .. } => Some(agent.clone()),
+                    _ => None,
+                },
+                jobs_child_turn: child_turn,
+                ..Self::default()
+            };
+        }
         let watch_events = projection.owner.methods.watch_events
             && control.can_read_file_changes(None).unwrap_or(false);
         let clock = (projection.owner.register_alarm || projection.alarm_jobs)
@@ -106,6 +189,7 @@ impl Capabilities {
                 && projection.owner.create_harness
                 && control.supports_initial_harness(),
             jobs_child_turn: child_turn,
+            agents_send_child: None,
             jobs_read_base64: description.capabilities.supports(Method::JobsRead)
                 && control.supports_finite_binary_read(),
             jobs_watch_lifecycle: projection.watch_jobs && watch_events,
@@ -137,7 +221,7 @@ pub(super) struct Binding {
     pub(super) control: LocalControl,
     pub(super) description: aw_control::SystemDescription,
     capabilities: Capabilities,
-    creation_key: Option<OperationKey>,
+    child: Option<ChildSelection>,
 }
 
 pub(super) async fn binding(
@@ -145,23 +229,55 @@ pub(super) async fn binding(
     expected: Option<&AgentRef>,
     projection: Projection,
 ) -> ApiResult<Binding> {
-    bind(app, expected, projection, None).await
+    bind(app, expected, projection, |_| Ok(None)).await
 }
 
 pub(super) async fn binding_for_child_turn(
     app: &AppState,
     origin: &AgentRef,
     projection: Projection,
-    creation_key: &OperationKey,
+    creation_key: OperationKey,
+    send_key: Option<OperationKey>,
 ) -> ApiResult<Binding> {
-    bind(app, Some(origin), projection, Some(creation_key.clone())).await
+    bind(app, Some(origin), projection, move |control| {
+        let turn = match send_key.as_ref() {
+            Some(key) => control.sent_child_turn(&creation_key, key),
+            None => control.created_turn(&creation_key),
+        }?;
+        Ok(Some(ChildSelection::Turn {
+            creation_key,
+            send_key,
+            turn,
+        }))
+    })
+    .await
+}
+
+pub(super) async fn binding_for_child_send(
+    app: &AppState,
+    origin: &AgentRef,
+    projection: Projection,
+    creation_key: OperationKey,
+) -> ApiResult<Binding> {
+    bind(app, Some(origin), projection, move |control| {
+        let agent = control.created_child(&creation_key)?;
+        Ok(Some(ChildSelection::Send {
+            creation_key,
+            agent,
+        }))
+    })
+    .await
 }
 
 async fn bind(
     app: &AppState,
     expected: Option<&AgentRef>,
     projection: Projection,
-    creation_key: Option<OperationKey>,
+    select: impl FnOnce(
+            &LocalControl,
+        ) -> std::result::Result<Option<ChildSelection>, aw_control::ControlError>
+        + Send
+        + 'static,
 ) -> ApiResult<Binding> {
     let unavailable = || ApiError(StatusCode::CONFLICT, "local Control binding unavailable");
     let binding = app.0.local_control.clone().read_owned().await;
@@ -188,17 +304,14 @@ async fn bind(
         else {
             return Err(unavailable());
         };
-        let child_turn = creation_key
-            .as_ref()
-            .map(|key| control.created_turn(key))
-            .transpose()
-            .map_err(|_| unavailable())?;
-        let capabilities = Capabilities::for_owner(control, &description, projection, child_turn);
+        let child = select(control).map_err(|_| unavailable())?;
+        let capabilities =
+            Capabilities::for_owner(control, &description, projection, child.as_ref());
         Ok(Binding {
             control: control.clone(),
             description,
             capabilities,
-            creation_key,
+            child,
         })
     })
     .await
@@ -253,11 +366,7 @@ pub(super) async fn serve(
                     &binding.control,
                     request,
                     projection,
-                    binding
-                        .capabilities
-                        .jobs_child_turn
-                        .as_ref()
-                        .zip(binding.creation_key.as_ref()),
+                    binding.child.as_ref(),
                 )
                 .await,
                 false,
@@ -301,10 +410,10 @@ pub(super) async fn dispatch(
 async fn dispatch_observation(
     control: &LocalControl,
     request: ControlRequest,
-    creation_key: Option<&OperationKey>,
+    child_keys: Option<(&OperationKey, Option<&OperationKey>)>,
 ) -> ControlResponse {
-    match creation_key {
-        Some(key) => control.dispatch_created_turn(request, key).await,
+    match child_keys {
+        Some((creation, send)) => control.dispatch_child_turn(request, creation, send).await,
         None => control.dispatch_async(request).await,
     }
 }
@@ -315,7 +424,7 @@ async fn dispatch_selected(
     expected: &LocalControl,
     request: ControlRequest,
     projection: Projection,
-    child: Option<(&TurnRef, &OperationKey)>,
+    child: Option<&ChildSelection>,
 ) -> ControlResponse {
     // View replacement takes the matching write lock. Pin the original binding for each
     // operation and release the lock before socket I/O.
@@ -330,17 +439,20 @@ async fn dispatch_selected(
             "original local Control binding unavailable",
         );
     };
-    let child_key = child.and_then(|(selected, key)| match &request.call {
-        Call::JobsGet(get) if matches!(&get.target, JobTarget::Turn(turn) if turn == selected) => {
-            Some(key)
-        }
-        _ => None,
-    });
+    if child.is_some_and(|child| child.exclusive() && !child.allows(&request.call)) {
+        return reject_control(
+            request.id,
+            ErrorCode::Unsupported,
+            "operation outside selected child scope",
+        );
+    }
+    let child_keys = child.and_then(|child| child.turn_keys(&request.call));
     let bound_read = match &request.call {
         Call::JobsGet(get) => match &get.target {
             JobTarget::Agent(agent) => projection.agent_job && agent == origin,
             JobTarget::Turn(turn) => {
-                child_key.is_some() || (projection.turn_jobs && turn.agent_ref() == origin.as_str())
+                child_keys.is_some()
+                    || (projection.turn_jobs && turn.agent_ref() == origin.as_str())
             }
             _ => false,
         },
@@ -434,8 +546,8 @@ async fn dispatch_selected(
         }
         Call::AgentsSend(send) => {
             projection.owner.agent_send
-                && send.agent_ref == *origin
-                && control.has_foreground_agent_send()
+                && (matches!(child, Some(ChildSelection::Send { agent, .. }) if agent == &send.agent_ref)
+                    || send.agent_ref == *origin && control.has_foreground_agent_send())
         }
         Call::Alarm(alarm) => projection.owner.register_alarm && alarm.is_registration_for(origin),
         Call::FsWatch(watch) => {
@@ -489,7 +601,7 @@ async fn dispatch_selected(
             )
         };
         let response = tokio::select! {
-            response = dispatch_observation(&control, request.clone(), child_key) => response,
+            response = dispatch_observation(&control, request.clone(), child_keys) => response,
             _ = app.0.local_control_retired.cancelled() => return unavailable(),
             _ = app.0.shutdown.cancelled() => return unavailable(),
         };
@@ -504,8 +616,8 @@ async fn dispatch_selected(
         {
             return unavailable();
         }
-        if (child_key.is_some() && matches!(response.outcome, Outcome::Error(_)))
-            || (!contended && child_key.is_none())
+        if (child_keys.is_some() && matches!(response.outcome, Outcome::Error(_)))
+            || (!contended && child_keys.is_none())
         {
             return response;
         }
@@ -521,8 +633,7 @@ async fn dispatch_selected(
     let app = app.clone();
     let mutating = request.call.is_mutating();
     // The worker owns the binding through dispatch, even after a transport disconnect.
-    let child_key = child_key.cloned();
-    let child_target = child.map(|(turn, key)| (turn.clone(), key.clone()));
+    let child = child.cloned();
     let worker = if matches!(request.call, Call::JobsSend(_)) {
         tokio::spawn(async move {
             if !auth_alive(&app) {
@@ -537,20 +648,36 @@ async fn dispatch_selected(
                 return reject_control(request.id, ErrorCode::Unavailable, "local owner stopped");
             }
             let control = binding.as_ref().expect("checked binding held");
-            let mut response = match child_key.as_ref() {
-                Some(key) => control.dispatch_created_turn_now(request, key),
+            let mut response = match child.as_ref() {
+                Some(ChildSelection::Send { creation_key, .. })
+                    if matches!(&request.call, Call::AgentsSend(_)) =>
+                {
+                    control.dispatch_child_send(request, creation_key)
+                }
+                Some(selected) => match selected.turn_keys(&request.call) {
+                    Some((creation, send)) => {
+                        control.dispatch_child_turn_now(request, creation, send)
+                    }
+                    None => control.dispatch(request),
+                },
                 None => control.dispatch(request),
             };
             if let Outcome::Result(ResultValue::SystemDescribe(description)) = &mut response.outcome
             {
-                let child_turn = child_target.and_then(|(turn, key)| {
-                    control
-                        .created_turn(&key)
-                        .ok()
-                        .filter(|current| *current == turn)
-                });
+                let current = child.as_ref().filter(|child| child.available(control));
                 let capabilities =
-                    Capabilities::for_owner(control, description, projection, child_turn);
+                    Capabilities::for_owner(control, description, projection, current);
+                if child.as_ref().is_some_and(ChildSelection::exclusive) {
+                    description.capabilities.methods.retain(|name| {
+                        name == Method::SystemDescribe.as_str()
+                            || name == Method::OperationsGet.as_str()
+                            || name == Method::AgentsSend.as_str()
+                                && capabilities.agents_send_child.is_some()
+                            || name == Method::JobsGet.as_str()
+                                && capabilities.jobs_child_turn.is_some()
+                    });
+                    return response;
+                }
                 let watch = capabilities.jobs_watch_lifecycle;
                 description.capabilities.methods.retain(|name| {
                     METHODS.iter().any(|method| {

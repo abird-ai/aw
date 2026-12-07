@@ -163,6 +163,24 @@ aw mcp attach --stdio --server-socket "$SOCKET" \
   --mcp-child-turn "$CREATE_KEY" "$origin"
 ```
 
+### Send follow-up work to a private child
+
+Enable `--server-control --server-control-writes agents.send --server-control-child-send` on the parent owner. Use the original creation key to select the child on MCP Work. Save a **new send key** before submitting each follow-up.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
+  --mcp-writes agents.send --mcp-child "$CREATE_KEY" "$origin"
+```
+
+Call `aw_agents_send` with the child’s exact `agent_ref` from the tool schema, the new `operation_key`, and `text`. A fresh send uses the child’s live worker. After a lost reply, `aw_operations_get` at the original parent with the send key returns the submission receipt. An exact replay returns that same submission. After shutdown, an explicitly authorized replay of the original create can reopen the child for fresh work.
+
+When the send has settled, an owner with `--server-control-child-turns` can serve its Turn on a read-only attachment. Provide **both keys**. Call `aw_jobs_get` with the Turn ref in its advertised schema to read the answer and admitted harness under current authority.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile inspect \
+  --mcp-child "$CREATE_KEY" --mcp-child-send-turn "$SEND_KEY" "$origin"
+```
+
 ### Submit text to the running Agent
 
 Enable `--server-control --server-control-writes agents.send` on the owner. On the attachment, select `--mcp-profile work --mcp-writes agents.send`. The `aw_agents_send` tool schema fixes `agent_ref` to the attachment's origin. Supply `text` and a saved `operation_key`. Use `aw_operations_get` after a disconnect and `aw_jobs_get` on the settled Input’s exact Turn to read its outcome. [Runnable Rust and MCP workflow](../../examples/sdk-client/README.md#submit-to-the-running-agent)

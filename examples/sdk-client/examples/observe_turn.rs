@@ -10,7 +10,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         AgentSpec, Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --recover-create KEY | --resume-child KEY]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --recover-create KEY | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY]]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -31,6 +31,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [action, key] if action == "--resume-child" && turn.is_none() => {
             socket
                 .into_control_for_creation(&origin, &OperationKey::new(key)?)
+                .await?
+        }
+        [action, creation, _, _] if action == "--send-child" && turn.is_none() => {
+            socket
+                .into_control_for_child(&origin, &OperationKey::new(creation)?, None)
+                .await?
+        }
+        [action, creation, send] if action == "--resume-child" && turn.is_none() => {
+            socket
+                .into_control_for_child(
+                    &origin,
+                    &OperationKey::new(creation)?,
+                    Some(&OperationKey::new(send)?),
+                )
                 .await?
         }
         _ => socket.into_control(&origin).await?,
@@ -69,23 +83,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let creation = client.agents().recover_create(&saved).await?;
             serde_json::to_string(&creation.map(|created| created.receipt))?
         }
-        (None, [action, key, text]) if action == "--send" => {
+        (None, [action, args @ ..]) if matches!(action.as_str(), "--send" | "--send-child") => {
+            let (target, key, text) = match (action.as_str(), args) {
+                ("--send", [key, text]) => (origin, key, text),
+                ("--send-child", [_, key, text]) => (
+                    client
+                        .selected_child_agent()
+                        .ok_or("missing selected child")?
+                        .clone(),
+                    key,
+                    text,
+                ),
+                _ => return Err(USAGE.into()),
+            };
             let receipt = client
-                .agent(&origin)
+                .agent(&target)
                 .send(text.as_str(), OperationKey::new(key)?)
                 .await?;
             serde_json::to_string(&receipt)?
         }
-        (None, [action, key]) if action == "--resume-run" || action == "--resume-child" => {
-            let operation = client.operation_ref(&OperationKey::new(key)?);
-            let target = if action == "--resume-child" {
-                let selected = client
-                    .selected_child_turn()
-                    .ok_or("owner did not select the child's initial Turn")?;
-                AgentRef::new(selected.agent_ref())?
-            } else {
-                origin
+        (None, [action, args @ ..])
+            if matches!(action.as_str(), "--resume-child" | "--resume-run") =>
+        {
+            let (target, key) = match (action.as_str(), args) {
+                ("--resume-run", [key]) => (origin, key),
+                ("--resume-child", [key] | [_, key]) => {
+                    let selected = client
+                        .selected_child_turn()
+                        .ok_or("missing selected child Turn")?;
+                    (AgentRef::new(selected.agent_ref())?, key)
+                }
+                _ => return Err(USAGE.into()),
             };
+            let operation = client.operation_ref(&OperationKey::new(key)?);
             let wait = RunWait {
                 max_reads: if client.supports_turn_observation()
                     || client.selected_child_turn().is_some()

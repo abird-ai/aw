@@ -3114,6 +3114,7 @@ impl Service {
         request: &aw_store::PreparedAgentSend,
     ) -> Result<ActorQueueView> {
         self.accept_host_send_for_turn(request, None)
+            .map(|admission| admission.receipt)
     }
 
     /// Accept for an idle foreground Agent only if this Input is eligible to run next.
@@ -3123,13 +3124,14 @@ impl Service {
         next_turn: u64,
     ) -> Result<ActorQueueView> {
         self.accept_host_send_for_turn(request, Some(next_turn))
+            .map(|admission| admission.receipt)
     }
 
-    fn accept_host_send_for_turn(
+    pub(crate) fn accept_host_send_for_turn(
         &self,
         request: &aw_store::PreparedAgentSend,
         next_turn: Option<u64>,
-    ) -> Result<ActorQueueView> {
+    ) -> Result<aw_store::AgentSendAdmission> {
         if request.session_id() != self.session || request.branch_id() != self.branch {
             return Err(Error::Denied(
                 "host submission resolved a different Agent owner",
@@ -3144,7 +3146,10 @@ impl Service {
             .lock()
             .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
         if let Some(receipt) = self.store.agent_send_replay(request)? {
-            return Ok(receipt);
+            return Ok(aw_store::AgentSendAdmission {
+                receipt,
+                newly_accepted: false,
+            });
         }
         self.verify_rpc_state()?;
         if state.poisoned
@@ -3153,7 +3158,7 @@ impl Service {
         {
             return Err(Error::Conflict("Actor owner is unavailable for this Input"));
         }
-        self.store.agent_send_accept_for_turn(
+        self.store.agent_send_admit_for_turn(
             &self.owner,
             request,
             ActorQueueRequest {

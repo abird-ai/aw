@@ -61,6 +61,7 @@ pub struct StdioClient<R, W> {
     transport: Option<Transport<R, W>>,
     description: SystemDescription,
     greeting: GreetingCapabilities,
+    pub(super) child_send_key: Option<OperationKey>,
     next_id: u64,
 }
 
@@ -96,6 +97,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             transport: Some(transport),
             description,
             greeting,
+            child_send_key: None,
             next_id: 2,
         })
     }
@@ -167,7 +169,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                 .supports(aw_control::Method::JobsGet)
     }
 
-    /// The one child Turn selected on this attachment by its original creation key.
+    /// The private child this attachment can send to under its original parent.
+    pub fn selected_child_agent(&self) -> Option<&AgentRef> {
+        self.greeting.agents_send_child.as_ref().filter(|_| {
+            self.description
+                .capabilities
+                .supports(aw_control::Method::AgentsSend)
+        })
+    }
+
+    /// The exact child Turn selected on this attachment by its original operation keys.
     pub fn selected_child_turn(&self) -> Option<&TurnRef> {
         self.greeting.jobs_child_turn.as_ref().filter(|_| {
             self.description
@@ -1066,6 +1077,7 @@ struct GreetingCapabilities {
     #[serde(default, deserialize_with = "advertised_bool")]
     jobs_turn_observation: Option<bool>,
     jobs_child_turn: Option<TurnRef>,
+    agents_send_child: Option<AgentRef>,
     #[serde(default)]
     agents_create_task: bool,
     #[serde(default)]

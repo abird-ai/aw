@@ -14,8 +14,8 @@ use aw_control::{
     StreamReadPage,
 };
 use aw_store::{
-    ActorQueueView, AgentCancelReceipt, AgentCancelStart, AgentSendStart, AgentTurnView,
-    PreparedAgentCancel, PreparedAgentSend, SessionStore,
+    ActorQueueView, AgentCancelReceipt, AgentCancelStart, AgentSendAdmission, AgentSendStart,
+    AgentTurnView, PreparedAgentCancel, PreparedAgentSend, SessionStore,
 };
 
 /// Direct host operations supported by the original live Input/Control owner.
@@ -26,6 +26,15 @@ use aw_store::{
 /// does not replace current authorization or writer checks at acceptance.
 pub trait AgentExecutionOwner: InputOwner {
     fn send(&self, request: PreparedAgentSend) -> Result<ActorQueueView>;
+
+    /// Owners that can resolve a competing acceptance inside `send` report replay
+    /// here so the host delivers a wake only for a newly published Input.
+    fn admit_send(&self, request: PreparedAgentSend) -> Result<AgentSendAdmission> {
+        self.send(request).map(|receipt| AgentSendAdmission {
+            receipt,
+            newly_accepted: true,
+        })
+    }
 
     fn cancel(&self, request: PreparedAgentCancel) -> Result<AgentCancelReceipt>;
 }
@@ -268,10 +277,24 @@ impl Agents<'_> {
         R::Owner: AgentExecutionOwner,
     {
         Self::finish_send_with(call, runtime, start, |prepared, live| {
-            let receipt = live.send(prepared)?;
-            let _ = runtime.wake(canonical);
-            Ok(receipt)
+            Self::send_to_owner(canonical, runtime, prepared, live)
         })
+    }
+
+    pub(super) fn send_to_owner<R: InputRuntime + ?Sized>(
+        canonical: &str,
+        runtime: &R,
+        prepared: PreparedAgentSend,
+        live: R::Owner,
+    ) -> Result<ActorQueueView>
+    where
+        R::Owner: AgentExecutionOwner,
+    {
+        let admission = live.admit_send(prepared)?;
+        if admission.newly_accepted {
+            let _ = runtime.wake(canonical);
+        }
+        Ok(admission.receipt)
     }
 
     pub(super) fn finish_send_with<R: InputRuntime + ?Sized>(
@@ -285,12 +308,20 @@ impl Agents<'_> {
             AgentSendStart::Prepared(prepared) => prepared,
         };
 
-        // Lookup only after current authorization and replay checks, and
-        // retain the same original owner through the acceptance operation.
+        let live = Self::send_owner(call, runtime, &prepared)?;
+        accept(prepared, live)
+    }
+
+    pub(super) fn send_owner<R: InputRuntime + ?Sized>(
+        call: ScopedCall<'_>,
+        runtime: &R,
+        prepared: &PreparedAgentSend,
+    ) -> Result<R::Owner> {
+        // Resolve only after authorization and replay checks, then pin this owner through acceptance.
         call.check()?;
         let live = runtime.owner(prepared.agent_ref())?;
         call.check()?;
-        accept(prepared, live)
+        Ok(live)
     }
 }
 
@@ -492,10 +523,10 @@ impl Jobs<'_> {
         call: ScopedCall<'_>,
         request: &GetJobRequest,
         content: aw_store::SnapshotContent,
-        creation_key: Option<&OperationKey>,
+        child: Option<aw_store::ChildTurnKeys<'_>>,
     ) -> Result<JobSnapshot> {
         if request.wait_ms == 0 {
-            return self.snapshot_now(call, request, content, creation_key);
+            return self.snapshot_now(call, request, content, child);
         }
         request
             .validate()
@@ -514,7 +545,7 @@ impl Jobs<'_> {
         let outcome = call
             .watch(self.store.observation_watch(
                 content,
-                aw_store::ObservationCaller::new(call.origin.caller, creation_key),
+                aw_store::ObservationCaller::with_child(call.origin.caller, child),
                 call.origin.current_agent_ref,
                 request.target.as_str(),
                 after.as_str(),
@@ -570,7 +601,7 @@ impl Jobs<'_> {
         call: ScopedCall<'_>,
         request: &GetJobRequest,
         content: aw_store::SnapshotContent,
-        creation_key: Option<&OperationKey>,
+        child: Option<aw_store::ChildTurnKeys<'_>>,
     ) -> Result<JobSnapshot> {
         call.read(|context| {
             request
@@ -593,7 +624,7 @@ impl Jobs<'_> {
             self.store
                 .observation_read(
                     content,
-                    aw_store::ObservationCaller::new(context.caller, creation_key),
+                    aw_store::ObservationCaller::with_child(context.caller, child),
                     context.current_agent_ref,
                     request.target.as_str(),
                     request.after.as_ref().map(aw_control::JobVersion::as_str),

@@ -682,14 +682,14 @@ where
             .map_err(|error| host_error(error, EffectState::NotStarted))
     }
 
-    /// Resolve an attachment's creation key against the authenticated parent's Store.
-    pub fn created_turn(
+    /// Select a private child through its original caller and parent publication.
+    pub fn created_child(
         &self,
         creation_key: &aw_control::OperationKey,
-    ) -> std::result::Result<aw_control::TurnRef, ControlError> {
+    ) -> std::result::Result<aw_control::AgentRef, ControlError> {
         self.scoped_context()
             .read(|context| {
-                self.service.store.created_turn(
+                self.service.store.created_child(
                     context.caller,
                     context.current_agent_ref,
                     creation_key,
@@ -698,25 +698,133 @@ where
             .map_err(|error| host_error(error, EffectState::NotStarted))
     }
 
+    /// Send through the selected child's live Actor. Keyed replay precedes live lookup.
+    pub fn dispatch_child_send(
+        &self,
+        request: Request,
+        creation_key: &aw_control::OperationKey,
+    ) -> Response {
+        let context = match self.enter(&request, None) {
+            Ok(context) => context,
+            Err(error) => return Response::error(request.id, error),
+        };
+        let result = (|| {
+            let (Call::AgentsSend(params), Some(key)) =
+                (&request.call, request.operation_key.as_ref())
+            else {
+                return Err(invalid_request());
+            };
+            let start = self
+                .service
+                .store
+                .child_send_prepare(
+                    context.origin.caller,
+                    context.origin.current_agent_ref,
+                    creation_key,
+                    key,
+                    params,
+                )
+                .map_err(foreground_prepare_error)?;
+            let receipt = match start {
+                aw_store::AgentSendStart::Replay(receipt) => receipt,
+                aw_store::AgentSendStart::Prepared(prepared) => {
+                    let runtime = self.runtime.as_ref();
+                    let live = Agents::send_owner(context, runtime, &prepared)
+                        .map_err(|err| host_error(err, EffectState::NotStarted))?;
+                    // An owner can lose its reply after the original Store commits.
+                    Agents::send_to_owner(params.agent_ref.as_str(), runtime, prepared, live)
+                        .map_err(|err| host_error(err, EffectState::Unknown))?
+                }
+            };
+            Ok(ResultValue::AgentsSend(receipt.into()))
+        })();
+        self.finish(request, result, context)
+    }
+
+    /// Resolve an attachment's creation key against the authenticated parent's Store.
+    pub fn created_turn(
+        &self,
+        creation_key: &aw_control::OperationKey,
+    ) -> std::result::Result<aw_control::TurnRef, ControlError> {
+        self.child_turn(aw_store::ChildTurnKeys {
+            creation: creation_key,
+            send: None,
+        })
+    }
+
+    /// Resolve a settled direct send under its original parent and private child.
+    pub fn sent_child_turn(
+        &self,
+        creation_key: &aw_control::OperationKey,
+        send_key: &aw_control::OperationKey,
+    ) -> std::result::Result<aw_control::TurnRef, ControlError> {
+        self.child_turn(aw_store::ChildTurnKeys {
+            creation: creation_key,
+            send: Some(send_key),
+        })
+    }
+
+    fn child_turn(
+        &self,
+        keys: aw_store::ChildTurnKeys<'_>,
+    ) -> std::result::Result<aw_control::TurnRef, ControlError> {
+        self.scoped_context()
+            .read(|context| {
+                self.service
+                    .store
+                    .child_turn(context.caller, context.current_agent_ref, keys)
+            })
+            .map_err(|error| host_error(error, EffectState::NotStarted))
+    }
+
     /// Read only the exact Turn proven by the original settled creation Input.
-    /// Store repeats that proof in every transaction used for an answer or cursor.
     pub async fn dispatch_created_turn(
         &self,
         request: Request,
         creation_key: &aw_control::OperationKey,
     ) -> Response {
-        self.dispatch_async_with_key(request, Some(creation_key))
-            .await
+        self.dispatch_child_turn(request, creation_key, None).await
     }
 
-    /// Synchronous entry for transports' blocking lanes. Positive waits require
-    /// the asynchronous dispatcher, as for other Job snapshots.
+    /// The Store repeats the original Input proof in every snapshot, including bounded waits.
+    pub async fn dispatch_child_turn(
+        &self,
+        request: Request,
+        creation_key: &aw_control::OperationKey,
+        send_key: Option<&aw_control::OperationKey>,
+    ) -> Response {
+        self.dispatch_async_with_key(
+            request,
+            Some(aw_store::ChildTurnKeys {
+                creation: creation_key,
+                send: send_key,
+            }),
+        )
+        .await
+    }
+
+    /// Synchronous entry for transports' blocking lanes.
     pub fn dispatch_created_turn_now(
         &self,
         request: Request,
         creation_key: &aw_control::OperationKey,
     ) -> Response {
-        self.dispatch_with_key(request, Some(creation_key))
+        self.dispatch_child_turn_now(request, creation_key, None)
+    }
+
+    pub fn dispatch_child_turn_now(
+        &self,
+        request: Request,
+        creation_key: &aw_control::OperationKey,
+        send_key: Option<&aw_control::OperationKey>,
+    ) -> Response {
+        self.dispatch_with_key(
+            request,
+            Some(aw_store::ChildTurnKeys {
+                creation: creation_key,
+                send: send_key,
+            }),
+        )
     }
 
     /// Dispatch one already-decoded request through the original native APIs.
@@ -739,13 +847,13 @@ where
     fn dispatch_with_key(
         &self,
         request: Request,
-        creation_key: Option<&aw_control::OperationKey>,
+        child: Option<aw_store::ChildTurnKeys<'_>>,
     ) -> Response {
-        let context = match self.enter(&request, creation_key) {
+        let context = match self.enter(&request, child) {
             Ok(context) => context,
             Err(error) => return Response::error(request.id, error),
         };
-        let result = self.execute(&request, context, creation_key);
+        let result = self.execute(&request, context, child);
         self.finish(request, result, context)
     }
 
@@ -762,15 +870,15 @@ where
     async fn dispatch_async_with_key(
         &self,
         request: Request,
-        creation_key: Option<&aw_control::OperationKey>,
+        child: Option<aw_store::ChildTurnKeys<'_>>,
     ) -> Response {
         if !matches!(
             &request.call,
             Call::JobsGet(_) | Call::JobsSend(_) | Call::EventsRead(_) | Call::AgentsClose(_)
         ) {
-            return self.dispatch_with_key(request, creation_key);
+            return self.dispatch_with_key(request, child);
         }
-        let context = match self.enter(&request, creation_key) {
+        let context = match self.enter(&request, child) {
             Ok(context) => context,
             Err(error) => return Response::error(request.id, error),
         };
@@ -794,12 +902,7 @@ where
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::JobsGet(params) => self
                 .jobs()
-                .snapshot_with(
-                    context,
-                    params,
-                    aw_store::SnapshotContent::Full,
-                    creation_key,
-                )
+                .snapshot_with(context, params, aw_store::SnapshotContent::Full, child)
                 .await
                 .map(ResultValue::JobsGet)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
@@ -829,10 +932,10 @@ where
     fn enter(
         &self,
         request: &Request,
-        creation_key: Option<&aw_control::OperationKey>,
+        child: Option<aw_store::ChildTurnKeys<'_>>,
     ) -> std::result::Result<ScopedCall<'_>, ControlError> {
         request.validate().map_err(|_| invalid_request())?;
-        if creation_key.is_some()
+        if child.is_some()
             && !matches!(&request.call, Call::JobsGet(get) if matches!(get.target, aw_control::JobTarget::Turn(_)))
         {
             return Err(invalid_request());
@@ -946,7 +1049,7 @@ where
         &self,
         request: &Request,
         context: ScopedCall<'_>,
-        creation_key: Option<&aw_control::OperationKey>,
+        child: Option<aw_store::ChildTurnKeys<'_>>,
     ) -> std::result::Result<ResultValue, ControlError> {
         let agents = self.service.agents();
         let prepare = |spec: aw_control::HarnessSpec| {
@@ -1429,12 +1532,7 @@ where
             )),
             Call::JobsGet(params) => self
                 .jobs()
-                .snapshot_now(
-                    context,
-                    params,
-                    aw_store::SnapshotContent::Full,
-                    creation_key,
-                )
+                .snapshot_now(context, params, aw_store::SnapshotContent::Full, child)
                 .map(ResultValue::JobsGet)
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::Alarm(params) => register(

@@ -309,6 +309,13 @@ impl aw_host::service::AgentExecutionOwner for actor_owner::Service {
         self.host_send(request)
     }
 
+    fn admit_send(
+        &self,
+        request: aw_store::PreparedAgentSend,
+    ) -> Result<aw_store::AgentSendAdmission> {
+        self.accept_host_send_for_turn(&request, None)
+    }
+
     fn cancel(
         &self,
         request: aw_store::PreparedAgentCancel,

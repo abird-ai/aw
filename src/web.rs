@@ -1044,6 +1044,7 @@ pub struct LocalControlOptions {
     create_task: bool,
     create_harness: bool,
     child_turns: bool,
+    child_send: bool,
     agent_send: bool,
     register_watch: bool,
     subscribe_watch: bool,
@@ -1092,7 +1093,13 @@ impl LocalControlOptions {
         self
     }
 
-    /// Allow attachment to the settled initial Turn identified by a creation key.
+    /// Allow agents.send to target a child selected by its original creation key.
+    pub fn with_child_send(mut self, enabled: bool) -> Self {
+        self.child_send = enabled;
+        self
+    }
+
+    /// Allow a child's settled initial or follow-up Turn to be selected by its original keys.
     pub fn with_child_turns(mut self, enabled: bool) -> Self {
         self.child_turns = enabled;
         self

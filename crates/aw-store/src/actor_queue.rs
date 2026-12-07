@@ -276,6 +276,14 @@ pub struct ActorQueueView {
     pub turn_id: Option<u64>,
     pub note: Option<String>,
 }
+
+/// Outcome at the original Queue owner's acceptance boundary. A concurrent replay
+/// returns its current receipt and carries no wake for the existing worker.
+pub struct AgentSendAdmission {
+    pub receipt: ActorQueueView,
+    pub newly_accepted: bool,
+}
+
 impl From<&ActorQueueFact> for ActorQueueView {
     fn from(f: &ActorQueueFact) -> Self {
         Self {
@@ -962,6 +970,7 @@ impl SessionStore {
         payload: &str,
     ) -> Result<ActorQueueFact> {
         self.actor_queue_enqueue_inner(owner, request, payload, false, None, None)
+            .map(|(fact, _)| fact)
     }
 
     /// P6-9D2A: original journaled Agent's explicitly Host/Write-granted
@@ -996,6 +1005,7 @@ impl SessionStore {
             ));
         }
         self.actor_queue_enqueue_inner(owner, request, payload, true, expected_rev, None)
+            .map(|(fact, _)| fact)
     }
 
     /// Accept direct host text in the original queue. The prepared token is
@@ -1020,6 +1030,18 @@ impl SessionStore {
         request: ActorQueueRequest,
         next_turn: Option<u64>,
     ) -> Result<ActorQueueView> {
+        self.agent_send_admit_for_turn(owner, prepared, request, next_turn)
+            .map(|admission| admission.receipt)
+    }
+
+    /// Retain the Queue transaction's fresh-or-replayed decision for wake delivery.
+    pub fn agent_send_admit_for_turn(
+        &self,
+        owner: &PrincipalId,
+        prepared: &crate::PreparedAgentSend,
+        request: ActorQueueRequest,
+        next_turn: Option<u64>,
+    ) -> Result<AgentSendAdmission> {
         prepared.operation.require_store(self)?;
         if request.request_id != prepared.request_id()
             || request.session_id != prepared.session_id()
@@ -1035,9 +1057,12 @@ impl SessionStore {
         // Factual replay may outlive the runtime writer. No new custody or
         // sequence is allocated for that read.
         if let Some(receipt) = self.agent_send_replay(prepared)? {
-            return Ok(receipt);
+            return Ok(AgentSendAdmission {
+                receipt,
+                newly_accepted: false,
+            });
         }
-        let fact = self.actor_queue_enqueue_inner(
+        let (fact, newly_accepted) = self.actor_queue_enqueue_inner(
             owner,
             request,
             prepared.text.as_str(),
@@ -1045,7 +1070,10 @@ impl SessionStore {
             prepared.operation.expected_rev(),
             Some((prepared, next_turn)),
         )?;
-        Ok((&fact).into())
+        Ok(AgentSendAdmission {
+            receipt: (&fact).into(),
+            newly_accepted,
+        })
     }
 
     fn actor_queue_enqueue_inner(
@@ -1056,7 +1084,7 @@ impl SessionStore {
         mint_sequence: bool,
         expected_rev: Option<u64>,
         direct_send: Option<(&crate::PreparedAgentSend, Option<u64>)>,
-    ) -> Result<ActorQueueFact> {
+    ) -> Result<(ActorQueueFact, bool)> {
         if mint_sequence {
             request.message_id = 1;
         }
@@ -1087,7 +1115,7 @@ impl SessionStore {
                         .find(|fact| fact.request.request_id == request.request_id)
                         .ok_or(Error::Storage("host send lost original queue fact"))?;
                     db(tx.commit())?;
-                    return Ok(existing);
+                    return Ok((existing, false));
                 }
                 if let Some(next_turn) = next_turn {
                     send.require_bound_owner(
@@ -1187,9 +1215,9 @@ impl SessionStore {
                 ),
             )?;
             db(tx.commit())?;
-            Ok(fact)
+            Ok((fact, true))
         })();
-        if !matches!(&result, Ok(fact) if fact.payload_ref == blob_ref) {
+        if !matches!(&result, Ok((fact, _)) if fact.payload_ref == blob_ref) {
             // Unique random custody ref, never delete an older accepted blob.
             // A concurrent host replay returns the original receipt instead.
             let _ = vault.delete(&blob_ref);

@@ -198,6 +198,30 @@ published Agent. Applied does not establish current runtime readiness. Inspect
 that receipt before deliberately recovering the exact request under the same
 key. The SDK never retries, activates from a read, or generates recovery keys.
 
+### Send a follow-up to a private child
+
+On the running Linux owner, select `--server-control --server-control-writes agents.send --server-control-child-send`. Reconnect to the original parent and select the child's applied creation key. The connection advertises `agents.send` for that child, alongside discovery and original operation lookup. Save a new send key for each follow-up. Its operation ref belongs to the parent that created the child.
+
+```rust
+let mut writer = aw_client::Client::connect(&socket).await?
+    .into_control_for_child(&parent, &create_key, None).await?;
+let child = writer.selected_child_agent().expect("selected child").clone();
+let original_send = writer.operation_ref(&send_key);
+// Persist original_send before submitting the follow-up.
+let accepted = writer.agent(&child).send("Review the revision", send_key.clone()).await?;
+```
+
+If the reply was lost, recover the send through `operations.get` under its saved parent origin and send key. To read the result, wait for a settled Queue receipt and open a fresh connection to an owner offering `--server-control-child-turns`. Pass both keys to select the Turn for this particular follow-up. This connection advertises `jobs.get` for that exact Turn, alongside discovery and operation lookup.
+
+```rust
+let mut reader = aw_client::Client::connect(&socket).await?
+    .into_control_for_child(&parent, &create_key, Some(&send_key)).await?;
+let run = reader.agent(&child)
+    .resume_run(&original_send, aw_client::RunWait::default()).await?;
+```
+
+After the same Session reopens with writes disabled, receipt recovery and a selected settled-Turn read still work. On an owner offering child send, explicitly replaying the same send key and text recovers the original submission even when the child worker is cold. A fresh send needs the original live worker. The separate create authority can reactivate it by replaying the original creation request and key.
+
 ### Read or deliver Events
 
 Persistent Control hosts advertise `events_read`, `events_subscribe`, and `events_publish` through their corresponding dotted method IDs. Use `ReadAfter::Now` or `ReadAfter::Earliest` to obtain a starting checkpoint immediately. Persist it, then pass `ReadAfter::Checkpoint(next)`. Commit each page’s local effects with its successor. Retrying the previous checkpoint recovers retained, currently authorized markers after a lost response. Subscription changes and custom marker publication take a stable operation key. Each returns an applied receipt and supports keyed recovery through `operation`.

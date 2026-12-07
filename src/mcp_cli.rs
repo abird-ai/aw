@@ -47,6 +47,16 @@ pub(crate) enum Action {
             conflicts_with = "turn"
         )]
         child_turn: Option<aw_control::OperationKey>,
+        /// Select a private child by the original parent's creation key.
+        #[arg(long = "mcp-child", value_name = "CREATE_KEY", conflicts_with_all = ["turn", "child_turn"])]
+        child: Option<aw_control::OperationKey>,
+        /// Read that child's settled follow-up Turn by the original send key.
+        #[arg(
+            long = "mcp-child-send-turn",
+            value_name = "SEND_KEY",
+            requires = "child"
+        )]
+        child_send_turn: Option<aw_control::OperationKey>,
         /// Allow jobs.get on the bound Agent to discover its running Turn.
         #[arg(long = "mcp-observe-agent")]
         observe_agent: bool,

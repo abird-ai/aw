@@ -197,9 +197,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
                 .map_err(|_| Error::Protocol("invalid original Turn allocation"))?
             {
                 // Only the original Queue settlement confirms this Input's exact Turn.
-                let selected_initial = method == Method::AgentsCreate
-                    && self.client.selected_child_turn() == Some(&reference);
-                if !selected_initial && !self.can_observe_run_turn() {
+                let selected_child = self.client.selected_child_turn() == Some(&reference)
+                    && match method {
+                        Method::AgentsSend => {
+                            self.client.child_send_key.as_ref()
+                                == Some(&run.operation_ref.operation_key)
+                        }
+                        Method::AgentsCreate => self.client.child_send_key.is_none(),
+                        _ => false,
+                    };
+                if !selected_child && !self.can_observe_run_turn() {
                     return Err(Error::Protocol("owner cannot observe this Agent's Turns"));
                 }
                 let snapshot = self.client.jobs_get(reference).await?;

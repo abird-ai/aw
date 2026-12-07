@@ -20,11 +20,19 @@ pub enum SnapshotContent {
     Status,
 }
 
-/// Authenticated observer, optionally restricted to one creation's initial Turn.
+/// Keys in the original caller and parent origin for one child's settled Input.
+#[derive(Clone, Copy)]
+pub struct ChildTurnKeys<'a> {
+    pub creation: &'a aw_control::OperationKey,
+    /// Omission selects the constructor's initial Input.
+    pub send: Option<&'a aw_control::OperationKey>,
+}
+
+/// Authenticated observer, optionally restricted to one child's original Input.
 #[derive(Clone, Copy)]
 pub struct ObservationCaller<'a> {
     principal: &'a PrincipalId,
-    creation_key: Option<&'a aw_control::OperationKey>,
+    child: Option<ChildTurnKeys<'a>>,
 }
 
 impl<'a> ObservationCaller<'a> {
@@ -32,10 +40,17 @@ impl<'a> ObservationCaller<'a> {
         principal: &'a PrincipalId,
         creation_key: Option<&'a aw_control::OperationKey>,
     ) -> Self {
-        Self {
+        Self::with_child(
             principal,
-            creation_key,
-        }
+            creation_key.map(|creation| ChildTurnKeys {
+                creation,
+                send: None,
+            }),
+        )
+    }
+
+    pub fn with_child(principal: &'a PrincipalId, child: Option<ChildTurnKeys<'a>>) -> Self {
+        Self { principal, child }
     }
 }
 
@@ -262,13 +277,13 @@ impl SessionStore {
         let transaction = db(connection.transaction())?;
         let ObservationCaller {
             principal: caller,
-            creation_key,
+            child,
         } = caller.into();
-        if let Some(key) = creation_key {
-            if host_operation::created_turn_in(&transaction, caller, origin_ref, key)?.as_str()
+        if let Some(keys) = child {
+            if host_operation::child_turn_in(&transaction, caller, origin_ref, keys)?.as_str()
                 != canonical_ref
             {
-                return Err(Error::Denied("outside original creation's initial Turn"));
+                return Err(Error::Denied("outside selected child's original Input"));
             }
         }
         let authority =

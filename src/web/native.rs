@@ -102,6 +102,10 @@ fn hello(
         ]);
         if selection.child_turns && control.has_persistent_store() {
             capabilities.push(protocol::CONTROL_CHILD_TURN.into());
+            capabilities.push(protocol::CONTROL_CHILD_SEND_TURN.into());
+        }
+        if selection.agent_send && selection.child_send && control.has_persistent_store() {
+            capabilities.push(protocol::CONTROL_CHILD_SEND.into());
         }
         if selection.turn_history {
             capabilities.push(protocol::CONTROL_TURN_TIMELINE.into());
@@ -240,11 +244,40 @@ async fn connection(
             let projection = control::Projection::new(selection, accepted);
             let selected = match &request.command {
                 Command::AttachChildTurn { creation_key, .. } if selection.child_turns => {
-                    control::binding_for_child_turn(&app, origin, projection, creation_key).await
+                    control::binding_for_child_turn(
+                        &app,
+                        origin,
+                        projection,
+                        creation_key.clone(),
+                        None,
+                    )
+                    .await
                 }
-                Command::AttachChildTurn { .. } => Err(ApiError(
+                Command::AttachChild {
+                    creation_key,
+                    send_key: Some(send_key),
+                    ..
+                } if selection.child_turns => {
+                    control::binding_for_child_turn(
+                        &app,
+                        origin,
+                        projection,
+                        creation_key.clone(),
+                        Some(send_key.clone()),
+                    )
+                    .await
+                }
+                Command::AttachChild {
+                    creation_key,
+                    send_key: None,
+                    ..
+                } if selection.child_send && selection.agent_send => {
+                    control::binding_for_child_send(&app, origin, projection, creation_key.clone())
+                        .await
+                }
+                Command::AttachChild { .. } | Command::AttachChildTurn { .. } => Err(ApiError(
                     StatusCode::CONFLICT,
-                    "child Turn observation unavailable",
+                    "selected child operation unavailable",
                 )),
                 _ => control::binding(&app, Some(origin), projection).await,
             };
@@ -425,6 +458,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         | Command::AttachControl { .. }
         | Command::AttachControlWith { .. }
         | Command::AttachChildTurn { .. }
+        | Command::AttachChild { .. }
         | Command::AttachMcpTasks { .. }
         | Command::Follow { .. } => Err(ApiError(
             StatusCode::BAD_REQUEST,

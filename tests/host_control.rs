@@ -724,6 +724,31 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         .await
         .unwrap();
     let contender_turn = TurnRef::new(format!("{}/t:1", first.agent_ref)).unwrap();
+    let selected_send = |child: &AgentRef, create_key, send_key| {
+        control.dispatch_child_send(
+            request(
+                "child-send",
+                Call::AgentsSend(SendTextRequest {
+                    agent_ref: child.clone(),
+                    text: "contending default".into(),
+                    expected_revision: None,
+                }),
+                Some(send_key),
+            ),
+            &key(create_key),
+        )
+    };
+    assert!(matches!(
+        selected_send(&first.agent_ref, "new-custom", "wrong-child").outcome,
+        Outcome::Error(error) if error.code == ErrorCode::PermissionDenied
+            && error.effect_state == EffectState::NotStarted
+    ));
+    assert!(attached
+        .operation(&key("wrong-child"))
+        .await
+        .unwrap()
+        .operation
+        .is_none());
     // An incapable host may refuse this attempt. The original keyed fact stays
     // available through operations.get without running either creation route.
     let fact = attached.operation(&key("new-custom")).await.unwrap();
@@ -769,6 +794,26 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     assert_eq!(parked.submission.request_id, contender.request_id);
     assert_eq!(parked.submission.state, aw_control::QueueState::Pending);
     assert!(parked.submission.turn_id.is_none());
+    // A same-text revision keeps the request ID and digest, but replaces the
+    // original encrypted payload. Only general Jobs authority may see its Turn.
+    let original = router
+        .host_live_owner(first.agent_ref.as_str())
+        .unwrap()
+        .queue_fact(&contender.request_id)
+        .unwrap();
+    let edited = store
+        .actor_queue_update(
+            &child_actor,
+            &original.request.session_id,
+            &contender.request_id,
+            original.request.writer_epoch,
+            original.revision,
+            "contending default",
+            original.request.priority,
+        )
+        .unwrap();
+    assert_eq!(original.payload_sha256, edited.payload_sha256);
+    assert_ne!(original.payload_ref, edited.payload_ref);
     assert!(service
         .jobs()
         .get(&context, contender_turn.as_str())
@@ -901,6 +946,22 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
             let settled = resumed.turn.unwrap();
             assert_eq!(settled.execution_ref, contender_turn);
             assert_eq!(settled.observation.unwrap().status, TurnStatus::Completed);
+            let denied = control.dispatch_child_turn_now(
+                request(
+                    "edited-child-turn",
+                    Call::JobsGet(GetJobRequest {
+                        target: contender_turn.clone().into(),
+                        after: None,
+                        wait_ms: 0,
+                    }),
+                    None,
+                ),
+                &key("new-default"),
+                Some(&key("contending-default")),
+            );
+            assert!(matches!(
+                denied.outcome, Outcome::Error(error) if error.code == ErrorCode::PermissionDenied
+            ));
             for (target, prompt) in [
                 (&second.agent_ref, "park custom"),
                 (&first.agent_ref, "contending default"),
@@ -939,6 +1000,15 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
                 job.execution_ref,
                 TurnRef::new(format!("{}/t:2", child.as_str())).unwrap()
             );
+            assert_eq!(
+                control
+                    .sent_child_turn(&key("new-custom"), &key("review-next"))
+                    .unwrap(),
+                job.execution_ref
+            );
+            assert!(control
+                .sent_child_turn(&key("new-default"), &key("review-next"))
+                .is_err());
             let finished = job.observation.unwrap();
             assert_eq!(finished.status, TurnStatus::Completed);
             assert_eq!(finished.result.unwrap().answer, "custom result");
@@ -1027,6 +1097,14 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     assert_eq!(closed.lifecycle, aw_control::AgentLifecycle::Closed);
     assert!(!router.has_live_owner(first.agent_ref.as_str()).unwrap());
 
+    // Exact replay of a closed child's send reads the original receipt without waking it.
+    let replay = selected_send(&first.agent_ref, "new-default", "contending-default");
+    assert!(matches!(
+        result(&replay), ResultValue::AgentsSend(submission)
+            if submission.request_id == contender.request_id && submission.state == aw_control::QueueState::Settled
+    ));
+    assert!(!router.has_live_owner(first.agent_ref.as_str()).unwrap());
+
     // A durable candidate is not proof of installed code. Neither publication
     // nor a same-key retry may let an unbound worker take this task.
     let missing = base.route.clone();
@@ -1064,6 +1142,17 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     assert_eq!(held_input.state, aw_control::QueueState::Pending);
     assert!(held_input.turn_id.is_none());
     let held = fact.agent_ref.unwrap();
+    assert!(!router.has_live_owner(held.as_str()).unwrap());
+    let refused = selected_send(&held, "held", "cold-send");
+    assert!(
+        matches!(refused.outcome, Outcome::Error(error) if error.effect_state == EffectState::NotStarted)
+    );
+    assert!(attached
+        .operation(&key("cold-send"))
+        .await
+        .unwrap()
+        .operation
+        .is_none());
     assert!(!router.has_live_owner(held.as_str()).unwrap());
     let held_binding = store
         .agent_execution_binding(&caller, held.as_str())
@@ -1210,6 +1299,12 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         router.clone(),
     )
     .unwrap();
+    // The broader constructor can explicitly publish into another Project.
+    // Its original initial task remains observable under its existing authority.
+    assert!(matches!(
+        control.created_child(&creation_key),
+        Err(error) if error.code == ErrorCode::PermissionDenied
+    ));
     assert!(control.created_turn(&creation_key).is_err());
     release.notify_one();
     let worker = activation.activate(&child.canonical_ref).unwrap().unwrap();

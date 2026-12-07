@@ -17,6 +17,16 @@ use tokio::{
 
 type Connection = StdioClient<OwnedReadHalf, OwnedWriteHalf>;
 
+/// Reconnect through the original parent and the same child operation keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ChildAttachment {
+    InitialTurn(OperationKey),
+    FollowUp {
+        creation: OperationKey,
+        send: Option<OperationKey>,
+    },
+}
+
 /// Select tools on an existing local owner attachment. The owner authorizes each call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum AttachedProfile {
@@ -47,7 +57,7 @@ pub struct AttachedSelection {
     agent_create: bool,
     create_task: bool,
     create_harness: bool,
-    child_turn: Option<OperationKey>,
+    child: Option<ChildAttachment>,
     agent_send: bool,
     turn_history: bool,
     observe_agent: bool,
@@ -96,7 +106,15 @@ impl AttachedSelection {
 
     /// Observe the settled initial Turn of one child created at this origin.
     pub fn with_child_turn(mut self, key: Option<OperationKey>) -> Self {
-        self.child_turn = key;
+        self.child = key.map(ChildAttachment::InitialTurn);
+        self
+    }
+
+    /// Select the created child for a Work send, or its settled Turn for a read.
+    pub fn with_child(mut self, selection: Option<(OperationKey, Option<OperationKey>)>) -> Self {
+        if let Some((creation, send)) = selection {
+            self.child = Some(ChildAttachment::FollowUp { creation, send });
+        }
         self
     }
 
@@ -218,6 +236,22 @@ pub async fn serve_stdio_attached_with_selection(
             "private creation options require MCP Work with agents.create",
         ));
     }
+    let follow_up = matches!(selection.child, Some(ChildAttachment::FollowUp { .. }));
+    let child_write = matches!(
+        selection.child,
+        Some(ChildAttachment::FollowUp { send: None, .. })
+    );
+    if selection.turn.is_some() && selection.child.is_some() {
+        return Err(Error::Denied("select one bound Turn or child creation key"));
+    }
+    if child_write && (profile != AttachedProfile::Work || !selection.agent_send) {
+        return Err(Error::Denied(
+            "sending to a selected child requires MCP Work with agents.send",
+        ));
+    }
+    if follow_up && !matches!(profile, AttachedProfile::Inspect | AttachedProfile::Work) {
+        return Err(Error::Denied("select child work on MCP Inspect or Work"));
+    }
     // Harness serves the bound origin's receipts even with all writes disabled.
     // Only this profile's selection is relevant before opening the owner socket.
     let selection = if profile == AttachedProfile::Harness {
@@ -225,12 +259,20 @@ pub async fn serve_stdio_attached_with_selection(
             harness_prepare: selection.harness_prepare,
             ..Default::default()
         }
+    } else if follow_up {
+        // The child upgrade has one target: a write to the child or a read of one Turn.
+        AttachedSelection {
+            agent_send: child_write,
+            child: selection.child,
+            options: AttachedOptions {
+                writes: JobWrites::NONE,
+                watch: None,
+            },
+            ..Default::default()
+        }
     } else {
         selection
     };
-    if selection.turn.is_some() && selection.child_turn.is_some() {
-        return Err(Error::Denied("select one bound Turn or child creation key"));
-    }
     let (export, writes) = match profile {
         AttachedProfile::Inspect if selection.register_alarm => {
             return Err(Error::Denied("alarm registration requires MCP Work"));
@@ -251,7 +293,7 @@ pub async fn serve_stdio_attached_with_selection(
         agent_create,
         create_task,
         create_harness,
-        child_turn,
+        child,
         agent_send,
         turn_history,
         observe_agent,
@@ -271,7 +313,8 @@ pub async fn serve_stdio_attached_with_selection(
         .await
         .map_err(|_| Error::Transport("cannot connect to the selected local owner"))?;
     let instance = owner.hello().instance.clone();
-    let mut client = attach_control(owner, origin, child_turn.as_ref())
+    let child_turn_read = child.is_some() && !child_write;
+    let mut client = attach_control(owner, origin, child.as_ref())
         .await
         .map_err(|_| Error::Denied("local owner did not accept the requested Control origin"))?;
     let create_task = create_task && client.supports_create_task();
@@ -293,12 +336,18 @@ pub async fn serve_stdio_attached_with_selection(
             .await
             .map_err(|_| Error::Denied("bound Agent unavailable on this owner"))?;
     }
-    let turn = match child_turn.as_ref() {
-        Some(_) => client.selected_child_turn().cloned(),
-        None => turn,
+    let turn = if child_turn_read {
+        Some(
+            client
+                .selected_child_turn()
+                .cloned()
+                .ok_or(Error::Denied("local owner did not select the child's Turn"))?,
+        )
+    } else {
+        turn
     };
     if let Some(turn) = &turn {
-        if child_turn.is_none()
+        if !child_turn_read
             && (turn.agent_ref() != origin.as_str() || !client.supports_turn_observation())
         {
             return Err(Error::Denied(
@@ -323,11 +372,11 @@ pub async fn serve_stdio_attached_with_selection(
         None => None,
     };
     let cancel_turn =
-        child_turn.is_none() && writes.cancel && turn.is_some() && client.supports_turn_cancel();
+        !child_turn_read && writes.cancel && turn.is_some() && client.supports_turn_cancel();
     let cancel_alarm = writes.cancel && alarm_job.is_some() && client.supports_alarm_cancel();
     let mut description = client.description().clone();
     let supports = |method| description.capabilities.supports(method);
-    let finite_list = client.supports_finite_list();
+    let finite_list = !follow_up && client.supports_finite_list();
     let finite = FiniteExports {
         attached: true,
         list: finite_list,
@@ -343,6 +392,12 @@ pub async fn serve_stdio_attached_with_selection(
         binary_read: client.supports_binary_read(),
     };
     description.capabilities.methods.retain(|name| {
+        if follow_up {
+            return name == Method::SystemDescribe.as_str()
+                || name == Method::OperationsGet.as_str()
+                || child_write && name == Method::AgentsSend.as_str()
+                || child_turn_read && name == Method::JobsGet.as_str();
+        }
         if profile == AttachedProfile::Harness {
             return name == Method::SystemDescribe.as_str()
                 || name == Method::OperationsGet.as_str()
@@ -392,6 +447,15 @@ pub async fn serve_stdio_attached_with_selection(
         .iter()
         .any(|method| name == method.as_str() && writes.allows(*method))
     });
+    let send_agent = if child_write {
+        Some(client.selected_child_agent().cloned().ok_or(Error::Denied(
+            "local owner did not select the child for agents.send",
+        ))?)
+    } else if description.capabilities.supports(Method::AgentsSend) {
+        Some(origin.clone())
+    } else {
+        None
+    };
     let register_watch = description.capabilities.supports(Method::FsWatch);
     let endpoint = Arc::new(AttachedOwner {
         socket: socket.to_owned(),
@@ -402,8 +466,8 @@ pub async fn serve_stdio_attached_with_selection(
         agent_create: description.capabilities.supports(Method::AgentsCreate),
         create_task,
         create_harness,
-        child_turn,
-        agent_send: description.capabilities.supports(Method::AgentsSend),
+        child,
+        send_agent,
         finite,
         turn_history,
         observe_agent,
@@ -427,7 +491,7 @@ pub async fn serve_stdio_attached_with_selection(
             create_agent: endpoint.agent_create,
             create_task,
             create_harness,
-            send_agent: endpoint.agent_send.then_some(origin),
+            send_agent: endpoint.send_agent.as_ref(),
             turn_agent: None,
             history_agent: turn_history.then_some(origin),
             agent: observe_agent.then_some(origin),
@@ -502,10 +566,17 @@ async fn serve_tasks(socket: &Path, origin: &AgentRef, selection: AttachedSelect
 async fn attach_control(
     owner: Client,
     origin: &AgentRef,
-    child_turn: Option<&OperationKey>,
+    child: Option<&ChildAttachment>,
 ) -> aw_client::Result<Connection> {
-    match child_turn {
-        Some(key) => owner.into_control_for_creation(origin, key).await,
+    match child {
+        Some(ChildAttachment::InitialTurn(key)) => {
+            owner.into_control_for_creation(origin, key).await
+        }
+        Some(ChildAttachment::FollowUp { creation, send }) => {
+            owner
+                .into_control_for_child(origin, creation, send.as_ref())
+                .await
+        }
         None => owner.into_control(origin).await,
     }
 }
@@ -603,8 +674,8 @@ struct AttachedOwner {
     agent_create: bool,
     create_task: bool,
     create_harness: bool,
-    child_turn: Option<OperationKey>,
-    agent_send: bool,
+    child: Option<ChildAttachment>,
+    send_agent: Option<AgentRef>,
     finite: FiniteExports,
     turn_history: bool,
     observe_agent: bool,
@@ -633,9 +704,18 @@ impl AttachedOwner {
                 "original owner instance changed",
             ));
         }
-        let client = attach_control(owner, &self.origin, self.child_turn.as_ref()).await?;
-        if self.child_turn.is_some() && client.selected_child_turn() != self.turn.as_ref() {
+        let client = attach_control(owner, &self.origin, self.child.as_ref()).await?;
+        if self.child.is_some() && client.selected_child_turn() != self.turn.as_ref() {
             return Err(aw_client::Error::Protocol("original child Turn changed"));
+        }
+        if matches!(
+            self.child,
+            Some(ChildAttachment::FollowUp { send: None, .. })
+        ) && client.selected_child_agent() != self.send_agent.as_ref()
+        {
+            return Err(aw_client::Error::Protocol(
+                "original child send target changed",
+            ));
         }
         Ok(client)
     }
@@ -657,7 +737,7 @@ impl AttachedOwner {
                 self.agent_create
                     && spec.is_private_child_with(self.create_task, self.create_harness)
             }
-            Call::AgentsSend(send) => self.agent_send && send.agent_ref == self.origin,
+            Call::AgentsSend(send) => self.send_agent.as_ref() == Some(&send.agent_ref),
             Call::Alarm(alarm) => self.register_alarm && alarm.is_registration_for(&self.origin),
             Call::FsWatch(watch) => {
                 self.register_watch && watch.is_directory_registration_for(&self.origin)

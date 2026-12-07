@@ -46,6 +46,28 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-child-turn "$CREATE_KEY" "
 
 The Rust command returns the submission, Turn and harness admitted for that Turn. On MCP Inspect use `aw_jobs_get` with the selected Turn ref. This selection grants observation of the initial Turn under current child visibility. It carries no authority to cancel the Turn or delegate further spending.
 
+## Send a follow-up to the same child
+
+Keep the parent origin and the key that published the private child. On its running owner, select `--server-control --server-control-writes agents.send --server-control-child-send`. If the same owner also creates the child, include `agents.create` in the write list. Save a fresh send key before submitting the follow-up.
+
+```sh
+"$observe" "$SOCKET" "$origin" --send-child "$CREATE_KEY" "$SEND_KEY" 'Which case should I test first?'
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes agents.send \
+  --mcp-child "$CREATE_KEY" "$origin"
+```
+
+On MCP Work, call `aw_agents_send` with the selected child’s `agent_ref`, the follow-up text and the send key. The live child’s Actor accepts the Input. After a lost reply, use `aw_operations_get` with the send key on the original parent. Repeating the send with the same key and text returns its receipt, including after a same-Session reopen. A fresh send requires the child’s live worker.
+
+To read the answer, enable `--server-control-child-turns` on the parent. Wait for the send receipt to settle, then supply both saved keys. This also works after reopening the parent with writes disabled.
+
+```sh
+"$observe" "$SOCKET" "$origin" --resume-child "$CREATE_KEY" "$SEND_KEY"
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-child "$CREATE_KEY" \
+  --mcp-child-send-turn "$SEND_KEY" "$origin"
+```
+
+On MCP Inspect, call `aw_jobs_get` for the Turn ref selected by the send receipt. To recover a task supplied at creation, use the one-key command above. The [runnable reviewer](test_owner_harness.py) checks both answers, their admitted harness and the prior conversation seen by the second Turn.
+
 ## Select a prepared harness for a private child
 
 On the running parent, enable `--server-control --server-control-writes harnesses.prepare,agents.create --server-control-create-harness`. To run a task at creation, also enable `--server-control-create-task`. Open the Harness connection below and call `aw_harnesses_prepare` with an operation key and a native-compatible `definition`. Save its `revision` and `digest`. After a lost reply, `--recover-prepare` returns the original candidate. A Harness connection with `--mcp-writes none` can recover the same receipt with `aw_operations_get`.

@@ -195,6 +195,71 @@ impl Client {
         Ok(client)
     }
 
+    /// Select a private child under its original parent. Omit `send_key` to send a
+    /// new Input, or supply its original send key to observe just that settled Turn.
+    pub async fn into_control_for_child(
+        self,
+        origin: &contracts::AgentRef,
+        creation_key: &contracts::OperationKey,
+        send_key: Option<&contracts::OperationKey>,
+    ) -> Result<StdioClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>>
+    {
+        let capability = if send_key.is_some() {
+            protocol::CONTROL_CHILD_SEND_TURN
+        } else {
+            protocol::CONTROL_CHILD_SEND
+        };
+        if !self.hello.capabilities.iter().any(|c| c == capability) {
+            return Err(Error::Protocol(
+                "local owner does not offer this child selection",
+            ));
+        }
+        let command = Command::AttachChild {
+            origin: origin.clone(),
+            creation_key: creation_key.clone(),
+            send_key: send_key.cloned(),
+        };
+        let (reader, writer) = self.upgrade_stream(origin, command).await?.into_split();
+        let mut client = StdioClient::attach_to(reader, writer, origin).await?;
+        let operation = client.operation_ref(creation_key);
+        let creation = client
+            .agents()
+            .recover_create(&operation)
+            .await?
+            .ok_or(Error::Protocol("original child publication unavailable"))?;
+        let child = creation
+            .receipt
+            .agent_ref
+            .filter(|child| {
+                creation.receipt.state == contracts::AgentCreateState::Applied && child != origin
+            })
+            .ok_or(Error::Protocol("original creation did not publish a child"))?;
+        if let Some(key) = send_key {
+            let operation = client.operation_ref(key);
+            let receipt = client.operation_receipt(&operation).await?;
+            let Some(contracts::OperationView::AgentsSend(send)) = receipt.and_then(|r| r.value)
+            else {
+                return Err(Error::Protocol("original child send unavailable"));
+            };
+            let turn = send
+                .receipt
+                .settled_turn(&child)
+                .map_err(|_| Error::Protocol("invalid original Turn allocation"))?
+                .ok_or(Error::Protocol("child send has no settled Turn"))?;
+            if send.agent_ref != child || client.selected_child_turn() != Some(&turn) {
+                return Err(Error::Protocol(
+                    "child Turn differs from original send receipt",
+                ));
+            }
+            client.child_send_key = Some(key.clone());
+        } else if client.selected_child_agent() != Some(&child) {
+            return Err(Error::Protocol(
+                "child send target differs from original creation",
+            ));
+        }
+        Ok(client)
+    }
+
     /// Upgrade a verified socket for a byte relay. Its first unread line is the Control greeting.
     pub async fn into_control_stream(
         self,

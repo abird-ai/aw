@@ -65,6 +65,7 @@ struct FailingWake {
     wakes: AtomicUsize,
     stop_on_lookup: CancellationToken,
     stop_on_wake: CancellationToken,
+    simultaneous_lookups: Option<std::sync::Barrier>,
 }
 
 impl InputRuntime for FailingWake {
@@ -72,6 +73,9 @@ impl InputRuntime for FailingWake {
 
     fn owner(&self, canonical_ref: &str) -> Result<Self::Owner> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
+        if let Some(prepared) = &self.simultaneous_lookups {
+            prepared.wait();
+        }
         self.stop_on_lookup.cancel();
         InputRuntime::owner(self.router.as_ref(), canonical_ref)
     }
@@ -314,12 +318,13 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     router
         .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
         .unwrap();
-    let runtime = FailingWake {
+    let mut runtime = FailingWake {
         router: router.clone(),
         lookups: AtomicUsize::new(0),
         wakes: AtomicUsize::new(0),
         stop_on_lookup: CancellationToken::new(),
         stop_on_wake: CancellationToken::new(),
+        simultaneous_lookups: None,
     };
     assert!(owner.queue_list().unwrap().is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -779,5 +784,28 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         owner.queue_fact(&queued.request_id).unwrap().state,
         QueueState::Pending
     );
+
+    // Both lost-reply attempts pass preflight before either can enter the Actor.
+    // The accepting transaction sends one wake; the racing replay returns the same receipt.
+    runtime.simultaneous_lookups = Some(std::sync::Barrier::new(2));
+    let rows = owner.queue_list().unwrap().len();
+    let wakes = runtime.wakes.load(Ordering::SeqCst);
+    let submit = || {
+        agents.send(
+            &context,
+            "overlapping",
+            ".",
+            "concurrent retry",
+            None,
+            &runtime,
+        )
+    };
+    let (first, second) = std::thread::scope(|threads| {
+        let other = threads.spawn(submit);
+        (submit().unwrap(), other.join().unwrap().unwrap())
+    });
+    assert_eq!(first, second);
+    assert_eq!(owner.queue_list().unwrap().len(), rows + 1);
+    assert_eq!(runtime.wakes.load(Ordering::SeqCst), wakes + 1);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

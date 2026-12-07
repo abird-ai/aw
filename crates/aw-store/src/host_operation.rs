@@ -869,6 +869,60 @@ fn origin_locator_in(
     Ok(Some((session, locator)))
 }
 
+/// Prove a fresh private child of this parent in the same Project. The locator
+/// and publication commit at the original Store; a bare Agent ref is insufficient.
+fn created_child_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    creation_key: &aw_control::OperationKey,
+) -> Result<aw_control::AgentRef> {
+    let missing = || Error::Denied("original private child unavailable");
+    let (_, locator) = origin_locator_in(connection, caller, origin_ref, creation_key.as_str())?
+        .filter(|(_, l)| l.kind == HostOperationKind::Create)
+        .ok_or_else(missing)?;
+    let (published, private) =
+        create::published_child_in(connection, &locator)?.ok_or_else(missing)?;
+    let agent = aw_control::AgentRef::new(published)
+        .map_err(|_| Error::Storage("invalid published child Agent reference"))?;
+    if !private
+        || Some(agent.project_ref()) != origin_ref.rsplit_once("/a:").map(|(p, _)| p)
+        || agent.as_str() != authorized_target_ref(connection, caller, &locator)?
+    {
+        return Err(missing());
+    }
+    Ok(agent)
+}
+
+pub(crate) fn child_turn_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    keys: crate::ChildTurnKeys<'_>,
+) -> Result<aw_control::TurnRef> {
+    let Some(send) = keys.send else {
+        return created_turn_in(connection, caller, origin_ref, keys.creation);
+    };
+    let child = created_child_in(connection, caller, origin_ref, keys.creation)?;
+    let unavailable = || Error::Denied("original child send Turn unavailable");
+    let (_, locator) = origin_locator_in(connection, caller, origin_ref, send.as_str())?
+        .filter(|(_, l)| l.kind == HostOperationKind::Send)
+        .ok_or_else(unavailable)?;
+    let target = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
+    if agent_owner::canonical_ref(connection, target)? != child.as_str() {
+        return Err(unavailable());
+    }
+    agent_owner::authorize_permission(connection, caller, target, AgentPermission::Manage)?;
+    let (first, latest, _, _) = send_receipt::queue_endpoints_in(connection, &locator)?;
+    if first.payload_ref != latest.payload_ref || first.payload_sha256 != latest.payload_sha256 {
+        return Err(unavailable());
+    }
+    aw_control::InputSubmission::from(ActorQueueView::from(&latest))
+        .settled_turn(&child)
+        .map_err(|_| Error::Storage("invalid settled child send"))?
+        .ok_or_else(unavailable)
+}
+
 pub(crate) fn created_turn_in(
     connection: &Connection,
     caller: &PrincipalId,
@@ -899,9 +953,40 @@ impl SessionStore {
         origin_ref: &str,
         creation_key: &aw_control::OperationKey,
     ) -> Result<aw_control::TurnRef> {
+        self.child_turn(
+            caller,
+            origin_ref,
+            crate::ChildTurnKeys {
+                creation: creation_key,
+                send: None,
+            },
+        )
+    }
+
+    /// Resolve the current caller's immutable, private child publication at this parent.
+    pub fn created_child(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        creation_key: &aw_control::OperationKey,
+    ) -> Result<aw_control::AgentRef> {
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction())?;
-        let turn = created_turn_in(&transaction, caller, origin_ref, creation_key)?;
+        let child = created_child_in(&transaction, caller, origin_ref, creation_key)?;
+        db(transaction.commit())?;
+        Ok(child)
+    }
+
+    /// Resolve an original creation or follow-up send to its settled child Turn.
+    pub fn child_turn(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        keys: crate::ChildTurnKeys<'_>,
+    ) -> Result<aw_control::TurnRef> {
+        let mut connection = self.connection()?;
+        let transaction = db(connection.transaction())?;
+        let turn = child_turn_in(&transaction, caller, origin_ref, keys)?;
         db(transaction.commit())?;
         Ok(turn)
     }
@@ -1010,6 +1095,33 @@ impl SessionStore {
         )
     }
 
+    /// Check the immutable child publication alongside normal send admission and keyed replay.
+    pub fn child_send_prepare(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        creation_key: &aw_control::OperationKey,
+        send_key: &aw_control::OperationKey,
+        request: &aw_control::SendTextRequest,
+    ) -> Result<AgentSendStart> {
+        self.send_prepare(
+            caller,
+            origin_ref,
+            request.agent_ref.as_str(),
+            send_key.as_str(),
+            &request.text,
+            request.expected_revision.map(aw_control::DecimalU64::get),
+            |connection| {
+                if created_child_in(connection, caller, origin_ref, creation_key)?
+                    != request.agent_ref
+                {
+                    return Err(Error::Denied("send targets a different child"));
+                }
+                Ok(None)
+            },
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_prepare(
         &self,
@@ -1019,7 +1131,7 @@ impl SessionStore {
         operation_key: &str,
         text: &str,
         expected_rev: Option<u64>,
-        paired: impl FnOnce(&Connection) -> Result<Option<Box<paired::PreparedMembership>>>,
+        preflight: impl FnOnce(&Connection) -> Result<Option<Box<paired::PreparedMembership>>>,
     ) -> Result<AgentSendStart> {
         if text.is_empty()
             || text.len() > 64 * 1024
@@ -1044,7 +1156,7 @@ impl SessionStore {
             expected_rev,
             HostOperationKind::Send,
         )?;
-        operation.paired = paired(&tx)?;
+        operation.paired = preflight(&tx)?;
         if let Some(receipt) = operation.queue_replay_in(&tx)? {
             db(tx.commit())?;
             return Ok(AgentSendStart::Replay(receipt));

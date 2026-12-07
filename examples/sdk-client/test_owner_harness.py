@@ -1,4 +1,4 @@
-"""Create a private child with an explicitly prepared harness and recover the first Turn."""
+"""Create a private reviewer and recover its initial Turn and a separately keyed follow-up."""
 import argparse
 from contextlib import contextmanager
 from http.server import HTTPServer
@@ -13,13 +13,22 @@ from test_owner_delegation import ANSWER, INSTRUCTION, TASK, reviewer
 from test_owner_resume_run import settled_input, tool
 
 
+FOLLOW_UP = "Which part of the change should I test first?"
+FOLLOW_UP_ANSWER = "Test the boundary case first."
+
+
 class ReviewerProvider(Provider):
     def respond(self, request, number):
-        assert number == 1, "the selected child ran more than once"
+        assert number in (1, 2), "an Input ran more than once"
         messages = request["messages"]
-        assert messages[-1]["role"] == "user" and TASK in messages[-1]["content"], messages
+        prompt = TASK if number == 1 else FOLLOW_UP
+        assert messages[-1]["role"] == "user" and prompt in messages[-1]["content"], messages
         assert any(m["role"] == "system" and INSTRUCTION in m["content"] for m in messages), messages
-        self.completion(answer=ANSWER)
+        if number == 2:
+            assert any(m["role"] == "assistant" and ANSWER in m["content"] for m in messages), messages
+            self.server.entered.set()
+            assert self.server.release.wait(30), "follow-up did not finish"
+        self.completion(answer=ANSWER if number == 1 else FOLLOW_UP_ANSWER)
 
 
 def exercise(root, aw, observer, provider):
@@ -55,7 +64,8 @@ def exercise(root, aw, observer, provider):
         assert refused.get("error") or refused["result"]["isError"], refused
         assert tool(call, "aw_operations_get", operation_key=probe)["operation"] is None
 
-    with foreground("harnesses.prepare,agents.create", "--server-control-create-task", "--server-control-create-harness") as origin:
+    with foreground("harnesses.prepare,agents.create,agents.send", "--server-control-create-task",
+                    "--server-control-create-harness", "--server-control-child-send") as origin:
         session = json.loads(run([*attach, "--attach-snapshot"]))["saved"]["session_id"]
         same_session = ["--session-id", session]
         rust = [observer, path, origin]
@@ -93,7 +103,43 @@ def exercise(root, aw, observer, provider):
         assert b"Conflict" in run([*create, other["revision"], TASK], denied=True)
         assert provider.calls == 1
 
-    with foreground("agents.create", "--server-control-create-task", *same_session) as reopened:
+        child = original["agent_ref"]
+        with mcp_connection([*mcp, "--mcp-profile", "work", "--mcp-writes", "agents.send"], root, env) as (parent, _, _):
+            denied = parent("tools/call", {"name": "aw_agents_send", "arguments": {
+                "agent_ref": child, "text": FOLLOW_UP, "operation_key": "unselected-child"}})
+            assert denied.get("error") or denied["result"]["isError"], denied
+            assert tool(parent, "aw_operations_get", operation_key="unselected-child")["operation"] is None
+
+        send_key = "review-follow-up"
+        child_work = [*mcp, "--mcp-profile", "work", "--mcp-writes", "agents.send", "--mcp-child", key]
+        rust_send = [*rust, "--send-child", key, send_key]
+        with mcp_connection(child_work, root, env) as (selected, _, _):
+            tools = {t["name"]: t for t in selected("tools/list", {})["result"]["tools"]}
+            assert set(tools) == {"aw_system_describe", "aw_operations_get", "aw_agents_send"}, tools
+            assert tools["aw_agents_send"]["inputSchema"]["properties"]["agent_ref"]["const"] == child
+            wrong = selected("tools/call", {"name": "aw_agents_send", "arguments": {
+                "agent_ref": origin, "text": FOLLOW_UP, "operation_key": "wrong-target"}})
+            assert wrong.get("error") or wrong["result"]["isError"], wrong
+            assert tool(selected, "aw_operations_get", operation_key="wrong-target")["operation"] is None
+            try:
+                with mcp_connection(child_work, root, env) as (_, send, _):
+                    sent = submit_losing_reply(send, lambda k: tool(selected, "aw_operations_get", operation_key=k),
+                                              "agents.send", send_key, {"agent_ref": child, "text": FOLLOW_UP},
+                                              ready=lambda value: value.get("receipt"))
+                assert provider.entered.wait(10), "the reviewer's worker never received the follow-up"
+                assert sent["agent_ref"] == child
+                replay = json.loads(run([*rust_send, FOLLOW_UP]))
+                assert replay["request_id"] == sent["receipt"]["request_id"]
+                assert b"Conflict" in run([*rust_send, "Different follow-up."], denied=True)
+            finally:
+                provider.release.set()
+            follow_up = settled_input(selected, send_key)
+            assert follow_up["request_id"] == replay["request_id"] and follow_up["turn_id"] == "2"
+            run([*rust, "--resume-child", key, send_key], denied=True)
+            assert provider.calls == 2
+
+    with foreground("agents.create,agents.send", "--server-control-create-task", "--server-control-child-send",
+                    *same_session) as reopened:
         assert reopened == origin
         with mcp_connection(harness, root, env) as (limited, _, _):
             assert {t["name"] for t in limited("tools/list", {})["result"]["tools"]} == {"aw_system_describe", "aw_operations_get"}
@@ -101,12 +147,18 @@ def exercise(root, aw, observer, provider):
                              "arguments": {"operation_key": "no-prepare", "definition": reviewer()}})
             assert denied.get("error") or denied["result"]["isError"], denied
             assert tool(limited, "aw_operations_get", operation_key="no-prepare")["operation"] is None
+        # Receipt replay still works after shutdown. A new send needs the original child worker.
+        assert json.loads(run([*rust_send, FOLLOW_UP])) == follow_up
+        run([*rust, "--send-child", key, "cold-fresh", "New work."], denied=True)
+        with mcp_connection(mcp, root, env) as (read, _, _):
+            assert tool(read, "aw_operations_get", operation_key="cold-fresh")["operation"] is None
         run([*rust, "--create-agent", "withheld", title, "--harness", revision, TASK], denied=True)
         with mcp_connection([*work, "--mcp-create-harness"], root, env) as (limited, _, _):
             check_withheld(limited, "withheld", spec)
 
     with foreground("none", "--server-control-child-turns", *same_session) as reopened:
         assert reopened == origin
+        run([*rust, "--send-child", key, "read-only-send", FOLLOW_UP], denied=True)
         with mcp_connection([*mcp, "--mcp-profile", "harness", "--mcp-writes", "none"], root, env) as (read, _, _):
             assert {t["name"] for t in read("tools/list", {})["result"]["tools"]} == {"aw_system_describe", "aw_operations_get"}
             recovered = tool(read, "aw_operations_get", operation_key="prepare")["operation"]["value"]
@@ -124,12 +176,26 @@ def exercise(root, aw, observer, provider):
         assert binding["agent_ref"] == original["agent_ref"] and binding["binding_revision"] == "1", binding
         assert binding["revision"] == revision and binding["digest"] == candidate["digest"], binding
 
+        continued = json.loads(run([*rust, "--resume-child", key, send_key]))
+        follow_up_turn = f"{child}/t:{follow_up['turn_id']}"
+        with mcp_connection([*mcp, "--mcp-child", key, "--mcp-child-send-turn", send_key], root, env) as (read, _, _):
+            catalog = {t["name"] for t in read("tools/list", {})["result"]["tools"]}
+            assert catalog == {"aw_system_describe", "aw_operations_get", "aw_jobs_get"}, catalog
+            denied = read("tools/call", {"name": "aw_jobs_get", "arguments": {"ref": target}})
+            assert denied.get("error") or denied["result"]["isError"], denied
+            result = tool(read, "aw_jobs_get", ref=follow_up_turn)["value"]
+            assert tool(read, "aw_operations_get", operation_key="read-only-send")["operation"] is None
+        assert continued["operation_ref"] == {"origin_agent_ref": origin, "operation_key": send_key}
+        assert continued["submission"] == follow_up and continued["turn"] == result["job"]
+        assert continued["admitted_harness"] == result["admitted_harness"] == selected
+        assert result["job"]["observation"]["result"]["answer"] == FOLLOW_UP_ANSWER
+
     with mcp_connection([aw, "mcp", "serve", "--stdio", "--mcp-profile", "inspect", *args, *same_session],
                         root, env, expect_resources=True) as (inspect, _, _):
         page = tool(inspect, "aw_agents_list", project_ref=origin.rsplit("/", 1)[0], limit=64)
         assert page["next_after"] is None, page
         assert sorted(a["agent_ref"] for a in page["agents"]) == sorted([origin, original["agent_ref"]]), page
-    assert provider.calls == 1
+    assert provider.calls == 2
 
 
 if __name__ == "__main__":
@@ -139,10 +205,11 @@ if __name__ == "__main__":
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aw-selected-child-") as directory, HTTPServer(("127.0.0.1", 0), ReviewerProvider) as provider:
         provider.calls = 0
+        provider.entered, provider.release = threading.Event(), threading.Event()
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         try:
             exercise(Path(directory), options.aw.resolve(), options.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("Recovered the prepared revision and one private child after both replies were lost. "
-          "Rust and MCP matched the first Turn and admitted digest. One fixture call.")
+    print("Rust and MCP recovered the prepared reviewer and its two distinct Turns after reply loss. "
+          "One child, two fixture calls, zero calls during replay or observation.")

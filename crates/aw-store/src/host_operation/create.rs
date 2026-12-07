@@ -267,37 +267,10 @@ fn publication_in(
         Some(CreateCustody::Publication) => {
             // Metadata-only creation has no external preparation. Its original
             // immutable publication fact and locator commit in the same transaction.
-            let mut query = db(connection.prepare(
-                "SELECT json_extract(data_json,'$.branch_id'),
-                        json_extract(data_json,'$.ref'),
-                        json_extract(data_json,'$.host_operation.fingerprint')
-                 FROM audit
-                 WHERE session_id=?1 AND action='agent.created'
-                   AND json_extract(data_json,'$.host_operation.request_id')=?2
-                 ORDER BY seq LIMIT 2",
+            let (reference, _) = published_child_in(connection, locator)?.ok_or(Error::Storage(
+                "host creation lost its original publication",
             ))?;
-            let rows = db(query.query_map(
-                params![locator.target_session, locator.request_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            ))?;
-            let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-            let [(branch, reference, fingerprint)] = rows.as_slice() else {
-                return Err(Error::Storage(
-                    "host creation lost or duplicated its original publication",
-                ));
-            };
-            if branch != &locator.target_branch || fingerprint != &locator.fingerprint {
-                return Err(Error::Storage(
-                    "host creation publication differs from its origin locator",
-                ));
-            }
-            (AgentCreateState::Applied, Some(reference.clone()), None)
+            (AgentCreateState::Applied, Some(reference), None)
         }
         None => return Err(Error::Storage("host creation has no original custody kind")),
     };
@@ -330,4 +303,36 @@ fn publication_in(
         },
         task,
     ))
+}
+
+/// The same immutable agent.created fact commits for both kinds of keyed creation.
+/// Retain its access and history origin when selecting a private child by key.
+pub(super) fn published_child_in(
+    connection: &Connection,
+    locator: &Locator,
+) -> Result<Option<(String, bool)>> {
+    let mut query = db(connection.prepare_cached(
+        "SELECT json_extract(data_json,'$.branch_id'), json_extract(data_json,'$.ref'),
+                json_extract(data_json,'$.host_operation.fingerprint'),
+                (json_extract(data_json,'$.access.mode') IS 'private'
+                 AND json_type(data_json,'$.from') IS 'null')
+         FROM audit WHERE session_id=?1 AND action='agent.created'
+           AND json_extract(data_json,'$.host_operation.request_id')=?2
+         ORDER BY seq LIMIT 2",
+    ))?;
+    let mut rows = db(query.query(params![locator.target_session, locator.request_id]))?;
+    let Some(row) = db(rows.next())? else {
+        return Ok(None);
+    };
+    let branch: String = db(row.get(0))?;
+    let reference: String = db(row.get(1))?;
+    let fingerprint: String = db(row.get(2))?;
+    let private = db(row.get(3))?;
+    if branch != locator.target_branch
+        || fingerprint != locator.fingerprint
+        || db(rows.next())?.is_some()
+    {
+        return Err(Error::Storage("invalid original Agent publication"));
+    }
+    Ok(Some((reference, private)))
 }

@@ -127,6 +127,91 @@ impl AgentExecutionOwner for OriginalOwner {
 }
 
 #[tokio::test]
+async fn selected_child_send_keeps_unknown_effect_after_original_owner_loses_reply() -> Result<()> {
+    let temp = private_temp()?;
+    let f = Fixture::new(&temp)?;
+    let origin = &f.run.origin;
+    let parent = f
+        .store
+        .agent_execution_binding(&f.caller, origin.as_str())?;
+    let create_key = OperationKey::new("private-child").unwrap();
+    let child = f.store.host_agent_create(
+        &f.caller,
+        origin.as_str(),
+        create_key.as_str(),
+        &aw_store::AgentCreateContext {
+            current_project_ref: origin.project_ref().into(),
+            current_agent_ref: Some(origin.as_str().into()),
+            binding: f.store.session(&f.caller, parent.session_id())?.binding,
+            auto_sandbox_ref: None,
+            request_id: None,
+            execution_site: "local".into(),
+        },
+        Default::default(),
+    )?;
+    let bound = f
+        .store
+        .agent_execution_binding(&f.caller, &child.canonical_ref)?;
+    let site = Site {
+        session: bound.session_id().into(),
+        branch: bound.branch_id().into(),
+        target: child.canonical_ref,
+    };
+    let actor = aw_store::stable_user_principal(&f.store.current_user(&f.caller)?.user_id)?;
+    let (agent, owner, _) = native::install(
+        &f.store,
+        &actor,
+        &site,
+        Arc::new(publication::channel(INITIAL).0),
+        Behavior::Immediate,
+    )?;
+    f.router
+        .register_live_owner(&site.target, owner.clone(), agent.tool_binding_authority())?;
+    let lossy = Control::new(
+        Service::from_store(f.store.clone()),
+        f.caller.clone(),
+        origin.as_str().into(),
+        origin.project_ref().into(),
+        Arc::new(LostSendReply(f.router.clone())),
+    )?;
+    let send = || {
+        request(
+            "child-send",
+            Call::AgentsSend(SendTextRequest {
+                agent_ref: AgentRef::new(&site.target).unwrap(),
+                text: "follow-up".into(),
+                expected_revision: None,
+            }),
+            Some("lost-follow-up"),
+        )
+    };
+    assert!(matches!(
+        lossy.dispatch_child_send(send(), &create_key).outcome,
+        Outcome::Error(error) if error.code == ErrorCode::Unavailable && error.effect_state == EffectState::Unknown
+    ));
+    f.router.clear_live_owner(&site.target)?;
+    let Some(HostOperationReceipt::Send {
+        agent_ref,
+        receipt: original,
+    }) = f
+        .store
+        .host_operation_get(&f.caller, origin.as_str(), "lost-follow-up")?
+    else {
+        panic!("accepted send lost its operation")
+    };
+    assert_eq!(agent_ref, site.target);
+    let receipt = f.control.dispatch_child_send(send(), &create_key);
+    let ResultValue::AgentsSend(replay) = result(&receipt) else {
+        panic!("expected send receipt")
+    };
+    assert_eq!(replay, &aw_control::InputSubmission::from(original));
+    let queue = owner.queue_list()?;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(replay.request_id, queue[0].request.request_id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn lost_reply_reopens_original_member_but_not_matching_ordinary_send() -> Result<()> {
     let temp = private_temp()?;
     let (run, spec) = {

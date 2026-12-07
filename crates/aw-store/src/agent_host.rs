@@ -2405,16 +2405,27 @@ mod tests {
              CREATE TRIGGER no_adoption BEFORE INSERT ON audit WHEN NEW.action='harness.bound'
              BEGIN SELECT RAISE(ABORT,'unexpected harness adoption'); END;",
         ).unwrap();
-        for (key, from) in [("fresh", None), ("fork", Some(origin.clone()))] {
+        for (key, from, access) in [
+            ("fresh", None, AgentCreateAccess::Private),
+            ("fork", Some(origin.clone()), AgentCreateAccess::Private),
+            ("custom", None, AgentCreateAccess::Custom(Vec::new())),
+        ] {
             let request = AgentCreateRequest {
                 harness_revision: Some(candidate.revision.clone()),
                 from,
+                access,
                 task: Some("pending".into()),
                 ..Default::default()
             };
             let create =
                 || store.host_agent_create(&actor, &origin, key, &context, request.clone());
             let child = create().unwrap();
+            let selection = store.created_child(&actor, &origin, &key.parse().unwrap());
+            if key == "fresh" {
+                assert_eq!(selection.unwrap().as_str(), child.canonical_ref);
+            } else {
+                assert!(matches!(selection, Err(Error::Denied(_))));
+            }
             let pin = store
                 .host_harness_binding(&actor, &origin, &child.canonical_ref)
                 .unwrap()
