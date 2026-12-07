@@ -18,6 +18,16 @@ The adapter connects to the existing private same-user socket. The owner keeps t
 
 Inspect can look up a source registration, subscription, cancellation, stdin or ACK receipt by its original operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. With Agent observation selected, Inspect also exposes the bound Agent’s Job snapshot as a resource. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
 
+### Page the bound Agent's Turn history
+
+Start the owner with `--server-control --server-control-turn-history`. Select history on an Inspect or Work connection.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn-history "$origin"
+```
+
+Call `aw_jobs_list` with `{"scope":"turns","ref":"<bound Agent>","limit":16}`. Resume a saved `next_cursor` as `cursor` on that live owner. The first page fixes which Turns can appear. A fresh listing includes later admissions. For a listed Turn’s status or original harness selection, enable Turn observation on the owner and select its exact ref with `--mcp-turn`. When finite child listing is available, the same tool’s schema also accepts the finite Turn request. [Runnable workflow](../../examples/sdk-client/README.md#page-the-bound-agents-turn-history)
+
 ### Discover the bound Agent’s active Turn
 
 Start the owner with `--server-control --server-control-agent` and select its Agent snapshot on an Inspect or Work attachment.
@@ -350,7 +360,7 @@ Its returned Job ref is accepted by `aw_jobs_get` and `aw_jobs_cancel`.
 | `aw_harnesses_get` | `harnesses.get` | Read immutable candidate |
 | `aw_harnesses_diff` | `harnesses.diff` | Read semantic difference |
 | `aw_harnesses_activate` | `harnesses.activate` | Operation key and expected binding; requires a bound activator |
-| `aw_jobs_list` | `jobs.list` | Read direct published finite Jobs of an exact Turn. Supply `ref`, `limit` (1–64) and an optional continuation `cursor`. |
+| `aw_jobs_list` | `jobs.list` | Read direct published finite Jobs of an exact Turn or, on a history-selected attachment, the bound Agent’s Turn refs with `scope: "turns"`. Supply `ref`, `limit` (1–64) and an optional `cursor`. |
 | `aw_jobs_get` | `jobs.get` | Read |
 | `aw_jobs_read` | `jobs.read` | Read a page of `stdout`, `stderr` or `result` for a Process or Graph node. UTF-8 is the default. Use the advertised base64 encoding for arbitrary bytes. Supply `ref`, `view`, a decimal byte `offset` and a byte `limit` (1–16384). |
 | `aw_jobs_send` | `jobs.send` | Keyed UTF-8 text or EOF for an interactive Process or Graph node. |

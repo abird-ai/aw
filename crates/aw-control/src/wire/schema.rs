@@ -110,6 +110,33 @@ pub(crate) fn selected_job_ref<'a>(
     }
 }
 
+/// Method-level discovery predates Agent timelines. A selecting adapter supplies the
+/// one Agent it may list. The catalog can describe the complete canonical contract.
+pub(crate) fn list_schema(children: bool, agent: Option<Value>) -> Value {
+    let Some(agent) = agent else {
+        let mut schema = input_schema::<ListChildrenRequest>();
+        if !children {
+            schema["properties"]["ref"] = Value::Bool(false);
+        }
+        return schema;
+    };
+    let mut schema = input_schema::<ListTurnsRequest>();
+    if children {
+        let turn = TurnRef::json_schema(&mut SchemaGenerator::default()).to_value();
+        schema["required"]
+            .as_array_mut()
+            .expect("required page fields")
+            .retain(|field| field != "scope");
+        schema["properties"]["ref"] = serde_json::json!({"anyOf":[turn, agent]});
+        schema["if"] = serde_json::json!({"required":["scope"]});
+        schema["then"] = serde_json::json!({"properties":{"ref":agent}});
+        schema["else"] = serde_json::json!({"properties":{"ref":turn}});
+    } else {
+        schema["properties"]["ref"] = agent;
+    }
+    schema
+}
+
 pub(crate) fn stream_read_schema(for_ack: bool, binary: bool) -> Value {
     let mut schema = input_schema::<ReadStreamRequest>();
     if binary {
@@ -167,7 +194,10 @@ impl Method {
             Self::AgentsAccessList => input_schema::<ListAgentAccessRequest>(),
             Self::AgentsAccessSet => input_schema::<SetAgentAccessRequest>(),
             Self::AgentsSend => input_schema::<SendTextRequest>(),
-            Self::JobsList => input_schema::<ListChildrenRequest>(),
+            Self::JobsList => list_schema(
+                true,
+                Some(AgentRef::json_schema(&mut SchemaGenerator::default()).to_value()),
+            ),
             Self::JobsGet => input_schema::<GetJobRequest>(),
             Self::JobsSend => process_send_schema(),
             Self::JobsRead => stream_read_schema(true, true),
@@ -191,6 +221,9 @@ impl Method {
     /// Input schema supported by method-level discovery. A bound exporter with
     /// the original finite cancellation capability can offer the full cancel schema.
     pub fn params_schema_for(self, capabilities: &Capabilities) -> Value {
+        if self == Self::JobsList {
+            return list_schema(true, None);
+        }
         if self == Self::JobsRead {
             return stream_read_schema(capabilities.supports(Self::JobsAck), false);
         }
@@ -236,7 +269,11 @@ impl Method {
             Self::AgentsList => output_schema::<AgentPage>(),
             Self::AgentsAccessList => output_schema::<AgentAccessView>(),
             Self::AgentsSend => output_schema::<InputSubmission>(),
-            Self::JobsList => output_schema::<TurnChildren>(),
+            Self::JobsList => {
+                let mut schema = output_schema::<JobListPage>();
+                schema["type"] = "object".into();
+                schema
+            }
             Self::JobsGet => output_schema::<JobSnapshot>(),
             Self::JobsSend => {
                 let mut schema = output_schema::<OperationReceipt<SendReceipt>>();

@@ -62,6 +62,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             method,
             &live,
             FiniteExports {
+                list: true,
                 cancel: true,
                 binary_read: true,
                 ..Default::default()
@@ -468,6 +469,43 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
 
     let selected_turn = aw_control::TurnRef::new(turn).unwrap();
     let bound_agent = aw_control::AgentRef::new(selected_turn.agent_ref()).unwrap();
+    for (list, history) in [(true, false), (false, true), (true, true)] {
+        let tool = tool_definition(
+            Method::JobsList,
+            &live,
+            FiniteExports {
+                attached: true,
+                list,
+                ..Default::default()
+            },
+            AttachedExports {
+                history_agent: history.then_some(&bound_agent),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, _, schema) = crate::offered(&tool, "aw").unwrap();
+        let output = json!(tool.output_schema.unwrap());
+        assert_eq!(output["type"], "object");
+        let result = jsonschema::draft202012::new(&output).unwrap();
+        assert_eq!(
+            result.is_valid(&json!({"turn": turn, "after": null, "limit": 1, "children": [], "next_cursor": null})),
+            list
+        );
+        assert_eq!(
+            result.is_valid(&json!({"agent": bound_agent, "after": null, "limit": 1, "turns": [turn], "next_cursor": null})),
+            history
+        );
+        assert_eq!(schema.is_valid(&json!({"ref":turn,"limit":1})), list);
+        assert_eq!(
+            schema.is_valid(&json!({"ref":bound_agent,"scope":"turns","limit":1})),
+            history
+        );
+        assert!(!schema.is_valid(&json!({"ref":bound_agent,"limit":1})));
+        assert!(!schema.is_valid(&json!({"ref":turn,"scope":"turns","limit":1})));
+        assert!(!schema
+            .is_valid(&json!({"ref":"/d:local/i:alice/p:repo/a:other","scope":"turns","limit":1})));
+    }
     let selected = aw_control::SourceJobRef::new(source["ref"].as_str().unwrap()).unwrap();
     let alarm_ref =
         aw_control::SourceJobRef::new(format!("{turn}/j:src_{}", "c".repeat(32))).unwrap();

@@ -1000,6 +1000,7 @@ pub struct LocalControlOptions {
     observe_alarms: bool,
     observe_turns: bool,
     observe_agent: bool,
+    turn_history: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1031,6 +1032,12 @@ impl LocalControlOptions {
     /// Allow jobs.get on the socket's bound Agent, including its visible active Turn.
     pub fn with_agent_observation(mut self, enabled: bool) -> Self {
         self.observe_agent = enabled;
+        self
+    }
+
+    /// Allow fixed-cut Turn history pages for this socket's bound Agent.
+    pub fn with_turn_history(mut self, enabled: bool) -> Self {
+        self.turn_history = enabled;
         self
     }
 
@@ -1187,10 +1194,12 @@ where
                 "local Control must belong to this Store, Unix principal and Agent",
             ))?;
         let cancel = selection.methods.writes.cancel;
-        let mut control = Arc::unwrap_or_clone(control).with_source_cancellation_limited_to(
-            cancel && selection.methods.watch_events,
-            cancel && selection.observe_alarms,
-        );
+        let mut control = Arc::unwrap_or_clone(control)
+            .with_source_cancellation_limited_to(
+                cancel && selection.methods.watch_events,
+                cancel && selection.observe_alarms,
+            )
+            .with_turn_history(selection.turn_history);
         if selection.subscribe_watch {
             control = control.with_directory_watch_subscriptions();
         }

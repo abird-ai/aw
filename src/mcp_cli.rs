@@ -37,6 +37,9 @@ pub(crate) enum Action {
         /// Allow jobs.get on the bound Agent to discover its running Turn.
         #[arg(long = "mcp-observe-agent")]
         observe_agent: bool,
+        /// List Turn history for this exact bound Agent.
+        #[arg(long = "mcp-turn-history")]
+        turn_history: bool,
         /// Select one existing Turn for jobs.get and, with the jobs.cancel Work write, cancellation.
         #[arg(long = "mcp-turn", value_name = "TURN_REF")]
         turn: Option<aw_control::TurnRef>,

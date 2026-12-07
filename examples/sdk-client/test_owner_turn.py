@@ -92,6 +92,8 @@ def exercise(root, aw, consumer, provider):
         first, = json.loads(run([*attach, "--attach-snapshot"]))["turns"]
         sibling = f"{origin}/t:{first['id']}"
         mcp = [aw, "mcp", "attach", "--stdio", "--server-socket", socket, origin]
+        run([*mcp, "--mcp-turn-history"], ok=False)
+        run([consumer, socket, origin, "--turn-history", "1"], ok=False)
         inspect = [*mcp, "--mcp-turn"]
         run([*inspect, f"{origin}-other/t:1"], ok=False)
         run([*inspect, f"{origin}/t:{int(first['id']) + 100}"], ok=False)
@@ -167,7 +169,7 @@ def exercise(root, aw, consumer, provider):
 
         next_session = json.loads(run([*attach, "--attach-snapshot"]))["saved"]["session_id"]
 
-    with owner_profile("jobs.cancel", "--session-id", next_session) as origin:
+    with owner_profile("jobs.cancel", "--server-control-turn-history", "--session-id", next_session) as origin:
         inspect = [aw, "mcp", "attach", "--stdio", "--server-socket", socket, origin]
         work = [*inspect, "--mcp-profile", "work", "--mcp-writes", "jobs.cancel"]
 
@@ -236,6 +238,15 @@ def exercise(root, aw, consumer, provider):
             observation = completed["value"]["job"]["observation"]
             assert observation["status"] == "completed" and observation["result"]["answer"] == "Job started.", observation
 
+        # This new client saw neither Turn run. Save a page before a new admission.
+        page = rust(origin, "--turn-history", "1")
+        assert page["agent"] == origin and page["turns"] == [second] and page["after"] is None, page
+        cursor = page["next_cursor"]
+        assert cursor
+
+        def list_turns(ref, limit, **args):
+            return {"name": "aw_jobs_list", "arguments": {"scope": "turns", "ref": ref, "limit": limit, **args}}
+
         with parked(5, "Hold a Turn for the Rust client.") as (submit, _):
             third = rust(origin, "--active-turn")
             assert third and third not in (first, second)
@@ -246,8 +257,27 @@ def exercise(root, aw, consumer, provider):
             assert rust(third, "--receipt", "rust-stop") == applied
             after = rust(third, before["version"])
             assert after["value"]["job"]["observation"]["status"] == "cancelled", after
-    with owner_profile("none", "--session-id", next_session) as reopened:
+
+        with mcp_connection([*inspect, "--mcp-turn-history"], root, env) as (read, _, _):
+            tools = {t["name"] for t in read("tools/list", {})["result"]["tools"]}
+            assert "aw_jobs_list" in tools and {"aw_jobs_get", "aw_jobs_cancel"}.isdisjoint(tools), tools
+            children = {"name": "aw_jobs_list", "arguments": {"ref": second, "limit": 1}}
+            for outside in (list_turns(origin + "-other", 1), children):
+                denied = read("tools/call", outside)["result"]
+                assert denied["isError"] and denied["structuredContent"]["code"] == "unsupported", denied
+            resumed = read("tools/call", list_turns(origin, 8, cursor=cursor))["result"]["structuredContent"]
+            assert resumed["turns"] == [first] and resumed["after"] == cursor and resumed["next_cursor"] is None, resumed
+            current = read("tools/call", list_turns(origin, 8))["result"]["structuredContent"]
+            assert current["turns"] == [third, second, first], current
+        recovered = current["turns"][1]
+        with mcp_connection([*inspect, "--mcp-turn", recovered], root, env) as (read, _, _):
+            assert "aw_jobs_list" not in {t["name"] for t in read("tools/list", {})["result"]["tools"]}
+            observed = read("tools/call", get(recovered))["result"]["structuredContent"]
+            assert observed["value"]["job"]["observation"]["result"]["answer"] == "Job started.", observed
+    with owner_profile("none", "--server-control-turn-history", "--session-id", next_session) as reopened:
         assert reopened == origin and rust(origin, "--active-turn") is None
+        run([consumer, socket, origin, "--turn-history", "8", cursor], ok=False)
+        assert rust(origin, "--turn-history", "8")["turns"] == [third, second, first]
         assert rust(first, "--receipt", "first-stop") == receipt
         assert rust(third, "--receipt", "rust-stop") == applied
         with mcp_connection([*inspect, "--mcp-turn", third], root, env) as (read, _, _):
@@ -269,4 +299,4 @@ if __name__ == "__main__":
             exercise(Path(directory), args.aw.resolve(), args.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock Rust and MCP discovered journaled foreground Turns, observed admission and settlement, and preserved exact cancellation custody")
+    print("stock Rust and MCP discovered active and missed Turns, resumed a fixed history page, and preserved exact cancellation custody")

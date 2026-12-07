@@ -32,6 +32,7 @@ pub(super) struct Projection {
     alarm_jobs: bool,
     turn_jobs: bool,
     agent_job: bool,
+    turn_history: bool,
 }
 
 impl Projection {
@@ -39,13 +40,19 @@ impl Projection {
         owner: LocalControlOptions,
         accepted: Option<protocol::ControlProfile>,
     ) -> Self {
-        let job_targets = matches!(accepted, Some(protocol::ControlProfile::JobTargets));
+        let job_targets = matches!(
+            accepted,
+            Some(protocol::ControlProfile::JobTargets | protocol::ControlProfile::TurnTimeline)
+        );
+        let turn_history =
+            owner.turn_history && accepted == Some(protocol::ControlProfile::TurnTimeline);
         Self {
             owner,
             watch_jobs: job_targets && owner.methods.watch_events,
             alarm_jobs: job_targets && owner.observe_alarms,
             turn_jobs: job_targets && owner.observe_turns,
             agent_job: job_targets && owner.observe_agent,
+            turn_history,
         }
     }
 }
@@ -63,6 +70,8 @@ pub(super) struct Capabilities {
     jobs_cancel_alarm: bool,
     jobs_turn_observation: bool,
     jobs_get_agent: bool,
+    jobs_list_finite: bool,
+    jobs_list_turns: bool,
     jobs_cancel_turn: bool,
     jobs_cancel_finite: bool,
 }
@@ -85,6 +94,13 @@ impl Capabilities {
                 && control.supports_finite_binary_read(),
             jobs_watch_lifecycle: projection.watch_jobs && watch_events,
             jobs_alarm_lifecycle: projection.alarm_jobs && clock,
+            // On a history-enabled owner the shared method bit can denote either page.
+            jobs_list_finite: if projection.owner.turn_history {
+                control.supports_finite_list()
+            } else {
+                description.capabilities.supports(Method::JobsList)
+            },
+            jobs_list_turns: projection.turn_history && control.supports_turn_timeline(),
             jobs_get_agent: projection.agent_job
                 && description.capabilities.supports(Method::JobsGet),
             jobs_turn_observation: projection.turn_jobs
@@ -326,6 +342,7 @@ async fn dispatch(
                 && sub.subject.file_change_source().is_some()
         }
         call if !projection.owner.methods.writes.allows_call(call) => false,
+        Call::JobsListTurns(list) => projection.turn_history && list.agent == *origin,
         Call::JobsGet(get) => bound_read || matches!(get.target, JobTarget::Finite(_)),
         Call::JobsCancel(cancel) => match &cancel.target {
             CancellableJobRef::Source(_) => projection.watch_jobs || projection.alarm_jobs,
@@ -416,16 +433,17 @@ async fn dispatch(
             let mut response = control.dispatch(request);
             if let Outcome::Result(ResultValue::SystemDescribe(description)) = &mut response.outcome
             {
-                // Generic get/cancel may describe Turn or Source support without a finite owner.
-                let finite_get = description.capabilities.supports(Method::JobsList);
                 let capabilities = Capabilities::for_owner(control, description, projection);
                 let watch = capabilities.jobs_watch_lifecycle;
                 description.capabilities.methods.retain(|name| {
                     METHODS.iter().any(|method| {
                         name == method.as_str()
                             && match method {
+                                Method::JobsList => {
+                                    capabilities.jobs_list_finite || capabilities.jobs_list_turns
+                                }
                                 Method::JobsGet => {
-                                    finite_get
+                                    capabilities.jobs_list_finite
                                         || watch
                                         || capabilities.jobs_alarm_lifecycle
                                         || capabilities.jobs_get_agent

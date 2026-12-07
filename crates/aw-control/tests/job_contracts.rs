@@ -406,6 +406,68 @@ fn jobs_list_response_binds_turn_range_and_original_continuation() {
 }
 
 #[test]
+fn turn_timeline_preserves_list_scope_and_correlates_the_owners_page() {
+    use aw_control::{decode_request, decode_response};
+    let agent = "/d:d/i:i/p:p/a:a";
+    let turn = format!("{agent}/t:17");
+    let params = json!({"scope":"turns","ref":agent,"cursor":"start","limit":2});
+    let request = |args| {
+        let frame = json!({"v":2,"id":"list","method":"jobs.list","params":args});
+        decode_request(&serde_json::to_vec(&frame).unwrap())
+    };
+    let query = request(params.clone()).unwrap();
+    assert!(
+        matches!(&query.call, Call::JobsListTurns(q) if matches!(q.params().unwrap(),
+        JobParams::List { reference: Some(r), scope: Some(ListScope::Turns), .. } if r == agent))
+    );
+    assert_eq!(serde_json::to_value(&query).unwrap()["params"], params);
+    let Call::JobsListTurns(typed) = &query.call else {
+        unreachable!()
+    };
+    assert_eq!(serde_json::to_value(typed).unwrap(), params);
+    for args in [
+        json!({"ref":agent,"limit":2}),
+        json!({"ref":agent,"scope":null,"limit":2}),
+        json!({"ref":agent,"scope":{"turns":null},"limit":2}),
+        json!({"ref":turn,"scope":"turns","limit":2}),
+        json!({"ref":agent,"scope":"turns","limit":0}),
+        json!({"ref":agent,"scope":"turns","limit":65}),
+    ] {
+        assert!(request(args).is_err());
+    }
+    let result = |page| {
+        decode_response(
+            &serde_json::to_vec(
+                &json!({"v":2,"id":"list","result":{"method":"jobs.list","value":page}}),
+            )
+            .unwrap(),
+        )
+    };
+    let page = json!({"agent":agent,"turns":[turn],"after":"start","limit":2,"next_cursor":"more"});
+    let response = result(page.clone()).unwrap();
+    assert!(response.validate_for(&query).is_ok());
+    let children = request(json!({"ref":turn,"limit":2})).unwrap();
+    assert!(response.validate_for(&children).is_err());
+    let old = json!({"turn":turn,"children":[],"after":null,"limit":2,"next_cursor":null});
+    assert!(result(old).unwrap().validate_for(&query).is_err());
+    for (field, bad) in [
+        ("agent", json!("/d:d/i:i/p:p/a:sibling")),
+        ("turns", json!([turn, turn])),
+        ("turns", json!(["/d:d/i:i/p:p/a:sibling/t:17"])),
+        ("after", json!("different")),
+        ("limit", json!(1)),
+        ("next_cursor", json!("start")),
+    ] {
+        let mut wrong = page.clone();
+        wrong[field] = bad;
+        assert!(
+            result(wrong).and_then(|r| r.validate_for(&query)).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn stream_pages_bind_the_request_and_preserve_exact_utf8_byte_offsets() {
     use aw_control::{decode_request, decode_response, Capabilities};
 

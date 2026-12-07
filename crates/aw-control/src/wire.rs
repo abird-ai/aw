@@ -49,9 +49,9 @@ use crate::events::{
 };
 pub use crate::finite_job::{FiniteJobKind, FiniteJobState};
 pub use crate::job_contracts::payload::{
-    AckBoundary, AckNodeRequest, AckReceipt, BinaryStreamPage, FiniteRef, ListChildrenRequest,
-    ProcessInput, ProcessInputKind, ReadStreamRequest, SendJobRequest, SendReceipt, Stream,
-    StreamPage, StreamReadPage, TurnChildren,
+    AckBoundary, AckNodeRequest, AckReceipt, AgentTurns, BinaryStreamPage, FiniteRef, JobListPage,
+    ListChildrenRequest, ListTurnsRequest, ProcessInput, ProcessInputKind, ReadStreamRequest,
+    SendJobRequest, SendReceipt, Stream, StreamPage, StreamReadPage, TurnChildren,
 };
 pub use crate::job_contracts::Encoding as StreamEncoding;
 use crate::sources::{AlarmRequest, SourceCondition, SourceJobRegistration, WatchFileRequest};
@@ -560,6 +560,7 @@ pub enum Call {
     AgentsAccessSet(SetAgentAccessRequest),
     AgentsSend(SendTextRequest),
     JobsList(ListChildrenRequest),
+    JobsListTurns(ListTurnsRequest),
     JobsGet(GetJobRequest),
     JobsSend(SendJobRequest),
     JobsRead(ReadStreamRequest),
@@ -586,6 +587,13 @@ pub enum Call {
     HarnessesDiff(DiffHarnessRequest),
     HarnessesActivate(ActivateHarnessRequest),
 }
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ListParams {
+    Children(ListChildrenRequest),
+    Turns(ListTurnsRequest),
+}
+
 /// Keep the existing Rust page request and strict wire fields for both read profiles.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -642,7 +650,10 @@ impl Call {
             Method::AgentsAccessList => Self::AgentsAccessList(serde_json::from_str(params)?),
             Method::AgentsAccessSet => Self::AgentsAccessSet(serde_json::from_str(params)?),
             Method::AgentsSend => Self::AgentsSend(serde_json::from_str(params)?),
-            Method::JobsList => Self::JobsList(serde_json::from_str(params)?),
+            Method::JobsList => match serde_json::from_str(params)? {
+                ListParams::Children(request) => Self::JobsList(request),
+                ListParams::Turns(request) => Self::JobsListTurns(request),
+            },
             Method::JobsGet => Self::JobsGet(serde_json::from_str(params)?),
             Method::JobsSend => Self::JobsSend(serde_json::from_str(params)?),
             Method::JobsRead => {
@@ -707,7 +718,7 @@ impl Call {
             Self::AgentsAccessList(_) => Method::AgentsAccessList,
             Self::AgentsAccessSet(_) => Method::AgentsAccessSet,
             Self::AgentsSend(_) => Method::AgentsSend,
-            Self::JobsList(_) => Method::JobsList,
+            Self::JobsList(_) | Self::JobsListTurns(_) => Method::JobsList,
             Self::JobsGet(_) => Method::JobsGet,
             Self::JobsSend(_) => Method::JobsSend,
             Self::JobsRead(_) | Self::JobsReadDelivery(_) | Self::JobsReadBinary { .. } => {
@@ -798,6 +809,7 @@ impl Call {
                 positive_optional(request.expected_revision)
             }
             Self::JobsList(request) => request.params().map(|_| ()),
+            Self::JobsListTurns(request) => request.params().map(|_| ()),
             Self::JobsGet(request) => request.validate(),
             Self::JobsSend(request @ SendJobRequest::Process { .. }) => {
                 request.params().map(|_| ())
@@ -879,6 +891,7 @@ impl Serialize for Request {
             Call::AgentsAccessSet(params) => output.serialize_field("params", params)?,
             Call::AgentsSend(params) => output.serialize_field("params", params)?,
             Call::JobsList(params) => output.serialize_field("params", params)?,
+            Call::JobsListTurns(params) => output.serialize_field("params", params)?,
             Call::JobsGet(params) => output.serialize_field("params", params)?,
             Call::JobsSend(params) => output.serialize_field("params", params)?,
             Call::JobsRead(params) => output.serialize_field("params", params)?,
@@ -1781,7 +1794,7 @@ pub enum ResultValue {
     #[serde(rename = "agents.send")]
     AgentsSend(InputSubmission),
     #[serde(rename = "jobs.list")]
-    JobsList(TurnChildren),
+    JobsList(JobListPage),
     #[serde(rename = "jobs.get")]
     JobsGet(JobSnapshot),
     #[serde(rename = "jobs.read")]
@@ -2112,7 +2125,16 @@ impl Response {
                         "control Agent access result differs from requested target",
                     ));
                 }
-                (Call::JobsList(request), ResultValue::JobsList(value)) => {
+                (Call::JobsListTurns(request), ResultValue::JobsList(JobListPage::Turns(page))) => {
+                    page.validate_for(request)?;
+                }
+                (Call::JobsList(_), ResultValue::JobsList(JobListPage::Turns(_)))
+                | (Call::JobsListTurns(_), ResultValue::JobsList(JobListPage::Children(_))) => {
+                    return Err(ValidationError(
+                        "Jobs page differs from requested list scope",
+                    ));
+                }
+                (Call::JobsList(request), ResultValue::JobsList(JobListPage::Children(value))) => {
                     value.validate_range(
                         request.turn.as_str(),
                         request.cursor.as_deref(),

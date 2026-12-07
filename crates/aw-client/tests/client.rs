@@ -377,7 +377,11 @@ async fn verified_peer_handshake_and_snapshot() {
 }
 #[tokio::test]
 async fn control_upgrade_rejects_a_different_origin_before_exposing_the_stream() {
-    for profile in [None, Some(ControlProfile::JobTargets)] {
+    for profile in [
+        None,
+        Some(ControlProfile::JobTargets),
+        Some(ControlProfile::TurnTimeline),
+    ] {
         reject_changed_control_origin(profile).await;
     }
 }
@@ -396,6 +400,9 @@ async fn reject_changed_control_origin(profile: Option<ControlProfile>) {
         h.capabilities.push(CONTROL_V2.into());
         if profile.is_some() {
             h.capabilities.push(CONTROL_JOB_TARGETS.into());
+            if profile == Some(ControlProfile::TurnTimeline) {
+                h.capabilities.push(CONTROL_TURN_TIMELINE.into());
+            }
         }
         reply_hello(&mut socket, &mut reader, h).await;
         let request: Request = reader

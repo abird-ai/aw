@@ -1,4 +1,4 @@
-//! Bridge between the render-only Jobs draft and the Store's consumed proof.
+//! Turn listing through the Store’s original history owner and fixed-cut pager.
 use super::{
     AgentExecutionBinding, AgentJobListRequest, AgentListHost, Error, Outcome, Result, Router,
     ToolContext,
@@ -6,6 +6,89 @@ use super::{
 use aw_store::{PreparedTurnTimeline, TurnPageDecision, TurnStatus, TurnTimelineStatus};
 use aw_tools_adapter::agent_jobs::TurnListDraft;
 use std::fmt::Write;
+
+const UNAVAILABLE: Error = Error::Denied("Turn timeline unavailable");
+
+pub(super) fn bound_owner(
+    router: &Router,
+    store: &aw_store::SessionStore,
+    context: aw_host::service::CallContext<'_>,
+) -> Result<(super::LiveOwner, AgentExecutionBinding, [u8; 32])> {
+    let caller = context.caller();
+    let origin = context.current_agent_ref();
+    if !router.supports_host_finite_jobs(store, caller) {
+        return Err(UNAVAILABLE);
+    }
+    let live = router.live_owner(origin)?;
+    if live.owner.bound_peer_scope().0 != caller
+        || !live.owner.supports_list_tools(&live.wake_authority)
+    {
+        return Err(UNAVAILABLE);
+    }
+    let binding = router.service_binding(origin, &live.owner)?;
+    live.owner.verify_rpc_state()?;
+    let registration = live.registration_id()?;
+    Ok((live, binding, registration))
+}
+
+/// Exact references fit in the bounded Control page. Its single Store read
+/// therefore authorizes the whole result, including the continuation or EOF.
+pub(super) fn list_bound(
+    router: &Router,
+    store: &aw_store::SessionStore,
+    context: aw_host::service::CallContext<'_>,
+    request: &aw_control::ListTurnsRequest,
+    stop: &aw_agent_core::CancellationToken,
+) -> Result<aw_control::AgentTurns> {
+    if stop.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    request.params().map_err(|_| UNAVAILABLE)?;
+    if request.agent.as_str() != context.current_agent_ref() {
+        return Err(UNAVAILABLE);
+    }
+    let (live, binding, registration) =
+        bound_owner(router, store, context).map_err(|_| UNAVAILABLE)?;
+    let page = router
+        .root_pages
+        .turn_timeline_page(
+            store,
+            context.caller(),
+            &binding,
+            None,
+            AgentJobListRequest {
+                limit: usize::from(request.limit),
+                cursor: request.cursor.clone(),
+                authority_fingerprint: registration,
+            },
+            Some(live.owner.bound_peer_scope().4),
+            stop,
+        )
+        .map_err(|e| {
+            if matches!(e, Error::Cancelled) {
+                e
+            } else {
+                UNAVAILABLE
+            }
+        })?;
+    let turns = page
+        .items
+        .into_iter()
+        .map(|item| aw_control::TurnRef::new(item.reference).map_err(|_| UNAVAILABLE))
+        .collect::<Result<Vec<_>>>()?;
+    // Replacement may race the Store read, even with the identical Service.
+    live.registration_id().map_err(|_| UNAVAILABLE)?;
+    if stop.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(aw_control::AgentTurns {
+        agent: request.agent.clone(),
+        after: request.cursor.clone(),
+        limit: request.limit,
+        turns,
+        next_cursor: page.next_cursor,
+    })
+}
 
 struct Draft {
     router: Router,

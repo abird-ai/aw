@@ -4,7 +4,7 @@
 //! Unsupported selectors and committed-but-unavailable/unknown outcomes are not
 //! empty successes. Existing exact-Turn get/cancel keep their original v2 results.
 //!
-//! List: direct children of one canonical Turn, explicit limit ≤64. Read: one
+//! List: direct finite children of one Turn, or visible Turns of one Agent, with an explicit limit ≤64. Read: one
 //! named stream on a canonical Process root or finite Node, explicit absolute offset and limit ≤16 KiB,
 //! immediate UTF-8 text or explicitly selected binary bytes. Agent send: queue text; finite send: auto stdin/EOF.
 //! ACK: named-stream Through or all-stream Finish on one canonical Node.
@@ -74,6 +74,99 @@ impl FiniteRef {
     }
 }
 
+/// Exact destination Turn refs in the original owner's fixed timeline order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AgentTurns {
+    pub agent: AgentRef,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 512), regex(pattern = CURSOR_PATTERN)))]
+    pub after: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 64)))]
+    pub limit: u16,
+    #[cfg_attr(feature = "schema", schemars(length(max = 64)))]
+    pub turns: Vec<TurnRef>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 512), regex(pattern = CURSOR_PATTERN)))]
+    pub next_cursor: Option<String>,
+}
+
+impl AgentTurns {
+    fn validate(&self) -> Result<(), ValidationError> {
+        validate_page(
+            self.after.as_deref(),
+            self.limit,
+            self.turns.len(),
+            self.next_cursor.as_deref(),
+        )?;
+        let mut seen = HashSet::with_capacity(self.turns.len());
+        for turn in &self.turns {
+            if turn.agent_ref() != self.agent.as_str() || !seen.insert(turn.turn_id()) {
+                return Err(ValidationError("expected unique Turns of the listed Agent"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_for(&self, request: &ListTurnsRequest) -> Result<(), ValidationError> {
+        if self.agent != request.agent
+            || self.after != request.cursor
+            || self.limit != request.limit
+        {
+            return Err(ValidationError(
+                "Agent Turn page differs from requested range",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_page(
+    after: Option<&str>,
+    limit: u16,
+    size: usize,
+    next: Option<&str>,
+) -> Result<(), ValidationError> {
+    validate_page_request(after, limit)?;
+    if size > usize::from(limit)
+        || next.is_some_and(|cursor| !valid_cursor(cursor) || after == Some(cursor))
+    {
+        return Err(ValidationError("invalid Jobs page size or continuation"));
+    }
+    Ok(())
+}
+
+/// The two disjoint success shapes of jobs.list. The original children page retains its encoding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum JobListPage {
+    Children(TurnChildren),
+    Turns(AgentTurns),
+}
+
+impl JobListPage {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::Children(page) => page.validate(),
+            Self::Turns(page) => page.validate(),
+        }
+    }
+}
+
+impl From<TurnChildren> for JobListPage {
+    fn from(page: TurnChildren) -> Self {
+        Self::Children(page)
+    }
+}
+
+impl From<AgentTurns> for JobListPage {
+    fn from(page: AgentTurns) -> Self {
+        Self::Turns(page)
+    }
+}
+
 /// Direct finite Job identities only. The opaque next cursor is the original
 /// owner's fitted continuation; it conveys neither membership nor authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,20 +195,12 @@ pub struct TurnChildren {
 
 impl TurnChildren {
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
-        let limit = usize::from(self.limit);
-        if !(1..=MAX_CHILDREN).contains(&limit)
-            || self.children.len() > limit
-            || self
-                .after
-                .as_deref()
-                .is_some_and(|cursor| !valid_cursor(cursor))
-            || self
-                .next_cursor
-                .as_deref()
-                .is_some_and(|next| !valid_cursor(next) || self.after.as_deref() == Some(next))
-        {
-            return Err(ValidationError("invalid direct Turn child page"));
-        }
+        validate_page(
+            self.after.as_deref(),
+            self.limit,
+            self.children.len(),
+            self.next_cursor.as_deref(),
+        )?;
         let mut seen = HashSet::with_capacity(self.children.len());
         for child in &self.children {
             if child.parent_turn_ref() != self.turn.as_str()

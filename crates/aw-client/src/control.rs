@@ -29,18 +29,19 @@ pub use run::{AgentRun, RunWait};
 use crate::{Error, Result};
 use aw_control::{
     AckNodeRequest, AckReceipt, ActivateHarnessRequest, AddInputsRequest, AgentAccessView,
-    AgentPage, AgentRef, AgentView, BinaryStreamPage, Call, CancelJobRequest, CancelReceipt,
-    CloseAgentRequest, CreateAgentRequest, DeleteInputsRequest, DescribeRequest,
+    AgentPage, AgentRef, AgentTurns, AgentView, BinaryStreamPage, Call, CancelJobRequest,
+    CancelReceipt, CloseAgentRequest, CreateAgentRequest, DeleteInputsRequest, DescribeRequest,
     DiffHarnessRequest, DiffHarnessResult, EditAgentRequest, EditInputRequest, GetAgentRequest,
     GetHarnessRequest, GetJobRequest, GetOperationRequest, HarnessActivationReceipt, HarnessPage,
     HarnessPrepareReceipt, HarnessRevision, HarnessRevisionRef, InputMutationReceipt,
-    InputPlanView, InputSubmission, InputText, JobSnapshot, ListAgentAccessRequest,
+    InputPlanView, InputSubmission, InputText, JobListPage, JobSnapshot, ListAgentAccessRequest,
     ListAgentsRequest, ListChildrenRequest, ListHarnessesRequest, ListInputsRequest,
-    ListSandboxesRequest, OperationKey, OperationLookup, OperationReceipt, OperationRef,
-    OperationView, Outcome, ProcessInput, ProjectRef, ReadInputRequest, ReadStreamRequest, Request,
-    RequestId, Response, ResultValue, SandboxPage, SendInputsRequest, SendJobRequest, SendReceipt,
-    SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest, StreamPage, StreamReadPage,
-    SystemDescription, TurnChildren, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    ListSandboxesRequest, ListTurnsRequest, OperationKey, OperationLookup, OperationReceipt,
+    OperationRef, OperationView, Outcome, ProcessInput, ProjectRef, ReadInputRequest,
+    ReadStreamRequest, Request, RequestId, Response, ResultValue, SandboxPage, SendInputsRequest,
+    SendJobRequest, SendReceipt, SendTextRequest, SetAgentAccessRequest, SetAgentAdmissionRequest,
+    StreamPage, StreamReadPage, SystemDescription, TurnChildren, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -126,6 +127,26 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                 .description
                 .capabilities
                 .supports(aw_control::Method::JobsRead)
+    }
+
+    /// Whether jobs.list offers direct finite children. Older owners offered only this scope.
+    pub fn supports_finite_list(&self) -> bool {
+        self.greeting
+            .jobs_list_finite
+            .unwrap_or(!self.greeting.jobs_list_turns)
+            && self
+                .description
+                .capabilities
+                .supports(aw_control::Method::JobsList)
+    }
+
+    /// Whether the local socket offers the bound Agent's Turn timeline.
+    pub fn supports_turn_timeline(&self) -> bool {
+        self.greeting.jobs_list_turns
+            && self
+                .description
+                .capabilities
+                .supports(aw_control::Method::JobsList)
     }
 
     /// Whether the local socket advertises conditional jobs.get on its bound Agent.
@@ -537,8 +558,26 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
     /// Read one page of direct published Jobs under an exact Turn. An empty
     /// page can still carry a continuation. Finish when `next_cursor` is None.
     pub async fn jobs_list(&mut self, request: ListChildrenRequest) -> Result<TurnChildren> {
+        if !self.supports_finite_list() {
+            return Err(Error::Protocol(
+                "owner does not advertise finite Job listing",
+            ));
+        }
         match self.call(Call::JobsList(request), None).await? {
-            ResultValue::JobsList(page) => Ok(page),
+            ResultValue::JobsList(JobListPage::Children(page)) => Ok(page),
+            _ => self.unexpected_result(),
+        }
+    }
+
+    /// Read a bounded page of Turn refs in the original Agent timeline.
+    pub async fn jobs_list_turns(&mut self, request: ListTurnsRequest) -> Result<AgentTurns> {
+        if !self.supports_turn_timeline() {
+            return Err(Error::Protocol(
+                "owner does not advertise Agent Turn history",
+            ));
+        }
+        match self.call(Call::JobsListTurns(request), None).await? {
+            ResultValue::JobsList(JobListPage::Turns(page)) => Ok(page),
             _ => self.unexpected_result(),
         }
     }
@@ -985,6 +1024,9 @@ struct GreetingCapabilities {
     jobs_read_base64: bool,
     #[serde(default)]
     jobs_watch_lifecycle: bool,
+    #[serde(default)]
+    jobs_list_turns: bool,
+    jobs_list_finite: Option<bool>,
     #[serde(default)]
     jobs_get_agent: bool,
     #[serde(default)]

@@ -35,9 +35,39 @@ pub type FiniteSendFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<OperationReceipt<SendReceipt>>> + Send + 'a>,
 >;
 
-/// Original finite Job registry bound to this caller and Store. Every read
-/// rechecks publication, live identity and disclosure before returning a value.
+/// Original execution registry bound to this caller and Store. Finite Jobs use
+/// their publisher, and optional Turn history uses the bound Agent. Each read
+/// must check its own live identity and disclosure authority.
 pub trait FiniteJobsRuntime: Send + Sync {
+    /// Existing finite Job runtimes implement `list_turn_children` by contract.
+    /// A runtime with optional publishers can narrow discovery to visible ones.
+    fn supports_finite_list(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+    ) -> bool {
+        true
+    }
+
+    /// Whether this owner offers the current Agent's journaled Turn timeline.
+    fn supports_turn_timeline(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+    ) -> bool {
+        false
+    }
+
+    fn list_agent_turns(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+        _request: &aw_control::ListTurnsRequest,
+        _stop: &CancellationToken,
+    ) -> Result<aw_control::AgentTurns> {
+        Err(Error::Unavailable("no bound Turn timeline owner"))
+    }
+
     fn list_turn_children(
         &self,
         store: &SessionStore,
@@ -287,6 +317,26 @@ impl Jobs<'_> {
             let stop = call.cancellation().cloned().unwrap_or_default();
             self.finite_jobs()?
                 .list_turn_children(self.store, origin, request, &stop)
+        })
+    }
+
+    /// Read a bounded page of Turn refs at the original owner's membership cut.
+    pub fn list_turns<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &aw_control::ListTurnsRequest,
+    ) -> Result<aw_control::AgentTurns> {
+        let call = context.into();
+        call.read(|origin| {
+            request
+                .params()
+                .map_err(|_| Error::Protocol("invalid Turn timeline request"))?;
+            if request.agent.as_str() != origin.current_agent_ref() {
+                return Err(Error::Denied("Turn timeline requires the bound Agent"));
+            }
+            let stop = call.cancellation().cloned().unwrap_or_default();
+            self.finite_jobs()?
+                .list_agent_turns(self.store, origin, request, &stop)
         })
     }
 

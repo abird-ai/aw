@@ -101,6 +101,7 @@ pub struct Control<R: ?Sized> {
     harness_activator: Option<Arc<dyn HarnessActivator>>,
     closer: Option<Arc<dyn BoundAgentCloser>>,
     sandbox_list: bool,
+    turn_history: bool,
     source_cancellation: Option<SourceCancellation>,
     foreground_cancel: Option<Arc<ForegroundCancel>>,
     directory_watch_subscriptions: bool,
@@ -126,6 +127,7 @@ impl<R: ?Sized> Clone for Control<R> {
             harness_activator: self.harness_activator.clone(),
             closer: self.closer.clone(),
             sandbox_list: self.sandbox_list,
+            turn_history: self.turn_history,
             source_cancellation: self.source_cancellation,
             foreground_cancel: self.foreground_cancel.clone(),
             directory_watch_subscriptions: self.directory_watch_subscriptions,
@@ -170,6 +172,7 @@ where
             harness_activator: None,
             closer: None,
             sandbox_list: false,
+            turn_history: false,
             source_cancellation: None,
             foreground_cancel: None,
             directory_watch_subscriptions: false,
@@ -199,6 +202,12 @@ where
     /// Detach the live finite Job registry from this endpoint and its future clones.
     pub fn without_finite_jobs(mut self) -> Self {
         self.finite_jobs = None;
+        self
+    }
+
+    /// Select the original bound Agent's timeline for this endpoint.
+    pub fn with_turn_history(mut self, enabled: bool) -> Self {
+        self.turn_history = enabled;
         self
     }
 
@@ -331,6 +340,19 @@ where
 
     fn jobs(&self) -> super::execution::Jobs<'_> {
         self.service.jobs_with_runtime(self.finite_jobs.as_deref())
+    }
+
+    pub fn supports_finite_list(&self) -> bool {
+        self.finite_jobs.as_ref().is_some_and(|runtime| {
+            runtime.supports_finite_list(&self.service.store, self.context())
+        })
+    }
+
+    pub fn supports_turn_timeline(&self) -> bool {
+        self.turn_history
+            && self.finite_jobs.as_ref().is_some_and(|runtime| {
+                runtime.supports_turn_timeline(&self.service.store, self.context())
+            })
     }
 
     fn supports_finite_stream_read(&self, origin: CallContext<'_>) -> bool {
@@ -884,7 +906,7 @@ where
                         .methods
                         .retain(|method| !needs_harness_store(method));
                 }
-                if self.finite_jobs.is_some() {
+                if self.supports_turn_timeline() || self.supports_finite_list() {
                     description
                         .capabilities
                         .methods
@@ -1217,10 +1239,23 @@ where
                 "Process input requires asynchronous dispatch.",
                 EffectState::NotStarted,
             )),
+            Call::JobsListTurns(params) => {
+                if !self.turn_history {
+                    return Err(control_error(
+                        ErrorCode::Unsupported,
+                        "This endpoint does not offer the bound Agent's Turn timeline.",
+                        EffectState::NotStarted,
+                    ));
+                }
+                self.jobs()
+                    .list_turns(context, params)
+                    .map(|page| ResultValue::JobsList(page.into()))
+                    .map_err(|error| host_error(error, EffectState::NotStarted))
+            }
             Call::JobsList(params) => self
                 .jobs()
                 .list(context, params)
-                .map(ResultValue::JobsList)
+                .map(|page| ResultValue::JobsList(page.into()))
                 .map_err(|error| host_error(error, EffectState::NotStarted)),
             Call::JobsAck(params) => {
                 let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;

@@ -155,20 +155,22 @@ impl Client {
         mut self,
         origin: &contracts::AgentRef,
     ) -> Result<tokio::net::UnixStream> {
-        let command = if self
-            .hello
-            .capabilities
-            .iter()
-            .any(|c| c == protocol::CONTROL_JOB_TARGETS)
-        {
-            Command::AttachControlWith {
-                origin: origin.clone(),
-                accept: protocol::ControlProfile::JobTargets,
-            }
+        let supports = |capability: &str| self.hello.capabilities.iter().any(|c| c == capability);
+        let profile = if supports(protocol::CONTROL_TURN_TIMELINE) {
+            Some(protocol::ControlProfile::TurnTimeline)
+        } else if supports(protocol::CONTROL_JOB_TARGETS) {
+            Some(protocol::ControlProfile::JobTargets)
         } else {
-            Command::AttachControl {
+            None
+        };
+        let command = match profile {
+            Some(accept) => Command::AttachControlWith {
                 origin: origin.clone(),
-            }
+                accept,
+            },
+            None => Command::AttachControl {
+                origin: origin.clone(),
+            },
         };
         let accepted: protocol::ControlAttachment = self.exchange(command).await?;
         if &accepted.origin != origin {

@@ -70,8 +70,9 @@ struct LiveOwner {
     owner: actor_owner::Service,
     wake: Option<Arc<dyn LiveAgentWake>>,
     wake_authority: ToolBindingAuthority,
-    // The Arc identifies this registration. Retirement and driver clock writes share its guard.
-    registration: Arc<Mutex<bool>>,
+    // The nonce binds portable continuations to one live registration. Retirement
+    // clears it under the same guard used by driver clock writes.
+    registration: Arc<Mutex<Option<[u8; 32]>>>,
     list_host: Option<AgentListHost>,
     #[cfg(target_os = "linux")]
     file_watches: Arc<file_watches::FileWatchWorkers>,
@@ -79,8 +80,15 @@ struct LiveOwner {
 }
 
 impl LiveOwner {
+    fn registration_id(&self) -> Result<[u8; 32]> {
+        self.registration
+            .lock()
+            .map_err(|_| REGISTRY_POISONED)?
+            .ok_or(Error::Denied("original Agent registration unavailable"))
+    }
+
     fn retire_clocks(&self) {
-        *self.registration.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        *self.registration.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.native_sources.retire_clock();
     }
 }
@@ -545,7 +553,18 @@ impl Router {
         } else {
             None
         };
-        let registration = Arc::new(Mutex::new(true));
+        let registration_id = if let Some(host) = &list_host {
+            host.id()
+        } else {
+            let mut id = [0; 32];
+            getrandom::fill(&mut id)
+                .map_err(|_| Error::Storage("Agent registration entropy unavailable"))?;
+            if id == [0; 32] {
+                return Err(Error::Conflict("invalid Agent registration identity"));
+            }
+            id
+        };
+        let registration = Arc::new(Mutex::new(Some(registration_id)));
         let live = LiveOwner {
             owner,
             wake,
@@ -834,7 +853,7 @@ impl Router {
         let live = self.live_owner(origin)?;
         if let Some(driver) = live.wake.filter(|wake| wake.drives_source_jobs()) {
             let active = live.registration.lock().map_err(|_| REGISTRY_POISONED)?;
-            if !*active || driver.is_closing() {
+            if active.is_none() || driver.is_closing() {
                 return Err(Error::Denied("original clock driver unavailable"));
             }
             let result = change()?;
@@ -2155,6 +2174,61 @@ impl Router {
 }
 
 impl aw_host::service::execution::FiniteJobsRuntime for Router {
+    fn supports_finite_list(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+    ) -> bool {
+        let caller = context.caller();
+        let origin = context.current_agent_ref();
+        let view = aw_store::SessionParticipationAction::View;
+        if !self.supports_host_finite_jobs(store, caller)
+            || store
+                .authorize_agent_access_ref(caller, origin, view)
+                .is_err()
+        {
+            return false;
+        }
+        if self.finite_host_for(store, caller, origin).is_ok() {
+            return true;
+        }
+        // A visible foreign Turn can have an original finite publisher even
+        // when the origin has no manager. Release the registry before Store I/O.
+        let Ok(owners) = self.owners.lock() else {
+            return false;
+        };
+        let targets: Vec<_> = owners
+            .iter()
+            .filter(|(target, live)| target.as_str() != origin && live.list_host.is_some())
+            .map(|(target, _)| target.clone())
+            .collect();
+        drop(owners);
+        targets.iter().any(|target| {
+            store
+                .authorize_agent_access_ref(caller, target, view)
+                .is_ok()
+                && self.finite_host_for(store, caller, target).is_ok()
+        })
+    }
+
+    fn supports_turn_timeline(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+    ) -> bool {
+        turn_timeline::bound_owner(self, store, context).is_ok()
+    }
+
+    fn list_agent_turns(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        request: &aw_control::ListTurnsRequest,
+        stop: &aw_agent_core::CancellationToken,
+    ) -> Result<aw_control::AgentTurns> {
+        turn_timeline::list_bound(self, store, context, request, stop)
+    }
+
     fn list_turn_children(
         &self,
         store: &SessionStore,
@@ -4641,8 +4715,9 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    #[test]
-    fn finite_route_requires_exact_store_service_tools_and_registration() {
+    #[tokio::test]
+    async fn finite_route_requires_exact_store_service_tools_and_registration() {
+        use aw_host::service::execution::FiniteJobsRuntime as _;
         let actor = PrincipalId::new("local").unwrap();
         let store = SessionStore::in_memory().unwrap();
         let (caller, caller_branch) = store.create(&actor, "caller", binding()).unwrap();
@@ -4693,6 +4768,17 @@ mod tests {
         let authority = agent.tool_binding_authority();
         let wake = Arc::new(CountingWake::default());
         let capture = || router.foreign_list_host(&ctx, &target);
+        let origin = aw_control::AgentRef::new(Router::canonical(&caller)).unwrap();
+        let attached =
+            aw_host::CallContext::from_trusted_host(&actor, origin.as_str(), origin.project_ref())
+                .unwrap();
+        let target_ref = aw_control::AgentRef::new(target.clone()).unwrap();
+        let bound = aw_host::CallContext::from_trusted_host(
+            &actor,
+            target_ref.as_str(),
+            target_ref.project_ref(),
+        )
+        .unwrap();
         router
             .register_live_owner_with_wake(
                 &target,
@@ -4705,6 +4791,9 @@ mod tests {
             capture().is_err(),
             "bare live owner cannot expose even an empty page"
         );
+        assert!(!router.supports_finite_list(&store, attached));
+        assert!(!router.supports_turn_timeline(&store, attached));
+        assert!(router.supports_turn_timeline(&store, bound));
         assert!(router
             .attach_finite_list_host(&target, &other_service, &jobs)
             .is_err());
@@ -4729,6 +4818,24 @@ mod tests {
             .unwrap();
         let first = capture().unwrap();
         let retained_first = first.clone();
+        assert!(router.supports_finite_list(&store, attached));
+        let outsider = PrincipalId::new("outside").unwrap();
+        let (s, b) = store
+            .create(&outsider, "separate origin", binding())
+            .unwrap();
+        let separate = aw_control::AgentRef::new(Router::canonical(
+            &store.agent_binding(&outsider, &s.id, &b.id).unwrap(),
+        ))
+        .unwrap();
+        let private = aw_host::CallContext::from_trusted_host(
+            &outsider,
+            separate.as_str(),
+            separate.project_ref(),
+        )
+        .unwrap();
+        assert!(!router
+            .for_actor(outsider.clone())
+            .supports_finite_list(&store, private));
         // An authorized empty Turn timeline is still a disclosure. Pin the
         // caller writer and this registration across the two Store reads.
         let timeline = |writer| {
@@ -4852,11 +4959,38 @@ mod tests {
         assert!(router.check_foreign_list_host(&ctx, &first).is_err());
         assert!(matches!(retained_first.check(), Err(Error::Denied(_))));
         retained_second.check().unwrap();
+        agent
+            .revoke_registered_source_tools(
+                &actor,
+                agent.registered_tool_names(),
+                &ToolSource::trusted_host(),
+            )
+            .unwrap();
+        for prompt in ["one", "two"] {
+            agent
+                .prompt(prompt, pending::<()>(), |_| Ok(()))
+                .await
+                .unwrap();
+        }
+        let list = |cursor| {
+            let mut request = aw_control::ListTurnsRequest::new(target_ref.clone(), 1);
+            request.cursor = cursor;
+            router.list_agent_turns(
+                &store,
+                bound,
+                &request,
+                &aw_agent_core::CancellationToken::new(),
+            )
+        };
+        let cursor = list(None).unwrap().next_cursor.unwrap();
+        assert_eq!(list(Some(cursor.clone())).unwrap().turns[0].turn_id(), 1);
         assert!(router.clear_live_owner_if(&target, &original).unwrap());
         assert!(matches!(retained_second.check(), Err(Error::Denied(_))));
         assert!(router.check_foreign_list_host(&ctx, &second).is_err());
         assert!(capture().is_err());
         install_same();
+        assert!(list(Some(cursor)).is_err());
+        assert_eq!(list(None).unwrap().turns[0].turn_id(), 2);
         capture().unwrap().check().unwrap();
         for retired in [retained_first, retained_second] {
             assert!(matches!(retired.check(), Err(Error::Denied(_))));

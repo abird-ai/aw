@@ -39,6 +39,7 @@ pub struct AttachedOptions {
 #[derive(Clone, Debug, Default)]
 pub struct AttachedSelection {
     options: AttachedOptions,
+    turn_history: bool,
     observe_agent: bool,
     turn: Option<TurnRef>,
     alarm: Option<OperationKey>,
@@ -59,6 +60,12 @@ impl AttachedOptions {
 }
 
 impl AttachedSelection {
+    /// Select the original Turn timeline of this connection's bound Agent for jobs.list.
+    pub fn with_turn_history(mut self, enabled: bool) -> Self {
+        self.turn_history = enabled;
+        self
+    }
+
     /// Select the bound Agent itself as a jobs.get target, including its journaled active Turn ID.
     pub fn with_agent_observation(mut self, enabled: bool) -> Self {
         self.observe_agent = enabled;
@@ -157,6 +164,7 @@ pub async fn serve_stdio_attached_with_selection(
 ) -> Result<()> {
     let AttachedSelection {
         options,
+        turn_history,
         observe_agent,
         turn,
         alarm,
@@ -190,6 +198,11 @@ pub async fn serve_stdio_attached_with_selection(
         .into_control(origin)
         .await
         .map_err(|_| Error::Denied("local owner did not accept the requested Control origin"))?;
+    if turn_history && !client.supports_turn_timeline() {
+        return Err(Error::Denied(
+            "local owner does not offer bound Agent Turn history",
+        ));
+    }
     if observe_agent {
         if !client.supports_agent_observation() {
             return Err(Error::Denied(
@@ -224,9 +237,11 @@ pub async fn serve_stdio_attached_with_selection(
     let cancel_alarm = writes.cancel && alarm_job.is_some() && client.supports_alarm_cancel();
     let mut description = client.description().clone();
     let supports = |method| description.capabilities.supports(method);
+    let finite_list = client.supports_finite_list();
     let finite = FiniteExports {
         attached: true,
-        get: supports(Method::JobsList) && supports(Method::JobsGet),
+        list: finite_list,
+        get: finite_list && supports(Method::JobsGet),
         // Sockets predating source lifecycle offered cancellation for finite roots only.
         cancel: writes.cancel
             && client.supports_finite_cancel().unwrap_or_else(|| {
@@ -250,6 +265,9 @@ pub async fn serve_stdio_attached_with_selection(
         if name == Method::EventsSubscribe.as_str() {
             return subscribe_watch;
         }
+        if name == Method::JobsList.as_str() {
+            return finite.list || turn_history;
+        }
         if name == Method::JobsGet.as_str() {
             return observe_agent
                 || finite.get
@@ -265,7 +283,6 @@ pub async fn serve_stdio_attached_with_selection(
         }
         [
             Method::SystemDescribe,
-            Method::JobsList,
             Method::JobsRead,
             Method::JobsAck,
             Method::JobsSend,
@@ -281,6 +298,7 @@ pub async fn serve_stdio_attached_with_selection(
         instance,
         writes,
         finite,
+        turn_history,
         observe_agent,
         turn,
         cancel_turn,
@@ -299,6 +317,7 @@ pub async fn serve_stdio_attached_with_selection(
         description,
         finite,
         AttachedExports {
+            history_agent: turn_history.then_some(origin),
             agent: observe_agent.then_some(origin),
             turn: endpoint.turn.as_ref(),
             cancel_turn,
@@ -410,6 +429,7 @@ struct AttachedOwner {
     instance: String,
     writes: JobWrites,
     finite: FiniteExports,
+    turn_history: bool,
     observe_agent: bool,
     turn: Option<TurnRef>,
     cancel_turn: bool,
@@ -464,6 +484,8 @@ impl AttachedOwner {
                     && self.watch_subject.as_ref().map(EventSubject::as_str)
                         == Some(subscribe.subject.as_str())
             }
+            Call::JobsList(_) => self.finite.list,
+            Call::JobsListTurns(list) => self.turn_history && list.agent == self.origin,
             Call::JobsGet(get) => match &get.target {
                 JobTarget::Agent(agent) => self.observe_agent && *agent == self.origin,
                 JobTarget::Turn(turn) => self.turn.as_ref() == Some(turn),
@@ -510,7 +532,14 @@ impl AttachedOwner {
                 .events_subscribe(key, subscribe)
                 .await
                 .map(|receipt| ResultValue::EventsSubscribe(Box::new(receipt))),
-            (Call::JobsList(get), _) => client.jobs_list(get).await.map(ResultValue::JobsList),
+            (Call::JobsList(get), _) => client
+                .jobs_list(get)
+                .await
+                .map(|page| ResultValue::JobsList(page.into())),
+            (Call::JobsListTurns(list), _) => client
+                .jobs_list_turns(list)
+                .await
+                .map(|page| ResultValue::JobsList(page.into())),
             (Call::JobsGet(get), _) => client.jobs_get(get).await.map(ResultValue::JobsGet),
             (Call::OperationsGet(get), _) => client
                 .operation(&get.operation_key)

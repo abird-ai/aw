@@ -20,11 +20,7 @@ pub struct ListChildrenRequest {
 }
 impl ListChildrenRequest {
     pub fn params(&self) -> Result<JobParams<'_>, ValidationError> {
-        if self.cursor.as_deref().is_some_and(|s| !valid_cursor(s))
-            || !(1..=MAX_CHILDREN).contains(&usize::from(self.limit))
-        {
-            return Err(ValidationError("invalid direct-child page"));
-        }
+        validate_page_request(self.cursor.as_deref(), self.limit)?;
         Ok(JobParams::List {
             reference: Some(self.turn.as_str()),
             scope: Some(ListScope::Children),
@@ -32,6 +28,71 @@ impl ListChildrenRequest {
             limit: Some(self.limit.into()),
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", rename_all = "snake_case")]
+enum TimelineScope {
+    Turns,
+}
+
+impl TryFrom<String> for TimelineScope {
+    type Error = ValidationError;
+
+    fn try_from(scope: String) -> Result<Self, Self::Error> {
+        match scope.as_str() {
+            "turns" => Ok(Self::Turns),
+            _ => Err(ValidationError("expected turns list scope")),
+        }
+    }
+}
+
+/// A page from the original timeline of one canonical Agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListTurnsRequest {
+    #[cfg_attr(feature = "schema", schemars(with = "String", extend("const" = "turns")))]
+    scope: TimelineScope,
+    #[serde(rename = "ref")]
+    pub agent: AgentRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 512), regex(pattern = CURSOR_PATTERN)))]
+    pub cursor: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 64)))]
+    pub limit: u16,
+}
+
+impl ListTurnsRequest {
+    pub fn new(agent: AgentRef, limit: u16) -> Self {
+        Self {
+            scope: TimelineScope::Turns,
+            agent,
+            cursor: None,
+            limit,
+        }
+    }
+
+    pub fn params(&self) -> Result<JobParams<'_>, ValidationError> {
+        validate_page_request(self.cursor.as_deref(), self.limit)?;
+        Ok(JobParams::List {
+            reference: Some(self.agent.as_str()),
+            scope: Some(ListScope::Turns),
+            cursor: self.cursor.as_deref(),
+            limit: Some(self.limit.into()),
+        })
+    }
+}
+
+pub(super) fn validate_page_request(
+    cursor: Option<&str>,
+    limit: u16,
+) -> Result<(), ValidationError> {
+    if !(1..=MAX_CHILDREN).contains(&usize::from(limit)) || cursor.is_some_and(|s| !valid_cursor(s))
+    {
+        return Err(ValidationError("invalid Jobs page range"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

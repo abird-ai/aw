@@ -8,6 +8,8 @@ pub const VERSION: u16 = 1;
 pub const CONTROL_V2: &str = "control-v2";
 /// Owner and client can select a Control profile with target-specific Job capabilities.
 pub const CONTROL_JOB_TARGETS: &str = "control-job-targets";
+/// The client understands separate finite-child and Agent-timeline list capabilities.
+pub const CONTROL_TURN_TIMELINE: &str = "control-turn-timeline";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,6 +17,8 @@ pub const CONTROL_JOB_TARGETS: &str = "control-job-targets";
 pub enum ControlProfile {
     /// The client selects Job targets using the Control greeting's advertised capabilities.
     JobTargets,
+    /// All target-specific Job capabilities plus explicit jobs.list scope selection.
+    TurnTimeline,
 }
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;

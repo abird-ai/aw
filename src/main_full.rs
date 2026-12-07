@@ -746,6 +746,10 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-agent", requires = "server_control")]
     server_control_agent: bool,
+    /// Allow jobs.list to page the bound Agent's Turn history.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long = "server-control-turn-history", requires = "server_control")]
+    server_control_turn_history: bool,
     /// Allow jobs.get on exact Turns of this Agent. Select jobs.cancel in --server-control-writes to cancel its running foreground Turn.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-turns", requires = "server_control")]
@@ -799,6 +803,8 @@ impl Default for OwnerCliArgs {
             server_control_turns: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_agent: false,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_turn_history: false,
             serve_web: false,
             device_links: Vec::new(),
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1224,6 +1230,8 @@ pub(crate) struct RunArgs {
     server_control_turns: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_agent: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_turn_history: bool,
     serve_web: bool,
     device_links: Vec<PathBuf>,
     #[cfg(all(feature = "net", feature = "web"))]
@@ -1390,6 +1398,8 @@ impl RunArgs {
             server_control_turns: owner.server_control_turns,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_agent: owner.server_control_agent,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_turn_history: owner.server_control_turn_history,
             serve_web: owner.serve_web,
             device_links: owner.device_links,
             #[cfg(all(feature = "net", feature = "web"))]
@@ -1949,6 +1959,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 register_alarm,
                 turn,
                 observe_agent,
+                turn_history,
                 origin,
             }) => {
                 if !stdio {
@@ -1967,7 +1978,8 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                     .with_alarm(alarm)
                     .with_alarm_registration(register_alarm)
                     .with_turn(turn)
-                    .with_agent_observation(observe_agent),
+                    .with_agent_observation(observe_agent)
+                    .with_turn_history(turn_history),
                 ))?;
                 Ok(0)
             }
@@ -3203,7 +3215,8 @@ fn run_agent_with_shell_containment(
                 .with_alarm_registration(args.server_control_register_alarm)
                 .with_alarm_observation(args.server_control_alarms)
                 .with_turn_observation(args.server_control_turns)
-                .with_agent_observation(args.server_control_agent);
+                .with_agent_observation(args.server_control_agent)
+                .with_turn_history(args.server_control_turn_history);
                 let owner_options = aw::web::LocalOwnerOptions {
                     workspace,
                     socket: &owner_socket,

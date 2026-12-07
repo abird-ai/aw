@@ -143,6 +143,7 @@ impl ExportProfile {
 struct FiniteExports {
     /// Attached sockets select finite roots independently of exact Turn and source refs.
     attached: bool,
+    list: bool,
     get: bool,
     cancel: bool,
     binary_read: bool,
@@ -150,6 +151,7 @@ struct FiniteExports {
 
 #[derive(Clone, Copy, Default)]
 struct AttachedExports<'a> {
+    history_agent: Option<&'a aw_control::AgentRef>,
     agent: Option<&'a aw_control::AgentRef>,
     turn: Option<&'a aw_control::TurnRef>,
     cancel_turn: bool,
@@ -202,13 +204,21 @@ where
             None,
         )
         .expect("the internal discovery request is valid");
-        let description = match control.dispatch(request).outcome {
+        let mut description = match control.dispatch(request).outcome {
             Outcome::Result(ResultValue::SystemDescribe(description)) => description,
             _ => return Err(Error::Denied("MCP control discovery is not authorized")),
         };
+        let finite_list = control.supports_finite_list();
+        if !finite_list {
+            description
+                .capabilities
+                .methods
+                .retain(|name| name != Method::JobsList.as_str());
+        }
         let finite = FiniteExports {
             attached: false,
-            get: description.capabilities.supports(Method::JobsList),
+            list: finite_list,
+            get: finite_list,
             cancel: matches!(
                 profile,
                 ExportProfile::Work | ExportProfile::Harness | ExportProfile::Authoring
@@ -516,6 +526,13 @@ impl<E: Endpoint> ServerHandler for ProjectedServer<E> {
                 )));
             }
         }
+        if !self.finite.attached && matches!(request.call, Call::JobsListTurns(_)) {
+            return Ok(tool_error(control_error(
+                ErrorCode::Unsupported,
+                "This MCP connection does not export Agent Turn history.",
+                EffectState::NotStarted,
+            )));
+        }
         if !self.finite.cancel
             && matches!(&request.call, Call::JobsCancel(p) if matches!(p.target, aw_control::CancellableJobRef::Finite(_)))
         {
@@ -793,6 +810,12 @@ fn tool_definition(
             }
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
+        Method::JobsList if finite.attached => {
+            aw_control::tool_arguments::selected_jobs_list_schema(
+                finite.list,
+                attached.history_agent,
+            )
+        }
         Method::JobsGet if finite.attached => {
             aw_control::tool_arguments::selected_jobs_get_schema_with_agent(
                 finite.get,
@@ -819,7 +842,13 @@ fn tool_definition(
         _ => aw_control::tool_arguments::schema_for(method, capabilities),
     }
     .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
-    let description = if method == Method::Alarm && attached.alarm_origin.is_some() {
+    let description = if method == Method::JobsList {
+        match (attached.history_agent, finite.list) {
+            (None, _) => "List the direct published finite Jobs of an exact Turn. Pass next_cursor as cursor to continue, including after an empty page.",
+            (Some(_), false) => "Page the bound Agent's Turn refs newest first with scope=turns. Pass next_cursor as cursor to continue the same listing.",
+            (Some(_), true) => "List finite children of a Turn, or use scope=turns to page the bound Agent's Turn refs newest first. Pass next_cursor as cursor to continue the same listing.",
+        }
+    } else if method == Method::Alarm && attached.alarm_origin.is_some() {
         "Register a non-waking alarm under an existing Turn of this Agent. at is UTC Unix milliseconds as a decimal string. Save operation_key to recover the original Job with aw_operations_get."
     } else if method == Method::FsWatch && attached.watch_origin.is_some() {
         "Register a directory change stream under an existing Turn of this Agent. Save operation_key before calling. Recover the original Job, subject and starting checkpoint with aw_operations_get."
@@ -827,9 +856,19 @@ fn tool_definition(
         aw_control::tool_arguments::description(method)
     };
     let delivers_output = method == Method::JobsRead && capabilities.supports(Method::JobsAck);
-    Ok(
-        Tool::new(tool_name(method), description, schema).with_annotations(
-            ToolAnnotations::new().read_only(!method.is_mutating() && !delivers_output),
-        ),
-    )
+    let tool = Tool::new(tool_name(method), description, schema).with_annotations(
+        ToolAnnotations::new().read_only(!method.is_mutating() && !delivers_output),
+    );
+    if method == Method::JobsList {
+        let Value::Object(output) = aw_control::tool_arguments::selected_jobs_list_result_schema(
+            finite.list,
+            attached.history_agent.is_some(),
+        ) else {
+            return Err(Error::Protocol(
+                "AW jobs.list requires a selected result scope",
+            ));
+        };
+        return Ok(tool.with_raw_output_schema(Arc::new(output)));
+    }
+    Ok(tool)
 }

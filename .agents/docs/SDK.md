@@ -10,6 +10,12 @@ With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control ver
 
 On a Linux owner with `--server-control --server-control-agent`, attach to the saved Agent ref and check `client.supports_agent_observation()`. Call `client.jobs_get(origin.clone())`. In a `JobSnapshotValue::Agent`, `agent.active_turn_ref()?` yields the exact `TurnRef` when a readable Turn is running. Save it for subsequent Turn-scoped requests. A conditional read using the Agent snapshot’s `version` can wait for a change while the Agent is idle. MCP Inspect and Work select this read with `--mcp-observe-agent`. Inspect also serves the current snapshot at `aw://origin/job`. [Runnable example](../../examples/sdk-client/README.md#discover-the-active-turn)
 
+## Page the bound Agent's Turn history
+
+Start the Linux owner with `--server-control --server-control-turn-history`. Check `client.supports_turn_timeline()` and call `client.jobs_list_turns(ListTurnsRequest::new(origin.clone(), 16))`. Save the returned `next_cursor` to continue through the same set of Turns after reconnecting. On the next request assign it to `request.cursor`. A fresh request includes later admissions. If the owner restarts, start a new listing.
+
+The page contains refs in original admission order, newest first. When exact Turn observation is also enabled, use `jobs_get(turn)` for the status, visible result and original harness selection of a listed Turn. MCP Inspect and Work select history with `--mcp-turn-history`. [Runnable example](../../examples/sdk-client/README.md#page-the-bound-agents-turn-history)
+
 ## Observe an exact Turn after reconnecting
 
 Enable `--server-control --server-control-turns` on the running Linux owner. Save the canonical `TurnRef` and the snapshot's opaque version. Reconnect to its issuing Agent, check `client.supports_turn_observation()` and call `client.jobs_get(turn)`. To compare with an earlier read, pass `after` and an optional bounded `wait_ms` on the same request. An attached MCP Inspect client selects that Turn with `--mcp-turn TURN_REF`.
@@ -20,7 +26,7 @@ To request cancellation of that foreground Turn, enable `jobs.cancel` in the own
 
 ## List finite Jobs created by a Turn
 
-On a host that advertises `jobs.list`, pass the canonical Turn ref and a limit from 1 to 64. The page contains canonical refs for directly published finite Jobs. For example, a background batch contributes one Graph ref. Pass a listed ref directly to `jobs_get` for the original Process or Graph status. The model’s native Jobs tools can also inspect individual nodes.
+When `client.supports_finite_list()` is true, pass the canonical Turn ref and a limit from 1 to 64. The page contains canonical refs for directly published finite Jobs. For example, a background batch contributes one Graph ref. Pass a listed ref directly to `jobs_get` for the original Process or Graph status. The model’s native Jobs tools can also inspect individual nodes.
 
 ```rust
 use aw_client::contracts::{JobSnapshot, JobSnapshotValue, ListChildrenRequest};
@@ -192,6 +198,7 @@ Discover the capabilities of the bound host with `system.describe`. `aw mcp atta
 | Prepare a definition or derive an immutable revision | `harnesses_prepare(key, spec)` | `aw_harnesses_prepare` | `harness({definition})` or `harness({from, changes})` |
 | Create work with an initial selection | `create(key, AgentSpec::new(title).harness(revision))` | `aw_agents_create` | `agent({task, harness_revision})` with subagents and harness selection enabled |
 | Recover a prior keyed write | `operation(&key)` | `aw_operations_get` | `operations_get({operation_key})` |
+| Page the bound Agent’s Turn refs | `jobs_list_turns(ListTurnsRequest::new(origin, limit))` | `aw_jobs_list({scope: "turns", ref, cursor?, limit})` | `jobs_list({scope: "turns", ref, cursor?, limit})` under its model tool grant |
 | List a Turn’s direct finite Jobs | `jobs_list(ListChildrenRequest { turn, cursor, limit })` | `aw_jobs_list({ref, cursor?, limit})` | `jobs_list({ref, scope: "children", limit})` |
 | Read current Agent, Turn, durable source or finite Job state | `jobs_get(target)` | `aw_jobs_get` | `jobs_get({ref})` |
 | Wait for that snapshot to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get({ref, after, wait_ms})` | Agent, Turn or durable source: `jobs_get({ref, after, wait_ms})`. Native finite Jobs: `jobs_get({ref, rev, wait_ms})`. |

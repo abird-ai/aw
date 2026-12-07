@@ -80,7 +80,7 @@ fn as_value<T: Serialize>(value: T) -> ApiResult<serde_json::Value> {
         )
     })
 }
-fn hello(app: &AppState, has_control: bool) -> aw_client::protocol::Hello {
+fn hello(app: &AppState, has_control: bool, turn_history: bool) -> aw_client::protocol::Hello {
     let mut capabilities = vec![
         "snapshot".into(),
         "prompt".into(),
@@ -94,6 +94,9 @@ fn hello(app: &AppState, has_control: bool) -> aw_client::protocol::Hello {
             protocol::CONTROL_V2.into(),
             protocol::CONTROL_JOB_TARGETS.into(),
         ]);
+        if turn_history {
+            capabilities.push(protocol::CONTROL_TURN_TIMELINE.into());
+        }
     }
     aw_client::protocol::Hello {
         protocol: protocol::VERSION,
@@ -140,7 +143,7 @@ async fn connection(
         &mut socket,
         first.id,
         Packet::Result {
-            value: serde_json::to_value(hello(&app, has_control))
+            value: serde_json::to_value(hello(&app, has_control, selection.turn_history))
                 .map_err(|_| aw_client::Error::Protocol("hello serialization failed"))?,
         },
     )
@@ -665,7 +668,7 @@ mod tests {
     #[test]
     fn handshake_contains_no_credentials_or_endpoints() {
         let (app, calls) = setup(false, true);
-        let value = serde_json::to_value(hello(&app, false)).unwrap();
+        let value = serde_json::to_value(hello(&app, false, false)).unwrap();
         assert_eq!(
             value["principal"],
             format!("unix:{}", aw_client::local::effective_uid().unwrap())

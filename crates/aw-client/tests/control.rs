@@ -87,7 +87,8 @@ async fn advertised_stream_read_preserves_raw_offsets_and_live_end() {
     let (client, server) = duplex(4096);
     let expected = query.clone();
     let peer = tokio::spawn(async move {
-        let mut reader = handshake_with_methods(server, &[Method::JobsRead]).await;
+        let mut reader =
+            handshake_with_methods(server, &[Method::JobsRead, Method::JobsList]).await;
         let request = next_request(&mut reader).await;
         assert!(request.operation_key.is_none());
         assert_eq!(request.call, Call::JobsRead(expected));
@@ -117,6 +118,8 @@ async fn advertised_stream_read_preserves_raw_offsets_and_live_end() {
     assert!(!client.supports_binary_read());
     assert!(!client.supports_watch_lifecycle());
     assert!(!client.supports_agent_observation());
+    assert!(client.supports_finite_list());
+    assert!(!client.supports_turn_timeline());
     assert!(!client.supports_turn_observation());
     assert!(!client.supports_turn_cancel());
     assert!(!client.supports_alarm_lifecycle());

@@ -133,6 +133,32 @@ pub fn schema_for(
     flat_schema(method, method.params_schema_for(capabilities))
 }
 
+/// List published finite children and/or the Turn timeline of a selected Agent.
+#[cfg(feature = "schema")]
+pub fn selected_jobs_list_schema(
+    finite: bool,
+    history_agent: Option<&crate::AgentRef>,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    let agent =
+        history_agent.map(|reference| serde_json::json!({"type":"string", "const":reference}));
+    flat_schema(
+        Method::JobsList,
+        crate::wire::schema::list_schema(finite, agent),
+    )
+}
+
+/// Success payloads advertised by a jobs.list exporter with these selected scopes.
+#[cfg(feature = "schema")]
+pub fn selected_jobs_list_result_schema(finite: bool, history: bool) -> Value {
+    use crate::wire::schema::output_schema;
+    match (finite, history) {
+        (true, true) => Method::JobsList.result_schema(),
+        (true, false) => output_schema::<crate::TurnChildren>(),
+        (false, true) => output_schema::<crate::AgentTurns>(),
+        (false, false) => Value::Bool(false),
+    }
+}
+
 /// Flat jobs.get arguments for endpoints that can observe only finite roots.
 #[cfg(feature = "schema")]
 pub fn finite_get_schema() -> Result<Map<String, Value>, crate::ValidationError> {
@@ -336,7 +362,7 @@ pub fn description(method: Method) -> &'static str {
         Method::HarnessesGet => "Read an authorized exact harness candidate and its normalized definition.",
         Method::HarnessesDiff => "Compare two authorized exact harness candidates by semantic fields, settings and component dependencies.",
         Method::HarnessesActivate => "Activate a compatible prepared candidate through this host's original native Agent owner before the next Turn. Requires idle original execution, the current expected_binding and a stable operation_key. After uncertainty inspect operations.get; do not choose a new key or infer that old work changed.",
-        Method::JobsList => "List the direct published finite Jobs of an exact Turn. Pass next_cursor as cursor to continue, including after an empty page.",
+        Method::JobsList => "List direct finite Jobs under a Turn, or use scope=turns on a selected Agent for its Turn history. Pass next_cursor as cursor until it is null.",
         Method::JobsSend => "Write exact text or EOF to an open Process stdin or an interactive Graph node. Save the operation key and recover an uncertain outcome with operations.get.",
         Method::JobsAck => "Acknowledge a contiguous prefix delivered to this consumer, or explicitly finish its enrolled streams on a terminal node. Save the operation key for recovery.",
         Method::JobsRead => "Read an absolute byte range from a Process ref or Graph node ref (append /n:1 through /n:total to the Graph ref). UTF-8 text is the default. Where advertised, select base64 for arbitrary bytes. Use result for any node, stdout or stderr for shell output. Supply an absolute byte offset as a decimal string and a limit of 1 to 16384 bytes. At a null next_offset, check writer_finished to distinguish the current retained end from completion.",

@@ -324,6 +324,14 @@ fn nullable_members_are_present_but_unallocated_submission_ids_are_omitted() {
 #[test]
 fn jobs_list_schema_bounds_the_page_and_requires_nullable_cursors() {
     use Method::JobsList;
+    let history = success(
+        JobsList,
+        json!({"agent":AGENT,"after":null,"limit":1,"turns":[TURN],"next_cursor":"more"}),
+    );
+    let mut wrong_kind = history;
+    wrong_kind["turns"] = json!([format!("{TURN}/j:build")]);
+    rejects(JobsList, &wrong_kind);
+
     let empty = success(
         JobsList,
         json!({"turn":TURN,"after":null,"limit":1,"children":[],"next_cursor":null}),

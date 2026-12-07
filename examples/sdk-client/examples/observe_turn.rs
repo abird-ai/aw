@@ -1,16 +1,16 @@
-//! Discover an active Turn on its Linux owner, observe it or request exact cancellation.
+//! Discover active or missed Turns on their Linux owner, observe them or request exact cancellation.
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use aw_client::{
         contracts::{
             AgentRef, CancelJobRequest, GetJobRequest, JobSnapshot, JobSnapshotValue, JobVersion,
-            OperationKey, OperationView, TurnRef,
+            ListTurnsRequest, OperationKey, OperationView, TurnRef,
         },
         Client,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR]]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -30,10 +30,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .into_control(&origin)
         .await?;
-    if turn.is_none() && !client.supports_agent_observation() {
+    let history = options
+        .first()
+        .is_some_and(|action| action == "--turn-history");
+    if turn.is_none() && !history && !client.supports_agent_observation() {
         return Err("owner does not export bound Agent observation on this attachment".into());
     }
     let result = match (turn, options.as_slice()) {
+        (None, [_, limit, cursor @ ..]) if history && cursor.len() <= 1 => {
+            if !client.supports_turn_timeline() {
+                return Err(
+                    "owner does not export bound Agent Turn history on this attachment".into(),
+                );
+            }
+            let mut request = ListTurnsRequest::new(origin, limit.parse()?);
+            request.cursor = cursor.first().cloned();
+            let page = client.jobs_list_turns(request).await?;
+            serde_json::to_string(&page)?
+        }
+        _ if history => return Err(USAGE.into()),
         (None, [action]) if action == "--active-turn" => {
             let JobSnapshot::Snapshot {
                 value: JobSnapshotValue::Agent { agent, .. },

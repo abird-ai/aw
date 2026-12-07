@@ -8,6 +8,21 @@ cargo run --locked -p aw-owner-client-example -- /absolute/private/owner.sock
 
 This accesses the existing owner's configured accounts and history. It is not a user-device inference bridge, a credential transfer, or a multi-user login.
 
+## Page the bound Agent's Turn history
+
+Start the Linux owner with `--server-control --server-control-turn-history`. The example accepts a page size from 1 to 64 and an optional cursor. To follow a Turn through `jobs.get`, enable `--server-control-turns` on the owner as well.
+
+```sh
+scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
+observe=target/debug/examples/observe_turn
+origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+"$observe" "$SOCKET" "$origin" --turn-history 1
+"$observe" "$SOCKET" "$origin" --turn-history 1 "$NEXT_CURSOR"
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn-history "$origin"
+```
+
+Save `next_cursor` from the first page as `NEXT_CURSOR`. Stop when it is `null`. Rust and MCP can resume each other’s pages on the same live owner. In MCP, use `aw_jobs_list` with `scope: "turns"`, the exact Agent `ref`, `limit` and the optional `cursor`. A new Turn admitted between requests appears on a fresh first page. After owner restart, start fresh and use saved canonical refs to recognize Turns already processed.
+
 ## Discover the active Turn
 
 Start the Linux owner with `--server-control --server-control-agent`. For a workflow that follows the discovered Turn through settlement, also enable `--server-control-turns`. Discover the bound Agent and read it directly.
