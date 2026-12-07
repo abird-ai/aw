@@ -86,6 +86,13 @@ Derive a second candidate with `aw_harnesses_prepare` using its own key, the ori
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile harness --mcp-writes none "$origin"
 ```
 
+If the client loses the revision references, enable `--server-control-harness-list` on the parent owner. Call `aw_harnesses_list` on a read-only Harness connection with `limit` (1–128). Each row contains a revision and its digest. Match a saved digest to recover the exact revision for inspection or selection. To continue, pass the returned `next_after` as `after` on the same origin, including after a same-Session restart. A null continuation ends the page walk. Each request reads the current inventory in digest order.
+
+```sh
+"$observe" "$SOCKET" "$origin" --list-candidates 1
+"$observe" "$SOCKET" "$origin" --list-candidates 1 "$NEXT_AFTER"
+```
+
 The stock child's Context, Strategy, Route and Toolset slots use `aw.cli / created-agent / fixed-v1`. The runnable example checks that the derived revision adds one instruction and keeps the same slots. It supplies that reviewed revision as `harness_revision` on MCP Work. After a lost create response, it recovers the child with `aw_operations_get` under the original creation key. The initial Turn and the follow-up both receive the reviewed instructions. Their stored admission records carry the selected revision and digest.
 
 ```sh

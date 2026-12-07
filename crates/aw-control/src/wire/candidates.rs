@@ -38,6 +38,13 @@ pub struct ListHarnessesRequest {
     pub limit: u16,
 }
 impl ListHarnessesRequest {
+    /// Whether the optional scope selects this connection's bound Agent.
+    pub fn selects_origin(&self, origin: &AgentRef) -> bool {
+        self.scope_agent_ref
+            .as_ref()
+            .is_none_or(|agent| agent == origin)
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         if !(1..=MAX_HARNESS_LIST).contains(&self.limit) {
             return Err(ValidationError("invalid harness page limit"));

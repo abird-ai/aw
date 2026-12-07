@@ -10,11 +10,12 @@ use aw_control::{
 use std::collections::BTreeSet;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const METHODS: [Method; 17] = [
+const METHODS: [Method; 18] = [
     Method::SystemDescribe,
     Method::AgentsCreate,
     Method::AgentsSend,
     Method::HarnessesPrepare,
+    Method::HarnessesList,
     Method::HarnessesGet,
     Method::HarnessesDiff,
     Method::JobsList,
@@ -448,6 +449,7 @@ async fn dispatch_selected(
             "operation outside selected child scope",
         );
     }
+    let harness_list = projection.owner.harness_list && child.is_none();
     let harness_reads = projection.owner.harness_reads && child.is_none();
     let child_keys = child.and_then(|child| child.turn_keys(&request.call));
     let bound_read = match &request.call {
@@ -544,6 +546,7 @@ async fn dispatch_selected(
                     projection.owner.create_harness,
                 )
         }
+        Call::HarnessesList(list) => harness_list && list.selects_origin(origin),
         Call::HarnessesGet(_) | Call::HarnessesDiff(_) => harness_reads,
         Call::HarnessesPrepare(_) | Call::HarnessesPrepareDerived(_) => {
             projection.owner.harness_prepare
@@ -689,6 +692,7 @@ async fn dispatch_selected(
                             && match method {
                                 Method::AgentsCreate => projection.owner.agent_create,
                                 Method::HarnessesPrepare => projection.owner.harness_prepare,
+                                Method::HarnessesList => harness_list,
                                 Method::HarnessesGet | Method::HarnessesDiff => harness_reads,
                                 Method::AgentsSend => {
                                     projection.owner.agent_send

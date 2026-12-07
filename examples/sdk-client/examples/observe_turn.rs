@@ -5,13 +5,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use aw_client::{
         contracts::{
             AgentRef, CancelJobRequest, DiffHarnessRequest, GetJobRequest, HarnessRevisionRef,
-            JobSnapshot, JobSnapshotValue, JobVersion, ListTurnsRequest, OperationKey,
-            OperationView, TurnRef,
+            JobSnapshot, JobSnapshotValue, JobVersion, ListHarnessesRequest, ListTurnsRequest,
+            OperationKey, OperationView, TurnRef,
         },
         AgentSpec, Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY]]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY]]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -85,6 +85,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 serde_json::to_string(&candidate.map(|prepared| prepared.receipt))?
             }
+        }
+        (None, [action, limit, after @ ..])
+            if action == "--list-candidates" && after.len() <= 1 =>
+        {
+            let page = client
+                .harnesses_list(ListHarnessesRequest {
+                    scope_agent_ref: None,
+                    after: after.first().cloned(),
+                    limit: limit.parse()?,
+                })
+                .await?;
+            serde_json::to_string(&page)?
         }
         (None, [action, before, after]) if action == "--diff-candidates" => {
             let request = DiffHarnessRequest {

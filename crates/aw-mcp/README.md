@@ -154,6 +154,12 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile harness \
 
 Recover a preparation with `aw_operations_get` and its saved key. Pass the receipt’s `revision` to `aw_harnesses_get` to read the normalized definition and check its digest. To compare two saved revisions, pass their refs as `before` and `after` to `aw_harnesses_diff`. The result names changed fields, setting keys and logical components whose pins or dependencies changed. The original Store checks disclosure for both revisions in one snapshot. These reads also work after reopening the same Session.
 
+### Find private candidates for the bound Agent
+
+Enable `--server-control --server-control-harness-list` on the persistent owner, then attach to the saved origin with `--mcp-profile harness --mcp-writes none`. Call `aw_harnesses_list` with `{"limit":16}` to recover candidate refs when the original prepare keys are unavailable. The result names the bound `scope_agent_ref` and gives the caller’s private `revision` and `digest` pairs in ascending digest order. An explicit scope must name that same Agent.
+
+Pass a non-null `next_after` as `after` on the next call. Each page reads current metadata and accepts a limit of 1–128. Restart from the beginning to include new candidates sorting before your saved digest. Enable `--server-control-harness-reads` separately to inspect or compare the definitions.
+
 ### Create a private Agent on the running owner
 
 Start the persistent owner with `--server-control --server-control-writes agents.create`. Give the Work attachment the saved parent Agent ref and select creation on that connection.
@@ -514,8 +520,8 @@ validation are shared with native Rust. Publication stores metadata; it does
 not resolve code or activate an Agent.
 
 `aw_harnesses_list` with `{"limit": 16}` lists the caller's private candidates
-for the bound Agent, including inactive revisions. Optionally select one authorized
-`scope_agent_ref` in the same Project. Each entry contains only `revision` and
+for the bound Agent, including inactive revisions. Standalone Control can select
+another authorized `scope_agent_ref` in the same Project. Each entry contains only `revision` and
 `digest`. To continue, pass `next_after` as `after` with the same scope; null
 means no more candidates. The page limit is 1–128.
 

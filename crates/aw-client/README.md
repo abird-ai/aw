@@ -234,11 +234,14 @@ On a running Linux owner with `--server-control-harness-reads`, use `candidate.g
 
 `harnesses_prepare` accepts a complete `HarnessDefinition`, the original `PrepareHarnessRequest`, or a `DeriveHarnessRequest { from, changes }`. Both creation forms publish one immutable candidate. The compact changes support `append_instruction`, `name`, `limits`, and `repin` for an exact declared component. Keep the original key and the same construction arguments on recovery.
 
-`harnesses_list(ListHarnessesRequest)` lists the caller’s private candidate revisions
-for the attached origin or an authorized `scope_agent_ref` in the same Project.
-Use a `limit` of 1–128. Pass `next_after` as `after` with the same scope to continue
-in ascending digest order; null ends the listing. Use `harnesses_get(&revision)`
-for the definition. `client.agent(&agent_ref).harness()` reads the visible selection.
+`harnesses_list(ListHarnessesRequest)` lists the caller’s private candidate revisions.
+On a stock Linux owner, enable `--server-control-harness-list` and omit
+`scope_agent_ref` or supply the bound parent. Standalone hosts can also allow
+a visible Agent in the same Project. Use a `limit` of 1–128 and pass the returned
+`next_after` as `after` on the same origin. Rows arrive in ascending digest order.
+A null cursor ends the scan. Each page reads current metadata. Match the digest
+you saved and use `harnesses_get(&revision)` with the independent exact-read
+selection to retrieve the definition. `client.agent(&agent_ref).harness()` reads the visible selection.
 Use `client.jobs_get(turn_ref)` to inspect the revision recorded at Turn admission.
 A selection reports `bound`, `unbound` or `unavailable`.
 

@@ -206,6 +206,7 @@ Discover the capabilities of the bound host with `system.describe`. `aw mcp atta
 | Intent | Attached Rust client | MCP | Model |
 |---|---|---|---|
 | Prepare a definition or derive an immutable revision | `harnesses_prepare(key, spec)` | `aw_harnesses_prepare` | `harness({definition})` or `harness({from, changes})` |
+| Rediscover private candidate refs | `harnesses_list(ListHarnessesRequest)` | `aw_harnesses_list` | `harnesses_list({limit})` |
 | Read an exact candidate | `candidate.get(&mut client)` or `harnesses_get(&revision)` | `aw_harnesses_get` | `harnesses_get({revision})` |
 | Compare two candidate revisions | `harnesses_diff(DiffHarnessRequest { before, after })` | `aw_harnesses_diff` | `harnesses_diff({before, after})` |
 | Create work with an initial selection | `create(key, AgentSpec::new(title).harness(revision))` | `aw_agents_create` | `agent({task, harness_revision})` with subagents and harness selection enabled |
@@ -291,6 +292,8 @@ let mut spec = aw_client::AgentSpec::new("Reviewer").harness(candidate.revision(
 spec.task = Some("Review this change".into());
 let creation = client.agents().create(&create_key, spec).await?;
 ```
+
+If you saved a candidate digest but lost its revision ref, enable `--server-control-harness-list`. On an attached MCP Harness connection, call `aw_harnesses_list` with `{"limit":32}` and match the digest in the returned `candidates`. Resume with `{"limit":32,"after":"<next_after>"}` at the same parent until `next_after` is null. Rust accepts the same cursor after reconnect. Each row carries the revision and digest. To recover a particular preparation receipt, call `operations.get` with its original key.
 
 For a review before creation, enable `--server-control-harness-reads`. Read the original and derived definitions, then call `harnesses_diff` with their exact revision refs. A change to `instructions` appears in the diff’s `fields`. Read the instruction text in the derived definition and pass its reviewed revision to `AgentSpec::harness`. Attached MCP offers the two reads on `--mcp-profile harness`, including with `--mcp-writes none`. [Runnable reviewer](../../examples/sdk-client/README.md#select-a-prepared-harness-for-a-private-child)
 

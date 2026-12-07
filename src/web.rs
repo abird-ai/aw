@@ -1041,6 +1041,7 @@ pub struct LocalControlOptions {
     methods: LocalControlSelection,
     agent_create: bool,
     harness_prepare: bool,
+    harness_list: bool,
     harness_reads: bool,
     create_task: bool,
     create_harness: bool,
@@ -1079,6 +1080,12 @@ impl LocalControlOptions {
     /// Allow keyed preparation of immutable harness candidates under this origin.
     pub fn with_harness_prepare(mut self, enabled: bool) -> Self {
         self.harness_prepare = enabled;
+        self
+    }
+
+    /// List private candidates prepared under the socket's bound Agent.
+    pub fn with_harness_list(mut self, enabled: bool) -> Self {
+        self.harness_list = enabled;
         self
     }
 

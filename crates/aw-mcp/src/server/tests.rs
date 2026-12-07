@@ -51,6 +51,45 @@ fn export_profiles_preserve_authoring_and_keep_inspection_read_only() {
 }
 
 #[test]
+fn attached_harness_inventory_limits_explicit_scope_to_the_bound_origin() {
+    let origin = aw_control::AgentRef::new("/d:d/i:i/p:p/a:reviewer").unwrap();
+    let other = aw_control::AgentRef::new("/d:d/i:i/p:p/a:worker").unwrap();
+    let validator = |scope| {
+        let tool = tool_definition(
+            Method::HarnessesList,
+            &Capabilities::baseline(),
+            FiniteExports::default(),
+            AttachedExports {
+                harness_list_scope: scope,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::offered(&tool, "aw").unwrap().2
+    };
+    let bound = validator(Some(&origin));
+    let standalone = validator(None);
+    for args in [
+        json!({"limit": 1}),
+        json!({"limit": 128, "scope_agent_ref": null}),
+        json!({"limit": 1, "scope_agent_ref": origin, "after": "a".repeat(64)}),
+    ] {
+        assert!(bound.is_valid(&args));
+        assert!(standalone.is_valid(&args));
+    }
+    let foreign = json!({"limit": 1, "scope_agent_ref": other});
+    assert!(!bound.is_valid(&foreign));
+    assert!(standalone.is_valid(&foreign));
+    for args in [
+        json!({"limit": 129}),
+        json!({"limit": 0}),
+        json!({"limit": 1, "after": "bad"}),
+    ] {
+        assert!(!bound.is_valid(&args));
+    }
+}
+
+#[test]
 fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     // Exercise the exported catalog through AW's existing MCP client schema
     // admission, including nested definitions and the protocol's object shape.

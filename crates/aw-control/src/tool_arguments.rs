@@ -274,6 +274,17 @@ pub fn selected_private_create_schema(
     flat_schema(method, schema)
 }
 
+/// Flat harnesses.list arguments for the bound Agent's private candidates.
+#[cfg(feature = "schema")]
+pub fn bound_harness_list_schema(
+    origin: &crate::AgentRef,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    let method = Method::HarnessesList;
+    let mut schema = method.params_schema();
+    schema["properties"]["scope_agent_ref"] = serde_json::json!({"enum": [null, origin]});
+    flat_schema(method, schema)
+}
+
 /// Flat agents.send arguments for the exact Agent selected by an attachment.
 #[cfg(feature = "schema")]
 pub fn bound_agent_send_schema(

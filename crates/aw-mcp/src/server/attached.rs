@@ -401,6 +401,7 @@ pub async fn serve_stdio_attached_with_selection(
         if profile == AttachedProfile::Harness {
             return name == Method::SystemDescribe.as_str()
                 || name == Method::OperationsGet.as_str()
+                || name == Method::HarnessesList.as_str()
                 || name == Method::HarnessesGet.as_str()
                 || name == Method::HarnessesDiff.as_str()
                 || harness_prepare && name == Method::HarnessesPrepare.as_str();
@@ -494,6 +495,7 @@ pub async fn serve_stdio_attached_with_selection(
             create_agent: endpoint.agent_create,
             create_task,
             create_harness,
+            harness_list_scope: endpoint.harness_profile.then_some(origin),
             send_agent: endpoint.send_agent.as_ref(),
             turn_agent: None,
             history_agent: turn_history.then_some(origin),
@@ -736,6 +738,7 @@ impl AttachedOwner {
             )
         };
         let allowed = match &request.call {
+            Call::HarnessesList(list) => self.harness_profile && list.selects_origin(&self.origin),
             Call::HarnessesGet(_) | Call::HarnessesDiff(_) => self.harness_profile,
             Call::HarnessesPrepare(_) | Call::HarnessesPrepareDerived(_) => self.harness_prepare,
             Call::AgentsCreate(spec) => {
@@ -791,6 +794,10 @@ impl AttachedOwner {
             (Call::SystemDescribe(_), _) => {
                 client.describe().await.map(ResultValue::SystemDescribe)
             }
+            (Call::HarnessesList(list), _) => client
+                .harnesses_list(list)
+                .await
+                .map(ResultValue::HarnessesList),
             (Call::HarnessesGet(get), _) => client
                 .harnesses_get(&get.revision)
                 .await

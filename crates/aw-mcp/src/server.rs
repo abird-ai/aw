@@ -154,6 +154,7 @@ struct AttachedExports<'a> {
     create_agent: bool,
     create_task: bool,
     create_harness: bool,
+    harness_list_scope: Option<&'a aw_control::AgentRef>,
     send_agent: Option<&'a aw_control::AgentRef>,
     turn_agent: Option<&'a aw_control::AgentRef>,
     history_agent: Option<&'a aw_control::AgentRef>,
@@ -829,6 +830,10 @@ fn tool_definition(
                 attached.create_harness,
             )
         }
+        Method::HarnessesList => match attached.harness_list_scope {
+            Some(origin) => aw_control::tool_arguments::bound_harness_list_schema(origin),
+            None => aw_control::tool_arguments::schema_for(method, capabilities),
+        },
         Method::AgentsSend => match attached.send_agent {
             Some(origin) => aw_control::tool_arguments::bound_agent_send_schema(origin),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
@@ -901,6 +906,8 @@ fn tool_definition(
         "Create a private child in the bound Agent's Project. An optional task submits its initial Input. Save operation_key before calling and recover the original child and Input with aw_operations_get."
     } else if method == Method::AgentsCreate && attached.create_agent {
         "Create a private child in the bound Agent's Project with an optional title. Save operation_key before calling. Recover the child's publication receipt with aw_operations_get."
+    } else if method == Method::HarnessesList && attached.harness_list_scope.is_some() {
+        "List the caller's private harness revisions and digests for the bound Agent. Pass next_after as after to continue in digest order."
     } else if method == Method::Alarm && attached.alarm_origin.is_some() {
         "Register a non-waking alarm under an existing Turn of this Agent. at is UTC Unix milliseconds as a decimal string. Save operation_key to recover the original Job with aw_operations_get."
     } else if method == Method::FsWatch && attached.watch_origin.is_some() {
