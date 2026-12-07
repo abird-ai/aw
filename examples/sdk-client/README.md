@@ -46,6 +46,17 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-child-turn "$CREATE_KEY" "
 
 The Rust command returns the submission, Turn and harness admitted for that Turn. On MCP Inspect use `aw_jobs_get` with the selected Turn ref. This selection grants observation of the initial Turn under current child visibility. It carries no authority to cancel the Turn or delegate further spending.
 
+## Select a harness for an owner-funded child
+
+On a native foreground run, the owner can grant delegation with `--subagent-enabled` and expose the `harness` tool with `--tools-allow harness`. The parent model prepares a harness, then passes the returned `revision` as `harness_revision` to `agent` along with the child's first task. The child runs that task under the selected revision and the parent's delegation budget. The example uses a loopback provider and allows one child model attempt.
+
+```sh
+scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
+python3 -B examples/sdk-client/test_owner_delegation.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+```
+
+After the foreground run exits, `aw session show` recovers the parent's tool results and `aw subagent list --output-json` reports the child relation, payer, allocation and usage. The example reads the admitted revision and answer through standalone MCP Inspect on the original parent, then reopens the child's Session with Turn reads and checks the same result with the Rust observer.
+
 ## Submit to the running Agent
 
 Start a persistent Linux owner with its configured provider and `--server-control --server-control-turns --server-control-writes agents.send`. Save the operation key and bound Agent ref before submitting.

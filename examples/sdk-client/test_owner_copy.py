@@ -33,7 +33,12 @@ class Provider(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls += 1
         self.offered = {tool["function"]["name"] for tool in request.get("tools", [])}
-        tool = self.tool_call(self.server.calls)
+        self.respond(request, self.server.calls)
+
+    def respond(self, request, number):
+        self.completion(tool=self.tool_call(number))
+
+    def completion(self, *, tool=None, answer="Job started.", usage=None):
         if tool:
             name, args = tool
             assert name in self.offered
@@ -41,9 +46,11 @@ class Provider(BaseHTTPRequestHandler):
                                      "function": {"name": name, "arguments": json.dumps(args)}}]}
             finish = "tool_calls"
         else:
-            delta, finish = {"content": "Job started."}, "stop"
+            delta, finish = {"content": answer}, "stop"
         chunks = [{"choices": [{"index": 0, "delta": delta}]},
                   {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}]
+        if usage is not None:
+            chunks[-1]["usage"] = usage
         body = ("".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

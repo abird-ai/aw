@@ -2182,6 +2182,11 @@ fn run_agent_with_shell_containment(
     args.extensions.parsed()?;
     let wants_web = args.web || (wants_owner && args.serve_web);
     let wants_host = wants_owner || wants_web;
+    if wants_host && args.subagents {
+        return Err(Error::Denied(
+            "--subagent-enabled requires the native single-user CLI",
+        ));
+    }
     if wants_host && !args.mcp.is_empty() {
         return Err(Error::Denied(
             "R5 MCP connections require native single-user Agent mode; not web/owner",
@@ -5314,6 +5319,7 @@ impl aw::headless::AgentClosePort for StdioAgentClosePort {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AgentHostMode {
     Foreground,
+    #[cfg(feature = "mcp-server")]
     QueueDriver,
     Inspect,
 }
@@ -6494,6 +6500,24 @@ impl Host {
                     current_project_ref.clone(),
                     router.clone(),
                 )?;
+                let (control, jobs) = if mode == AgentHostMode::Inspect {
+                    (control.without_finite_jobs(), None)
+                } else {
+                    (control, job_runtime.as_ref())
+                };
+                // The Actor Envelope captures the final selected ToolRegistry and policy.
+                if !control_names.is_empty() {
+                    let control = Arc::new(control.clone());
+                    let names = control_names.iter().map(String::as_str).collect::<Vec<_>>();
+                    let tools = if mode == AgentHostMode::Inspect {
+                        control.model_tools(&names)?
+                    } else {
+                        control.model_tools_for_owner_start(&names)?
+                    };
+                    for tool in tools {
+                        agent.register_host_tool(tool)?;
+                    }
+                }
                 let branch = persistent.handle.branch()?.id;
                 let owner = aw::actor_owner::Service::attach_for_agent(
                     persistent.store.clone(),
@@ -6501,11 +6525,6 @@ impl Host {
                     &branch,
                     &agent,
                 )?;
-                let (control, jobs) = if mode == AgentHostMode::Inspect {
-                    (control.without_finite_jobs(), None)
-                } else {
-                    (control, job_runtime.as_ref())
-                };
                 router.register_live_owner_with_jobs(
                     &canonical,
                     owner.clone(),
@@ -6516,17 +6535,10 @@ impl Host {
                 if mode == AgentHostMode::Foreground {
                     router.attach_stdio_clock(&canonical, &owner)?;
                 }
-                if !control_names.is_empty() {
-                    let control = Arc::new(control.clone());
-                    let names = control_names.iter().map(String::as_str).collect::<Vec<_>>();
-                    let tools = if mode == AgentHostMode::QueueDriver {
-                        control.model_tools_for_driver(&names)?
-                    } else {
-                        control.model_tools(&names)?
-                    };
-                    for tool in tools {
-                        agent.register_host_tool(tool)?;
-                    }
+                if file_watch && !router.file_watch_available(&persistent.actor, &canonical) {
+                    return Err(Error::Denied(
+                        "selected file watch lacks a live native read grant",
+                    ));
                 }
                 self.agent_state_port = Some(Arc::new(StdioAgentStatePort {
                     store: persistent.store.clone(),
@@ -9123,7 +9135,13 @@ mod phase54_cli_tests {
         ];
         let mut host = model_selection_host(&temp.0, aw::ToolMode::Off, &selected, true);
         host.ensure(false, "selected tools").unwrap();
-        let specs = host.agent.as_ref().unwrap().tool_specs();
+        let agent = host.agent.as_ref().unwrap();
+        host.agent_jobs_owner
+            .as_ref()
+            .unwrap()
+            .verify_rpc_agent(agent)
+            .unwrap();
+        let specs = agent.tool_specs();
         let names = specs
             .iter()
             .map(|spec| spec.name.as_str())

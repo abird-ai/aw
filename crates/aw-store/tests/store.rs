@@ -1037,7 +1037,7 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
         .reserve_delegation_child(&actor, &parent.id, &branch.id, 1, limits, None, 1)
         .is_err());
 
-    let (first, first_child, _) = store
+    let (first, first_child, first_branch) = store
         .create_subagent_session(
             &actor,
             &parent.id,
@@ -1054,7 +1054,7 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
             SubagentMode::Foreground,
         )
         .unwrap();
-    let (second, _, _) = store
+    let (second, second_child, _) = store
         .create_subagent_session(
             &actor,
             &parent.id,
@@ -1073,13 +1073,42 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
         .unwrap();
     store.mark_subagent_running(&actor, &first.id).unwrap();
     assert!(store.mark_subagent_running(&actor, &second.id).is_err());
+    let ticket = format!("jc_{}", "a".repeat(64));
     store
-        .fail_admitted_subagent(&actor, &second.id, "active limit")
+        .reserve_delegation_continuation(&actor, &first_child.id, &ticket)
+        .unwrap();
+    store
+        .claim_delegation_continuation(&actor, &first_child.id, &ticket, 2)
         .unwrap();
 
-    store
-        .reserve_delegation_model_attempt(&actor, &root.id, &first_child.id, 1, 1, &identity)
+    let (_, journal) = store
+        .activate(&actor, &first_child.id, &first_branch.id)
         .unwrap();
+    let start =
+        |ordinal| journal.start_delegated_invocation(&root.id, 1, ordinal, identity.clone(), None);
+    assert!(start(1).await.is_err(), "a live allocation has no Turn yet");
+    journal
+        .begin(TurnStart {
+            turn_id: 1,
+            prompt: "first".into(),
+            identity: identity.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        start(2).await.is_err(),
+        "a skipped ordinary invocation cannot consume budget"
+    );
+    assert_eq!(
+        store
+            .delegation_root(&actor, &root.id)
+            .unwrap()
+            .model_attempts_started,
+        0
+    );
+    start(1).await.unwrap();
+    assert!(start(1).await.is_err());
+    // A budget receipt can be replayed idempotently without issuing a dispatch.
     store
         .reserve_delegation_model_attempt(&actor, &root.id, &first_child.id, 1, 1, &identity)
         .unwrap();
@@ -1109,12 +1138,25 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
         outcome: "response_received".into(),
         usage_verified: false,
     };
+    journal
+        .append(
+            1,
+            JournalEntry::InvocationFinished {
+                record: first_record.clone(),
+            },
+        )
+        .await
+        .unwrap();
     store
         .finish_delegation_model_attempt(&actor, &root.id, &first_child.id, 1, &first_record)
         .unwrap();
     store
         .reserve_delegation_model_attempt(&actor, &root.id, &first_child.id, 1, 2, &identity)
         .unwrap();
+    assert!(
+        start(2).await.is_err(),
+        "a preexisting reservation cannot authorize redispatch"
+    );
     let second_record = InvocationRecord {
         tool_declarations: None,
         ordinal: 2,
@@ -1138,6 +1180,19 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
 
     store
         .settle_subagent(&actor, &first.id, "completed", None)
+        .unwrap();
+    store.mark_subagent_running(&actor, &second.id).unwrap();
+    assert!(
+        !store
+            .consume_delegation_continuation_for_turn(&actor, &second_child.id, 2)
+            .unwrap(),
+        "Turn 2 on a sibling cannot consume the first child's ticket"
+    );
+    assert!(store
+        .claim_delegation_continuation(&actor, &second_child.id, &ticket, 2)
+        .is_err());
+    store
+        .settle_subagent(&actor, &second.id, "completed", None)
         .unwrap();
     let budget = store.delegation_root(&actor, &root.id).unwrap();
     assert_eq!(budget.children_created, 2);
@@ -1167,7 +1222,7 @@ async fn delegation_deadline_blocks_new_child_admission() {
         .begin(TurnStart {
             turn_id: 1,
             prompt: "deadline".into(),
-            identity,
+            identity: identity.clone(),
         })
         .await
         .unwrap();
@@ -1176,15 +1231,48 @@ async fn delegation_deadline_blocks_new_child_admission() {
         max_active_children: 1,
         max_model_attempts: 2,
         max_depth: 1,
-        deadline_seconds: 1,
+        deadline_seconds: 2,
     };
     let (root, allocation) = store
         .reserve_delegation_child(&actor, &parent.id, &branch.id, 1, limits, None, 1)
         .unwrap();
-    store
-        .fail_delegation_child_allocation(&actor, &allocation.id, "fixture")
+    let (relation, child, child_branch) = store
+        .create_subagent_session(
+            &actor,
+            &parent.id,
+            &branch.id,
+            1,
+            "child",
+            &format!("{:x}", Sha256::digest(b"task")),
+            &identity,
+            &root.id,
+            &allocation.id,
+            1,
+            "off",
+            None,
+            SubagentMode::Foreground,
+        )
         .unwrap();
-    std::thread::sleep(Duration::from_millis(1100));
+    store.mark_subagent_running(&actor, &relation.id).unwrap();
+    let (_, journal) = store.activate(&actor, &child.id, &child_branch.id).unwrap();
+    journal
+        .begin(TurnStart {
+            turn_id: 1,
+            prompt: "task".into(),
+            identity: identity.clone(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert!(matches!(
+        journal
+            .start_delegated_invocation(&root.id, 1, 1, identity, None)
+            .await,
+        Err(Error::Limit(_))
+    ));
+    let expired = store.delegation_root(&actor, &root.id).unwrap();
+    assert_eq!(expired.model_attempts_started, 0);
+    assert_eq!(expired.state, "exhausted");
     assert!(store
         .reserve_delegation_child(&actor, &parent.id, &branch.id, 1, limits, None, 1)
         .is_err());

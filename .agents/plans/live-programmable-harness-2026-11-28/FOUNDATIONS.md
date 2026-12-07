@@ -77,6 +77,8 @@ Exact catalog slice, locked/offline: `aw-control --all-features` **42 passed**, 
 
 Original selected-create verification on the integrated source: `host_control` (2), `host_execution` (1), Store `agent_host::tests::` (3) and native `harness_admission` (3) passed. The real root-driver parked-Turn regression, exact native Hook retirement, quiescent vault withdrawal and all 14 Core `journal` tests passed. Retained snapshots/handles block Hook removal; failed Tool intent never enters the effect; a hidden provider continuation is refused on restore. `agents.create` is **not** the delegated allocation constructor: the isolated owner-paid patch is not in `main`. Before scoped calls it applied to the working files, but not the staged `harness_binding.rs:1022`. At `9f823ec` both checks additionally require a Host `service/harnesses.rs` rebase; the index still has the original Store conflict. No delegated-positive case is claimed.
 
+**Later implementation.** `506e78f` integrated selected first revisions into the model’s funded `agent` constructor. It binds the revision at the child’s original allocation under the parent Turn. The later [native CLI workflow](../../../examples/sdk-client/README.md#select-a-harness-for-an-owner-funded-child) exercises that constructor and reads the admitted revision and metered result after exit. The stock socket’s `agents.create` has separate creation and child Turn authorities.
+
 ### M1 decision — signed `0ea8293`
 
 | Gate | Evidence and limits |

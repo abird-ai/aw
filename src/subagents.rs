@@ -353,51 +353,15 @@ impl TurnJournal for BudgetJournal {
                 identity,
                 tool_declarations,
             } => Box::pin(async move {
-                let session = self.inner.session_id();
-                self.store.reserve_delegation_model_attempt(
-                    &self.actor,
-                    &self.root_id,
-                    session,
-                    turn_id,
-                    ordinal,
-                    &identity,
-                )?;
-                let mark_unknown = |stage: &str, error: &Error| {
-                    let bounded = format!("{stage}: {error}")
-                        .chars()
-                        .take(2048)
-                        .collect::<String>();
-                    let _ = self.store.mark_delegation_model_attempt_unknown(
-                        &self.actor,
+                self.inner
+                    .start_delegated_invocation(
                         &self.root_id,
-                        session,
                         turn_id,
                         ordinal,
-                        &bounded,
-                    );
-                };
-                self.store
-                    .consume_delegation_continuation_for_turn(&self.actor, session, turn_id)
-                    .inspect_err(|error| {
-                        mark_unknown(
-                            "continuation conversion failed after model-attempt reservation",
-                            error,
-                        );
-                    })?;
-                let intent = JournalEntry::InvocationStarted {
-                    ordinal,
-                    identity,
-                    tool_declarations,
-                };
-                self.inner
-                    .append(turn_id, intent)
+                        identity,
+                        tool_declarations,
+                    )
                     .await
-                    .inspect_err(|error| {
-                        mark_unknown(
-                            "ordinary invocation intent failed after budget reservation",
-                            error,
-                        );
-                    })
             }),
             JournalEntry::InvocationFinished { record } => Box::pin(async move {
                 self.inner
@@ -3088,15 +3052,8 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                 "Agent constructor call identity was reused with changed semantics",
             ));
         }
-        let binding = self
-            .inner
-            .store
-            .agent_bindings(&ctx.actor)?
-            .into_iter()
-            .find(|binding| binding.session_id == relation.child_session_id)
-            .ok_or(Error::Storage(
-                "Agent constructor replay child has no Session-derived binding",
-            ))?;
+        let store = &self.inner.store;
+        let (binding, initial) = store.agent_constructor_child(&ctx.actor, &relation.id)?;
         let canonical = format!(
             "/d:{}/i:{}/p:{}/a:{}",
             binding.domain_handle,
@@ -3123,56 +3080,75 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                 "{canonical} agent closing rev={revision} unchanged"
             ))));
         }
-        let branch = self
-            .inner
-            .store
-            .branches(&ctx.actor, &binding.session_id)?
-            .into_iter()
-            .find(|branch| branch.id == binding.branch_id)
-            .ok_or(Error::Storage("Agent constructor replay branch is missing"))?;
-        if branch.active_run.is_some() {
-            return Ok(Some(ToolOutput::text(format!(
-                "{canonical} agent running rev={revision} unchanged"
-            ))));
-        }
-        let view = self
-            .inner
-            .store
-            .open(&ctx.actor, &binding.session_id, &binding.branch_id)?
-            .view()?;
-        let state = if view.history.needs_reconciliation {
+        let activity =
+            store.agent_branch_activity(&ctx.actor, &binding.session_id, &binding.branch_id)?;
+        let state = if activity.has_active_run {
+            "running"
+        } else if store.idle_agent_needs_reconciliation(
+            &ctx.actor,
+            &binding.session_id,
+            &binding.branch_id,
+        )? {
             "blocked"
-        } else if view.history.turns.is_empty() {
+        } else if activity.next_turn == 1 {
             "waiting"
         } else {
             "idle"
         };
+        let status = || {
+            Some(ToolOutput::text(format!(
+                "{canonical} agent {state} rev={revision} unchanged"
+            )))
+        };
         if args.background {
-            return Ok(Some(ToolOutput::text(format!(
-                "{canonical} agent {state} rev={revision} unchanged"
-            ))));
+            return Ok(status());
         }
-        let Some(turn) = view.history.turns.last() else {
-            return Ok(Some(ToolOutput::text(format!(
-                "{canonical} agent {state} rev={revision} unchanged"
-            ))));
+        let Some(fact) = initial.filter(|fact| {
+            let input = &fact.admission;
+            fact.state == aw_store::InputAdmissionState::Settled
+                && input.payload_sha256 == relation.task_sha256
+                && input.request_id
+                    == aw::actor_owner::Service::bound_text_request_id(
+                        &binding.session_id,
+                        &binding.branch_id,
+                        input.turn_id,
+                        &args.task,
+                    )
+        }) else {
+            return Ok(status());
         };
-        let outcome = match turn.outcome {
-            aw::conversation::Outcome::Completed => "ok",
-            aw::conversation::Outcome::Cancelled => "cancelled",
-            aw::conversation::Outcome::Incomplete => "unknown",
-            aw::conversation::Outcome::Failed => "fail",
+        let id = fact.admission.turn_id;
+        let parent = ctx.execution_owner.as_ref().ok_or(Error::Denied(
+            "constructor replay requires a bound parent Agent",
+        ))?;
+        let Some(turn) = store.agent_turn_get(
+            &ctx.actor,
+            parent.canonical_ref(),
+            &format!("{canonical}/t:{id}"),
+        )?
+        else {
+            return Ok(status());
         };
-        let (answer, truncated) = Self::bounded_answer(&turn.answer);
+        let Some(result) = turn.result else {
+            return Ok(status());
+        };
+        let outcome = match turn.status {
+            aw_store::TurnStatus::Completed => "ok",
+            aw_store::TurnStatus::Cancelled => "cancelled",
+            aw_store::TurnStatus::Failed => "fail",
+            aw_store::TurnStatus::Running
+            | aw_store::TurnStatus::Incomplete
+            | aw_store::TurnStatus::Interrupted => "unknown",
+        };
+        let (answer, truncated) = Self::bounded_answer(&result.answer);
         let mut text = format!(
-            "{canonical} agent {state} rev={revision} turn=t:{} outcome={outcome} unchanged",
-            turn.id
+            "{canonical} agent {state} rev={revision} turn=t:{id} outcome={outcome} unchanged"
         );
         if !answer.is_empty() {
             text.push('\n');
             text.push_str(&answer);
         }
-        if truncated {
+        if truncated || result.answer_truncated {
             text.push_str("\n[answer truncated]");
         }
         Ok(Some(ToolOutput::text(text)))
@@ -4898,6 +4874,7 @@ mod tests {
 
     struct ForkHistoryProvider {
         calls: Arc<AtomicUsize>,
+        finish_successor: Arc<tokio::sync::Notify>,
     }
     impl Provider for ForkHistoryProvider {
         fn stream<'a>(
@@ -4923,8 +4900,12 @@ mod tests {
                 assert!(!messages
                     .iter()
                     .any(|message| message.content == "active parent turn"));
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                sink("fork child answer")?;
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    sink("fork child answer")?;
+                } else {
+                    self.finish_successor.notified().await;
+                    sink("successor answer")?;
+                }
                 Ok(CompletionMeta {
                     finish_reason: "stop".into(),
                     usage: Usage {
@@ -6703,6 +6684,7 @@ mod tests {
         aw_platform::ensure_private_dir(&directory).unwrap();
         let actor = PrincipalId::new("local:fork-model-agent").unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
+        let finish_successor = Arc::new(tokio::sync::Notify::new());
         let accounts = ProviderAccounts::new("local").unwrap();
         accounts
             .register(
@@ -6714,6 +6696,7 @@ mod tests {
                 ),
                 Arc::new(ForkHistoryProvider {
                     calls: calls.clone(),
+                    finish_successor: finish_successor.clone(),
                 }),
             )
             .unwrap();
@@ -6877,6 +6860,35 @@ mod tests {
         assert_eq!(child_view.history.turns[1].id, 2);
         assert_eq!(child_view.history.turns[1].prompt, "fork child task");
         assert_eq!(child_view.history.next_turn_id, 3);
+        let root_id = child.delegation_root_id.as_deref().unwrap();
+        let allocation = store
+            .delegation_child_allocation(&actor, child.delegation_allocation_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(allocation.parent_session_id, parent.id);
+        assert_eq!(allocation.parent_branch_id, branch.id);
+        assert_eq!(allocation.parent_turn_id, ctx.turn_id);
+        assert_eq!(
+            allocation.child_session_id.as_deref(),
+            Some(child.child_session_id.as_str())
+        );
+        assert_eq!(allocation.root_id, root_id);
+        assert_eq!(allocation.selected_identity.as_ref(), Some(&identity));
+        assert_eq!(
+            identity.payer,
+            aw_agent_core::BillingOwner::User(actor.clone())
+        );
+        assert_eq!(identity.inference_executor, "local");
+        assert_eq!(child.identity, identity);
+        assert_eq!(
+            child_view.history.turns[1].invocations[0].identity,
+            identity
+        );
+        let root = store.delegation_root(&actor, root_id).unwrap();
+        assert_eq!(
+            (root.model_attempts_started, root.model_attempts_finished),
+            (1, 1)
+        );
+        assert_eq!((root.input_tokens_known, root.output_tokens_known), (5, 2));
 
         let replay_args = json!({
             "task":"fork child task",
@@ -6906,10 +6918,87 @@ mod tests {
             constructor.execute(ctx.clone(), &wrong).await,
             Err(Error::Denied(_))
         ));
-        let replay = constructor.execute(ctx, &replay_args).await.unwrap();
-        assert!(!replay.is_error, "{}", replay.content);
-        assert!(replay.content.contains(" unchanged"));
+        let replay = constructor
+            .execute(ctx.clone(), &replay_args)
+            .await
+            .unwrap();
+        assert!(
+            replay
+                .content
+                .contains("turn=t:2 outcome=ok unchanged\nfork child answer"),
+            "{}",
+            replay.content
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Identical text on a later Input must never change the original constructor result.
+        let router = service.agent_jobs_router().unwrap();
+        let continuation = aw_tools_adapter::agent_jobs::AgentJobRouter::send(
+            router.as_ref(),
+            &ToolContext {
+                call_id: "continue-fork".into(),
+                effect: ToolEffect::Control,
+                ..ctx.clone()
+            },
+            aw_tools_adapter::agent_jobs::AgentJobSend {
+                reference: turn_ref.strip_suffix("/t:2").unwrap().to_owned(),
+                revision: None,
+                mode: aw_tools_adapter::agent_jobs::AgentSendMode::Auto,
+                input: aw_tools_adapter::agent_jobs::AgentSendInput::Text("fork child task".into()),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!continuation.is_error, "{}", continuation.content);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while calls.load(Ordering::SeqCst) != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let busy = constructor
+            .execute(ctx.clone(), &replay_args)
+            .await
+            .unwrap();
+        assert!(busy.content.contains(" agent running "), "{}", busy.content);
+        assert!(
+            busy.content
+                .contains("turn=t:2 outcome=ok unchanged\nfork child answer"),
+            "{}",
+            busy.content
+        );
+        finish_successor.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store
+                .agent_branch_activity(&actor, &child_binding.session_id, &child_binding.branch_id)
+                .unwrap()
+                .has_active_run
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let idle = constructor.execute(ctx, &replay_args).await.unwrap();
+        assert!(idle.content.contains(" agent idle "), "{}", idle.content);
+        assert!(
+            idle.content
+                .contains("turn=t:2 outcome=ok unchanged\nfork child answer"),
+            "{}",
+            idle.content
+        );
+        let root = store.delegation_root(&actor, root_id).unwrap();
+        assert_eq!(
+            (
+                root.children_created,
+                root.model_attempts_started,
+                root.model_attempts_finished
+            ),
+            (1, 2, 2)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         drop(service);
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();

@@ -2730,6 +2730,22 @@ impl Service {
         self.controller.validate_agent_binding(agent)
     }
 
+    /// Stable identity of the same-user direct Input, including the exact Turn.
+    pub fn bound_text_request_id(session: &str, branch: &str, turn: u64, text: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"aw-agent-input-fast-path-v1\0");
+        for part in [
+            session.as_bytes(),
+            branch.as_bytes(),
+            &turn.to_be_bytes(),
+            text.as_bytes(),
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        format!("ui_{:x}", hash.finalize())
+    }
+
     /// Mint exactly one current owned Input from an RPC-supplied bounded
     /// request correlation and text. No caller may supply Runtime/Actor key,
     /// sender/site, Envelope, process incarnation or writer epoch.
@@ -2743,18 +2759,7 @@ impl Service {
         }
         self.verify_rpc_agent(agent)?;
         let turn = agent.next_turn_id();
-        let mut hash = Sha256::new();
-        hash.update(b"aw-agent-input-fast-path-v1\0");
-        for part in [
-            self.session.as_bytes(),
-            self.branch.as_bytes(),
-            &turn.to_be_bytes(),
-            text.as_bytes(),
-        ] {
-            hash.update((part.len() as u64).to_be_bytes());
-            hash.update(part);
-        }
-        let request_id = format!("ui_{:x}", hash.finalize());
+        let request_id = Self::bound_text_request_id(&self.session, &self.branch, turn, text);
         if let Ok(existing) = self.fact(&request_id) {
             return Err(match existing.state {
                 InputAdmissionState::Settled => {

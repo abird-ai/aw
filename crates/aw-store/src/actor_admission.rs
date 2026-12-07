@@ -10,7 +10,7 @@ use aw_agent_core::{AuthoritySegmentEvidence, Error, InvocationIdentity, Princip
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-const ACTION: &str = "actor.input";
+pub(super) const ACTION: &str = "actor.input";
 const MAX_ADMISSIONS_PER_SESSION: i64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

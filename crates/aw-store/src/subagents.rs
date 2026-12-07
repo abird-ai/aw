@@ -10,6 +10,21 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub(crate) enum ModelReservation {
+    Fresh,
+    Existing,
+    Expired,
+}
+
+impl ModelReservation {
+    pub(crate) fn check_deadline(self) -> Result<()> {
+        if matches!(self, Self::Expired) {
+            return Err(Error::Limit("delegation root deadline is exhausted"));
+        }
+        Ok(())
+    }
+}
+
 const CONTINUATION_ACTION: &str = "delegation.continuation";
 const AGENT_CLOSE_ACTION: &str = "agent.close_requested";
 const AGENT_CONSTRUCTOR_ACTION: &str = "agent.constructor";
@@ -1475,7 +1490,30 @@ impl SessionStore {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let root = delegation_root_row(&tx, root_id)?;
-        if !principal_is_session_owner(&tx, &root.root_session_id, actor)? {
+        let reservation = Self::reserve_delegation_model_attempt_in(
+            &tx,
+            actor,
+            &root,
+            child_session_id,
+            turn_id,
+            ordinal,
+            identity,
+        )?;
+        db(tx.commit())?;
+        reservation.check_deadline()
+    }
+
+    fn reserve_delegation_model_attempt_in(
+        tx: &rusqlite::Connection,
+        actor: &PrincipalId,
+        root: &DelegationRootInfo,
+        child_session_id: &str,
+        turn_id: u64,
+        ordinal: u32,
+        identity: &InvocationIdentity,
+    ) -> Result<ModelReservation> {
+        let root_id = &root.id;
+        if !principal_is_session_owner(tx, &root.root_session_id, actor)? {
             return Err(Error::Denied(
                 "delegation model attempt belongs to another owner",
             ));
@@ -1486,6 +1524,7 @@ impl SessionStore {
                  FROM subagent_sessions s
                  JOIN delegation_child_allocations a ON a.id=s.delegation_allocation_id
                  WHERE s.child_session_id=?1 AND s.delegation_root_id=?2
+                   AND a.root_id=s.delegation_root_id AND a.child_session_id=s.child_session_id
                    AND s.state='running' AND a.state='running'",
                 params![child_session_id, root_id],
                 |r| r.get(0),
@@ -1520,7 +1559,7 @@ impl SessionStore {
                     "participant child attempt already reserved; do not replay",
                 ));
             }
-            return Ok(());
+            return Ok(ModelReservation::Existing);
         }
         if root.state != "active" || now() >= root.deadline_at {
             db(tx.execute(
@@ -1528,15 +1567,14 @@ impl SessionStore {
                  WHERE id=?2 AND state='active'",
                 params![now(), root_id],
             ))?;
-            db(tx.commit())?;
-            return Err(Error::Limit("delegation root deadline is exhausted"));
+            return Ok(ModelReservation::Expired);
         }
         if root.model_attempts_started >= root.limits.max_model_attempts {
             return Err(Error::Limit("delegation model-attempt limit reached"));
         }
         if &identity.actor != actor {
             crate::journal::require_participant_child_attempt_in(
-                &tx,
+                tx,
                 crate::agent_owner::AgentKey::new(&root.root_session_id, &root.root_branch_id),
                 child_session_id,
                 turn_id,
@@ -1569,8 +1607,52 @@ impl SessionStore {
                 "delegation model-attempt reservation raced its limit",
             ));
         }
-        db(tx.commit())?;
-        Ok(())
+        Ok(ModelReservation::Fresh)
+    }
+
+    pub(crate) fn start_delegation_model_in(
+        tx: &rusqlite::Connection,
+        owner: &PrincipalId,
+        root_id: &str,
+        child: crate::agent_owner::AgentKey<'_>,
+        turn_id: u64,
+        ordinal: u32,
+        identity: &InvocationIdentity,
+    ) -> Result<ModelReservation> {
+        let (_, root, allocation) = Self::running_delegation_in(tx, owner, child.session)?;
+        let parent = crate::agent_owner::AgentKey::new(
+            &allocation.parent_session_id,
+            &allocation.parent_branch_id,
+        );
+        if root.id != root_id
+            || crate::agent_owner::delegated_child_branch(tx, child.session, parent)?
+                != child.branch
+        {
+            return Err(Error::Denied(
+                "model dispatch is outside its delegated child allocation",
+            ));
+        }
+        let reservation = Self::reserve_delegation_model_attempt_in(
+            tx,
+            owner,
+            &root,
+            child.session,
+            turn_id,
+            ordinal,
+            identity,
+        )?;
+        match reservation {
+            ModelReservation::Existing => {
+                return Err(Error::Conflict(
+                    "delegation model attempt already reserved; do not replay",
+                ))
+            }
+            ModelReservation::Expired => return Ok(reservation),
+            ModelReservation::Fresh => {
+                Self::consume_delegation_continuation_in(tx, owner, &allocation, turn_id)?;
+            }
+        }
+        Ok(reservation)
     }
 
     pub fn mark_delegation_model_attempt_unknown(
@@ -2709,6 +2791,56 @@ impl SessionStore {
         Ok(Some((info, fingerprint)))
     }
 
+    /// Exact child binding and original budgeted Input of a durable model constructor.
+    /// A moved branch head or a later Input leaves its first admission unchanged.
+    pub fn agent_constructor_child(
+        &self,
+        actor: &PrincipalId,
+        id: &str,
+    ) -> Result<(
+        aw_store_api::AgentBindingInfo,
+        Option<crate::ActorInputFact>,
+    )> {
+        use crate::agent_owner;
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let relation = row(&tx, id)?;
+        let parent =
+            agent_owner::AgentKey::new(&relation.parent_session_id, &relation.parent_branch_id);
+        agent_owner::authorize_permission(&tx, actor, parent, crate::AgentPermission::View)?;
+        let session = &relation.child_session_id;
+        let branch = agent_owner::delegated_child_branch(&tx, session, parent)?;
+        let binding = crate::agent_binding_in(&tx, actor, session, &branch)?;
+        if !principal_is_session_owner(&tx, session, actor)? {
+            return Ok((binding, None));
+        }
+        let encoded = db(tx
+            .query_row(
+                "WITH initial AS (
+                 SELECT json_extract(data_json,'$.admission.request_id') AS request_id,
+                        json_extract(data_json,'$.admission.turn_id') AS turn
+                 FROM audit WHERE session_id=?1 AND action=?3
+                   AND json_extract(data_json,'$.admission.branch_id')=?2
+                 ORDER BY seq LIMIT 1
+             )
+             SELECT a.data_json FROM initial i JOIN audit a ON a.session_id=?1 AND a.action=?3
+               AND json_extract(a.data_json,'$.admission.request_id')=i.request_id
+             WHERE EXISTS(
+                 SELECT 1 FROM delegation_model_attempts
+                 WHERE root_id=?4 AND child_session_id=?1 AND turn_id=i.turn
+             ) ORDER BY a.seq DESC LIMIT 1",
+                params![
+                    session,
+                    branch,
+                    crate::actor_admission::ACTION,
+                    relation.delegation_root_id
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional())?;
+        Ok((binding, encoded.as_deref().map(crate::decode).transpose()?))
+    }
+
     pub fn subagent(&self, actor: &PrincipalId, id: &str) -> Result<SubagentInfo> {
         let c = self.connection()?;
         let info = row(&c, id)?;
@@ -2746,6 +2878,22 @@ impl SessionStore {
         DelegationRootInfo,
         DelegationChildAllocationInfo,
     )> {
+        let (relation, root, allocation) = Self::running_delegation_in(c, actor, child_session)?;
+        if root.state != "active" || now() >= root.deadline_at {
+            return Err(Error::Limit("delegation continuation root is exhausted"));
+        }
+        Ok((relation, root, allocation))
+    }
+
+    fn running_delegation_in(
+        c: &rusqlite::Connection,
+        actor: &PrincipalId,
+        child_session: &str,
+    ) -> Result<(
+        SubagentInfo,
+        DelegationRootInfo,
+        DelegationChildAllocationInfo,
+    )> {
         let id: String = db(c.query_row(
             "SELECT id FROM subagent_sessions WHERE child_session_id=?1 LIMIT 1",
             [child_session],
@@ -2771,6 +2919,8 @@ impl SessionStore {
         let root = delegation_root_row(c, root_id)?;
         let allocation = delegation_allocation_row(c, allocation_id)?;
         if allocation.root_id != root.id
+            || allocation.parent_session_id != relation.parent_session_id
+            || allocation.parent_branch_id != relation.parent_branch_id
             || allocation.child_session_id.as_deref() != Some(child_session)
             || allocation.state != "running"
         {
@@ -2778,10 +2928,41 @@ impl SessionStore {
                 "Agent continuation allocation no longer owns the child Session",
             ));
         }
-        if root.state != "active" || now() >= root.deadline_at {
-            return Err(Error::Limit("delegation continuation root is exhausted"));
-        }
         Ok((relation, root, allocation))
+    }
+
+    // Request IDs are parent-scoped; siblings still have distinct grants.
+    fn continuation_state_in(
+        tx: &rusqlite::Connection,
+        allocation: &DelegationChildAllocationInfo,
+        request_id: &str,
+    ) -> Result<Option<(String, Option<u64>)>> {
+        let row = db(tx
+            .query_row(
+                "SELECT json_extract(data_json,'$.state'), json_extract(data_json,'$.turn_id'),
+                    json_extract(data_json,'$.child_session_id')=?4 AND
+                    json_extract(data_json,'$.allocation_id')=?5 AND
+                    json_extract(data_json,'$.root_id')=?6
+             FROM audit WHERE session_id=?1 AND action=?2
+               AND json_extract(data_json,'$.request_id')=?3 ORDER BY seq DESC LIMIT 1",
+                params![
+                    allocation.parent_session_id,
+                    CONTINUATION_ACTION,
+                    request_id,
+                    allocation.child_session_id,
+                    allocation.id,
+                    allocation.root_id
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?)),
+            )
+            .optional())?;
+        match row {
+            None => Ok(None),
+            Some((state, turn, true)) => Ok(Some((state, turn))),
+            Some((_, _, false)) => Err(Error::Conflict(
+                "continuation belongs to another child allocation",
+            )),
+        }
     }
 
     pub fn reserve_delegation_continuation(
@@ -2803,18 +2984,8 @@ impl SessionStore {
         let (relation, root, allocation) =
             Self::delegation_continuation_relation_in(&tx, actor, child_session)?;
 
-        let latest: Option<String> = db(tx
-            .query_row(
-                "SELECT json_extract(data_json,'$.state')
-                 FROM audit
-                 WHERE session_id=?1 AND action=?2
-                   AND json_extract(data_json,'$.request_id')=?3
-                 ORDER BY seq DESC LIMIT 1",
-                params![relation.parent_session_id, CONTINUATION_ACTION, request_id],
-                |row| row.get(0),
-            )
-            .optional())?;
-        match latest.as_deref() {
+        let latest = Self::continuation_state_in(&tx, &allocation, request_id)?;
+        match latest.as_ref().map(|(state, _)| state.as_str()) {
             Some("reserved") => {
                 db(tx.commit())?;
                 return Ok(());
@@ -2875,30 +3046,10 @@ impl SessionStore {
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (relation, root, allocation) =
             Self::delegation_continuation_relation_in(&tx, actor, child_session)?;
-        let latest: Option<String> = db(tx
-            .query_row(
-                "SELECT json_extract(data_json,'$.state')
-                 FROM audit
-                 WHERE session_id=?1 AND action=?2
-                   AND json_extract(data_json,'$.request_id')=?3
-                 ORDER BY seq DESC LIMIT 1",
-                params![relation.parent_session_id, CONTINUATION_ACTION, request_id],
-                |row| row.get(0),
-            )
-            .optional())?;
-        match latest.as_deref() {
+        let latest = Self::continuation_state_in(&tx, &allocation, request_id)?;
+        match latest.as_ref().map(|(state, _)| state.as_str()) {
             Some("claimed") => {
-                let existing_turn: Option<u64> = db(tx
-                    .query_row(
-                        "SELECT json_extract(data_json,'$.turn_id')
-                         FROM audit
-                         WHERE session_id=?1 AND action=?2
-                           AND json_extract(data_json,'$.request_id')=?3
-                         ORDER BY seq DESC LIMIT 1",
-                        params![relation.parent_session_id, CONTINUATION_ACTION, request_id],
-                        |row| row.get(0),
-                    )
-                    .optional())?;
+                let existing_turn = latest.and_then(|(_, turn)| turn);
                 if existing_turn == Some(turn_id) {
                     db(tx.commit())?;
                     return Ok(());
@@ -2940,14 +3091,28 @@ impl SessionStore {
     ) -> Result<bool> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (relation, root, allocation) =
+        let (_, _, allocation) =
             Self::delegation_continuation_relation_in(&tx, actor, child_session)?;
+        let consumed = Self::consume_delegation_continuation_in(&tx, actor, &allocation, turn_id)?;
+        db(tx.commit())?;
+        Ok(consumed)
+    }
+
+    fn consume_delegation_continuation_in(
+        tx: &rusqlite::Connection,
+        actor: &PrincipalId,
+        allocation: &DelegationChildAllocationInfo,
+        turn_id: u64,
+    ) -> Result<bool> {
         let mut query = db(tx.prepare(
             "SELECT json_extract(a.data_json,'$.request_id'),
                     json_extract(a.data_json,'$.state')
              FROM audit a
              WHERE a.session_id=?1 AND a.action=?2
                AND json_extract(a.data_json,'$.turn_id')=?3
+               AND json_extract(a.data_json,'$.child_session_id')=?4
+               AND json_extract(a.data_json,'$.allocation_id')=?5
+               AND json_extract(a.data_json,'$.root_id')=?6
                AND a.seq=(
                  SELECT max(b.seq) FROM audit b
                  WHERE b.session_id=a.session_id AND b.action=a.action
@@ -2958,13 +3123,19 @@ impl SessionStore {
              ORDER BY a.seq LIMIT 2",
         ))?;
         let rows = db(query.query_map(
-            params![relation.parent_session_id, CONTINUATION_ACTION, turn_id],
+            params![
+                allocation.parent_session_id,
+                CONTINUATION_ACTION,
+                turn_id,
+                allocation.child_session_id,
+                allocation.id,
+                allocation.root_id
+            ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         ))?;
         let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
         drop(query);
         if rows.is_empty() {
-            db(tx.commit())?;
             return Ok(false);
         }
         if rows.len() != 1 {
@@ -2974,7 +3145,6 @@ impl SessionStore {
         }
         let (request_id, state) = &rows[0];
         if state == "consumed" {
-            db(tx.commit())?;
             return Ok(true);
         }
         if state != "claimed" {
@@ -2983,20 +3153,19 @@ impl SessionStore {
             ));
         }
         audit(
-            &tx,
-            &relation.parent_session_id,
+            tx,
+            &allocation.parent_session_id,
             actor,
             CONTINUATION_ACTION,
             serde_json::json!({
                 "request_id": request_id,
                 "state": "consumed",
                 "turn_id": turn_id,
-                "root_id": root.id,
+                "root_id": allocation.root_id,
                 "allocation_id": allocation.id,
-                "child_session_id": child_session,
+                "child_session_id": allocation.child_session_id,
             }),
         )?;
-        db(tx.commit())?;
         Ok(true)
     }
 
@@ -3010,18 +3179,8 @@ impl SessionStore {
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (relation, root, allocation) =
             Self::delegation_continuation_relation_in(&tx, actor, child_session)?;
-        let latest: Option<String> = db(tx
-            .query_row(
-                "SELECT json_extract(data_json,'$.state')
-                 FROM audit
-                 WHERE session_id=?1 AND action=?2
-                   AND json_extract(data_json,'$.request_id')=?3
-                 ORDER BY seq DESC LIMIT 1",
-                params![relation.parent_session_id, CONTINUATION_ACTION, request_id],
-                |row| row.get(0),
-            )
-            .optional())?;
-        match latest.as_deref() {
+        let latest = Self::continuation_state_in(&tx, &allocation, request_id)?;
+        match latest.as_ref().map(|(state, _)| state.as_str()) {
             Some("cancelled") => {
                 db(tx.commit())?;
                 return Ok(());

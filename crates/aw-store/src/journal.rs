@@ -8,6 +8,16 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy)]
+enum InvocationFunding<'a> {
+    Ordinary,
+    Delegated(&'a str),
+    Sponsored(
+        &'a crate::sponsored_fork::ReservedStart<'a>,
+        &'a crate::sponsored_fork::SourceProposal<'a>,
+    ),
+}
+
 struct PendingOperation {
     operation: String,
     #[cfg(feature = "pipelines")]
@@ -1515,8 +1525,40 @@ impl SessionHandle {
                 identity: attempt.model.identity.clone(),
                 tool_declarations: attempt.model.tool_declarations,
             },
-            Some((attempt, proposal)),
+            InvocationFunding::Sponsored(attempt, proposal),
         )
+    }
+
+    /// Commit provider intent, the original child's shared model budget, and any
+    /// claimed continuation in one transaction before calling the provider.
+    pub async fn start_delegated_invocation(
+        &self,
+        root_id: &str,
+        turn_id: u64,
+        ordinal: u32,
+        identity: InvocationIdentity,
+        tool_declarations: Option<aw_agent_core::ToolDeclarationEvidence>,
+    ) -> Result<()> {
+        if self.sponsor.is_some() {
+            return Err(Error::Denied(
+                "sponsored journal requires its original issuer",
+            ));
+        }
+        let handle = self.clone();
+        let root_id = root_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            handle.append_bound_sync(
+                turn_id,
+                JournalEntry::InvocationStarted {
+                    ordinal,
+                    identity,
+                    tool_declarations,
+                },
+                InvocationFunding::Delegated(&root_id),
+            )
+        })
+        .await
+        .map_err(|_| Error::Storage("journal worker failed"))?
     }
 
     fn append_sync(&self, turn_id: u64, entry: JournalEntry) -> Result<()> {
@@ -1531,17 +1573,14 @@ impl SessionHandle {
         {
             return sponsor.start(self, turn_id, *ordinal, identity, tool_declarations);
         }
-        self.append_bound_sync(turn_id, entry, None)
+        self.append_bound_sync(turn_id, entry, InvocationFunding::Ordinary)
     }
 
     fn append_bound_sync(
         &self,
         turn_id: u64,
         mut entry: JournalEntry,
-        funded: Option<(
-            &crate::sponsored_fork::ReservedStart<'_>,
-            &crate::sponsored_fork::SourceProposal<'_>,
-        )>,
+        funding: InvocationFunding<'_>,
     ) -> Result<()> {
         if matches!(&entry, JournalEntry::ToolStarted { source: Some(evidence), .. } if evidence.claim_route.is_some())
         {
@@ -1993,7 +2032,7 @@ impl SessionHandle {
                         context::ModelContextScope::Admitted,
                     )?;
                 }
-                if let Some((attempt, proposal)) = funded {
+                if let InvocationFunding::Sponsored(attempt, proposal) = funding {
                     let binding = proposal.bind_in(&tx, attempt.input)?;
                     if &binding != attempt.binding || run != attempt.run {
                         return Err(Error::Denied(
@@ -2037,6 +2076,24 @@ impl SessionHandle {
                     return Err(Error::Denied(
                         "original provider ordinal overlaps, skips, or follows an uncertain charge",
                     ));
+                }
+                if let InvocationFunding::Delegated(root_id) = funding {
+                    let reserved = SessionStore::start_delegation_model_in(
+                        &tx,
+                        &self.actor,
+                        root_id,
+                        crate::agent_owner::AgentKey::new(&self.session, &branch.id),
+                        turn_id,
+                        *ordinal,
+                        identity,
+                    )?;
+                    if let Err(expired) = reserved.check_deadline() {
+                        // Only the exhausted-root marker was written. Acquire the
+                        // execution lease and journal provider intent on fresh starts.
+                        drop(q);
+                        db(tx.commit())?;
+                        return Err(expired);
+                    }
                 }
                 if let Some(process) = process.as_ref() {
                     coordination::acquire_execution_lease_in(

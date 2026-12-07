@@ -41,19 +41,29 @@ where
     /// Project the named capabilities for registration with the original Agent.
     /// Empty selection exposes nothing. A requested unsupported method fails setup.
     pub fn model_tools(self: &Arc<Self>, names: &[&str]) -> Result<Vec<Arc<dyn Tool>>> {
-        self.project_model_tools(names, false)
+        self.project_model_tools(names, &[])
     }
 
     /// Register tools while assembling the native driver that will own this Agent.
     /// Dispatch rechecks the installed source driver at the invocation boundary.
     pub fn model_tools_for_driver(self: &Arc<Self>, names: &[&str]) -> Result<Vec<Arc<dyn Tool>>> {
-        self.project_model_tools(names, true)
+        self.project_model_tools(names, &[Method::Alarm])
+    }
+
+    /// Build selected tools before a native owner captures its immutable Actor Envelope.
+    /// Only the native source constructors may await owner registration. Their drivers
+    /// and grants are checked at dispatch.
+    pub fn model_tools_for_owner_start(
+        self: &Arc<Self>,
+        names: &[&str],
+    ) -> Result<Vec<Arc<dyn Tool>>> {
+        self.project_model_tools(names, &[Method::Alarm, Method::FsWatch])
     }
 
     fn project_model_tools(
         self: &Arc<Self>,
         names: &[&str],
-        starting_driver: bool,
+        pending_sources: &[Method],
     ) -> Result<Vec<Arc<dyn Tool>>> {
         if names.is_empty() {
             return Ok(Vec::new());
@@ -75,10 +85,9 @@ where
                 .iter()
                 .find(|(tool, _)| tool == name)
                 .ok_or(Error::Denied("unknown model Control tool"))?;
-            let driver_tool = starting_driver
+            let driver_tool = pending_sources.contains(&method)
                 && self.has_persistent_store()
-                && self.runtime.source_runtime().is_some()
-                && matches!(method, Method::Alarm);
+                && self.runtime.source_runtime().is_some();
             if names[..index].contains(&name)
                 || (!driver_tool && !description.capabilities.supports(method))
             {
